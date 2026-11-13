@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
+        .library(name: "SteelScene", targets: ["SteelScene"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -23,6 +24,8 @@ let package = Package(
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
         .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
+        // Compiles a loaded scene folder into the FPGS solver model (Documentation/SceneToModel.md).
+        .target(name: "SteelScene", dependencies: ["SteelSceneIO", "SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelDemosTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
@@ -30,6 +33,8 @@ let package = Package(
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
         .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
+        // Compiler tests and the Newton golden replays (goldens are read in place from Conformance/golden).
+        .testTarget(name: "SteelSceneTests", dependencies: ["SteelScene", "SteelSceneIO", "SteelCore", "SteelMetal"]),
     ],
     swiftLanguageVersions: [.v5]
 )
