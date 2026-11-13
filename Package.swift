@@ -22,7 +22,7 @@ let package = Package(
         .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
-        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
+        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelDemosTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
     ],

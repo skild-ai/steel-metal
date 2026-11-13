@@ -1,6 +1,7 @@
 import XCTest
 import simd
 import SteelCore
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSKinematicRotationTests: XCTestCase {
@@ -194,4 +195,16 @@ final class FPGSKinematicRotationTests: XCTestCase {
         }
     }
 
+
+    func testCompilerPreservesTreadmillMotionAndRejectsMovingJointAnchor() throws {
+        var scene = Demos.treadmill()
+        XCTAssertTrue(FPGSSceneCompiler.supports(scene))
+        let compiled = try FPGSSceneCompiler.compile(from: scene)
+        XCTAssertEqual(compiled.model.kinematicRotations.count, 8)
+        for motion in compiled.model.kinematicRotations {
+            XCTAssertEqual(motion.angularVelocity, F3(0,1.2,0))
+        }
+        scene.spinners[0].body = scene.bodies.firstIndex(where: \.isDynamic)!
+        XCTAssertFalse(FPGSSceneCompiler.supports(scene))
+    }
 }

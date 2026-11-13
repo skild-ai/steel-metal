@@ -1,6 +1,7 @@
 import XCTest
 import Metal
 import SteelCore
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSDeviceContactPreparationTests: XCTestCase {
@@ -151,4 +152,37 @@ final class FPGSDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+
+    func testArticulatedMotionMatchesCPUWithWorldOffsetsAndSparseMapping() throws {
+        let compiled=try FPGSSceneCompiler.compile(from:Demos.robotDrop(),worlds:3,budget:.metal)
+        let gpu=try FPGSMetalSolver(model:compiled.model,contactStorage:.externalOnly)
+        var state=compiled.initialState
+        for i in state.qd.indices { state.qd[i]=Float(i%11-5)*0.1 }
+        gpu.upload(state)
+        let bodyCount=compiled.model.bodyCount
+        let mapping=(0..<bodyCount).map{ $0==2 ? -1 : bodyCount-$0 }
+        let origins: [F3] = [.zero,F3(10,-20,0),F3(-20,10,2)]
+        func output() -> MTLBuffer {
+            buffer([SIMD4<Float>](repeating:SIMD4(0,0,0,17),count:bodyCount+1),device:gpu.device)
+        }
+        let positions=output(),rotations=output(),linear=output(),angular=output()
+        let motion=try FPGSDeviceMotionPublication(solver:gpu,bodyTargets:mapping,worldOrigins:origins,
+            positions:positions,rotations:rotations,linear:linear,angular:angular)
+        let queue=try XCTUnwrap(gpu.device.makeCommandQueue())
+        let command=try XCTUnwrap(queue.makeCommandBuffer()),encoder=try XCTUnwrap(command.makeComputeCommandEncoder())
+        motion.encode(into:encoder);encoder.endEncoding();command.commit();command.waitUntilCompleted()
+        XCTAssertEqual(command.status,.completed,"\(String(describing:command.error))")
+        let cpu=FPGSCPUSolver(model:compiled.model)
+        let expected=cpu.bodyPoseStream(state,sceneBodyOfFPGSBody:mapping).records
+        for (body,record) in expected.enumerated() where record.body>=0 {
+            let world=body/(bodyCount/3)
+            let wanted=[SIMD4(record.position+origins[world],17),record.rotation.vector,
+                        SIMD4(record.linearVelocity,0),SIMD4(record.angularVelocity,0)]
+            for (index,output) in [positions,rotations,linear,angular].enumerated() {
+                let actual=output.contents().assumingMemoryBound(to:SIMD4<Float>.self)[record.body]
+                for k in 0..<4 { XCTAssertEqual(actual[k],wanted[index][k],accuracy:2e-5,"body \(body), output \(index)") }
+            }
+        }
+        XCTAssertEqual(positions.contents().assumingMemoryBound(to:SIMD4<Float>.self)[0],SIMD4(0,0,0,17))
+    }
 }
