@@ -1,0 +1,86 @@
+import Foundation
+
+/// A scene folder (`scene.json` + `scene.bin`) as Newton exports it for steel-webgpu, decoded and
+/// validated. See Documentation/SceneFormat.md.
+///
+/// The simulation content is `document` plus the binary arrays it references (`hulls`, `targets`).
+/// Rendering-only content (visual meshes, colors, camera) is kept apart in `rendering`.
+public struct SteelScene: Sendable {
+    /// The scene folder.
+    public let folder: URL
+    /// The decoded simulation keys of `scene.json`.
+    public let document: SceneDocument
+    /// `scene.bin`.
+    public let binary: SceneBinary
+    /// Every distinct collision hull, in order of first use by `document.shapes`. Shapes that share a
+    /// hull in the file (the same hull reference) share an entry here.
+    public let hulls: [SceneConvexHull]
+    /// For each shape, its index into `hulls`; nil for planes.
+    public let shapeHull: [Int?]
+    /// The baked drive targets.
+    public let targets: SceneTargets
+    /// Rendering-only content.
+    public let rendering: SceneRendering
+
+    public var bodies: SceneBodies { document.bodies }
+    public var joints: SceneJoints { document.joints }
+    public var shapes: [SceneShape] { document.shapes }
+    public var solver: SceneSolverOptions { document.solver ?? SceneSolverOptions(raw: [:]) }
+    /// The substep length sim.js uses: `1 / fps / substeps` seconds.
+    public var substepDuration: Double { 1 / document.fps / Double(document.substeps) }
+
+    /// The collision hull of shape `index`, or nil for a plane.
+    public func hull(ofShape index: Int) -> SceneConvexHull? { shapeHull[index].map { hulls[$0] } }
+
+    /// Loads a scene folder. `url` may also point at the folder's `scene.json`.
+    public static func load(from url: URL) throws -> SteelScene {
+        let folder = url.lastPathComponent == "scene.json" ? url.deletingLastPathComponent() : url
+        let json = try read(folder.appendingPathComponent("scene.json"), name: "scene.json")
+        let bin = try read(folder.appendingPathComponent("scene.bin"), name: "scene.bin")
+        return try load(json: json, bin: bin, folder: folder)
+    }
+
+    /// Decodes and validates a scene from its two files' contents. `folder` resolves shared visual
+    /// mesh paths.
+    public static func load(json: Data, bin: Data, folder: URL) throws -> SteelScene {
+        let decoder = JSONDecoder()
+        let document: SceneDocument
+        let render: SceneRenderDocument
+        do {
+            document = try decoder.decode(SceneDocument.self, from: json)
+            render = try decoder.decode(SceneRenderDocument.self, from: json)
+        } catch let error as DecodingError {
+            throw SteelSceneError.from(error, file: "scene.json")
+        }
+        let binary = SceneBinary(name: "scene.bin", data: bin)
+        try SceneValidator(document: document, binary: binary).validate()
+
+        var hulls: [SceneConvexHull] = []
+        var hullOfRef: [SceneHullRef: Int] = [:]
+        var shapeHull: [Int?] = []
+        for (i, shape) in document.shapes.enumerated() {
+            guard let ref = shape.hull else { shapeHull.append(nil); continue }
+            if let known = hullOfRef[ref] {
+                shapeHull.append(known)
+                continue
+            }
+            hulls.append(try SceneConvexHull(ref, in: binary, field: "shapes[\(i)].hull"))
+            hullOfRef[ref] = hulls.count - 1
+            shapeHull.append(hulls.count - 1)
+        }
+        let targets = SceneTargets(frames: document.targetFrames, driven: document.driven,
+                                   held: document.targetsHeld ?? false, integralCount: document.integralCount,
+                                   values: try binary.floats(document.targets, field: "targets"))
+        try SceneValidator.validate(render: render, bodyCount: document.bodies.count, binary: binary)
+        return SteelScene(folder: folder, document: document, binary: binary, hulls: hulls, shapeHull: shapeHull,
+                          targets: targets, rendering: SceneRendering(document: render, folder: folder, binary: binary))
+    }
+
+    private static func read(_ url: URL, name: String) throws -> Data {
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            throw SteelSceneError(.unreadableFile, file: name, field: "", "cannot read \(url.path) (\(error.localizedDescription))")
+        }
+    }
+}
