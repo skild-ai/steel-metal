@@ -375,6 +375,7 @@ public final class FPGSCPUSolver {
                 capacity: FPGSCapacity = FPGSCapacity(),
                 contactStorage: FPGSContactStorage = .compatible,
                 articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) {
+        let model = model.integrated(by: options.integrator)
         precondition(articulatedContactResponse == .immediate
                         || model.propagationUnsupportedReason() == nil,
                      model.propagationUnsupportedReason() ?? "")
@@ -998,7 +999,7 @@ public final class FPGSCPUSolver {
         let normalizedFloor: Float = 1e-5
         for j in 0..<n {
             let invScaleJ = 1 / scale[j]
-            var pivot: Float = 1 + normalizedFloor
+            var pivot: Float = 1 + max(options.massMatrixRelativeLoad, 0)
             for k in 0..<j {
                 let r = Lout[j * n + k] * invScaleJ
                 pivot -= r * r

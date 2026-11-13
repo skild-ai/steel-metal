@@ -446,6 +446,27 @@ public struct FPGSIterationBudget: Sendable, Equatable {
 }
 
 /// Solver controls shared by the reference and Metal backends.
+/// Integration of positions and velocities after the constraint solve.
+public enum FPGSIntegrator: String, Sendable, CaseIterable, Hashable {
+    /// steel-metal's nonlinear flows where eligible: passive-tree kinetic
+    /// drift, centroidal translation of floating trees, torque-free rotation
+    /// of free bodies, Metal's adaptive kinetic integration.
+    case kineticFlows
+    /// Newton's semi-implicit (symplectic) Euler for every articulation.
+    case semiImplicitEuler
+}
+
+/// Treatment of contact and joint-limit arrivals within a step.
+public enum FPGSImpactModel: String, Sendable, CaseIterable, Hashable {
+    /// Analytic displacement and terminal-velocity targets, with a terminal
+    /// pass for worlds that have an arrival.
+    case analyticTargets
+    /// Newton's single biased pass: `beta*phi/dt` when penetrating,
+    /// `contactSpeculativeScale*phi/dt` (limits `phi/dt`) when separated, no
+    /// impact targets, no forced terminal pass. Restitution is not applied.
+    case steelBias
+}
+
 public struct FPGSOptions: Sendable {
     public var iterations: Int = 12
     /// Optional velocity relaxation sweeps. Restituting impact worlds require
@@ -558,6 +579,47 @@ public struct FPGSOptions: Sendable {
     /// contact (Newton `_FPGS_CONTACT_END_GAP_SLOP`).
     public static let contactEndGapSlop: Float = 1.0e-6
 
+    /// Position/velocity integration. Read at solver construction.
+    public var integrator: FPGSIntegrator = .kineticFlows
+    /// Relative diagonal load of the factored mass matrix:
+    /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0).
+    public var massMatrixRelativeLoad: Float = 1.0e-5
+    /// How contact and joint-limit rows treat arrivals within the step.
+    public var impactModel: FPGSImpactModel = .analyticTargets
+    /// Joint-limit rows are built only when `q` is within
+    /// `jointLimitActivationGap + jointLimitActivationSpeedScale * dt * |v̂|`
+    /// of a finite limit (Newton's speed-aware gate: 0.05 and 2). The default
+    /// builds every finite limit's row every step.
+    public var jointLimitActivationGap: Float = .infinity
+    public var jointLimitActivationSpeedScale: Float = 0
+    /// Seed contact and closure rows with the previous step's impulses
+    /// (Newton `contact_warmstart`, default off there).
+    public var contactWarmStart: Bool = true
+
+    /// Newton `SolverSteel` with its constructor defaults: semi-implicit Euler,
+    /// no diagonal load, Steel's contact and limit bias without analytic impact
+    /// targets or a forced terminal pass, the speed-aware limit gate, and
+    /// Steel's default gains (`baumgarte=0.2`, `contact_regularization=0`,
+    /// `contact_speculative_scale=1`, `velocity_limit_activation_fraction=0`)
+    /// with point friction rows. Steel's persistent friction patches and its
+    /// `contact_warmstart=False` are not reproduced (see Documentation/Modes.md).
+    public static var newtonSteel: FPGSOptions {
+        var options = FPGSOptions()
+        options.integrator = .semiImplicitEuler
+        options.massMatrixRelativeLoad = 0
+        options.impactModel = .steelBias
+        options.jointLimitActivationGap = 0.05
+        options.jointLimitActivationSpeedScale = 2
+        options.beta = 0.2
+        options.contactRegularization = 0
+        options.contactSpeculativeScale = 1
+        options.velocityLimitActivationFraction = 0
+        options.patchWrenchContacts = false
+        options.maxDepenetrationVelocity = 1.0e6
+        options.contactWarmStart = false
+        return options
+    }
+
     /// Single source of truth for every iterative solve loop.
     public var iterationBudget: FPGSIterationBudget {
         FPGSIterationBudget(
@@ -574,6 +636,17 @@ public struct FPGSOptions: Sendable {
 /// batched construction, but heterogeneous hand-built models are supported
 /// as long as per-world DOF windows are contiguous.
 public struct FPGSModel: Sendable {
+    /// Set by a solver constructed with `FPGSIntegrator.semiImplicitEuler`:
+    /// no articulation is eligible for a nonlinear kinetic flow.
+    public internal(set) var kineticFlowsDisabled = false
+    /// This model with every nonlinear kinetic flow disabled.
+    func integrated(by integrator: FPGSIntegrator) -> FPGSModel {
+        guard integrator == .semiImplicitEuler else { return self }
+        var copy = self
+        copy.kineticFlowsDisabled = true
+        return copy
+    }
+
     // Sizes
     public var worldCount: Int
     public var articulationCount: Int

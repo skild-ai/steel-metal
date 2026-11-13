@@ -145,6 +145,13 @@ struct Params {
     // Nonzero for articulated_contact_response="propagation": contact rows
     // record their body ids for the propagation sweep (as colored rows do).
     uint propagation;
+    // Relative diagonal load of the factored mass matrix (FPGSOptions).
+    float massLoad;
+    // 0: Steel's bias only (no analytic impact targets, FPGSImpactModel.steelBias).
+    uint impactTargets;
+    // Speed-aware joint-limit row gate: gap + speedScale * dt * |vHat|.
+    float limitGap;
+    float limitSpeedScale;
 };
 
 // Transforms stored as float8: [px py pz pad qx qy qz qw]
@@ -744,7 +751,7 @@ kernel void fpgs_dynamics(
 #if FPGS_COOPERATIVE_DYNAMICS
         if (lane == 0) {
 #endif
-        float pivot = 1.0f + normalizedFloor;
+        float pivot = 1.0f + P.massLoad;
         for (int k = 0; k < jc; k++) {
             float r = L[jc * n + k] * invScaleJ;
             pivot -= r * r;
@@ -1743,9 +1750,13 @@ kernel void fpgs_build_rows(
         int art = jointArticulation[j];
         int artBase = artDofStart[art];
         int artWidth = artDofCount[art];
+        // Newton's speed-aware gate (infinite gap: every finite limit).
+        float reach = P.limitGap + (P.limitSpeedScale > 0
+            ? P.limitSpeedScale * P.dt * fabs(vHat[d]) : 0.0f);
         for (int side = 0; side < 2; side++) {
             bool active = side == 0 ? isfinite(lower) : isfinite(upper);
             if (!active) continue;
+            if (isfinite(reach) && (side == 0 ? qv - lower : upper - qv) > reach) continue;
             demanded++;
             if (count >= MAX_ROWS) continue;
             BEGIN_ROW();
@@ -3129,11 +3140,11 @@ kernel void fpgs_response(
             float recovery = P.beta * phi / P.dt;
             rhs += t == ROW_CONTACT ? max(recovery, -P.maxDepenetrationVelocity) : recovery;
         } else {
-            rhs += phi / P.dt;
+            rhs += (P.impactTargets == 0 && t == ROW_CONTACT ? P.contactSpecScale : 1.0f) * phi / P.dt;
         }
         float e = t == ROW_CONTACT ? rowRest[gi] : 0;
         FPGSImpactTarget targets;
-        if (fpgs_impact_targets(phi, initial - rowTargetVel[gi],
+        if (P.impactTargets != 0 && fpgs_impact_targets(phi, initial - rowTargetVel[gi],
                 incident - rowTargetVel[gi], e, P.dt,
                 P.restitutionThreshold, targets)) {
             // Both targets use the same frozen incoming velocity/acceleration.

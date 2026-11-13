@@ -250,6 +250,10 @@ public final class FPGSMetalSolver {
         var residualTolerance: Float = 0
         var sweepIndex: UInt32 = 0
         var propagation: UInt32 = 0
+        var massLoad: Float = 1e-5
+        var impactTargets: UInt32 = 1
+        var limitGap: Float = .infinity
+        var limitSpeedScale: Float = 0
     }
 
     struct XFormGPU { var p: SIMD4<Float>; var q: SIMD4<Float> }
@@ -341,9 +345,9 @@ public final class FPGSMetalSolver {
     var externalFeatureSlots: [FPGSContactFeatureSlots] = []
     // Reserve surviving slots before recycling any departed pair. Work is
     // proportional to active pairs, independent of the configured capacity.
-    private(set) var externalActiveIdentities: [Int32] = []
-    private var externalReservedIdentities: [Bool] = []
-    private var lastRunUsedExternalContacts: Bool?
+    var externalActiveIdentities: [Int32] = []
+    var externalReservedIdentities: [Bool] = []
+    var lastRunUsedExternalContacts: Bool?
     /// Nonempty parallel waves in the last prepared external stream.
     /// The exact serial overflow bucket is dispatched separately.
     private(set) var externalColoredWaveCount = 0
@@ -389,6 +393,7 @@ public final class FPGSMetalSolver {
                 solveMode: FPGSGPUSolveMode = .serial,
                 contactStorage: FPGSContactStorage = .compatible,
                 articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
+        let model = model.integrated(by: options.integrator)
         if articulatedContactResponse == .propagation,
            let reason = model.propagationUnsupportedReason() {
             throw FPGSConfigurationError.unsupported(reason)
@@ -1060,6 +1065,10 @@ public final class FPGSMetalSolver {
             budget.closureIterationsPerIteration)
         p.patchWrench = usesPatchWrenches ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
+        p.massLoad = max(options.massMatrixRelativeLoad, 0)
+        p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
+        p.limitGap = options.jointLimitActivationGap
+        p.limitSpeedScale = options.jointLimitActivationSpeedScale
         p.contactRegularization = options.sanitizedContactRegularization
         p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin
@@ -2160,7 +2169,8 @@ public final class FPGSMetalSolver {
         // relaxation is disabled. Only worlds with an actual event solve this
         // extra pass, including plastic contacts and joint stops. Models
         // without either unilateral family omit it.
-        let needsImpactPass = useExternalContacts || activePairCount > 0 || hasJointPositionLimits
+        let needsImpactPass = options.impactModel == .analyticTargets
+            && (useExternalContacts || activePairCount > 0 || hasJointPositionLimits)
         if pVel.velocityIterations == 0 && needsImpactPass {
             pVel.velocityIterations = 1
             pVel.velocityPass = 2
@@ -2763,6 +2773,13 @@ public final class FPGSMetalSolver {
         }
         linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)
+        if !options.contactWarmStart {
+            enc.setComputePipelineState(fillZero)
+            enc.setBuffer(bWarmStore, offset: 0, index: 0)
+            var warmCount = UInt32(bWarmStore.length / 4)
+            enc.setBytes(&warmCount, length: 4, index: 1)
+            dispatch(enc, fillZero, threads: Int(warmCount))
+        }
         // Warm start: seed row impulses by contact identity and realize
         // them in the velocity state before the first sweep.
         enc.setComputePipelineState(warmSeed)

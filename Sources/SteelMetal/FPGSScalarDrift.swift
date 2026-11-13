@@ -5,6 +5,7 @@ import simd
 extension FPGSModel {
     var scalarKineticArticulations: [Bool] {
         var result = [Bool](repeating:false,count:articulationCount)
+        if kineticFlowsDisabled { return result }
         for art in 0..<articulationCount {
             guard articulationDofCount[art] > 1 else { continue }
             let range = Int(articulationJointStart[art])..<Int(articulationJointStart[art+1])

@@ -122,7 +122,7 @@ extension FPGSMetalSolver {
         publishSleepFlags()
     }
 
-    private func publishSleepFlags() {
+    func publishSleepFlags() {
         let flags = bArtAsleep.contents().assumingMemoryBound(to: UInt8.self)
         for art in 0..<min(sleeping.count, bArtAsleep.length) {
             flags[art] = sleeping[art] ? 1 : 0

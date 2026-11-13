@@ -991,6 +991,9 @@ extension FPGSCPUSolver {
     }
 
     func buildRows(_ state: FPGSState, contacts: [ContactPoint], dt: Float) {
+        if !options.contactWarmStart {
+            for i in warmLambda.indices { warmLambda[i] = 0 }
+        }
         for w in 0..<model.worldCount {
             rows[w].clear()
             rowCapacityUsage[w] = FPGSRowCapacityUsage(
@@ -1013,7 +1016,12 @@ extension FPGSCPUSolver {
             let upper = model.limitUpper[d]
             let artBase = Int(model.articulationDofStart[art])
             let artWidth = Int(model.articulationDofCount[art])
+            // Newton's speed-aware gate (infinite gap: every finite limit).
+            let reach = options.jointLimitActivationGap
+                + (options.jointLimitActivationSpeedScale > 0
+                    ? options.jointLimitActivationSpeedScale * dt * abs(vHat[d]) : 0)
             func limitRow(sign: Float, phi: Float) {
+                if reach.isFinite && phi > reach { return }
                 appendRow(world: w) { r, i in
                     r.blockStart[i] = SIMD2(Int32(artBase), -1)
                     r.blockWidth[i] = SIMD2(Int32(artWidth), 0)
@@ -1957,6 +1965,7 @@ extension FPGSCPUSolver {
     }
 
     func computeRhs(dt: Float) {
+        let steelBias = options.impactModel == .steelBias
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -1977,9 +1986,12 @@ extension FPGSCPUSolver {
                         // penetration must not convert into a launch.
                         let recovery = options.beta * phi / dt
                         rhs += contact ? max(recovery, -options.maxDepenetrationVelocity) : recovery
-                    } else { rhs += phi / dt }
+                    } else {
+                        let scale = steelBias && contact ? options.contactSpeculativeScale : 1
+                        rhs += scale * phi / dt
+                    }
                     let e: Float = contact ? r.restitution[i] : 0
-                    if let impact = fpgsImpactTargets(gap: phi,
+                    if !steelBias, let impact = fpgsImpactTargets(gap: phi,
                         start: rowDotVelocity(w, i, qdWork)-r.targetVelocity[i],
                         predicted: rowDotVelocity(w, i, vHat)-r.targetVelocity[i],
                         restitution: e, dt: dt, threshold: options.restitutionVelocityThreshold),
@@ -2818,7 +2830,8 @@ extension FPGSCPUSolver {
                         && r.phi[$0] > FPGSOptions.contactEndGapSlop)
             }
         }
-        let needsVelocitySolve = budget.velocityIterations > 0 || mayNeedImpactCompletion
+        let needsVelocitySolve = budget.velocityIterations > 0
+            || (mayNeedImpactCompletion && options.impactModel == .analyticTargets)
         if needsVelocitySolve {
             start = DispatchTime.now().uptimeNanoseconds
             vSnap = vOut
