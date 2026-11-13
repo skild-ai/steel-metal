@@ -2,6 +2,7 @@ import XCTest
 import Metal
 import simd
 import SteelCore
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSSceneDampingTests: XCTestCase {
@@ -32,4 +33,15 @@ final class FPGSSceneDampingTests: XCTestCase {
         }
     }
 
+
+    func testDampingSurvivesArticulationCutsAndDemoCompilation() throws {
+        for scene in [Demos.chain(links: 60), Demos.wreckingball(floors: 3), Demos.wreckingball(floors: 6)] {
+            let m = try FPGSSceneCompiler.compile(from: scene).model
+            let authored = scene.joints.filter { $0.passiveDamping > 0 }.count
+            XCTAssertGreaterThan(authored, 0)
+            XCTAssertEqual(m.passiveDamping.filter { $0 > 0 }.count/3
+                + m.closureDamping.filter { $0 > 0 }.count, authored)
+            if scene.name == "chain" { XCTAssertTrue(m.closureDamping.contains { $0 > 0 }) }
+        }
+    }
 }

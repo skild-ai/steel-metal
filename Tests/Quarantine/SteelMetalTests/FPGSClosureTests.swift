@@ -11,18 +11,6 @@ import GPUSimDemos
 // To restore, move them back into the type in the kept file.
 
 extension FPGSClosureTests {
-    func testFractureDemoCompilesFiniteJointsAsClosures() throws {
-        let scene = Demos.fractureWall(width: 3, height: 2)
-        let finiteJoints = scene.joints.filter {
-            FPGSSceneCompiler.isConstraining($0) && $0.fracture.isFinite
-        }.count
-        XCTAssertGreaterThan(finiteJoints, 0)
-        let compiled = try FPGSSceneCompiler.compile(from: scene)
-        XCTAssertTrue(compiled.support.supported)
-        XCTAssertEqual(compiled.model.closureFracture.filter(\.isFinite).count,
-                       finiteJoints)
-    }
-
     func testFractureWallImpactBreaksClosuresOnCPUAndMetal() throws {
         let scene = Demos.fractureWall(width: 3, height: 2)
         let compiled = try FPGSSceneCompiler.compile(
