@@ -24,7 +24,7 @@ round trips and duplicate response/velocity buffers; no tuning flags are needed.
 Use the resident state/control/contact interfaces to avoid per-step host
 round trips. External contact streams use the shared collision producer and
 retain contact identities for warm starting. See the
-[shader scheduling notes](../Sources/PhysicsFPGS/Shaders/README.md) for storage
+[shader scheduling notes](../Sources/SteelMetal/Shaders/README.md) for storage
 and pair-group invariants.
 
 Finite-effort implicit drives warm-start their saved position-pass impulses,

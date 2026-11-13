@@ -6,13 +6,13 @@ let package = Package(
     name: "steel-metal",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
-        .library(name: "SimCore", targets: ["SimCore"]),
-        .library(name: "PhysicsFPGS", targets: ["PhysicsFPGS"]),
+        .library(name: "SteelCore", targets: ["SteelCore"]),
+        .library(name: "SteelMetal", targets: ["SteelMetal"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
     ],
     targets: [
-        .target(name: "SimCore"),
-        .target(name: "PhysicsFPGS", dependencies: ["SimCore"], resources: [.copy("Shaders")]),
+        .target(name: "SteelCore"),
+        .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"]),
