@@ -26,7 +26,7 @@ final class ConvexAssetTests: XCTestCase {
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // repository
             .appendingPathComponent(
-                "Sources/GPUSimDemos/Assets/convex/concave-u.avbdconvex.json"
+                "Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json"
             )
     }
 
