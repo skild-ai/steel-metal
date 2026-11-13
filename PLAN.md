@@ -1,8 +1,7 @@
 # steel-metal plan
 
 A Metal-native build of the Steel rigid-body solver for Apple silicon, for reinforcement-learning
-training and simulation engineering on a Mac. Simulation only: no renderer, no demos, no learning
-code. A later `mlx-robotics` repo sits on top of it.
+training and simulation engineering on a Mac. Simulation only in the root package: no renderer, no learning code. A later `mlx-robotics` repo sits on top of it.
 
 ## Where the code comes from
 
@@ -26,6 +25,38 @@ Not taken: the AVBD solver, the renderer, demos, the RL and MLX code, policy bun
 - **Newton is the spec.** Conformance tests replay golden trajectories exported from Newton.
 - **Shaders stay hand-written Metal.** The serial sweep depends on SIMD-group operations, which
   cross-compilers handle unevenly.
+
+## Layers
+
+```
+metal-sim-renderer   (own repo)   Metal renderer, no solver dependency; fed by a pose scene
+steel-metal          (this repo)
+  SteelCore, SteelMetal            solver: CPU oracle and Metal, serial and colored
+  SteelSceneIO, SteelScene         read exported scene folders, compile them to a solver model
+  SteelDemos, steel-demo           demo scenes and a headless runner
+  SteelC, python/steel_metal       C ABI and the Python package (numpy and MLX, zero-copy)
+  Viewer/            (nested package, depends on metal-sim-renderer)
+    SteelViewer, steel-viewer      window, run loop, controllers; `steel-viewer demo <name>`
+mlx-robotics         (later)       learning code on top of the Python package
+```
+
+The root package stays simulation-only: nothing in it imports the renderer. `Viewer/` is the one
+place where simulation and rendering meet.
+
+## Control without a policy
+
+A controller is anything that reads state and writes controls once per control step. Demos must run
+with rendering and no learned policy, and the same seam has to serve scripted control, inverse
+kinematics, sampling-based model-predictive control and neural policies.
+
+- **Swift:** a small `Controller` protocol next to the demos (baked joint targets, keyframes, PD
+  set-points). `steel-viewer demo <name>` runs a demo with its controller and draws it.
+- **Python:** a controller is a callable. `steel_metal` gets a viewer hook that opens the same
+  viewer on a live `Sim` in-process, so a Python loop (numpy, MLX, or a planner) is rendered
+  without copying state out.
+- **What planners need from the simulator:** write the state of chosen worlds, copy one world's
+  full state (including solver history) to many worlds, snapshot and restore, and deterministic
+  replay. Sampling-based control is rollouts over worlds, so these belong in the core API.
 
 ## Workstreams
 
