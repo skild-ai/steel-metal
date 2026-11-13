@@ -1,0 +1,276 @@
+{
+ "scenes": {
+  "box_drop": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 2e-06,
+    "body_rot": 1e-05,
+    "body_lin_vel": 0.0005,
+    "body_ang_vel": 0.002,
+    "joint_q": 2e-06,
+    "joint_qd": 0.002
+   },
+   "reproduce": {
+    "body_pos": 2e-06,
+    "body_rot": 1e-05,
+    "body_lin_vel": 0.0005,
+    "body_ang_vel": 0.002,
+    "joint_q": 2e-06,
+    "joint_qd": 0.002
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "chain": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0001,
+    "body_lin_vel": 0.0001,
+    "body_ang_vel": 0.001,
+    "joint_q": 0.0001,
+    "joint_qd": 0.001
+   },
+   "reproduce": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0001,
+    "body_lin_vel": 0.0001,
+    "body_ang_vel": 0.001,
+    "joint_q": 0.0001,
+    "joint_qd": 0.001
+   },
+   "one_step": {
+    "body_pos": 5e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "chain_limits_drive": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 1e-05,
+    "body_rot": 2e-05,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.001,
+    "joint_q": 1e-05,
+    "joint_qd": 0.002
+   },
+   "reproduce": {
+    "body_pos": 1e-05,
+    "body_rot": 2e-05,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.001,
+    "joint_q": 1e-05,
+    "joint_qd": 0.002
+   },
+   "one_step": {
+    "body_pos": 5e-06,
+    "body_rot": 2e-06,
+    "body_lin_vel": 5e-05,
+    "body_ang_vel": 5e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "floating_base": {
+   "horizon": 120,
+   "chaotic_after_horizon": true,
+   "accumulated": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0005,
+    "body_lin_vel": 0.01,
+    "body_ang_vel": 0.05,
+    "joint_q": 0.0005,
+    "joint_qd": 0.05
+   },
+   "reproduce": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0005,
+    "body_lin_vel": 0.01,
+    "body_ang_vel": 0.05,
+    "joint_q": 0.0005,
+    "joint_qd": 0.05
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "floating_base_propagation": {
+   "horizon": 120,
+   "chaotic_after_horizon": true,
+   "accumulated": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0002,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.02,
+    "joint_q": 0.0002,
+    "joint_qd": 0.02
+   },
+   "reproduce": {
+    "body_pos": 5e-05,
+    "body_rot": 0.0002,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.02,
+    "joint_q": 0.0002,
+    "joint_qd": 0.02
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "incline_slip": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 0.0001,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.02,
+    "body_ang_vel": 0.005,
+    "joint_q": 0.0001,
+    "joint_qd": 0.02
+   },
+   "reproduce": {
+    "body_pos": 0.0001,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.02,
+    "body_ang_vel": 0.005,
+    "joint_q": 0.0001,
+    "joint_qd": 0.02
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "incline_stick": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 2e-05,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.01,
+    "joint_q": 2e-05,
+    "joint_qd": 0.01
+   },
+   "reproduce": {
+    "body_pos": 2e-05,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.01,
+    "joint_q": 2e-05,
+    "joint_qd": 0.01
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "multi_world": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 0.0001,
+    "body_rot": 0.0005,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.05,
+    "joint_q": 0.0002,
+    "joint_qd": 0.05
+   },
+   "reproduce": {
+    "body_pos": 0.0001,
+    "body_rot": 0.0005,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.05,
+    "joint_q": 0.0002,
+    "joint_qd": 0.05
+   },
+   "one_step": {
+    "body_pos": 2e-06,
+    "body_rot": 2e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 2e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "reset_worlds": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 2e-05,
+    "body_rot": 0.0001,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.01,
+    "joint_q": 0.0001,
+    "joint_qd": 0.01
+   },
+   "reproduce": {
+    "body_pos": 2e-05,
+    "body_rot": 0.0001,
+    "body_lin_vel": 0.005,
+    "body_ang_vel": 0.01,
+    "joint_q": 0.0001,
+    "joint_qd": 0.01
+   },
+   "one_step": {
+    "body_pos": 2e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 2e-06,
+    "joint_qd": 1e-05
+   }
+  }
+ },
+ "about": "Per-scene tolerances for comparing a float32 Steel implementation with the goldens, derived by tolerance_study.py: accumulated = free-running comparison of every recorded step up to 'horizon'; reproduce = Newton rerun on another machine or Warp/LLVM build (same numbers); one_step = a single step started from golden row k compared with row k + 1 (every_step study at h = 1). See README.md.",
+ "derivation": {
+  "safety": 10.0,
+  "chaos_pos": 0.0001,
+  "floor": {
+   "body_pos": 1e-06,
+   "body_rot": 1e-06,
+   "body_lin_vel": 1e-05,
+   "body_ang_vel": 1e-05,
+   "joint_q": 1e-06,
+   "joint_qd": 1e-05
+  },
+  "windows": [
+   1,
+   10,
+   60,
+   120,
+   240
+  ]
+ }
+}

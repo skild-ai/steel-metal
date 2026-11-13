@@ -1,0 +1,306 @@
+{
+ "format_version": 1,
+ "scene": "chain_limits_drive",
+ "about": "The 4-link chain with joint limits and implicit PD position drives (drive_mode augmented); starts outside two limits with joint velocities.",
+ "versions": {
+  "newton": {
+   "version": "1.9.0.dev0",
+   "url": "https://github.com/skild-ai/newton",
+   "commit": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab",
+   "requested_revision": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab"
+  },
+  "warp": "1.19.0",
+  "numpy": "2.5.4",
+  "python": "3.12.14",
+  "platform": "Darwin 25.6.0 arm64",
+  "device": "cpu"
+ },
+ "dt": 0.004166666666666667,
+ "fps": 60,
+ "substeps": 4,
+ "steps": 240,
+ "gravity": [
+  -0.0,
+  -0.0,
+  -9.8100004196167
+ ],
+ "solver_options": {
+  "iterations": 12,
+  "enable_joint_limits": true
+ },
+ "solver_options_effective": {
+  "solve_mode": "serial",
+  "iterations": 12,
+  "baumgarte": 0.2,
+  "cfm": 1e-06,
+  "relaxation": 1.0,
+  "update_mass_matrix_interval": 1,
+  "enable_joint_limits": true,
+  "joint_limit_activation_gap": null,
+  "enable_joint_velocity_limits": false,
+  "velocity_limit_activation_fraction": 0.0,
+  "enable_joint_friction": false,
+  "articulation_constraint_max": 32,
+  "free_body_constraint_max": 512,
+  "propagation_constraint_max": null,
+  "warn_constraint_overflow": true,
+  "row_watermark": false,
+  "drive_mode": "augmented",
+  "fuse_joint_velocity_limits": true,
+  "enable_bilateral_preelimination": false,
+  "bilateral_preelimination_include_mimics": true,
+  "parallel_tree": false,
+  "reuse_kinematics": false,
+  "use_parallel_streams": false,
+  "double_buffer": false,
+  "friction_anchor_beta": 0.2,
+  "contact_regularization": 0.0,
+  "velocity_iterations": 0,
+  "velocity_drive_mode": "freeze",
+  "row_schedule": "interleaved",
+  "friction_mode": "fixed_normal",
+  "contact_warmstart": false,
+  "contact_warmstart_decay": 1.0,
+  "enable_restitution": true,
+  "restitution_velocity_threshold": 0.5,
+  "contact_speculative_scale": 1.0,
+  "contact_gap_gate": null,
+  "contact_friction_scale": 1.0,
+  "contact_friction_position_iterations": -1,
+  "contact_friction_gap_max": null,
+  "contact_shared_anchor": false,
+  "contact_friction_shared_anchor": false,
+  "contact_torsion_device": false,
+  "contact_compliance": false,
+  "enable_sleeping": false,
+  "sleep_linear_threshold": 0.05,
+  "sleep_angular_threshold": 0.15,
+  "sleep_quiet_time": 0.5,
+  "sleep_skip_constraints": true,
+  "articulated_contact_response": "immediate",
+  "propagation_same_articulation_rows": false,
+  "propagation_cached_response": true,
+  "propagation_cached_response_body_max": 8,
+  "propagation_color_order": "contact",
+  "friction_combine": "average",
+  "restitution_combine": "average",
+  "free_rigid_torsional_friction": null,
+  "free_rigid_rolling_friction": null,
+  "deterministic": 0,
+  "nesterov_momentum": false
+ },
+ "collision_pipeline": {
+  "deterministic": true,
+  "shape_gap": 0.01
+ },
+ "step_loop": "per step k = 1..steps: pipeline.collide(state_{k-1}); state_{k-1}.clear_forces(); solver.step(state_{k-1}, state_k, control, contacts, dt); then events with after_step == k",
+ "control": "model.control() (constant: joint_target_q / joint_target_qd / gains from the model; joint_f = 0)",
+ "events": [],
+ "counts": {
+  "world_count": 1,
+  "body_count": 4,
+  "joint_count": 4,
+  "joint_coord_count": 4,
+  "joint_dof_count": 4,
+  "articulation_count": 1,
+  "shape_count": 4
+ },
+ "body_world": [
+  -1,
+  -1,
+  -1,
+  -1
+ ],
+ "joint_world": [
+  -1,
+  -1,
+  -1,
+  -1
+ ],
+ "joint_type": [
+  1,
+  1,
+  1,
+  1
+ ],
+ "joint_q_start": [
+  0,
+  1,
+  2,
+  3,
+  4
+ ],
+ "joint_qd_start": [
+  0,
+  1,
+  2,
+  3,
+  4
+ ],
+ "body_label": [
+  "link0",
+  "link1",
+  "link2",
+  "link3"
+ ],
+ "joint_label": [
+  "joint0",
+  "joint1",
+  "joint2",
+  "joint3"
+ ],
+ "trajectory": {
+  "file": "trajectory.bin",
+  "byte_order": "little",
+  "sha256": "0c80beb0ff0c5ff67c70a9df766e9b5c1f4bd3cd05b5c2dcded0ff045422bbbd",
+  "arrays": [
+   {
+    "name": "joint_q",
+    "dtype": "float32",
+    "shape": [
+     241,
+     4
+    ],
+    "offset": 0,
+    "nbytes": 3856
+   },
+   {
+    "name": "joint_qd",
+    "dtype": "float32",
+    "shape": [
+     241,
+     4
+    ],
+    "offset": 3856,
+    "nbytes": 3856
+   },
+   {
+    "name": "body_q",
+    "dtype": "float32",
+    "shape": [
+     241,
+     4,
+     7
+    ],
+    "offset": 7712,
+    "nbytes": 26992
+   },
+   {
+    "name": "body_qd",
+    "dtype": "float32",
+    "shape": [
+     241,
+     4,
+     6
+    ],
+    "offset": 34704,
+    "nbytes": 23136
+   },
+   {
+    "name": "contact_count",
+    "dtype": "int32",
+    "shape": [
+     241
+    ],
+    "offset": 57840,
+    "nbytes": 964
+   },
+   {
+    "name": "contact_shape0",
+    "dtype": "int32",
+    "shape": [
+     241,
+     1
+    ],
+    "offset": 58816,
+    "nbytes": 964
+   },
+   {
+    "name": "contact_shape1",
+    "dtype": "int32",
+    "shape": [
+     241,
+     1
+    ],
+    "offset": 59792,
+    "nbytes": 964
+   },
+   {
+    "name": "contact_point0",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1,
+     3
+    ],
+    "offset": 60768,
+    "nbytes": 2892
+   },
+   {
+    "name": "contact_point1",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1,
+     3
+    ],
+    "offset": 63664,
+    "nbytes": 2892
+   },
+   {
+    "name": "contact_offset0",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1,
+     3
+    ],
+    "offset": 66560,
+    "nbytes": 2892
+   },
+   {
+    "name": "contact_offset1",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1,
+     3
+    ],
+    "offset": 69456,
+    "nbytes": 2892
+   },
+   {
+    "name": "contact_normal",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1,
+     3
+    ],
+    "offset": 72352,
+    "nbytes": 2892
+   },
+   {
+    "name": "contact_margin0",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1
+    ],
+    "offset": 75248,
+    "nbytes": 964
+   },
+   {
+    "name": "contact_margin1",
+    "dtype": "float32",
+    "shape": [
+     241,
+     1
+    ],
+    "offset": 76224,
+    "nbytes": 964
+   }
+  ]
+ },
+ "self_checks": {}
+}
