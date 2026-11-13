@@ -29,6 +29,7 @@ final class FPGSLinkedFlow {
         for j in 0..<model.jointCount { owner[Int(model.jointChild[j])] = Int(model.jointArticulation[j]) }
         let closureOwners = Set((model.closureBodyA + model.closureBodyB).filter { $0 >= 0 }.map { owner[Int($0)] })
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 }
+        if model.kineticFlowsDisabled { return Array(repeating: false, count: model.articulationCount) }
         return (0..<model.articulationCount).map { art in
             guard !hasClosureRotors, !closureOwners.contains(art), !isolated[art], model.articulationDofCount[art] > 1 else {
                 return false

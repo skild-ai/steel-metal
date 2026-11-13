@@ -102,7 +102,24 @@ public final class FPGSMetalSolver {
     }
     /// GPU execution schedule. This changes parallel row ordering only; it
     /// adds no iterations, stabilization, CPU graph work or physics tuning.
+    /// With the immediate response, `.colored` is the historical colored
+    /// schedule of dense rows (not a Newton combination); with propagation it
+    /// is Newton's colored propagation sweep.
     public var solveMode: FPGSGPUSolveMode
+    /// Newton `articulated_contact_response`, fixed at construction.
+    public let articulatedContactResponse: FPGSArticulatedContactResponse
+    /// The Newton combination this solver runs, or nil for the historical
+    /// colored schedule of dense rows.
+    public var configuration: FPGSSolverConfiguration? {
+        try? FPGSSolverConfiguration(solveMode: solveMode,
+                                     articulatedContactResponse: articulatedContactResponse)
+    }
+    var propagation: FPGSMetalPropagation?
+    /// Patch-wrench rows are a steel-metal extension of the immediate
+    /// response; propagation rows are Newton's point rows.
+    var usesPatchWrenches: Bool {
+        options.patchWrenchContacts && articulatedContactResponse == .immediate
+    }
     /// Specialized row block storage: 8, 16, 32 or 64 floats per endpoint.
     public let rowBlockDofs: Int
     /// Positive for private one-lane worlds; zero for the cooperative solve.
@@ -232,6 +249,11 @@ public final class FPGSMetalSolver {
         var positionPhase: UInt32 = 0 // 0: initial, 1: warm applied, 2: correction
         var residualTolerance: Float = 0
         var sweepIndex: UInt32 = 0
+        var propagation: UInt32 = 0
+        var massLoad: Float = 1e-5
+        var impactTargets: UInt32 = 1
+        var limitGap: Float = .infinity
+        var limitSpeedScale: Float = 0
     }
 
     struct XFormGPU { var p: SIMD4<Float>; var q: SIMD4<Float> }
@@ -323,9 +345,9 @@ public final class FPGSMetalSolver {
     var externalFeatureSlots: [FPGSContactFeatureSlots] = []
     // Reserve surviving slots before recycling any departed pair. Work is
     // proportional to active pairs, independent of the configured capacity.
-    private(set) var externalActiveIdentities: [Int32] = []
-    private var externalReservedIdentities: [Bool] = []
-    private var lastRunUsedExternalContacts: Bool?
+    var externalActiveIdentities: [Int32] = []
+    var externalReservedIdentities: [Bool] = []
+    var lastRunUsedExternalContacts: Bool?
     /// Nonempty parallel waves in the last prepared external stream.
     /// The exact serial overflow bucket is dispatched separately.
     private(set) var externalColoredWaveCount = 0
@@ -353,11 +375,30 @@ public final class FPGSMetalSolver {
     var externalPreparationSeconds: Double = 0
     private var coloredScratchAllocated = false
 
+    /// Newton-named configuration: `FPGSSolverConfiguration` enforces
+    /// Newton's rule that `colored` requires `propagation`.
+    public convenience init(model: FPGSModel, options: FPGSOptions = FPGSOptions(),
+                            configuration: FPGSSolverConfiguration,
+                            capacity: FPGSCapacity = FPGSCapacity(),
+                            device: MTLDevice? = nil,
+                            contactStorage: FPGSContactStorage = .compatible) throws {
+        try self.init(model: model, options: options, capacity: capacity, device: device,
+                      solveMode: configuration.solveMode, contactStorage: contactStorage,
+                      articulatedContactResponse: configuration.articulatedContactResponse)
+    }
+
     public init(model: FPGSModel, options: FPGSOptions = FPGSOptions(),
                 capacity: FPGSCapacity = FPGSCapacity(),
                 device: MTLDevice? = nil,
                 solveMode: FPGSGPUSolveMode = .serial,
-                contactStorage: FPGSContactStorage = .compatible) throws {
+                contactStorage: FPGSContactStorage = .compatible,
+                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
+        let model = model.integrated(by: options.integrator)
+        if articulatedContactResponse == .propagation,
+           let reason = model.propagationUnsupportedReason() {
+            throw FPGSConfigurationError.unsupported(reason)
+        }
+        self.articulatedContactResponse = articulatedContactResponse
         if let count = model.articulationDofCount.first(where: {
             $0 > Int32(Self.maxDofs)
         }) {
@@ -434,7 +475,8 @@ public final class FPGSMetalSolver {
             0)
         let worldDofs = model.dofCount / max(model.worldCount, 1)
         let colored = solveMode == .colored && model.bodyCount > model.worldCount
-        guard colored || worldDofs <= worldDofLimit else {
+        guard colored || articulatedContactResponse == .propagation
+                || worldDofs <= worldDofLimit else {
             throw FPGSMetalModelError.worldDofs(
                 count: worldDofs, limit: worldDofLimit)
         }
@@ -458,7 +500,8 @@ public final class FPGSMetalSolver {
                 hasKinematicRotation: !model.kinematicRotations.isEmpty,
                 hasFreeRotationFlow: model.freeRotationFlows.contains(true),
                 hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true), hasContactTree: useContactTrees, cooperativeDynamics: cooperative,
-                hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 })
+                hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
+                hasPropagation: articulatedContactResponse == .propagation)
         }
         let library = try dynamicsLibrary(cooperative: false)
         // Parallel columns repay synchronization for wide articulated latency
@@ -904,6 +947,29 @@ public final class FPGSMetalSolver {
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
         if linkedEligibility.contains(true) { linkedFlow = try FPGSLinkedFlow(self) }
+        if articulatedContactResponse == .propagation {
+            // Body ids of every contact row, as the colored schedule records them.
+            let rows = model.worldCount * capacity.maxRowsPerWorld
+            guard let jacobians = dev.makeBuffer(length: max(rows * rowStride * 4, 16),
+                                                 options: .storageModeShared) else {
+                throw FPGSMetalRunError.scratchAllocationFailed(
+                    name: "body row Jacobians", bytes: rows * rowStride * 4)
+            }
+            memset(jacobians.contents(), 0, jacobians.length)
+            bBodyRowJ = jacobians
+            propagation = try FPGSMetalPropagation(
+                library: library, device: dev, model: model, maxRows: maxRows,
+                rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: Int(acc))
+        }
+    }
+
+    private static func propagationSource(_ bundle: Bundle) throws -> String {
+        guard let url = bundle.url(forResource: "fpgs_propagation", withExtension: "metal",
+                                   subdirectory: "Shaders") else {
+            throw NSError(domain: "FPGS", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "missing fpgs_propagation.metal resource"])
+        }
+        return "\n" + (try String(contentsOf: url, encoding: .utf8))
     }
 
     /// Resolve shipped resources before SwiftPM's absolute build-directory
@@ -928,7 +994,8 @@ public final class FPGSMetalSolver {
                             hasLinkedFlow: Bool = false,
                             hasContactTree: Bool = false,
                             cooperativeDynamics: Bool = false,
-                            hasPassiveMaterial: Bool = false) throws -> MTLLibrary {
+                            hasPassiveMaterial: Bool = false,
+                            hasPropagation: Bool = false) throws -> MTLLibrary {
         let bundle = shaderResourceBundle
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -959,6 +1026,7 @@ public final class FPGSMetalSolver {
             + "#define FPGS_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define FPGS_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
             + (try String(contentsOf: url, encoding: .utf8))
+            + (hasPropagation ? try propagationSource(bundle) : "")
         let options = MTLCompileOptions()
         if #available(macOS 15.0, *) {
             options.mathMode = .fast
@@ -995,7 +1063,12 @@ public final class FPGSMetalSolver {
         p.closureSingularDiag = options.closureSingularDiag
         p.closureExtraIters = UInt32(
             budget.closureIterationsPerIteration)
-        p.patchWrench = options.patchWrenchContacts ? 1 : 0
+        p.patchWrench = usesPatchWrenches ? 1 : 0
+        p.propagation = articulatedContactResponse == .propagation ? 1 : 0
+        p.massLoad = max(options.massMatrixRelativeLoad, 0)
+        p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
+        p.limitGap = options.jointLimitActivationGap
+        p.limitSpeedScale = options.jointLimitActivationSpeedScale
         p.contactRegularization = options.sanitizedContactRegularization
         p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin
@@ -1753,6 +1826,7 @@ public final class FPGSMetalSolver {
     /// separate links still share the same generalized impulse response.
     private var usesColoredSchedule: Bool {
         solveMode == .colored
+            && articulatedContactResponse == .immediate
             && model.bodyCount > model.worldCount
     }
 
@@ -1766,6 +1840,15 @@ public final class FPGSMetalSolver {
     }
 
     func validateSolveSchedule() throws {
+        if articulatedContactResponse == .propagation {
+            // The propagation sweep keeps velocities in device memory, so the
+            // serial threadgroup budget does not apply.
+            guard options.sweepResidualTolerance == 0 else {
+                throw FPGSConfigurationError.unsupported(
+                    "sweepResidualTolerance is not supported with articulated contact response 'propagation'")
+            }
+            return
+        }
         guard usesColoredSchedule || supportsSerialSolve else {
             throw FPGSMetalModelError.worldDofs(
                 count: model.maxWorldDofs,
@@ -2086,7 +2169,8 @@ public final class FPGSMetalSolver {
         // relaxation is disabled. Only worlds with an actual event solve this
         // extra pass, including plastic contacts and joint stops. Models
         // without either unilateral family omit it.
-        let needsImpactPass = useExternalContacts || activePairCount > 0 || hasJointPositionLimits
+        let needsImpactPass = options.impactModel == .analyticTargets
+            && (useExternalContacts || activePairCount > 0 || hasJointPositionLimits)
         if pVel.velocityIterations == 0 && needsImpactPass {
             pVel.velocityIterations = 1
             pVel.velocityPass = 2
@@ -2356,6 +2440,7 @@ public final class FPGSMetalSolver {
                 MTLSize(width: model.closureBodyA.count, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
+        propagation?.encodePrepare(self, enc, bind: bindPositionParameters)
         if colored {
             enc.setComputePipelineState(fillZero)
             enc.setBuffer(bColorCounts, offset: 0, index: 0)
@@ -2546,6 +2631,11 @@ public final class FPGSMetalSolver {
         }
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer,
                       pipeline: MTLComputePipelineState, colored: Bool) {
+            if let propagation {
+                propagation.encodeSolve(self, enc, params: &pp, rhs: rhs,
+                                        colored: solveMode == .colored)
+                return
+            }
             func bindRows() {
                 enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
                 enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
@@ -2683,6 +2773,13 @@ public final class FPGSMetalSolver {
         }
         linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)
+        if !options.contactWarmStart {
+            enc.setComputePipelineState(fillZero)
+            enc.setBuffer(bWarmStore, offset: 0, index: 0)
+            var warmCount = UInt32(bWarmStore.length / 4)
+            enc.setBytes(&warmCount, length: 4, index: 1)
+            dispatch(enc, fillZero, threads: Int(warmCount))
+        }
         // Warm start: seed row impulses by contact identity and realize
         // them in the velocity state before the first sweep.
         enc.setComputePipelineState(warmSeed)

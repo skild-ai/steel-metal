@@ -30,39 +30,31 @@ final class GoldenReplayTests: XCTestCase {
         XCTAssertTrue(result.passed, "\(result)")
     }
 
-    func testBoxDropCPU() throws { try run("box_drop", .cpu, expectedFailure: Known.impactVelocity("step 48: 1.89 m/s")) }
-    func testBoxDropMetal() throws { try run("box_drop", .metal, expectedFailure: Known.impactVelocity("step 48: 1.89 m/s")) }
-    func testInclineStickCPU() throws { try run("incline_stick", .cpu, expectedFailure: Known.impactVelocity("step 4: 0.0098 m/s")) }
-    func testInclineStickMetal() throws { try run("incline_stick", .metal, expectedFailure: Known.impactVelocity("step 4: 0.0098 m/s")) }
+    func testBoxDropCPU() throws { try run("box_drop", .cpu, expectedFailure: Known.landing("step 49: body_pos 3.2e-6 m > 2e-6, body_lin_vel 7.4e-4 m/s")) }
+    func testBoxDropMetal() throws { try run("box_drop", .metal, expectedFailure: Known.landing("step 49: body_pos 3.2e-6 m > 2e-6, body_lin_vel 7.4e-4 m/s")) }
+    func testInclineStickCPU() throws { try run("incline_stick", .cpu) }
+    func testInclineStickMetal() throws { try run("incline_stick", .metal) }
     func testInclineSlipCPU() throws { try run("incline_slip", .cpu) }
     func testInclineSlipMetal() throws { try run("incline_slip", .metal) }
-    func testChainCPU() throws { try run("chain", .cpu, expectedFailure: Known.kineticDrift("joint_qd 1.5e-3 at step 2, 1.05 rad/s at step 240")) }
-    func testChainMetal() throws { try run("chain", .metal, expectedFailure: Known.kineticDrift("joint_qd 1.5e-3 at step 2, 1.04 rad/s at step 240")) }
-    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu, expectedFailure: Known.limitImpact) }
-    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal, expectedFailure: Known.limitImpact + " " + Known.metalLinkedFlow) }
-    func testFloatingBaseCPU() throws { try run("floating_base", .cpu, expectedFailure: Known.centroidalFlow) }
-    func testFloatingBaseMetal() throws { try run("floating_base", .metal, expectedFailure: Known.centroidalFlow) }
+    func testChainCPU() throws { try run("chain", .cpu) }
+    func testChainMetal() throws { try run("chain", .metal) }
+    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu) }
+    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal) }
+    func testFloatingBaseCPU() throws { try run("floating_base", .cpu, expectedFailure: Known.floatingBase("body_pos 5.1e-5 m > 5e-5 at step 33")) }
+    func testFloatingBaseMetal() throws { try run("floating_base", .metal, expectedFailure: Known.floatingBase("body_pos 5.1e-5 m > 5e-5 at step 33")) }
     func testMultiWorldCPU() throws { try run("multi_world", .cpu, expectedFailure: Known.multiWorld) }
     func testMultiWorldMetal() throws { try run("multi_world", .metal, expectedFailure: Known.multiWorld) }
-    func testResetWorldsCPU() throws { try run("reset_worlds", .cpu, expectedFailure: Known.resetWorlds) }
-    func testResetWorldsMetal() throws { try run("reset_worlds", .metal, expectedFailure: Known.resetWorlds) }
+    func testResetWorldsCPU() throws { try run("reset_worlds", .cpu) }
+    func testResetWorldsMetal() throws { try run("reset_worlds", .metal) }
 
     /// Newton's `articulated_contact_response="propagation"` with `solve_mode="colored"` (which
-    /// Newton's CPU path runs as the serial propagation sweep). This branch's FPGS has the immediate
-    /// response only, so the compiler rejects the scene; once FPGSOptions exposes the propagation
-    /// response and SceneCompiler.applyArticulatedContactResponse maps it, this test replays the
-    /// golden like the others (Metal stays in serial mode, matching Newton's CPU order).
-    func testFloatingBasePropagation() throws {
-        for backend in [Backend.cpu, .metal] {
-            do {
-                _ = try SceneCompiler.compile(Golden("floating_base_propagation").scene())
-            } catch let error as SceneCompileError where error.issue.location == "solver.articulated_contact_response" {
-                XCTExpectFailure("FPGS has no articulated_contact_response=\"propagation\" on this branch; the compiler rejects it (\(error.issue.detail))", strict: true)
-                XCTFail("floating_base_propagation [\(backend.rawValue)] not compiled: \(error)")
-                continue
-            }
-            try run("floating_base_propagation", backend)
-        }
+    /// Newton's CPU path runs as the serial propagation sweep): FPGS's propagation response, Metal in
+    /// serial mode (the serial propagation order, as on Newton's CPU).
+    func testFloatingBasePropagationCPU() throws {
+        try run("floating_base_propagation", .cpu, expectedFailure: Known.floatingBase("body_rot 2.05e-4 > 2e-4 at step 25"))
+    }
+    func testFloatingBasePropagationMetal() throws {
+        try run("floating_base_propagation", .metal, expectedFailure: Known.floatingBase("body_rot 2.05e-4 > 2e-4 at step 25"))
     }
 }
 
@@ -86,24 +78,23 @@ final class GoldenOneStepTests: XCTestCase {
         XCTAssertTrue(result.passed, "\(result)")
     }
 
-    func testChainCPU() throws { try run("chain", .cpu, expectedFailure: Known.kineticDrift("one step from rest: joint_qd 2.2e-5..1.3e-4, up to 0.08 rad/s from fast states")) }
-    func testChainMetal() throws { try run("chain", .metal, expectedFailure: Known.kineticDrift("one step from rest: joint_qd 2.2e-5..1.3e-4, up to 0.08 rad/s from fast states")) }
-    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu, expectedFailure: Known.limitImpact) }
-    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal, expectedFailure: Known.limitImpact + " " + Known.metalLinkedFlow) }
+    func testChainCPU() throws { try run("chain", .cpu, expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)")) }
+    func testChainMetal() throws { try run("chain", .metal, expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)")) }
+    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu, expectedFailure: Known.oneStep("chain_limits_drive: joint_qd 5.9e-5 > 1e-5 at step 1 (two violated limits, implicit drives)")) }
+    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal, expectedFailure: Known.oneStep("chain_limits_drive: joint_qd 3.7e-5 > 1e-5 at step 1 (two violated limits, implicit drives)")) }
 }
 
 /// Diagnosed solver differences (Documentation/Conformance.md, "Diagnosed differences"). Each
 /// replay that fails because of one carries the reason as its XCTExpectFailure message.
 enum Known {
-    static func impactVelocity(_ size: String) -> String {
-        "D1 impact model: FPGS solves a landing contact with analytic impact targets (FPGSImpact.swift fpgsImpactTargets, fpgs.metal fpgs_impact_targets) and reports the terminal velocity (about 0) at the landing step; Steel's speculative contact row leaves the closing velocity -phi/dt for that step and stops the body one step later (\(size); positions agree to a few 1e-6 m)."
+    static func landing(_ size: String) -> String {
+        "Landing step under FPGSOptions.newtonSteel (D1, D2, D4 closed): the first contact step differs slightly (\(size)); free fall and the resting phase match. Not yet isolated; candidates are D6 (point rows with FPGS's static anchors vs Steel's persistent friction patches) and Steel's contact reduction."
     }
-    static func kineticDrift(_ size: String) -> String {
-        "D2 kinetic drift: FPGS integrates passive scalar chains with a nonlinear kinetic drift (CPU FPGSScalarDrift.swift, Metal FPGSLinkedFlow) instead of Steel's semi-implicit Euler; D4 diagonal loading: FPGS factors the mass matrix with a relative 1e-5 diagonal load (FPGSCPUSolver.choleskyInPlace, fpgs.metal:740), 2e-4 relative error per step on this chain (\(size))."
+    static func floatingBase(_ size: String) -> String {
+        "Floating base under FPGSOptions.newtonSteel (D1, D2, D4 closed): \(size), growing in flight before the landing; free-root integration is not yet Newton's (D5, angular damping inside the solve vs after integration, is the main suspect), then the landing contacts as in box_drop."
     }
-    static let limitImpact = "D1 impact model on joint limits: FPGS emits every finite limit row and applies impact targets to it; Steel emits a speculative limit row inside its speed-aware activation gap. At step 2 joint 1 reaches q 0.348 at 11.5 rad/s: Steel stops at the limit (q 0.35, qd 0.46), FPGS CPU rebounds (q 0.32, qd -14.8); body_pos 4.2e-3 m at step 2."
-    static let metalLinkedFlow = "D3 Metal/CPU split: Metal's linked kinetic flow also covers driven and limited chains (FPGSLinkedFlow.eligibility) while the CPU oracle keeps semi-implicit Euler for them (scalarKineticArticulations); Metal differs from CPU and Newton already at step 1 (joint_qd 22 rad/s)."
-    static let centroidalFlow = "D2 centroidal flow: FPGS integrates a floating base's translation by centroidal momentum (FPGSCentroidalTranslation.swift), x += v dt + g dt^2/2 in flight, where Steel's semi-implicit Euler gives x += v' dt: body_pos 8.5e-5 m (= g dt^2 / 2) at step 1, growing linearly in flight; D1 impacts at the landing make it 1.4e-2 m by step 86."
-    static let multiWorld = "D2 kinetic drift in the chains (joint_q 2.6e-4 at step 10; within tolerance with the drift disabled) and D1 impact model in the boxes (each world's box leaves tolerance at its landing step 41, 50, 60, 69; 3 cm after the tilted boxes tumble)."
-    static let resetWorlds = "D2 kinetic drift in the chains (joint_qd 1.3e-2 at step 8); with the drift disabled only D4 diagonal loading remains (joint_q 1.02e-4 > 1e-4 at step 99). The boxes resting on the slab stay within tolerance (1.6e-6 m, 2.7e-4 m/s)."
+    static func oneStep(_ size: String) -> String {
+        "One-step residual under FPGSOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
+    }
+    static let multiWorld = "Under FPGSOptions.newtonSteel the chains match (D2, D4 closed); each world's box leaves tolerance at its landing step (body_pos 2.6e-4 m at step 41) as in box_drop, and the tilted boxes then tumble differently."
 }
