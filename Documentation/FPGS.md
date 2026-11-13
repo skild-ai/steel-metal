@@ -241,8 +241,12 @@ work. The CPU reference has separate integration limits.
 
 ## Validation and local development
 
-Run `make test-fpgs` for the standard release regression suite, and
-`make test-fpgs-heavy` for opt-in long-horizon tests. The separate
+In this repository, run `swift test -c release --filter SteelMetalTests` for the
+standard release regression suite, and the same command with `FPGS_HEAVY=1` for
+opt-in long-horizon tests (see the README). The `make` targets, the `Tools/`
+scripts, the `Development` test target and the AVBD comparisons named in this
+section stay in `avbd-metal`; tests that need demo scenes or AVBD contact
+producers are set aside in `Tests/Quarantine` (see its README). The separate
 `make test-fpgs-scenes` gate retains difficult scene counterexamples,
 including known closed-loop failures. Panda manipulation qualification lives
 in `Development/Tests/AVBDTests/FPGSManipulationTests.swift`. Floating-tree

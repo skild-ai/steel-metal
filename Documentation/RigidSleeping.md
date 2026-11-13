@@ -1,5 +1,10 @@
 # Opt-in sleeping for interactive rigid scenes
 
+> Note for steel-metal: the API below (`RigidSleepSettings`, `configureRigidSleeping`,
+> `wakeRigidBodies`, `rigidIslandStatistics`) belongs to the AVBD `GPUSolver` in `avbd-metal`
+> and is not part of this repository. The FPGS solver's own articulation sleeping lives in
+> `Sources/SteelMetal/FPGSSleep.swift` (for example `wake(bodies:holdSteps:)`).
+
 ```swift
 var sleep = RigidSleepSettings()
 sleep.quietTime = 0.8
