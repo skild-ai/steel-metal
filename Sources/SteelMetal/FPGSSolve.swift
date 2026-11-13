@@ -935,6 +935,7 @@ extension FPGSCPUSolver {
         let offset = slot * blockDofs
         rows.blockStart[row][slot] = Int32(artBase)
         rows.blockWidth[row][slot] = Int32(width)
+        recordSlotBody(&rows, row: row, slot: slot, body: body)
         while joint >= 0 {
             let ds = Int(model.jointQdStart[joint])
             let de = Int(model.jointQdStart[joint + 1])
@@ -962,6 +963,7 @@ extension FPGSCPUSolver {
         let offset = slot * blockDofs
         rows.blockStart[row][slot] = Int32(artBase)
         rows.blockWidth[row][slot] = Int32(width)
+        recordSlotBody(&rows, row: row, slot: slot, body: body)
         while joint >= 0 {
             let ds = Int(model.jointQdStart[joint])
             let de = Int(model.jointQdStart[joint + 1])
@@ -972,6 +974,13 @@ extension FPGSCPUSolver {
             joint = Int(model.jointAncestor[joint])
         }
         return art
+    }
+
+    /// Remember which body a response block belongs to. Two bodies merged
+    /// into one block (a same-articulation pair) are marked -3.
+    func recordSlotBody(_ rows: inout Rows, row: Int, slot: Int, body: Int) {
+        let current = rows.slotBody[row][slot]
+        rows.slotBody[row][slot] = current == -1 || current == Int32(body) ? Int32(body) : -3
     }
 
     func jointOfBody(_ body: Int) -> Int {
@@ -1643,7 +1652,7 @@ extension FPGSCPUSolver {
                 gEnd += 1
             }
             let group = contacts[gIdx..<gEnd]
-            var coplanar = options.patchWrenchContacts && group.count >= 2
+            var coplanar = usesPatchWrenches && group.count >= 2
             var affine: (center: F3, gap: Float, gradient: F3)?
             if coplanar {
                 let nRef = group.first!.normal
@@ -1767,6 +1776,8 @@ extension FPGSCPUSolver {
         rows[world].contactFlags[i] = 0
         rows[world].blockStart[i] = SIMD2(-1, -1)
         rows[world].blockWidth[i] = SIMD2(0, 0)
+        rows[world].slotBody[i] = SIMD2(-1, -1)
+        rows[world].isPropagation[i] = false
         let base = i * rowStride
         for k in base..<(base + rowStride) { rows[world].J[k] = 0 }
         fill(&rows[world], i)
@@ -1814,6 +1825,7 @@ extension FPGSCPUSolver {
             }
 
         }
+        preparePropagationResponses()
         prepareClosureFactors()
     }
 
@@ -2074,11 +2086,34 @@ extension FPGSCPUSolver {
         }
         // vOut is a class property: every `vOut[i] +=` would re-check the
         // array's uniqueness. Bind it once for the whole sweep.
+        let propagationWorld = articulatedContactResponse == .propagation
+            && (0..<m).contains { r.isPropagation[$0] }
+        // While true, propagation rows read and update their bodies' private
+        // velocity copies through the split response; dense rows always use
+        // the generalized velocity.
+        var propagating = false
+        propagationVelocity.withUnsafeMutableBufferPointer { privateBuffer in
         vOut.withUnsafeMutableBufferPointer { vBuf in
         let v = vBuf.baseAddress!
+        let pv = privateBuffer.baseAddress
+
+        @inline(__always)
+        func usesPrivate(_ i: Int) -> Bool { propagating && r.isPropagation[i] }
+        @inline(__always)
+        func diagOf(_ i: Int) -> Float { usesPrivate(i) ? r.diagSplit[i] : r.diag[i] }
 
         func applyRow(_ i: Int, delta: Float) {
             guard delta != 0 else { return }
+            if usesPrivate(i), let pv {
+                for slot in 0..<2 {
+                    let width = Int(r.blockWidth[i][slot])
+                    guard width > 0 else { continue }
+                    let copy = pv + Int(r.slotBody[i][slot]) * blockDofs
+                    let rb = i * rowStride + slot * blockDofs
+                    for k in 0..<width { copy[k] += r.Ysplit[rb + k] * delta }
+                }
+                return
+            }
             for slot in 0..<2 {
                 let width = Int(r.blockWidth[i][slot])
                 guard width > 0 else { continue }
@@ -2089,6 +2124,16 @@ extension FPGSCPUSolver {
         }
         func jv(_ i: Int) -> Float {
             var s: Float = 0
+            if usesPrivate(i), let pv {
+                for slot in 0..<2 {
+                    let width = Int(r.blockWidth[i][slot])
+                    guard width > 0 else { continue }
+                    let copy = pv + Int(r.slotBody[i][slot]) * blockDofs
+                    let rb = i * rowStride + slot * blockDofs
+                    for k in 0..<width { s += r.J[rb + k] * copy[k] }
+                }
+                return s
+            }
             for slot in 0..<2 {
                 let width = Int(r.blockWidth[i][slot])
                 guard width > 0 else { continue }
@@ -2099,6 +2144,7 @@ extension FPGSCPUSolver {
             return s
         }
         func coupling(test: Int, response: Int) -> Float {
+            let responseY = usesPrivate(response) ? r.Ysplit : r.Y
             var value: Float = 0
             for testSlot in 0..<2 {
                 let testWidth = Int(r.blockWidth[test][testSlot])
@@ -2115,7 +2161,7 @@ extension FPGSCPUSolver {
                         + responseSlot * blockDofs
                     for k in 0..<min(testWidth, responseWidth) {
                         value += r.J[testBase + k]
-                            * r.Y[responseBase + k]
+                            * responseY[responseBase + k]
                     }
                 }
             }
@@ -2140,8 +2186,8 @@ extension FPGSCPUSolver {
             guard first == parent + 1,
                   r.parent[first + 1] == parent,
                   identity >= 0,
-                  r.diag[first] > 0,
-                  r.diag[first + 1] > 0 else { return false }
+                  diagOf(first) > 0,
+                  diagOf(first + 1) > 0 else { return false }
 
             let dynamicMu = max(r.mu[first], 0)
             let staticMu = max(r.restitution[first], dynamicMu)
@@ -2152,8 +2198,8 @@ extension FPGSCPUSolver {
             let isPatch = identity % FPGSWarmLayout.rowsPerPair >= FPGSWarmLayout.pointRowsPerPair
             let alreadySlipped = (isPatch && patchFrictionAnchors[anchorIndex].slipped)
                 || r.contactFlags[first+1] & Self.contactStartedSliding != 0
-            let k00 = r.diag[first]
-            let k11 = r.diag[first + 1]
+            let k00 = diagOf(first)
+            let k11 = diagOf(first + 1)
             // Symmetric response: use the same orientation as Metal's
             // prepared sibling-J/current-Y cross term.
             let k01 = coupling(test: first + 1, response: first)
@@ -2397,161 +2443,203 @@ extension FPGSCPUSolver {
         // Outer sweeps retain the public budget. A tangent pair has a bounded
         // local disk solve; no additional global stabilization/polish follows
         // the full-row and explicitly budgeted closure sweeps.
-        for _ in 0..<iterations {
-            var i = 0
-            while i < m {
-                if solvedRows.contains(i) { i += 1;continue }
-                // Freeze position-pass actuator impulses during relaxation,
-                // preserving their explicit force budget.
-                if unbiased, r.type[i] == .drive { i += 1; continue }
-                if i == r.limitEnd, r.closureEnd > r.limitEnd {
-                    // Contacts solved after a closure can immediately undo
-                    // its endpoint velocity. Defer the one normal closure
-                    // block solve to the end of this full iteration, so the
-                    // final iterate honors hard topology without adding a
-                    // hidden sweep.
-                    i = r.closureEnd
-                    continue
-                }
-                if r.type[i] == .patchMoment || r.type[i] == .patchTipping {
-                    let parent = r.parent[i]
-                    let moment = parent + (options.frictionEnabled ? 3 : 1)
-                    if i == moment {
-                        // Friction applies a tipping torque. Complete the
-                        // coupled support solve after that torque is present.
-                        normalBlock(parent)
-                        if options.frictionEnabled {
-                            patchFrictionBlock(parent,repairOnly:true)
-                            i += 3
-                        } else { i += 2 }
-                        continue
+        /// Solve the row (or coupled row block) starting at `i`; returns the
+        /// next row to visit. One copy of the row law serves every schedule.
+        func solveRow(_ i: Int) -> Int {
+            // Freeze position-pass actuator impulses during relaxation,
+            // preserving their explicit force budget.
+            if unbiased, r.type[i] == .drive { return i + 1 }
+            if r.type[i] == .patchMoment || r.type[i] == .patchTipping {
+                let parent = r.parent[i]
+                let moment = parent + (options.frictionEnabled ? 3 : 1)
+                if i == moment {
+                    // Friction applies a tipping torque. Complete the
+                    // coupled support solve after that torque is present.
+                    normalBlock(parent)
+                    if options.frictionEnabled {
+                        patchFrictionBlock(parent,repairOnly:true)
+                        return i + 3
                     }
+                    return i + 2
                 }
-                if r.type[i] == .friction, i == r.parent[i]+1 {
-                    let parent = r.parent[i]
-                    if parent+5 < m, r.parent[parent+5] == parent,
-                       r.type[parent+3] == .patchMoment || r.type[parent+3] == .patchTipping {
-                        patchFrictionBlock(parent)
-                        i += 2
-                        continue
-                    }
-                }
-                if tangentBlock(i) {
-                    i += 2
-                    continue
-                }
-                let diag = r.diag[i]
-                if diag <= singularDiag {
-                    i += 1
-                    continue
-                }
-                var residual = jv(i) + rhsArr[i]
-                var solveDiag = diag
-                switch r.type[i] {
-                case .bilateral, .drive, .rotor:
-                    residual += r.mu[i] * r.lambda[i]
-                case .contact:
-                    // Zero-centered diagonal regularization biases the load
-                    // distribution and changes the converged normal law.
-                    // It does not establish uniqueness for frictional networks.
-                    // Metal matches this equation.
-                    // Position pass only: the relax pass must stay hard or
-                    // high velocity-iteration counts bleed normal impulses
-                    // and stacks collapse.
-                    let g = contactRegularization
-                    if g > 0, !unbiased,
-                       r.contactFlags[i] & Self.contactHardTarget == 0 {
-                        let rawDiag = max(diag - options.cfm, 0)
-                        let alpha = g * rawDiag
-                        residual += alpha * r.lambda[i]
-                        solveDiag = diag + alpha
-                    }
-                default:
-                    break
-                }
-                let delta = -residual / solveDiag
-                let old = r.lambda[i]
-                var new = old + options.omega * delta
-                var deltaImpulse: Float
-
-                switch r.type[i] {
-                case .drive:
-                    let cap = r.restitution[i]
-                    new = min(max(new, -cap), cap)
-                    deltaImpulse = new - old
-                case .bilateral, .rotor:
-                    // All built bilateral rows are consumed by the block
-                    // path above. Retain a scalar fallback for corrupted or
-                    // future row layouts instead of silently skipping one.
-                    deltaImpulse = new - old
-                case .patchMoment, .patchTipping:
-                    // Tipping was consumed above; only spin reaches here.
-                    let radius = abs(r.mu[i] * r.lambda[r.parent[i]])
-                    new = min(max(new, -radius), radius)
-                    deltaImpulse = new - old
-                case .contact, .jointLimit, .velocityLimit:
-                    // Keep the accumulated impulse: another coupled row can
-                    // make this bound inactive, requiring its impulse to release.
-                    new = max(new, 0)
-                    deltaImpulse = new - old
-                case .friction:
-                    let parent = r.parent[i]
-                    let identity = rowIdentity[w][parent]
-                    let anchorIndex = identity >= 0
-                        && identity % FPGSWarmLayout.rowsPerPair
-                            >= FPGSWarmLayout.pointRowsPerPair
-                        ? identity / FPGSWarmLayout.rowsPerPair : -1
-                    let alreadySlipped = (anchorIndex >= 0
-                        && patchFrictionAnchors[anchorIndex].slipped)
-                        || r.contactFlags[parent+2] & Self.contactStartedSliding != 0
-                    let normalImpulse = max(r.lambda[parent], 0)
-                    let dynamicRadius = max(r.mu[i] * normalImpulse, 0)
-                    let staticRadius = max(r.restitution[i] * normalImpulse,
-                                           dynamicRadius)
-                    if staticRadius <= 0 {
-                        new = 0
-                        deltaImpulse = new - old
-                    } else {
-                        let sib = i == parent + 1 ? parent + 2 : parent + 1
-                        // Do not classify the anchor's positional recovery
-                        // as physical slip. Remove its target-velocity term
-                        // when testing whether actual motion/load needs more
-                        // impulse than the static cone can provide.
-                        let withoutAnchor = old + options.omega
-                            * (delta + (rhsArr[i] + r.targetVelocity[i]) / diag)
-                        let loadMagnitude = (withoutAnchor * withoutAnchor
-                            + r.lambda[sib] * r.lambda[sib]).squareRoot()
-                        let sliding = alreadySlipped
-                            || loadMagnitude > staticRadius
-                        if sliding { new = withoutAnchor }
-                        r.lambda[i] = new
-                        let mag = (new * new
-                            + r.lambda[sib] * r.lambda[sib]).squareRoot()
-                        let radius = sliding ? dynamicRadius : staticRadius
-                        if mag > radius {
-                            let scale = radius / mag
-                            new *= scale
-                            let sibOld = r.lambda[sib]
-                            let sibNew = sibOld * scale
-                            r.lambda[sib] = sibNew
-                            applyRow(sib, delta: sibNew - sibOld)
-                        }
-                        if sliding {
-                            if anchorIndex >= 0 {
-                                patchFrictionAnchors[anchorIndex].slipped = true
-                            }
-                        }
-                        deltaImpulse = new - old
-                    }
-                }
-                r.lambda[i] = new
-                applyRow(i, delta: deltaImpulse)
-                i += 1
             }
-            closureBlockSweep()
-            for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
+            if r.type[i] == .friction, i == r.parent[i]+1 {
+                let parent = r.parent[i]
+                if parent+5 < m, r.parent[parent+5] == parent,
+                   r.type[parent+3] == .patchMoment || r.type[parent+3] == .patchTipping {
+                    patchFrictionBlock(parent)
+                    return i + 2
+                }
+            }
+            if tangentBlock(i) {
+                return i + 2
+            }
+            let diag = diagOf(i)
+            if diag <= singularDiag {
+                return i + 1
+            }
+            var residual = jv(i) + rhsArr[i]
+            var solveDiag = diag
+            switch r.type[i] {
+            case .bilateral, .drive, .rotor:
+                residual += r.mu[i] * r.lambda[i]
+            case .contact:
+                // Zero-centered diagonal regularization biases the load
+                // distribution and changes the converged normal law.
+                // It does not establish uniqueness for frictional networks.
+                // Metal matches this equation.
+                // Position pass only: the relax pass must stay hard or
+                // high velocity-iteration counts bleed normal impulses
+                // and stacks collapse.
+                let g = contactRegularization
+                if g > 0, !unbiased,
+                   r.contactFlags[i] & Self.contactHardTarget == 0 {
+                    let rawDiag = max(diag - options.cfm, 0)
+                    let alpha = g * rawDiag
+                    residual += alpha * r.lambda[i]
+                    solveDiag = diag + alpha
+                }
+            default:
+                break
+            }
+            let delta = -residual / solveDiag
+            let old = r.lambda[i]
+            var new = old + options.omega * delta
+            var deltaImpulse: Float
+
+            switch r.type[i] {
+            case .drive:
+                let cap = r.restitution[i]
+                new = min(max(new, -cap), cap)
+                deltaImpulse = new - old
+            case .bilateral, .rotor:
+                // All built bilateral rows are consumed by the block
+                // path above. Retain a scalar fallback for corrupted or
+                // future row layouts instead of silently skipping one.
+                deltaImpulse = new - old
+            case .patchMoment, .patchTipping:
+                // Tipping was consumed above; only spin reaches here.
+                let radius = abs(r.mu[i] * r.lambda[r.parent[i]])
+                new = min(max(new, -radius), radius)
+                deltaImpulse = new - old
+            case .contact, .jointLimit, .velocityLimit:
+                // Keep the accumulated impulse: another coupled row can
+                // make this bound inactive, requiring its impulse to release.
+                new = max(new, 0)
+                deltaImpulse = new - old
+            case .friction:
+                let parent = r.parent[i]
+                let identity = rowIdentity[w][parent]
+                let anchorIndex = identity >= 0
+                    && identity % FPGSWarmLayout.rowsPerPair
+                        >= FPGSWarmLayout.pointRowsPerPair
+                    ? identity / FPGSWarmLayout.rowsPerPair : -1
+                let alreadySlipped = (anchorIndex >= 0
+                    && patchFrictionAnchors[anchorIndex].slipped)
+                    || r.contactFlags[parent+2] & Self.contactStartedSliding != 0
+                let normalImpulse = max(r.lambda[parent], 0)
+                let dynamicRadius = max(r.mu[i] * normalImpulse, 0)
+                let staticRadius = max(r.restitution[i] * normalImpulse,
+                                       dynamicRadius)
+                if staticRadius <= 0 {
+                    new = 0
+                    deltaImpulse = new - old
+                } else {
+                    let sib = i == parent + 1 ? parent + 2 : parent + 1
+                    // Do not classify the anchor's positional recovery
+                    // as physical slip. Remove its target-velocity term
+                    // when testing whether actual motion/load needs more
+                    // impulse than the static cone can provide.
+                    let withoutAnchor = old + options.omega
+                        * (delta + (rhsArr[i] + r.targetVelocity[i]) / diag)
+                    let loadMagnitude = (withoutAnchor * withoutAnchor
+                        + r.lambda[sib] * r.lambda[sib]).squareRoot()
+                    let sliding = alreadySlipped
+                        || loadMagnitude > staticRadius
+                    if sliding { new = withoutAnchor }
+                    r.lambda[i] = new
+                    let mag = (new * new
+                        + r.lambda[sib] * r.lambda[sib]).squareRoot()
+                    let radius = sliding ? dynamicRadius : staticRadius
+                    if mag > radius {
+                        let scale = radius / mag
+                        new *= scale
+                        let sibOld = r.lambda[sib]
+                        let sibNew = sibOld * scale
+                        r.lambda[sib] = sibNew
+                        applyRow(sib, delta: sibNew - sibOld)
+                    }
+                    if sliding {
+                        if anchorIndex >= 0 {
+                            patchFrictionAnchors[anchorIndex].slipped = true
+                        }
+                    }
+                    deltaImpulse = new - old
+                }
+            }
+            r.lambda[i] = new
+            applyRow(i, delta: deltaImpulse)
+            return i + 1
+        }
+
+        if propagationWorld {
+            // Newton's propagation iteration: dense rows (limits, drives and
+            // same-articulation contacts), then the propagation rows against
+            // per-body velocity copies with the split response, then the
+            // exact response of this sweep's impulse change for every
+            // propagation row (the tree propagation), then velocity limits.
+            var startLambda = [Float](repeating: 0, count: m)
+            let bodies = propagationBodies[w]
+            for _ in 0..<iterations {
+                var i = 0
+                while i < m {
+                    if r.isPropagation[i] || r.type[i] == .velocityLimit { i += 1; continue }
+                    i = solveRow(i)
+                }
+                if let pv {
+                    for body in bodies {
+                        let art = Int(model.jointArticulation[jointOfBody(body)])
+                        let base = Int(model.articulationDofStart[art])
+                        let width = Int(model.articulationDofCount[art])
+                        let copy = pv + body * blockDofs
+                        for k in 0..<width { copy[k] = v[base + k] }
+                    }
+                }
+                for row in 0..<m where r.isPropagation[row] { startLambda[row] = r.lambda[row] }
+                propagating = true
+                i = 0
+                while i < m {
+                    if !r.isPropagation[i] { i += 1; continue }
+                    i = solveRow(i)
+                }
+                propagating = false
+                for row in 0..<m where r.isPropagation[row] {
+                    applyRow(row, delta: r.lambda[row] - startLambda[row])
+                }
+                for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
+            }
+        } else {
+            for _ in 0..<iterations {
+                var i = 0
+                while i < m {
+                    if solvedRows.contains(i) { i += 1;continue }
+                    if i == r.limitEnd, r.closureEnd > r.limitEnd {
+                        // Contacts solved after a closure can immediately undo
+                        // its endpoint velocity. Defer the one normal closure
+                        // block solve to the end of this full iteration, so the
+                        // final iterate honors hard topology without adding a
+                        // hidden sweep.
+                        i = r.closureEnd
+                        continue
+                    }
+                    i = solveRow(i)
+                }
+                closureBlockSweep()
+                for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
+            }
         }
         }   // vOut.withUnsafeMutableBufferPointer
+        }   // propagationVelocity.withUnsafeMutableBufferPointer
     }
 
     /// A position-recovery impulse is only a candidate terminal warm start.
