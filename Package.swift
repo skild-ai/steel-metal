@@ -9,6 +9,8 @@ let package = Package(
         .library(name: "SteelCore", targets: ["SteelCore"]),
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
+        // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
+        .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -18,6 +20,9 @@ let package = Package(
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
+        // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
+        .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
+        .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
     ],
     swiftLanguageVersions: [.v5]
 )

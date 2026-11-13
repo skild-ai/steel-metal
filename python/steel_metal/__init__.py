@@ -1,0 +1,22 @@
+"""steel_metal: the Steel (FeatherPGS) rigid-body solver on Metal, from Python.
+
+    import steel_metal as sm
+    sim = sm.Sim(sm.pendulum_chain(3), worlds=1024, dt=1/240, substeps=4)
+    q = sim.joint_q.mlx()        # zero-copy view, [1024, 3]
+    sim.step(joint_torque=tau)   # tau: mx.array [1024, 3], copied on the GPU
+
+See Documentation/PythonAPI.md.
+"""
+
+from ._native import lib as _lib
+from .errors import (CapacityError, InvalidArgumentError, MetalError, NonFiniteStateError, SimFailedError,
+                     SteelError, UnsupportedModelError)
+from .model import Link, Model, Pose, pendulum_chain
+from .sim import Buffer, Sim
+
+__version__ = _lib.steel_version_string().decode()
+
+__all__ = [
+    "Buffer", "CapacityError", "InvalidArgumentError", "Link", "MetalError", "Model", "NonFiniteStateError",
+    "Pose", "Sim", "SimFailedError", "SteelError", "UnsupportedModelError", "pendulum_chain", "__version__",
+]
