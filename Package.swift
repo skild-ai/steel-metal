@@ -17,7 +17,7 @@ let package = Package(
         .target(name: "SteelSceneIO"),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
-        .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"]),
+        .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
     ],
     swiftLanguageVersions: [.v5]
 )

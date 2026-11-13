@@ -1,0 +1,177 @@
+import Foundation
+
+// Rendering-only content of a scene folder. steel-metal simulates and does not draw; this part of
+// the API exists so tools can read everything the format carries. Nothing in `SteelScene`'s
+// simulation accessors depends on it.
+
+/// The rendering-only keys of `scene.json`.
+public struct SceneRenderDocument: Decodable, Sendable {
+    /// Visual-only geometry attached to bodies (meshes and flat-shaded primitive hulls).
+    public var visuals: [SceneVisual]
+    /// Color and visibility of each collision shape, parallel to `SceneDocument.shapes`.
+    public var shapeStyles: [SceneShapeStyle]
+    /// What the viewer's mouse spring may pull. Absent: free bodies and undriven articulations.
+    public var mouseDrag: SceneMouseDrag?
+    /// The viewer's initial camera (`info.camera`).
+    public var camera: SceneCamera?
+
+    enum CodingKeys: String, CodingKey {
+        case visuals
+        case shapes
+        case mouseDrag = "mouse_drag"
+        case info
+    }
+
+    private struct Info: Decodable { var camera: SceneCamera? }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        visuals = try c.decode([SceneVisual].self, forKey: .visuals)
+        shapeStyles = try c.decode([SceneShapeStyle].self, forKey: .shapes)
+        mouseDrag = try c.decodeIfPresent(SceneMouseDrag.self, forKey: .mouseDrag)
+        camera = try c.decodeIfPresent(Info.self, forKey: .info)?.camera
+    }
+}
+
+public struct SceneShapeStyle: Decodable, Sendable {
+    /// RGB in [0, 1].
+    public var color: SceneVec3?
+    /// Newton's VISIBLE flag on a collision shape. Absent: visible.
+    public var visible: Bool?
+}
+
+public struct SceneCamera: Codable, Equatable, Sendable {
+    public var eye: SceneVec3
+    public var target: SceneVec3
+}
+
+/// `mouse_drag`: false (nothing), true (free bodies and undriven articulations), or "all" (also the
+/// links of driven articulations).
+public enum SceneMouseDrag: Codable, Equatable, Sendable {
+    case none, undriven, all
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let flag = try? c.decode(Bool.self) {
+            self = flag ? .undriven : .none
+        } else if (try? c.decode(String.self)) == "all" {
+            self = .all
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "expected true, false or \"all\"")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .none: try c.encode(false)
+        case .undriven: try c.encode(true)
+        case .all: try c.encode("all")
+        }
+    }
+}
+
+/// One visual: a mesh or a flat-shaded hull, in the frame `xf` of body `body` (-1: world).
+public struct SceneVisual: Decodable, Sendable {
+    public var body: Int
+    public var xf: SceneTransform
+    public var color: SceneVec3
+    public var mesh: SceneMeshRef?
+    /// A visual-only primitive drawn as a hull (no `face_planes`).
+    public var hull: SceneHullRef?
+}
+
+/// Where a visual mesh's data lives.
+public enum SceneMeshRef: Decodable, Sendable, Equatable {
+    /// Positions (float32 xyz), triangle indices (uint32) and optional UVs (float32 uv) in `scene.bin`.
+    case inline(positions: BinRange, indices: BinRange, uvs: BinRange?, texture: String?, crease: Bool)
+    /// A shared, content-addressed file (path relative to the scene folder): `nv` float32 xyz
+    /// positions, then `ni` indices (u16 or u32) starting at byte `12 * nv`, then, when `uv`, `nv`
+    /// float32 uv pairs starting at the next 4-byte boundary.
+    case file(path: String, vertexCount: Int, indexCount: Int, index16: Bool, hasUVs: Bool, texture: String?, crease: Bool)
+
+    enum CodingKeys: String, CodingKey { case v, i, uv, texture, crease, file, nv, ni, index }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let texture = try c.decodeIfPresent(String.self, forKey: .texture)
+        let crease = try c.decodeIfPresent(Bool.self, forKey: .crease) ?? false
+        if let path = try c.decodeIfPresent(String.self, forKey: .file) {
+            let index = try c.decode(String.self, forKey: .index)
+            guard index == "u16" || index == "u32" else {
+                throw DecodingError.dataCorruptedError(forKey: .index, in: c, debugDescription: "expected \"u16\" or \"u32\", found \"\(index)\"")
+            }
+            self = .file(path: path, vertexCount: try c.decode(Int.self, forKey: .nv),
+                         indexCount: try c.decode(Int.self, forKey: .ni), index16: index == "u16",
+                         hasUVs: try c.decode(Bool.self, forKey: .uv), texture: texture, crease: crease)
+        } else {
+            self = .inline(positions: try c.decode(BinRange.self, forKey: .v), indices: try c.decode(BinRange.self, forKey: .i),
+                           uvs: try c.decodeIfPresent(BinRange.self, forKey: .uv), texture: texture, crease: crease)
+        }
+    }
+}
+
+/// A visual mesh's arrays.
+public struct SceneVisualMesh: Sendable {
+    /// x y z per vertex, in the visual's frame.
+    public var positions: [Float]
+    /// Triangle list.
+    public var indices: [UInt32]
+    /// u v per vertex, when textured.
+    public var uvs: [Float]?
+    /// Texture image path relative to the scene folder.
+    public var texture: String?
+    /// Normals should split at hard edges (vertices are shared across creases).
+    public var crease: Bool
+}
+
+/// Rendering-only access to a loaded scene.
+public struct SceneRendering: Sendable {
+    public let document: SceneRenderDocument
+    let folder: URL
+    let binary: SceneBinary
+
+    /// The arrays of a visual mesh, from `scene.bin` or its shared file (read now, bounds-checked).
+    public func mesh(_ ref: SceneMeshRef, field: String = "visuals[].mesh") throws -> SceneVisualMesh {
+        switch ref {
+        case let .inline(v, i, uv, texture, crease):
+            return SceneVisualMesh(positions: try binary.floats(v, field: field + ".v"),
+                                   indices: try binary.uints(i, field: field + ".i"),
+                                   uvs: try uv.map { try binary.floats($0, field: field + ".uv") },
+                                   texture: texture, crease: crease)
+        case let .file(path, nv, ni, index16, hasUVs, texture, crease):
+            let url = folder.appendingPathComponent(path).standardizedFileURL
+            let data: Data
+            do { data = try Data(contentsOf: url) } catch {
+                throw SteelSceneError(.unreadableFile, file: path, field: field, "cannot read shared mesh file (\(error.localizedDescription))")
+            }
+            let file = SceneBinary(name: path, data: data)
+            let indexOffset = 12 * nv
+            let indexBytes = ni * (index16 ? 2 : 4)
+            let uvOffset = indexOffset + (indexBytes + 3) / 4 * 4
+            let needed = hasUVs ? uvOffset + 8 * nv : indexOffset + indexBytes
+            guard nv >= 0, ni >= 0, needed <= data.count else {
+                throw SteelSceneError(.binaryOutOfBounds, file: path, field: field,
+                                      "\(nv) vertices and \(ni) \(index16 ? "u16" : "u32") indices\(hasUVs ? " with UVs" : "") need \(needed) bytes; the file has \(data.count)")
+            }
+            let indices = index16 ? file.readU16(byteOffset: indexOffset, count: ni).map(UInt32.init)
+                                  : file.read(byteOffset: indexOffset, count: ni) { $0 }
+            return SceneVisualMesh(positions: file.read(byteOffset: 0, count: 3 * nv) { Float(bitPattern: $0) },
+                                   indices: indices,
+                                   uvs: hasUVs ? file.read(byteOffset: uvOffset, count: 2 * nv) { Float(bitPattern: $0) } : nil,
+                                   texture: texture, crease: crease)
+        }
+    }
+
+    /// The mesh of visual `index`, or nil when that visual is a hull.
+    public func mesh(ofVisual index: Int) throws -> SceneVisualMesh? {
+        guard let ref = document.visuals[index].mesh else { return nil }
+        return try mesh(ref, field: "visuals[\(index)].mesh")
+    }
+
+    /// The hull of visual `index`, or nil when that visual is a mesh.
+    public func hull(ofVisual index: Int) throws -> SceneConvexHull? {
+        guard let ref = document.visuals[index].hull else { return nil }
+        return try SceneConvexHull(ref, in: binary, field: "visuals[\(index)].hull")
+    }
+}
