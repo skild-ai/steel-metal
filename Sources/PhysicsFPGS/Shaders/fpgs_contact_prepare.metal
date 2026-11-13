@@ -1,0 +1,573 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// All addresses are bounded by immutable world/pair capacity. The scatter is
+// linear in producer pairs; sorting and persistence touch only one world's list.
+struct PrepareParams { uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity, grouped; };
+kernel void contact_world_clear(device atomic_uint* counts [[buffer(0)]],
+    const device uint* header [[buffer(1)]], device uint* dispatchArgs [[buffer(2)]],
+    constant uint& sourceCapacity [[buffer(3)]], uint w [[thread_position_in_grid]]) {
+    atomic_store_explicit(counts+w,0,memory_order_relaxed);
+    if(w==0) {
+        // One group even for an empty stream: source zero validates its header.
+        uint n=min(header[0],sourceCapacity);
+        dispatchArgs[0]=max(n/64+uint(n%64!=0),1u);
+        dispatchArgs[1]=1;dispatchArgs[2]=1;
+    }
+}
+kernel void contact_world_scatter(constant PrepareParams& p [[buffer(0)]],
+    const device uint* header [[buffer(1)]], const device uint* contactCounts [[buffer(2)]],
+    const device int* worlds [[buffer(3)]], device atomic_uint* counts [[buffer(4)]],
+    device int* sources [[buffer(5)]], device atomic_uint* errors [[buffer(6)]],
+    const device int2* shapes [[buffer(7)]], const device int* bodyMap [[buffer(8)]],
+    const device uint* responds [[buffer(9)]], const device int* features [[buffer(10)]],
+    uint source [[thread_position_in_grid]]) {
+    if (source==0 && (header[2]!=0 || header[1]<header[0] || header[1]>p.sourceCapacity || header[0]>p.sourceCapacity))
+        atomic_fetch_or_explicit(errors,1u,memory_order_relaxed);
+    if (source>=min(header[0],p.sourceCapacity) || contactCounts[source]==0) return;
+    int w=worlds[source];
+    if (w<0 || uint(w)>=p.worlds || contactCounts[source]>8) {
+        atomic_fetch_or_explicit(errors,2u,memory_order_relaxed); return;
+    }
+    int2 key=shapes[source]; int a=-1,b=-1;
+    if(key.x>=0) {
+        if(uint(key.x)>=p.shapes) { atomic_fetch_or_explicit(errors,8u,memory_order_relaxed);return; }
+        a=bodyMap[key.x];
+    }
+    if(key.y>=0) {
+        if(uint(key.y)>=p.shapes) { atomic_fetch_or_explicit(errors,8u,memory_order_relaxed);return; }
+        b=bodyMap[key.y];
+    }
+    if(a==(-2147483647-1) || b==(-2147483647-1) || (a<0 && b<0)) {
+        atomic_fetch_or_explicit(errors,8u,memory_order_relaxed);return;
+    }
+    for(uint k=0;k<contactCounts[source];++k)for(uint j=0;j<k;++j)
+        if(features[source*8+k]==features[source*8+j]) {
+            atomic_fetch_or_explicit(errors,8u,memory_order_relaxed);return;
+        }
+    if(!((a>=0 && responds[uint(w)*p.bodiesPerWorld+uint(a)]) ||
+         (b>=0 && responds[uint(w)*p.bodiesPerWorld+uint(b)])))return;
+    uint slot=atomic_fetch_add_explicit(counts+w,1u,memory_order_relaxed);
+    if (slot>=p.capacity) { atomic_fetch_or_explicit(errors,4u,memory_order_relaxed); return; }
+    sources[uint(w)*p.capacity+slot]=int(source);
+}
+
+inline uint contact_hash(int2 key) {
+    uint value=as_type<uint>(key.x)*0x9e3779b9u ^ as_type<uint>(key.y)*0x85ebca6bu;
+    value^=value>>16;value*=0x7feb352du;value^=value>>15;
+    return value;
+}
+inline void contact_sift(device int* values,uint root,uint end) {
+    int value=values[root];
+    while(root<end/2) {
+        uint child=root*2+1;
+        if(child+1<end && values[child]<values[child+1])++child;
+        if(value>=values[child])break;
+        values[root]=values[child];root=child;
+    }
+    values[root]=value;
+}
+
+// Epoch tags clear the scratch hash logically. Capacity remains a safety
+// bound, not per-substep work. Wraparound performs the rare complete clear.
+inline uint contact_lookup_epoch(device uint2* lookup,device uint2* state,uint world,uint capacity) {
+    uint epoch=state[world].x+1;
+    if(epoch==0) {
+        for(uint i=0;i<capacity;i++)lookup[world*capacity+i]=0;
+        epoch=1;
+    }
+    state[world].x=epoch;
+    return epoch;
+}
+
+kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]], device int* sources [[buffer(2)]],
+    const device int2* shapes [[buffer(3)]], const device uint* contactCounts [[buffer(4)]],
+    const device int* features [[buffer(5)]], const device int* bodyMap [[buffer(6)]],
+    const device uint* responds [[buffer(7)]], device int* bodyA [[buffer(8)]],
+    device int* bodyB [[buffer(9)]], device int* pairWorld [[buffer(10)]],
+    device int* identity [[buffer(11)]], device int* slots [[buffer(12)]],
+    device int* worldStart [[buffer(13)]], device int2* oldKeys [[buffer(14)]],
+    device uint* occupied [[buffer(15)]], device int* oldFeatures [[buffer(16)]],
+    device uint* reserved [[buffer(17)]], device float* warm [[buffer(18)]],
+    device uint* anchors [[buffer(19)]], device atomic_uint* errors [[buffer(20)]],
+    device uint2* lookup [[buffer(21)]],
+    device uint2* historyState [[buffer(22)]],
+    uint w [[thread_position_in_grid]]) {
+    uint base=w*p.capacity, count=min(counts[w],p.capacity);
+    worldStart[w]=int(base); if(w+1==p.worlds)worldStart[w+1]=int(base+p.capacity);
+    for(uint i=0;i<historyState[w].y;++i)reserved[base+i]=0;
+    uint epoch=contact_lookup_epoch(lookup,historyState,w,p.hashCapacity);
+    for(uint i=0;i<count;++i) {
+        bodyA[base+i]=-1; bodyB[base+i]=-1; pairWorld[base+i]=int(w);
+        identity[base+i]=-1;
+        for(uint k=0;k<8;++k)slots[(base+i)*8+k]=int(k);
+    }
+    // Restore producer order independent of atomic scatter order. Heapsort
+    // bounds large single-world preparation by O(n log n), without a size path.
+    for(uint start=count/2;start>0;--start)contact_sift(sources+base,start-1,count);
+    for(uint end=count;end>1;--end) {
+        int v=sources[base];sources[base]=sources[base+end-1];sources[base+end-1]=v;
+        contact_sift(sources+base,0,end-1);
+    }
+    bool valid=counts[w]<=p.capacity;
+    for(uint i=0;i<count;++i) {
+        uint src=uint(sources[base+i]); int2 key=shapes[src];
+        int a=-1,b=-1;
+        if(key.x>=0) { if(uint(key.x)>=p.shapes)valid=false; else a=bodyMap[key.x]; }
+        if(key.y>=0) { if(uint(key.y)>=p.shapes)valid=false; else b=bodyMap[key.y]; }
+        if(a==(-2147483647-1) || b==(-2147483647-1) || (a<0 && b<0))valid=false;
+        uint slot=contact_hash(key)&(p.hashCapacity-1),hashBase=w*p.hashCapacity;
+        while(lookup[hashBase+slot].y==epoch) {
+            if(all(shapes[lookup[hashBase+slot].x-1]==key)){valid=false;break;}
+            slot=(slot+1)&(p.hashCapacity-1);
+        }
+        lookup[hashBase+slot]=uint2(src+1,epoch);
+        for(uint k=0;k<contactCounts[src];++k)
+            for(uint j=0;j<k;++j)if(features[src*8+k]==features[src*8+j])valid=false;
+        if(a>=0)a+=int(w*p.bodiesPerWorld); if(b>=0)b+=int(w*p.bodiesPerWorld);
+        bodyA[base+i]=a;bodyB[base+i]=b;
+    }
+    if(!valid)atomic_fetch_or_explicit(errors,8u,memory_order_relaxed);
+}
+
+kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]], device int* sources [[buffer(2)]],
+    const device int2* shapes [[buffer(3)]], const device uint* contactCounts [[buffer(4)]],
+    const device int* features [[buffer(5)]], const device int* bodyMap [[buffer(6)]],
+    const device uint* responds [[buffer(7)]], device int* bodyA [[buffer(8)]],
+    device int* bodyB [[buffer(9)]], device int* pairWorld [[buffer(10)]],
+    device int* identity [[buffer(11)]], device int* slots [[buffer(12)]],
+    device int* worldStart [[buffer(13)]], device int2* oldKeys [[buffer(14)]],
+    device uint* occupied [[buffer(15)]], device int* oldFeatures [[buffer(16)]],
+    device uint* reserved [[buffer(17)]], device float* warm [[buffer(18)]],
+    device uint* anchors [[buffer(19)]], device atomic_uint* errors [[buffer(20)]],
+    device uint2* lookup [[buffer(21)]],
+    device uint2* historyState [[buffer(22)]],
+    device int* identityColor [[buffer(23)]],
+    uint w [[thread_position_in_grid]]) {
+    uint base=w*p.capacity, count=min(counts[w],p.capacity);
+    // A previous error is sticky throughout an encoded batch. Do not mutate
+    // history with rejected metadata; the owner must discard failed state.
+    if(atomic_load_explicit(errors,memory_order_relaxed)!=0)return;
+    // Hash only immutable prior identities. One owner per world avoids
+    // inter-workgroup publication/spin waits and retains deterministic slots.
+    uint hashBase=w*p.hashCapacity;
+    uint epoch=contact_lookup_epoch(lookup,historyState,w,p.hashCapacity);
+    for(uint j=0;j<historyState[w].y;++j)if(occupied[base+j]) {
+        uint slot=contact_hash(oldKeys[base+j])&(p.hashCapacity-1);
+        while(lookup[hashBase+slot].y==epoch)slot=(slot+1)&(p.hashCapacity-1);
+        lookup[hashBase+slot]=uint2(base+j+1,epoch);
+    }
+    // Claim every surviving identity before assigning any new pair.
+    for(uint i=0;i<count;++i) {
+        int a=bodyA[base+i],b=bodyB[base+i];
+        if(!((a>=0 && responds[a]) || (b>=0 && responds[b]))) { identity[base+i]=-1;continue; }
+        int2 key=shapes[sources[base+i]]; int found=-1;
+        uint slot=contact_hash(key)&(p.hashCapacity-1);
+        while(lookup[hashBase+slot].y==epoch) {
+            uint candidate=lookup[hashBase+slot].x-1;
+            if(all(oldKeys[candidate]==key)){found=int(candidate);break;}
+            slot=(slot+1)&(p.hashCapacity-1);
+        }
+        identity[base+i]=found; if(found>=0)reserved[found]=1;
+    }
+    uint nextFree=0;
+    for(uint i=0;i<count;++i) {
+        int a=bodyA[base+i],b=bodyB[base+i];
+        if(!((a>=0 && responds[a]) || (b>=0 && responds[b]))) {sources[base+i]=-1;continue;}
+        uint src=uint(sources[base+i]); int id=identity[base+i]; bool fresh=id<0;
+        if(fresh) {
+            while(nextFree<p.capacity && reserved[base+nextFree])++nextFree;
+            if(nextFree==p.capacity){atomic_fetch_or_explicit(errors,4u,memory_order_relaxed);return;}
+            id=int(base+nextFree++); historyState[w].y=max(historyState[w].y,nextFree);
+            identity[base+i]=id;reserved[id]=1;occupied[id]=0;oldKeys[id]=shapes[src];
+            for(uint r=0;r<WARM_ROWS;++r)warm[id*WARM_ROWS+r]=0;
+            for(uint r=0;r<ANCHOR_WORDS;++r)anchors[id*ANCHOR_WORDS+r]=0;
+            for(uint k=0;k<WARM_ROWS/CONTACT_ROWS;++k)identityColor[id*(WARM_ROWS/CONTACT_ROWS)+k]=-1;
+        }
+        uint mask=occupied[id],claimed=0,reset=0,n=contactCounts[src];
+        for(uint k=0;k<n;++k) {
+            int slot=-1;
+            for(uint j=0;j<8;++j)if((mask&(1u<<j)) && oldFeatures[id*8+j]==features[src*8+k]){slot=int(j);break;}
+            slots[(base+i)*8+k]=slot;if(slot>=0)claimed|=1u<<uint(slot);
+        }
+        for(uint k=0;k<n;++k)if(slots[(base+i)*8+k]<0) {
+            uint available=(~claimed)&(~mask)&255u;
+            if(!available)available=(~claimed)&255u;
+            uint slot=ctz(available),bit=1u<<slot;
+            if(mask&bit)reset|=bit;
+            slots[(base+i)*8+k]=int(slot);oldFeatures[id*8+slot]=features[src*8+k];claimed|=bit;
+        }
+        occupied[id]=claimed;
+        if(reset) {
+            for(uint k=0;k<8;++k)if(reset&(1u<<k))for(uint r=0;r<CONTACT_ROWS;++r)warm[id*WARM_ROWS+k*CONTACT_ROWS+r]=0;
+            for(uint r=POINT_ROWS;r<WARM_ROWS;++r)warm[id*WARM_ROWS+r]=0;
+            for(uint r=0;r<ANCHOR_WORDS;++r)anchors[id*ANCHOR_WORDS+r]=0;
+        }
+    }
+    for(uint j=0;j<historyState[w].y;++j)if(!reserved[base+j])occupied[base+j]=0;
+}
+
+// Selected worlds restart from GPU-owned templates. Mask is consumed only after
+// coordinates, controls and every persistent constraint history are reset.
+kernel void contact_reset_worlds(constant uint* p [[buffer(0)]],
+    device uint* mask [[buffer(1)]], const device float* initialQ [[buffer(2)]],
+    const device float* initialQd [[buffer(3)]], const device float* initialControls [[buffer(4)]],
+    device float* q [[buffer(5)]], device float* qd [[buffer(6)]], device float* controls [[buffer(7)]],
+    device uint* occupied [[buffer(8)]], device float* warm [[buffer(9)]],
+    device uint* anchors [[buffer(10)]], const device int* closureWorldStart [[buffer(11)]],
+    device uint4* closures [[buffer(12)]], device float* rowLambda [[buffer(13)]],
+    device float* positionLambda [[buffer(14)]], device uint* kineticFailed [[buffer(15)]],
+    device float* kineticInterval [[buffer(16)]],
+    uint world [[thread_position_in_grid]]) {
+    if(mask[world]==0)return;
+    uint nq=p[0],nd=p[1],totalDofs=p[2],capacity=p[3],rows=p[4];
+    for(uint i=world*nq;i<(world+1)*nq;++i)q[i]=initialQ[i];
+    for(uint i=world*nd;i<(world+1)*nd;++i) {
+        qd[i]=initialQd[i];
+        for(uint block=0;block<3;++block)controls[block*totalDofs+i]=initialControls[block*totalDofs+i];
+    }
+    for(uint pair=world*capacity;pair<(world+1)*capacity;++pair) {
+        occupied[pair]=0;
+        for(uint i=0;i<WARM_ROWS;++i)warm[pair*WARM_ROWS+i]=0;
+        for(uint i=0;i<ANCHOR_WORDS;++i)anchors[pair*ANCHOR_WORDS+i]=0;
+    }
+    for(int c=closureWorldStart[world];c<closureWorldStart[world+1];++c) {
+        uint base=closures[c*CLOSURE_WORDS].w;
+        for(uint i=0;i<6;++i)warm[base+i]=0;
+        // Word 5 carries the compiled "starts released" flag: a reserved
+        // runtime slot must stay released across a world reset.
+        closures[c*CLOSURE_WORDS+4].z=closures[c*CLOSURE_WORDS+5].w;
+    }
+    for(uint i=world*rows;i<(world+1)*rows;++i){rowLambda[i]=0;positionLambda[i]=0;}
+    for(uint art=world*p[5];art<(world+1)*p[5];++art) {
+        kineticFailed[art]=0;kineticInterval[art]=0;
+    }
+    mask[world]=0;
+}
+
+// World count is small relative to contact/row work. A bounded device scan
+// keeps counts off the host and restores the existing compact solver ABI.
+kernel void contact_world_prefix(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]],const device uint* errors [[buffer(2)]],
+    device int* starts [[buffer(3)]],device uint* total [[buffer(4)]],
+    device uint* args [[buffer(5)]],constant uint& closureRows [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint sum=0;
+    for(uint base=0;base<p.worlds;base+=32) {
+        uint world=base+tid;
+        uint count=world<p.worlds && errors[0]==0 ? min(counts[world],p.capacity) : 0;
+        uint offset=simd_prefix_exclusive_sum(count);
+        if(world<p.worlds)starts[world]=int(sum+offset);
+        sum+=simd_sum(count);
+    }
+    if(tid!=0)return;
+    starts[p.worlds]=int(sum);total[0]=sum;
+    args[0]=max(sum/64+uint(sum%64!=0),1u);args[1]=1;args[2]=1;
+    uint rows=max(sum*WARM_ROWS,closureRows);
+    args[3]=max(rows/64+uint(rows%64!=0),1u);args[4]=1;args[5]=1;
+}
+
+kernel void contact_world_compact(constant PrepareParams& p [[buffer(0)]],
+    const device int* starts [[buffer(1)]],const device int* source [[buffer(2)]],
+    const device int* inA [[buffer(3)]],const device int* inB [[buffer(4)]],
+    const device int* inIdentity [[buffer(5)]],const device int* inSlots [[buffer(6)]],
+    device int* outSource [[buffer(7)]],device int* outA [[buffer(8)]],device int* outB [[buffer(9)]],
+    device int* outIdentity [[buffer(10)]],device int* outSlots [[buffer(11)]],device int* outWorld [[buffer(12)]],
+    uint world [[thread_position_in_grid]]) {
+    uint count=uint(starts[world+1]-starts[world]);
+    for(uint i=0;i<count;++i) {
+        uint from=world*p.capacity+i,to=uint(starts[world])+i;
+        outSource[to]=source[from];outA[to]=inA[from];outB[to]=inB[from];outIdentity[to]=inIdentity[from];outWorld[to]=int(world);
+        // Colored schedules solve every witness of a pair as one unit; the
+        // first slot carries the same grouping flag the host adapter packs.
+        for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k]|((k==0 && p.grouped)?(1<<24):0);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Pair-parallel preparation for few worlds with many pairs.
+//
+// One 1024-thread group per world. Threads own contiguous chunks so every
+// prefix is a stable scan over producer order: compaction replaces the
+// atomic scatter and heapsort, and fresh identities take free slots by
+// rank, which is exactly the serial lowest-free allocation. Hash inserts
+// use compare-and-swap on the epoch word; lookups verify keys, so table
+// layout never affects results. Semantics match the serial kernels above.
+// ════════════════════════════════════════════════════════════════════════
+constant constexpr uint PREP_THREADS = 1024;
+
+inline uint prep_exclusive_scan(uint value, uint tid, threadgroup uint* partial,
+                                threadgroup uint* offsets, thread uint& total) {
+    uint lane = tid & 31, simd = tid >> 5;
+    uint prefix = simd_prefix_exclusive_sum(value);
+    uint simdTotal = simd_sum(value);
+    if (lane == 0) partial[simd] = simdTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        uint v = partial[lane];
+        uint off = simd_prefix_exclusive_sum(v);
+        offsets[lane] = off;
+        if (lane == 31) partial[32] = off + v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = partial[32];
+    uint result = offsets[simd] + prefix;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
+// Same acceptance and error flags as contact_world_scatter, evaluated by
+// the owning world only.
+inline bool prep_accepts(constant PrepareParams& p, uint source, uint w,
+    const device uint* contactCounts, const device int* worlds,
+    const device int2* shapes, const device int* bodyMap,
+    const device uint* responds, const device int* features,
+    device atomic_uint* errors) {
+    if (contactCounts[source] == 0) return false;
+    int world = worlds[source];
+    if (world < 0 || uint(world) >= p.worlds || contactCounts[source] > 8) {
+        if (w == 0) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+        return false;
+    }
+    if (uint(world) != w) return false;
+    int2 key = shapes[source]; int a = -1, b = -1;
+    if (key.x >= 0) {
+        if (uint(key.x) >= p.shapes) { atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed); return false; }
+        a = bodyMap[key.x];
+    }
+    if (key.y >= 0) {
+        if (uint(key.y) >= p.shapes) { atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed); return false; }
+        b = bodyMap[key.y];
+    }
+    if (a == (-2147483647-1) || b == (-2147483647-1) || (a < 0 && b < 0)) {
+        atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed); return false;
+    }
+    for (uint k = 0; k < contactCounts[source]; ++k) for (uint j = 0; j < k; ++j)
+        if (features[source*8+k] == features[source*8+j]) {
+            atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed); return false;
+        }
+    return (a >= 0 && responds[w*p.bodiesPerWorld+uint(a)]) || (b >= 0 && responds[w*p.bodiesPerWorld+uint(b)]);
+}
+
+kernel void contact_pairs_rank(constant PrepareParams& p [[buffer(0)]],
+    const device uint* header [[buffer(1)]], const device uint* contactCounts [[buffer(2)]],
+    const device int* worlds [[buffer(3)]], device uint* counts [[buffer(4)]],
+    device int* sources [[buffer(5)]], device atomic_uint* errors [[buffer(6)]],
+    const device int2* shapes [[buffer(7)]], const device int* bodyMap [[buffer(8)]],
+    const device uint* responds [[buffer(9)]], const device int* features [[buffer(10)]],
+    uint w [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint partial[33], offsets[32];
+    if (tid == 0 && w == 0 && (header[2] != 0 || header[1] < header[0]
+        || header[1] > p.sourceCapacity || header[0] > p.sourceCapacity))
+        atomic_fetch_or_explicit(errors, 1u, memory_order_relaxed);
+    uint n = min(header[0], p.sourceCapacity);
+    uint chunk = (n + PREP_THREADS - 1) / PREP_THREADS;
+    uint begin = min(tid * chunk, n), end = min(begin + chunk, n);
+    uint mine = 0;
+    for (uint s = begin; s < end; ++s)
+        mine += prep_accepts(p, s, w, contactCounts, worlds, shapes, bodyMap, responds, features, errors) ? 1u : 0u;
+    uint total;
+    uint offset = prep_exclusive_scan(mine, tid, partial, offsets, total);
+    uint base = w * p.capacity;
+    for (uint s = begin; s < end; ++s) {
+        if (!prep_accepts(p, s, w, contactCounts, worlds, shapes, bodyMap, responds, features, errors)) continue;
+        if (offset < p.capacity) sources[base + offset] = int(s);
+        ++offset;
+    }
+    if (tid == 0) {
+        counts[w] = total;
+        if (total > p.capacity) atomic_fetch_or_explicit(errors, 4u, memory_order_relaxed);
+    }
+}
+
+// Parallel tables are cleared every substep, so a claim is one compare-and-
+// swap that publishes the identity with the slot. The serial owner's epoch
+// scheme shares the storage; the epoch counter stays consistent for it.
+kernel void contact_pairs_begin(constant PrepareParams& p [[buffer(0)]],
+    device uint2* lookup [[buffer(1)]], device uint2* lookupNew [[buffer(2)]],
+    device uint2* historyState [[buffer(3)]], device uint* reserved [[buffer(4)]],
+    uint w [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    for (uint i = tid; i < p.hashCapacity; i += PREP_THREADS) {
+        lookup[w*p.hashCapacity+i] = 0; lookupNew[w*p.hashCapacity+i] = 0;
+    }
+    for (uint i = tid; i < historyState[w].y; i += PREP_THREADS) reserved[w*p.capacity+i] = 0;
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) historyState[w].x = max(historyState[w].x + 1, 1u);
+}
+
+// Claim a probe slot for `key` by publishing `id + 1`; when an equal key is
+// already present, `found` is set and its slot returned instead.
+inline uint prep_insert(device atomic_uint* words, uint hashBase, uint hashCapacity,
+                        uint id, int2 key, const device int2* keyOf, thread bool& found) {
+    uint slot = contact_hash(key) & (hashCapacity - 1);
+    found = false;
+    while (true) {
+        uint index = (hashBase + slot) * 2;
+        uint expected = 0;
+        if (atomic_compare_exchange_weak_explicit(words + index, &expected, id + 1,
+                memory_order_relaxed, memory_order_relaxed)) return slot;
+        if (expected != 0 && all(keyOf[expected - 1] == key)) { found = true; return slot; }
+        if (expected != 0) slot = (slot + 1) & (hashCapacity - 1);
+    }
+}
+
+kernel void contact_pairs_insert_old(constant PrepareParams& p [[buffer(0)]],
+    const device uint2* historyState [[buffer(1)]], const device uint* occupied [[buffer(2)]],
+    const device int2* oldKeys [[buffer(3)]], device atomic_uint* lookupWords [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint w = tid / p.capacity, j = tid % p.capacity;
+    if (w >= p.worlds || j >= historyState[w].y || !occupied[w*p.capacity+j]) return;
+    bool found;
+    prep_insert(lookupWords, w*p.hashCapacity, p.hashCapacity,
+        w*p.capacity+j, oldKeys[w*p.capacity+j], oldKeys, found);
+}
+
+kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]], const device int* sources [[buffer(2)]],
+    const device int2* shapes [[buffer(3)]], const device int* bodyMap [[buffer(4)]],
+    device int* bodyA [[buffer(5)]], device int* bodyB [[buffer(6)]], device int* pairWorld [[buffer(7)]],
+    device int* identity [[buffer(8)]], device int* slots [[buffer(9)]],
+    const device int2* oldKeys [[buffer(10)]], device uint* reserved [[buffer(11)]],
+    device atomic_uint* lookupWords [[buffer(12)]], device atomic_uint* lookupNewWords [[buffer(13)]],
+    const device uint2* historyState [[buffer(14)]], device atomic_uint* errors [[buffer(15)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint w = tid / p.capacity, i = tid % p.capacity;
+    if (w >= p.worlds || i >= min(counts[w], p.capacity)) return;
+    if (atomic_load_explicit(errors, memory_order_relaxed) != 0) return;
+    uint base = w * p.capacity;
+    uint src = uint(sources[base + i]); int2 key = shapes[src];
+    int a = key.x >= 0 ? bodyMap[key.x] : -1, b = key.y >= 0 ? bodyMap[key.y] : -1;
+    if (a >= 0) a += int(w*p.bodiesPerWorld); if (b >= 0) b += int(w*p.bodiesPerWorld);
+    bodyA[base+i] = a; bodyB[base+i] = b; pairWorld[base+i] = int(w);
+    for (uint k = 0; k < 8; ++k) slots[(base+i)*8+k] = int(k);
+    // Producer keys must be unique within a world.
+    bool duplicate;
+    prep_insert(lookupNewWords, w*p.hashCapacity, p.hashCapacity, src, key, shapes, duplicate);
+    if (duplicate) { atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed); return; }
+    // Surviving identity: probe immutable prior keys.
+    uint hashBase = w*p.hashCapacity;
+    uint slot = contact_hash(key) & (p.hashCapacity-1);
+    int found = -1;
+    while (true) {
+        uint id = atomic_load_explicit(lookupWords + (hashBase+slot)*2, memory_order_relaxed);
+        if (id == 0) break;
+        if (all(oldKeys[id-1] == key)) { found = int(id-1); break; }
+        slot = (slot + 1) & (p.hashCapacity-1);
+    }
+    identity[base+i] = found;
+    if (found >= 0) reserved[found] = 1;
+}
+
+// Fresh pairs, in producer order, take free identity slots in index order.
+kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]], const device int* sources [[buffer(2)]],
+    const device int2* shapes [[buffer(3)]], device int* identity [[buffer(4)]],
+    device uint* reserved [[buffer(5)]], device uint* occupied [[buffer(6)]],
+    device int2* oldKeys [[buffer(7)]], device float* warm [[buffer(8)]],
+    device uint* anchors [[buffer(9)]], device uint2* historyState [[buffer(10)]],
+    device int* freeList [[buffer(11)]], device atomic_uint* errors [[buffer(12)]],
+    device int* identityColor [[buffer(13)]],
+    uint w [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint partial[33], offsets[32];
+    threadgroup atomic_uint highest;
+    if (atomic_load_explicit(errors, memory_order_relaxed) != 0) return;
+    uint base = w * p.capacity, count = min(counts[w], p.capacity);
+    // A: rank fresh pairs in producer order.
+    uint chunk = (count + PREP_THREADS - 1) / PREP_THREADS;
+    uint begin = min(tid * chunk, count), end = min(begin + chunk, count);
+    uint fresh = 0;
+    for (uint i = begin; i < end; ++i) fresh += identity[base+i] < 0 ? 1u : 0u;
+    uint freshTotal;
+    uint rank = prep_exclusive_scan(fresh, tid, partial, offsets, freshTotal);
+    // B: enumerate free slots in index order.
+    uint slotChunk = (p.capacity + PREP_THREADS - 1) / PREP_THREADS;
+    uint sBegin = min(tid * slotChunk, p.capacity), sEnd = min(sBegin + slotChunk, p.capacity);
+    uint freeMine = 0;
+    for (uint j = sBegin; j < sEnd; ++j) freeMine += reserved[base+j] ? 0u : 1u;
+    uint freeTotal;
+    uint freeRank = prep_exclusive_scan(freeMine, tid, partial, offsets, freeTotal);
+    for (uint j = sBegin; j < sEnd; ++j) {
+        if (reserved[base+j]) continue;
+        if (freeRank < freshTotal) freeList[base+freeRank] = int(j);
+        ++freeRank;
+    }
+    if (tid == 0) atomic_store_explicit(&highest, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    // C: assign and initialize fresh identities.
+    if (freshTotal > freeTotal) {
+        if (tid == 0) atomic_fetch_or_explicit(errors, 4u, memory_order_relaxed);
+        return;
+    }
+    for (uint i = begin; i < end; ++i) {
+        if (identity[base+i] >= 0) continue;
+        uint id = base + uint(freeList[base+rank]); ++rank;
+        identity[base+i] = int(id);
+        reserved[id] = 1; occupied[id] = 0; oldKeys[id] = shapes[sources[base+i]];
+        for (uint r = 0; r < WARM_ROWS; ++r) warm[id*WARM_ROWS+r] = 0;
+        for (uint r = 0; r < ANCHOR_WORDS; ++r) anchors[id*ANCHOR_WORDS+r] = 0;
+        for (uint k = 0; k < WARM_ROWS/CONTACT_ROWS; ++k) identityColor[id*(WARM_ROWS/CONTACT_ROWS)+k] = -1;
+        atomic_fetch_max_explicit(&highest, id - base + 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) historyState[w].y = max(historyState[w].y, atomic_load_explicit(&highest, memory_order_relaxed));
+}
+
+kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
+    const device uint* counts [[buffer(1)]], const device int* sources [[buffer(2)]],
+    const device uint* contactCounts [[buffer(3)]], const device int* features [[buffer(4)]],
+    const device int* identity [[buffer(5)]], device int* slots [[buffer(6)]],
+    device uint* occupied [[buffer(7)]], device int* oldFeatures [[buffer(8)]],
+    device float* warm [[buffer(9)]], device uint* anchors [[buffer(10)]],
+    const device atomic_uint* errors [[buffer(11)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint w = tid / p.capacity, i = tid % p.capacity;
+    if (w >= p.worlds || i >= min(counts[w], p.capacity)) return;
+    if (atomic_load_explicit(errors, memory_order_relaxed) != 0) return;
+    uint base = w * p.capacity, src = uint(sources[base+i]);
+    int id = identity[base+i]; if (id < 0) return;
+    uint mask = occupied[id], claimed = 0, reset = 0, n = contactCounts[src];
+    for (uint k = 0; k < n; ++k) {
+        int slot = -1;
+        for (uint j = 0; j < 8; ++j) if ((mask & (1u<<j)) && oldFeatures[id*8+j] == features[src*8+k]) { slot = int(j); break; }
+        slots[(base+i)*8+k] = slot; if (slot >= 0) claimed |= 1u << uint(slot);
+    }
+    for (uint k = 0; k < n; ++k) if (slots[(base+i)*8+k] < 0) {
+        uint available = (~claimed) & (~mask) & 255u;
+        if (!available) available = (~claimed) & 255u;
+        uint slot = ctz(available), bit = 1u << slot;
+        if (mask & bit) reset |= bit;
+        slots[(base+i)*8+k] = int(slot); oldFeatures[id*8+slot] = features[src*8+k]; claimed |= bit;
+    }
+    occupied[id] = claimed;
+    if (reset) {
+        for (uint k = 0; k < 8; ++k) if (reset & (1u<<k)) for (uint r = 0; r < CONTACT_ROWS; ++r) warm[id*WARM_ROWS+k*CONTACT_ROWS+r] = 0;
+        for (uint r = POINT_ROWS; r < WARM_ROWS; ++r) warm[id*WARM_ROWS+r] = 0;
+        for (uint r = 0; r < ANCHOR_WORDS; ++r) anchors[id*ANCHOR_WORDS+r] = 0;
+    }
+}
+
+kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],
+    const device uint2* historyState [[buffer(1)]], const device uint* reserved [[buffer(2)]],
+    device uint* occupied [[buffer(3)]], const device atomic_uint* errors [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint w = tid / p.capacity, j = tid % p.capacity;
+    if (w >= p.worlds || j >= historyState[w].y) return;
+    if (atomic_load_explicit(errors, memory_order_relaxed) != 0) return;
+    if (!reserved[w*p.capacity+j]) occupied[w*p.capacity+j] = 0;
+}
+
+kernel void contact_pairs_compact(constant PrepareParams& p [[buffer(0)]],
+    const device int* starts [[buffer(1)]], const device int* source [[buffer(2)]],
+    const device int* inA [[buffer(3)]], const device int* inB [[buffer(4)]],
+    const device int* inIdentity [[buffer(5)]], const device int* inSlots [[buffer(6)]],
+    device int* outSource [[buffer(7)]], device int* outA [[buffer(8)]], device int* outB [[buffer(9)]],
+    device int* outIdentity [[buffer(10)]], device int* outSlots [[buffer(11)]], device int* outWorld [[buffer(12)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint w = tid / p.capacity, i = tid % p.capacity;
+    if (w >= p.worlds || i >= uint(starts[w+1]-starts[w])) return;
+    uint from = w*p.capacity+i, to = uint(starts[w])+i;
+    outSource[to]=source[from];outA[to]=inA[from];outB[to]=inB[from];outIdentity[to]=inIdentity[from];outWorld[to]=int(w);
+    for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k]|((k==0 && p.grouped)?(1<<24):0);
+}

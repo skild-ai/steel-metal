@@ -1,0 +1,993 @@
+import simd
+import SimCore
+import Dispatch
+
+@inline(__always)
+func fpgsDragIntegrationTime(rate: Float, dt: Float) -> Float {
+    let x = rate * dt
+    return x < 0.01 ? dt*(0.5+x*(1/12-x*x/720)) : (x / -expm1(-x)-1)/rate
+}
+
+/// Mutable per-step simulation state in generalized coordinates.
+public struct FPGSState {
+    /// Actual accumulated time; retained across backend switches and reset with state.
+    public var time: Double = 0
+    public var q: [Float]
+    public var qd: [Float]
+    /// Per-DOF drive targets (position/velocity), joint-space applied torque.
+    public var targetPos: [Float]
+    public var targetVel: [Float]
+    public var appliedTau: [Float]
+
+    public init(model: FPGSModel) {
+        q = model.initialQ
+        qd = model.initialQd
+        targetPos = model.initialTargetPos
+        targetVel = model.initialTargetVel
+        appliedTau = Array(repeating: 0, count: model.dofCount)
+    }
+
+    @inline(__always)
+    func hasExpectedLayout(for model: FPGSModel) -> Bool {
+        q.count == model.coordCount
+            && qd.count == model.dofCount
+            && targetPos.count == model.dofCount
+            && targetVel.count == model.dofCount
+            && appliedTau.count == model.dofCount
+    }
+
+    @inline(__always)
+    func preconditionLayout(for model: FPGSModel) {
+        precondition(hasExpectedLayout(for: model),
+                     "FPGS state layout does not match its model")
+    }
+}
+
+@inline(__always)
+func fpgsPreconditionTimeStep(_ dt: Float) {
+    precondition(dt.isFinite && dt > 0,
+                 "FPGS timestep must be finite and positive")
+}
+
+/// Backend-neutral rigid state reconstructed from reduced coordinates.
+public struct FPGSBodyState: Sendable {
+    public let pose: Transform
+    public let linearVelocity: F3
+    public let angularVelocity: F3
+
+    public init(pose: Transform, linearVelocity: F3,
+                angularVelocity: F3) {
+        self.pose = pose
+        self.linearVelocity = linearVelocity
+        self.angularVelocity = angularVelocity
+    }
+}
+
+/// CPU reference implementation of the FeatherPGS pipeline (matrix-free,
+/// immediate articulated response, implicit-PD drives). This is the oracle
+/// the Metal backend is validated against; clarity beats speed here, but the
+/// data flow deliberately mirrors the GPU kernel decomposition
+/// so the two implementations stay
+/// reviewable side by side.
+public final class FPGSCPUSolver {
+    static let contactHardTarget: UInt8 = 1 << 0
+    static let contactInvalidHistory: UInt8 = 1 << 1
+    static let contactImpact: UInt8 = 1 << 2
+    static let contactStartedSliding: UInt8 = 1 << 3
+    static let contactRetainedStiction: UInt8 = 1 << 4
+
+    public let model: FPGSModel
+    let contactTreeLayoutSupported: Bool
+    public let capacity: FPGSCapacity
+    public let contactStorage: FPGSContactStorage
+    public var options: FPGSOptions {
+        didSet {
+            if options.angularDamping != oldValue.angularDamping { invalidateMassMatrix() }
+        }
+    }
+    /// Runtime gravity is backend state, not immutable compiled topology.
+    public var gravity: F3
+    public internal(set) var lastStageTimings = FPGSStageTimings()
+    var timingStepStart: UInt64 = 0
+
+    // ── Stage workspaces (persist across steps; sized once) ──────────────
+    // Body-space (articulation-origin-centered, world-aligned)
+    var bodyQ: [Transform]           // world body frames
+    var bodyComWorld: [F3]           // world COM positions
+    var articulationOrigin: [F3]     // root COM at step start
+    var jointS: [SpatialVector]      // motion subspace per DOF
+    var bodyIs: [CompositeInertia]   // physical inertia at each body COM
+    var bodyIc: [CompositeInertia]   // subtree inertia at its composite COM
+    var bodyV: [SpatialVector]       // spatial velocity
+    var bodyA: [SpatialVector]       // physical COM/ angular bias acceleration
+    var bodyBias: [SpatialVector]    // world-aligned bias wrench at each COM
+    var bodyFt: [SpatialVector]      // accumulated wrench at each parent COM
+
+    // Generalized
+    var tau: [Float]
+    var qdWork: [Float]              // incoming qd feeding dynamics
+    let scalarDriftArts: [Bool]
+    let scalarDriftJoints: [Int]
+    var scalarDriftWorkspace: FPGSCPUSolver?
+    var vHat: [Float]                // predictor
+    var vOut: [Float]                // solved velocity
+    var vSnap: [Float]               // position-pass velocity (split solve)
+
+    // Drive rows (implicit PD)
+    var driveK: [Float]              // implicit motor + passive material augmentation
+
+    // Per-articulation dense factorization
+    var H: [[Float]]                 // [art][d*n + c]
+    var preciseFactors: [[Double]] = []
+    var L: [[Float]]
+    let freeRotationFlows: [Bool]
+    let centroidalTranslationArts: [Int]
+    var factorScale: [Float]         // reused diagonal equilibration scratch
+
+    // ── Constraint rows (per world) ─────────────────────────────────────
+    // Two-block sparse representation: a row touches at most two
+    // articulation DOF slices (contact between two trees), each of width
+    // <= FPGSCPUSolver.maxBlockDofs. Storage per row is fixed at
+    // 2 * maxBlockDofs floats for J and Y, so per-row cost is O(block
+    // widths) — independent of the world's total DOF count. This is what
+    // makes single-world pile scenes (hundreds of free bodies) tractable
+    // and is shared verbatim with the Metal layout.
+    final class Rows {
+        var count = 0
+        var contactEnd = 0           // rows [closureEnd, contactEnd) are contacts
+        var limitEnd = 0             // rows [0, limitEnd) are joint limits
+        var closureEnd = 0           // rows [limitEnd, closureEnd) are closures
+        // velocity-limit rows occupy [contactEnd, count)
+
+        // Manually allocated buffers, not Swift arrays. The GS sweep touches
+        // these tens of millions of times per second; Swift arrays add a
+        // bounds check and (through a class property) ARC traffic to every
+        // single access. Subscript syntax is identical, so call sites read
+        // the same. FLAT layout: row i occupies [i*stride, (i+1)*stride).
+        let blockStart: UnsafeMutablePointer<SIMD2<Int32>>
+        let blockWidth: UnsafeMutablePointer<SIMD2<Int32>>
+        let J: UnsafeMutablePointer<Float>
+        let Y: UnsafeMutablePointer<Float>
+        let diag: UnsafeMutablePointer<Float>
+        let rhs: UnsafeMutablePointer<Float>
+        let rhsUnbiased: UnsafeMutablePointer<Float>
+        let lambda: UnsafeMutablePointer<Float>
+        let type: UnsafeMutablePointer<RowType>
+        /// Friction/patch-moment rows store their normal-row index.
+        let parent: UnsafeMutablePointer<Int>
+        let mu: UnsafeMutablePointer<Float>
+        let phi: UnsafeMutablePointer<Float>
+        let restitution: UnsafeMutablePointer<Float>
+        let targetVelocity: UnsafeMutablePointer<Float>
+        /// Bit mask computed with the position RHS. Active surface rows may
+        /// use zero-centered regularization; speculative and restitution rows
+        /// must remain hard because their target velocity is physical.
+        let contactFlags: UnsafeMutablePointer<UInt8>
+        /// Convex support polygon for a patch, stored on its normal row.
+        /// At most eight contact points survive the shared manifold seam.
+        let patchSupportCount: UnsafeMutablePointer<Int32>
+        let patchSupport: UnsafeMutablePointer<SIMD2<Float>>
+        let stride: Int
+        private let maxRows: Int
+
+        init(maxRows: Int, stride: Int) {
+            self.stride = stride
+            self.maxRows = maxRows
+            func floats(_ n: Int) -> UnsafeMutablePointer<Float> {
+                let p = UnsafeMutablePointer<Float>.allocate(capacity: max(n, 1))
+                p.initialize(repeating: 0, count: max(n, 1))
+                return p
+            }
+            blockStart = .allocate(capacity: maxRows)
+            blockStart.initialize(repeating: SIMD2(-1, -1), count: maxRows)
+            blockWidth = .allocate(capacity: maxRows)
+            blockWidth.initialize(repeating: SIMD2(0, 0), count: maxRows)
+            J = floats(maxRows * stride)
+            Y = floats(maxRows * stride)
+            diag = floats(maxRows)
+            rhs = floats(maxRows)
+            rhsUnbiased = floats(maxRows)
+            lambda = floats(maxRows)
+            mu = floats(maxRows)
+            phi = floats(maxRows)
+            restitution = floats(maxRows)
+            targetVelocity = floats(maxRows)
+            contactFlags = .allocate(capacity: maxRows)
+            contactFlags.initialize(repeating: 0, count: maxRows)
+            patchSupportCount = .allocate(capacity: maxRows)
+            patchSupportCount.initialize(repeating: 0, count: maxRows)
+            patchSupport = .allocate(capacity: maxRows * 8)
+            patchSupport.initialize(repeating: .zero, count: maxRows * 8)
+            type = .allocate(capacity: maxRows)
+            type.initialize(repeating: .contact, count: maxRows)
+            parent = .allocate(capacity: maxRows)
+            parent.initialize(repeating: -1, count: maxRows)
+        }
+
+        deinit {
+            blockStart.deallocate(); blockWidth.deallocate()
+            J.deallocate(); Y.deallocate(); diag.deallocate()
+            rhs.deallocate(); rhsUnbiased.deallocate(); lambda.deallocate()
+            mu.deallocate(); phi.deallocate(); restitution.deallocate()
+            targetVelocity.deallocate()
+            contactFlags.deallocate()
+            patchSupportCount.deallocate(); patchSupport.deallocate()
+            type.deallocate(); parent.deallocate()
+        }
+
+        func clear() {
+            count = 0; contactEnd = 0; limitEnd = 0; closureEnd = 0
+        }
+    }
+
+    /// Widest articulation slice a row block can address. The CPU solver
+    /// affords 128 (row storage only scales; loop cost tracks the ACTUAL
+    /// width) so TreeBudget.cpu can keep e.g. a whole wrecking-ball chain
+    /// (33 DOFs) as one tree — a mid-chain closure caps the sustainable
+    /// tension at recoveryCap·dt/compliance ≈ 200 N and a 260 kg ball rips
+    /// it. Metal keeps its own BLOCK_DOFS = 32.
+    static let maxBlockDofs = 128
+    /// Per-MODEL block width: the widest articulation this model actually
+    /// has, not the 128 cap. Rows in a scene of free bodies are 6 wide, so
+    /// a fixed 128-wide stride would zero and stream 21x the memory it
+    /// needs — the row arrays stop fitting in cache and both buildRows and
+    /// the GS sweep pay for it.
+    let blockDofs: Int
+    /// Floats per constraint row in the flat J/Y arrays (two blocks).
+    let rowStride: Int
+
+    enum RowType: Int32 {
+        case contact = 0
+        case friction = 2
+        case jointLimit = 3
+        case velocityLimit = 4
+        /// Loop-closure row: no impulse projection, both signs allowed.
+        case bilateral = 5
+        /// Scalar patch moment: rectangular tipping or torsion. This keeps
+        /// the common support path identical to the original hot loop.
+        case patchMoment = 6
+        /// Coupled tipping pair for a non-rectangular support polygon.
+        case patchTipping = 7
+        /// Implicit PD impulse with an authored finite effort bound.
+        case drive = 8
+        /// Physical relative-angular inertia within a closure block, not a spring.
+        case rotor = 9
+    }
+
+    var stepCounter = 0
+    var massFactorTimeStep: Float?
+
+    /// Invalidate cached mass factors after an externally authored pose edit.
+    /// Ordinary integration retains the explicit `massMatrixInterval` policy.
+    /// Timestep changes and `resetHistory()` invalidate automatically.
+    public func invalidateMassMatrix() {
+        massFactorTimeStep = nil
+    }
+    /// Per-body point-speed bound feeding the speculative contact margin.
+    var bodySpeedBound: [Float] = []
+    let bodyRadius: [Float]
+    let bodyHasResponseDof: [Bool]
+
+    var rows: [Rows]
+    var positionLambdaSnapshot: [[Float]]
+    public internal(set) var rowCapacityUsage: [FPGSRowCapacityUsage]
+    /// Global DOF → owning articulation (block responses need it).
+    let articulationOfDof: [Int]
+    /// Deterministic collision pair list (ground pairs then body-body pairs
+    /// in (a < b) order — identical to the Metal pair enumeration) and the
+    /// per-(pair, slot, rowInContact) warm-start impulse store.
+    let pairBodyA: [Int32]
+    let pairBodyB: [Int32]
+    /// Built-in box manifold features use the same bounded slot assignment
+    /// as external contacts; geometry is never discarded to preserve a slot.
+    var nativeFeatureSlots: [FPGSContactFeatureSlots]
+    var closureFactors: [Float]
+    var warmLambda: [Float]
+    var rowIdentity: [[Int]] = []
+    /// Persistent topology state for finite-strength closures. Breakage is
+    /// committed after the position solve and takes effect next substep.
+    var closureBroken: [Bool]
+    public var brokenClosureCount: Int {
+        closureBroken.lazy.filter { $0 }.count
+    }
+
+    struct PatchFrictionAnchor {
+        var localA = F3.zero
+        var localB = F3.zero
+        var normal = F3.zero
+        var tangent0 = F3.zero
+        var lastSeenStep = Int.min
+        var slipped = false
+        var featureMask: UInt8 = 0
+        var hasPositionAnchor = false
+        var pointManifold = false
+        var pointStickingMask: UInt8 = 0
+        var pointLoadedMask: UInt8 = 0
+        var relativeRotation = Quat(real: 1, imag: .zero)
+    }
+    var patchFrictionAnchors: [PatchFrictionAnchor]
+
+    struct ExternalPairKey: Hashable {
+        let world: Int32
+        let shapeA: Int32
+        let shapeB: Int32
+    }
+    /// External pairs are assigned a persistent warm-start block on
+    /// first sight. The dictionary changes only when contact topology does.
+    var externalPairIdentity: [ExternalPairKey: Int] = [:]
+    /// Reverse ownership makes cold-slot recycling O(1). Scanning the pair
+    /// dictionary for every newly observed pair made a dense first frame
+    /// quadratic even though contact generation and solving were linear.
+    var externalPairKeyByIdentity: [ExternalPairKey?]
+    var externalPairIdentityLimit = 0
+    var externalFeatureSlots: [FPGSContactFeatureSlots]
+    let contactPairWarmCapacity: Int
+
+    public init(model: FPGSModel, options: FPGSOptions = FPGSOptions(),
+                capacity: FPGSCapacity = FPGSCapacity(),
+                contactStorage: FPGSContactStorage = .compatible) {
+        self.model = model
+        contactTreeLayoutSupported = fpgsSupportsContactTreeLayout(model)
+        let kineticArts = model.scalarKineticArticulations
+        scalarDriftArts = kineticArts
+        scalarDriftJoints = (0..<model.jointCount).filter { j in
+            kineticArts[Int(model.jointArticulation[j])]
+                && model.jointType[j] != FPGSJointType.fixed.rawValue
+        }
+        freeRotationFlows = model.freeRotationFlows
+        centroidalTranslationArts = model.centroidalTranslationFlows.enumerated().compactMap { $0.element ? $0.offset : nil }
+        self.contactStorage = contactStorage
+        self.options = options
+        self.capacity = capacity
+        gravity = model.gravity
+        bodyQ = Array(repeating: .identity, count: model.bodyCount)
+        bodyComWorld = Array(repeating: .zero, count: model.bodyCount)
+        articulationOrigin = Array(repeating: .zero, count: model.articulationCount)
+        jointS = Array(repeating: .zero, count: model.dofCount)
+        bodyIs = Array(repeating: .zero, count: model.bodyCount)
+        bodyIc = Array(repeating: .zero, count: model.bodyCount)
+        bodyV = Array(repeating: .zero, count: model.bodyCount)
+        bodyA = Array(repeating: .zero, count: model.bodyCount)
+        bodyBias = Array(repeating: .zero, count: model.bodyCount)
+        bodyFt = Array(repeating: .zero, count: model.bodyCount)
+        tau = Array(repeating: 0, count: model.dofCount)
+        qdWork = tau; vHat = tau; vOut = tau; vSnap = tau
+        driveK = tau
+        H = (0..<model.articulationCount).map { art in
+            let n = Int(model.articulationDofCount[art])
+            return Array(repeating: 0, count: n * n)
+        }
+        L = H
+        let widest = max(6, Int(model.articulationDofCount.max() ?? 6))
+        precondition(widest <= Self.maxBlockDofs,
+                     "FPGS CPU articulation exceeds the 128-DOF row block limit")
+        factorScale = Array(repeating: 1, count: widest)
+        blockDofs = widest
+        rowStride = 2 * blockDofs
+        let stride = rowStride
+        rows = (0..<model.worldCount).map { _ in
+            Rows(maxRows: capacity.maxRowsPerWorld, stride: stride)
+        }
+        positionLambdaSnapshot = (0..<model.worldCount).map { _ in
+            Array(repeating: 0, count: capacity.maxRowsPerWorld)
+        }
+        rowCapacityUsage = (0..<model.worldCount).map { _ in
+            FPGSRowCapacityUsage(capacity: capacity.maxRowsPerWorld,
+                                 demanded: 0, emitted: 0)
+        }
+        bodyRadius = model.bodyShape.map { shape -> Float in
+            switch shape {
+            case .none: return 0
+            case .sphere(let r): return r
+            case .box(let h): return simd_length(h)
+            case .capsule(let r, let hl): return r + hl
+            }
+        }
+        bodyHasResponseDof = model.bodyHasResponseDof
+        bodySpeedBound = Array(repeating: 0, count: model.bodyCount)
+        var dofArt = [Int](repeating: 0, count: model.dofCount)
+        for a in 0..<model.articulationCount {
+            let s0 = Int(model.articulationDofStart[a])
+            let s1 = s0 + Int(model.articulationDofCount[a])
+            for d in s0..<s1 { dofArt[d] = a }
+        }
+        articulationOfDof = dofArt
+        let pairs = fpgsInternalPairs(model: model, response: bodyHasResponseDof,
+                                      storage: contactStorage)
+        let pa = pairs.a, pb = pairs.b
+        pairBodyA = pa
+        pairBodyB = pb
+        nativeFeatureSlots = Array(repeating: FPGSContactFeatureSlots(), count: pa.count)
+        let externalCapacity = model.contactBodyOfShape.isEmpty
+            ? 0 : capacity.maxContactPairsPerWorld * model.worldCount
+        contactPairWarmCapacity = max(max(pa.count, 1), externalCapacity)
+        // Built-in and external collision paths are mutually exclusive and
+        // share the bounded pair region. Closure rows live after it.
+        closureFactors = Array(repeating: 0, count: model.closureBodyA.count * 36)
+        warmLambda = Array(repeating: 0,
+                           count: contactPairWarmCapacity
+                               * FPGSWarmLayout.rowsPerPair
+                               + model.closureBodyA.count * 6)
+        closureBroken = Array(repeating: false,
+                              count: model.closureBodyA.count)
+        patchFrictionAnchors = Array(
+            repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
+        externalPairIdentityLimit = externalCapacity
+        externalPairKeyByIdentity = Array(
+            repeating: nil, count: externalPairIdentityLimit)
+        externalFeatureSlots = Array(repeating: FPGSContactFeatureSlots(),
+                                     count: externalPairIdentityLimit)
+        rowIdentity = (0..<model.worldCount).map { _ in
+            Array(repeating: -1, count: capacity.maxRowsPerWorld)
+        }
+    }
+
+    /// Clear persistent solver state while keeping the compiled model and
+    /// allocations. Ordinary state edits deliberately preserve history.
+    public func resetHistory() {
+        invalidateMassMatrix()
+        nativeFeatureSlots = Array(repeating: FPGSContactFeatureSlots(), count: pairBodyA.count)
+        for i in warmLambda.indices { warmLambda[i] = 0 }
+        closureBroken = Array(repeating: false,
+                              count: model.closureBodyA.count)
+        for world in rows.indices {
+            for i in 0..<capacity.maxRowsPerWorld {
+                rows[world].lambda[i] = 0
+                positionLambdaSnapshot[world][i] = 0
+            }
+        }
+        patchFrictionAnchors = Array(
+            repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
+        externalPairIdentity.removeAll(keepingCapacity: true)
+        externalPairKeyByIdentity = Array(
+            repeating: nil, count: externalPairIdentityLimit)
+        externalFeatureSlots = Array(
+            repeating: FPGSContactFeatureSlots(),
+            count: externalPairIdentityLimit)
+        stepCounter = 0
+    }
+
+    /// World poses of every body for the given state (render bridges).
+    public func worldPoses(_ state: FPGSState) -> [Transform] {
+        state.preconditionLayout(for: model)
+        forwardKinematics(state)
+        return bodyQ
+    }
+
+    /// Poses and body-origin velocities in world coordinates. This feeds
+    /// collision producers and render bridges without inventing an AVBD
+    /// proxy velocity of zero.
+    public func worldBodyStates(_ state: FPGSState) -> [FPGSBodyState] {
+        updateBodyMotion(state)
+        return (0..<model.bodyCount).map { body in
+            let art = Int(model.jointArticulation[jointOfBody(body)])
+            let spatial = bodyV[body]
+            let relative = bodyQ[body].position - articulationOrigin[art]
+            return FPGSBodyState(
+                pose: bodyQ[body],
+                linearVelocity: spatial.lin
+                    + simd_cross(spatial.ang, relative),
+                angularVelocity: spatial.ang)
+        }
+    }
+
+    /// Publish authored scene-body states through the backend-neutral app
+    /// boundary. The explicit map prevents FPGS's tree-first body ordering
+    /// from leaking into rendering or collision generation.
+    public func bodyPoseStream(_ state: FPGSState,
+                               sceneBodyOfFPGSBody: [Int]) -> BodyPoseStream {
+        precondition(sceneBodyOfFPGSBody.count == model.bodyCount,
+                     "FPGS body map does not match model")
+        updateBodyMotion(state)
+        let dynamic = (0..<model.bodyCount).map { body -> BodyPoseRecord in
+            let art = Int(model.jointArticulation[jointOfBody(body)])
+            let spatial = bodyV[body]
+            let relative = bodyQ[body].position - articulationOrigin[art]
+            return BodyPoseRecord(
+                body: sceneBodyOfFPGSBody[body],
+                position: bodyQ[body].position,
+                rotation: bodyQ[body].rotation,
+                linearVelocity: spatial.lin
+                    + simd_cross(spatial.ang, relative),
+                angularVelocity: spatial.ang)
+        }
+        guard !model.kinematicRotations.isEmpty else { return BodyPoseStream(records: dynamic) }
+        return BodyPoseStream(records: dynamic + model.kinematicRotations.map { $0.pose(at: state.time) })
+    }
+
+    /// Map a mouse-spring force at a world point on `body` into joint-space
+    /// applied torques (tau += J_pointᵀ f), including velocity damping at
+    /// the grabbed point. General over the kinematic chain, so links of
+    /// ropes and articulations drag correctly, not just free bodies.
+    public func applyPointSpring(body: Int, localAnchor: F3, worldTarget: F3,
+                                 stiffness: Float, damping: Float,
+                                 state: inout FPGSState) {
+        updateBodyMotion(state)
+        let point = bodyQ[body].point(localAnchor)
+        var joint = jointOfBody(body)
+        let art = Int(model.jointArticulation[joint])
+        let origin = articulationOrigin[art]
+        let rel = point - origin
+        let v = bodyV[body]
+        let pointVel = v.lin + simd_cross(v.ang, rel)
+        let force = stiffness * (worldTarget - point) - damping * pointVel
+        while joint >= 0 {
+            let ds = Int(model.jointQdStart[joint])
+            let de = Int(model.jointQdStart[joint + 1])
+            for d in ds..<de {
+                let s = jointS[d]
+                let vRow = s.lin + simd_cross(s.ang, rel)
+                state.appliedTau[d] += simd_dot(vRow, force)
+            }
+            joint = Int(model.jointAncestor[joint])
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Stage 1 — forward kinematics
+    // ════════════════════════════════════════════════════════════════════
+
+    func jointTransform(_ j: Int, q: [Float]) -> Transform {
+        let type = FPGSJointType(rawValue: model.jointType[j])!
+        let qs = Int(model.jointQStart[j])
+        switch type {
+        case .prismatic:
+            return Transform(position: model.jointAxis[j] * q[qs],
+                             rotation: Quat(real: 1, imag: .zero))
+        case .revolute:
+            return Transform(position: .zero,
+                             rotation: Quat(angle: q[qs], axis: model.jointAxis[j]))
+        case .fixed:
+            return .identity
+        case .ball:
+            return Transform(position: .zero,
+                             rotation: Quat(ix: q[qs], iy: q[qs + 1],
+                                            iz: q[qs + 2], r: q[qs + 3]))
+        case .free:
+            return Transform(position: F3(q[qs], q[qs + 1], q[qs + 2]),
+                             rotation: Quat(ix: q[qs + 3], iy: q[qs + 4],
+                                            iz: q[qs + 5], r: q[qs + 6]))
+        }
+    }
+
+    func forwardKinematics(_ state: FPGSState) {
+        for art in 0..<model.articulationCount {
+            forwardKinematics(state, art: art)
+        }
+    }
+
+    func forwardKinematics(_ state: FPGSState, art: Int) {
+        do {
+            let jStart = Int(model.articulationJointStart[art])
+            let jEnd = Int(model.articulationJointStart[art + 1])
+            for j in jStart..<jEnd {
+                let parent = Int(model.jointParent[j])
+                let child = Int(model.jointChild[j])
+                var xwpj = model.jointXp[j]
+                if parent >= 0 { xwpj = bodyQ[parent] * xwpj }
+                let xj = jointTransform(j, q: state.q)
+                let xwc = xwpj * xj * model.jointXc[j].inverse
+                bodyQ[child] = xwc
+                bodyComWorld[child] = xwc.point(model.bodyCom[child])
+            }
+            // Origin = root body COM (articulation-local solve frame anchor).
+            let rootChild = Int(model.jointChild[jStart])
+            articulationOrigin[art] = bodyComWorld[rootChild]
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Stage 1b — inverse dynamics sweep: S vectors, spatial inertia,
+    // velocities, bias forces (Newton eval_rigid_id / compute_link_velocity)
+    // ════════════════════════════════════════════════════════════════════
+
+    func inverseDynamics(_ state: FPGSState, dt: Float = 0, freeDrift: Bool = false) {
+        for art in 0..<model.articulationCount {
+            inverseDynamics(state, dt: dt, art: art, freeDrift: freeDrift)
+        }
+    }
+
+    /// Update only the kinematic quantities needed by collision, rendering,
+    /// and point-force mapping. These consumers do not need spatial inertia,
+    /// gravity, Coriolis, or damping bias from the full inverse-dynamics pass.
+    func updateBodyMotion(_ state: FPGSState) {
+        state.preconditionLayout(for: model)
+        qdWork = state.qd
+        forwardKinematics(state)
+        for art in 0..<model.articulationCount { motionSweep(state, art: art) }
+    }
+
+    /// Motion-subspace and velocity recursion for one articulation. FK must
+    /// have populated body poses and the articulation solve-frame origin.
+    func motionSweep(_ state:FPGSState, art: Int) {
+        let origin = articulationOrigin[art]
+        let jStart = Int(model.articulationJointStart[art])
+        let jEnd = Int(model.articulationJointStart[art + 1])
+        for j in jStart..<jEnd {
+            let type = FPGSJointType(rawValue: model.jointType[j])!
+            let parent = Int(model.jointParent[j])
+            let child = Int(model.jointChild[j])
+            let ds = Int(model.jointQdStart[j])
+
+            var xwpj = model.jointXp[j]
+            if parent >= 0 { xwpj = bodyQ[parent] * xwpj }
+            let anchorLocal = xwpj.position - origin
+            let rot = xwpj.rotation
+
+            var vj = SpatialVector.zero
+            switch type {
+            case .prismatic:
+                let axis = rot.act(model.jointAxis[j])
+                // Pure translation has no lever term.
+                jointS[ds] = SpatialVector(lin: axis, ang: .zero)
+                vj = qdWork[ds] * jointS[ds]
+            case .revolute:
+                let axis = rot.act(model.jointAxis[j])
+                jointS[ds] = SpatialVector(lin: .zero, ang: axis)
+                    .twistTranslated(destMinusSource: -anchorLocal)
+                vj = qdWork[ds] * jointS[ds]
+            case .fixed:
+                break
+            case .ball:
+                for a in 0..<3 {
+                    var e = F3.zero; e[a] = 1
+                    let axis = rot.act(e)
+                    jointS[ds + a] = SpatialVector(lin: .zero, ang: axis)
+                        .twistTranslated(destMinusSource: -anchorLocal)
+                    vj = vj + qdWork[ds + a] * jointS[ds + a]
+                }
+            case .free:
+                // Public convention: (v_com_world, ω_world), with the
+                // basis rotated by the authored root-anchor rotation.
+                for a in 0..<3 {
+                    var e = F3.zero; e[a] = 1
+                    let axis = rot.act(e)
+                    jointS[ds + a] = SpatialVector(lin: axis, ang: .zero)
+                    jointS[ds + 3 + a] = SpatialVector(lin: .zero, ang: axis)
+                }
+                let vLocal = F3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2])
+                let wLocal = F3(qdWork[ds + 3], qdWork[ds + 4],
+                                qdWork[ds + 5])
+                vj = SpatialVector(lin: rot.act(vLocal), ang: rot.act(wLocal))
+            }
+
+            let vParent = parent >= 0 ? bodyV[parent] : .zero
+            let aParent = parent >= 0 ? bodyA[parent] : .zero
+            let v = vParent + vj
+            bodyV[child] = v
+            if type == .free {
+                if parent < 0 {
+                    // Free-root coordinates are COM velocity and angular
+                    // velocity in a fixed basis: qdd=0 means zero physical bias.
+                    bodyA[child] = .zero
+                } else {
+                    // Preserve the existing non-root free-joint coordinate
+                    // convention through an explicit spatial/physical conversion.
+                    let pc=bodyComWorld[parent]-origin,cc=bodyComWorld[child]-origin
+                    let vp=vParent.lin+simd_cross(vParent.ang,pc)
+                    let parentSpatial=SpatialVector(lin:aParent.lin-simd_cross(aParent.ang,pc)-simd_cross(vParent.ang,vp),ang:aParent.ang)
+                    let spatial=parentSpatial+v.crossMotion(vj)
+                    let vc=v.lin+simd_cross(v.ang,cc)
+                    bodyA[child]=SpatialVector(lin:spatial.lin+simd_cross(spatial.ang,cc)+simd_cross(v.ang,vc),ang:spatial.ang)
+                }
+            } else {
+                let r=childCOMOffset(j,state:state)
+                let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
+                let relativeLinear=type == .prismatic ? vj.lin:simd_cross(vj.ang,childArm)
+                let linear=aParent.lin+simd_cross(aParent.ang,r)
+                    + simd_cross(vParent.ang,simd_cross(vParent.ang,r))
+                    + 2*simd_cross(vParent.ang,relativeLinear)
+                    + simd_cross(vj.ang,simd_cross(vj.ang,childArm))
+                bodyA[child]=SpatialVector(lin:linear,ang:aParent.ang+simd_cross(vParent.ang,vj.ang))
+            }
+        }
+    }
+
+    /// Parent COM -> child COM, assembled from local joint geometry.
+    /// World-aligned, but independent of the world's translation.
+    func childCOMOffset(_ j:Int,state:FPGSState)->F3 {
+        let parent=Int(model.jointParent[j]),child=Int(model.jointChild[j])
+        let type=FPGSJointType(rawValue:model.jointType[j])!
+        if type == .free, parent >= 0 {return bodyComWorld[child]-bodyComWorld[parent]}
+        var joint=model.jointXp[j]
+        let parentArm:F3
+        if parent>=0 {
+            parentArm=bodyQ[parent].rotation.act(joint.position-model.bodyCom[parent])
+            joint=bodyQ[parent]*joint
+        } else {parentArm=joint.position}
+        let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
+        let slide=type == .prismatic ? joint.rotation.act(model.jointAxis[j])*state.q[Int(model.jointQStart[j])]:.zero
+        return parentArm+slide+childArm
+    }
+
+    /// Single-articulation ID sweep (articulations are independent; the
+    /// implicit predictor's finite-difference columns re-run just one).
+    func inverseDynamics(_ state: FPGSState, dt: Float = 0, art: Int, freeDrift: Bool = false) {
+        do {
+            motionSweep(state, art: art)
+            let step = max(dt, 0)
+            let linearRate = max(model.authoredLinearDamping, 0)
+            // Body drag belongs in the articulated force/mass solve so
+            // constraints and coupled translation respond to its wrench.
+            // One integration weight for all drag wrenches keeps the frozen
+            // solve H+theta*C symmetric and passive, including mixed rates.
+            let dampingTime = fpgsDragIntegrationTime(
+                rate: max(linearRate, model.authoredAngularDamping, options.angularDamping), dt: step)
+            let linearScale = 1 + dampingTime * linearRate
+            let origin = articulationOrigin[art]
+            let jStart = Int(model.articulationJointStart[art])
+            let jEnd = Int(model.articulationJointStart[art + 1])
+            for j in jStart..<jEnd {
+                let child = Int(model.jointChild[j])
+                let v = bodyV[child]
+                let a = bodyA[child]
+
+                let comLocal = bodyComWorld[child] - origin
+                let rotation = bodyQ[child].rotation
+                let m = model.bodyMass[child]
+                let principal = model.bodyInertia[child]
+                // Evaluate physical force and gyroscopic torque at the COM.
+                // Expanding I*a + v×*(I*v) at the articulation origin
+                // subtracts O(m*r²*w²) terms to recover small rotor torques.
+                let vCom = v.lin + simd_cross(v.ang, comLocal)
+                let aCom = a.lin
+                let angularMomentum = rotation.act(principal * rotation.inverse.act(v.ang))
+                let rootDrag = model.jointParent[j] < 0 && model.jointType[j] == FPGSJointType.free.rawValue
+                    ? options.angularDamping : 0
+                let angularRate = max(rootDrag, model.authoredAngularDamping, 0)
+                let angularScale = 1 + dampingTime * angularRate
+                let angularForce = rotation.act(principal * rotation.inverse.act(a.ang))
+                    + (freeDrift && freeRotationFlows[art] ? .zero : simd_cross(v.ang, angularMomentum))
+                let drag = step > 0 ? m * linearRate : 0
+                let force = m * (aCom - gravity * model.bodyGravityScale[child]) + drag * vCom
+                bodyBias[child] = SpatialVector(lin: force,
+                    ang: angularForce + (step > 0 ? angularRate : 0) * angularMomentum)
+                let R = simd_float3x3(rotation)
+                bodyIs[child] = CompositeInertia(mass: m * linearScale,
+                    center: comLocal,
+                    rotational: R * simd_float3x3(diagonal: principal * angularScale) * R.transpose)
+            }
+        }
+    }
+
+    func computeTau(_ state: FPGSState, dt: Float) {
+        for art in 0..<model.articulationCount {
+            computeTau(state, dt: dt, art: art)
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Stage 1c — joint-space torques (backward RNEA) + implicit-PD drives
+    // ════════════════════════════════════════════════════════════════════
+
+    /// Single-articulation backward RNEA + drives (self-zeroing: resets its
+    /// own bodies' force accumulators and dof drive slots on entry).
+    func computeTau(_ state: FPGSState, dt: Float, art: Int) {
+        let jStart = Int(model.articulationJointStart[art])
+        let jEnd = Int(model.articulationJointStart[art + 1])
+        for j in jStart..<jEnd { bodyFt[Int(model.jointChild[j])] = .zero }
+        for j in stride(from: jEnd - 1, through: jStart, by: -1) {
+            let parent = Int(model.jointParent[j])
+            let child = Int(model.jointChild[j])
+            let f = bodyBias[child] + bodyFt[child]
+            let ds = Int(model.jointQdStart[j])
+            let de = Int(model.jointQdStart[j + 1])
+            let type=FPGSJointType(rawValue:model.jointType[j])!
+            let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
+            let comLocal=bodyComWorld[child]-articulationOrigin[art]
+            for d in ds..<de {
+                let s=jointS[d]
+                let linear=type == .revolute || type == .ball ? simd_cross(s.ang,childArm)
+                    : type == .free ? s.lin+simd_cross(s.ang,comLocal):s.lin
+                tau[d] = -(simd_dot(linear,f.lin)+simd_dot(s.ang,f.ang))+state.appliedTau[d]
+            }
+            if parent >= 0 {
+                let shifted=SpatialVector(lin:f.lin,ang:f.ang+simd_cross(childCOMOffset(j,state:state),f.lin))
+                bodyFt[parent] = bodyFt[parent] + shifted
+            }
+        }
+
+        // Implicit PD: K = ke·dt² + kd·dt onto the H diagonal;
+        // u0 = −(ke(q − q_t + dt·qd) + kd(qd − qd_t)), clamped to the
+        // actuator effort limit, added to tau.
+        let dofBase = Int(model.articulationDofStart[art])
+        let dofEnd = dofBase + Int(model.articulationDofCount[art])
+        // Passive torques are independent of bounded motor effort. Backward
+        // Euler is exact for scalar springs/dampers; the ball spring uses the
+        // principal rotation vector with an isotropic positive tangent k*I.
+        // This is a linearized implicit update, not a nonlinear equilibrium solve.
+        for d in dofBase..<dofEnd {
+            let k = model.passiveStiffness[d], c = model.passiveDamping[d]
+            driveK[d] = dt * c + dt * dt * k
+            tau[d] -= (c + dt * k) * state.qd[d]
+        }
+        for j in jStart..<jEnd {
+            guard model.jointQdStart[j+1] > model.jointQdStart[j] else { continue }
+            let d = Int(model.jointQdStart[j]), q = Int(model.jointQStart[j])
+            let k = model.passiveStiffness[d]
+            if k > 0 {
+                if model.jointType[j] == FPGSJointType.ball.rawValue {
+                    var r = SIMD4(state.q[q], state.q[q+1], state.q[q+2], state.q[q+3])
+                    if r.w < 0 { r = -r }
+                    let v = F3(r.x, r.y, r.z), n = simd_length(v)
+                    let error = n > 1e-7 ? v * (2 * atan2(n, r.w) / n) : 2 * v
+                    for axis in 0..<3 { tau[d+axis] -= k * error[axis] }
+                } else if model.jointType[j] == FPGSJointType.revolute.rawValue
+                            || model.jointType[j] == FPGSJointType.prismatic.rawValue {
+                    tau[d] -= k * state.q[q]
+                }
+            }
+        }
+        for j in jStart..<jEnd {
+            let type = FPGSJointType(rawValue: model.jointType[j])!
+            guard type == .revolute || type == .prismatic else { continue }
+            let d = Int(model.jointQdStart[j])
+            let c = Int(model.jointQStart[j])
+            let ke = model.targetKe[d]
+            let kd = model.targetKd[d]
+            // Finite-effort drives are bounded impulse rows in the contact
+            // solve. Leaving K in H after clipping u0 permits unbounded
+            // implicit resistance to external loads.
+            if model.effortLimit[d].isFinite { continue }
+            guard ke > 0 || kd > 0 else { continue }
+            let K = ke * dt * dt + kd * dt
+            guard K > 0 else { continue }
+            var positionError = state.q[c] - state.targetPos[d]
+            if type == .revolute {
+                let twoPi = 2 * Float.pi
+                positionError -= twoPi
+                    * ((positionError + .pi) / twoPi).rounded(.down)
+            }
+            var u0 = -(ke * (positionError + dt * state.qd[d])
+                       + kd * (state.qd[d] - state.targetVel[d]))
+            let cap = model.effortLimit[d]
+            if cap.isFinite { u0 = max(-cap, min(cap, u0)) }
+            driveK[d] += K
+            tau[d] += u0
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Stage 1d — CRBA mass matrix (composite inertia + ancestor chains)
+    // ════════════════════════════════════════════════════════════════════
+
+    func massMatrix() {
+        for art in 0..<model.articulationCount { massMatrix(art: art) }
+    }
+
+    func massMatrix(art: Int) {
+        let jStart = Int(model.articulationJointStart[art])
+        let jEnd = Int(model.articulationJointStart[art + 1])
+        for j in jStart..<jEnd {
+            let child = Int(model.jointChild[j])
+            bodyIc[child] = bodyIs[child]
+        }
+        for j in stride(from: jEnd - 1, through: jStart, by: -1) {
+            let anc = Int(model.jointAncestor[j])
+            if anc >= 0 {
+                let p = Int(model.jointChild[anc])
+                bodyIc[p] = bodyIc[p] + bodyIc[Int(model.jointChild[j])]
+            }
+        }
+
+        let n = Int(model.articulationDofCount[art])
+        let dofBase = Int(model.articulationDofStart[art])
+        for i in 0..<(n * n) { H[art][i] = 0 }
+        // For DOF i (of joint j): F = I_c[child(j)] · S_i couples with
+        // every DOF on the ancestor chain of j (including j itself).
+        for j in jStart..<jEnd {
+            let child = Int(model.jointChild[j])
+            let ds = Int(model.jointQdStart[j])
+            let de = Int(model.jointQdStart[j + 1])
+            for di in ds..<de {
+                let inertia = bodyIc[child]
+                let si = jointS[di].twistTranslated(destMinusSource: inertia.center)
+                let force = inertia.mass * si.lin
+                let torque = inertia.rotational * si.ang
+                let li = di - dofBase
+                var a = j
+                while a >= 0 {
+                    let as_ = Int(model.jointQdStart[a])
+                    let ae = Int(model.jointQdStart[a + 1])
+                    for dj in as_..<ae {
+                        let lj = dj - dofBase
+                        let sj = jointS[dj].twistTranslated(destMinusSource: inertia.center)
+                        let v = simd_dot(sj.lin, force) + simd_dot(sj.ang, torque)
+                        H[art][li * n + lj] = v
+                        H[art][lj * n + li] = v
+                    }
+                    a = Int(model.jointAncestor[a])
+                }
+            }
+        }
+        // Armature + implicit-PD stiffness on the diagonal.
+        for li in 0..<n {
+            H[art][li * n + li] += model.armature[dofBase + li] + driveK[dofBase + li]
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // Stage 2/3 — Cholesky, trisolve, predictor
+    // ════════════════════════════════════════════════════════════════════
+
+    func factorize() {
+        if scalarDriftArts.contains(true) { factorizePhysicalMass() }
+        for art in 0..<model.articulationCount where !scalarDriftArts[art] {
+            choleskyInPlace(from:H[art],into:&L[art],scale:&factorScale,
+                n:Int(model.articulationDofCount[art]))
+        }
+    }
+
+    func choleskyInPlace(from A: [Float], into Lout: inout [Float], n: Int) {
+        var scale = [Float](repeating: 1, count: n)
+        choleskyInPlace(from: A, into: &Lout, scale: &scale, n: n)
+    }
+
+    private func choleskyInPlace(from A: [Float], into Lout: inout [Float],
+                                 scale: inout [Float], n: Int) {
+        // Diagonal equilibration keeps a heavy payload from setting the
+        // numerical pivot floor for every light link in its chain. Factor
+        // B = D^-1 A D^-1 (unit diagonal), then store D*chol(B), which is
+        // still a factor of A and needs no special solve path.
+        for j in 0..<n { scale[j] = max(A[j * n + j], 1e-30).squareRoot() }
+        // Factor B + εI, not B with only a post-hoc pivot clamp. A clamp can
+        // leave the remaining Schur complement indefinite: the next column
+        // then divides by sqrt(ε) and grows without bound on almost-free
+        // twist modes (fine cords are the concrete case). Relative diagonal
+        // loading bounds the normalized mass condition at about 1/ε while
+        // changing well-resolved inertia by only ten parts per million.
+        let normalizedFloor: Float = 1e-5
+        for j in 0..<n {
+            let invScaleJ = 1 / scale[j]
+            var pivot: Float = 1 + normalizedFloor
+            for k in 0..<j {
+                let r = Lout[j * n + k] * invScaleJ
+                pivot -= r * r
+            }
+            let root = max(pivot, normalizedFloor).squareRoot()
+            Lout[j * n + j] = scale[j] * root
+            let invRoot = 1 / root
+            for i in (j + 1)..<n {
+                let invScaleI = 1 / scale[i]
+                var v = A[i * n + j] * invScaleI * invScaleJ
+                for k in 0..<j {
+                    v -= (Lout[i * n + k] * invScaleI)
+                        * (Lout[j * n + k] * invScaleJ)
+                }
+                Lout[i * n + j] = scale[i] * v * invRoot
+            }
+        }
+    }
+
+    /// Solve (L Lᵀ) x = b in place for one articulation.
+    func solveInPlace(art: Int, _ x: inout [Float], base: Int) {
+        let n = Int(model.articulationDofCount[art])
+        if !preciseFactors.isEmpty && !preciseFactors[art].isEmpty {
+            x.withUnsafeMutableBufferPointer { buffer in
+                if let values = buffer.baseAddress { solvePhysicalMass(art:art,values:values,base:base,count:n) }
+            }
+            return
+        }
+        let Lm = L[art]
+        for i in 0..<n {
+            var s = x[base + i]
+            for k in 0..<i { s -= Lm[i * n + k] * x[base + k] }
+            x[base + i] = s / Lm[i * n + i]
+        }
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            var s = x[base + i]
+            for k in (i + 1)..<n { s -= Lm[k * n + i] * x[base + k] }
+            x[base + i] = s / Lm[i * n + i]
+        }
+    }
+
+    func predictor(_ state: FPGSState, dt: Float) {
+        for art in 0..<model.articulationCount {
+            solveInPlace(art: art, &tau,
+                         base: Int(model.articulationDofStart[art]))
+        }
+        for d in 0..<model.dofCount { vHat[d] = qdWork[d] + tau[d] * dt }
+    }
+
+
+}
