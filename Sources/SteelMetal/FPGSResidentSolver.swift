@@ -32,10 +32,22 @@ public final class FPGSResidentSolver {
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
 
+    /// Newton-named configuration (see `FPGSSolverConfiguration`).
+    public convenience init(model: FPGSModel, initialState: FPGSState,
+                            producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
+                            options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
+                            configuration: FPGSSolverConfiguration) throws {
+        try self.init(model: model, initialState: initialState, producer: producer,
+                      bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+                      capacity: capacity, solveMode: configuration.solveMode,
+                      articulatedContactResponse: configuration.articulatedContactResponse)
+    }
+
     public init(model: FPGSModel, initialState: FPGSState,
                 producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
                 options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
-                solveMode: FPGSGPUSolveMode = .serial) throws {
+                solveMode: FPGSGPUSolveMode = .serial,
+                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
         guard model.kinematicRotations.isEmpty else {
             throw FPGSInputError.kinematicContactsRequireExternalStream
         }
@@ -45,7 +57,8 @@ public final class FPGSResidentSolver {
         self.producer = producer
         device = producer.device
         solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity,
-            device: producer.device, solveMode: solveMode, contactStorage: .externalOnly)
+            device: producer.device, solveMode: solveMode, contactStorage: .externalOnly,
+            articulatedContactResponse: articulatedContactResponse)
         try solver.validateSolveSchedule()
         try solver.prepareColoredScratch()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
