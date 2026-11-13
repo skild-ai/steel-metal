@@ -15,7 +15,7 @@ let package = Package(
         .target(name: "PhysicsFPGS", dependencies: ["SimCore"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
-        .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"]),
+        .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
     ],
     swiftLanguageVersions: [.v5]
 )
