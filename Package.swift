@@ -1,7 +1,8 @@
 // swift-tools-version: 5.10
 import PackageDescription
 
-// steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no demos, no learning code.
+// steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no learning code;
+// the demo scenes in SteelDemos are headless.
 let package = Package(
     name: "steel-metal",
     platforms: [.macOS(.v14), .iOS(.v17)],
@@ -9,12 +10,15 @@ let package = Package(
         .library(name: "SteelCore", targets: ["SteelCore"]),
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
+        .library(name: "SteelDemos", targets: ["SteelDemos"]),
     ],
     targets: [
         .target(name: "SteelCore"),
         .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
+        // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
+        .target(name: "SteelDemos", dependencies: ["SteelCore"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
