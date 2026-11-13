@@ -1,0 +1,104 @@
+# steel_metal (Python)
+
+Python front door to steel-metal, the Steel rigid-body solver on Metal. The API, the ownership
+rules for zero-copy buffers, and the C ABI are described in
+[Documentation/PythonAPI.md](../Documentation/PythonAPI.md).
+
+This package is pure Python. It loads `libSteelC.dylib`, which SwiftPM builds from
+`Sources/SteelC`, through ctypes. It looks for the library in this repository's
+`.build/release/` and then `.build/debug/`. Set `STEEL_METAL_BUILD=debug` (or `release`) to
+pick one.
+
+## Requirements
+
+Apple silicon, macOS 14 or later, Swift 6 (Xcode or the command-line tools), and
+[uv](https://docs.astral.sh/uv/) or any Python 3.10+.
+
+## Build and test
+
+All commands run from the repository root.
+
+```sh
+# 1. Build the C ABI library (.build/release/libSteelC.dylib)
+swift build -c release --product SteelC
+
+# 2. Create the virtual environment (python/.venv is git-ignored) with mlx, numpy and pytest
+uv venv python/.venv
+uv pip install --python python/.venv/bin/python mlx numpy pytest
+
+# 3. Run the tests
+cd python && .venv/bin/python -m pytest -q
+
+# 4. Run the coupling benchmark
+.venv/bin/python bench.py
+.venv/bin/python bench.py --links 16 --worlds 1024 16384 65536 --rounds 5
+```
+
+For a debug build, use `swift build --product SteelC`, then run the tests with
+`STEEL_METAL_BUILD=debug .venv/bin/python -m pytest -q`. The first sim on a machine compiles
+Metal shaders (about 10 s). After that, Metal's shader cache makes sim creation fast.
+
+To use the package from elsewhere, put `python/` on `PYTHONPATH`, or run
+`uv pip install -e python`. The library is still loaded from this checkout's `.build` directory.
+
+## What the tests cover
+
+- `tests/test_sim.py`: stepping changes state; worlds are independent (bitwise); deterministic
+  replay; substeps; masked reset restores only the masked worlds, and they replay the
+  trajectory from the reset state; `set_state` sets the reset state; reset leaves controls
+  alone; a PD drive tracks its target.
+- `tests/test_zero_copy.py`: numpy views alias the simulator's memory and keep it alive;
+  `mx.from_dlpack(copy=False)` imports the simulator's own MTLBuffer; writes on either side are
+  visible on the other; MLX actions are bound without a host copy and give trajectories
+  identical to numpy actions; MLX neither donates nor writes simulator memory; MLX views alias
+  while `mx.array` snapshots; DLPack exports are released; MLX reset masks work.
+- `tests/test_errors.py`: non-finite state, then failed until `set_state`; row-capacity
+  overflow; invalid models, sim arguments and inputs; models beyond Metal limits; closed sims.
+
+## Benchmark
+
+`bench.py` reports world-steps per second for N-link pendulum chains. Every mode runs the same
+PD controller, so the physics work is identical. Each step is split into *coupling*
+(observation to action to simulator input) and *step* (the GPU submission and the wait).
+
+Results on an Apple M5 (macOS 26, MLX 0.32.4, release build), with 4 substeps per step and the
+median of interleaved rounds:
+
+3-link chain:
+
+| worlds | mode | total ms | coupling ms | step ms | world-steps/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,024 | numpy | 0.866 | 0.008 | 0.858 | 1,182,000 |
+| 1,024 | mlx (zero-copy) | 1.073 | 0.216 | 0.857 | 954,000 |
+| 1,024 | mlx-copy | 1.074 | 0.214 | 0.860 | 953,000 |
+| 4,096 | numpy | 1.473 | 0.012 | 1.461 | 2,780,000 |
+| 4,096 | mlx (zero-copy) | 1.674 | 0.204 | 1.470 | 2,448,000 |
+| 4,096 | mlx-copy | 1.686 | 0.205 | 1.481 | 2,430,000 |
+| 16,384 | numpy | 5.399 | 0.023 | 5.375 | 3,035,000 |
+| 16,384 | mlx (zero-copy) | 5.631 | 0.242 | 5.389 | 2,909,000 |
+| 16,384 | mlx-copy | 5.575 | 0.258 | 5.317 | 2,939,000 |
+
+16-link chain (32 floats of observation per world). The step dominates here; the per-step
+variation across rounds is about 3%:
+
+| worlds | mode | total ms | coupling ms | step ms | world-steps/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,024 | numpy | 4.917 | 0.022 | 4.895 | 208,000 |
+| 1,024 | mlx (zero-copy) | 5.130 | 0.238 | 4.892 | 200,000 |
+| 1,024 | mlx-copy | 5.143 | 0.239 | 4.905 | 199,000 |
+| 16,384 | numpy | 83.48 | 0.101 | 83.38 | 196,000 |
+| 16,384 | mlx (zero-copy) | 83.65 | 0.307 | 83.35 | 196,000 |
+| 16,384 | mlx-copy | 83.71 | 0.386 | 83.32 | 196,000 |
+| 65,536 | numpy | 338.4 | 0.689 | 337.7 | 194,000 |
+| 65,536 | mlx (zero-copy) | 342.6 | 0.657 | 341.9 | 191,000 |
+| 65,536 | mlx-copy | 330.4 | 1.135 | 329.3 | 198,000 |
+
+What the numbers show:
+
+- The MLX round trip costs about 0.2–0.25 ms per step, whatever the world count. That time is
+  `mx.eval`: MLX encoding, committing and waiting on its own command queue. Moving data is not
+  the cost. Below roughly 1,000 worlds the step itself is under 1 ms and GPU clock ramp-up
+  makes timings noisy, so those rows are omitted here; `bench.py` prints them.
+- Zero-copy and copying differ only when observations are large. At 65,536 worlds × 32 floats
+  (8 MB of observations, 4 MB of actions), coupling costs 0.66 ms zero-copy and 1.14 ms with
+  copies. Either way it is under 0.4% of a 16-link step.
