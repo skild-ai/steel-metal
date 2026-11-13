@@ -225,6 +225,8 @@ class Sim:
                                                                    offset, buffer.nbytes))
                 keep.append(value)
             else:
+                # A host write replaces any MLX array bound earlier for this input.
+                native.check(native.lib.steel_sim_bind_device_input(self._handle, native.BUFFER[name], None, 0, 0))
                 array = np.asarray(value, dtype=np.float32)
                 try:
                     np.copyto(buffer._numpy, np.broadcast_to(array, buffer.shape))

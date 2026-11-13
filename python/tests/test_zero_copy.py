@@ -132,3 +132,18 @@ def test_bound_input_validation(sim):
     noncontiguous = mx.ones((LINKS, WORLDS)).T
     sim.step(joint_torque=noncontiguous)
     assert np.all(sim.joint_torque.numpy() == 1.0)
+
+
+def test_reset_accepts_mlx_mask(sim):
+    sim.step()
+    mask = mx.arange(WORLDS) % 2 == 0
+    sim.reset(mask)
+    q = sim.joint_q.numpy()
+    assert np.all(q[0::2] == 0) and np.abs(q[1::2]).max() > 0
+
+
+def test_host_write_replaces_pending_mlx_binding(sim):
+    sim.set_inputs(joint_torque=mx.full((WORLDS, LINKS), 4.0))
+    sim.set_inputs(joint_torque=np.full((WORLDS, LINKS), 2.0, np.float32))
+    sim.step()
+    assert np.all(sim.joint_torque.numpy() == 2.0)

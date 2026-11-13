@@ -124,7 +124,7 @@ public func steelSimBindDeviceInput(_ sim: OpaquePointer?, _ id: steel_buffer_id
                                     _ byteOffset: UInt64, _ byteLength: UInt64) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        guard let mtlBuffer else { throw SteelCError.invalid("mtl_buffer is null") }
+        guard let mtlBuffer else { return try simulation.unbind(Int(id)) }
         guard let buffer = Unmanaged<AnyObject>.fromOpaque(mtlBuffer).takeUnretainedValue() as? MTLBuffer else {
             throw SteelCError.invalid("mtl_buffer is not an MTLBuffer")
         }

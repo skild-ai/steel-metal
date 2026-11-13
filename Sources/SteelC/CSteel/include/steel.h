@@ -182,7 +182,8 @@ steel_status steel_sim_get_buffer(steel_sim *sim, steel_buffer_id id, steel_buff
    buffer on the GPU, inside the step's command buffer, then the binding is
    dropped. byte_length must equal the input buffer's byte length. The library
    retains the MTLBuffer until the binding is consumed or the sim is destroyed.
-   The caller must finish all writes to that memory before calling step. */
+   The caller must finish all writes to that memory before calling step.
+   A NULL mtl_buffer drops a pending binding for `id`. */
 steel_status steel_sim_bind_device_input(steel_sim *sim, steel_buffer_id id, void *mtl_buffer,
                                          uint64_t byte_offset, uint64_t byte_length);
 

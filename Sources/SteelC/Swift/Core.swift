@@ -298,6 +298,11 @@ final class SteelSimulation {
         bindings[id] = (buffer, offset)
     }
 
+    func unbind(_ id: Int) throws {
+        guard Self.inputIDs.contains(id) else { throw SteelCError.invalid("buffer \(id) is not an input") }
+        bindings[id] = nil
+    }
+
     func step(_ substeps: Int) throws {
         let bound = bindings
         bindings = [:]
