@@ -16,9 +16,13 @@ Not taken: the AVBD solver, the renderer, demos, the RL and MLX code, policy bun
 
 ## Decisions
 
-- **Swift and Metal for the core.** The code exists in Swift, and MLX has a first-party Swift API.
-- **A small C API on top** (create, step, reset with a mask, buffer handles), so Python and other
-  hosts can use it. Python bindings and `mlx-robotics` use that API and exchange buffers.
+- **Swift and Metal for the core.** The code exists in Swift and the shaders are Metal either way.
+- **Python is the front door.** Experiments are defined in Python against a small, tidy API, and
+  learning code uses Python MLX. The core does not depend on MLX; the mlx-swift coupling in
+  `avbd-metal` is not carried over.
+- **A small C API under the Python package** (create, step, reset with a mask, buffer handles).
+- **Efficient coupling stays possible.** State, observation and action buffers are shared-storage
+  Metal buffers exposed through DLPack, which Python MLX imports without a copy.
 - **Newton is the spec.** Conformance tests replay golden trajectories exported from Newton.
 - **Shaders stay hand-written Metal.** The serial sweep depends on SIMD-group operations, which
   cross-compilers handle unevenly.
@@ -35,9 +39,11 @@ Wave 1, in parallel, each on its own branch and worktree:
   `SolverSteel` and writes golden trajectories, the file format, and a note on Newton's reset
   semantics.
 
+- **D. Python API** (`ws/python-api`): the C API, the Python package and a working zero-copy
+  round trip with Python MLX on a small model, with reset matching Newton's `reset(world_mask)`.
+
 Wave 2, after wave 1 is merged:
 
-- **D. C API and Python bindings**, with reset matching Newton's `reset(world_mask)`.
 - **E. Scene to model, and the conformance tests**: compile a loaded scene into the solver's
   model, then replay the golden trajectories in Swift tests.
 
