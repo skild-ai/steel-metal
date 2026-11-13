@@ -142,6 +142,9 @@ struct Params {
     // disables it and leaves every sweep exactly as before.
     float residualTolerance;
     uint sweepIndex;
+    // Nonzero for articulated_contact_response="propagation": contact rows
+    // record their body ids for the propagation sweep (as colored rows do).
+    uint propagation;
 };
 
 // Transforms stored as float8: [px py pz pad qx qy qz qw]
@@ -2714,9 +2717,9 @@ kernel void fpgs_pair_fill(
             bool angular = r >= 3;
             uint gi = w * MAX_ROWS + count;
             device float* Jr = J + count * ROW_STRIDE;
-            device float* Jbody = P.colored ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
+            device float* Jbody = (P.colored || P.propagation) ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
             for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jr[d0] = 0;
-            if (P.colored) {
+            if (P.colored || P.propagation) {
                 for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jbody[d0] = 0;
                 Jbody[ROW_STRIDE - 2] = as_type<float>(bodies[0]);
                 Jbody[ROW_STRIDE - 1] = as_type<float>(bodies[1]);
@@ -2904,9 +2907,9 @@ kernel void fpgs_pair_fill(
         for (int r = 0; r < nRows; r++) {
             uint gi = w * MAX_ROWS + count;
             device float* Jr = J + count * ROW_STRIDE;
-            device float* Jbody = P.colored ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
+            device float* Jbody = (P.colored || P.propagation) ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
             for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jr[d0] = 0;
-            if (P.colored) {
+            if (P.colored || P.propagation) {
                 for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jbody[d0] = 0;
                 Jbody[ROW_STRIDE - 2] = as_type<float>(bodies[0]);
                 Jbody[ROW_STRIDE - 1] = as_type<float>(bodies[1]);
