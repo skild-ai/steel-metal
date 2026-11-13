@@ -1,0 +1,87 @@
+"""Solver failures and bad input surface as typed Python exceptions."""
+
+import math
+
+import numpy as np
+import pytest
+
+import steel_metal as sm
+
+from conftest import LINKS, WORLDS
+
+
+def test_non_finite_state_then_failed_until_set_state(sim):
+    sim.joint_torque.numpy()[5, 0] = math.nan
+    with pytest.raises(sm.NonFiniteStateError, match=r"worlds \[5\]"):
+        sim.step()
+    assert np.isnan(sim.joint_q.numpy()[5]).all()  # outputs show the failed state
+    assert np.isfinite(sim.joint_q.numpy()[np.arange(WORLDS) != 5]).all()
+    sim.joint_torque.numpy()[:] = 0.0
+    with pytest.raises(sm.SimFailedError):
+        sim.step()
+    sim.set_state(np.zeros((WORLDS, LINKS), np.float32))
+    sim.step()
+    assert np.isfinite(sim.joint_q.numpy()).all()
+
+
+def test_row_capacity_overflow():
+    # Every joint starts on an active position limit: 4 limit rows per world.
+    links = [sm.Link(parent=i - 1, parent_anchor=sm.Pose((0.25, 0, 0)) if i else sm.Pose(),
+                     child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
+                     limits=(-0.01, 0.01)) for i in range(4)]
+    with sm.Sim(sm.Model().add_articulation(links), worlds=2, max_rows_per_world=1) as sim:
+        with pytest.raises(sm.CapacityError, match="row capacity exceeded"):
+            for _ in range(10):
+                sim.step()
+        with pytest.raises(sm.SimFailedError):
+            sim.step()
+
+
+@pytest.mark.parametrize("links, message", [
+    ([sm.Link(parent=0)], "parent -1"),
+    ([sm.Link(), sm.Link(parent=5)], "earlier link"),
+    ([sm.Link(), sm.Link(joint="free", parent=0)], "free joints"),
+    ([sm.Link(mass=-1.0)], "mass"),
+    ([sm.Link(axis=(0.0, 0.0, 0.0))], "axis"),
+    ([sm.Link(limits=(1.0, -1.0))], "limit_lower"),
+    ([sm.Link(joint="fixed", passive_damping=1.0)], "passive"),
+])
+def test_invalid_models_are_rejected(links, message):
+    with pytest.raises(sm.InvalidArgumentError, match=message):
+        sm.Sim(sm.Model().add_articulation(links), worlds=1)
+
+
+def test_invalid_sim_arguments():
+    model = sm.pendulum_chain(1)
+    with pytest.raises(sm.InvalidArgumentError):
+        sm.Sim(model, worlds=0)
+    with pytest.raises(sm.InvalidArgumentError, match="dt"):
+        sm.Sim(model, worlds=1, dt=0.0)
+    with pytest.raises(sm.InvalidArgumentError):
+        sm.Sim(model, worlds=1, solve_mode="fastest")
+    with pytest.raises(sm.InvalidArgumentError, match="no links"):
+        sm.Sim(sm.Model(), worlds=1)
+
+
+def test_invalid_step_inputs(sim):
+    with pytest.raises(sm.InvalidArgumentError, match="unknown input"):
+        sim.step(torque=np.zeros((WORLDS, LINKS)))
+    with pytest.raises(sm.InvalidArgumentError):
+        sim.step(joint_torque=np.zeros((WORLDS + 1, LINKS)))
+    with pytest.raises(sm.InvalidArgumentError):
+        sim.step(substeps=0)
+    with pytest.raises(sm.InvalidArgumentError, match="reset mask"):
+        sim.reset(np.ones(WORLDS + 1, bool))
+    with pytest.raises(sm.InvalidArgumentError, match="must be finite"):
+        sim.set_state(np.full((WORLDS, LINKS), np.nan, np.float32))
+    with pytest.raises(sm.InvalidArgumentError, match="q has"):
+        sim.set_state(np.zeros(3, np.float32))
+
+
+def test_closed_sim_rejects_calls():
+    sim = sm.Sim(sm.pendulum_chain(1), worlds=1)
+    sim.close()
+    with pytest.raises(sm.InvalidArgumentError, match="closed"):
+        sim.step()
+    with pytest.raises(sm.InvalidArgumentError, match="closed"):
+        sim.joint_q.numpy()
