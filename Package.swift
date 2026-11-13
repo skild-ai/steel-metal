@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
+        .executable(name: "steel-demo", targets: ["steel-demo"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -18,7 +19,8 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
-        .target(name: "SteelDemos", dependencies: ["SteelCore"]),
+        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal"]),
+        .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
