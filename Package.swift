@@ -9,6 +9,8 @@ let package = Package(
         .library(name: "SimCore", targets: ["SimCore"]),
         .library(name: "PhysicsFPGS", targets: ["PhysicsFPGS"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
+        // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
+        .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
     ],
     targets: [
         .target(name: "SimCore"),
@@ -16,6 +18,9 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"]),
+        // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
+        .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
+        .target(name: "SteelC", dependencies: ["CSteel", "SimCore", "PhysicsFPGS"], path: "Sources/SteelC/Swift"),
     ],
     swiftLanguageVersions: [.v5]
 )

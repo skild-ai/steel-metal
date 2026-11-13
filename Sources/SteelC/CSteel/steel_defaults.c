@@ -1,0 +1,37 @@
+// Default initializers for the C ABI structs. Everything else is implemented in
+// Swift (Sources/SteelC/Swift) with @_cdecl.
+#include "steel.h"
+
+#include <math.h>
+#include <string.h>
+
+void steel_link_desc_init(steel_link_desc *desc) {
+    if (!desc) return;
+    memset(desc, 0, sizeof *desc);
+    desc->struct_size = (uint32_t)sizeof *desc;
+    desc->joint_type = STEEL_JOINT_REVOLUTE;
+    desc->parent = -1;
+    desc->parent_anchor.rotation[3] = 1.0f;
+    desc->child_anchor.rotation[3] = 1.0f;
+    desc->axis[2] = 1.0f;
+    desc->mass = 1.0f;
+    desc->inertia[0] = desc->inertia[1] = desc->inertia[2] = 1.0f;
+    desc->gravity_scale = 1.0f;
+    desc->effort_limit = INFINITY;
+    desc->limit_lower = -INFINITY;
+    desc->limit_upper = INFINITY;
+    desc->velocity_limit = INFINITY;
+}
+
+void steel_sim_desc_init(steel_sim_desc *desc) {
+    if (!desc) return;
+    memset(desc, 0, sizeof *desc);
+    desc->struct_size = (uint32_t)sizeof *desc;
+    desc->worlds = 1;
+    desc->dt = 1.0f / 240.0f;
+    desc->solve_mode = STEEL_SOLVE_SERIAL;
+    desc->iterations = 12;
+    desc->velocity_iterations = 0;
+    desc->max_rows_per_world = 64;
+    desc->max_contact_pairs_per_world = 16;
+}
