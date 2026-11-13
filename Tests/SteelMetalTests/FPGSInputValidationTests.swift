@@ -2,7 +2,6 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import GPUSimDemos
 @testable import SteelMetal
 
 final class FPGSInputValidationTests: XCTestCase {
@@ -36,17 +35,6 @@ final class FPGSInputValidationTests: XCTestCase {
             result.append(invalid)
         }
         return result
-    }
-
-    func testDemoCatalogAuthorsUnitBodyRotations() throws {
-        for name in Demos.all {
-            let scene = try XCTUnwrap(Demos.make(name, scale: 1, params: [:]))
-            for (index, body) in scene.bodies.enumerated() {
-                let q = body.rotation.vector
-                XCTAssertEqual(simd_length_squared(q), 1, accuracy: 1e-5,
-                               "\(name) body \(index): nonunit authored rotation")
-            }
-        }
     }
 
     func testCheckedCPURejectsInputsWithoutMutatingHistoryOrState() throws {

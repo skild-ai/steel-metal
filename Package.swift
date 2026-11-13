@@ -15,6 +15,8 @@ let package = Package(
         .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
+        .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"]),
+        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"]),
     ],
     swiftLanguageVersions: [.v5]
