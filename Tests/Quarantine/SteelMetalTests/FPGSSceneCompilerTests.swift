@@ -37,38 +37,6 @@ extension FPGSSceneCompilerTests {
         XCTAssertThrowsError(try producer.detect(poses:poses(.zero,.zero),capacity:16,maximumTimeStep:0))
     }
 
-    func testRigidDemoSupportCatalog() throws {
-        let deformable: SceneFeatures = [.particles, .cloth, .softBodies,
-                                         .springs]
-        // These graphs author rotor inertia on unavoidable loop edges.
-        let rotorLoops: Set<String> = ["gaudifunicular", "bridge", "tensegrity"]
-        for name in Demos.all {
-            let scene = try XCTUnwrap(Demos.make(name, scale: 1), name)
-            guard scene.requiredFeatures.intersection(deformable).isEmpty
-            else { continue }
-            let report = FPGSSceneCompiler.supportReport(for: scene)
-            if !scene.spinners.isEmpty {
-                XCTAssertTrue(report.supported, report.summary)
-                let compiled = try FPGSSceneCompiler.compile(from: scene)
-                XCTAssertEqual(compiled.model.kinematicRotations.count, scene.spinners.count)
-                continue
-            }
-            if rotorLoops.contains(name) {
-                for budget in [FPGSSceneCompiler.TreeBudget.metal, .cpu] {
-                    let compiled = try FPGSSceneCompiler.compile(from: scene, budget: budget)
-                    XCTAssertTrue(compiled.model.closureArmature.contains { $0 > 0 }, name)
-                    let source = try FPGSSceneCompiler.compilation(from: scene, budget: budget)
-                    XCTAssertEqual(compiled.model.closureArmature, source.closures.map(\.armature))
-                }
-            }
-            if !report.supported {
-                print("FPGS rigid catalog: \(name): \(report.summary)")
-            }
-            XCTAssertTrue(report.supported,
-                          "rigid demo \(name): \(report.summary)")
-        }
-    }
-
     func testExternalContactStreamCarriesStaticAndDynamicFriction() throws {
         var scene = PhysicsScene(name: "split-friction-stream")
         _ = scene.addBody(

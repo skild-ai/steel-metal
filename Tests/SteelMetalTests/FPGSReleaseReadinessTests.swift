@@ -1,6 +1,7 @@
 import XCTest
 import simd
 import SteelCore
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSReleaseReadinessTests: XCTestCase {
@@ -404,6 +405,80 @@ final class FPGSReleaseReadinessTests: XCTestCase {
         for axis in 0..<3 {
             XCTAssertEqual(state.qd[axis], initial.qd[axis], accuracy: 1e-3)
             XCTAssertEqual(state.q[axis], initial.qd[axis], accuracy: 1e-3)
+        }
+    }
+
+    func testLoadedServosRespectEffortAndSettleByLoad() throws {
+        let scene = Demos.actuatorLoad()
+        let compiled = try FPGSSceneCompiler.compile(from: scene)
+        let cpu = FPGSCPUSolver(model: compiled.model)
+        var state = compiled.initialState
+        let dt: Float = 1.0 / 240
+        for _ in 0..<1200 { try cpu.stepChecked(&state, dt: dt) }
+        XCTAssertLessThan(state.q[0], 0.12)
+        XCTAssertGreaterThan(state.q[1], state.q[0] + 0.2)
+        XCTAssertGreaterThan(state.q[2], state.q[1] + 0.1)
+        let snapshot = cpu.debugSnapshot(state: state)
+        let efforts = zip(snapshot.rowTypes, snapshot.positionImpulses)
+            .filter { $0.0 == 8 }.map { abs($0.1 / dt) }
+        XCTAssertEqual(efforts.count, 3)
+        for (effort, limit) in zip(efforts, [Float(5), 40, 100]) {
+            XCTAssertLessThanOrEqual(effort, limit + 1e-4)
+        }
+        for mode in FPGSGPUSolveMode.allCases {
+            let gpu = try FPGSMetalSolver(model: compiled.model, solveMode: mode)
+            gpu.upload(compiled.initialState)
+            try gpu.run(steps: 1200, dt: dt)
+            var gpuState = compiled.initialState
+            gpu.download(into: &gpuState)
+            for dof in state.qd.indices {
+                XCTAssertEqual(gpuState.q[dof], state.q[dof], accuracy: 1e-3)
+            }
+        }
+    }
+
+    func testExternalOnlyStorageIsBoundedAndMatchesCompatibleContacts() throws {
+        var scene = PhysicsScene(name: "external-capacity")
+        Demos.addGround(&scene)
+        for index in 0..<128 {
+            _ = scene.addBody(size: F3(repeating: 0.2), density: 1000,
+                friction: 0.5, position: F3(Float(index) * 0.4, 0, 0.1))
+        }
+        let compiled = try FPGSSceneCompiler.compile(from: scene, worlds: 4)
+        let capacity = FPGSCapacity(maxRowsPerWorld: 64,
+                                    maxContactPairsPerWorld: 16)
+        let cpu = FPGSCPUSolver(model: compiled.model, capacity: capacity,
+                                contactStorage: .externalOnly)
+        let metal = try FPGSMetalSolver(model: compiled.model, capacity: capacity,
+                                        contactStorage: .externalOnly)
+        XCTAssertTrue(cpu.pairBodyA.isEmpty)
+        XCTAssertEqual(cpu.contactPairWarmCapacity, 64)
+        XCTAssertEqual(metal.pairCount, 0)
+        XCTAssertEqual(metal.warmPairCapacity, 64)
+        XCTAssertEqual(metal.bStaged.length, 64 * 8 * 64)
+        XCTAssertThrowsError(try metal.run(steps: 1, dt: 0.004))
+
+        let small = try FPGSSceneCompiler.compile(
+            from: FPGSSceneCompilerTests.demoScene())
+        let fixture = FPGSCPUSolver(model: small.model)
+        let production = FPGSCPUSolver(model: small.model,
+                                       contactStorage: .externalOnly)
+        let gpu = try FPGSMetalSolver(model: small.model,
+                                       contactStorage: .externalOnly)
+        var expected = small.initialState
+        var actual = expected
+        gpu.upload(actual)
+        for _ in 0..<20 {
+            let contacts = fixture.rigidContacts(for: expected, dt: 0.004)
+            try fixture.step(&expected, contacts: contacts, dt: 0.004)
+            try production.step(&actual, contacts: contacts, dt: 0.004)
+            XCTAssertEqual(actual.q, expected.q)
+            XCTAssertEqual(actual.qd, expected.qd)
+            try gpu.run(steps: 1, dt: 0.004, contacts: contacts)
+        }
+        gpu.download(into: &actual)
+        for dof in actual.qd.indices {
+            XCTAssertEqual(actual.qd[dof], expected.qd[dof], accuracy: 5e-3)
         }
     }
 }

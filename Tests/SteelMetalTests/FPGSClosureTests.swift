@@ -2,6 +2,7 @@ import XCTest
 import Metal
 import simd
 import SteelCore
+import SteelDemos
 @testable import SteelMetal
 
 /// Loop-closure constraints: joints beyond the spanning forest become
@@ -329,5 +330,17 @@ final class FPGSClosureTests: XCTestCase {
         let d02 = simd_length(cpu.bodyQ[0].position - cpu.bodyQ[2].position)
         XCTAssertEqual(d02, L, accuracy: 0.06,
                        "weld loop deformed: |b0-b2| = \(d02)")
+    }
+
+    func testFractureDemoCompilesFiniteJointsAsClosures() throws {
+        let scene = Demos.fractureWall(width: 3, height: 2)
+        let finiteJoints = scene.joints.filter {
+            FPGSSceneCompiler.isConstraining($0) && $0.fracture.isFinite
+        }.count
+        XCTAssertGreaterThan(finiteJoints, 0)
+        let compiled = try FPGSSceneCompiler.compile(from: scene)
+        XCTAssertTrue(compiled.support.supported)
+        XCTAssertEqual(compiled.model.closureFracture.filter(\.isFinite).count,
+                       finiteJoints)
     }
 }

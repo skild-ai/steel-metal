@@ -1,0 +1,21 @@
+[project]
+name = "steel-metal"
+version = "0.1.0"
+description = "Python front door to the Steel rigid-body solver on Metal (Apple silicon)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.32"]
+test = ["pytest>=8", "mlx>=0.32"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["steel_metal"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

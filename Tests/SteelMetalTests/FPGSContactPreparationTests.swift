@@ -2,7 +2,7 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import GPUSimDemos
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSContactPreparationTests: XCTestCase {

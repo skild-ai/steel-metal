@@ -1,8 +1,7 @@
 import XCTest
 import simd
 import SteelCore
-import PhysicsAVBD
-import GPUSimDemos
+import SteelDemos
 @testable import SteelMetal
 
 /// Stack stress gates from the patch-wrench handoff

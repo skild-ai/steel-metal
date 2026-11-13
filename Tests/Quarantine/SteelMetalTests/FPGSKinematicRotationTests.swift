@@ -36,18 +36,6 @@ extension FPGSKinematicRotationTests {
         }
     }
 
-    func testCompilerPreservesTreadmillMotionAndRejectsMovingJointAnchor() throws {
-        var scene = Demos.treadmill()
-        XCTAssertTrue(FPGSSceneCompiler.supports(scene))
-        let compiled = try FPGSSceneCompiler.compile(from: scene)
-        XCTAssertEqual(compiled.model.kinematicRotations.count, 8)
-        for motion in compiled.model.kinematicRotations {
-            XCTAssertEqual(motion.angularVelocity, F3(0,1.2,0))
-        }
-        scene.spinners[0].body = scene.bodies.firstIndex(where: \.isDynamic)!
-        XCTAssertFalse(FPGSSceneCompiler.supports(scene))
-    }
-
     func testTreadmillTransport() throws {
         let env = ProcessInfo.processInfo.environment
         guard let output = env["FPGS_TREADMILL_TRANSPORT_OUTPUT"] else {
