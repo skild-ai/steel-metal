@@ -31,6 +31,8 @@ final class ResetReplayTests: XCTestCase {
         case stateOnly
         /// Write q/qd and upload with `resetSolverHistory: true`, which clears every world's history.
         case stateAndAllHistory
+        /// Write q/qd, upload, and clear the reset worlds' history with `resetHistory(worldMask:)`.
+        case stateAndMaskedHistory
     }
 
     func run(_ compiled: CompiledScene, restore: Restore?) throws -> Rows {
@@ -49,6 +51,10 @@ final class ResetReplayTests: XCTestCase {
             if k == resetStep, let restore {
                 compiled.write(newtonJointQ: q0, jointQd: qd0, into: &state, worlds: resetWorlds)
                 solver.upload(state, resetSolverHistory: restore == .stateAndAllHistory)
+                if restore == .stateAndMaskedHistory {
+                    // Newton's layout: world_count + 1 entries, the last for global articulations.
+                    try solver.resetHistory(worldMask: (0...compiled.worldCount).map { resetWorlds.contains($0) })
+                }
             }
             rows.q.append(compiled.newtonJointQ(state))
             rows.qd.append(compiled.newtonJointQd(state))
@@ -113,6 +119,12 @@ final class ResetReplayTests: XCTestCase {
         try check(.stateOnly,
                   replayExpectation: "FPGSMetalSolver has no per-world history reset: the friction-patch anchors and warm-start impulses (bPatchFrictionAnchor, bWarmStore) of worlds 1 and 3 at step 120 carry into their replay (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.",
                   isolationExpectation: nil)
+    }
+
+    /// State write plus the masked history reset: Newton's `reset(state, world_mask)`. Both the
+    /// replay and the isolation hold bitwise.
+    func testMaskedResetWithMaskedHistoryReset() throws {
+        try check(.stateAndMaskedHistory, replayExpectation: nil, isolationExpectation: nil)
     }
 
     /// State write plus the solver-wide history reset. The replay holds; isolation fails because

@@ -219,7 +219,8 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
     record()
     switch backend {
     case .cpu:
-        let solver = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
+        let solver = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity,
+                                   articulatedContactResponse: compiled.articulatedContactResponse)
         for k in 1...steps {
             try solver.stepChecked(&state, dt: dt)
             for e in events where e.after_step == k && e.type == "reset" {
@@ -229,7 +230,8 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
         }
     case .metal:
         let solver = try FPGSMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity,
-                                         solveMode: .serial)
+                                         solveMode: .serial,
+                                         articulatedContactResponse: compiled.articulatedContactResponse)
         solver.upload(state, resetSolverHistory: true)
         for k in 1...steps {
             try solver.run(steps: 1, dt: dt)

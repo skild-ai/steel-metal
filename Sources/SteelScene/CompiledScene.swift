@@ -30,6 +30,17 @@ public struct CompiledScene {
     public var model: FPGSModel
     public var settings: CompiledSolverSettings
     public var options: FPGSOptions { settings.options }
+    /// Newton's `articulated_contact_response`, passed to the solver constructors.
+    public var articulatedContactResponse: FPGSArticulatedContactResponse {
+        settings.articulatedContactResponse == "propagation" ? .propagation : .immediate
+    }
+    /// Newton's `solve_mode` with the response, validated by Newton's rule.
+    public var configuration: FPGSSolverConfiguration {
+        get throws {
+            try FPGSSolverConfiguration(solveMode: settings.newtonSolveMode == "colored" ? .colored : .serial,
+                                        articulatedContactResponse: articulatedContactResponse)
+        }
+    }
     /// Initial state: the scene's `joints.q` / `joints.qd` (or free-root twists) and drive targets.
     public let initialState: FPGSState
     /// Solver step: `1 / fps / substeps` seconds.
