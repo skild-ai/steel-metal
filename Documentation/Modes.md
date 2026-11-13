@@ -89,6 +89,48 @@ conformance work (golden replay) can close them one by one. None of them is chan
 | Loop closures | bilateral rows, optional pre-elimination | bilateral rows with relative compliance, solved as 3x3/6x6 blocks after the contacts |
 | Capacity | `articulation_constraint_max=32`, `free_body_constraint_max=512`; overflow drops rows and sets `constraint_overflow` | `maxRowsPerWorld=64`; overflow throws |
 
+## Newton-compatible options: `FPGSOptions.newtonSteel`
+
+The table above is steel-metal's default behaviour, which stays unchanged. `FPGSOptions.newtonSteel`
+selects Newton's equations for the differences diagnosed by the golden replays
+(Documentation/Conformance.md, D1-D4); `SceneCompiler` starts every Steel scene from it.
+
+| Field | Default | `.newtonSteel` | Closes |
+| --- | --- | --- | --- |
+| `integrator` (construction time) | `.kineticFlows` | `.semiImplicitEuler`: no passive-tree kinetic drift, centroidal translation, free-rotation flow or Metal linked flow on either backend | D2, and D3 under the preset |
+| `massMatrixRelativeLoad` | `1e-5` | `0` (the `1e-5` pivot clamp stays) | D4 |
+| `impactModel` | `.analyticTargets` | `.steelBias`: `beta*phi/dt` / `contactSpeculativeScale*phi/dt` (limits `phi/dt`), no impact targets, no forced terminal pass; restitution is not applied | D1 |
+| `jointLimitActivationGap` / `...SpeedScale` | `inf` / `0` (every finite limit, every step) | `0.05` / `2`, gated on `v_hat` (`kernels.py:8418`) | D1 (limits) |
+| `contactWarmStart` | `true` | `false` (Newton `contact_warmstart=False`) | |
+| gains | `beta 0.1`, regularization `0.01`, speculative `1.5`, velocity-limit fraction `0.9`, patch wrenches on, depenetration cap 1 m/s | `0.2`, `0`, `1`, `0`, point rows, unbounded | |
+
+Golden replay with the preset (both backends): `chain`, `chain_limits_drive`, `incline_stick`,
+`incline_slip` and `reset_worlds` pass (before: only `incline_slip`). Still out of tolerance:
+`box_drop` at its landing step (3.2e-6 m > 2e-6), `floating_base` in flight (5.1e-5 m > 5e-5 at step
+33, D5 suspected), `multi_world` at the box landings, `floating_base_propagation` (body_rot 2.05e-4 >
+2e-4 at step 25, same in-flight drift as `floating_base`; CPU and Metal agree). With drive rows
+(`drive_mode="rows"`) the compiler keeps every limit row, as Steel does.
+
+D3 for the default options is not unified: Metal's linked flow covers driven and limited trees and
+the CPU oracle does not. Restricting Metal to the CPU rule breaks maintained tests that pin the
+linked flow on limited trees (`FPGSLinkedFlowTests`, `FPGSSplitTransportTests`,
+`FPGSWarmAcceptanceTests`); extending the CPU drift to driven trees is the other way and is not done.
+`FPGSNewtonPresetTests.testPresetDrivenLimitedChainAgreesAcrossBackends` checks CPU/Metal agreement
+under the preset.
+
+## Masked history reset
+
+`resetHistory(worldMask:)` on `FPGSCPUSolver` and `FPGSMetalSolver` (`FPGSWorldReset.swift`) is
+Newton's `reset(state, world_mask)` for the history: the mask has `world_count + 1` entries (the last
+for global articulations, which FPGS does not have) or `world_count`. For the selected worlds it
+clears warm-start impulses of contacts and closures, friction-patch anchors (on Metal re-stamped so a
+cleared anchor reads as at the start of a run), built-in contact feature slots and staged contacts,
+external pair identities, row and position impulses, broken closures, sleep state and Metal's
+kinetic-flow step control. The caller writes the worlds' state as before. Bitwise checks:
+`ResetReplayTests.testMaskedResetWithMaskedHistoryReset` (Metal, `reset_worlds`) and
+`FPGSNewtonPresetTests.testMaskedResetReplaysBitwiseOnBothBackends` (CPU and Metal). With
+`massMatrixInterval > 1` the reset refreshes every world's factor at the next step.
+
 ## Propagation
 
 Newton (`ss:12108` setup, `ss:12737` sweep, `k:8848` row response, `k:10014` body response,
