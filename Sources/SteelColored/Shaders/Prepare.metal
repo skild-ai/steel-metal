@@ -36,6 +36,8 @@ struct Prepare {
     device float4* contacts;
     device atomic_uint* schedule;
     device float4* rows;
+    // What the links answer to each row (Common.metal, ResponseBase).
+    device float4* responses;
     device atomic_uint* warm;
     device atomic_uint* stats;
     Articulations links;
@@ -136,6 +138,14 @@ struct Prepare {
     Twist respond_unsplit(int body, float3 force, float3 torque) const {
         if (body < 0 || bodies().kind(body) != body_link) { return respond(body, force, torque); }
         return scaled(respond_link(links.block(uint(bodies().link(body))) + link_response_unsplit, force, torque), share_of(body));
+    }
+
+    // Keeps what a row's bodies answer to one of its directions, for the bodies whose answer the
+    // solve cannot work out itself: articulation links (Common.metal, ResponseBase).
+    void store_response(uint row, int a, int b, uint base, Twist of_a, Twist of_b) {
+        const uint o = row * RSP + base;
+        if (a >= 0 && bodies().kind(a) == body_link) { responses[o] = float4(of_a.linear, 0); responses[o + 1u] = float4(of_a.angular, 0); }
+        if (b >= 0 && bodies().kind(b) == body_link) { responses[o + 2u] = float4(of_b.linear, 0); responses[o + 3u] = float4(of_b.angular, 0); }
     }
 
     // Sets the shares for the row at `row`, whose bodies are a and b. Only rows in batches have
@@ -352,7 +362,7 @@ struct Prepare {
         uint n = 1u;
         const bool member = EXTRA == 1u && rows[o + PO].w == 0;
         if (rows[o + 2u].w > 0 && !member) { n += 2u; }
-        if (ANG == 1u && (rows[o + 19u].x > 0 || rows[o + 19u].y > 0)) { n += 3u; }
+        if (ANG == 1u && (rows[o + row_angular].x > 0 || rows[o + row_angular].y > 0)) { n += 3u; }
         return min(n, 7u);
     }
     // The unit whose rows include position p: the last unit starting at or before p.
@@ -529,8 +539,7 @@ struct Prepare {
             for (uint q = 0; q < 2u; q++) {
                 Ma[q] = respond(a, -directions[q], -cross(fra, directions[q]));
                 Mb[q] = respond(b, directions[q], cross(frb, directions[q]));
-                rows[o + 11u + q * 4u] = float4(Ma[q].linear, 0); rows[o + 12u + q * 4u] = float4(Ma[q].angular, 0);
-                rows[o + 13u + q * 4u] = float4(Mb[q].linear, 0); rows[o + 14u + q * 4u] = float4(Mb[q].angular, 0);
+                store_response(i, a, b, response_tangent1 + q * 4u, Ma[q], Mb[q]);
             }
             float K[4] = {};
             for (uint x = 0; x < 2u; x++) {
@@ -963,10 +972,11 @@ struct Prepare {
     //   2: tangent 2, friction coefficient        3: arm on a, feature key low half
     //   4: arm on b, feature key high half        5: inverse tangent matrix (3), regularization weight
     //   6: normal impulse, tangent impulses, gap for the velocity pass (1e30 when rebounding)
-    //   7-18: responses of a and b (linear, angular) to the normal and the two tangents
-    //   19-21 and 22-33: angular friction coefficients and responses, when the scene has them
+    //   7-9: angular friction coefficients, inverse rolling matrix and impulses, when the scene
+    //        has them (row_angular)
     // followed by the patch (PO), torsion (TO), elliptic (EO), compliance (CO) and friction-mode
-    // (FMO) blocks the scene's options add.
+    // (FMO) blocks the scene's options add. What the bodies answer to the row is not in the record
+    // (Common.metal, ResponseBase).
     void build_row(uint row, uint unit) {
         const Bodies table = bodies();
         const uint c = contact_of_row(row, unit);
@@ -997,8 +1007,7 @@ struct Prepare {
             const float3 aa = r == 0u ? ra : fa, ab = r == 0u ? rb : fb;
             Ma[r] = respond(a, -d, -cross(aa, d));
             Mb[r] = respond(b, d, cross(ab, d));
-            rows[o + 7u + r * 4u] = float4(Ma[r].linear, 0); rows[o + 8u + r * 4u] = float4(Ma[r].angular, 0);
-            rows[o + 9u + r * 4u] = float4(Mb[r].linear, 0); rows[o + 10u + r * 4u] = float4(Mb[r].angular, 0);
+            store_response(row, a, b, r * 4u, Ma[r], Mb[r]);
         }
         // K_ij = J_i M^-1 J_j^T.
         float K[9] = {};
@@ -1082,8 +1091,7 @@ struct Prepare {
             const float3 d = directions[r];
             MA[r] = respond(a, float3(0), -d);
             MB[r] = respond(b, float3(0), d);
-            rows[o + 22u + r * 4u] = float4(MA[r].linear, 0); rows[o + 23u + r * 4u] = float4(MA[r].angular, 0);
-            rows[o + 24u + r * 4u] = float4(MB[r].linear, 0); rows[o + 25u + r * 4u] = float4(MB[r].angular, 0);
+            store_response(o / ROWS, a, b, response_spin + r * 4u, MA[r], MB[r]);
         }
         for (uint r = 0; r < 3u; r++) {
             for (uint s = 0; s < 3u; s++) { KA[r * 3u + s] = dot(-directions[r], MA[s].angular) + dot(directions[r], MB[s].angular); }
@@ -1091,9 +1099,9 @@ struct Prepare {
         const float spin = max(KA[0], 1e-12f);
         const float r00 = KA[4] + 1e-9f, r01 = 0.5f * (KA[5] + KA[7]), r11 = KA[8] + 1e-9f;
         const float rd = r00 * r11 - r01 * r01;
-        rows[o + 19u] = float4(material.y, material.z, KA[0] > 1e-12f ? 1.0f / spin : 0.0f, 0);
-        rows[o + 20u] = float4(r11 / rd, -r01 / rd, r00 / rd, 0);
-        rows[o + 21u] = float4(0);
+        rows[o + row_angular] = float4(material.y, material.z, KA[0] > 1e-12f ? 1.0f / spin : 0.0f, 0);
+        rows[o + row_angular + 1u] = float4(r11 / rd, -r01 / rd, r00 / rd, 0);
+        rows[o + row_angular + 2u] = float4(0);
         if (ANG_ART == 1u) {
             // The raw 5 x 5 response over (t1, t2, spin, roll 1, roll 2), upper triangle, for the
             // elliptic friction block.
@@ -1485,6 +1493,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device float4* contacts [[buffer(6)]],
                     device atomic_uint* schedule [[buffer(7)]],
                     device float4* rows [[buffer(8)]],
+                    device float4* responses [[buffer(13)]],
                     device atomic_uint* warm [[buffer(9)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
@@ -1505,7 +1514,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
-    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
                   scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
@@ -1521,6 +1530,7 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                     device float4* contacts [[buffer(6)]],
                     device atomic_uint* schedule [[buffer(7)]],
                     device float4* rows [[buffer(8)]],
+                    device float4* responses [[buffer(13)]],
                     device atomic_uint* warm [[buffer(9)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
@@ -1541,7 +1551,7 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
-    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
                   scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};

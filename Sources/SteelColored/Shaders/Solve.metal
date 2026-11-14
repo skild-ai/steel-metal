@@ -608,6 +608,11 @@ struct Solve {
     // every body's twist when contacts were last detected, and where that twist would have carried
     // each body's centre by now.
     device float4* motion;
+    // Three records per body: the rows of a free body's world inverse inertia, with its inverse
+    // mass in the first one's w. Written at the start of the solve.
+    device float4* body_response;
+    // What the links answer to each row (Common.metal, ResponseBase).
+    const device float4* responses;
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup for the whole solve.
@@ -674,15 +679,49 @@ struct Solve {
         }
     }
 
-    // Row responses are stored as four float4 (a linear, a angular, b linear, b angular) at a base
-    // offset inside the row record.
-    enum ResponseBase : uint {
-        response_normal = 7, response_tangent1 = 11, response_tangent2 = 15,
-        response_spin = 22, response_roll1 = 26, response_roll2 = 30,
-    };
-    void apply(thread Twist& ta, thread Twist& tb, uint record, uint base, float delta) const {
-        ta.linear += rows[record + base].xyz * delta; ta.angular += rows[record + base + 1u].xyz * delta;
-        tb.linear += rows[record + base + 2u].xyz * delta; tb.angular += rows[record + base + 3u].xyz * delta;
+    // How one body answers a row. A free body's twist changes by its inverse mass times the force
+    // and its world inverse inertia times the torque, scaled by the rows it carries in the row's
+    // batch; a link's answer is stored with the row; the world and what nothing moves do not answer.
+    enum SideKind : uint { side_fixed = 0, side_free = 1, side_stored = 2 };
+    struct Side { uint kind; float inverse_mass, scale; float3 x, y, z; };
+    struct Sides { Side a, b; };
+    // The directions and arms of a row: the normal acts at ra and rb, friction at fra and frb.
+    struct RowFrame { float3 n, t1, t2, ra, rb, fra, frb; };
+
+    // `link` is the body where it is an articulation link, otherwise negative. A body that is
+    // neither a link nor free has no record in the table, which then reads as no answer.
+    Side side(int body, int link, uint share, float inverse_share) const {
+        if (body < 0) { return Side{side_fixed, 0.0f, 0.0f, float3(0), float3(0), float3(0)}; }
+        if (link >= 0) { return Side{side_stored, 0.0f, 0.0f, float3(0), float3(0), float3(0)}; }
+        const float4 x = body_response[uint(body) * 3u];
+        return Side{side_free, x.w, share == not_shared ? 1.0f : 1.0f / inverse_share, x.xyz, body_response[uint(body) * 3u + 1u].xyz, body_response[uint(body) * 3u + 2u].xyz};
+    }
+    RowFrame frame(uint row) const {
+        const uint o = row * ROWS;
+        const float3 ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
+        RowFrame f{rows[o].xyz, rows[o + 1u].xyz, rows[o + 2u].xyz, ra, rb, ra, rb};
+        if (EXTRA == 1u) { f.fra = rows[o + PO].xyz; f.frb = rows[o + PO + 1u].xyz; }
+        return f;
+    }
+    Twist answer(const thread Side& s, uint stored, float3 force, float3 torque) const {
+        if (s.kind == side_free) {
+            return Twist{force * (s.inverse_mass * s.scale), float3(dot(s.x, torque), dot(s.y, torque), dot(s.z, torque)) * s.scale};
+        }
+        if (s.kind == side_stored) { return Twist{responses[stored].xyz, responses[stored + 1u].xyz}; }
+        return Twist{float3(0), float3(0)};
+    }
+    // Applies an impulse change `delta` along one of a row's directions to the two twists.
+    void apply(thread Twist& ta, thread Twist& tb, const thread Sides& s, const thread RowFrame& f, uint row, uint base, float delta) const {
+        const float3 d = (base == response_normal || base == response_spin) ? f.n : ((base == response_tangent1 || base == response_roll1) ? f.t1 : f.t2);
+        float3 torque_a = -d, torque_b = d, force = float3(0);
+        if (base < response_spin) {
+            force = d;
+            torque_a = -cross(base == response_normal ? f.ra : f.fra, d);
+            torque_b = cross(base == response_normal ? f.rb : f.frb, d);
+        }
+        const Twist ma = answer(s.a, row * RSP + base, -force, torque_a), mb = answer(s.b, row * RSP + base + 2u, force, torque_b);
+        ta.linear += ma.linear * delta; ta.angular += ma.angular * delta;
+        tb.linear += mb.linear * delta; tb.angular += mb.angular * delta;
     }
     static float3 point_velocity(Twist a, float3 ra, Twist b, float3 rb) {
         return (b.linear + cross(b.angular, rb)) - (a.linear + cross(a.angular, ra));
@@ -814,11 +853,14 @@ struct Solve {
         const float3 ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
         const float3 n = r0.xyz, t1 = r1.xyz, t2 = r2.xyz;
         float4 lambda = rows[o + 6u];
+        const Sides s{side(a, link_a, share_a, slot.inverse_share_a), side(b, link_b, share_b, slot.inverse_share_b)};
+        RowFrame f{n, t1, t2, ra, rb, ra, rb};
+        if (EXTRA == 1u) { f.fra = rows[o + PO].xyz; f.frb = rows[o + PO + 1u].xyz; }
 
         if (mode == apply_warm_start) {
-            apply(ta, tb, o, response_normal, lambda.x);
-            apply(ta, tb, o, response_tangent1, lambda.y);
-            apply(ta, tb, o, response_tangent2, lambda.z);
+            apply(ta, tb, s, f, row, response_normal, lambda.x);
+            apply(ta, tb, s, f, row, response_tangent1, lambda.y);
+            apply(ta, tb, s, f, row, response_tangent2, lambda.z);
             float3 fra = ra, frb = rb;
             if (EXTRA == 1u) { fra = rows[o + PO].xyz; frb = rows[o + PO + 1u].xyz; }
             const float3 fn = n * lambda.x, ft = t1 * lambda.y + t2 * lambda.z;
@@ -833,7 +875,7 @@ struct Solve {
             const float dn = normal - lambda.x;
             lambda.x = normal;
             // The normal change is applied before friction.
-            apply(ta, tb, o, response_normal, dn);
+            apply(ta, tb, s, f, row, response_normal, dn);
             add_link_impulse(link_a, share_a, -n * dn, -cross(ra, n * dn));
             add_link_impulse(link_b, share_b, n * dn, cross(rb, n * dn));
 
@@ -859,16 +901,16 @@ struct Solve {
             // Friction starts at iteration FSTART.
             const bool friction_on = iteration >= FSTART;
             if (!friction_on) { lambda.y = 0; lambda.z = 0; }
-            const bool elliptic = ANG_ART == 1u && ANG == 1u && is_articulated(a, b) && (rows[o + 19u].x > 0 || rows[o + 19u].y > 0);
+            const bool elliptic = ANG_ART == 1u && ANG == 1u && is_articulated(a, b) && (rows[o + row_angular].x > 0 || rows[o + row_angular].y > 0);
             if (FMODE > 0u && friction_on) {
                 // Coupled (normal, t1, t2) re-solve, which overwrites all three impulses.
                 const float3 vn = point_velocity(ta, ra, tb, rb), vt = point_velocity(ta, fra, tb, frb);
                 const float3 solved = contact_block(FMODE, dot(n, vn), float2(dot(t1, vt), dot(t2, vt)), rows[o + FMO], rows[o + FMO + 1u], -r1.w, r2.w, lambda.xyz);
                 const float3 d = solved - lambda.xyz;
                 if (PATCH == 1u && role != 1.0f && !slot.in_batch) { add_unit_load(unit, d.x); }
-                apply(ta, tb, o, response_normal, d.x);
-                apply(ta, tb, o, response_tangent1, d.y);
-                apply(ta, tb, o, response_tangent2, d.z);
+                apply(ta, tb, s, f, row, response_normal, d.x);
+                apply(ta, tb, s, f, row, response_tangent1, d.y);
+                apply(ta, tb, s, f, row, response_tangent2, d.z);
                 const float3 fn = n * d.x, ft = t1 * d.y + t2 * d.z;
                 add_link_impulse(link_a, share_a, -fn - ft, -cross(ra, fn) - cross(fra, ft));
                 add_link_impulse(link_b, share_b, fn + ft, cross(rb, fn) + cross(frb, ft));
@@ -881,8 +923,8 @@ struct Solve {
                 const float2 lt = friction_pair_solve(ki.z / kd, -ki.y / kd, ki.x / kd, v1, v2, lambda.y, lambda.z, limit, F_OMEGA);
                 const float d1 = lt.x - lambda.y, d2 = lt.y - lambda.z;
                 lambda.y = lt.x; lambda.z = lt.y;
-                apply(ta, tb, o, response_tangent1, d1);
-                apply(ta, tb, o, response_tangent2, d2);
+                apply(ta, tb, s, f, row, response_tangent1, d1);
+                apply(ta, tb, s, f, row, response_tangent2, d2);
                 const float3 f = t1 * d1 + t2 * d2;
                 add_link_impulse(link_a, share_a, -f, -cross(fra, f));
                 add_link_impulse(link_b, share_b, f, cross(frb, f));
@@ -900,9 +942,9 @@ struct Solve {
                 }
                 const float3 vt = point_velocity(ta, fra, tb, frb);
                 const float3 wr = tb.angular - ta.angular;
-                const float4 angular = rows[o + 21u];
+                const float4 angular = rows[o + row_angular + 2u];
                 const Vector5 g = {{dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr)}};
-                const Vector5 mu5 = {{r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y}};
+                const Vector5 mu5 = {{r2.w, r2.w, rows[o + row_angular].x, rows[o + row_angular].y, rows[o + row_angular].y}};
                 const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
                 float multiplier = angular.w;
                 Spectrum5 spectrum;
@@ -919,39 +961,39 @@ struct Solve {
                 const Vector5 solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, multiplier);
                 float d[5] = {};
                 for (uint k = 0; k < 5u; k++) { d[k] = solved.v[k] - old.v[k]; }
-                apply(ta, tb, o, response_tangent1, d[0]);
-                apply(ta, tb, o, response_tangent2, d[1]);
-                apply(ta, tb, o, response_spin, d[2]);
-                apply(ta, tb, o, response_roll1, d[3]);
-                apply(ta, tb, o, response_roll2, d[4]);
+                apply(ta, tb, s, f, row, response_tangent1, d[0]);
+                apply(ta, tb, s, f, row, response_tangent2, d[1]);
+                apply(ta, tb, s, f, row, response_spin, d[2]);
+                apply(ta, tb, s, f, row, response_roll1, d[3]);
+                apply(ta, tb, s, f, row, response_roll2, d[4]);
                 const float3 f = t1 * d[0] + t2 * d[1];
                 const float3 torque = n * d[2] + t1 * d[3] + t2 * d[4];
                 add_link_impulse(link_a, share_a, -f, -cross(fra, f) - torque);
                 add_link_impulse(link_b, share_b, f, cross(frb, f) + torque);
                 lambda.y = solved.v[0]; lambda.z = solved.v[1];
-                rows[o + 21u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
+                rows[o + row_angular + 2u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
             }
             rows[o + 6u] = lambda;
             if (ANG == 1u) {
                 // Spin within mu_t N and rolling within a disk of mu_r N. Under friction patches
                 // only the region's first anchor carries them, with the pooled load.
-                const float4 g = rows[o + 19u];
+                const float4 g = rows[o + row_angular];
                 const bool angular_on = !elliptic && (PATCH == 0u || role == 1.0f || (role == 2.0f && rows[o + PO + 1u].w == 0));
                 if (angular_on && (g.x > 0 || g.y > 0)) {
-                    const float4 la = rows[o + 21u];
+                    const float4 la = rows[o + row_angular + 2u];
                     const float spin = clamp(la.x - dot(n, tb.angular - ta.angular) * g.z, -g.x * pooled, g.x * pooled);
                     const float ds = spin - la.x;
-                    apply(ta, tb, o, response_spin, ds);
+                    apply(ta, tb, s, f, row, response_spin, ds);
                     const float3 w2 = tb.angular - ta.angular;
-                    const float4 ri = rows[o + 20u];
+                    const float4 ri = rows[o + row_angular + 1u];
                     const float u1 = dot(t1, w2), u2 = dot(t2, w2);
                     float2 roll = float2(la.y, la.z) - float2(ri.x * u1 + ri.y * u2, ri.y * u1 + ri.z * u2);
                     const float roll_limit = g.y * pooled;
                     if (length(roll) > roll_limit) { roll *= roll_limit / max(length(roll), 1e-12f); }
                     const float d1 = roll.x - la.y, d2 = roll.y - la.z;
-                    apply(ta, tb, o, response_roll1, d1);
-                    apply(ta, tb, o, response_roll2, d2);
-                    rows[o + 21u] = float4(spin, roll, 0);
+                    apply(ta, tb, s, f, row, response_roll1, d1);
+                    apply(ta, tb, s, f, row, response_roll2, d2);
+                    rows[o + row_angular + 2u] = float4(spin, roll, 0);
                     const float3 torque = n * ds + t1 * d1 + t2 * d2;
                     add_link_impulse(link_a, share_a, float3(0), -torque);
                     add_link_impulse(link_b, share_b, float3(0), torque);
@@ -961,13 +1003,13 @@ struct Solve {
 
         if (TORS == 1u && mode == solve_rows && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed)
             && rows[slot.first * ROWS + TO].w > 0) {
-            solve_torsion(ta, tb, link_a, link_b, share_a, share_b, slot.first, slot.end, iteration);
+            solve_torsion(ta, tb, s, link_a, link_b, share_a, share_b, slot.first, slot.end, iteration);
         }
         finish_row(slot, ta, tb, start_a, start_b);
     }
 
     // Contact torsion: sliding and spin share the cluster's Coulomb budget mu N.
-    void solve_torsion(thread Twist& ta, thread Twist& tb, int link_a, int link_b, uint share_a, uint share_b, uint first, uint end, uint iteration) {
+    void solve_torsion(thread Twist& ta, thread Twist& tb, const thread Sides& s, int link_a, int link_b, uint share_a, uint share_b, uint first, uint end, uint iteration) {
         const uint L = first * ROWS;
         const float mu = rows[L + TO].w;
         float load = 0, slide = 0;
@@ -987,13 +1029,12 @@ struct Solve {
                 if (rows[om + TO + 4u].w < 0.5f || (EXTRA == 1u && rows[om + PO].w == 0)) { continue; }
                 const float4 lm = rows[om + 6u];
                 const float d1 = lm.y * (scale - 1.0f), d2 = lm.z * (scale - 1.0f);
-                apply(ta, tb, om, response_tangent1, d1);
-                apply(ta, tb, om, response_tangent2, d2);
-                float3 fa = rows[om + 3u].xyz, fb = rows[om + 4u].xyz;
-                if (EXTRA == 1u) { fa = rows[om + PO].xyz; fb = rows[om + PO + 1u].xyz; }
-                const float3 f = rows[om + 1u].xyz * d1 + rows[om + 2u].xyz * d2;
-                add_link_impulse(link_a, share_a, -f, -cross(fa, f));
-                add_link_impulse(link_b, share_b, f, cross(fb, f));
+                const RowFrame member = frame(m);
+                apply(ta, tb, s, member, m, response_tangent1, d1);
+                apply(ta, tb, s, member, m, response_tangent2, d2);
+                const float3 force = member.t1 * d1 + member.t2 * d2;
+                add_link_impulse(link_a, share_a, -force, -cross(member.fra, force));
+                add_link_impulse(link_b, share_b, force, cross(member.frb, force));
                 rows[om + 6u] = float4(lm.x, lm.y * scale, lm.z * scale, lm.w);
             }
             slide = budget;
@@ -1308,9 +1349,11 @@ struct Solve {
         const int a = slot.a, b = slot.b;
         const Twist start_a = twist(a), start_b = twist(b);
         Twist ta = start_a, tb = start_b;
-        apply(ta, tb, o, response_normal, e.x);
-        apply(ta, tb, o, response_tangent1, e.y);
-        apply(ta, tb, o, response_tangent2, e.z);
+        const Sides s{side(a, slot.link_a, slot.share_a, slot.inverse_share_a), side(b, slot.link_b, slot.share_b, slot.inverse_share_b)};
+        const RowFrame f = frame(row);
+        apply(ta, tb, s, f, row, response_normal, e.x);
+        apply(ta, tb, s, f, row, response_tangent1, e.y);
+        apply(ta, tb, s, f, row, response_tangent2, e.z);
         const float3 ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
         float3 fa = ra, fb = rb;
         if (EXTRA == 1u) { fa = rows[o + PO].xyz; fb = rows[o + PO + 1u].xyz; }
@@ -1496,6 +1539,13 @@ struct Solve {
         for (uint b = worker; b < NB; b += solve_threads) {
             link_impulse[b * 2u] = float4(0); link_impulse[b * 2u + 1u] = float4(0);
             if (table.kind(int(b)) != body_free) { continue; }
+            {
+                // The world inverse inertia is symmetric: its columns are its rows.
+                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+                const float3x3 response = R * table.inverse_inertia(int(b)) * transpose(R);
+                body_response[b * 3u] = float4(response[0], table.inverse_mass(int(b)));
+                body_response[b * 3u + 1u] = float4(response[1], 0); body_response[b * 3u + 2u] = float4(response[2], 0);
+            }
             // Kinematic bodies keep their prescribed twist; gravity skips them, bodies with gravity
             // disabled and sleeping bodies.
             const uint flags = table.flags(int(b));
@@ -1871,6 +1921,8 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float* art [[buffer(10)]],
                   device atomic_uint* stats [[buffer(11)]],
                   device float* joint_response [[buffer(12)]],
+                  device float4* body_response [[buffer(17)]],
+                  const device float4* responses [[buffer(18)]],
                   device float* joint_rate [[buffer(13)]],
                   device float4* body_scratch [[buffer(14)]],
                   constant StepParams& params [[buffer(15)]],
@@ -1881,7 +1933,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup float reduction[solve_threads];
     threadgroup uint shared_bodies;
     threadgroup uint exact_colors;
-    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion, body_response, responses,
                 Articulations{scene_f, scene_u, art, params}, params,
                 body_scratch, body_scratch + NBP2, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors, false};
     stage.run_between(worker, step);
@@ -1904,6 +1956,8 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
                         device float* art [[buffer(10)]],
                         device atomic_uint* stats [[buffer(11)]],
                         device float* joint_response [[buffer(12)]],
+                        device float4* body_response [[buffer(17)]],
+                        const device float4* responses [[buffer(18)]],
                         device float* joint_rate [[buffer(13)]],
                         device float4* body_scratch [[buffer(14)]],
                         constant StepParams& params [[buffer(15)]],
@@ -1915,7 +1969,7 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
     threadgroup float reduction[solve_threads];
     threadgroup uint shared_bodies;
     threadgroup uint exact_colors;
-    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion, body_response, responses,
                 Articulations{scene_f, scene_u, art, params}, params,
                 body_scratch, body_scratch + NBP2, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors,
                 (step.next & sweep_velocity) != 0u};
@@ -1948,6 +2002,8 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float* art [[buffer(10)]],
                   device atomic_uint* stats [[buffer(11)]],
                   device float* joint_response [[buffer(12)]],
+                  device float4* body_response [[buffer(17)]],
+                  const device float4* responses [[buffer(18)]],
                   device float4* motion [[buffer(6)]],
                   device float4* body_scratch [[buffer(14)]],
                   constant StepParams& params [[buffer(15)]],
@@ -1966,7 +2022,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup float2 momentum;
     threadgroup uint shared_bodies;
     threadgroup uint exact_colors;
-    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion, body_response, responses,
                 Articulations{scene_f, scene_u, art, params}, params,
                 body_twist, link_impulse, joint_rate, shared_pair, color_start, reduction, &momentum, shared_bodies, exact_colors, false};
     stage.run(worker);

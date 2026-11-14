@@ -33,10 +33,7 @@ final class ColoredScenePackerTests: XCTestCase {
         for (key, value) in constants {
             guard let expected = (value as? NSNumber)?.doubleValue else { differences.append("constant \(key) is not a number in the reference"); continue }
             guard let actual = packed.constants[key] else { differences.append("constant \(key) is missing"); continue }
-            if ColoredScenePacker.additions.shiftedByEllipticBlock.contains(key), packed.constants["ANG_ART"] == 1 {
-                if actual != expected + 9 { differences.append("constant \(key) is \(actual), reference \(expected) + 9") }
-                continue
-            }
+            if ColoredScenePacker.additions.rowLayout.constants.contains(key) { continue }
             if Float(actual) != Float(expected) { differences.append("constant \(key) is \(actual), reference \(expected)") }
         }
         for key in packed.constants.keys where constants[key] == nil && !ColoredScenePacker.additions.constants.contains(key) {
@@ -47,7 +44,7 @@ final class ColoredScenePackerTests: XCTestCase {
             guard let buffer = ColoredBuffer(rawValue: name), let contents = packed.buffers[buffer] else { differences.append("buffer \(name) is missing"); continue }
             let referenceSize = (entry["size"] as? NSNumber)?.intValue ?? -1
             let grown = ColoredScenePacker.additions.grownBuffers.contains(buffer)
-            if grown ? contents.size < referenceSize : contents.size != referenceSize {
+            if buffer != ColoredScenePacker.additions.rowLayout.buffer, grown ? contents.size < referenceSize : contents.size != referenceSize {
                 differences.append("buffer \(name) has \(contents.size) bytes, reference \(referenceSize)")
             }
             let expected = try (entry["file"] as? String).map { try Data(contentsOf: reference.appendingPathComponent($0)) } ?? Data(count: contents.size)

@@ -162,6 +162,8 @@ public final class ColoredSolver {
         sequencesSolve = scene.constants["WIDE"] == 1
         sweepSchedule = (contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1, patches: scene.constants["PATCH"] == 1,
                          velocityIterations: try constant("VELITERS"), colors: try constant("NCOL"))
+        let responses = try makeBuffer(try constant("MAXC") * constant("RSP") * 16, "link responses")
+        let bodyResponse = try makeBuffer(max(try constant("NB"), 1) * 3 * 16, "body responses")
         let jointRates = try makeBuffer(max(try constant("NDP"), 1) * 4, "joint rates")
         let momentum = try makeBuffer(8, "momentum")
         let solveScratch = try makeBuffer(2 * (try constant("NBP2")) * 16, "solve body scratch")
@@ -208,7 +210,7 @@ public final class ColoredSolver {
             }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             if stage == .solve || stage == .solveWide {
-                bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion)]
+                bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 17, buffer: bodyResponse), (index: 18, buffer: responses)]
                 bindings.append((index: 14, buffer: solveScratch))
                 // What a solve the host sequences keeps between its dispatches.
                 if sequencesSolve { bindings += [(index: 5, buffer: momentum), (index: 13, buffer: jointRates)] }
@@ -217,7 +219,7 @@ public final class ColoredSolver {
             if stage == .gridCount || stage == .gridOffsets || stage == .gridFill { bindings.append((index: 5, buffer: grid)) }
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
-            if stage == .prepare || stage == .contactReduce { bindings.append((index: 12, buffer: prepareScratch)) }
+            if stage == .prepare || stage == .contactReduce { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
         }
         reset()

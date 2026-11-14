@@ -50,7 +50,7 @@ The rows and their order within a sweep are the same in both forms.
 
 On an M5 the one-threadgroup solve is faster at 1920 awake bodies (7.7 ms against 9.3) and the
 sequenced one at 4320 (13.8 ms against 17.0). At that size a color's dispatch is bound by the
-memory its rows read, 368 bytes each.
+memory its rows read.
 
 ## Broad phase
 
@@ -101,6 +101,16 @@ takes the lowest color neither body holds. Touching contacts bid highest, so the
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
 
 A step repeats exactly: the same scene stepped twice gives the same poses bit for bit.
+
+## Rows
+
+A contact's row record holds what every sweep reads: the normal and tangents, the arms, the
+friction block, the impulses, and the blocks the scene's options add. How the two bodies answer the
+row's impulses is not stored for free bodies: the solve works it out from a table of each body's
+inverse mass and world inverse inertia, written at the start of the solve. Only an articulation
+link's answer, which goes through its whole tree, is stored, in a buffer of its own. A plain
+contact's record is 112 bytes, 176 with friction patches; it was 368 with the answers in it, and
+at thousands of bodies a sweep's time is the memory its rows read.
 
 ## Articulations
 

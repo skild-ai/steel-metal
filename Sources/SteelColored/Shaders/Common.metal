@@ -99,6 +99,20 @@ enum SweepBits : uint { sweep_valid = 1, sweep_rows = 2, sweep_velocity = 4, swe
 static inline uint sweep_mode(uint sweep) { return (sweep & sweep_rows) != 0u ? 1u : 0u; }
 static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift) & 3u; }
 
+// A row's record in `rows` (Prepare.metal, build_row) holds what every sweep reads. How a body's
+// twist answers the row's impulses is kept out of it. A free body's answer is its inverse mass
+// and world inverse inertia applied to the row's direction, which the solve works out from a
+// table of three records per body (Solve.metal, begin). Only an articulation link's answer,
+// which goes through its whole tree, is stored, in `responses`: RSP records per row, four (a's
+// linear and angular change, then b's) for each of the directions below.
+enum ResponseBase : uint {
+    response_normal = 0, response_tangent1 = 4, response_tangent2 = 8,
+    response_spin = 12, response_roll1 = 16, response_roll2 = 20,
+};
+// Where the angular friction of a row starts when the scene has it (ANG): the coefficients,
+// the inverse rolling matrix, the impulses.
+constant uint row_angular = 7u;
+
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 
 struct Bodies {

@@ -144,11 +144,12 @@ public enum ColoredScenePacker {
         }
     }
 
-    /// What this packer lays out beyond the reference packing it is checked against: the tables
-    /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "WIDE", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule, .rows],
-                            // Row offsets after the elliptic block, which is longer here when the scene has one.
-                            shiftedByEllipticBlock: ["CO", "MO", "ROWS"],
+    /// What this packer lays out differently from the reference packing it is checked against: the
+    /// tables of the shared-body scheme, appended to the schedule, a third slot-table record, and
+    /// a row record without the bodies' responses (Common.metal, ResponseBase).
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule],
+                            // The row record: its size, the offsets of its option blocks, and the buffer of them.
+                            rowLayout: (constants: ["ROWS", "PO", "FMO", "TO", "EO", "CO", "MO"], buffer: ColoredBuffer.rows),
                             // The reference dispatches its narrow phase indirectly; nothing here does.
                             omittedBuffers: ["indirect"])
 
@@ -552,7 +553,9 @@ public enum ColoredScenePacker {
         let torsion = scene["shapes"].elements.contains { $0["torsion_radius"].number(or: 0) > 0 }
         let momentum = options["nesterov_momentum"].isOn
         // The row record, in float4: the base row, then the optional parts in this order.
-        let patchOffset = angular ? 34 : 19
+        // The fixed part of a row record is seven records, ten with angular friction
+        // (Prepare.metal, build_row); the option blocks follow.
+        let patchOffset = angular ? 10 : 7
         let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
         let ellipticOffset = torsionOffset + (torsion ? 5 : 0)
@@ -607,7 +610,7 @@ public enum ColoredScenePacker {
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
             "MAXDENSE": Double(capacity.articulationRows), "DHDR": Double(denseHeader), "DPS": Double(denseRowSize),
             "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "UH": Double(capacity.unitHash), "WH": Double(capacity.warmStartHash),
-            "ROWS": Double(rowSize), "PO": Double(patchOffset), "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
+            "ROWS": Double(rowSize), "RSP": angular ? 24 : 12, "PO": Double(patchOffset), "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
             "PATCH": anchorBeta > 0 ? 1 : 0, "F_ANCHOR_BETA": anchorBeta, "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
             "SHARED": options["contact_shared_anchor"].isOn ? 1 : 0, "FSHARED": sharedFrictionAnchor ? 1 : 0,
             "F_CFM": try option("cfm", 1e-6), "F_OMEGA": try option("relaxation", 1), "F_SPEC": try option("contact_speculative_scale", 1),
