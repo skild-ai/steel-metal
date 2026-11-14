@@ -110,10 +110,16 @@ public func steelSimGetBuffer(_ sim: OpaquePointer?, _ id: steel_buffer_id,
         view.mtl_buffer = Unmanaged.passUnretained(buffer as AnyObject).toOpaque()
         view.byte_offset = 0
         view.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
-        view.ndim = 2
-        let width = Int64(simulation.width(Int(id)))
-        view.shape = (Int64(simulation.worlds), width, 0, 0)
-        view.strides = (width, 1, 0, 0)
+        let shape = simulation.shape(Int(id)).map(Int64.init)
+        var strides = Array(repeating: Int64(1), count: shape.count)
+        for axis in stride(from: shape.count - 2, through: 0, by: -1) { strides[axis] = strides[axis + 1] * shape[axis + 1] }
+        func padded(_ values: [Int64]) -> (Int64, Int64, Int64, Int64) {
+            let v = values + Array(repeating: 0, count: 4 - values.count)
+            return (v[0], v[1], v[2], v[3])
+        }
+        view.ndim = Int32(shape.count)
+        view.shape = padded(shape)
+        view.strides = padded(strides)
         view.writable = SteelSimulation.inputIDs.contains(Int(id)) ? 1 : 0
         out.pointee = view
     }

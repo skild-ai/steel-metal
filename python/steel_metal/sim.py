@@ -17,7 +17,7 @@ def _is_mlx(value: Any) -> bool:
 
 
 class Buffer:
-    """A [worlds, n] float32 array owned by a Sim, in shared Metal memory.
+    """A world-major float32 array owned by a Sim, in shared Metal memory.
 
     The memory and its address never change while the Sim is open; the
     contents change in place. Exports without copying:
@@ -95,11 +95,13 @@ class Sim:
     """`worlds` independent replicas of a Model, stepped together on Metal.
 
     State (outputs): ``joint_q`` [worlds, coords_per_world], ``joint_qd``
-    [worlds, dofs_per_world]. Controls (inputs, caller-owned):
-    ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
+    [worlds, dofs_per_world], and each link's pose, ``body_position`` (x, y, z,
+    unused) and ``body_rotation`` (quaternion x, y, z, w), [worlds,
+    links_per_world, 4]. Controls (inputs, caller-owned): ``target_pos``,
+    ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
     """
 
-    OUTPUTS = ("joint_q", "joint_qd")
+    OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
     INPUTS = native.INPUTS
 
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
@@ -128,6 +130,7 @@ class Sim:
         finally:
             native.lib.steel_model_destroy(model_handle)
         self._handle = handle
+        self.model = model  # what each world contains (the viewer draws its links)
         self.substeps = int(substeps)
         info = self._info()
         self.worlds = int(info.worlds)
@@ -166,6 +169,16 @@ class Sim:
     @property
     def joint_qd(self) -> Buffer:
         return self._buffers["joint_qd"]
+
+    @property
+    def body_position(self) -> Buffer:
+        """[worlds, links, 4]: each link's body origin in the world frame (w unused)."""
+        return self._buffers["body_position"]
+
+    @property
+    def body_rotation(self) -> Buffer:
+        """[worlds, links, 4]: each link's orientation as a unit quaternion (x, y, z, w)."""
+        return self._buffers["body_rotation"]
 
     @property
     def target_pos(self) -> Buffer:

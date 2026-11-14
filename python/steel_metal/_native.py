@@ -85,7 +85,8 @@ class BufferDesc(ctypes.Structure):
 
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4}
 SOLVE_MODE = {"serial": 0, "colored": 1}
-BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4}
+BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4,
+          "body_position": 5, "body_rotation": 6}
 INPUTS = ("target_pos", "target_vel", "joint_torque")
 
 
