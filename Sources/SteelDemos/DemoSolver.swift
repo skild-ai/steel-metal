@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import SteelCollision
 import SteelCore
 import SteelMetal
@@ -12,15 +13,17 @@ import SteelMetal
 public final class DemoSolver {
     public let backend: DemoBackend
     public let model: FPGSModel
-    private let cpu: FPGSCPUSolver?
-    private let metal: FPGSMetalSolver?
+    let cpu: FPGSCPUSolver?
+    let metal: FPGSMetalSolver?
     /// Metal with SteelCollision's producer: the resident loop, which keeps
     /// poses, detection and the solve on the GPU (no host round trip).
-    private let resident: FPGSResidentSolver?
+    let resident: FPGSResidentSolver?
     /// Simulated time of the resident path (its state has no time field).
     private var residentTime: Double = 0
     /// The CPU backend's state; unused on Metal, whose state lives in its buffers.
-    private var cpuState: FPGSState
+    var cpuState: FPGSState
+    /// Publishes the Metal solver's body poses on the GPU, created on first use.
+    var posePublisher: (publisher: FPGSBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer)?
     /// Highest constraint-row demand of any world during the last `advance`.
     public private(set) var peakRowDemand = 0
     /// SteelCollision's producer, when contacts come from it rather than the
@@ -40,8 +43,12 @@ public final class DemoSolver {
     /// schedule, and other errors for Metal setup failures or an invalid state.
     /// With `contacts`, every solver step takes its contacts from SteelCollision's producer for
     /// this backend (`DemoSetup.contacts(for:)`) instead of the built-in narrow phase.
+    ///
+    /// `articulatedContactResponse` is Newton's `articulated_contact_response` (default
+    /// `.immediate`); `.propagation` throws `FPGSConfigurationError` for models it does not support.
     public init(model: FPGSModel, state: FPGSState, options: FPGSOptions, capacity: FPGSCapacity,
-                backend: DemoBackend, contacts: DemoContacts? = nil) throws {
+                backend: DemoBackend, contacts: DemoContacts? = nil,
+                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
         self.backend = backend
         self.model = model
         cpuState = state
@@ -49,7 +56,7 @@ public final class DemoSolver {
             let producer = try contacts.makeGPUProducer()
             resident = try FPGSResidentSolver(model: model, initialState: state, producer: producer,
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
-                capacity: capacity, solveMode: mode)
+                capacity: capacity, solveMode: mode, articulatedContactResponse: articulatedContactResponse)
             residentTime = state.time
             contactFeed = nil
             cpu = nil
@@ -62,11 +69,17 @@ public final class DemoSolver {
         }
         switch backend {
         case .cpu:
-            cpu = FPGSCPUSolver(model: model, options: options, capacity: capacity)
+            cpu = articulatedContactResponse == .immediate
+                ? FPGSCPUSolver(model: model, options: options, capacity: capacity)
+                : try FPGSCPUSolver(model: model, options: options,
+                                    configuration: try FPGSSolverConfiguration(solveMode: .serial,
+                                                                               articulatedContactResponse: articulatedContactResponse),
+                                    capacity: capacity)
             metal = nil
         case .metal(let mode):
             cpu = nil
-            let solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity, solveMode: mode)
+            let solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity, solveMode: mode,
+                                             articulatedContactResponse: articulatedContactResponse)
             try solver.uploadChecked(state, resetSolverHistory: true)
             metal = solver
         }
