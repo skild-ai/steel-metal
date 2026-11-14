@@ -79,8 +79,10 @@ most rows any body carries. The palette has two parts:
   the batch ends, through a fixed-point sum that does not depend on the order of the additions.
 
 Batches are used only when they shorten the sweep; a scene whose bodies all carry similar numbers of
-rows is colored exactly. Contacts are colored once, at detection, the ones that are touching first.
-There is no serial tail.
+rows is colored exactly. Contacts are colored once, at detection, in parallel rounds: every
+uncolored contact bids a priority on its two bodies, and the one that holds the highest bid on both
+takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
+colors. There is no serial tail, and the colors do not depend on thread scheduling.
 
 A step repeats exactly: the same scene stepped twice gives the same poses bit for bit.
 

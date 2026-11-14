@@ -670,7 +670,7 @@ public enum ColoredScenePacker {
         // limit there, and in device memory otherwise; BIG tells the kernels which.
         let solveBytes = max(bodyCount, 1) * 2 * 16 * 2 + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
         let prepareBytes = 1024 * 4 + (palette + 2) * 4 + 32 * 4 + max(bodyCount, 1) * 4 + max(linkCount, 1) * 4 + 64
-        let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 1024 * 4 + 32 * 4 + 64
+        let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 32 * 4 + 64
         let scratchOnDevice = max(solveBytes, prepareBytes, refreshBytes) > Capacity.threadgroupBytes
         constants["BIG"] = scratchOnDevice ? 1 : 0
         // The joint rates stay in threadgroup memory either way.
