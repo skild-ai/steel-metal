@@ -50,7 +50,6 @@ public final class PlayerModel: ObservableObject {
 
     func refresh() {
         var current = player.status
-        current.framesPerSecond = stage.framesPerSecond
         current.renderMilliseconds = stage.renderMilliseconds
         if current != status { status = current }
         if (player as? ExternalPlayer)?.isFinished == true { onFinished?() }

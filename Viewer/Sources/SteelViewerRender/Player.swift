@@ -46,15 +46,9 @@ public struct PlayerStatus: Equatable {
     public var substeps: Int?
     /// Wall-clock milliseconds to step one frame (all its substeps, all worlds), smoothed.
     public var millisecondsPerFrame: Double?
-    /// GPU milliseconds of one frame's solver work, smoothed (Metal only).
-    public var gpuMillisecondsPerFrame: Double?
     /// Simulated seconds advanced per wall-clock second, measured while playing (1 = real time);
-    /// nil when not measured (paused, or an external loop).
+    /// nil when not measured (paused, or an external loop). Not shown; it decides "behind real time".
     public var realTimeFactor: Double?
-    /// How much faster than real time stepping alone could run, from the solver time per frame.
-    public var capacityFactor: Double?
-    /// Frames drawn per second (set by the stage).
-    public var framesPerSecond: Double?
     /// Milliseconds the renderer spends on a frame: CPU encoding plus GPU execution (set by the stage).
     public var renderMilliseconds: Double?
     public var isPlaying: Bool

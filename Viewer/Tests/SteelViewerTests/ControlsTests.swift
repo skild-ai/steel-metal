@@ -58,31 +58,29 @@ final class HUDAndCameraTests: XCTestCase {
                                   isPlaying: false, speed: 1, error: nil, notes: [])
         status.substeps = 4
         status.millisecondsPerFrame = 5
-        status.capacityFactor = 3.2
         XCTAssertEqual(HUDText.lines(status), ["pyramid  ·  metal-serial  ·  4 worlds",
                                                "t 1.50 s  ·  frame 90  ·  paused",
-                                               "sim 5.0 ms/frame (4 × 1.25 ms)  ·  could run at 3.2x"])
+                                               "sim 5.0 ms (4 substeps)"])
     }
 
-    func testHUDSaysWhenTheSimulationIsBehindRealTime() {
-        var status = PlayerStatus(title: "chainmail", backend: "metal-colored", worlds: 1, time: 2, frame: 120,
+    func testHUDShowsWorkPerFrameAndWhetherTheSimulationIsBehind() {
+        var status = PlayerStatus(title: "box_turn", backend: "metal-serial", worlds: 1, time: 2, frame: 120,
                                   isPlaying: true, speed: 1, error: nil, notes: ["a", "b", "c"])
         status.substeps = 4
-        status.millisecondsPerFrame = 15.2
-        status.gpuMillisecondsPerFrame = 13.9
-        status.capacityFactor = 1.1
+        status.millisecondsPerFrame = 2.4
+        status.renderMilliseconds = 2.8
         status.realTimeFactor = 0.62
-        status.framesPerSecond = 60
-        status.renderMilliseconds = 2.14
         XCTAssertTrue(status.isBehindRealTime)
-        XCTAssertEqual(HUDText.lines(status), ["chainmail  ·  metal-colored",
+        XCTAssertEqual(HUDText.lines(status), ["box_turn  ·  metal-serial",
                                                "t 2.00 s  ·  frame 120",
-                                               "sim 15.2 ms/frame (4 × 3.80 ms)  ·  GPU 13.9 ms  ·  could run at 1.1x",
-                                               "0.62x real time, behind real time (1x requested)  ·  60 fps  ·  render 2.1 ms",
+                                               "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time",
                                                "3 notes from loading (see Settings)"])
         status.realTimeFactor = 0.99
         XCTAssertFalse(status.isBehindRealTime)
-        XCTAssertEqual(HUDText.lines(status)[3], "0.99x real time  ·  60 fps  ·  render 2.1 ms")
+        XCTAssertEqual(HUDText.lines(status)[2], "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms")
+        status.isPlaying = false
+        status.realTimeFactor = 0.1
+        XCTAssertFalse(status.isBehindRealTime, "a paused scene is not behind")
     }
 
     func testOrbitPanAndZoom() {

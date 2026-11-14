@@ -116,8 +116,6 @@ public final class SessionPlayer: Player {
                                   error: error ?? session.failure?.description, notes: session.content.notes)
         status.substeps = session.settings.substeps
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
-        status.gpuMillisecondsPerFrame = stats.gpuMillisecondsPerFrame.flatMap(known)
-        status.capacityFactor = known(stats.capacityFactor)
         return status
     }
 }

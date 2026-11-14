@@ -94,8 +94,6 @@ public final class ConcurrentSessionPlayer: Player {
                                   error: snapshot.error ?? drawError, notes: content.notes)
         status.substeps = snapshot.settings.substeps
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
-        status.gpuMillisecondsPerFrame = stats.gpuMillisecondsPerFrame.flatMap(known)
-        status.capacityFactor = known(stats.capacityFactor)
         status.realTimeFactor = snapshot.isPlaying ? snapshot.realTimeFactor : nil
         return status
     }

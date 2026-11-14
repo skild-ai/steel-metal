@@ -54,11 +54,8 @@ public final class ViewerStage: GPUSimRendererSource {
 
     /// Main-thread seconds the last `rendererWillDrawFrame` spent in the player.
     public private(set) var lastAdvanceSeconds = 0.0
-    /// Frames drawn per second, measured over the last half second or more.
-    public private(set) var framesPerSecond: Double?
     /// Renderer milliseconds per frame (CPU draw call plus GPU execution), smoothed.
     public private(set) var renderMilliseconds: Double?
-    private var rateWindow: (start: ContinuousClock.Instant, frames: Int)?
 
     /// Records a drawn frame whose draw call spent `rendererSeconds` in the renderer itself.
     func didDraw(rendererSeconds: Double) {
@@ -69,15 +66,6 @@ public final class ViewerStage: GPUSimRendererSource {
         }
         let sample = (rendererSeconds + gpu) * 1000
         renderMilliseconds = renderMilliseconds.map { $0 + (sample - $0) * 0.1 } ?? sample
-        let now = ContinuousClock.now
-        guard let window = rateWindow else { rateWindow = (now, 0); return }
-        let elapsed = FrameProfile.seconds(now - window.start)
-        if elapsed >= 0.5 {
-            framesPerSecond = Double(window.frames + 1) / elapsed
-            rateWindow = (now, 0)
-        } else {
-            rateWindow = (window.start, window.frames + 1)
-        }
     }
     /// Called once when a `FrameProfile` measurement is complete (the window closes itself).
     public var onProfileComplete: (() -> Void)?

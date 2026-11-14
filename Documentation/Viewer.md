@@ -52,23 +52,20 @@ right or shift drag pans, scroll or pinch zooms. Space plays and
 pauses, the right arrow steps one frame, R resets the simulation, C resets the camera, S shows the
 settings panel, and a segmented control sets the speed (0.1x to 4x real time).
 
-The HUD is per frame (a frame is one drawn simulation step of `substeps` solver substeps):
+The HUD shows the work per frame, never an interval that includes waiting for the display:
 
 ```
-chainmail  ·  metal-colored
+box_turn  ·  metal-serial
 t 2.00 s  ·  frame 120
-sim 15.2 ms/frame (4 × 3.80 ms)  ·  GPU 13.9 ms  ·  could run at 1.1x
-0.62x real time, behind real time (1x requested)  ·  60 fps  ·  render 2.1 ms
+sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time
 3 notes from loading (see Settings)
 ```
 
-`sim` is the wall-clock time to step one frame, split into its substeps; `GPU` the solver's GPU
-time for that frame; `could run at` how much faster than real time stepping alone could go. The
-next line is what actually happens: the measured real-time factor (simulated seconds per
-wall-clock second over the last half second; "behind real time" when it is more than 5% below the
-requested speed), the frames the window draws per second, and the renderer's time per frame (CPU
-encoding plus GPU). Notes from loading (approximations, ignored elements) are counted here and
-listed in the settings panel.
+`sim` is the wall-clock time to step one frame (all its substeps), `render` the renderer's time for
+one drawn frame (CPU encoding plus GPU execution), `total` their sum. "behind real time" appears
+while playing when the simulation advances more than 5% slower than the requested speed (measured
+over half-second windows). Notes from loading (approximations, ignored elements) are counted here
+and listed in the settings panel.
 
 ### Settings panel
 
@@ -178,9 +175,8 @@ live window (GPU ms per frame, the solver running concurrently):
 
 CPU encoding is 0.1 to 0.3 ms per frame. GTAO (about 5.6 ms: its depth, back faces, AO, spatial and
 visibility passes) and contact shadows (0.75 ms plus the 0.13 ms surface prepass either needs) are
-off by default and can be switched on in the settings panel. The view asks for at least 120
-frames per second and lets the display's vsync set the pace: asking for exactly a 60 Hz panel's 60
-made every draw wait about 8 ms on the main thread for its drawable.
+off by default and can be switched on in the settings panel. The view draws at MTKView's default
+60 frames per second.
 
 ### Diagnostics
 
@@ -189,7 +185,7 @@ made every draw wait about 8 ms on the main thread for its drawable.
   achieved real-time factor, solver stepping, pose transfer, the renderer's draw call, drawable
   acquisition and the frame's GPU time.
 - `STEEL_VIEWER_RENDER=ao=1,contact=1,aa=0,scale=0.5,ground=0` overrides the render quality at
-  start; `STEEL_VIEWER_FPS` the frame rate.
+  start.
 - Metal System Trace of the live window:
   `xcrun xctrace record --template 'Metal System Trace' --launch -- steel-viewer demo robotdrop --quit-after 8`.
   It shows every command buffer and encoder with its GPU interval; GPU performance counters are
