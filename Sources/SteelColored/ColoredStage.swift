@@ -9,6 +9,10 @@ import Metal
 /// start, every sweep and the integration in one kernel.
 public enum ColoredStage: String, CaseIterable, Sendable {
     case shapePoses
+    /// The broad phase's grid: counts the shapes of each cell, places the cells, lists the shapes.
+    case gridCount
+    case gridOffsets
+    case gridFill
     case broadPhase
     case narrowPhase
     case contactSortBlocks
@@ -25,7 +29,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var sourceFiles: [String] {
         switch self {
         case .shapePoses: return ["Shapes.metal"]
-        case .broadPhase: return ["BroadPhase.metal"]
+        case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
         case .narrowPhase: return ["NarrowPhase.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh: return ["ContactRefresh.metal"]
@@ -39,7 +43,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// in later ones only when the solve asks for it.
     public var detectsContacts: Bool {
         switch self {
-        case .shapePoses, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
+        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
         case .contactRefresh, .prepare, .solve: return false
         }
     }
@@ -48,6 +52,9 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var kernel: String {
         switch self {
         case .shapePoses: return "shape_poses"
+        case .gridCount: return "grid_count"
+        case .gridOffsets: return "grid_offsets"
+        case .gridFill: return "grid_fill"
         case .broadPhase: return "broad_phase"
         case .narrowPhase: return "narrow_phase"
         case .contactSortBlocks: return "contact_sort_blocks"

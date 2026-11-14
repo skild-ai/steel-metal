@@ -86,6 +86,7 @@ for folder in folders {
                      scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes, finite ? "" : "NOT FINITE"))
         solver.requireCapacity()
         if profiled > 0 {
+            print(String(format: "    %7d  shapes tested against every shape at most (of %d)", statistics.peakLargeShapes, Int(scene.constants["NS"] ?? 0)))
             for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) {
                 print(String(format: "    %7d of %7d  %@ (solver.%@)", peak, capacity, name, key))
             }

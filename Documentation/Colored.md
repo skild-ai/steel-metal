@@ -23,7 +23,7 @@ read-backs.
 | Stage | Kernel | Runs |
 |---|---|---|
 | shape poses | `shape_poses` | at a detection |
-| broad phase | `broad_phase` | at a detection |
+| broad phase | `grid_count`, `grid_offsets`, `grid_fill`, `broad_phase` | at a detection |
 | narrow phase | `narrow_phase` | at a detection |
 | contact sort | `contact_sort_blocks`, `contact_sort_merge` | at a detection |
 | contact reduction | `reduce_detected` | at a detection |
@@ -35,6 +35,15 @@ The detection stages are encoded for a frame's first substep only. The narrow ph
 threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
 as many as the last finished detection found, with a quarter to spare, and each threadgroup strides
 over the pairs, so every pair is examined whatever that number is.
+
+## Broad phase
+
+Shape pairs come from a hash grid of twelve levels, each with cells twice the size of the level
+below. A shape is listed at the lowest level where its box touches two cells an axis at most, by a
+counting sort over the cells' hash buckets, and looks for partners in its own level and the ones
+above. A shape too large for the top level, as a plane is, is tested against every shape. Nothing
+in the grid has a capacity: every table is sized for all the shapes. The pairs are exactly those
+of testing every pair of boxes, and the simulation is the same bit for bit.
 
 ## Contacts once per frame
 
@@ -87,9 +96,9 @@ block's spectrum, which prepare stores with the row.
 
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
-  that. A 12000-body scene runs and repeats. The broad phase tests every pair of shapes and the
-  refresh, prepare and solve stages each run in one threadgroup, so time grows faster than the
-  scene: 480 dominoes take about 3 ms a frame, 1920 about 9 ms, 12000 about 54 ms on an M5.
+  that. A 12000-body scene runs and repeats. The refresh, prepare and solve stages each run in one
+  threadgroup, so their time grows with the scene: 480 dominoes take about 3 ms a frame, 1920
+  about 6 ms, 12000 about 38 ms on an M5.
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |

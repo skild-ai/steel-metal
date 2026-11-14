@@ -38,6 +38,9 @@ public struct ColoredStatistics: Equatable, Sendable {
     /// counted before they are clipped to the scene's capacities (`ColoredPackedScene.capacity`), so a
     /// peak over a capacity means the step lost some; `ColoredSolver` stops the process when it sees one.
     public var peakDetectedContacts = 0, peakPairs = 0, peakBodyPairs = 0, peakColors = 0, peakDenseRows = 0
+    /// The most shapes the broad phase had to test against every shape (BroadPhase.metal): those
+    /// too large for its grid, as a plane is. Many of them make the broad phase slow, never wrong.
+    public var peakLargeShapes = 0
 
     /// Each peak that is bounded by a capacity, with that capacity and the key of the scene's
     /// `solver` block that sets it.
@@ -148,6 +151,8 @@ public final class ColoredSolver {
         motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
         // Per-body scratch for scenes too large for threadgroup memory (Common.metal, BODY_SCRATCH).
         let bodySlots = try constant("NBP"), linkSlots = try constant("NLP")
+        let buckets = try constant("GRID_BUCKETS")
+        let grid = try makeBuffer((2 * buckets + 1 + 24 * (try constant("NS"))) * 4, "broad-phase grid")
         let solveScratch = try makeBuffer(2 * (try constant("NBP2")) * 16, "solve body scratch")
         let prepareScratch = try makeBuffer((bodySlots + linkSlots) * 4, "prepare body scratch")
         let colorScratch = try makeBuffer(bodySlots * (try constant("NCOLW")) * 4, "coloring masks")
@@ -160,7 +165,11 @@ public final class ColoredSolver {
         let shapes = try constant("NS"), contacts = try constant("MAXC")
         let plan: [(ColoredStage, [(Int, ColoredBuffer)], MTLSize?, MTLSize)] = [
             (.shapePoses, [(0, .sceneFloats), (2, .poses)], size((shapes + 63) / 64), size(64)),
-            (.broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)], size((shapes + 15) / 16, (shapes + 15) / 16), size(16, 16)),
+            (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size((shapes + 63) / 64), size(64)),
+            (.gridOffsets, [(4, .counters)], size(1), size(1024)),
+            (.gridFill, [(4, .counters)], size((shapes + 63) / 64), size(64)),
+            // A thread per shape and grid level, and one more row for the large shapes.
+            (.broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)], size((shapes + 31) / 32, try constant("GRID_LEVELS") + 1), size(32, 1)),
             (.narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil, size(32)),
             (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / (try constant("CSB"))), size(512)),
             (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / 1024), size(256)),
@@ -187,7 +196,9 @@ public final class ColoredSolver {
             if stage == .solve {
                 bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 14, buffer: solveScratch)]
             }
-            if stage == .shapePoses || stage == .broadPhase || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
+            if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
+            if stage == .gridCount || stage == .gridOffsets || stage == .gridFill { bindings.append((index: 5, buffer: grid)) }
+            if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
             if stage == .prepare || stage == .contactReduce { bindings.append((index: 12, buffer: prepareScratch)) }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
@@ -259,7 +270,7 @@ public final class ColoredSolver {
         let words = buffers[.statistics]!.contents().bindMemory(to: UInt32.self, capacity: 16)
         return ColoredStatistics(contacts: Int(words[5]), colors: Int(words[6]), sleepingNodes: Int(words[8]),
                                  peakDetectedContacts: Int(words[10]), peakPairs: Int(words[4]), peakBodyPairs: Int(words[9]),
-                                 peakColors: Int(words[2]), peakDenseRows: Int(words[7]))
+                                 peakColors: Int(words[2]), peakDenseRows: Int(words[7]), peakLargeShapes: Int(words[12]))
     }
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the

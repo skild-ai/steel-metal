@@ -1735,7 +1735,7 @@ struct Solve {
 
     // Counters the host reads: the last substep's contacts, colors and sleeping bodies, and the
     // peaks of colors, broad-phase pairs and dense rows (prepare and the refresh stage record the
-    // peaks of body pairs and detected contacts). Then the pair and contact counts are reset for
+    // peaks of body pairs and detected contacts). Then the pair, contact and large-shape counts are reset for
     // the next substep.
     void record_statistics() {
         const uint contact_count = load(&counters[1]);
@@ -1748,8 +1748,10 @@ struct Solve {
         atomic_store_explicit(&stats[6], shared_pair.y, memory_order_relaxed);
         atomic_store_explicit(&stats[8], atomic_load_explicit(&schedule[S_META + 5u], memory_order_relaxed), memory_order_relaxed);
         atomic_fetch_max_explicit(&stats[7], atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), memory_order_relaxed);
+        atomic_fetch_max_explicit(&stats[12], load(&counters[2]), memory_order_relaxed);
         store(&counters[0], 0u);
         store(&counters[1], 0u);
+        store(&counters[2], 0u);
     }
 
     void run(uint worker) {

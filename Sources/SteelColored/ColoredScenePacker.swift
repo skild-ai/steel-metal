@@ -66,6 +66,32 @@ public enum ColoredScenePacker {
         }
     }
 
+    /// The broad phase's hash grid (BroadPhase.metal).
+    ///
+    /// The grid has twelve levels, each with cells twice the size of the one below and 512 cells
+    /// an axis centred on the bodies. A shape is listed at the lowest level whose cell is as large
+    /// as its box, so a cell is less than twice the box of a shape in it. The lowest cell is the
+    /// size nine shapes in ten are larger than; the top one is 2048 times that.
+    struct BroadPhaseGrid {
+        static let levels = 12
+        /// The lowest level's cell size, and the centre of every level.
+        var cell: Double
+        var origin: [Double]
+        var buckets: Int
+
+        init(shapeDiagonals: [Double], bodyPoses: [Float], bodyCount: Int, shapeCount: Int) {
+            let sorted = shapeDiagonals.sorted()
+            let size = sorted.isEmpty ? 1 : max(sorted[sorted.count / 10], 1e-4)
+            var centre = [0.0, 0.0, 0.0]
+            for b in 0..<bodyCount { for k in 0..<3 { centre[k] += Double(bodyPoses[b * 8 + k]) / Double(bodyCount) } }
+            cell = size
+            origin = centre
+            // Hash buckets: as many as the cells the shapes can touch, eight each.
+            buckets = 1024
+            while buckets < 8 * shapeCount { buckets *= 2 }
+        }
+    }
+
     private enum JointType {
         static let prismatic = 0.0, revolute = 1.0, ball = 2.0, fixed = 3.0, free = 4.0, distance = 5.0, d6 = 6.0
     }
@@ -118,7 +144,7 @@ public enum ColoredScenePacker {
 
     /// What this packer lays out beyond the reference packing it is checked against: the tables
     /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG"], grownBuffers: [ColoredBuffer.schedule, .rows],
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule, .rows],
                             // Row offsets after the elliptic block, which is longer here when the scene has one.
                             shiftedByEllipticBlock: ["CO", "MO", "ROWS"],
                             // The reference dispatches its narrow phase indirectly; nothing here does.
@@ -286,6 +312,7 @@ public enum ColoredScenePacker {
         let bodyTable = reserve("SF_BODY", bodyCount * 8, in: &floatOffsets)
         let shapeTable = reserve("SF_SHAPE", shapeCount * 7, in: &floatOffsets)
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
+        var hullDiagonals = [Double](repeating: 0, count: hullCount)
         let vertexTable = reserve("SF_VERTS", vertexTotal, in: &floatOffsets)
         let planeTable = reserve("SF_FPLANE", faceTotal, in: &floatOffsets)
         let linkTable = reserve("SF_LINK", max(linkCount, 1) * 6, in: &floatOffsets)
@@ -401,11 +428,13 @@ public enum ColoredScenePacker {
         // Shapes: (body, hull, friction, gap), position, orientation, (primitive kind, radius, half
         // height, torsion radius), (restitution, torsional, rolling, condim), (stiffness, damping,
         // reduction group), (geometry type, scale).
+        var boundedShapes: [(hull: Int, gap: Double)] = []
         for (i, shape) in shapes.enumerated() {
             let o = (shapeTable + i * 7) * 4
             let frame = shape["xf"].numbers, primitive = shape["prim"], plane = shape["plane"].isOn
             let hull = shape["hull"].isOn ? hullIndex[Int(shape["hull"]["verts"]["off"].number(or: -1))]! : 0
             sceneFloats.set([shape["body"].number(or: .nan), Double(hull), shape["mu"].number(or: .nan), shape["gap"].number(or: 0.001)], at: o)
+            if !plane { boundedShapes.append((hull, shape["gap"].number(or: 0.001))) }
             sceneFloats.set([frame[0], frame[1], frame[2], 0, frame[3], frame[4], frame[5], frame[6]], at: o + 4)
             sceneFloats.set([plane ? 4 : primitive["kind"].number(or: 0), primitive["r"].number(or: 0), primitive["h"].number(or: 0), shape["torsion_radius"].number(or: 0)], at: o + 12)
             sceneFloats.set([shape["restitution"].number(or: 0), shape["mu_torsional"].number(or: 0), shape["mu_rolling"].number(or: 0), shape["condim"].number(or: 3)], at: o + 16)
@@ -421,6 +450,7 @@ public enum ColoredScenePacker {
             let vertices = try file.floats(hull["verts"]), planes = try file.floats(hull["face_planes"])
             let faceStart = try file.words(hull["face_start"]), faceVertices = try file.words(hull["face_verts"])
             var low = [1e30, 1e30, 1e30], high = [-1e30, -1e30, -1e30]
+            defer { hullDiagonals[h] = sqrt((0..<3).reduce(0) { $0 + (high[$1] - low[$1]) * (high[$1] - low[$1]) }) }
             for i in 0..<hullVertexCounts[h] {
                 for k in 0..<3 { low[k] = min(low[k], Double(vertices[i * 3 + k])); high[k] = max(high[k], Double(vertices[i * 3 + k])) }
                 sceneFloats.set([vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2], 0], at: (vertexTable + vertexCursor + i) * 4)
@@ -530,6 +560,7 @@ public enum ColoredScenePacker {
         let rowSize = momentumOffset + (momentum ? 2 : 0)
 
         let poseOffsets = [("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2), ("P_PREV", bodyCount * 2 + shapeCount * 4)]
+        let grid = BroadPhaseGrid(shapeDiagonals: boundedShapes.map { hullDiagonals[$0.hull] + 2 * $0.gap }, bodyPoses: bodyPoses, bodyCount: bodyCount, shapeCount: shapeCount)
         let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount, solver: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         var scheduleOffsets: [(String, Int)] = []
@@ -596,6 +627,8 @@ public enum ColoredScenePacker {
             "PYRAMID": options["torsional_rolling_friction_cone"].string == "pyramidal" ? 1 : 0, "CO": Double(complianceOffset), "COMPL": compliance ? 1 : 0,
             "F_CREEP": options["torsional_rolling_friction_creep_speed"].number(or: 0), "F_BP_CELL": try option("body_pair_cell_size", 0.06),
             "LONGEST_FIRST": longestFirst ? 1 : 0,
+            "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels), "F_GRID_CELL": grid.cell,
+            "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
             // SIMD groups of 32 threads, which every Apple GPU has.
             "SG": 1, "SG32": 1,
             "F_VLIM_FRAC": try option("velocity_limit_activation_fraction", 0),
