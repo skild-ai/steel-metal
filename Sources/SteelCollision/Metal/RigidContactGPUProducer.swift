@@ -1,0 +1,815 @@
+import Foundation
+import Metal
+import simd
+import SteelCore
+
+/// Metal producer of the solver contact stream: spatial-hash broad phase
+/// (with a hierarchy for compound bodies), analytic and support-mapped
+/// narrow phase, and export to `RigidContactMetalBatch` /
+/// `RigidContactMetalStream`, all on the GPU.
+///
+/// One producer holds one collision scene. Batched simulations put every
+/// world's bodies in that scene and map colliders to `(shape, world)` with
+/// `configureRigidContactExport`; colliders of different worlds never pair.
+/// The producer keeps no temporal solver state (no warm starts, no
+/// persistent manifolds): every detection is a pure function of the
+/// published poses and velocities.
+///
+/// Ported from the collision-only path of avbd-metal's `GPUSolver`.
+public final class RigidContactGPUProducer: RigidContactMetalProducer {
+    public enum ProducerError: Error, CustomStringConvertible, Equatable {
+        case noDevice
+        case allocationFailed(String)
+        case shaderCompile(String)
+        case kernelMissing(String)
+        case commandBufferUnavailable
+        case commandEncoderUnavailable
+        case invalidEncoding(String)
+        case commandFailed(String)
+        /// More broad-phase pairs were demanded than the producer holds.
+        case pairCapacity(required: Int, capacity: Int)
+        /// A support-mapped query found no certified witness.
+        case convexQueryFailure(colliderA: Int, colliderB: Int)
+        case crossWorldPair(Int)
+        /// A world demanded more pairs than `worldPairCapacity`.
+        case worldPairCapacity(world: Int, demand: Int, capacity: Int)
+        case invalidBodyPose(index: Int)
+
+        public var description: String {
+            switch self {
+            case .noDevice: return "no Metal device"
+            case .allocationFailed(let what): return "Metal allocation failed: \(what)"
+            case .shaderCompile(let message): return "collision shaders failed to compile: \(message)"
+            case .kernelMissing(let name): return "collision kernel \(name) is missing"
+            case .commandBufferUnavailable: return "could not create a command buffer"
+            case .commandEncoderUnavailable: return "could not create a command encoder"
+            case .invalidEncoding(let message): return "invalid contact encoding: \(message)"
+            case .commandFailed(let message): return "contact detection failed on the GPU: \(message)"
+            case let .pairCapacity(required, capacity):
+                return "contact pair demand \(required) exceeds capacity \(capacity)"
+            case let .convexQueryFailure(a, b):
+                return "convex query for colliders \(a)/\(b) found no certified witness"
+            case .crossWorldPair(let pair): return "contact pair \(pair) joins two worlds"
+            case let .worldPairCapacity(world, demand, capacity):
+                return "world \(world) demanded \(demand) contact pairs, capacity \(capacity)"
+            case .invalidBodyPose(let index): return "invalid pose for body \(index)"
+            }
+        }
+    }
+
+    public let device: MTLDevice
+    let queue: MTLCommandQueue
+    private let library: CollisionShaderLibrary
+    private let scene: PhysicsScene
+    private var policy: CollisionPairPolicy
+    private var layout: ContactExportLayout
+    private let convex: ConvexGPUUpload
+    private let hierarchy: RigidBroadphaseHierarchy?
+
+    public let bodyCount: Int
+    public let colliderCount: Int
+    /// Broad-phase pair (and exported pair) capacity.
+    public let pairCapacity: Int
+    /// Whether any pair with a cooked hull can collide; otherwise the convex
+    /// narrow-phase kernel is never dispatched.
+    public let hasPotentialHullPair: Bool
+    /// Speculative look-ahead of the query, seconds: contacts are kept when
+    /// the gap closes within this time at the published velocities (capped).
+    public var timeStep: Float
+    /// Optional per-world pair budget. A world exceeding it sets
+    /// `RigidContactBatchFailure.worldCapacity` in the batch header (the
+    /// solver then rejects the batch) and is reported by the host APIs.
+    public var worldPairCapacity: Int?
+
+    // Body state (shared with the solver through prepareRigidMotionTarget).
+    private let posLin, posAng, velLin, velAng: MTLBuffer
+    // Colliders.
+    private let colliderOwner, shapeType, shapeBuffer, colliderLocalPosition, colliderLocalRotation: MTLBuffer
+    private let colliderFriction, colliderRestitution: MTLBuffer
+    private let hullRange, hullVertices, hullAssetID, hullHeaders, hullFaces, hullFaceIndices, hullEdges: MTLBuffer
+    // Broad phase.
+    private let items: MTLBuffer
+    private let itemCount: Int
+    private var hashedIdx, globalIdx: MTLBuffer
+    private var numHashed = 0, numGlobals = 0
+    private var cellSize: Float = 1
+    private let gridHashSize: Int
+    private let cellCount, cellStart, cellItems, cellItemsSorted, itemCellSlot, itemCellCoordinate: MTLBuffer
+    private let pairScanCount, pairScanStart, pairs: MTLBuffer
+    private let bodyExclusions, shapeExclusions: MTLBuffer
+    private let proxyPairs, bvhNodes, proxyLeaves, leafPairs: MTLBuffer
+    private let proxyPairCapacity: Int
+    private let scanBlockSums, scanTotal: MTLBuffer
+    // Narrow phase and export.
+    private let counters, dispatchArgs, manifolds, poison: MTLBuffer
+    private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
+    private var shapeIdentities, worldOrigins, worldPairDemand: MTLBuffer
+
+    private var encodedCommand: MTLCommandBuffer?
+    private var params = CollisionParamsGPU()
+
+    // MARK: - Construction
+
+    /// - Parameters:
+    ///   - maxPairsPerBody: pair capacity per enabled collider (at least 4096
+    ///     pairs in all). Dense or elongated scenes need more.
+    ///   - filter: group rule and shape-pair filters on top of the scene's
+    ///     own body exclusions.
+    public init(scene: PhysicsScene, device: MTLDevice? = nil, maxPairsPerBody: Int = 16,
+                filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
+        precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
+        precondition(scene.settings.collisionMargin >= 0 && scene.settings.collisionMargin.isFinite,
+                     "collision margin must be finite and nonnegative")
+        guard let device = device ?? MTLCreateSystemDefaultDevice() else { throw ProducerError.noDevice }
+        guard let queue = device.makeCommandQueue() else { throw ProducerError.noDevice }
+        try scene.validateCollisionGeometry()
+        self.device = device
+        self.queue = queue
+        self.scene = scene
+        let policy = try CollisionPairPolicy(scene: scene, filter: filter)
+        let layout = ContactExportLayout.identity(colliderCount: scene.colliders.count)
+        let convex = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
+        let hierarchy = RigidBroadphaseHierarchy(scene: scene, convex: convex, policy: policy)
+        self.policy = policy
+        self.layout = layout
+        self.convex = convex
+        self.hierarchy = hierarchy
+        library = try CollisionShaderLibrary.shared(
+            device: device,
+            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
+                largestSourceFace: convex.largestFaceVertexCount))
+        bodyCount = scene.bodies.count
+        colliderCount = scene.colliders.count
+        timeStep = scene.settings.dt
+
+        let enabled = scene.colliders.indices.filter {
+            scene.colliders[$0].collisionEnabled && policy.participates($0)
+        }
+        let hulls = enabled.filter { convex.colliderAssetIDs[$0] != UInt32.max }
+        hasPotentialHullPair = hulls.contains { hull in
+            enabled.contains { other in
+                let a = scene.colliders[hull].body, b = scene.colliders[other].body
+                return a != b && (scene.bodies[a].isDynamic || scene.bodies[b].isDynamic)
+                    && policy.pairAllowed(colliderA: hull, colliderB: other, bodyA: a, bodyB: b)
+            }
+        }
+        // Small scenes are cheap; a saturated pair list would silently drop a
+        // scheduling-dependent subset of pairs, so overflow fails instead.
+        pairCapacity = max(4096, enabled.count * maxPairsPerBody)
+        itemCount = hierarchy?.proxies.count ?? scene.colliders.count
+        let gridItems = hierarchy?.proxies.count ?? enabled.count
+        gridHashSize = Self.nextPowerOfTwo(max(64, 2 * max(1, gridItems)))
+        // Pair expansion scans one entry per proxy pair, bounded by the
+        // number of distinct proxy pairs.
+        let proxyProduct = itemCount.multipliedReportingOverflow(by: max(0, itemCount - 1))
+        proxyPairCapacity = max(1, min(pairCapacity,
+            proxyProduct.overflow ? pairCapacity : proxyProduct.partialValue / 2))
+
+        func buffer(_ length: Int, _ label: String) throws -> MTLBuffer {
+            guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
+                throw ProducerError.allocationFailed(label)
+            }
+            buffer.label = label
+            memset(buffer.contents(), 0, buffer.length)
+            return buffer
+        }
+        func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {
+            let result = try buffer(values.count * MemoryLayout<T>.stride, label)
+            values.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress { result.contents().copyMemory(from: base, byteCount: bytes.count) }
+            }
+            return result
+        }
+
+        // Bodies: w carries the dynamic flag the kernels test (1 dynamic, 0
+        // static). Motion publishers must preserve it.
+        posLin = try array(scene.bodies.map { SIMD4($0.position, $0.isDynamic ? 1 : 0) }, "positions")
+        posAng = try array(scene.bodies.map { SIMD4($0.rotation.imag, $0.rotation.real) }, "rotations")
+        velLin = try array(scene.bodies.map { SIMD4($0.velocity, 0) }, "linearVelocities")
+        velAng = try array(scene.bodies.map { SIMD4($0.angularVelocity, 0) }, "angularVelocities")
+
+        // Colliders.
+        let radii = scene.colliders.indices.map { Self.radius(scene.colliders[$0], index: $0, convex: convex) }
+        colliderOwner = try array(scene.colliders.map { UInt32($0.body) }, "colliderOwner")
+        shapeType = try array(scene.colliders.indices.map { index -> UInt32 in
+            let collider = scene.colliders[index]
+            var kind: UInt32
+            if convex.colliderAssetIDs[index] != UInt32.max {
+                kind = ColliderKindGPU.hull
+            } else {
+                switch collider.shape {
+                case .box: kind = ColliderKindGPU.box
+                case .sphere: kind = ColliderKindGPU.sphere
+                case .torus: kind = ColliderKindGPU.torus
+                case .capsule: kind = ColliderKindGPU.capsule
+                }
+            }
+            return kind | (collider.usesWorldSpaceRoundAnchor ? ColliderKindGPU.worldRoundAnchor : 0)
+        }, "colliderShapeType")
+        shapeBuffer = try array(scene.colliders.indices.map { SIMD4(scene.colliders[$0].size, radii[$0]) },
+                                "colliderShape")
+        colliderLocalPosition = try array(convex.colliderLocalPositions.map { SIMD4($0, 0) }, "colliderLocalPosition")
+        colliderLocalRotation = try array(scene.colliders.map {
+            SIMD4($0.localRotation.imag, $0.localRotation.real)
+        }, "colliderLocalRotation")
+        colliderFriction = try array(scene.colliders.map { SIMD2($0.friction, $0.dynamicFriction) }, "colliderFriction")
+        colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
+        hullRange = try array(convex.colliderRanges, "colliderHullRange")
+        hullVertices = try array(convex.vertices, "convexHullVertices")
+        hullAssetID = try array(convex.colliderAssetIDs, "colliderConvexAssetID")
+        hullHeaders = try array(convex.hulls, "convexHulls")
+        hullFaces = try array(convex.faces, "convexFaces")
+        hullFaceIndices = try array(convex.faceVertexIndices, "convexFaceVertexIndices")
+        hullEdges = try array(convex.edges, "convexEdges")
+
+        // Broad phase.
+        items = try buffer(max(1, itemCount) * MemoryLayout<BroadphaseItemGPU>.stride, "broadphaseItems")
+        hashedIdx = try buffer(max(1, itemCount) * 4, "hashedItems")
+        globalIdx = try buffer(max(1, itemCount) * 4, "globalItems")
+        cellCount = try buffer(gridHashSize * 4, "cellCount")
+        cellStart = try buffer(gridHashSize * 4, "cellStart")
+        cellItems = try buffer(max(1, itemCount) * 4, "cellItems")
+        cellItemsSorted = try buffer(max(1, itemCount) * 4, "cellItemsSorted")
+        itemCellSlot = try buffer(max(1, itemCount) * 8, "itemCellSlot")
+        itemCellCoordinate = try buffer(max(1, itemCount) * 16, "itemCellCoordinate")
+        let pairScanCapacity = hierarchy != nil
+            ? max(proxyPairCapacity, itemCount) : max(pairCapacity, itemCount)
+        pairScanCount = try buffer(pairScanCapacity * 4, "pairScanCount")
+        pairScanStart = try buffer(pairScanCapacity * 4, "pairScanStart")
+        pairs = try buffer(pairCapacity * 8, "pairs")
+        bodyExclusions = try array(policy.excludedBodyPairs, "bodyExclusions")
+        shapeExclusions = try array(policy.excludedShapePairs, "shapeExclusions")
+        let leafPairBytes = RigidBroadphaseHierarchy.maxLeavesPerProxy * RigidBroadphaseHierarchy.maxLeavesPerProxy
+        proxyPairs = try buffer(hierarchy != nil ? proxyPairCapacity * 8 : 16, "proxyPairs")
+        bvhNodes = try array(hierarchy?.nodes ?? [], "bvhNodes")
+        proxyLeaves = try array(hierarchy?.leaves ?? [], "proxyLeaves")
+        // One byte per accepted leaf pair, in traversal order, so emission
+        // repeats no hierarchy search.
+        leafPairs = try buffer(hierarchy != nil ? proxyPairCapacity * leafPairBytes : 16, "hierarchyLeafPairs")
+        let scanCount = max(gridHashSize, pairScanCapacity)
+        scanBlockSums = try buffer(((scanCount + Self.scanBlock - 1) / Self.scanBlock + 1) * 4, "scanBlockSums")
+        scanTotal = try buffer(4, "scanTotal")
+
+        counters = try buffer(CollisionCounters.total * 4, "counters")
+        dispatchArgs = try buffer(3 * 4, "dispatchArgs")
+        manifolds = try buffer(pairCapacity * MemoryLayout<ContactManifoldGPU>.stride, "manifolds")
+        // Word 0: sticky failure flag; words 2-27: first failing pair.
+        poison = try buffer(32 * 4, "convexQueryPoison")
+
+        let slots = pairCapacity * collisionMaxContacts
+        records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
+        materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
+        pairContactCounts = try buffer(pairCapacity * 4, "rigidContactPairCounts")
+        pairShapes = try buffer(pairCapacity * 8, "rigidContactPairShapes")
+        pairFeatures = try buffer(slots * 4, "rigidContactPairFeatures")
+        pairWorlds = try buffer(pairCapacity * 4, "rigidContactPairWorlds")
+        header = try buffer(16, "rigidContactBatchHeader")
+        shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")
+        worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
+        worldPairDemand = try buffer(layout.worldOrigins.count * 4, "worldPairDemand")
+
+        params.collisionMargin = scene.settings.collisionMargin
+        // Consumers need geometric support through small positive gaps; the
+        // resting band equals the scene margin.
+        params.queryMargin = scene.settings.collisionMargin
+        params.gridHashSize = UInt32(gridHashSize)
+        params.maxPairs = UInt32(pairCapacity)
+        params.frictionCombineMode = scene.settings.frictionCombineMode.rawValue
+        params.restitutionCombineMode = scene.settings.restitutionCombineMode.rawValue
+        params.newtonGroups = policy.newtonGroups ? 1 : 0
+        params.numExcludedBodyPairs = UInt32(policy.excludedBodyPairs.count)
+        params.numExcludedShapePairs = UInt32(policy.excludedShapePairs.count)
+        try uploadBroadphase()
+    }
+
+    // MARK: - Configuration
+
+    /// Map producer colliders to the solver's replica-local shapes and
+    /// worlds. Origins translate static witnesses into each world's
+    /// coordinates; dynamic witnesses are body-local already. Colliders of two
+    /// different worlds never pair; shared colliders (world -1) must be
+    /// static and their shape ids must not alias a per-world shape. Waits for
+    /// pending work and invalidates previously returned streams.
+    public func configureRigidContactExport(shapes: [RigidContactShapeIdentity],
+                                            worldOrigins origins: [F3]) throws {
+        try synchronize()
+        let layout = try ContactExportLayout(identities: shapes, worldOrigins: origins, scene: scene)
+        func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {
+            let length = max(16, values.count * MemoryLayout<T>.stride)
+            guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else {
+                throw ProducerError.allocationFailed(label)
+            }
+            memset(buffer.contents(), 0, length)
+            values.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress { buffer.contents().copyMemory(from: base, byteCount: bytes.count) }
+            }
+            buffer.label = label
+            return buffer
+        }
+        shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")
+        worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
+        worldPairDemand = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldPairDemand")
+        self.layout = layout
+        policy.worlds = layout.identities.map(\.world)
+        try uploadBroadphase()
+    }
+
+    /// Item records, the hashed/global partition and the grid cell size.
+    /// Depends on worlds, so it reruns on export configuration.
+    private func uploadBroadphase() throws {
+        let margin = scene.settings.collisionMargin
+        func cellRadius(_ radius: Float, hull: Bool) -> Float {
+            guard hull else { return radius + margin }
+            return radius + margin + Self.speculativeCap(radius: radius, margin: margin)
+        }
+        let worldCount = Set(policy.worlds.filter { $0 >= 0 }).count
+        var records: [BroadphaseItemGPU] = []
+        var active: [Bool] = []
+        var dynamicRadii: [Float] = []
+        func record(owner: Int, center: F3, radius: Float, hull: Bool, group: Int32,
+                    shared: Bool, world: Int32, node: UInt32) -> BroadphaseItemGPU {
+            var item = BroadphaseItemGPU()
+            item.localCenterRadius = SIMD4(center, radius)
+            item.owner = UInt32(owner)
+            item.group = group
+            item.world = world
+            item.flags = (hull ? BroadphaseItemGPU.supportMapped : 0)
+                | (shared ? BroadphaseItemGPU.sharedGeometry : 0)
+            item.node = node
+            // Items that may meet share a cell key: the group under the
+            // scene rule (group-0 shared items become globals), nothing under
+            // Newton's rule (negative groups meet every group), and the
+            // world (shared items become globals).
+            let groupKey = policy.newtonGroups ? 0 : UInt32(bitPattern: group)
+            item.cellKey = groupKey &+ UInt32(bitPattern: world &+ 1) &* Self.worldKeyMultiplier
+            return item
+        }
+        if let hierarchy {
+            for proxy in hierarchy.proxies {
+                let leaf = Int(hierarchy.leaves[records.count * RigidBroadphaseHierarchy.maxLeavesPerProxy])
+                records.append(record(owner: proxy.owner, center: proxy.localCenter, radius: proxy.radius,
+                                      hull: proxy.containsHull, group: proxy.group,
+                                      shared: proxy.sharedGeometry, world: policy.worlds[leaf], node: proxy.root))
+                active.append(true)
+                if scene.bodies[proxy.owner].isDynamic {
+                    dynamicRadii.append(cellRadius(proxy.radius, hull: proxy.containsHull))
+                }
+            }
+        } else {
+            for (index, collider) in scene.colliders.enumerated() {
+                let hull = convex.colliderAssetIDs[index] != UInt32.max
+                let radius = Self.radius(collider, index: index, convex: convex)
+                records.append(record(owner: collider.body, center: convex.colliderLocalPositions[index],
+                                      radius: radius, hull: hull, group: policy.groups[index],
+                                      shared: policy.sharedGeometry[index], world: policy.worlds[index],
+                                      node: 0))
+                let enabled = collider.collisionEnabled && policy.participates(index)
+                active.append(enabled)
+                if enabled && scene.bodies[collider.body].isDynamic {
+                    dynamicRadii.append(cellRadius(radius, hull: hull))
+                }
+            }
+        }
+
+        // Globals: items far larger than the median dynamic item (keeps grid
+        // cells tight), plus shared items whenever domains are isolated, so
+        // that every domain's hashed items find them.
+        let sorted = dynamicRadii.sorted()
+        let medianRadius = sorted.isEmpty ? Self.defaultMedianRadius : sorted[sorted.count / 2]
+        let threshold = medianRadius * Self.globalRadiusFactor
+        let isolatedGroups = !policy.newtonGroups
+            && records.indices.contains { active[$0] && records[$0].group != 0 }
+        var hashed: [UInt32] = [], globals: [UInt32] = []
+        var maxHashedRadius = Self.minimumCellRadius
+        for (index, item) in records.enumerated() where active[index] {
+            let radius = cellRadius(item.localCenterRadius.w, hull: item.flags & BroadphaseItemGPU.supportMapped != 0)
+            if radius > threshold || (isolatedGroups && item.group == 0) || (worldCount > 1 && item.world < 0) {
+                globals.append(UInt32(index))
+            } else {
+                hashed.append(UInt32(index))
+                maxHashedRadius = max(maxHashedRadius, radius)
+            }
+        }
+        records.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { items.contents().copyMemory(from: base, byteCount: bytes.count) }
+        }
+        hashed.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { hashedIdx.contents().copyMemory(from: base, byteCount: bytes.count) }
+        }
+        globals.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { globalIdx.contents().copyMemory(from: base, byteCount: bytes.count) }
+        }
+        numHashed = hashed.count
+        numGlobals = globals.count
+        // Sphere-bound broad phase: a cell holds the largest hashed item.
+        cellSize = maxHashedRadius * 2
+        params.worldCount = UInt32(layout.worldOrigins.count)
+    }
+
+    // MARK: - Body state
+
+    /// Write body poses and velocities (authored scene-body indices). Waits
+    /// for pending work first.
+    public func setBodyStates(_ updates: [BodyPoseRecord]) throws {
+        try synchronize()
+        let pl = posLin.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let pa = posAng.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let vl = velLin.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let va = velAng.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for update in updates {
+            guard update.body >= 0, update.body < bodyCount else {
+                throw ProducerError.invalidBodyPose(index: update.body)
+            }
+            pl[update.body] = SIMD4(update.position, pl[update.body].w)
+            pa[update.body] = SIMD4(update.rotation.imag, update.rotation.real)
+            vl[update.body] = SIMD4(update.linearVelocity, 0)
+            va[update.body] = SIMD4(update.angularVelocity, 0)
+        }
+    }
+
+    /// avbd-metal's name for publishing continuously driven bodies; with no
+    /// temporal state in the producer it is `setBodyStates`.
+    public func setDrivenBodyStates(_ updates: [BodyPoseRecord]) {
+        do { try setBodyStates(updates) } catch {
+            preconditionFailure("setDrivenBodyStates: \(error)")
+        }
+    }
+
+    public func setBodyStates(_ stream: BodyPoseStream) throws {
+        try setBodyStates(stream.records)
+    }
+
+    // MARK: - Host-synchronous detection
+
+    /// Run broad and narrow phase at the current poses and return the device
+    /// stream with host-known counts. Buffers stay owned by the producer and
+    /// are valid until its next detection.
+    public func detectRigidContactsMetal() throws -> RigidContactMetalStream {
+        try synchronize()
+        guard let command = queue.makeCommandBuffer() else { throw ProducerError.commandBufferUnavailable }
+        command.label = "rigid contact detection"
+        try encodeDetection(into: command)
+        command.commit()
+        command.waitUntilCompleted()
+        if command.status == .error {
+            throw ProducerError.commandFailed(command.error.map { "\($0)" } ?? "unknown")
+        }
+        try checkCompletedDetection()
+        let values = header.contents().assumingMemoryBound(to: UInt32.self)
+        return RigidContactMetalStream(
+            records: records, materials: materials, pairContactCounts: pairContactCounts,
+            pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
+            pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: pairCapacity)
+    }
+
+    /// Detect and copy the contacts to the host, sorted by (world, shapeA,
+    /// shapeB, feature). Overflow beyond `capacity` follows
+    /// `RigidContactStream.append`: trailing contacts are dropped and counted
+    /// in `candidateCount`.
+    public func detectRigidContacts(capacity: Int) throws -> RigidContactStream {
+        precondition(capacity >= 0, "contact capacity must be nonnegative")
+        let stream = try detectRigidContactsMetal()
+        let recordPointer = records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        let materialPointer = materials.contents().assumingMemoryBound(to: RigidContactMaterial.self)
+        let counts = pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
+        var exported: [(RigidContactRecord, RigidContactMaterial)] = []
+        for pair in 0..<stream.pairCount {
+            for contact in 0..<Int(counts[pair]) {
+                let slot = pair * collisionMaxContacts + contact
+                exported.append((recordPointer[slot], materialPointer[slot]))
+            }
+        }
+        exported.sort {
+            let a = $0.0, b = $1.0
+            if a.worldIndex != b.worldIndex { return a.worldIndex < b.worldIndex }
+            if a.shapeA != b.shapeA { return a.shapeA < b.shapeA }
+            if a.shapeB != b.shapeB { return a.shapeB < b.shapeB }
+            return a.feature < b.feature
+        }
+        var result = RigidContactStream(capacity: capacity)
+        for (record, material) in exported { result.append(record, material: material) }
+        return result
+    }
+
+    /// Pair demand per world in the last completed detection (pairs with at
+    /// least one contact).
+    public var lastWorldPairDemand: [Int] {
+        let values = worldPairDemand.contents().assumingMemoryBound(to: UInt32.self)
+        return (0..<layout.worldOrigins.count).map { Int(values[$0]) }
+    }
+
+    /// Failure bits of the last completed detection's header.
+    public var lastBatchFailure: RigidContactBatchFailure {
+        RigidContactBatchFailure(rawValue: header.contents().assumingMemoryBound(to: UInt32.self)[2])
+    }
+
+    /// Hull-query statistics of the last completed detection.
+    public var lastConvexQueryStatistics: ConvexQueryStatistics {
+        let c = counters.contents().assumingMemoryBound(to: UInt32.self)
+        var s = ConvexQueryStatistics()
+        s.mprAccepted = Int(c[CollisionCounters.convexMPRAccepted])
+        s.gjkSeparated = Int(c[CollisionCounters.convexGJKSeparated])
+        s.boundsSeparated = Int(c[CollisionCounters.convexBoundsSeparated])
+        s.recoveredSwapped = Int(c[CollisionCounters.convexRecoveredSwapped])
+        s.recoveredEnlarged = Int(c[CollisionCounters.convexRecoveredEnlarged])
+        s.recoveredFace = Int(c[CollisionCounters.convexRecoveredFace])
+        s.recoveredSAT = Int(c[CollisionCounters.convexRecoveredSAT])
+        s.satQueries = Int(c[CollisionCounters.convexSATQueries])
+        s.satEdgeAxesTested = Int(c[CollisionCounters.convexSATEdgeAxesTested])
+        s.satEdgePairsPruned = Int(c[CollisionCounters.convexSATEdgePairsPruned])
+        s.edgePairTests = Int(c[CollisionCounters.convexEdgePairTests])
+        s.failures = Int(c[CollisionCounters.convexQueryFailures])
+        return s
+    }
+
+    private func checkCompletedDetection() throws {
+        let c = counters.contents().assumingMemoryBound(to: UInt32.self)
+        let demand = Int(c[CollisionCounters.pairCandidates])
+        if demand > pairCapacity { throw ProducerError.pairCapacity(required: demand, capacity: pairCapacity) }
+        let failure = lastBatchFailure
+        if failure.contains(.geometry) {
+            let words = poison.contents().assumingMemoryBound(to: UInt32.self)
+            throw ProducerError.convexQueryFailure(colliderA: Int(words[2]), colliderB: Int(words[3]))
+        }
+        if failure.contains(.crossWorld) {
+            let worlds = pairWorlds.contents().assumingMemoryBound(to: Int32.self)
+            let pairCount = Int(c[CollisionCounters.pairs])
+            let pair = (0..<pairCount).first { worlds[$0] == -2 } ?? -1
+            throw ProducerError.crossWorldPair(pair)
+        }
+        if failure.contains(.worldCapacity), let capacity = worldPairCapacity {
+            let demand = lastWorldPairDemand
+            let world = demand.firstIndex { $0 > capacity } ?? -1
+            throw ProducerError.worldPairCapacity(world: world, demand: world >= 0 ? demand[world] : 0,
+                                                  capacity: capacity)
+        }
+    }
+
+    /// Wait for a submitted resident command that encoded detection.
+    public func synchronize() throws {
+        guard let command = encodedCommand else { return }
+        guard command.status != .notEnqueued && command.status != .enqueued else {
+            throw ProducerError.invalidEncoding("submit or cancel the encoded contact command before host access")
+        }
+        command.waitUntilCompleted()
+        encodedCommand = nil
+    }
+
+    // MARK: - RigidContactMetalProducer
+
+    public func prepareRigidMotionTarget() throws -> RigidBodyMetalMotionTarget {
+        try synchronize()
+        return RigidBodyMetalMotionTarget(positions: posLin, rotations: posAng,
+                                          linearVelocities: velLin, angularVelocities: velAng,
+                                          bodyCount: bodyCount)
+    }
+
+    public func reserveRigidEncoding(into command: MTLCommandBuffer) throws {
+        guard command.device.registryID == device.registryID, command.status == .notEnqueued else {
+            throw ProducerError.invalidEncoding("encoding requires an unsubmitted command on the producer's device")
+        }
+        if let previous = encodedCommand, previous !== command {
+            guard previous.status == .completed || previous.status == .error else {
+                throw ProducerError.invalidEncoding("contact storage is owned by another unfinished command")
+            }
+            encodedCommand = nil
+        }
+        encodedCommand = command
+    }
+
+    public func cancelRigidEncoding(_ command: MTLCommandBuffer) throws {
+        guard command.status == .notEnqueued, encodedCommand === command else {
+            throw ProducerError.invalidEncoding("only the owning unsubmitted command can cancel its reservation")
+        }
+        encodedCommand = nil
+    }
+
+    public func encodeRigidContacts(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch {
+        try reserveRigidEncoding(into: command)
+        try encodeDetection(into: command)
+        return RigidContactMetalBatch(storage: RigidContactMetalStorage(
+            records: records, materials: materials, pairContactCounts: pairContactCounts,
+            pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
+            pairCapacity: pairCapacity), header: header)
+    }
+
+    // MARK: - Encoding
+
+    private static let scanThreadgroup = 256
+    /// Elements per scan block: 256 threads x 4 grains (10_scan.metal).
+    private static let scanBlock = 1024
+    /// Threads per group of the per-pair kernels (indirect dispatch args).
+    private static let pairThreadgroup = 64
+
+    private func encodeDetection(into command: MTLCommandBuffer) throws {
+        var P = params
+        P.dt = timeStep
+        P.cellSize = cellSize
+        P.numHashed = UInt32(numHashed)
+        P.numGlobals = UInt32(numGlobals)
+        P.worldPairCapacity = UInt32(worldPairCapacity ?? 0)
+
+        guard let clear = command.makeBlitCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
+        clear.label = "collision clear"
+        clear.fill(buffer: counters, range: 0..<counters.length, value: 0)
+        clear.fill(buffer: cellCount, range: 0..<(gridHashSize * 4), value: 0)
+        clear.fill(buffer: worldPairDemand, range: 0..<worldPairDemand.length, value: 0)
+        clear.endEncoding()
+
+        // Encoder boundaries follow avbd-metal: a new encoder at every stage,
+        // and always before an indirect dispatch whose arguments the previous
+        // stage wrote.
+        var encoder = try makeEncoder(command, "broad phase")
+        func stage(_ label: String) throws {
+            encoder.endEncoding()
+            encoder = try makeEncoder(command, label)
+        }
+        let gridItems = hierarchy != nil ? proxyPairs : pairs
+        // Proxies are filtered by shape pair on expansion, not in the grid.
+        var shapeExclusionCount: UInt32 = hierarchy != nil ? 0 : P.numExcludedShapePairs
+        dispatch(encoder, "bp_count", numHashed) { e in
+            e.setBuffers([self.posLin, self.posAng, self.items, self.hashedIdx, self.cellCount, self.itemCellSlot],
+                         offsets: [0, 0, 0, 0, 0, 0], range: 0..<6)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 6)
+            e.setBuffer(self.itemCellCoordinate, offset: 0, index: 7)
+        }
+        encodeScan(encoder, input: cellCount, output: cellStart, count: gridHashSize)
+        dispatch(encoder, "bp_scatter", numHashed) { e in
+            e.setBuffers([self.hashedIdx, self.itemCellSlot, self.cellStart, self.cellItems],
+                         offsets: [0, 0, 0, 0], range: 0..<4)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 4)
+        }
+        dispatch(encoder, "bp_rank_cells", numHashed) { e in
+            e.setBuffers([self.hashedIdx, self.itemCellSlot, self.cellStart, self.cellCount,
+                          self.cellItems, self.cellItemsSorted], offsets: [0, 0, 0, 0, 0, 0], range: 0..<6)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 6)
+        }
+        let producers = numHashed + numGlobals
+        func bindPairGeneration(_ e: MTLComputeCommandEncoder) {
+            e.setBuffers([self.posLin, self.posAng, self.items, self.hashedIdx, self.cellStart, self.cellCount,
+                          self.cellItemsSorted, self.globalIdx, self.bodyExclusions, self.shapeExclusions],
+                         offsets: Array(repeating: 0, count: 10), range: 0..<10)
+            e.setBytes(&shapeExclusionCount, length: 4, index: 10)
+            e.setBuffer(gridItems, offset: 0, index: 12)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 13)
+            e.setBuffer(self.itemCellCoordinate, offset: 0, index: 14)
+        }
+        if producers > 0 {
+            dispatch(encoder, "bp_count_pairs", producers) { e in
+                bindPairGeneration(e)
+                e.setBuffer(self.pairScanCount, offset: 0, index: 11)
+            }
+            encodeScan(encoder, input: pairScanCount, output: pairScanStart, count: producers)
+            dispatch(encoder, "bp_emit_pairs", producers) { e in
+                bindPairGeneration(e)
+                e.setBuffer(self.pairScanStart, offset: 0, index: 11)
+            }
+        }
+        dispatch(encoder, "bp_finalize_pairs", 1) { e in
+            e.setBuffers([self.pairScanCount, self.pairScanStart, self.counters, self.dispatchArgs],
+                         offsets: [0, 0, 0, 0], range: 0..<4)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 4)
+        }
+        if hierarchy != nil {
+            var capacity = UInt32(proxyPairCapacity)
+            // The proxy counts/starts are reused by the expansion; finish
+            // their consumers before rebinding them.
+            try stage("hierarchy expansion")
+            dispatch(encoder, "bp_count_hierarchy_pairs", proxyPairCapacity) { e in
+                e.setBuffers([self.proxyPairs, self.counters, self.pairScanCount, self.items, self.bvhNodes,
+                              self.posLin, self.posAng, self.leafPairs], offsets: Array(repeating: 0, count: 8),
+                             range: 0..<8)
+                e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 8)
+                e.setBytes(&capacity, length: 4, index: 9)
+                e.setBuffers([self.velLin, self.velAng, self.shapeExclusions], offsets: [0, 0, 0], range: 10..<13)
+            }
+            encodeScan(encoder, input: pairScanCount, output: pairScanStart, count: proxyPairCapacity)
+            try stage("hierarchy emission")
+            dispatchIndirect(encoder, "bp_emit_hierarchy_pairs") { e in
+                e.setBuffers([self.proxyPairs, self.counters, self.pairScanStart, self.pairScanCount,
+                              self.proxyLeaves, self.leafPairs, self.pairs], offsets: Array(repeating: 0, count: 7),
+                             range: 0..<7)
+                e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 7)
+            }
+            dispatch(encoder, "bp_finalize_hierarchy_pairs", 1) { e in
+                e.setBuffers([self.pairScanCount, self.pairScanStart, self.counters, self.dispatchArgs],
+                             offsets: [0, 0, 0, 0], range: 0..<4)
+                e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 4)
+            }
+        }
+
+        try stage("narrow phase")
+        func bindNarrowPhase(_ e: MTLComputeCommandEncoder) {
+            e.setBuffers([self.posLin, self.posAng, self.velLin, self.velAng, self.pairs, self.counters,
+                          self.manifolds], offsets: Array(repeating: 0, count: 7), range: 0..<7)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 7)
+            e.setBuffers([self.colliderOwner, self.shapeType, self.shapeBuffer, self.colliderLocalPosition,
+                          self.colliderLocalRotation, self.colliderFriction, self.hullRange, self.hullVertices,
+                          self.hullAssetID, self.hullHeaders, self.hullFaces, self.hullFaceIndices,
+                          self.hullEdges, self.poison], offsets: Array(repeating: 0, count: 14), range: 8..<22)
+        }
+        dispatchIndirect(encoder, "np_collide_analytic", bindNarrowPhase)
+        if hasPotentialHullPair {
+            dispatchIndirect(encoder, "np_collide_convex", bindNarrowPhase)
+        }
+
+        try stage("contact export")
+        dispatch(encoder, "rigid_contact_export_header", 1) { e in
+            e.setBuffers([self.counters, self.header], offsets: [0, 0], range: 0..<2)
+        }
+        dispatchIndirect(encoder, "rigid_contact_export") { e in
+            e.setBuffers([self.manifolds, self.counters, self.posLin, self.posAng, self.colliderRestitution],
+                         offsets: [0, 0, 0, 0, 0], range: 0..<5)
+            e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 5)
+            e.setBuffers([self.records, self.materials, self.pairContactCounts, self.pairShapes,
+                          self.pairFeatures, self.shapeIdentities, self.worldOrigins, self.pairWorlds,
+                          self.header, self.worldPairDemand], offsets: Array(repeating: 0, count: 10),
+                         range: 6..<16)
+        }
+        encoder.endEncoding()
+    }
+
+    private func makeEncoder(_ command: MTLCommandBuffer, _ label: String) throws -> MTLComputeCommandEncoder {
+        guard let encoder = command.makeComputeCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
+        encoder.label = label
+        return encoder
+    }
+
+    private func dispatch(_ encoder: MTLComputeCommandEncoder, _ name: String, _ count: Int,
+                          _ bind: (MTLComputeCommandEncoder) -> Void) {
+        guard count > 0 else { return }
+        let pipeline = library.pipeline(name)
+        encoder.setComputePipelineState(pipeline)
+        bind(encoder)
+        let width = min(pipeline.maxTotalThreadsPerThreadgroup, Self.scanThreadgroup)
+        encoder.dispatchThreadgroups(MTLSize(width: (count + width - 1) / width, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+    }
+
+    private func dispatchIndirect(_ encoder: MTLComputeCommandEncoder, _ name: String,
+                                  _ bind: (MTLComputeCommandEncoder) -> Void) {
+        encoder.setComputePipelineState(library.pipeline(name))
+        bind(encoder)
+        encoder.dispatchThreadgroups(indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
+                                     threadsPerThreadgroup: MTLSize(width: Self.pairThreadgroup, height: 1, depth: 1))
+    }
+
+    /// Exclusive scan of `count` uints (scan_blocks, scan_block_sums,
+    /// scan_add_offsets).
+    private func encodeScan(_ encoder: MTLComputeCommandEncoder, input: MTLBuffer, output: MTLBuffer, count: Int) {
+        var c = UInt32(count)
+        let blocks = (count + Self.scanBlock - 1) / Self.scanBlock
+        precondition(count <= input.length / 4 && count <= output.length / 4
+            && blocks <= scanBlockSums.length / 4, "GPU scan exceeds its buffers")
+        guard blocks > 0 else { return }
+        encoder.setComputePipelineState(library.pipeline("scan_blocks"))
+        encoder.setBuffers([input, output, scanBlockSums], offsets: [0, 0, 0], range: 0..<3)
+        encoder.setBytes(&c, length: 4, index: 3)
+        encoder.dispatchThreadgroups(MTLSize(width: blocks, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: Self.scanThreadgroup, height: 1, depth: 1))
+        var blockCount = UInt32(blocks)
+        encoder.setComputePipelineState(library.pipeline("scan_block_sums"))
+        encoder.setBuffer(scanBlockSums, offset: 0, index: 0)
+        encoder.setBytes(&blockCount, length: 4, index: 1)
+        encoder.setBuffer(scanTotal, offset: 0, index: 2)
+        encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: Self.scanThreadgroup, height: 1, depth: 1))
+        dispatch(encoder, "scan_add_offsets", count) { e in
+            e.setBuffers([output, self.scanBlockSums], offsets: [0, 0], range: 0..<2)
+            e.setBytes(&c, length: 4, index: 2)
+        }
+    }
+
+    // MARK: - Sizing rules (avbd-metal's)
+
+    /// Floor of the hashed cell radius, metres.
+    private static let minimumCellRadius: Float = 0.05
+    /// Median radius assumed when no dynamic item exists, metres.
+    private static let defaultMedianRadius: Float = 0.5
+    /// Items larger than this multiple of the median dynamic radius are
+    /// tested against everything instead of being hashed.
+    private static let globalRadiusFactor: Float = 4
+    /// Odd multiplier that spreads world indices over the cell-key space.
+    private static let worldKeyMultiplier: UInt32 = 0x85EB_CA6B
+
+    /// `bpSpeculativeCap` / `npSpeculativeCap` for one radius.
+    static func speculativeCap(radius: Float, margin: Float) -> Float {
+        min(0.25, max(4 * margin, 3 * radius))
+    }
+
+    static func radius(_ collider: SceneCollider, index: Int, convex: ConvexGPUUpload) -> Float {
+        if convex.colliderAssetIDs[index] != UInt32.max { return convex.colliderRadii[index] }
+        switch collider.shape {
+        case .sphere: return collider.size.x / 2
+        case .torus: return collider.size.x + collider.size.y
+        case .capsule: return collider.size.x / 2 + collider.size.y
+        case .box: return length(collider.size * 0.5)
+        }
+    }
+
+    static func nextPowerOfTwo(_ value: Int) -> Int {
+        var result = 1
+        while result < value { result <<= 1 }
+        return result
+    }
+}

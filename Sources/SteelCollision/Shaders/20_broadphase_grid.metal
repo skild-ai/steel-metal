@@ -1,0 +1,344 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// ============================================================================
+// Broad phase: counting-sort grouping of items into spatial hash cells, then
+// deterministic pair generation against the 27 neighbour cells plus a global
+// list of oversized or shared items. Grouping (not full sorting) suffices:
+// count -> exclusive scan -> scatter -> per-cell rank sort.
+//
+// An item is a collider, or (21_broadphase_hierarchy.metal) a bounded
+// subtree of one compound body's colliders. Pairs are emitted in producer
+// order through a count / scan / emit sequence, so identical states give
+// identical pair lists without any scheduling-dependent atomic append.
+// ============================================================================
+
+#define ITEM_SUPPORT_MAPPED 1u   // contains a cooked hull: speculative padding
+#define ITEM_SHARED_GEOMETRY 2u  // SteelCore rule: may meet group-0 geometry
+
+struct BroadphaseItem {
+    float4 localCenterRadius;    // owner-local centre xyz, bounding radius w
+    uint owner;                  // body
+    uint cellKey;                // hash domain: items that may meet share it
+    int group;                   // collision group under the active rule
+    int world;                   // -1 = shared by every world
+    uint flags;                  // ITEM_*
+    uint node;                   // hierarchy root node (proxies only)
+    uint2 reserved;
+};
+
+inline int3 cellCoord(float3 p, float cellSize) {
+    return int3(floor(p / cellSize));
+}
+
+inline uint cellHash(int3 c, uint cellKey, uint hashSize) {
+    // Large-prime XOR plus avalanche finishing. The bare XOR-of-products,
+    // masked to a small table, aliases systematically on regular lattices:
+    // whole families of distant cells share buckets. The mix breaks it.
+    uint h = uint(c.x * 92837111) ^ uint(c.y * 689287499) ^ uint(c.z * 283923481);
+    h ^= cellKey * 0x9e3779b9u;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    return h & (hashSize - 1u);
+}
+
+// Collision-group and world rules (CollisionPairPolicy in Swift).
+inline bool bpGroupsCollide(thread const BroadphaseItem& a,
+                            thread const BroadphaseItem& b,
+                            constant CollisionParams& P) {
+    if (P.newtonGroups != 0u) {
+        // Newton's test_group_pair.
+        if (a.group == 0 || b.group == 0) return false;
+        return a.group > 0 ? (a.group == b.group || b.group < 0) : a.group != b.group;
+    }
+    if (a.group != 0 && b.group != 0 && a.group != b.group) return false;
+    if (a.group == 0 && b.group != 0) return (b.flags & ITEM_SHARED_GEOMETRY) != 0u;
+    if (b.group == 0 && a.group != 0) return (a.flags & ITEM_SHARED_GEOMETRY) != 0u;
+    return true;
+}
+
+inline bool bpWorldsMeet(thread const BroadphaseItem& a, thread const BroadphaseItem& b) {
+    return a.world < 0 || b.world < 0 || a.world == b.world;
+}
+
+inline float3 bpItemCenter(device const float4* posLin,
+                           device const float4* posAng,
+                           thread const BroadphaseItem& item) {
+    return posLin[item.owner].xyz
+        + q_rotate(posAng[item.owner], item.localCenterRadius.xyz);
+}
+
+// Speculative reach granted to support-mapped pairs; mirrors
+// npSpeculativeCap in 30_box_features.metal.
+inline float bpSpeculativeCap(float radiusA, float radiusB, constant CollisionParams& P) {
+    return min(0.25f, max(4.0f * P.collisionMargin, 3.0f * min(radiusA, radiusB)));
+}
+
+// Candidate bounds must contain the resting contact band. Generic support
+// maps additionally keep their bounded speculative reach.
+inline float bpPairRadius(thread const BroadphaseItem& a, thread const BroadphaseItem& b,
+                          constant CollisionParams& P) {
+    float radiusA = a.localCenterRadius.w;
+    float radiusB = b.localCenterRadius.w;
+    float radius = radiusA + radiusB;
+    if (((a.flags | b.flags) & ITEM_SUPPORT_MAPPED) != 0u) {
+        radius += P.collisionMargin + bpSpeculativeCap(radiusA, radiusB, P);
+    } else {
+        radius += P.queryMargin;
+    }
+    return radius;
+}
+
+// Binary search in a sorted list of (min, max) pairs.
+inline bool bpPairListed(device const uint2* list, uint count, uint a, uint b) {
+    uint lo = 0, hi = count;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        uint2 e = list[mid];
+        if (e.x < a || (e.x == a && e.y < b)) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= count) return false;
+    uint2 e = list[lo];
+    return e.x == a && e.y == b;
+}
+
+// Count items per cell; remember each item's slot within its cell.
+kernel void bp_count(
+    device const float4* posLin            [[buffer(0)]],
+    device const float4* posAng            [[buffer(1)]],
+    device const BroadphaseItem* items     [[buffer(2)]],
+    device const uint* hashedIdx           [[buffer(3)]],
+    device atomic_uint* cellCount          [[buffer(4)]],
+    device uint2* itemCellSlot             [[buffer(5)]],   // (cell, slot) per hashed item
+    constant CollisionParams& P            [[buffer(6)]],
+    device int4* itemCellCoordinate        [[buffer(7)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid >= P.numHashed) return;
+    uint index = hashedIdx[gid];
+    BroadphaseItem item = items[index];
+    float3 center = bpItemCenter(posLin, posAng, item);
+    int3 coordinate = cellCoord(center, P.cellSize);
+    uint h = cellHash(coordinate, item.cellKey, P.gridHashSize);
+    uint slot = atomic_fetch_add_explicit(&cellCount[h], 1u, memory_order_relaxed);
+    itemCellSlot[gid] = uint2(h, slot);
+    itemCellCoordinate[index] = int4(coordinate, 0);
+}
+
+// Scatter hashed items into the grouped cell list using scanned offsets.
+kernel void bp_scatter(
+    device const uint* hashedIdx           [[buffer(0)]],
+    device const uint2* itemCellSlot       [[buffer(1)]],
+    device const uint* cellStart           [[buffer(2)]],   // exclusive scan of counts
+    device uint* cellItems                 [[buffer(3)]],
+    constant CollisionParams& P            [[buffer(4)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid >= P.numHashed) return;
+    uint2 cs = itemCellSlot[gid];
+    cellItems[cellStart[cs.x] + cs.y] = hashedIdx[gid];
+}
+
+// Atomic scatter gives correct cell membership but not a stable order. Every
+// item counts the smaller ids in its bucket and writes itself into the sorted
+// copy, so pair enumeration (and with it manifold order) is a function of the
+// state alone.
+kernel void bp_rank_cells(
+    device const uint* hashedIdx           [[buffer(0)]],
+    device const uint2* itemCellSlot       [[buffer(1)]],
+    device const uint* cellStart           [[buffer(2)]],
+    device const uint* cellCount           [[buffer(3)]],
+    device const uint* cellItems           [[buffer(4)]],   // scatter order
+    device uint* sortedItems               [[buffer(5)]],
+    constant CollisionParams& P            [[buffer(6)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid >= P.numHashed) return;
+    uint value = hashedIdx[gid];
+    uint h = itemCellSlot[gid].x;
+    uint s = cellStart[h], n = cellCount[h];
+    uint rank = 0;
+    for (uint k = 0; k < n; k++) rank += cellItems[s + k] < value ? 1u : 0u;
+    sortedItems[s + rank] = value;
+}
+
+// Every rule except the distance test. `shapeExclusionCount` is zero when
+// items are hierarchy proxies; their leaves are filtered on expansion.
+inline bool bpPairAllowed(
+    thread const BroadphaseItem& a, thread const BroadphaseItem& b,
+    uint itemA, uint itemB,
+    device const float4* posLin,
+    device const uint2* bodyExclusions,
+    device const uint2* shapeExclusions, uint shapeExclusionCount,
+    constant CollisionParams& P)
+{
+    if (a.owner == b.owner) return false;
+    if (posLin[a.owner].w <= 0.0f && posLin[b.owner].w <= 0.0f) return false;
+    if (!bpGroupsCollide(a, b, P) || !bpWorldsMeet(a, b)) return false;
+    if (bpPairListed(bodyExclusions, P.numExcludedBodyPairs,
+                     min(a.owner, b.owner), max(a.owner, b.owner))) return false;
+    if (bpPairListed(shapeExclusions, shapeExclusionCount,
+                     min(itemA, itemB), max(itemA, itemB))) return false;
+    return true;
+}
+
+// Deterministic pair generation. Each producer (one hashed item, or one
+// global item) first counts its accepted candidates; an exclusive scan
+// assigns its output range; the emit pass repeats the same predicates and
+// writes in cell order. Hashed producers pair with larger ids in the 27
+// neighbour cells and with every global; global producers pair with larger
+// global ids.
+inline uint bpProcessProducer(
+    device const float4* posLin,
+    device const float4* posAng,
+    device const BroadphaseItem* items,
+    device const uint* hashedIdx,
+    device const uint* cellStart,
+    device const uint* cellCount,
+    device const uint* cellItems,
+    device const uint* globalIdx,
+    device const uint2* bodyExclusions,
+    device const uint2* shapeExclusions,
+    uint shapeExclusionCount,
+    device const int4* itemCellCoordinate,
+    constant CollisionParams& P,
+    uint producer,
+    bool emit,
+    uint outputBase,
+    device uint2* pairs)
+{
+    uint count = 0;
+    if (producer < P.numHashed) {
+        uint a = hashedIdx[producer];
+        BroadphaseItem itemA = items[a];
+        float3 pa = bpItemCenter(posLin, posAng, itemA);
+        int3 cc = cellCoord(pa, P.cellSize);
+        for (int dz = -1; dz <= 1; dz++)
+        for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int3 neighborCell = cc + int3(dx, dy, dz);
+            uint h = cellHash(neighborCell, itemA.cellKey, P.gridHashSize);
+            uint s = cellStart[h], e = s + cellCount[h];
+            for (uint k = s; k < e; k++) {
+                uint b = cellItems[k];
+                // Hash buckets can alias spatial cells. Filtering by the
+                // exact cell also makes repeated bucket visits harmless.
+                if (any(itemCellCoordinate[b].xyz != neighborCell)) continue;
+                if (b <= a) continue;
+                BroadphaseItem itemB = items[b];
+                if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions,
+                                   shapeExclusions, shapeExclusionCount, P)) continue;
+                float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
+                float r = bpPairRadius(itemA, itemB, P);
+                if (dot(dp, dp) > r * r) continue;
+                uint slot = outputBase + count;
+                if (emit && slot < P.maxPairs) pairs[slot] = uint2(a, b);
+                count++;
+            }
+        }
+        for (uint g = 0; g < P.numGlobals; g++) {
+            uint b = globalIdx[g];
+            BroadphaseItem itemB = items[b];
+            if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions,
+                               shapeExclusions, shapeExclusionCount, P)) continue;
+            float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
+            float r = bpPairRadius(itemA, itemB, P);
+            if (dot(dp, dp) > r * r) continue;
+            uint slot = outputBase + count;
+            if (emit && slot < P.maxPairs) pairs[slot] = uint2(min(a, b), max(a, b));
+            count++;
+        }
+    } else {
+        uint globalProducer = producer - P.numHashed;
+        if (globalProducer >= P.numGlobals) return 0;
+        uint a = globalIdx[globalProducer];
+        BroadphaseItem itemA = items[a];
+        float3 pa = bpItemCenter(posLin, posAng, itemA);
+        for (uint g = globalProducer + 1; g < P.numGlobals; g++) {
+            uint b = globalIdx[g];
+            BroadphaseItem itemB = items[b];
+            if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions,
+                               shapeExclusions, shapeExclusionCount, P)) continue;
+            float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
+            float r = bpPairRadius(itemA, itemB, P);
+            if (dot(dp, dp) > r * r) continue;
+            uint slot = outputBase + count;
+            if (emit && slot < P.maxPairs) pairs[slot] = uint2(min(a, b), max(a, b));
+            count++;
+        }
+    }
+    return count;
+}
+
+kernel void bp_count_pairs(
+    device const float4* posLin            [[buffer(0)]],
+    device const float4* posAng            [[buffer(1)]],
+    device const BroadphaseItem* items     [[buffer(2)]],
+    device const uint* hashedIdx           [[buffer(3)]],
+    device const uint* cellStart           [[buffer(4)]],
+    device const uint* cellCount           [[buffer(5)]],
+    device const uint* cellItems           [[buffer(6)]],
+    device const uint* globalIdx           [[buffer(7)]],
+    device const uint2* bodyExclusions     [[buffer(8)]],
+    device const uint2* shapeExclusions    [[buffer(9)]],
+    constant uint& shapeExclusionCount     [[buffer(10)]],
+    device uint* pairCounts                [[buffer(11)]],
+    device uint2* pairs                    [[buffer(12)]],
+    constant CollisionParams& P            [[buffer(13)]],
+    device const int4* itemCellCoordinate  [[buffer(14)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid >= P.numHashed + P.numGlobals) return;
+    pairCounts[gid] = bpProcessProducer(
+        posLin, posAng, items, hashedIdx, cellStart, cellCount, cellItems, globalIdx,
+        bodyExclusions, shapeExclusions, shapeExclusionCount, itemCellCoordinate, P, gid, false, 0, pairs);
+}
+
+kernel void bp_emit_pairs(
+    device const float4* posLin            [[buffer(0)]],
+    device const float4* posAng            [[buffer(1)]],
+    device const BroadphaseItem* items     [[buffer(2)]],
+    device const uint* hashedIdx           [[buffer(3)]],
+    device const uint* cellStart           [[buffer(4)]],
+    device const uint* cellCount           [[buffer(5)]],
+    device const uint* cellItems           [[buffer(6)]],
+    device const uint* globalIdx           [[buffer(7)]],
+    device const uint2* bodyExclusions     [[buffer(8)]],
+    device const uint2* shapeExclusions    [[buffer(9)]],
+    constant uint& shapeExclusionCount     [[buffer(10)]],
+    device const uint* pairStarts          [[buffer(11)]],
+    device uint2* pairs                    [[buffer(12)]],
+    constant CollisionParams& P            [[buffer(13)]],
+    device const int4* itemCellCoordinate  [[buffer(14)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid >= P.numHashed + P.numGlobals) return;
+    (void)bpProcessProducer(
+        posLin, posAng, items, hashedIdx, cellStart, cellCount, cellItems, globalIdx,
+        bodyExclusions, shapeExclusions, shapeExclusionCount, itemCellCoordinate, P, gid, true,
+        pairStarts[gid], pairs);
+}
+
+// Record demand, clip the pair count to capacity and write the indirect
+// dispatch arguments of the per-pair kernels (one thread per pair, 64 wide).
+kernel void bp_finalize_pairs(
+    device const uint* pairCounts          [[buffer(0)]],
+    device const uint* pairStarts          [[buffer(1)]],
+    device atomic_uint* counters           [[buffer(2)]],
+    device uint* dispatchArgs              [[buffer(3)]],
+    constant CollisionParams& P            [[buffer(4)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    uint producers = P.numHashed + P.numGlobals;
+    uint n = producers == 0 ? 0
+        : pairStarts[producers - 1] + pairCounts[producers - 1];
+    atomic_store_explicit(&counters[CTR_PAIR_CANDIDATES], n, memory_order_relaxed);
+    n = min(n, P.maxPairs);
+    atomic_store_explicit(&counters[CTR_PAIRS], n, memory_order_relaxed);
+    dispatchArgs[0] = (n + 63) / 64;
+    dispatchArgs[1] = 1;
+    dispatchArgs[2] = 1;
+}

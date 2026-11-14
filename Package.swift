@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
+        .library(name: "SteelCollision", targets: ["SteelCollision"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -35,6 +36,10 @@ let package = Package(
         .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
         // Compiler tests and the Newton golden replays (goldens are read in place from Conformance/golden).
         .testTarget(name: "SteelSceneTests", dependencies: ["SteelScene", "SteelSceneIO", "SteelCore", "SteelMetal"]),
+        // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
+        // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
+        .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
+        .testTarget(name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"]),
     ],
     swiftLanguageVersions: [.v5]
 )
