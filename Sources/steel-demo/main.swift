@@ -26,6 +26,8 @@ run options:
   --param key=value   demo tunable (repeatable)
   --rows <n>          constraint rows per world (default: compiler recommendation,
                       grown automatically after an overflow)
+  --contacts <c>      automatic, built-in or producer (default automatic: SteelCollision's
+                      producer wherever the built-in narrow phase is inexact)
   --submit <n>        frames per Metal command buffer when not recording (default 60)
   --record <dir>      write trajectory.json + trajectory.bin into <dir>
   --record-every <n>  record every n-th frame (default 1)
@@ -73,7 +75,9 @@ func printResult(_ r: DemoRunResult) {
     print("demo        \(r.demo) (scale \(c.scale))")
     print("backend     \(c.backend)  worlds \(c.worlds)  bodies/world \(r.bodiesPerWorld)  dofs/world \(r.dofsPerWorld)")
     print("schedule    \(r.framesCompleted)/\(c.frames) frames x \(c.substeps) substeps, frame dt \(format(Double(r.frameDt), 5)) s, iterations \(c.iterations)+\(c.velocityIterations)")
-    if r.contactSupport != .builtIn, let detail = r.contactSupport.detail {
+    if r.usesContactProducer {
+        print("contacts    SteelCollision producer (built-in coverage: \(r.contactSupport.label))")
+    } else if r.contactSupport != .builtIn, let detail = r.contactSupport.detail {
         print("contacts    \(r.contactSupport.label): \(detail)")
     }
     for warning in r.warnings.prefix(3) { print("warning     \(warning)") }
@@ -100,7 +104,7 @@ func jsonResult(_ r: DemoRunResult) -> [String: Any] {
         "framesRequested": c.frames, "framesCompleted": r.framesCompleted, "substeps": c.substeps,
         "frameDt": Double(r.frameDt), "iterations": c.iterations, "velocityIterations": c.velocityIterations,
         "bodiesPerWorld": r.bodiesPerWorld, "dofsPerWorld": r.dofsPerWorld,
-        "contacts": r.contactSupport.label, "warnings": r.warnings,
+        "contacts": r.usesContactProducer ? "producer" : r.contactSupport.label, "warnings": r.warnings,
         "compileSeconds": r.compileSeconds, "setupSeconds": r.setupSeconds, "stepSeconds": r.stepSeconds,
         "msPerFrame": num(r.msPerFrame), "msPerStep": num(r.msPerSolverStep),
         "worldStepsPerSecond": num(r.worldStepsPerSecond), "error": r.error ?? NSNull(),
@@ -167,6 +171,12 @@ case "run":
         case "--scale": config.scale = int(flag)
         case "--submit": config.framesPerSubmission = int(flag)
         case "--rows": config.rowsPerWorld = int(flag)
+        case "--contacts":
+            let text = value(flag)
+            guard let source = DemoContactSource(rawValue: text) else {
+                fail("unknown contact source \(text); use one of: \(DemoContactSource.allCases.map(\.rawValue).joined(separator: ", "))")
+            }
+            config.contacts = source
         case "--param":
             let text = value(flag)
             let parts = text.split(separator: "=", maxSplits: 1)

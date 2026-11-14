@@ -2,8 +2,8 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import PhysicsAVBD
-import GPUSimDemos
+import SteelCollision
+import SteelDemos
 @testable import SteelMetal
 
 final class FPGSColoredProductionParityTests: XCTestCase {
@@ -23,7 +23,7 @@ final class FPGSColoredProductionParityTests: XCTestCase {
         let serial = try FPGSMetalSolver(model: model, options: options,
             capacity: capacity, solveMode: .serial)
         let poseReader = FPGSCPUSolver(model: model)
-        let collision = try GPUSolver(scene: scene, maxPairsPerBody: 48)
+        let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
         var state = FPGSState(model: model)
         colored.upload(state)
         func values(_ b: MTLBuffer, _ n: Int) -> [Float] {

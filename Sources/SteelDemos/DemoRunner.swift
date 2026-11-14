@@ -63,6 +63,9 @@ public struct DemoRunConfiguration: Sendable {
     /// Run the demo's default controller (`DemoCatalogEntry.makeDefaultController`), once per
     /// frame. Off: the drives hold the targets authored in the scene.
     public var usesDefaultController = true
+    /// Built-in narrow phase or SteelCollision's producers (the default uses the producer wherever
+    /// the built-in one is inexact). Shared by `steel-demo` and the viewer through `DemoSetup`.
+    public var contacts: DemoContactSource = .automatic
 
     public init() {}
 
@@ -95,6 +98,8 @@ public struct DemoRunResult: Sendable {
     public var demo: String
     public var configuration: DemoRunConfiguration
     public var contactSupport: DemoContactSupport
+    /// Whether contacts came from SteelCollision's producer.
+    public var usesContactProducer = false
     public var warnings: [String]
     public var bodiesPerWorld: Int
     public var dofsPerWorld: Int
@@ -208,6 +213,7 @@ public enum DemoRunner {
             bodiesPerWorld: 0, dofsPerWorld: 0, frameDt: frameDt, framesCompleted: 0,
             compileSeconds: 0, setupSeconds: 0, stepSeconds: 0, gpuSeconds: nil,
             failure: nil, summary: nil)
+        result.usesContactProducer = setup.usesContactProducer
 
         let clock = ContinuousClock()
         let compileStart = clock.now
@@ -226,6 +232,13 @@ public enum DemoRunner {
             result.failure = .setup("controller: \(error)")
             return result
         }
+        let contacts: DemoContacts?
+        do {
+            contacts = try setup.contacts(for: compiled)
+        } catch {
+            result.failure = .setup("contacts: \(error)")
+            return result
+        }
         result.warnings = compiled.support.warnings.map(\.message)
         result.bodiesPerWorld = compiled.bodyMap.sceneBodyOfFPGSBody.count
         result.dofsPerWorld = compiled.model.dofCount / max(compiled.model.worldCount, 1)
@@ -235,7 +248,7 @@ public enum DemoRunner {
         for _ in 0..<8 {
             switch attempt(result, scene: scene, compiled: compiled, configuration: config,
                            capacity: capacity, dt: setup.solverDt, frameDt: frameDt, recorder: recorder,
-                           controller: controller) {
+                           controller: controller, contacts: contacts) {
             case .done(let finished):
                 return finished
             case .overflow(let demanded):
@@ -258,7 +271,8 @@ public enum DemoRunner {
                                 compiled: FPGSCompiledScene,
                                 configuration config: DemoRunConfiguration,
                                 capacity: FPGSCapacity, dt: Float, frameDt: Float,
-                                recorder: DemoTrajectoryRecorder?, controller: Controller?) -> Attempt {
+                                recorder: DemoTrajectoryRecorder?, controller: Controller?,
+                                contacts: DemoContacts?) -> Attempt {
         var result = partial
         let clock = ContinuousClock()
         let model = compiled.model
@@ -289,7 +303,7 @@ public enum DemoRunner {
         do {
             try controller?.prepare(for: layout)
             solver = try DemoSolver(model: model, state: state, options: options, capacity: capacity,
-                                    backend: config.backend)
+                                    backend: config.backend, contacts: contacts)
         } catch let error as FPGSMetalModelError {
             result.failure = .metalModelLimit("\(error)")
             return finished(result, brokenClosures: 0)

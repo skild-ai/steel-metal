@@ -183,7 +183,7 @@ public final class SimulationSession {
                                    backend: DemoBackend) throws -> DemoSolver {
         do {
             return try DemoSolver(model: content.model, state: state, options: content.options,
-                                  capacity: capacity, backend: backend)
+                                  capacity: capacity, backend: backend, contacts: content.contacts)
         } catch {
             throw ViewerError.simulation("cannot create the \(backend) solver: \(error)")
         }

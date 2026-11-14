@@ -4,6 +4,7 @@ import simd
 import SteelCore
 import SteelDemos
 @testable import SteelMetal
+import SteelCollision
 
 final class FPGSSceneDampingTests: XCTestCase {
     func testClosureDamperAndRotorMatchAnalyticRelativeDecay() throws {
@@ -43,5 +44,72 @@ final class FPGSSceneDampingTests: XCTestCase {
                 + m.closureDamping.filter { $0 > 0 }.count, authored)
             if scene.name == "chain" { XCTAssertTrue(m.closureDamping.contains { $0 > 0 }) }
         }
+    }
+
+    func testDemoDampingQualification() throws {
+        guard let path = ProcessInfo.processInfo.environment["FPGS_SCENE_DAMPING_OUTPUT"] else {
+            throw XCTSkip("opt-in six-second scene damping comparison")
+        }
+        try skipUnlessPerformanceReady()
+        var records: [[String: Any]] = []
+        for name in ["chain", "wreckingball"] {
+            var baselinePath: [F3] = []
+            for enabled in [false, true] {
+                var scene = name == "chain" ? Demos.chain(links: 32) : Demos.wreckingball(floors: 3)
+                if !enabled { for j in scene.joints.indices { scene.joints[j].passiveDamping = 0 } }
+                let compiled = try FPGSSceneCompiler.compile(from: scene, gravity: F3(0,0,scene.settings.gravity))
+                let m = compiled.model
+                let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
+                var o = FPGSOptions(); o.iterations = 4; o.velocityIterations = 1
+                o.patchWrenchContacts = false; o.contactRegularization = 0; o.angularDamping = 0
+                let gpu = try FPGSMetalSolver(model: m, options: o,
+                    capacity: FPGSCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld),
+                    solveMode: .colored, contactStorage: .externalOnly)
+                let reader = FPGSCPUSolver(model: m, options: o)
+                var state = compiled.initialState
+                let balls = (0..<m.jointCount).filter { m.jointType[$0] == FPGSJointType.ball.rawValue }
+                if name == "chain", let j = balls.last {
+                    let d = Int(m.jointQdStart[j]); state.qd[d+1] = 1; state.qd[d+2] = 20
+                }
+                let payload = m.bodyMass.indices.max { m.bodyMass[$0] < m.bodyMass[$1] }!
+                gpu.upload(state)
+                var sumSpeed: Double = 0, peakSpeed: Float = 0, maxPathError: Float = 0
+                var totalTime: Double = 0
+                for frame in 0..<360 {
+                    let start = Date()
+                    for _ in 0..<4 {
+                        collision.setDrivenBodyStates(reader.bodyPoseStream(state,
+                            sceneBodyOfFPGSBody: compiled.bodyMap.sceneBodyOfFPGSBody).records)
+                        let c = try collision.detectRigidContactsMetal()
+                        try gpu.run(steps: 1, dt: 1/240, metalContacts: FPGSMetalContactStream(
+                            records: c.records, materials: c.materials, pairContactCounts: c.pairContactCounts,
+                            pairShapes: c.pairShapes, pairFeatures: c.pairFeatures, pairWorlds: c.pairWorlds,
+                            pairCount: c.pairCount, candidatePairCount: c.candidatePairCount, pairCapacity: c.pairCapacity))
+                        gpu.download(into: &state)
+                    }
+                    if frame >= 30 { totalTime += Date().timeIntervalSince(start) }
+                    XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite))
+                    for j in balls {
+                        let d = Int(m.jointQdStart[j])
+                        let speed = simd_length(F3(state.qd[d],state.qd[d+1],state.qd[d+2]))
+                        peakSpeed = max(peakSpeed, speed)
+                        if frame >= 60 { sumSpeed += Double(speed*speed) }
+                    }
+                    if name == "wreckingball" && frame < 120 {
+                        let position = reader.worldPoses(state)[payload].position
+                        if !enabled { baselinePath.append(position) }
+                        else { maxPathError = max(maxPathError, simd_length(position-baselinePath[frame])) }
+                    }
+                }
+                let rms = sqrt(sumSpeed / Double(300*max(1,balls.count)))
+                if name == "wreckingball" && enabled { XCTAssertLessThan(maxPathError, 0.03) }
+                records.append(["scene": name, "damping": enabled, "seconds": 6,
+                    "meanFrameMs": totalTime*1000/330, "jointSpeedRMS": rms,
+                    "peakJointSpeed": peakSpeed, "firstTwoSecondsPayloadPathDifference": maxPathError])
+                print("SCENE_DAMPING \(name) \(enabled): RMS \(rms), peak \(peakSpeed), path \(maxPathError), ms \(totalTime*1000/330)")
+            }
+        }
+        try JSONSerialization.data(withJSONObject: records, options: [.prettyPrinted, .sortedKeys])
+            .write(to: URL(fileURLWithPath: path))
     }
 }

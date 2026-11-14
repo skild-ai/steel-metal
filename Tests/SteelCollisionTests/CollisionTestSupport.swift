@@ -1,0 +1,96 @@
+import Foundation
+import Metal
+import XCTest
+import simd
+import SteelCore
+@testable import SteelCollision
+
+/// A contact with both witnesses in world space.
+struct WorldContact {
+    var shapeA: Int32, shapeB: Int32, world: Int32, feature: Int32
+    var pointA: F3, pointB: F3
+    var normal: F3          // A -> B
+    var friction: Float
+    var staticFriction: Float
+    var restitution: Float
+    /// Penetration depth along the normal (positive = overlap).
+    var depth: Float { dot(normal, pointA - pointB) }
+}
+
+enum CollisionTestSupport {
+    static func requireMetal() throws {
+        if MTLCreateSystemDefaultDevice() == nil { throw XCTSkip("Metal is unavailable") }
+    }
+
+    static func fixture(_ name: String) throws -> Data {
+        guard let url = Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures") else {
+            throw XCTSkip("missing fixture \(name)")
+        }
+        return try Data(contentsOf: url)
+    }
+
+    /// Every body at its authored pose and velocity.
+    static func poses(_ scene: PhysicsScene) -> BodyPoseStream {
+        BodyPoseStream(records: scene.bodies.indices.map {
+            BodyPoseRecord(body: $0, position: scene.bodies[$0].position,
+                           rotation: scene.bodies[$0].rotation,
+                           linearVelocity: scene.bodies[$0].velocity,
+                           angularVelocity: scene.bodies[$0].angularVelocity)
+        })
+    }
+
+    /// Convert a stream to world witnesses using the authored poses.
+    /// `bodyOfShape` maps the stream's shape ids to scene bodies (the identity
+    /// layout uses scene collider ids); `origins` are the export origins.
+    static func world(_ stream: RigidContactStream, scene: PhysicsScene,
+                      bodyOfShape: ((Int32, Int32) -> Int)? = nil, origins: [F3] = [.zero]) -> [WorldContact] {
+        (0..<stream.count).map { index in
+            let r = stream.records[index], m = stream.materials[index]
+            func point(_ local: F3, shape: Int32) -> F3 {
+                let body = bodyOfShape?(shape, r.worldIndex) ?? scene.colliders[Int(shape)].body
+                let b = scene.bodies[body]
+                return b.isDynamic ? b.position + b.rotation.act(local) : local + origins[Int(r.worldIndex)]
+            }
+            return WorldContact(shapeA: r.shapeA, shapeB: r.shapeB, world: r.worldIndex, feature: r.feature,
+                                pointA: point(r.pointA, shape: r.shapeA), pointB: point(r.pointB, shape: r.shapeB),
+                                normal: r.normal, friction: r.friction, staticFriction: m.staticFriction,
+                                restitution: m.restitution)
+        }
+    }
+
+    static func cpuContacts(_ scene: PhysicsScene, capacity: Int = 256) throws -> RigidContactStream {
+        try RigidContactCPUProducer(scene: scene).detect(poses: poses(scene), capacity: capacity)
+    }
+
+    static func gpuContacts(_ scene: PhysicsScene, capacity: Int = 256) throws -> RigidContactStream {
+        try RigidContactGPUProducer(scene: scene).detectRigidContacts(capacity: capacity)
+    }
+
+    static let identity = Quat(real: 1, imag: .zero)
+
+    static func rotation(_ angle: Float, _ axis: F3) -> Quat { Quat(angle: angle, axis: normalize(axis)) }
+
+    /// A static ground slab whose top face is the plane z = 0.
+    @discardableResult
+    static func addGround(_ scene: inout PhysicsScene, friction: Float = 0.5) -> Int {
+        scene.addBody(size: F3(8, 8, 0.4), density: 0, friction: friction, position: F3(0, 0, -0.2))
+    }
+
+    /// Eight corners of a box, as an inline convex hull.
+    static func boxHull(_ half: F3) -> [F3] {
+        var vertices: [F3] = []
+        for x in [-half.x, half.x] { for y in [-half.y, half.y] { for z in [-half.z, half.z] {
+            vertices.append(F3(x, y, z))
+        }}}
+        return vertices
+    }
+
+    /// A regular n-gon prism (axis z), as an inline convex hull.
+    static func prismHull(sides: Int, radius: Float, halfHeight: Float) -> [F3] {
+        (0..<sides).flatMap { i -> [F3] in
+            let a = Float(i) / Float(sides) * 2 * .pi
+            return [F3(radius * cos(a), radius * sin(a), -halfHeight),
+                    F3(radius * cos(a), radius * sin(a), halfHeight)]
+        }
+    }
+}

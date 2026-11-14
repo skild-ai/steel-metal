@@ -22,13 +22,17 @@ extension SimulationContent {
             let controller = configuration.usesDefaultController
                 ? try entry.makeDefaultController(scene: setup.scene, compiled: compiled) : nil
             var notes = compiled.support.warnings.map(\.message)
-            if let detail = setup.contactSupport.detail { notes.insert("contacts approximated: \(detail)", at: 0) }
+            if setup.usesContactProducer {
+                notes.insert("contacts from SteelCollision's producer, fresh every substep", at: 0)
+            } else if let detail = setup.contactSupport.detail {
+                notes.insert("contacts approximated: \(detail)", at: 0)
+            }
             return SimulationContent(
                 name: name, model: compiled.model, initialState: compiled.initialState,
                 options: configuration.options(), capacity: setup.initialCapacity(for: compiled),
                 frameDt: setup.frameDt, substeps: configuration.substeps, controlSubsteps: configuration.substeps,
                 controller: controller, visuals: VisualScene(scene: setup.scene, bodyMap: compiled.bodyMap),
-                notes: notes)
+                notes: notes, contacts: try setup.contacts(for: compiled))
         } catch {
             throw ViewerError.load("\(name): \(error)")
         }

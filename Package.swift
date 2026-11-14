@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
+        .library(name: "SteelCollision", targets: ["SteelCollision"]),
         // The control seam: controllers that read state and write drive targets once per control step.
         .library(name: "SteelControl", targets: ["SteelControl"]),
     ],
@@ -24,12 +25,12 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
-        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl"]),
+        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         // Compiles a loaded scene folder into the FPGS solver model (Documentation/SceneToModel.md).
         .target(name: "SteelScene", dependencies: ["SteelSceneIO", "SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
-        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
+        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelCollision"]),
         .testTarget(name: "SteelDemosTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
@@ -37,6 +38,11 @@ let package = Package(
         .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
         // Compiler tests and the Newton golden replays (goldens are read in place from Conformance/golden).
         .testTarget(name: "SteelSceneTests", dependencies: ["SteelScene", "SteelSceneIO", "SteelCore", "SteelMetal"]),
+        // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
+        // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
+        .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
+        .testTarget(name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"],
+                    resources: [.copy("Fixtures")]),
         // Controllers (Documentation/Control.md): set-points, keyframes, baked-target playback, closures.
         .target(name: "SteelControl", dependencies: ["SteelMetal", "SteelScene", "SteelSceneIO"]),
         .testTarget(name: "SteelControlTests", dependencies: ["SteelControl", "SteelCore", "SteelMetal", "SteelScene", "SteelSceneIO"]),

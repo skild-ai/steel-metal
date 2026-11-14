@@ -1,7 +1,7 @@
 import XCTest
 import SteelCore
-import GPUSimDemos
-import PhysicsAVBD
+import SteelDemos
+import SteelCollision
 @testable import SteelMetal
 
 /// One world, fresh production collisions and a completion wait every substep,
@@ -34,7 +34,7 @@ final class FPGSInteractionLatencyTests: XCTestCase {
 
         let poses = FPGSCPUSolver(model: compiled.model, options: options,
             capacity: capacity, contactStorage: .externalOnly)
-        let collision = try GPUSolver(scene: scene, maxPairsPerBody: 48)
+        let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
         var state = compiled.initialState
         gpu.upload(state)
         var samples: [[String: Any]] = []

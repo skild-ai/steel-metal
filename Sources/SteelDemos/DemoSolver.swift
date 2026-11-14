@@ -16,15 +16,27 @@ public final class DemoSolver {
     private var cpuState: FPGSState
     /// Highest constraint-row demand of any world during the last `advance`.
     public private(set) var peakRowDemand = 0
+    /// SteelCollision's producer, when contacts come from it rather than the
+    /// built-in narrow phase; it is fed the state before every solver step.
+    private let contactFeed: DemoContactFeed?
+    /// GPU time of the last `advance` when it ran one command buffer per step.
+    private var steppedGPUTime: Double?
+    /// Whether contacts come from SteelCollision's producer.
+    public var usesContactProducer: Bool { contactFeed != nil }
 
     /// Builds the solver and uploads `state`, with cleared solver history.
     /// Throws `FPGSMetalModelError` when the model exceeds a Metal kernel limit for the requested
     /// schedule, and other errors for Metal setup failures or an invalid state.
+    /// With `contacts`, every solver step takes its contacts from SteelCollision's producer for
+    /// this backend (`DemoSetup.contacts(for:)`) instead of the built-in narrow phase.
     public init(model: FPGSModel, state: FPGSState, options: FPGSOptions, capacity: FPGSCapacity,
-                backend: DemoBackend) throws {
+                backend: DemoBackend, contacts: DemoContacts? = nil) throws {
         self.backend = backend
         self.model = model
         cpuState = state
+        contactFeed = try contacts.map {
+            try DemoContactFeed($0, model: model, options: options, capacity: capacity, backend: backend)
+        }
         switch backend {
         case .cpu:
             cpu = FPGSCPUSolver(model: model, options: options, capacity: capacity)
@@ -41,6 +53,11 @@ public final class DemoSolver {
     /// On error the state is the one the failing step produced; see `rowOverflowDemand(_:)`.
     public func advance(substeps: Int, dt: Float) throws {
         peakRowDemand = 0
+        steppedGPUTime = nil
+        if let contactFeed {
+            try advance(substeps: substeps, dt: dt, contacts: contactFeed)
+            return
+        }
         if let cpu {
             for _ in 0..<substeps {
                 try cpu.stepChecked(&cpuState, dt: dt)
@@ -49,6 +66,26 @@ public final class DemoSolver {
         } else if let metal {
             try metal.run(steps: substeps, dt: dt)
             peakRowDemand = metal.rowCapacityUsage.map(\.demanded).max() ?? 0
+        }
+    }
+
+    /// One solver step per substep, each with fresh producer contacts. The Metal path reads the
+    /// state back on the host every substep to publish poses to the producer.
+    private func advance(substeps: Int, dt: Float, contacts: DemoContactFeed) throws {
+        if let cpu {
+            for _ in 0..<substeps {
+                try cpu.step(&cpuState, contacts: try contacts.hostContacts(cpuState), dt: dt)
+                peakRowDemand = max(peakRowDemand, cpu.rowCapacityUsage.map(\.demanded).max() ?? 0)
+            }
+        } else if let metal {
+            var gpu = 0.0
+            for _ in 0..<substeps {
+                metal.download(into: &cpuState)
+                try metal.run(steps: 1, dt: dt, metalContacts: try contacts.deviceContacts(cpuState, dt: dt))
+                gpu += metal.lastGPUTime
+                peakRowDemand = max(peakRowDemand, metal.rowCapacityUsage.map(\.demanded).max() ?? 0)
+            }
+            steppedGPUTime = gpu
         }
     }
 
@@ -86,7 +123,7 @@ public final class DemoSolver {
     }
 
     /// GPU execution time of the last `advance` (Metal only).
-    public var lastGPUTime: Double? { metal?.lastGPUTime }
+    public var lastGPUTime: Double? { steppedGPUTime ?? metal?.lastGPUTime }
 
     public var brokenClosureCount: Int { metal?.brokenClosureCount ?? cpu?.brokenClosureCount ?? 0 }
 

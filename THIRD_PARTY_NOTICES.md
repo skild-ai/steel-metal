@@ -2,8 +2,10 @@
 
 ## Newton
 
-`Sources/PhysicsAVBD/ConvexNarrowPhase.swift` and the generic convex path in
-`Sources/PhysicsAVBD/Shaders/30_narrowphase.metal` are altered Swift and Metal
+`Sources/SteelCollision/CPU/ConvexNarrowPhase.swift` and the generic convex path in
+`Sources/SteelCollision/Shaders/31_support_mapping.metal`,
+`32_polyhedral_manifold.metal` and `33_polyhedral_separation.metal` (ported from avbd-metal's
+`ConvexNarrowPhase.swift` and `30`/`31_*narrowphase.metal`) are altered Swift and Metal
 implementations inspired by the support mapping, MPR, GJK simplex, and contact
 manifold implementations in Newton commit
 `37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR support from
@@ -106,9 +108,10 @@ dedication.
 
 ## CoACD
 
-`Tools/cook_convex_asset.py` can invoke an independently installed, exact-version
-CoACD Python package to generate offline convex compounds. CoACD is not vendored,
-linked into, or required by the simulator and app. The checked-in demonstration
+In avbd-metal, `Tools/cook_convex_asset.py` invoked an independently installed,
+exact-version CoACD Python package to generate offline convex compounds; this repository
+reads such compounds (`SteelCore` `ConvexCompoundAsset`, consumed by `SteelCollision`) but
+neither vendors, links nor runs CoACD. The checked-in demonstration
 assets record CoACD `1.0.11`, their full parameters, seed, and source hashes.
 
 Copyright (c) 2022 Xinyue Wei, Minghua Liu.

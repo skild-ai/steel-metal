@@ -1,23 +1,24 @@
 import simd
 import SteelCore
 
-/// How faithfully this repository's solver can generate a demo's contacts.
+/// How faithfully FPGS's built-in narrow phase covers a demo's contacts.
 ///
-/// steel-metal has no general collision pipeline yet: the FPGS solvers carry a
-/// small built-in narrow phase for analytic boxes, spheres and capsules (one
-/// shape per body, at the body origin) plus static shapes and the ground plane.
-/// In `avbd-metal` every demo took its contacts from the AVBD producers, which
-/// also handled convex hulls, tori and compound bodies.
+/// The FPGS solvers carry a small built-in narrow phase for analytic boxes,
+/// spheres and capsules (one shape per body, at the body origin) plus static
+/// shapes and the ground plane. SteelCollision's producers cover the rest
+/// (convex hulls, tori, compound and offset colliders, moving surfaces);
+/// `DemoContactSource.automatic` switches to them for every scene that is not
+/// `.builtIn`.
 public enum DemoContactSupport: Equatable, Sendable {
     /// Every collision shape is an analytic primitive the built-in narrow phase
     /// handles exactly.
     case builtIn
-    /// The scene runs, but some collision geometry is outside the built-in
-    /// narrow phase (tori, convex hulls, compound or offset shapes) and is
+    /// Some collision geometry is outside the built-in narrow phase (tori,
+    /// convex hulls, compound or offset shapes): with built-in contacts it is
     /// reduced to each body's first primitive or ignored.
     case approximated(String)
-    /// The scene cannot step without an external contact stream (for example
-    /// prescribed rotating surfaces).
+    /// The scene cannot step on built-in contacts, only with an external
+    /// contact stream (for example prescribed rotating surfaces).
     case requiresExternalContacts(String)
 
     public var label: String {
@@ -134,6 +135,9 @@ public enum DemoCatalog {
         DemoCatalogEntry(name: "chainmail",
             summary: "Interlocking torus rings hung on flexible posts.",
             tags: ["rigid", "joints", "tori"]),
+        DemoCatalogEntry(name: "treadmill",
+            summary: "A hinged-plank conveyor driven by prescribed rotating paddle wheels, with cargo.",
+            tags: ["articulation", "joints", "closures", "kinematic"]),
         DemoCatalogEntry(name: "jenga",
             summary: "An 18-level Jenga tower of alternating three-block layers.",
             tags: ["rigid", "stack", "friction"]),
@@ -206,9 +210,7 @@ public enum DemoCatalog {
     ]
 
     /// Ported scenes that this repository cannot step, with the reason.
-    public static let unavailable: [(name: String, reason: String)] = [
-        ("treadmill", "its paddle wheels are prescribed rotating surfaces, which FPGS only accepts with an external contact stream; steel-metal has no contact producer yet"),
-    ]
+    public static let unavailable: [(name: String, reason: String)] = []
 
     public static var names: [String] { entries.map(\.name) }
 

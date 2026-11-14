@@ -1,5 +1,6 @@
 import SteelControl
 import SteelCore
+import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -26,10 +27,14 @@ public struct SimulationContent {
     public var draggable: DragPolicy
     /// What was approximated or left out when the scene was loaded, for the user to see.
     public var notes: [String]
+    /// SteelCollision's contact producer setup, when contacts come from it rather than the
+    /// solver's built-in narrow phase (`DemoSetup.contacts(for:)`).
+    public var contacts: DemoContacts?
 
     public init(name: String, model: FPGSModel, initialState: FPGSState, options: FPGSOptions,
                 capacity: FPGSCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
-                controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String]) {
+                controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
+                contacts: DemoContacts? = nil) {
         self.name = name
         self.model = model
         self.initialState = initialState
@@ -42,6 +47,7 @@ public struct SimulationContent {
         self.visuals = visuals
         self.draggable = draggable
         self.notes = notes
+        self.contacts = contacts
     }
 
     public var worlds: Int { model.worldCount }

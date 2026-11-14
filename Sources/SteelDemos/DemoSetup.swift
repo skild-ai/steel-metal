@@ -10,6 +10,8 @@ public struct DemoSetup {
     public let contactSupport: DemoContactSupport
     /// Scene frame length in seconds: the configured one, or the scene's authored `settings.dt`.
     public let frameDt: Float
+    /// Whether contacts come from SteelCollision's producer (`DemoRunConfiguration.contacts`).
+    public let usesContactProducer: Bool
 
     /// Throws `DemoRunError` for an invalid configuration or a scene this repository cannot step.
     public init(scene: PhysicsScene, name: String, configuration config: DemoRunConfiguration) throws {
@@ -17,7 +19,8 @@ public struct DemoSetup {
         guard config.frames >= 0 else { throw DemoRunError.invalidConfiguration("steps must be nonnegative") }
         guard config.substeps >= 1 else { throw DemoRunError.invalidConfiguration("substeps must be at least 1") }
         let support = DemoContactSupport.classify(scene)
-        if case .requiresExternalContacts(let why) = support {
+        let useProducer = config.contacts.usesProducer(support)
+        if case .requiresExternalContacts(let why) = support, !useProducer {
             throw DemoRunError.unavailable(name, why)
         }
         let frameDt = config.frameDt ?? scene.settings.dt
@@ -28,6 +31,7 @@ public struct DemoSetup {
         self.scene = scene
         configuration = config
         contactSupport = support
+        usesContactProducer = useProducer
         self.frameDt = frameDt
     }
 
@@ -45,6 +49,12 @@ public struct DemoSetup {
         let budget: FPGSSceneCompiler.TreeBudget = configuration.backend == .cpu ? .cpu : .metal
         return try FPGSSceneCompiler.compile(from: scene, worlds: configuration.worlds,
                                              gravity: F3(0, 0, scene.settings.gravity), budget: budget)
+    }
+
+    /// What `DemoSolver` needs to build the contact producer for `compiled`, or nil when the
+    /// built-in narrow phase is used.
+    public func contacts(for compiled: FPGSCompiledScene) throws -> DemoContacts? {
+        usesContactProducer ? try DemoContacts(scene: scene, compiled: compiled) : nil
     }
 
     /// The configured row capacity, or the compiler's recommendation.

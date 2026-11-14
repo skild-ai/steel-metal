@@ -1,8 +1,8 @@
 import XCTest
 import simd
 import SteelCore
-import GPUSimDemos
-import PhysicsAVBD
+import SteelDemos
+import SteelCollision
 @testable import SteelMetal
 
 final class FPGSColorChurnTests: XCTestCase {
@@ -26,7 +26,7 @@ final class FPGSColorChurnTests: XCTestCase {
         gpu.collectContactPreparationTimings = true
         let poses = FPGSCPUSolver(model: compiled.model, options: options,
                                  capacity: capacity, contactStorage: .externalOnly)
-        let producer = try GPUSolver(scene: scene, maxPairsPerBody: 48)
+        let producer = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
         var state = compiled.initialState
         gpu.upload(state)
         var previous = Set<FPGSMetalSolver.ExternalPairKey>()

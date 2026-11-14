@@ -5,43 +5,11 @@ import SteelCore
 import PhysicsAVBD
 @testable import SteelMetal
 
-final class FPGSCoplanarSeamTests: XCTestCase {
-    func testCornerAxisUsesSeparatingMotionAndPreservesRealWalls() throws {
-        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        let rotations = [Quat(real: 1, imag: .zero),
-            Quat(angle: 0.73, axis: normalize(F3(1, 2, 3))),
-            Quat(angle: -.pi / 2, axis: F3(0, 1, 0))]
-        for rotation in rotations { for reverse in [false, true] {
-            for wall in [false, true] {
-                var scene = PhysicsScene(name: "corner-axis")
-                scene.settings.gravity = 0
-                scene.settings.collisionMargin = 0.0001
-                func add(_ fixed: Bool) {
-                    _ = scene.addBody(size: fixed ? F3(0.5, 4, 0.1) : F3(1, 0.6, 0.1),
-                        density: fixed ? 0 : 1, friction: 0,
-                        position: rotation.act(fixed ? F3(0.75, 0, -0.05) : F3(0, 0, wall ? 0.025 : 0.05)),
-                        rotation: rotation, velocity: fixed ? .zero : rotation.act(F3(1, 0, 0)))
-                }
-                add(reverse); add(!reverse)
-                let producer = try GPUSolver(scene: scene, maxPairsPerBody: 8)
-                let contacts = try producer.detectRigidContactsMetal()
-                let counts = contacts.pairContactCounts.contents().assumingMemoryBound(to: Int32.self)
-                let records = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
-                var total = 0
-                let expected = rotation.act(wall ? F3(1, 0, 0) : F3(0, 0, 1))
-                for pair in 0..<contacts.pairCount {
-                    for point in 0..<Int(counts[pair]) {
-                        let normal = records[pair * 8 + point].normal
-                        XCTAssertGreaterThan(abs(dot(normal, expected)), 0.999,
-                            "wall=\(wall), reverse=\(reverse), normal=\(normal)")
-                        total += 1
-                    }
-                }
-                XCTAssertGreaterThan(total, 0)
-            }
-        } }
-    }
+// Quarantined from Tests/SteelMetalTests/FPGSCoplanarSeamTests.swift: this member needs
+// FPGSCrossBackendQualificationTests.run, which steps the AVBD solver (see Tests/Quarantine/README.md).
+// To restore, move it back into the type in the kept file.
 
+extension FPGSCoplanarSeamTests {
     func testEquivalentFloorsPreserveSlidingDistance() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
         let audit = FPGSCrossBackendQualificationTests()
