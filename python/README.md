@@ -29,6 +29,9 @@ uv pip install --python python/.venv/bin/python mlx numpy pytest
 # 3. Run the tests
 cd python && .venv/bin/python -m pytest -q
 
+# Optional: the viewer hook (steel_metal.viewer), built from the Viewer package
+swift build -c release --package-path Viewer --product SteelViewerC
+
 # 4. Run the coupling benchmark
 .venv/bin/python bench.py
 .venv/bin/python bench.py --links 16 --worlds 1024 16384 65536 --rounds 5
