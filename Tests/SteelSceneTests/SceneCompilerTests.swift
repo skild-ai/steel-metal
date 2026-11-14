@@ -396,13 +396,41 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("friction_mode", "bisection")
         try rejects("contact_warmstart", true)
         try rejects("nesterov_momentum", true)
-        try rejects("friction_combine", "max")
+        try rejects("friction_combine", "harmonic")
+        try rejects("friction_anchor_beta", -1.0)
+        try rejects("contact_friction_scale", -0.5)
         try rejects("enable_joint_friction", true, .jointFriction)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         _ = try compile("box_drop") { json in
             Self.edit(&json, "solver") { $0["friction_mode"] = "fixed_normal"; $0["deterministic"] = 1; $0["row_watermark"] = true }
         }
+    }
+
+    /// Steel's friction options map onto FPGSOptions (Documentation/Friction.md).
+    func testMapsFrictionOptions() throws {
+        let defaults = try compile("box_drop") { _ in }
+        XCTAssertEqual(defaults.options.frictionModel, .newtonFixedNormal)
+        XCTAssertEqual(defaults.options.frictionAnchorBeta, 0.2)
+        XCTAssertEqual(defaults.options.frictionCombine, .average)
+        let c = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_anchor_beta"] = 0.0
+                $0["friction_combine"] = "max"
+                $0["restitution_combine"] = "multiply"
+                $0["contact_friction_scale"] = 0.5
+            }
+        }
+        XCTAssertEqual(c.options.frictionAnchorBeta, 0)
+        XCTAssertEqual(c.options.frictionCombine, .max)
+        XCTAssertEqual(c.options.restitutionCombine, .multiply)
+        // box_drop's shapes have mu 0.5; the scale halves both.
+        XCTAssertEqual(c.model.bodyFriction[0], 0.25, accuracy: 1e-7)
+        XCTAssertEqual(c.model.groundFriction, 0.25, accuracy: 1e-7)
+        let restituting = try compile("box_drop") { json in
+            Self.editShape(&json, 1) { $0["restitution"] = 1.5 }
+        }
+        XCTAssertEqual(restituting.model.bodyRestitution[0], 1, "Steel clamps restitution to [0, 1]")
     }
 
     func testLenientModeListsEveryApproximation() throws {

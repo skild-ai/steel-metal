@@ -90,6 +90,8 @@ public struct CompiledSolverSettings: Sendable {
     public var restitution: Bool
     /// `drive_mode`: "augmented" (implicit PD, explicit part clamped) or "rows".
     public var driveMode: String
+    /// `contact_friction_scale`: factor on every shape's friction coefficient.
+    public var frictionScale: Double = 1
 }
 
 extension SceneCompiler {
@@ -146,6 +148,39 @@ extension SceneCompiler {
         }()
         try applyArticulatedContactResponse(response, to: &o, report: report)
 
+        // Contact friction (Documentation/Friction.md): Steel's fixed_normal law with persistent
+        // friction patches (`friction_anchor_beta`, None selects 0.2, 0 point friction) and the
+        // material combine modes.
+        if let mode = string("friction_mode"), mode != "fixed_normal" {
+            try reject("friction_mode", "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); FPGS implements \"fixed_normal\"")
+        }
+        if let beta = raw["friction_anchor_beta"], !beta.isNull {
+            guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
+                try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
+                return CompiledSolverSettings(options: o, newtonSolveMode: "serial", articulatedContactResponse: "immediate",
+                                              jointLimits: false, jointVelocityLimits: false, restitution: true,
+                                              driveMode: "augmented")
+            }
+            o.frictionAnchorBeta = Float(value)
+        }
+        func combine(_ key: String) throws -> FPGSMaterialCombine {
+            switch string(key) ?? "average" {
+            case "average": return .average
+            case "min": return .min
+            case "multiply": return .multiply
+            case "max": return .max
+            case let other:
+                try reject(key, "unknown combine mode \"\(other)\" (average, min, multiply, max)")
+                return .average
+            }
+        }
+        o.frictionCombine = try combine("friction_combine")
+        o.restitutionCombine = try combine("restitution_combine")
+        let frictionScale = number("contact_friction_scale") ?? 1
+        if !(frictionScale.isFinite && frictionScale >= 0) {
+            try reject("contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)")
+        }
+
         let driveMode = string("drive_mode") ?? "augmented"
         if driveMode != "augmented" && driveMode != "rows" {
             try reject("drive_mode", "unknown drive mode \"\(driveMode)\"")
@@ -162,7 +197,8 @@ extension SceneCompiler {
             "velocity_limit_activation_fraction", "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
-            "enable_joint_velocity_limits", "enable_restitution",
+            "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
+            "friction_combine", "restitution_combine", "contact_friction_scale",
             "enable_joint_friction",   // reported as SceneFeature.jointFriction by the compiler
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
@@ -187,7 +223,7 @@ extension SceneCompiler {
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,
-            driveMode: driveMode)
+            driveMode: driveMode, frictionScale: frictionScale)
     }
 
     /// Newton's `articulated_contact_response`. This branch's FPGS solves articulated contacts with

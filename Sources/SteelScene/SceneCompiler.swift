@@ -402,8 +402,13 @@ private struct Builder {
             if let r = s.torsionRadius, r > 0 {
                 try report(.contactMaterial, "\(loc).torsion_radius", "Steel's contact torsion patch radius is not in FPGS")
             }
-            let friction = Float(s.mu)
-            let restitution = settings.restitution ? Float(s.restitution ?? 0) : 0
+            // Steel scales every shape's coefficient by contact_friction_scale and clamps each
+            // restitution to [0, 1] (non-finite as 0) before combining (kernels.py
+            // mixed_contact_restitution).
+            let friction = Float(s.mu * settings.frictionScale)
+            let authoredRestitution = s.restitution ?? 0
+            let restitution = settings.restitution && authoredRestitution.isFinite
+                ? Float(min(max(authoredRestitution, 0), 1)) : 0
             let w = s.resolvedWorld
             if worldCount > 1 && s.body >= 0 && w != bodyWorld(s.body) {
                 throw fail(.worlds, "\(loc).world", "shape world \(w) differs from its body's world \(bodyWorld(s.body))")

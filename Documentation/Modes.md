@@ -99,7 +99,7 @@ selects Newton's equations for the differences diagnosed by the golden replays
 | --- | --- | --- | --- |
 | `integrator` (construction time) | `.kineticFlows` | `.semiImplicitEuler`: no passive-tree kinetic drift, centroidal translation, free-rotation flow or Metal linked flow on either backend | D2, and D3 under the preset |
 | `massMatrixRelativeLoad` | `1e-5` | `0` (the `1e-5` pivot clamp stays) | D4 |
-| `impactModel` | `.analyticTargets` | `.steelBias`: `beta*phi/dt` / `contactSpeculativeScale*phi/dt` (limits `phi/dt`), no impact targets, no forced terminal pass; restitution is not applied | D1 |
+| `impactModel` | `.analyticTargets` | `.steelBias`: `beta*phi/dt` / `contactSpeculativeScale*phi/dt` (limits `phi/dt`), no impact targets, no forced terminal pass; restitution is Steel's rebound target `-e u_start` (Documentation/Friction.md) | D1 |
 | `jointLimitActivationGap` / `...SpeedScale` | `inf` / `0` (every finite limit, every step) | `0.05` / `2`, gated on `v_hat` (`kernels.py:8418`) | D1 (limits) |
 | `contactWarmStart` | `true` | `false` (Newton `contact_warmstart=False`) | |
 | gains | `beta 0.1`, regularization `0.01`, speculative `1.5`, velocity-limit fraction `0.9`, patch wrenches on, depenetration cap 1 m/s | `0.2`, `0`, `1`, `0`, point rows, unbounded | |

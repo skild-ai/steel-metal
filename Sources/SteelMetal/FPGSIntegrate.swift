@@ -3,6 +3,17 @@ import SteelCore
 import Dispatch
 import Foundation
 
+/// Rotation by the world angular velocity `w` over `dt`: the exact
+/// exponential, or under `FPGSIntegrator.semiImplicitEuler` Newton's
+/// first-order update `normalize(r + 0.5 (w, 0) r dt)` (kernels.py
+/// `jcalc_integrate`). Metal: `fpgs_rotation_step`.
+@inline(__always)
+func fpgsRotationStep(_ r: Quat, _ w: F3, _ dt: Float, newton: Bool) -> Quat {
+    if newton { return (r + Quat(real: 0, imag: w) * r * (0.5 * dt)).normalized }
+    let angle = simd_length(w) * dt
+    return angle > 1e-9 ? (Quat(angle: angle, axis: w / simd_length(w)) * r).normalized : r
+}
+
 extension FPGSCPUSolver {
 
     /// Integrate generalized coordinates from the solved velocity
@@ -27,6 +38,9 @@ extension FPGSCPUSolver {
                      && finalVelocity.count == model.dofCount)
         // Drag is already resolved with forces and constraints. Altering
         // generalized velocities here can inject energy into coupled bodies.
+        // Newton's semi-implicit Euler is the exception: its free-root damping
+        // and first-order rotation update are reproduced exactly.
+        let newtonIntegrator = options.integrator == .semiImplicitEuler
         for j in 0..<model.jointCount {
             let type = FPGSJointType(rawValue: model.jointType[j])!
             let ds = Int(model.jointQdStart[j])
@@ -44,10 +58,7 @@ extension FPGSCPUSolver {
                            positionVelocity[ds + 2])
                 var r = Quat(ix: state.q[cs], iy: state.q[cs + 1],
                              iz: state.q[cs + 2], r: state.q[cs + 3])
-                let angle = simd_length(w) * dt
-                if angle > 1e-9 {
-                    r = (Quat(angle: angle, axis: w / simd_length(w)) * r).normalized
-                }
+                r = fpgsRotationStep(r, w, dt, newton: newtonIntegrator)
                 state.q[cs] = r.imag.x; state.q[cs + 1] = r.imag.y
                 state.q[cs + 2] = r.imag.z; state.q[cs + 3] = r.real
                 let wFinal = F3(
@@ -71,10 +82,7 @@ extension FPGSCPUSolver {
                 let child = Int(model.jointChild[j])
                 // Lever from the child anchor to the COM in anchor coords.
                 let rAc = model.jointXc[j].inverse.point(model.bodyCom[child])
-                let angle = simd_length(w) * dt
-                var rNew = angle > 1e-9
-                    ? (Quat(angle: angle, axis: w / simd_length(w)) * r).normalized
-                    : r
+                var rNew = fpgsRotationStep(r, w, dt, newton: newtonIntegrator)
                 let art = Int(model.jointArticulation[j])
                 let useFreeFlow = freeRotationFlows[art]
                 let initialBodyRotation = (r*model.jointXc[j].rotation.inverse).normalized
@@ -105,6 +113,11 @@ extension FPGSCPUSolver {
                 let vFinal = F3(finalVelocity[ds], finalVelocity[ds + 1],
                                 finalVelocity[ds + 2])
                 var wFinal = F3(finalVelocity[ds+3],finalVelocity[ds+4],finalVelocity[ds+5])
+                if newtonIntegrator && isRoot {
+                    // Newton (kernels.py jcalc_integrate): explicit root damping
+                    // after the pose update, clamped at zero like PhysX.
+                    wFinal *= max(1 - options.angularDamping * dt, 0)
+                }
                 if useFreeFlow {
                     // The split velocity pass may differ from the pose pass.
                     // Transport its own angular momentum into the new frame.
