@@ -32,7 +32,7 @@ let package = Package(
         // The single-world latency step, in progress: its own kernels and data layout.
         .target(name: "SteelColored", resources: [.copy("Shaders")]),
         .executableTarget(name: "steel-colored", dependencies: ["SteelColored"]),
-        .testTarget(name: "SteelColoredTests", dependencies: ["SteelColored"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "SteelColoredTests", dependencies: ["SteelColored"]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).

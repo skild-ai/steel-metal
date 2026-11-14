@@ -16,6 +16,8 @@ public enum ColoredScenePacker {
         public static let denseRows = 512
         /// Words of the per-body color mask; the palette is 32 colors per word.
         public static let colorWords = 2
+        /// Batches after the exact colors, for the rows of bodies that carry more than the palette.
+        public static let batches = 8
         public static let substeps = 32
         public static let articulations = 256
     }
@@ -69,6 +71,10 @@ public enum ColoredScenePacker {
             values.replaceSubrange(index..<index + floats.count, with: floats)
         }
     }
+
+    /// What this packer lays out beyond the reference packing it is checked against: the tables
+    /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH"], grownBuffers: [ColoredBuffer.schedule, .rows])
 
     public static func pack(sceneFolder: URL) throws -> ColoredPackedScene {
         try pack(ColoredSceneFile(folder: sceneFolder))
@@ -480,7 +486,11 @@ public enum ColoredScenePacker {
                               ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts), ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
                               ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts), ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
                               ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount), ("S_UFF", bodyCount + articulationCount),
-                              ("S_RCON", maxContacts), ("S_WWIN", Capacity.warmStartHash), ("S_UWOFF", Capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + Capacity.denseRows)] {
+                              ("S_RCON", maxContacts), ("S_WWIN", Capacity.warmStartHash), ("S_UWOFF", Capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + Capacity.denseRows),
+                              // Batches (see Prepare.metal, "Colors and batches"): the rows each body carries,
+                              // the bodies shared in some batch, the rows each body has per batch, and the
+                              // shared bodies' accumulators.
+                              ("S_BROWS", bodyCount + 1), ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches), ("S_SHACC", max(bodyCount, 1) * 12)] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
         let scheduleWords = cursor
@@ -505,7 +515,7 @@ public enum ColoredScenePacker {
         var constants: [String: Double] = [
             "TGT_HELD": scene["targets_held"].isOn ? 1 : 0, "NEST": momentum ? 1 : 0, "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),
-            "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NS": Double(shapeCount),
+            "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches), "NS": Double(shapeCount),
             "NA": Double(articulationCount), "NAP": Double(max(articulationCount, 1)), "NL": Double(linkCount), "ND": Double(dofCount), "NDP": Double(max(dofCount, 1)),
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind, "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
@@ -587,8 +597,8 @@ public enum ColoredScenePacker {
             .contacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .rawContacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .schedule: contents(scheduleWords * 4, [UInt32]?.none),
-            // Row records, then the slot table.
-            .rows: contents(maxContacts * (rowSize + 2) * 16, [UInt32]?.none),
+            // Row records, then the slot table (three records per scheduled row).
+            .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
             .warmStart: contents((Capacity.warmStartHash * 10 + Capacity.anchorHash * 30) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),

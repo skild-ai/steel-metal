@@ -35,11 +35,17 @@ final class ColoredScenePackerTests: XCTestCase {
             guard let actual = packed.constants[key] else { differences.append("constant \(key) is missing"); continue }
             if Float(actual) != Float(expected) { differences.append("constant \(key) is \(actual), reference \(expected)") }
         }
-        for key in packed.constants.keys where constants[key] == nil { differences.append("constant \(key) is not in the reference") }
+        for key in packed.constants.keys where constants[key] == nil && !ColoredScenePacker.additions.constants.contains(key) {
+            differences.append("constant \(key) is not in the reference")
+        }
         let buffers = try XCTUnwrap(manifest["buffers"] as? [String: [String: Any]])
         for (name, entry) in buffers {
             guard let buffer = ColoredBuffer(rawValue: name), let contents = packed.buffers[buffer] else { differences.append("buffer \(name) is missing"); continue }
-            if contents.size != (entry["size"] as? NSNumber)?.intValue { differences.append("buffer \(name) has \(contents.size) bytes, reference \(entry["size"] ?? "?")") }
+            let referenceSize = (entry["size"] as? NSNumber)?.intValue ?? -1
+            let grown = ColoredScenePacker.additions.grownBuffers.contains(buffer)
+            if grown ? contents.size < referenceSize : contents.size != referenceSize {
+                differences.append("buffer \(name) has \(contents.size) bytes, reference \(referenceSize)")
+            }
             let expected = try (entry["file"] as? String).map { try Data(contentsOf: reference.appendingPathComponent($0)) } ?? Data(count: contents.size)
             let actual = contents.initial ?? Data(count: contents.size)
             if actual != expected {

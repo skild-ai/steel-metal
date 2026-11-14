@@ -4,10 +4,11 @@ import SteelColored
 
 // Runs scene folders on the colored backend and reports the simulation's GPU time per frame.
 //
-//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--poses FILE]
+//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--profile N] [--poses FILE]
 //
 // --pace HZ submits one frame per display interval, as a viewer does, instead of back to back.
 // --no-keep-warm lets the GPU clock down between paced frames, to measure what that costs.
+// --profile N then steps N more frames one dispatch at a time and prints each stage's share.
 // --poses FILE writes the final body poses (8 floats per body) of the last scene.
 
 func fail(_ message: String) -> Never {
@@ -16,7 +17,7 @@ func fail(_ message: String) -> Never {
 }
 
 var folders: [String] = [], frames = 240, warmup = 120
-var pace: Double?, posesPath: String?, keepWarm = true
+var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
     let argument = arguments.removeFirst()
@@ -36,6 +37,9 @@ while !arguments.isEmpty {
         pace = rate
     case "--poses": posesPath = value()
     case "--no-keep-warm": keepWarm = false
+    case "--profile":
+        guard let count = Int(value()) else { fail("--profile needs a whole number") }
+        profiled = count
     default:
         if argument.hasPrefix("--") { fail("unknown option \(argument)") }
         folders.append(argument)
@@ -64,6 +68,15 @@ for folder in folders {
         let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
         print(String(format: "%@ %6.2f ms  (worst %6.2f)  %4d bodies  %5d contacts  %2d colors  %@", name, times[times.count / 2], times[times.count - 1],
                      scene.bodyCount, statistics.contacts, statistics.colors, finite ? "" : "NOT FINITE"))
+        if profiled > 0 {
+            var seconds: [ColoredStage: Double] = [:]
+            for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }
+            let total = seconds.values.reduce(0, +)
+            for stage in ColoredStage.allCases {
+                let time = seconds[stage] ?? 0
+                print(String(format: "    %6.3f ms  %5.1f%%  %@", time * 1000 / Double(profiled), 100 * time / total, stage.rawValue))
+            }
+        }
         if let posesPath, folder == folders.last {
             try Data(bytes: solver.poses.contents(), count: scene.bodyCount * 32).write(to: URL(fileURLWithPath: posesPath))
         }

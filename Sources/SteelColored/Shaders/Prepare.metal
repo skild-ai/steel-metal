@@ -53,7 +53,13 @@ struct Prepare {
     threadgroup uint& unit_total;
     threadgroup uint& walk_total;
     threadgroup uint& contact_total;
-    threadgroup uint2& overflow_range;
+    threadgroup atomic_uint& shared_count;      // bodies with several rows in some batch
+    threadgroup uint& exact_colors;             // colors before the batches, this substep
+    // While the rows of shared bodies are rebuilt: the two bodies of the row being built, and how
+    // many rows of its color each of them carries (1 for a body that is not shared).
+    int2 sides = int2(-2);
+    float2 multiplicity = float2(1.0f);
+    bool rebuilding = false;
 
     Bodies bodies() const { return Bodies{scene_f}; }
     device float* art() const { return links.art; }
@@ -66,13 +72,30 @@ struct Prepare {
         return shared_word;
     }
 
-    // Greedy first-fit edge coloring: the lowest color neither body uses, which both then hold.
-    // World geometry (a negative body) never conflicts. NCOL means every color is taken.
-    uint first_free_color(int a, int b) {
-        for (uint w = 0; w < NCOLW; w++) {
+    // Colors and batches.
+    //
+    // Two rows that touch the same body cannot be solved in the same color, so a sweep is as long
+    // as the most rows any body carries. Most bodies carry a few; a carton full of cereal or a
+    // tray under a pile carries hundreds, and would stretch every sweep for everything else.
+    //
+    // So the palette has two parts. The exact colors, as many as ordinary bodies need, hold rows
+    // that conflict with nothing in their color: plain Gauss-Seidel. Rows that find no exact color
+    // free, the surplus of the outlier bodies, are dealt over NBATCH batches that follow. In a
+    // batch a body may carry several rows: each solves against its own share of the body (with m
+    // rows of the body in the batch the row sees the body's response m times larger, as if the
+    // body were split into m parts), and the body takes the mean of its parts' velocity changes
+    // when the batch ends (Solve.metal). A body with one row in a batch is solved exactly there.
+    uint rows_in_batch(int body, uint color) const { return load(&schedule[S_SHCNT + uint(body) * NBATCH + (color - exact_colors)]); }
+
+    // Greedy first fit over the first `palette` colors: the lowest one neither body holds, which
+    // both then hold. World geometry (a negative body) never conflicts. NCOL when the two hold
+    // every one of them between them: the row goes to a batch.
+    uint first_free_color(int a, int b, uint palette) {
+        for (uint w = 0; w * 32u < palette; w++) {
             uint used = 0u;
             if (a >= 0) { used |= body_colors[uint(a) * NCOLW + w]; }
             if (b >= 0) { used |= body_colors[uint(b) * NCOLW + w]; }
+            if (palette < w * 32u + 32u) { used |= 0xffffffffu << (palette - w * 32u); }
             if (used != 0xffffffffu) {
                 const uint k = ctz(~used);
                 if (a >= 0) { body_colors[uint(a) * NCOLW + w] |= 1u << k; }
@@ -82,15 +105,81 @@ struct Prepare {
         }
         return NCOL;
     }
+
+    // How many exact colors this substep uses. Batches trade exactness for a shorter sweep, so
+    // only outliers go there: the palette is the smallest that all but one body in fifty (at
+    // least one body) fit, and it is used only when it and the batches together are shorter than
+    // the palette every body would fit. Otherwise every row gets an exact color.
+    void choose_palette(uint worker, uint units, uint row_total) {
+        for (uint body = worker; body < NB; body += PWG) { store(&schedule[S_BROWS + body], 0u); }
+        for (uint i = worker; i < NB * NBATCH; i += PWG) { store(&schedule[S_SHCNT + i], 0u); }
+        for (uint i = worker; i <= NCOL; i += PWG) { atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed); }
+        if (worker == 0u) { atomic_store_explicit(&shared_count, 0u, memory_order_relaxed); }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint unit = worker; unit < units; unit += PWG) {
+            const uint pair = unit_pair(unit), n = unit_size(unit);
+            if ((pair & 0xffffu) != 0u) { fetch_add(&schedule[S_BROWS + (pair & 0xffffu) - 1u], n); }
+            if ((pair >> 16) != 0u) { fetch_add(&schedule[S_BROWS + (pair >> 16) - 1u], n); }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        // Bodies by the rows they carry; the last bucket holds every body with NCOL or more.
+        for (uint body = worker; body < NB; body += PWG) {
+            const uint n = load(&schedule[S_BROWS + body]);
+            if (n == 0u) { continue; }
+            atomic_fetch_add_explicit(&color_count[min(n, uint(NCOL))], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (worker == 0u) {
+            const uint limit = NCOL - NBATCH;
+            uint largest = 0u;
+            for (uint n = 1u; n <= NCOL; n++) { if (atomic_load_explicit(&color_count[n], memory_order_relaxed) != 0u) { largest = n; } }
+            uint carrying = 0u;
+            for (uint n = 1u; n <= NCOL; n++) { carrying += atomic_load_explicit(&color_count[n], memory_order_relaxed); }
+            const uint outliers = max(carrying / 50u, 1u);
+            // Walking down from the top bucket, bodies_over is the number of bodies carrying more
+            // rows than k.
+            uint palette = min(largest, limit), bodies_over = 0u;
+            for (uint k = NCOL; k >= 1u; k--) {
+                if (bodies_over > outliers) { break; }
+                if (k <= limit && k + NBATCH < largest) { palette = k; }
+                bodies_over += atomic_load_explicit(&color_count[k], memory_order_relaxed);
+            }
+            exact_colors = max(palette, 1u);
+            store(&schedule[S_META + 7u], exact_colors);
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // A row that found no exact color takes the batch its index picks, which deals a body's
+    // surplus evenly and keeps the points of one body pair in different batches; both bodies
+    // count it there.
+    uint take_batch(uint row, int a, int b) {
+        const uint batch = row % NBATCH;
+        if (a >= 0) { fetch_add(&schedule[S_SHCNT + uint(a) * NBATCH + batch], 1u); }
+        if (b >= 0) { fetch_add(&schedule[S_SHCNT + uint(b) * NBATCH + batch], 1u); }
+        return exact_colors + batch;
+    }
+
+    // Lists the bodies that carry more than one row in some batch: the solve gives them
+    // accumulators. The order of the list does not matter.
+    void list_shared_bodies(uint worker) {
+        for (uint body = worker; body < NB; body += PWG) {
+            bool shared = false;
+            for (uint batch = 0; batch < NBATCH; batch++) { shared = shared || load(&schedule[S_SHCNT + body * NBATCH + batch]) > 1u; }
+            if (shared) { store(&schedule[S_SHLIST + atomic_fetch_add_explicit(&shared_count, 1u, memory_order_relaxed)], body); }
+        }
+    }
+
     // Color unit_key[0 ..< n] in order, on one worker: the walk keeps a unit's points and a body's
     // units together, so its dependency chains are long and parallel rounds would cost more
     // barriers than they save.
     void color_in_order(uint worker, uint n) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker == 0u) {
+            const uint palette = exact_colors;
             for (uint i = 0; i < n; i++) {
                 const uint key = unit_key[i];
-                if (key != 0xffffffffu) { unit_color[i] = first_free_color(int(key & 0xffffu) - 1, int(key >> 16) - 1); }
+                if (key != 0xffffffffu) { unit_color[i] = first_free_color(int(key & 0xffffu) - 1, int(key >> 16) - 1, palette); }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -113,20 +202,37 @@ struct Prepare {
 
     // Twist change of a body for a wrench at its centre of mass. Links use the tree response with
     // Steel's split term.
+    // How many rows of the current row's color a body carries (see "Shared bodies").
+    float share_of(int body) const { return body == sides.x ? multiplicity.x : (body == sides.y ? multiplicity.y : 1.0f); }
+    static Twist scaled(Twist twist, float scale) { return Twist{twist.linear * scale, twist.angular * scale}; }
+
+    // The twist a body takes from a wrench at its centre of mass, as the row being built sees it:
+    // a shared body responds with its share of the row's color.
     Twist respond(int body, float3 force, float3 torque) const {
         if (body < 0) { return Twist{float3(0), float3(0)}; }
         const Bodies table = bodies();
         if (table.kind(body) == body_free) {
             const float3x3 R = rotation_matrix(poses[P_BODY + uint(body) * 2u + 1u]);
-            return Twist{force * table.inverse_mass(body), R * (table.inverse_inertia(body) * (transpose(R) * torque))};
+            return scaled(Twist{force * table.inverse_mass(body), R * (table.inverse_inertia(body) * (transpose(R) * torque))}, share_of(body));
         }
-        return respond_link(links.block(uint(table.link(body))) + link_response, force, torque);
+        return scaled(respond_link(links.block(uint(table.link(body))) + link_response, force, torque), share_of(body));
     }
-    // As respond, with a link's exact (unsplit) tree response.
     Twist respond_unsplit(int body, float3 force, float3 torque) const {
         if (body < 0 || bodies().kind(body) != body_link) { return respond(body, force, torque); }
-        return respond_link(links.block(uint(bodies().link(body))) + link_response_unsplit, force, torque);
+        return scaled(respond_link(links.block(uint(bodies().link(body))) + link_response_unsplit, force, torque), share_of(body));
     }
+
+    // Sets the shares for the row at `row`, whose bodies are a and b. Only rows in batches have
+    // any: in an exact color every body carries one row.
+    void enter_row(uint row, int a, int b) {
+        const uint color = min(load(&schedule[S_PCOL + row]), NCOL - 1u);
+        sides = int2(a, b);
+        multiplicity = float2(1.0f);
+        if (color < exact_colors) { return; }
+        if (a >= 0) { multiplicity.x = float(max(rows_in_batch(a, color), 1u)); }
+        if (b >= 0) { multiplicity.y = float(max(rows_in_batch(b, color), 1u)); }
+    }
+
     Twist respond_link(uint matrix, float3 force, float3 torque) const {
         const float x[6] = {force.x, force.y, force.z, torque.x, torque.y, torque.z};
         float o[6] = {};
@@ -496,6 +602,7 @@ struct Prepare {
             const float3 location = k == 1u ? loc1 : loc0;
             const float3 nn = rows[o].xyz, t1 = rows[o + 1u].xyz, t2 = rows[o + 2u].xyz;
             const float3 fra = location - ca, frb = location - cb;
+            if (rebuilding) { enter_row(i, a, b); }
             // Tangent rows at the anchor.
             Twist Ma[2], Mb[2];
             const float3 directions[2] = {t1, t2};
@@ -564,50 +671,6 @@ struct Prepare {
     }
     uint warm_word(uint o) const { return atomic_load_explicit(&warm[o], memory_order_relaxed); }
     float3 warm_vector(uint o) const { return float3(as_type<float>(warm_word(o)), as_type<float>(warm_word(o + 1u)), as_type<float>(warm_word(o + 2u))); }
-
-    // Colors are solved in parallel, so the order inside one does not matter. The overflow color
-    // (past the palette) is solved serially in slot order, so its rows are sorted by contact index.
-    void sort_overflow_color(uint worker, uint contact_count, uint row_total) {
-        if (worker == 0u) {
-            const uint start = min(load(&schedule[S_CSTART + NCOL]), uint(MAXC));
-            overflow_range = uint2(start, min(load(&schedule[S_CSTART + NCOL + 1u]), uint(MAXC)) - start);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint start = overflow_range.x, m = overflow_range.y;
-        if (m < 2u) { return; }
-        if (m > MAXU) {
-            // Larger than the threadgroup's list: a serial walk in contact order.
-            if (worker == 0u) {
-                uint k = 0u;
-                for (uint c = 0; c < contact_count; c++) {
-                    const uint row = load(&schedule[S_ROWOF + c]);
-                    if (row < row_total && load(&schedule[S_PCOL + row]) == NCOL && k < m) { store(&schedule[S_PORD + start + k], row); k++; }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            return;
-        }
-        uint padded = 2u;
-        for (uint t = 0; t < 12u && padded < m; t++) { padded <<= 1; }
-        for (uint i = worker; i < padded; i += PWG) {
-            uint v = 0xffffffffu;
-            if (i < m) { const uint row = load(&schedule[S_PORD + start + i]); v = (load(&schedule[S_RCON + row]) << 13) | row; }
-            unit_key[i] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 2u; k <= padded; k <<= 1) {
-            for (uint j = k >> 1; j > 0u; j >>= 1) {
-                for (uint t = worker; t < padded / 2u; t += PWG) {
-                    const uint i = 2u * j * (t / j) + t % j, l = i + j;
-                    const uint a = unit_key[i], b = unit_key[l];
-                    if ((a > b) == ((i & k) == 0u)) { unit_key[i] = b; unit_key[l] = a; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        for (uint i = worker; i < m; i += PWG) { store(&schedule[S_PORD + start + i], unit_key[i] & 0x1fffu); }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     // Steel's contact regularization: loaded rows (phi <= 0) are softened by 1 / (1 + g);
     // speculative rows stay rigid.
@@ -1138,6 +1201,7 @@ struct Prepare {
     // starts (S_CSTART).
     void color_rows(uint worker, uint contact_count, uint units, uint row_total) {
         for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0xffffffffu); }
+        choose_palette(worker, units, row_total);
         for (uint i = worker; i < NBP * NCOLW; i += PWG) { body_colors[i] = 0u; }
         for (uint i = worker; i < NCOL + 2u; i += PWG) { atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed); }
         // In contact order, S_UTP packs (last color + 1, contact) to recover each unit's last row.
@@ -1172,7 +1236,8 @@ struct Prepare {
                     if (unit_key[i] == 0xffffffffu) { continue; }
                     const uint c = load(&schedule[S_WALK + base + i]);
                     const uint row = load(&schedule[S_ROWOF + c]);
-                    const uint color = unit_color[i];
+                    uint color = unit_color[i];
+                    if (color == NCOL) { color = take_batch(row, int(unit_key[i] & 0xffffu) - 1, int(unit_key[i] >> 16) - 1); }
                     store(&schedule[S_PCOL + row], color);
                     atomic_fetch_add_explicit(&color_count[color], 1u, memory_order_relaxed);
                     atomic_fetch_max_explicit(&schedule[S_UTP + load(&schedule[S_RUNIT + row])], ((color + 1u) << 16) | c, memory_order_relaxed);
@@ -1196,7 +1261,8 @@ struct Prepare {
                     if (row >= row_total || row_count(row) != 7u - pass) { continue; }
                     const uint unit = load(&schedule[S_RUNIT + row]);
                     const uint key = unit_pair(unit);
-                    const uint color = first_free_color(int(key & 0xffffu) - 1, int(key >> 16) - 1);
+                    uint color = first_free_color(int(key & 0xffffu) - 1, int(key >> 16) - 1, exact_colors);
+                    if (color == NCOL) { color = take_batch(row, int(key & 0xffffu) - 1, int(key >> 16) - 1); }
                     store(&schedule[S_PCOL + row], color);
                     atomic_fetch_add_explicit(&color_count[color], 1u, memory_order_relaxed);
                     if (color + 1u >= load(&schedule[S_UTC + unit])) { store(&schedule[S_UTC + unit], color + 1u); store(&schedule[S_UTP + unit], row); }
@@ -1220,11 +1286,45 @@ struct Prepare {
             if (slot < MAXC) { store(&schedule[S_PORD + slot], row); }
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        sort_overflow_color(worker, contact_count, row_total);
     }
 
     // Dense rows live in `art` at A_DENSE, DPS floats each: a header of DHDR floats, then three
     // rows of the Jacobian over the articulation's dofs and three of the response H^-1 J^T.
+    // The rows in batches are built a second time, now that the batches' row counts, and so the
+    // shares, are known. Scenes without batches skip this.
+    void rebuild_shared_rows(uint worker, uint units, uint row_total) {
+        list_shared_bodies(worker);
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint shared = atomic_load_explicit(&shared_count, memory_order_relaxed);
+        if (worker == 0u) { store(&schedule[S_META + 6u], shared); }
+        if (shared == 0u) { return; }
+        rebuilding = true;
+        // Every row of a unit with a row in a batch: the unit's patch and torsion rows are built
+        // from all of its rows, and expect them as the row builder leaves them.
+        for (uint row = worker; row < row_total; row += PWG) {
+            const uint unit = load(&schedule[S_RUNIT + row]);
+            if (load(&schedule[S_UTC + unit]) <= exact_colors) { continue; }
+            const uint pair = unit_pair(unit);
+            enter_row(row, int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
+            build_row(row, unit);
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint unit = worker; unit < units; unit += PWG) {
+            // A unit with a row in a batch: the torsion row is solved with the unit's last row, and
+            // anchors set their own shares.
+            const uint last = load(&schedule[S_UTP + unit]);
+            if (last >= row_total || load(&schedule[S_UTC + unit]) <= exact_colors) { continue; }
+            const uint pair = unit_pair(unit);
+            const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
+            if (TORS == 1u) { enter_row(last, a, b); build_torsion(unit); }
+            if (PATCH == 1u) { build_patch(unit); }
+        }
+        rebuilding = false;
+        sides = int2(-2);
+        multiplicity = float2(1.0f);
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     uint loop_row_count() const {
         uint rows_needed = 0u;
         for (uint k = 0; k < NLOOP; k++) { rows_needed += scene_f[SF_LOOP + k * 5u].w > 0.5f ? 2u : 1u; }
@@ -1389,6 +1489,7 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         color_rows(worker, contact_count, units, row_total);
+        rebuild_shared_rows(worker, units, row_total);
 
         // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics),
         // so the dense sweep order repeats from run to run.
@@ -1431,10 +1532,11 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     threadgroup uint unit_total;
     threadgroup uint walk_total;
     threadgroup uint contact_total;
-    threadgroup uint2 overflow_range;
+    threadgroup atomic_uint shared_count;
+    threadgroup uint exact_colors;
     Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm,
                   Articulations{scene_f, scene_u, art, params}, params,
                   unit_key, unit_color, body_colors, scan_values, color_count, group_sums, link_touched, joint_sharing,
-                  shared_word, islands_changed, unit_total, walk_total, contact_total, overflow_range};
+                  shared_word, islands_changed, unit_total, walk_total, contact_total, shared_count, exact_colors};
     stage.run(thread_index);
 }

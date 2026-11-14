@@ -217,16 +217,7 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches {
-                encoder.setComputePipelineState(dispatch.pipeline)
-                for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-                encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
-                if let groups = dispatch.groups {
-                    encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: dispatch.threads)
-                } else {
-                    encoder.dispatchThreadgroups(indirectBuffer: buffers[.indirectArguments]!, indirectBufferOffset: 0, threadsPerThreadgroup: dispatch.threads)
-                }
-            }
+            for dispatch in dispatches { encode(dispatch, parameterSlot: slot, into: encoder) }
             encoder.popDebugGroup()
         }
         encoder.endEncoding()
@@ -243,6 +234,45 @@ public final class ColoredSolver {
         frame += 1
         phase += 1 / scene.framesPerSecond
         return commands
+    }
+
+    /// Steps one frame with every dispatch in its own command buffer and returns the GPU seconds
+    /// of each stage, summed over the substeps. The extra submissions inflate the times; use them
+    /// to rank the stages, not as the frame's cost.
+    public func stepProfiled() throws -> [ColoredStage: Double] {
+        waitUntilIdle()
+        var seconds: [ColoredStage: Double] = [:]
+        let block = frame % (Self.framesInFlight + 1)
+        for substep in 0..<substeps {
+            let slot = block * ColoredScenePacker.Capacity.substeps + substep
+            writeParameters(slot: slot, substep: substep)
+            substepCount += 1
+            for dispatch in dispatches {
+                guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
+                    throw ColoredSolverError.device("no command buffer")
+                }
+                encode(dispatch, parameterSlot: slot, into: encoder)
+                encoder.endEncoding()
+                commands.commit()
+                commands.waitUntilCompleted()
+                if let error = commands.error { throw error }
+                seconds[dispatch.stage, default: 0] += commands.gpuEndTime - commands.gpuStartTime
+            }
+        }
+        frame += 1
+        phase += 1 / scene.framesPerSecond
+        return seconds
+    }
+
+    private func encode(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+        encoder.setComputePipelineState(dispatch.pipeline)
+        for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+        encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+        if let groups = dispatch.groups {
+            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: dispatch.threads)
+        } else {
+            encoder.dispatchThreadgroups(indirectBuffer: buffers[.indirectArguments]!, indirectBufferOffset: 0, threadsPerThreadgroup: dispatch.threads)
+        }
     }
 
     /// Waits for every committed frame to finish.
