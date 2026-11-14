@@ -258,10 +258,14 @@ struct NewtonSceneConverter {
         shape.gap = s.resolvedGap
         shape.collisionGroup = s.resolvedGroup
         shape.world = s.body < 0 && s.resolvedWorld >= 0 ? s.resolvedWorld : nil
+        // Newton marks the shapes it draws (VISIBLE). Exports without the flag leave a body's shapes
+        // hidden under its visuals, as steel-webgpu's viewer does; an explicit flag always wins.
         let styles = scene.rendering.document.shapeStyles
+        let hasVisuals = s.body >= 0 && scene.rendering.document.visuals.contains { $0.body == s.body }
+        shape.visible = !hasVisuals
         if styles.indices.contains(i) {
             shape.color = styles[i].color?.simd
-            shape.visible = styles[i].visible ?? true
+            shape.visible = styles[i].visible ?? !hasVisuals
         }
         return shape
     }

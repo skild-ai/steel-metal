@@ -6,8 +6,8 @@ import simd
 extension VisualScene {
     /// The visuals of a scene description compiled with `SceneCompiler`.
     ///
-    /// Drawn: the description's visuals (meshes and shapes, with their colors), and for every body
-    /// without visuals its visible collision shapes in their colors. A body with neither is drawn
+    /// Drawn: the description's visuals (meshes and shapes, with their colors), and every collision
+    /// shape marked visible, in its color. A body with neither is drawn
     /// as its inertia box. A static plane at z = 0 facing up becomes the renderer's ground plane;
     /// other planes are drawn as 2.4 m tiles (larger ones would dominate the camera framing).
     /// Visuals are moved into the solver's (principal-axis) body frames, so the renderer gets
@@ -46,7 +46,10 @@ extension VisualScene {
                 showsGround = true
                 continue
             }
-            guard shape.visible, shape.body == nil || !bodiesWithVisuals.contains(shape.body) else { continue }
+            // Importers decide visibility: a shape marked visible is drawn even when its body has
+            // visuals (box_turn's box carries thin label plates as visuals and is itself a visible
+            // collision box; skipping it left only the plates, so the box looked see-through).
+            guard shape.visible else { continue }
             guard let (attachment, transform) = place(shape.body, shape.pose) else { continue }
             var frame = transform
             if shape.geometry == .plane {

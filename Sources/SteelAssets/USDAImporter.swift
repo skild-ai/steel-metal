@@ -126,6 +126,7 @@ struct USDABuilder {
                 report.ignore(prim.path, schema, "API schema not read")
             }
         }
+        scene.hideShapesUnderVisuals()
         return ImportedAsset(scene: scene, report: report)
     }
 
