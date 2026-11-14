@@ -7,8 +7,9 @@
 // the candidates and, each substep, hands them to prepare with their gaps as they are now:
 //
 // - after a detection: store every candidate with its two witness points, each in its body's frame;
-// - every substep: move the witnesses with the bodies, take the gap along the detection's normal,
-//   and write the candidates the reduction kept to `contacts`, in order, as the contact list.
+// - every substep (contact_update): move the witnesses with the bodies, take the gap along the
+//   detection's normal, and write the candidates the reduction kept to `contacts`, in order, as
+//   the contact list.
 //
 // The list is therefore the same contacts in the same places in every substep until the next
 // detection, and only their points and gaps change. Prepare builds a working row for a contact
@@ -22,7 +23,9 @@
 // (Prepare.metal, "Colors and batches"): a contact keeps its color whichever substeps it is in.
 //
 // A candidate is eight records: the five of a contact, the shapes' friction pair with the gap the
-// shapes allow in z and the contact's color in w, and the witness on body a and on body b.
+// shapes allow in z and the contact's color in w, the witness on body a with the candidate's place
+// in the contact list in w, and the witness on body b. The header record holds the candidates
+// found, the contacts the narrow phase emitted, and the length of the contact list.
 
 constant uint refresh_threads = 1024u;
 constant uint candidate_records = 8u;
@@ -134,7 +137,6 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint waiting;                     // contacts a coloring round left uncolored
     threadgroup uint palette;
     threadgroup uint group_sums[32];
-    threadgroup uint candidate_count;
     threadgroup uint detected;
 
     // counters[3] says whether detection ran this substep; the solve sets it again for the next.
@@ -246,42 +248,58 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
             if (left == 0u) { break; }
         }
         threadgroup_barrier(mem_flags::mem_device);
+        // Where each kept candidate goes in the contact list, for every substep until the next
+        // detection: its rank among the kept ones, in the w of its witness on a.
+        const uint per_thread = (found + refresh_threads - 1u) / refresh_threads;
+        const uint first = min(worker * per_thread, found), end = min(first + per_thread, found);
+        uint kept = 0u;
+        for (uint c = first; c < end; c++) { if (candidates[1u + c * candidate_records + 5u].z != never) { kept++; } }
+        const uint inclusive = simd_prefix_inclusive_sum(kept);
+        if (worker % 32u == 31u) { group_sums[worker / 32u] = inclusive; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (worker < 32u) { group_sums[worker] = simd_prefix_exclusive_sum(group_sums[worker]); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint slot = inclusive - kept + group_sums[worker / 32u];
+        if (worker == refresh_threads - 1u) { candidates[0].z = float(slot + kept); }
+        for (uint c = first; c < end; c++) {
+            const uint o = 1u + c * candidate_records;
+            if (candidates[o + 5u].z == never) { continue; }
+            candidates[o + 6u].w = float(slot);
+            slot++;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
     }
-    if (worker == 0u) { candidate_count = uint(candidates[0].x); }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint count = candidate_count;
-    const uint per_thread = (count + refresh_threads - 1u) / refresh_threads;
-    const uint first = min(worker * per_thread, count), end = min(first + per_thread, count);
-
-    // Refresh this thread's candidates in place and count the ones the reduction kept.
-    uint kept = 0u;
-    for (uint c = first; c < end; c++) {
-        const uint o = 1u + c * candidate_records;
-        const float4 ids = candidates[o + 2u];
-        const float3 normal = candidates[o + 1u].xyz;
-        const float3 on_a = to_world(poses, int(ids.x), candidates[o + 6u].xyz);
-        const float3 on_b = to_world(poses, int(ids.y), candidates[o + 7u].xyz);
-        const float gap = dot(normal, on_b - on_a);
-        candidates[o] = float4(0.5f * (on_a + on_b), gap);
-        if (candidates[o + 5u].z != never) { kept++; }
-    }
-    // Exclusive prefix sum of the counts over the threadgroup.
-    const uint inclusive = simd_prefix_inclusive_sum(kept);
-    if (worker % 32u == 31u) { group_sums[worker / 32u] = inclusive; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (worker < 32u) { group_sums[worker] = simd_prefix_exclusive_sum(group_sums[worker]); }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint slot = inclusive - kept + group_sums[worker / 32u];
-    if (worker == refresh_threads - 1u) {
-        store(&counters[1], slot + kept);
+    // Every substep: the length of the contact list, which the solve cleared, and whether the list
+    // is a new one.
+    if (worker == 0u) {
+        store(&counters[1], uint(candidates[0].z));
         store(&schedule[S_META + 4u], detected);
     }
+}
 
-    for (uint c = first; c < end; c++) {
+constant uint update_threads = 256u;
+
+// Every substep, over as many threadgroups as the host chose (each thread takes every
+// stride-th candidate): move a kept candidate's witnesses with its bodies, take the gap along the
+// detection's normal, and write it to its place in the contact list.
+kernel void contact_update(const device float4* poses [[buffer(2)]],
+                           device float4* contacts [[buffer(6)]],
+                           const device float4* candidates [[buffer(12)]],
+                           constant uint& groups [[buffer(16)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint worker [[thread_index_in_threadgroup]]) {
+    const uint found = uint(candidates[0].x), stride = groups * update_threads;
+    for (uint c = group.x * update_threads + worker; c < found; c += stride) {
         const uint o = 1u + c * candidate_records;
-        if (candidates[o + 5u].z == never) { continue; }
-        for (uint q = 0; q < 5u; q++) { contacts[slot * 5u + q] = candidates[o + q]; }
-        contacts[MAXC * 5u + slot] = candidates[o + 5u];
-        slot++;
+        const float4 margin = candidates[o + 5u];
+        if (margin.z == never) { continue; }
+        const float4 ids = candidates[o + 2u], on_a_local = candidates[o + 6u];
+        const float3 normal = candidates[o + 1u].xyz;
+        const float3 on_a = to_world(poses, int(ids.x), on_a_local.xyz);
+        const float3 on_b = to_world(poses, int(ids.y), candidates[o + 7u].xyz);
+        const uint slot = uint(on_a_local.w);
+        contacts[slot * 5u] = float4(0.5f * (on_a + on_b), dot(normal, on_b - on_a));
+        for (uint q = 1u; q < 5u; q++) { contacts[slot * 5u + q] = candidates[o + q]; }
+        contacts[MAXC * 5u + slot] = margin;
     }
 }

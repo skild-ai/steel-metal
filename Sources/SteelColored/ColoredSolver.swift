@@ -91,7 +91,7 @@ public final class ColoredSolver {
         let stage: ColoredStage
         let pipeline: MTLComputePipelineState
         let bindings: [(index: Int, buffer: MTLBuffer)]
-        /// Threadgroup counts, or nil for the narrow phase, whose count the host picks per frame.
+        /// Threadgroup counts, or nil where the host picks the count per frame.
         let groups: MTLSize?
         let threads: MTLSize
     }
@@ -114,6 +114,8 @@ public final class ColoredSolver {
     /// The exact colors whose rows get a dispatch of their own in a sweep, and the threadgroups of
     /// each, for the frame being encoded. Any choice solves every row.
     private var colorDispatches = (colors: 16, groups: 8, unitGroups: 8)
+    /// Threadgroups of the per-substep contact update in the frame being encoded.
+    private var updateGroups = 16
     private let parameters: MTLBuffer
     private let parameterStride = MemoryLayout<StepParameters>.stride
     /// Frames whose parameter blocks may be in use by the GPU at once.
@@ -189,6 +191,7 @@ public final class ColoredSolver {
             (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
             (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(1024)),
+            (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(256)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
             (.solve, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
@@ -218,6 +221,7 @@ public final class ColoredSolver {
             if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
             if stage == .gridCount || stage == .gridOffsets || stage == .gridFill { bindings.append((index: 5, buffer: grid)) }
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
+            if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
             if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
             if stage == .prepare || stage == .contactReduce { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
@@ -379,6 +383,7 @@ public final class ColoredSolver {
     /// that has finished. Every size does all the work; a good one does it fastest.
     ///
     /// - The narrow phase: a threadgroup per pair of the last detection, with a quarter to spare.
+    /// - The contact update: two threads per contact of the last substep.
     /// - A sequenced solve: a dispatch for each color the last substep used and four more, each
     ///   with twice the threadgroups that an even share of that substep's contacts would fill, and
     ///   a thread per contact for the unit loads.
@@ -388,6 +393,7 @@ public final class ColoredSolver {
         let wanted = lastPairs == 0 ? 1024 : lastPairs + lastPairs / 4 + 32
         narrowGroups = min(max(wanted, 64), scene.capacity.pairs)
         let contacts = Int(words[5]), colors = Int(words[6])
+        if contacts > 0 { updateGroups = min(max(2 * contacts / 256, 1), 256) }
         if colors > 0 {
             colorDispatches = (min(colors + 4, sweepSchedule.colors), min(max(2 * contacts / colors / 256, 1), 64), min(max(contacts / 256, 1), 32))
         }
@@ -448,7 +454,15 @@ public final class ColoredSolver {
         encoder.setComputePipelineState(dispatch.pipeline)
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
-        encoder.dispatchThreadgroups(dispatch.groups ?? MTLSize(width: narrowGroups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+        var groups = dispatch.groups
+        if dispatch.stage == .narrowPhase { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
+        if dispatch.stage == .contactUpdate {
+            // The kernel strides over the candidates by the threads it is dispatched with.
+            var count = UInt32(updateGroups)
+            encoder.setBytes(&count, length: 4, index: 16)
+            groups = MTLSize(width: updateGroups, height: 1, depth: 1)
+        }
+        encoder.dispatchThreadgroups(groups!, threadsPerThreadgroup: dispatch.threads)
     }
 
     /// Waits for every committed frame to finish.
