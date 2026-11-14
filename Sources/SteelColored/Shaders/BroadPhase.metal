@@ -1,4 +1,4 @@
-// Stage 2: candidate shape pairs. Every ordered pair (i < j) is one thread; a pair survives when
+// The broad phase: candidate shape pairs. Every ordered pair (i < j) is one thread; a pair survives when
 // the shapes belong to different bodies, at least one of them can move, the scene does not filter
 // the pair, and the boxes overlap. counters[0] counts the pairs found, including those beyond
 // the buffer's capacity MAXP, which the host reads to report an overflow.

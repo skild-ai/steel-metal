@@ -1,5 +1,6 @@
-// Stage 4: contacts of every candidate pair. One threadgroup of 32 threads (one SIMD group) per
-// pair: the lanes share the scans over faces, edges and vertices, and lane 0 writes the contacts.
+// The narrow phase: the contacts of every candidate pair. A threadgroup of 32 threads (one SIMD
+// group) works on one pair at a time: the lanes share the scans over faces, edges and vertices, and
+// lane 0 writes the contacts. A contact kept here is a candidate for the frame (ContactRefresh.metal).
 // The routines follow Newton's collision pipeline, so contacts match Newton's.
 //
 // Hulls live in the static tables: a hull record in scene_u is (first vertex, vertex count, first

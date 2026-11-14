@@ -32,7 +32,7 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 
 | Option | Meaning |
 | --- | --- |
-| `--backend <b>` | `cpu` or `metal` (as in `steel-demo`); default `metal` |
+| `--backend <b>` | `cpu`, `metal`, or `colored`; default `metal`. `colored` is the latency backend (Documentation/Colored.md) and runs scene folders only: `steel-viewer scene <folder> --backend colored`. It packs the folder itself, so the limits of the model-based solvers do not apply there |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
 | `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `SteelSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |

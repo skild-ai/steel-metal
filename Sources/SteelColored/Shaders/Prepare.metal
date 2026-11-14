@@ -1,7 +1,7 @@
-// Stage 6: everything the solve needs, built from the sorted contacts in one threadgroup.
+// Prepare: everything the solve needs, built from the sorted contacts in one threadgroup.
 //
 // In order: articulation kinematics and factorization, sleep islands, body-pair contact reduction,
-// contact units (runs of contacts of one body pair) and their greedy colors, then one row record
+// contact units (runs of contacts of one body pair), then one row record
 // per contact with its normal, tangents, effective masses, bias and warm-start impulse, friction
 // patches and anchors, and the dense rows of joints and same-articulation contacts.
 
@@ -43,7 +43,7 @@ struct Prepare {
     // Shared by the threadgroup.
     threadgroup uint* unit_key;                 // per walk slot: the two bodies, or all ones to skip
     threadgroup uint* scan_values;              // one per worker
-    threadgroup atomic_uint* color_count;       // per color, then the tail and one spare
+    threadgroup atomic_uint* color_count;       // per color: rows, then the running fill position
     threadgroup uint* group_sums;               // prefix-sum scratch, one per SIMD group
     threadgroup atomic_uint* link_touched;      // per body: a contact reaches this link
     threadgroup atomic_uint* joint_sharing;     // per link: contact-bearing links below its joint

@@ -23,6 +23,8 @@ swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTe
 swift run -c release --package-path Viewer steel-viewer mjcf Tests/SteelAssetsTests/Fixtures/hopper.xml
 swift run -c release --package-path Viewer arm-push-box     # a URDF arm scripted by joint name
 swift run -c release --package-path Viewer steel-viewer scene Conformance/golden/floating_base
+swift run -c release --package-path Viewer steel-viewer scene <scene folder> --backend colored   # the latency backend
+swift run -c release steel-colored <scene folder> --pace 60                                      # its timing, paced like a viewer
 swift run -c release --package-path Viewer steel-viewer demo armsweep --worlds 16 --backend metal
 swift run -c release --package-path Viewer steel-viewer demo pyramid --headless --frames 90 --output pyramid.png
 ```

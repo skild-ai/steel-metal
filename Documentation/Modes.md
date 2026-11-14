@@ -8,7 +8,7 @@ the batch-throughput path, for large batches of small worlds. The contact respon
 | Newton | steel-metal |
 | --- | --- |
 | `solve_mode="serial"` (default) | the only solve mode of `SteelMetalSolver` and `SteelCPUSolver` |
-| `solve_mode="colored"` | not offered: a scene that asks for it fails to compile with `SceneCompileError.unsupported` at `solver.solve_mode` |
+| `solve_mode="colored"` | the `SteelColored` backend, for scene folders (Documentation/Colored.md); the scene compiler for the model-based solvers refuses it with `SceneCompileError.unsupported` at `solver.solve_mode` |
 | `articulated_contact_response`: `"immediate"` (default) or `"propagation"` | `SteelArticulatedContactResponse`: `.immediate`, `.propagation`, carried by `SteelSolverConfiguration` |
 
 ```swift
@@ -18,11 +18,12 @@ let oracle   = try SteelCPUSolver(model: model, configuration: .propagation)
 ```
 
 **The latency path** (Newton's `solve_mode="colored"`: contacts that share no responding body
-solved concurrently within one world, for one or a few worlds with many contacts) is the separate
-`SteelColored` backend, which is in progress and not selectable yet. steel-metal's earlier colored
-schedules (a colored schedule of dense rows and a colored propagation sweep) were removed; no
-solver, demo, viewer, C ABI or Python option selects colored, and nothing falls back to serial
-in its place.
+solved concurrently within one world, for one world with many contacts) is the separate
+`SteelColored` backend (Documentation/Colored.md). It runs scene folders, which it packs itself:
+`steel-viewer scene <folder> --backend colored` and `steel-colored <folder>`. It is not a mode of
+`SteelMetalSolver`: the model-based solvers, the demos, the C ABI and Python stay serial, a scene
+compiled for them that asks for colored is refused, and nothing falls back to serial in its
+place.
 
 References below are `file:line` at the commits of this change. Newton sources are `skild-ai/newton`
 commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):
@@ -38,7 +39,7 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
 | `articulated_contact_response` (`ss:387-401`), default `immediate` (`ss:2060`) | `SteelSolverConfiguration` (`SteelSolverConfiguration.swift:41`), `.newtonDefault`; `SteelMetalSolver.init(configuration:)` (`SteelMetalSolver.swift:324`), `SteelCPUSolver.init(configuration:)` | same |
-| `solve_mode`, default `serial` (`ss:2012`) | serial only; `solve_mode="colored"` and sim.js's `contact_response="propagation_colored"` are rejected by the scene compiler (`SolverOptionsMapping.swift`) | `colored` missing (the separate SteelColored backend, not yet available) |
+| `solve_mode`, default `serial` (`ss:2012`) | serial only; `solve_mode="colored"` and sim.js's `contact_response="propagation_colored"` are rejected by the scene compiler (`SolverOptionsMapping.swift`) | `colored` is the separate SteelColored backend for scene folders (Documentation/Colored.md) |
 | Deprecated spellings `matrix_free`, `split`, `propagation_colored` (`ss:311-384`) | not accepted | missing (not needed) |
 | `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:5025`) over `steel_gs_iterations` (`steel.metal:4959`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
 | `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve` (`steel_propagation.metal:292`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
@@ -51,7 +52,7 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | `propagation_same_articulation_rows=False` (default): same-articulation contacts stay dense (`k:5018-5023`) | same rule (`SteelPropagation.swift:45`, `steel_propagation.metal:107`) | same |
 | `propagation_same_articulation_rows=True` (exact cross response of two links) | not implemented, no option | missing |
 | `propagation_cached_response` / `_body_max` (cached `R`/`B` blocks instead of the tree walk; "equals the tree walk up to float reassociation") | not applicable: the response is formed once per step in generalized coordinates (see below), there is no per-iteration tree walk to cache | equivalent (performance option only) |
-| `propagation_color_order` (colored mode only) | no option | missing (no colored mode) |
+| `propagation_color_order` (colored mode only) | SteelColored colors in contact order; `longest_first` is refused by its packer | `longest_first` missing |
 | `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `SteelCapacity.maxRowsPerWorld` (default 64); overflow throws `SteelMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
 | Sleeping, contact torsion, compliance, non-`fixed_normal` friction modes with propagation (`ss:2927-2961`) | steel-metal has none of these Newton features in either response (sleeping exists for free bodies only and is orthogonal); friction patches, joint friction and free-rigid angular friction work with propagation (Documentation/Friction.md) | n/a |
 
