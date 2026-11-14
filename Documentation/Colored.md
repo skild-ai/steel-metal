@@ -10,7 +10,7 @@ swift run -c release steel-colored <folder>... [--pace 60] [--profile 20]
 ```
 
 `steel-colored` prints the simulation's GPU time per frame (median, 99th percentile, worst, frames
-over 5 ms) and anything dropped for want of capacity. `--pace HZ` submits one frame per display
+over 5 ms). `--pace HZ` submits one frame per display
 interval, as a viewer does; without it frames run back to back.
 
 ## What a frame is
@@ -89,10 +89,11 @@ block's spectrum, which prepare stores with the row.
   in threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory
   past that. The refresh, prepare and solve stages each run in one threadgroup, so their time grows
   with the scene: 480 dominoes take about 3 ms a frame and 1920 about 9 ms on an M5.
-- **Capacities.** Sized per scene (`ColoredPackedScene.capacity`). Broad-phase pairs: 256 per
-  shape, at least 16384. Detected contacts 8192 and contact body pairs 2048 up to 512 bodies,
-  doubling with the body count past that. 512 rows inside articulations. What exceeds a capacity is
-  dropped, and `ColoredStatistics.overflows`, the viewer's notices and `steel-colored` say so.
+- **Capacities.** Sized from the scene (`ColoredScenePacker.Capacities`): every pair of shapes for
+  the broad phase (exact up to 4 million pairs, 512 per shape past that), 32 detected contacts per
+  shape, 16 contact body pairs per body, 512 rows inside articulations. Nothing is dropped: a frame
+  that needs more than a capacity stops the process with the count and the capacity.
+  `steel-colored --profile N` prints each peak next to its capacity.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
   on the serial backends; asking for `--backend colored` there is an error that says so.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
