@@ -214,7 +214,7 @@ class Sim:
     Solver configuration (Newton's names, Documentation/Modes.md):
     ``solve_mode`` "serial" or "colored", ``contact_response`` "immediate" or
     "propagation" (colored requires propagation), ``preset`` "default" or
-    "newton" (``FPGSOptions.newtonSteel``). ``on_failure`` is what a step does
+    "newton" (``SteelOptions.newtonSteel``). ``on_failure`` is what a step does
     when a world fails (row capacity or non-finite state): "raise" (the step
     raises; stepping raises SimFailedError until the failed worlds are
     restored), "isolate" (flag them in ``failed`` and keep going) or "reset"

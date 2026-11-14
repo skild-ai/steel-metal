@@ -9,11 +9,11 @@ import SteelMetal
 /// articulated contact response, the options preset and gravity rebuild the solver from the current
 /// state (positions and velocities are kept; warm starts and other solver history are cleared).
 public struct SimulationSettings: Equatable, Sendable {
-    /// Which `FPGSOptions` the iteration counts are applied to.
+    /// Which `SteelOptions` the iteration counts are applied to.
     public enum Preset: String, CaseIterable, Sendable {
         /// The options the content was loaded with (the demo's or the scene's).
         case loaded
-        /// Newton `SolverSteel`'s defaults (`FPGSOptions.newtonSteel`).
+        /// Newton `SolverSteel`'s defaults (`SteelOptions.newtonSteel`).
         case newtonSteel
     }
 
@@ -22,7 +22,7 @@ public struct SimulationSettings: Equatable, Sendable {
     public var iterations: Int
     public var velocityIterations: Int
     public var backend: DemoBackend
-    public var articulatedContactResponse: FPGSArticulatedContactResponse
+    public var articulatedContactResponse: SteelArticulatedContactResponse
     public var preset: Preset
     /// Multiplies the model's gravity (0 turns it off).
     public var gravityScale: Float
@@ -55,15 +55,15 @@ public struct SimulationSettings: Equatable, Sendable {
     }
 
     /// The solver options: the preset's, with these iteration counts.
-    public func options(loaded: FPGSOptions) -> FPGSOptions {
-        var options = preset == .newtonSteel ? FPGSOptions.newtonSteel : loaded
+    public func options(loaded: SteelOptions) -> SteelOptions {
+        var options = preset == .newtonSteel ? SteelOptions.newtonSteel : loaded
         options.iterations = iterations
         options.velocityIterations = velocityIterations
         return options
     }
 
     /// The model with gravity scaled.
-    public func model(_ model: FPGSModel) -> FPGSModel {
+    public func model(_ model: SteelModel) -> SteelModel {
         guard gravityScale != 1 else { return model }
         var scaled = model
         scaled.gravity = model.gravity * gravityScale
@@ -94,13 +94,13 @@ public struct SimulationSettings: Equatable, Sendable {
     }
 
     /// Selects a solve mode, keeping Newton's rule: `colored` switches the response to propagation.
-    public mutating func select(solveMode: FPGSGPUSolveMode) {
+    public mutating func select(solveMode: SteelGPUSolveMode) {
         backend = .metal(solveMode)
         if solveMode == .colored { articulatedContactResponse = .propagation }
     }
 
     /// Selects a response, keeping Newton's rule: `immediate` switches a colored solve to serial.
-    public mutating func select(response: FPGSArticulatedContactResponse) {
+    public mutating func select(response: SteelArticulatedContactResponse) {
         articulatedContactResponse = response
         if response == .immediate, case .metal(.colored) = backend { backend = .metal(.serial) }
     }

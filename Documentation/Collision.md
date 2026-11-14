@@ -4,9 +4,9 @@
 export to the contact ABI that `SteelCore` defines (`RigidContactStream`,
 `RigidContactMetalProducer`). It has a CPU producer, `RigidContactCPUProducer`, which is the
 oracle, and a Metal producer, `RigidContactGPUProducer`, which keeps everything on the GPU and plugs
-into the resident loop (`FPGSResidentSolver`) without a host round trip.
+into the resident loop (`SteelResidentSolver`) without a host round trip.
 
-Both were ported from avbd-metal (`codex/fpgs-ordered-colored-solve` at `2f70381`, plus the
+Both were ported from avbd-metal (`codex/steel-ordered-colored-solve` at `2f70381`, plus the
 collision fixes that only exist on avbd `main`, listed below), where the same code lived inside the
 AVBD solver as `GPUSolver` and `RigidContactCPUProducer`. The AVBD constraint solve, its warm-start
 state, and the cloth, soft-body, particle and cable paths were removed.
@@ -27,7 +27,7 @@ What the code says:
   (about 4,000 lines of collision Metal against the solver's own shaders) in one target.
 - **Everything the ABI carries is versioned in one repository.** The batch header
   (kept/demanded/failure), the 8-slot pair layout, the (shape, world) identities and the feature
-  ids for warm starting are consumed by `fpgs_contact_prepare.metal`. A separate package (c) would
+  ids for warm starting are consumed by `steel_contact_prepare.metal`. A separate package (c) would
   have to put these types in a third package or duplicate them, and every ABI change would become
   a two-repository release. Nothing outside this package consumes contacts today: the renderer
   (`metal-sim-renderer`) does not, the Newton exporter does not, and `mlx-robotics` will reach
@@ -166,26 +166,26 @@ list. A cross-world pair cannot be produced; the export still checks and fails t
 if the identities say otherwise. Static witnesses are moved into each world's local frame by its
 origin.
 
-The resident loop consumes this directly: `FPGSResidentSolver(model:..., producer:
+The resident loop consumes this directly: `SteelResidentSolver(model:..., producer:
 RigidContactGPUProducer, bodyTargets:, worldOrigins:)` publishes all worlds' poses into the
 producer's buffers, encodes detection and the solve into one command buffer per rollout and never
-reads contacts on the host (`FPGSDeviceContactPreparationTests.testCollisionAndSolveShareOneCommand`,
+reads contacts on the host (`SteelDeviceContactPreparationTests.testCollisionAndSolveShareOneCommand`,
 `testResidentSubsetResetPreservesOtherWorlds`). Per substep:
 
 1. motion publication (solver poses and velocities into the producer's body buffers);
 2. `setRigidContactTimeStep(dt)` (once per run): the look-ahead is the substep;
 3. detection (`encodeRigidContacts`);
-4. **per-world isolation** (`FPGSResidentContactGuard`, `fpgs_resident.metal`): count each world's
+4. **per-world isolation** (`SteelResidentContactGuard`, `steel_resident.metal`): count each world's
    accepted pairs with exactly the preparation's acceptance rule, flag a world over
-   `FPGSCapacity.maxContactPairsPerWorld` or flagged in the producer's `worldFailures`, and zero
+   `SteelCapacity.maxContactPairsPerWorld` or flagged in the producer's `worldFailures`, and zero
    that world's pair contact counts so the preparation skips them; record the bits and the peak
    demand per world for the run;
 5. contact preparation (identities, warm starts) and the solve.
 
-The failure policy reads the record: `strict` throws `FPGSResidentError.contactsIncomplete`
+The failure policy reads the record: `strict` throws `SteelResidentError.contactsIncomplete`
 naming the worlds, `isolate` flags them, `autoReset` resets them; `lastRunContactPairDemand`
 reports every world's peak. The other worlds are bitwise what they are without the failure
-(`FPGSResidentProducerTests`). This needed no change to the preparation kernels: the guard runs
+(`SteelResidentProducerTests`). This needed no change to the preparation kernels: the guard runs
 before them. Producer-wide failures (global pair capacity, geometry, cross-world pairs) still
 fail the batch: they cannot be attributed to one world.
 
@@ -194,7 +194,7 @@ stateless across queries (`ProducerStatelessnessTests.testDetectionDependsOnlyOn
 the same poses give the same exported bytes whatever was queried before), and the solver-side
 identity history the preparation keeps (pair keys, feature slots, occupancy, reservations, the
 high-water mark, and the warm starts and anchors indexed by identity) is copied with the world
-(`FPGSResidentWorldOps.carried`).
+(`SteelResidentWorldOps.carried`).
 
 Shared statics: a scene replicated in place may share static geometry between worlds (world -1)
 and disable the other copies; a disabled collider may repeat an identity. The demo runner does
@@ -291,12 +291,12 @@ Done (workstream M):
    every world (one body per link, the shapes as colliders, parent links excluded, a shared static
    ground box), configures the export identities `(shape: model-wide shape index, world: w)`
    (ground `world: -1`), sets `model.contactBodyOfShape` to the shape's link and passes the
-   producer to `FPGSResidentSolver`. `SteelC` depends on `SteelCollision`.
+   producer to `SteelResidentSolver`. `SteelC` depends on `SteelCollision`.
 2. **Per-world failure isolation.** The producer side: `RigidContactMetalProducer` gained
    `rigidContactWorldFailures(worlds:)` (default nil), the Metal producer writes a per-world
    failure buffer (`50_contact_export.metal`, `worldFailureMode`). The resident side: the contact
    guard of section 6, which isolates both the producer's flags and the solver's pair capacity
-   without touching `fpgs_contact_prepare.metal`.
+   without touching `steel_contact_prepare.metal`.
 5. **Speculative time step.** `RigidContactMetalProducer.setRigidContactTimeStep(_:)` (default
    no-op); the resident loop calls it with the run's substep.
 
@@ -307,7 +307,7 @@ Open:
    `margin` into `thicknessA/B`. The solver already reads the thickness fields.
 4. **Compact contacts** (avbd `main` `2fa6a39`): would need `RigidContactMetalStorage` to carry a
    compacted record heap with a per-pair `(first, count)` index instead of `pairCapacity x 8`
-   fixed slots, and `fpgs_contact_prepare.metal` to read records through that index.
+   fixed slots, and `steel_contact_prepare.metal` to read records through that index.
 6. **Isolation inside the preparation** (optional, solve-path owner): the guard costs two
    dispatches over the producer's pair capacity and one over worlds per substep. The same could
    be done by `contact_world_scatter`/`contact_pairs_rank` if they took the per-world failure
@@ -345,7 +345,7 @@ contact-force readback through the ABI.
 - `CapturedNarrowPhaseTests`, `ConvexNarrowPhaseTests`: avbd-metal's captured regressions and its
   CPU convex narrow-phase tests.
 
-`SteelMetalTests.FPGSResidentProducerTests` covers the resident path: snapshot/restore replay
+`SteelMetalTests.SteelResidentProducerTests` covers the resident path: snapshot/restore replay
 (serial and colored), branch and one-world restore into other worlds, per-world isolation of the
 solver's pair capacity and of the producer's `worldPairCapacity` under all three policies,
 pipelined runs, and the look-ahead.

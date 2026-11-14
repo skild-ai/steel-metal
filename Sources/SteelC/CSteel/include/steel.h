@@ -1,5 +1,5 @@
 /*
- * steel.h: C ABI of steel-metal, the Steel (FeatherPGS) rigid-body solver on Metal.
+ * steel.h: C ABI of steel-metal, the Steel (Steel) rigid-body solver on Metal.
  *
  * Conventions
  * - Every function that can fail returns a steel_status. STEEL_OK is zero.
@@ -254,7 +254,7 @@ enum { STEEL_SOLVE_SERIAL = 0, STEEL_SOLVE_COLORED = 1 };
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1 };
 
-/* Solver option set: steel-metal's defaults, or FPGSOptions.newtonSteel
+/* Solver option set: steel-metal's defaults, or SteelOptions.newtonSteel
    (Newton's equations; Documentation/Modes.md). The desc's iterations and
    velocity_iterations apply on top of either. */
 typedef int32_t steel_options_preset;

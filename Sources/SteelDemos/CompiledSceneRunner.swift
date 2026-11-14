@@ -14,7 +14,7 @@ public struct CompiledSceneRunner {
         public var finite: Bool
         /// Largest |qd| entry at the end.
         public var peakSpeed: Float
-        public var state: FPGSState
+        public var state: SteelState
     }
 
     public let compiled: CompiledScene

@@ -84,8 +84,8 @@ extension CompileBuilder {
 
     mutating func addArticulation(_ tree: [Int], to world: inout World, frames: [BodyFrame], plan: ShapePlan) throws {
         var local: [Int: Int32] = [:]
-        var fjoints: [FPGSJoint] = []
-        var fbodies: [FPGSBody] = []
+        var fjoints: [SteelJoint] = []
+        var fbodies: [SteelBody] = []
         var signature: [Int32] = []
         for (k, j) in tree.enumerated() {
             let joint = d.joints[j]
@@ -110,7 +110,7 @@ extension CompileBuilder {
             let childAnchor = frames[joint.child].toPrincipal(joint.childFrame)
             let axis: F3 = scalar ? SIMD3<Float>(joint.dofs[0].axis) : F3(0, 0, 1)
             let passive = try passiveMaterial(j, type: type)
-            fjoints.append(FPGSJoint(
+            fjoints.append(SteelJoint(
                 type: type, parent: parentLocal, child: Int32(k),
                 parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
                 armature: Float(joint.dofs.first?.armature ?? 0),
@@ -121,7 +121,7 @@ extension CompileBuilder {
             let body = d.bodies[b]
             let axes = frames[b].axes
             let shape = plan.bodyShape[b]
-            fbodies.append(FPGSBody(
+            fbodies.append(SteelBody(
                 mass: Float(body.mass),
                 inertia: F3(Float(axes.moments.x), Float(axes.moments.y), Float(axes.moments.z)),
                 com: frames[b].toPrincipal(point: body.centerOfMass),
@@ -135,15 +135,15 @@ extension CompileBuilder {
             world.sceneBody.append(b)
             world.sceneJoint.append(j)
         }
-        world.articulations.append(FPGSArticulation(bodies: fbodies, joints: fjoints))
+        world.articulations.append(SteelArticulation(bodies: fbodies, joints: fjoints))
         world.signature.append(signature)
     }
 
-    /// Description joint kind -> FPGS joint type.
-    mutating func jointType(_ j: Int, isRoot: Bool) throws -> FPGSJointType {
+    /// Description joint kind -> Steel joint type.
+    mutating func jointType(_ j: Int, isRoot: Bool) throws -> SteelJointType {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name)).kind"
-        let type: FPGSJointType
+        let type: SteelJointType
         switch joint.kind {
         case .prismatic: type = .prismatic
         case .revolute: type = .revolute
@@ -170,7 +170,7 @@ extension CompileBuilder {
         return type
     }
 
-    mutating func passiveMaterial(_ j: Int, type: FPGSJointType) throws -> (stiffness: Float, damping: Float) {
+    mutating func passiveMaterial(_ j: Int, type: SteelJointType) throws -> (stiffness: Float, damping: Float) {
         let dofs = d.joints[j].dofs
         guard !dofs.isEmpty else { return (0, 0) }
         let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
@@ -190,7 +190,7 @@ extension CompileBuilder {
     }
 
     /// Drive gains, targets, force bounds and limits of one joint's dofs.
-    mutating func writeDofs(of j: Int, type: FPGSJointType, dofStart ds: Int, model: inout FPGSModel) throws {
+    mutating func writeDofs(of j: Int, type: SteelJointType, dofStart ds: Int, model: inout SteelModel) throws {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name))"
         let scalar = type == .revolute || type == .prismatic
@@ -266,7 +266,7 @@ extension CompileBuilder {
         }
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
         let lock = joint.kind == .fixed
-        world.closures.append(FPGSLoopClosure(
+        world.closures.append(SteelLoopClosure(
             bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position, lockRotation: lock,
             armature: lock ? 0 : Float(armature.first ?? 0),
             passiveDamping: lock ? 0 : Float(damping.first ?? 0),

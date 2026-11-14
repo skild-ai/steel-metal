@@ -4,21 +4,21 @@ import SteelViewerRender
 import simd
 
 extension VisualScene {
-    /// The visuals of a demo scene (`PhysicsScene`) compiled with `FPGSSceneCompiler`.
+    /// The visuals of a demo scene (`PhysicsScene`) compiled with `SteelSceneCompiler`.
     ///
     /// Every rendered collider is drawn: on a simulated body in its body frame, on a static body in
     /// the world. A body without rendered colliders or meshes is drawn as its own shape. The
     /// demos' ground slab (a large static box whose top is z = 0) is replaced by the renderer's
     /// ground plane. Convex-hull colliders are drawn as their analytic shape (hull vertices are
     /// not triangulated here). The camera comes from `settings.camera*`.
-    public init(scene: PhysicsScene, bodyMap: FPGSBodyMap) {
-        let bodiesPerWorld = bodyMap.sceneBodyOfFPGSBody.count
+    public init(scene: PhysicsScene, bodyMap: SteelBodyMap) {
+        let bodiesPerWorld = bodyMap.sceneBodyOfSteelBody.count
         var shapes: [VisualShape] = []
         var drawn = Set<Int>()
         func attach(_ sceneBody: Int, _ local: Transform) -> (VisualShape.Attachment, Transform)? {
             let body = scene.bodies[sceneBody]
-            if let fpgs = bodyMap.fpgsBodyOfSceneBody[sceneBody], fpgs < bodiesPerWorld {
-                return (.body(fpgs), local)
+            if let steel = bodyMap.steelBodyOfSceneBody[sceneBody], steel < bodiesPerWorld {
+                return (.body(steel), local)
             }
             // A dynamic body the compiler left out (a particle) is not simulated: skip it.
             guard !body.isDynamic else { return nil }

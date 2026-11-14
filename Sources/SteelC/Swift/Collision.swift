@@ -10,9 +10,9 @@ import SteelMetal
 /// The producer and the solver-side maps of one sim's collision scene.
 struct SteelCollisionPipeline {
     let producer: RigidContactGPUProducer
-    /// Producer body of every FPGS body, world-major.
+    /// Producer body of every Steel body, world-major.
     let bodyTargets: [Int]
-    /// Collider (shape id) -> FPGS body of its world, -1 for the ground.
+    /// Collider (shape id) -> Steel body of its world, -1 for the ground.
     let contactBodyOfShape: [Int32]
 
     /// Ground half extent (the producer has no infinite plane): a static box

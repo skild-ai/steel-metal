@@ -3,7 +3,7 @@ import SteelMetal
 extension CompileBuilder {
     /// Body and joint features the solver has no place for, and the per-body values it holds as one
     /// option (angular damping of free bodies, depenetration cap).
-    mutating func checkBodies(_ options: inout FPGSOptions) throws {
+    mutating func checkBodies(_ options: inout SteelOptions) throws {
         for (b, body) in d.bodies.enumerated() {
             let loc = "bodies[\(b)] (\(body.name))"
             if body.kinematic { try report(.kinematicBody, "\(loc).kinematic", "the solver has no prescribed-motion bodies") }

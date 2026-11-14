@@ -51,20 +51,20 @@ public struct SceneDescription: Sendable {
     /// Solver settings. The compiler writes `contactMargin` (from the shapes' gaps) and, when free
     /// bodies set it, `angularDamping`; everything else is passed through.
     public struct Solver: Sendable {
-        public var options: FPGSOptions
-        public var solveMode: FPGSSolveMode
-        public var articulatedContactResponse: FPGSArticulatedContactResponse
+        public var options: SteelOptions
+        public var solveMode: SteelSolveMode
+        public var articulatedContactResponse: SteelArticulatedContactResponse
 
-        public init(options: FPGSOptions = Solver.defaultOptions, solveMode: FPGSSolveMode = .serial,
-                    articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) {
+        public init(options: SteelOptions = Solver.defaultOptions, solveMode: SteelSolveMode = .serial,
+                    articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
             self.options = options
             self.solveMode = solveMode
             self.articulatedContactResponse = articulatedContactResponse
         }
 
-        /// FPGS's own defaults with 8 position iterations and an unbounded depenetration speed.
-        public static var defaultOptions: FPGSOptions {
-            var options = FPGSOptions()
+        /// Steel's own defaults with 8 position iterations and an unbounded depenetration speed.
+        public static var defaultOptions: SteelOptions {
+            var options = SteelOptions()
             options.iterations = 8
             options.maxDepenetrationVelocity = 1.0e6
             return options

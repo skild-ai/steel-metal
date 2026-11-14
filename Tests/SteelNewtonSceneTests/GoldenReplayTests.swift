@@ -65,7 +65,7 @@ final class GoldenReplayTests: XCTestCase {
     func testBounceMetal() throws { try run("bounce", .metal) }
 
     /// Newton's `articulated_contact_response="propagation"` with `solve_mode="colored"` (which
-    /// Newton's CPU path runs as the serial propagation sweep): FPGS's propagation response, Metal in
+    /// Newton's CPU path runs as the serial propagation sweep): Steel's propagation response, Metal in
     /// serial mode (the serial propagation order, as on Newton's CPU).
     func testFloatingBasePropagationCPU() throws {
         try run("floating_base_propagation", .cpu, expectedFailure: Known.propagationLanding)
@@ -105,7 +105,7 @@ final class GoldenOneStepTests: XCTestCase {
 /// replay that fails because of one carries the reason as its XCTExpectFailure message.
 enum Known {
     static func oneStep(_ size: String) -> String {
-        "One-step residual under FPGSOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
+        "One-step residual under SteelOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
     }
-    static let propagationLanding = "Propagation response under FPGSOptions.newtonSteel with Steel's friction patches and free-root integration (D1, D2, D4, D5, D6 closed; the immediate-response floating_base passes): the flight matches to 1e-7 m, the first leg contact (step 51, one capsule-end anchor on an articulated link) leaves tolerance at step 52 (body_pos 5.8e-5 m > 5e-5), identically on CPU and Metal, and also with point friction on both sides. Not yet isolated; the immediate response with the same contacts matches, so the difference is in the propagation sweep."
+    static let propagationLanding = "Propagation response under SteelOptions.newtonSteel with Steel's friction patches and free-root integration (D1, D2, D4, D5, D6 closed; the immediate-response floating_base passes): the flight matches to 1e-7 m, the first leg contact (step 51, one capsule-end anchor on an articulated link) leaves tolerance at step 52 (body_pos 5.8e-5 m > 5e-5), identically on CPU and Metal, and also with point friction on both sides. Not yet isolated; the immediate response with the same contacts matches, so the difference is in the propagation sweep."
 }

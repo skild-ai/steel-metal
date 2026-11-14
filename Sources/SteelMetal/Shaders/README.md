@@ -1,7 +1,7 @@
-# FPGS Metal scheduling metadata
+# Steel Metal scheduling metadata
 
-`fpgs.metal` is specialized for row capacity and articulation block width by
-`FPGSMetalSolver`. The serial world solve uses bounded threadgroup storage;
+`steel.metal` is specialized for row capacity and articulation block width by
+`SteelMetalSolver`. The serial world solve uses bounded threadgroup storage;
 colored solving keeps generalized velocities in device buffers and can exceed that
 world-size limit.
 
@@ -59,8 +59,8 @@ and explicitly configured contact regularization participate in the comparison.
 
 Full and per-world resets clear the adaptive interval and failure status;
 a plain state upload preserves solver history unless explicitly reset.
-`fpgs_linked_dynamics` and `fpgs_linked_flow` compile with the common prelude of
-`fpgs.metal`, using private scratch for serial throughput and one cooperative
+`steel_linked_dynamics` and `steel_linked_flow` compile with the common prelude of
+`steel.metal`, using private scratch for serial throughput and one cooperative
 SIMD group per colored articulation when shared workspace fits. Both execute
 the same physical equations. Kinetic ABA includes authored armature, not the
 numerical diagonal loading retained in force/contact response factors.

@@ -34,15 +34,15 @@ extension DemoSolver {
         }
     }
 
-    private func metalPosePublisher(_ metal: FPGSMetalSolver) throws -> (publisher: FPGSBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer) {
+    private func metalPosePublisher(_ metal: SteelMetalSolver) throws -> (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer) {
         if let posePublisher { return posePublisher }
         let bytes = max(model.bodyCount * 16, 16)
         guard let device = MTLCreateSystemDefaultDevice(),
               let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
               let rotations = device.makeBuffer(length: bytes, options: .storageModeShared) else {
-            throw FPGSMetalRunError.scratchAllocationFailed(name: "published body poses", bytes: bytes)
+            throw SteelMetalRunError.scratchAllocationFailed(name: "published body poses", bytes: bytes)
         }
-        let made = (try FPGSBodyPosePublisher(solver: metal, positions: positions, rotations: rotations), positions, rotations)
+        let made = (try SteelBodyPosePublisher(solver: metal, positions: positions, rotations: rotations), positions, rotations)
         posePublisher = made
         return made
     }
@@ -61,7 +61,7 @@ extension DemoSolver {
 extension DemoSolver {
     /// Changes the solver options in place, keeping the state and solver history; false when the
     /// backend fixes its options at creation (the resident loop) and needs a new solver instead.
-    public func setOptions(_ options: FPGSOptions) -> Bool {
+    public func setOptions(_ options: SteelOptions) -> Bool {
         if resident != nil { return false }
         if let metal { metal.options = options }
         if let cpu { cpu.options = options }

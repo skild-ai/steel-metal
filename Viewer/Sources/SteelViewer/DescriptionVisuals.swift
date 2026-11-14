@@ -17,17 +17,17 @@ extension VisualScene {
     /// With `collisionOnly`, the visuals are left out and every collision shape is drawn, visible
     /// or not, in its color: what the solver collides.
     public init(description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false) {
-        let bodiesPerWorld = compiled.sceneBodyOfFPGSBody.count / max(compiled.worldCount, 1)
+        let bodiesPerWorld = compiled.sceneBodyOfSteelBody.count / max(compiled.worldCount, 1)
         var shapes: [VisualShape] = []
         var showsGround = false
 
         // Where something in the frame `pose` of description body `body` (nil: world) goes.
         func place(_ body: Int?, _ pose: ScenePose) -> (VisualShape.Attachment, Transform)? {
             guard let body else { return (.world, pose.transform) }
-            let fpgs = compiled.fpgsBodyOfSceneBody[body]
-            guard fpgs >= 0, fpgs < bodiesPerWorld else { return nil }
-            let principal = Transform(position: .zero, rotation: compiled.principalRotation[fpgs].inverse)
-            return (.body(fpgs), principal * pose.transform)
+            let steel = compiled.steelBodyOfSceneBody[body]
+            guard steel >= 0, steel < bodiesPerWorld else { return nil }
+            let principal = Transform(position: .zero, rotation: compiled.principalRotation[steel].inverse)
+            return (.body(steel), principal * pose.transform)
         }
 
         var bodiesWithVisuals = Set<Int?>()
@@ -64,11 +64,11 @@ extension VisualScene {
         }
 
         let model = compiled.model
-        for fpgs in 0..<bodiesPerWorld where !drawnBodies.contains(compiled.sceneBodyOfFPGSBody[fpgs]) && model.bodyMass[fpgs] > 0 {
-            shapes.append(VisualShape(attachment: .body(fpgs),
-                                      geometry: .inertiaBox(mass: model.bodyMass[fpgs], inertia: model.bodyInertia[fpgs]),
-                                      transform: Transform(position: model.bodyCom[fpgs], rotation: Quat(real: 1, imag: .zero)),
-                                      color: Self.palette(compiled.sceneBodyOfFPGSBody[fpgs])))
+        for steel in 0..<bodiesPerWorld where !drawnBodies.contains(compiled.sceneBodyOfSteelBody[steel]) && model.bodyMass[steel] > 0 {
+            shapes.append(VisualShape(attachment: .body(steel),
+                                      geometry: .inertiaBox(mass: model.bodyMass[steel], inertia: model.bodyInertia[steel]),
+                                      transform: Transform(position: model.bodyCom[steel], rotation: Quat(real: 1, imag: .zero)),
+                                      color: Self.palette(compiled.sceneBodyOfSteelBody[steel])))
         }
         let camera = d.camera.map { VisualCamera(eye: SIMD3<Float>($0.eye), target: SIMD3<Float>($0.target)) }
         self.init(bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: showsGround)

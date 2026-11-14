@@ -28,7 +28,7 @@ public final class DemoTrajectoryRecorder {
         self.directory = directory
     }
 
-    func begin(scene: PhysicsScene, compiled: FPGSCompiledScene,
+    func begin(scene: PhysicsScene, compiled: SteelCompiledScene,
                configuration config: DemoRunConfiguration, frameDt: Float) {
         // A run may restart (row-capacity growth): start the files afresh.
         try? handle?.close()
@@ -46,7 +46,7 @@ public final class DemoTrajectoryRecorder {
             writeError = error
         }
         let model = compiled.model
-        let bodiesPerWorld = compiled.bodyMap.sceneBodyOfFPGSBody.count
+        let bodiesPerWorld = compiled.bodyMap.sceneBodyOfSteelBody.count
         floatsPerFrame = model.bodyCount * 7
 
         func colliders(of body: Int) -> [[String: Any]] {
@@ -79,7 +79,7 @@ public final class DemoTrajectoryRecorder {
             }
             return entry
         }
-        let dynamic = Set(compiled.bodyMap.sceneBodyOfFPGSBody)
+        let dynamic = Set(compiled.bodyMap.sceneBodyOfSteelBody)
         index = [
             "format": Self.format,
             "version": Self.version,
@@ -95,7 +95,7 @@ public final class DemoTrajectoryRecorder {
             "upAxis": "z",
             "data": Self.dataName,
             "layout": "float32 little-endian [frame][world][body][7]: px py pz qx qy qz qw",
-            "bodies": compiled.bodyMap.sceneBodyOfFPGSBody.map(body),
+            "bodies": compiled.bodyMap.sceneBodyOfSteelBody.map(body),
             "staticBodies": scene.bodies.indices.filter { !dynamic.contains($0) }.map(body),
         ]
     }

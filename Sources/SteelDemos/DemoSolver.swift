@@ -12,18 +12,18 @@ import SteelMetal
 /// `uploadControls(_:)` and the whole state with `upload(_:)`.
 public final class DemoSolver {
     public let backend: DemoBackend
-    public let model: FPGSModel
-    let cpu: FPGSCPUSolver?
-    let metal: FPGSMetalSolver?
+    public let model: SteelModel
+    let cpu: SteelCPUSolver?
+    let metal: SteelMetalSolver?
     /// Metal with SteelCollision's producer: the resident loop, which keeps
     /// poses, detection and the solve on the GPU (no host round trip).
-    let resident: FPGSResidentSolver?
+    let resident: SteelResidentSolver?
     /// Simulated time of the resident path (its state has no time field).
     private var residentTime: Double = 0
     /// The CPU backend's state; unused on Metal, whose state lives in its buffers.
-    var cpuState: FPGSState
+    var cpuState: SteelState
     /// Publishes the Metal solver's body poses on the GPU, created on first use.
-    var posePublisher: (publisher: FPGSBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer)?
+    var posePublisher: (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer)?
     /// Highest constraint-row demand of any world during the last `advance`.
     public private(set) var peakRowDemand = 0
     /// SteelCollision's producer, when contacts come from it rather than the
@@ -39,22 +39,22 @@ public final class DemoSolver {
     public var usesResidentContacts: Bool { resident != nil }
 
     /// Builds the solver and uploads `state`, with cleared solver history.
-    /// Throws `FPGSMetalModelError` when the model exceeds a Metal kernel limit for the requested
+    /// Throws `SteelMetalModelError` when the model exceeds a Metal kernel limit for the requested
     /// schedule, and other errors for Metal setup failures or an invalid state.
     /// With `contacts`, every solver step takes its contacts from SteelCollision's producer for
     /// this backend (`DemoSetup.contacts(for:)`) instead of the built-in narrow phase.
     ///
     /// `articulatedContactResponse` is Newton's `articulated_contact_response` (default
-    /// `.immediate`); `.propagation` throws `FPGSConfigurationError` for models it does not support.
-    public init(model: FPGSModel, state: FPGSState, options: FPGSOptions, capacity: FPGSCapacity,
+    /// `.immediate`); `.propagation` throws `SteelConfigurationError` for models it does not support.
+    public init(model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
                 backend: DemoBackend, contacts: DemoContacts? = nil,
-                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
+                articulatedContactResponse: SteelArticulatedContactResponse = .immediate) throws {
         self.backend = backend
         self.model = model
         cpuState = state
         if case .metal(let mode) = backend, let contacts, Self.residentEligible(model: model, options: options) {
             let producer = try contacts.makeGPUProducer()
-            resident = try FPGSResidentSolver(model: model, initialState: state, producer: producer,
+            resident = try SteelResidentSolver(model: model, initialState: state, producer: producer,
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
                 capacity: capacity, solveMode: mode, articulatedContactResponse: articulatedContactResponse)
             residentTime = state.time
@@ -70,15 +70,15 @@ public final class DemoSolver {
         switch backend {
         case .cpu:
             cpu = articulatedContactResponse == .immediate
-                ? FPGSCPUSolver(model: model, options: options, capacity: capacity)
-                : try FPGSCPUSolver(model: model, options: options,
-                                    configuration: try FPGSSolverConfiguration(solveMode: .serial,
+                ? SteelCPUSolver(model: model, options: options, capacity: capacity)
+                : try SteelCPUSolver(model: model, options: options,
+                                    configuration: try SteelSolverConfiguration(solveMode: .serial,
                                                                                articulatedContactResponse: articulatedContactResponse),
                                     capacity: capacity)
             metal = nil
         case .metal(let mode):
             cpu = nil
-            let solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity, solveMode: mode,
+            let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, solveMode: mode,
                                              articulatedContactResponse: articulatedContactResponse)
             try solver.uploadChecked(state, resetSolverHistory: true)
             metal = solver
@@ -87,7 +87,7 @@ public final class DemoSolver {
 
     /// The resident loop takes the producer unless the scene has prescribed
     /// rotating surfaces or sleeping, which need the host contact stream.
-    static func residentEligible(model: FPGSModel, options: FPGSOptions) -> Bool {
+    static func residentEligible(model: SteelModel, options: SteelOptions) -> Bool {
         model.kinematicRotations.isEmpty && !options.sleepEnabled
     }
 
@@ -138,7 +138,7 @@ public final class DemoSolver {
     }
 
     /// Copies the current coordinates, velocities and time into `state` (controls are untouched).
-    public func download(into state: inout FPGSState) {
+    public func download(into state: inout SteelState) {
         if let resident {
             // Every run is blocking, so the shared state buffers are complete.
             let buffers = resident.state
@@ -157,7 +157,7 @@ public final class DemoSolver {
     }
 
     /// Replaces the drive targets and applied forces, keeping coordinates and solver history.
-    public func uploadControls(_ state: FPGSState) {
+    public func uploadControls(_ state: SteelState) {
         if let resident {
             let controls = resident.state.controls.contents().assumingMemoryBound(to: Float.self)
             for (block, values) in [state.targetPos, state.targetVel, state.appliedTau].enumerated() {
@@ -177,7 +177,7 @@ public final class DemoSolver {
 
     /// Replaces the whole state and clears the solver history (warm starts, anchors, broken
     /// closures), for a reset. Metal validates the state here; the CPU oracle checks it as it steps.
-    public func upload(_ state: FPGSState) throws {
+    public func upload(_ state: SteelState) throws {
         if let resident {
             try resident.upload(state)
             residentTime = state.time
@@ -199,7 +199,7 @@ public final class DemoSolver {
     /// The row demand behind a row-capacity error from either backend, or nil for any other error.
     public static func rowOverflowDemand(_ error: Error) -> Int? {
         switch error {
-        case FPGSStepError.rowCapacityExceeded(let usage), FPGSMetalRunError.rowCapacityExceeded(let usage):
+        case SteelStepError.rowCapacityExceeded(let usage), SteelMetalRunError.rowCapacityExceeded(let usage):
             return usage.map(\.demanded).max() ?? 0
         default:
             return nil

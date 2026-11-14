@@ -4,7 +4,7 @@ public enum SceneContactSource: String, Sendable, CaseIterable, Equatable {
     /// boxes and capsules, one per body at the body origin, static shapes, the z = 0 ground), else
     /// SteelCollision's contact producer.
     case automatic
-    /// FPGS's built-in narrow phase; geometry it cannot hold is rejected (strict) or approximated
+    /// Steel's built-in narrow phase; geometry it cannot hold is rejected (strict) or approximated
     /// (lenient), see Documentation/Conformance.md.
     case builtIn = "built-in"
     /// SteelCollision's producer (`CompiledScene.contacts`): convex hulls, several offset shapes per
@@ -12,7 +12,7 @@ public enum SceneContactSource: String, Sendable, CaseIterable, Equatable {
     case producer
 }
 
-/// How the compiler treats scene features FPGS cannot represent exactly, and how it shapes the
+/// How the compiler treats scene features Steel cannot represent exactly, and how it shapes the
 /// result.
 public struct SceneCompileOptions: Sendable {
     /// Strict (default): the first unsupported feature throws `SceneCompileError.unsupported`.

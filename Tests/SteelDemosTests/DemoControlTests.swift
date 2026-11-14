@@ -9,7 +9,7 @@ final class DemoControlTests: XCTestCase {
     func testOnlyActuatedDemosHaveADefaultController() throws {
         for entry in DemoCatalog.entries {
             let scene = entry.makeScene()
-            let compiled = try FPGSSceneCompiler.compile(from: scene, budget: .cpu)
+            let compiled = try SteelSceneCompiler.compile(from: scene, budget: .cpu)
             let controller = try entry.makeDefaultController(scene: scene, compiled: compiled)
             XCTAssertEqual(controller != nil, ["actuatorload", "armsweep"].contains(entry.name), entry.name)
             try controller?.prepare(for: ControlLayout(model: compiled.model))

@@ -83,7 +83,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     /// When true, a world over `worldPairCapacity` is flagged in the
     /// per-world failure buffer (`worldFailures`, one UInt32 per world)
     /// instead of failing the whole batch: the consumer drops that world's
-    /// pairs and reports it (`FPGSResidentSolver` does). Host APIs still
+    /// pairs and reports it (`SteelResidentSolver` does). Host APIs still
     /// throw `worldPairCapacity`. Enabled by
     /// `rigidContactWorldFailures(worlds:)`.
     public private(set) var isolatesWorldFailures = false

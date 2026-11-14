@@ -34,7 +34,7 @@ public enum FrictionCombineMode: UInt32, Equatable, Sendable {
 /// Contact restitution combination, mirroring `FrictionCombineMode` so
 /// imported scenes can request their authored semantics. Backends without a
 /// restitution model (the AVBD position-level solver) ignore these values;
-/// impulse-level backends (FeatherPGS) consume them. Newton's FeatherPGS
+/// impulse-level backends (Steel) consume them. Newton's Steel
 /// combines by arithmetic mean of the two shapes' finite coefficients, so
 /// `.average` is the default.
 public enum RestitutionCombineMode: UInt32, Equatable, Sendable {
@@ -666,7 +666,7 @@ public struct SimSettings {
     public var tetCompactionGain: Float = 0
     public var frictionCombineMode: FrictionCombineMode = .geometricMean
     /// Restitution pair combination for impulse-level backends. `.average`
-    /// matches Newton FeatherPGS (arithmetic mean of finite coefficients).
+    /// matches Newton Steel (arithmetic mean of finite coefficients).
     /// The AVBD backend has no restitution model and ignores this setting.
     public var restitutionCombineMode: RestitutionCombineMode = .average
     public var alpha: Float = 0.99

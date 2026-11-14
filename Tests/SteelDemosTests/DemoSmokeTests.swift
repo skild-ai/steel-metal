@@ -7,7 +7,7 @@ import SteelMetal
 @testable import SteelDemos
 
 /// Every catalogued demo compiles and steps briefly on the CPU oracle and on
-/// Metal in every `FPGSGPUSolveMode`, without solver errors or non-finite
+/// Metal in every `SteelGPUSolveMode`, without solver errors or non-finite
 /// state. Sized to stay fast in a debug build: a couple of frames of two
 /// substeps each. `STEEL_DEMO_SMOKE_FRAMES` raises the frame count.
 final class DemoSmokeTests: XCTestCase {
@@ -42,11 +42,11 @@ final class DemoSmokeTests: XCTestCase {
     }
 
     func testBackendsFollowTheSolverModes() {
-        XCTAssertEqual(DemoBackend.all.count, 1 + FPGSGPUSolveMode.allCases.count)
+        XCTAssertEqual(DemoBackend.all.count, 1 + SteelGPUSolveMode.allCases.count)
         for backend in DemoBackend.all {
             XCTAssertEqual(DemoBackend(name: backend.description), backend)
         }
-        for mode in FPGSGPUSolveMode.allCases {
+        for mode in SteelGPUSolveMode.allCases {
             XCTAssertEqual(DemoBackend(name: mode.rawValue), .metal(mode))
         }
         XCTAssertNil(DemoBackend(name: "metal-nonsense"))
@@ -66,8 +66,8 @@ final class DemoSmokeTests: XCTestCase {
     func testEveryDemoCompilesForBothTreeBudgets() throws {
         for entry in DemoCatalog.entries {
             let scene = entry.makeScene()
-            for budget in [FPGSSceneCompiler.TreeBudget.cpu, .metal] {
-                let compiled = try FPGSSceneCompiler.compile(
+            for budget in [SteelSceneCompiler.TreeBudget.cpu, .metal] {
+                let compiled = try SteelSceneCompiler.compile(
                     from: scene, gravity: F3(0, 0, scene.settings.gravity), budget: budget)
                 XCTAssertTrue(compiled.support.supported, entry.name)
                 XCTAssertGreaterThan(compiled.model.bodyCount, 0, entry.name)
@@ -81,7 +81,7 @@ final class DemoSmokeTests: XCTestCase {
 
     func testEveryDemoRunsOnMetal() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        for mode in FPGSGPUSolveMode.allCases {
+        for mode in SteelGPUSolveMode.allCases {
             try runAll(.metal(mode))
         }
     }

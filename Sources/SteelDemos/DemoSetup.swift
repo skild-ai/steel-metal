@@ -45,27 +45,27 @@ public struct DemoSetup {
     public var solverDt: Float { frameDt / Float(configuration.substeps) }
 
     /// Compiles the scene for the configured worlds; the CPU oracle gets the larger tree budget.
-    public func compile() throws -> FPGSCompiledScene {
-        let budget: FPGSSceneCompiler.TreeBudget = configuration.backend == .cpu ? .cpu : .metal
-        return try FPGSSceneCompiler.compile(from: scene, worlds: configuration.worlds,
+    public func compile() throws -> SteelCompiledScene {
+        let budget: SteelSceneCompiler.TreeBudget = configuration.backend == .cpu ? .cpu : .metal
+        return try SteelSceneCompiler.compile(from: scene, worlds: configuration.worlds,
                                              gravity: F3(0, 0, scene.settings.gravity), budget: budget)
     }
 
     /// What `DemoSolver` needs to build the contact producer for `compiled`, or nil when the
     /// built-in narrow phase is used.
-    public func contacts(for compiled: FPGSCompiledScene) throws -> DemoContacts? {
+    public func contacts(for compiled: SteelCompiledScene) throws -> DemoContacts? {
         usesContactProducer ? try DemoContacts(scene: scene, compiled: compiled) : nil
     }
 
     /// The configured row capacity, or the compiler's recommendation.
-    public func initialCapacity(for compiled: FPGSCompiledScene) -> FPGSCapacity {
-        FPGSCapacity(maxRowsPerWorld: max(1, configuration.rowsPerWorld ?? compiled.recommendedRowsPerWorld))
+    public func initialCapacity(for compiled: SteelCompiledScene) -> SteelCapacity {
+        SteelCapacity(maxRowsPerWorld: max(1, configuration.rowsPerWorld ?? compiled.recommendedRowsPerWorld))
     }
 
     /// The capacity to retry with after a step demanded `demanded` rows: at least that, and at
     /// least half again the current one.
-    public static func grown(_ capacity: FPGSCapacity, demanded: Int) -> FPGSCapacity {
+    public static func grown(_ capacity: SteelCapacity, demanded: Int) -> SteelCapacity {
         let current = capacity.maxRowsPerWorld
-        return FPGSCapacity(maxRowsPerWorld: max(demanded, current + current / 2))
+        return SteelCapacity(maxRowsPerWorld: max(demanded, current + current / 2))
     }
 }

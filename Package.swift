@@ -36,7 +36,7 @@ let package = Package(
         .executableTarget(name: "steel-bench", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelScene",
                                                               "SteelSceneIO", "SteelNewtonScene"],
                           path: "Tools/SteelBench"),
-        // The native scene description and its compiler to the FPGS model and the contact producer
+        // The native scene description and its compiler to the Steel model and the contact producer
         // (Documentation/Assets.md).
         .target(name: "SteelScene", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),
         .target(name: "SteelAssets", dependencies: ["SteelScene", "SteelCore"]),

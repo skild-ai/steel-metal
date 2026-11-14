@@ -2,7 +2,7 @@ import Metal
 import SteelCore
 
 /// A collision scene bound to a solver's body layout: everything a producer needs to serve a
-/// solver whose bodies are numbered differently from the collision scene (FPGS's tree order) and
+/// solver whose bodies are numbered differently from the collision scene (Steel's tree order) and
 /// batched into several worlds.
 ///
 /// It is built from a one-world template. Several worlds replicate the template in place (no

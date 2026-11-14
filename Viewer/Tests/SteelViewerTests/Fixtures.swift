@@ -26,15 +26,15 @@ enum Fixtures {
 
     /// One free body (a red sphere of radius 0.1) released at `start` under gravity, nothing else.
     static func probe(start: F3 = F3(0.3, -0.2, 1.0)) -> SimulationContent {
-        let body = FPGSBody(mass: 1, inertia: F3(repeating: 0.004))
-        let joint = FPGSJoint(type: .free, parent: -1, child: 0,
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.004))
+        let joint = SteelJoint(type: .free, parent: -1, child: 0,
                               parentAnchor: Transform(position: start, rotation: Quat(real: 1, imag: .zero)))
-        let model = FPGSModel(articulations: [FPGSArticulation(bodies: [body], joints: [joint])], worlds: 1)
+        let model = SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [joint])], worlds: 1)
         let visuals = VisualScene(bodiesPerWorld: 1,
                                   shapes: [VisualShape(attachment: .body(0), geometry: .sphere(radius: 0.1), color: SIMD3(1, 0, 0))],
                                   camera: VisualCamera(target: SIMD3(0, 0, 0.6), distance: 3), showsGround: false)
-        return SimulationContent(name: "probe", model: model, initialState: FPGSState(model: model), options: FPGSOptions(),
-                                 capacity: FPGSCapacity(), frameDt: 1.0 / 60, substeps: 2, controlSubsteps: 2,
+        return SimulationContent(name: "probe", model: model, initialState: SteelState(model: model), options: SteelOptions(),
+                                 capacity: SteelCapacity(), frameDt: 1.0 / 60, substeps: 2, controlSubsteps: 2,
                                  controller: nil, visuals: visuals, notes: [])
     }
 }

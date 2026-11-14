@@ -37,7 +37,7 @@ public final class SteelDispatchProfiler {
     public init(device: MTLDevice) throws {
         guard device.supportsCounterSampling(.atStageBoundary),
               let set = device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") }) else {
-            throw FPGSMetalRunError.profilingUnavailable("stage-boundary timestamp sampling is unavailable")
+            throw SteelMetalRunError.profilingUnavailable("stage-boundary timestamp sampling is unavailable")
         }
         self.device = device
         counterSet = set
@@ -80,7 +80,7 @@ public final class SteelDispatchProfiler {
         for (index, buffer) in sampleBuffers.enumerated() {
             let count = min(Self.samplesPerBuffer, (used - index * Self.samplesPerBuffer / 2) * 2)
             guard let data = try buffer.resolveCounterRange(0..<count) else {
-                throw FPGSMetalRunError.profilingUnavailable("timestamp resolve failed")
+                throw SteelMetalRunError.profilingUnavailable("timestamp resolve failed")
             }
             stamps += data.withUnsafeBytes { Array($0.bindMemory(to: UInt64.self).prefix(count)) }
         }

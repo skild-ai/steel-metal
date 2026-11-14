@@ -10,7 +10,7 @@ your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
         |  C ABI: steel.h (ABI version 3)              Sources/SteelC (Swift, @_cdecl)
         v
-FPGSResidentSolver on Metal                            Sources/SteelMetal
+SteelResidentSolver on Metal                            Sources/SteelMetal
   + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
 ```
 
@@ -294,7 +294,7 @@ world, for large batches) or `"colored"` (independent contacts in parallel, for 
 worlds); `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"`
 (body-space rows propagated through the trees). Newton raises `ValueError` for colored without
 propagation; here that is `InvalidArgumentError` (a `ValueError`). `preset="newton"` selects
-`FPGSOptions.newtonSteel`, Newton's equations for the golden-replay differences
+`SteelOptions.newtonSteel`, Newton's equations for the golden-replay differences
 (semi-implicit Euler, Steel bias, no warm start, ...); `iterations` and `velocity_iterations`
 apply on top of either preset.
 
@@ -374,7 +374,7 @@ exists.
 8. **One thread per sim.** No call on a sim is thread-safe. Different sims can run on different
    threads.
 
-The Swift side states the same rules on `FPGSResidentState`: between calls the host may read
+The Swift side states the same rules on `SteelResidentState`: between calls the host may read
 every buffer and write the controls; q, qd and the reset templates change only through the
 solver's state calls; inside run callbacks only GPU work in the run's command touches them.
 
@@ -510,7 +510,7 @@ class SteelVectorEnv:
 
 Two contact sources, chosen per sim (`contacts=`), both inside the resident loop every substep:
 
-- **Built-in**: the solver's analytic narrow phase, the generator `FPGSMetalSolver.run(steps:dt:)`
+- **Built-in**: the solver's analytic narrow phase, the generator `SteelMetalSolver.run(steps:dt:)`
   uses: the ground plane, and one centred sphere, box or capsule per link, all pairs within a
   world except a link and its parent, with friction and restitution averaged.
 - **Collision pipeline**: SteelCollision's `RigidContactGPUProducer` (Documentation/Collision.md)
@@ -613,8 +613,8 @@ bounding box).
 
 A task (observation, reward, termination, auto-reset with a per-world RNG) can run entirely on
 the GPU inside the resident loop, with no task code in the core. The seam already exists in
-`FPGSResidentSolver.run`: `beforeStep`, `afterStep` and `afterReset` callbacks receive the run's
-command buffer and the `FPGSResidentState` buffers, and `run` takes a device `resetMask`
+`SteelResidentSolver.run`: `beforeStep`, `afterStep` and `afterReset` callbacks receive the run's
+command buffer and the `SteelResidentState` buffers, and `run` takes a device `resetMask`
 (UInt32 per world) that the reset kernel consumes. A task is then a small object outside the
 core that owns its kernels and buffers:
 

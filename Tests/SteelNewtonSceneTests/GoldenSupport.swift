@@ -218,7 +218,7 @@ enum Backend: String { case cpu = "CPU", metal = "Metal serial" }
 
 /// What a replay does at a golden's reset event.
 enum ResetHandling {
-    /// Write the initial joint state of the reset worlds back, keep all solver history. FPGS has no
+    /// Write the initial joint state of the reset worlds back, keep all solver history. Steel has no
     /// masked history reset; Newton's skipped-reset leak is 1e-6 m (RESET.md), below tolerance.
     case writeStateOnly
 }
@@ -227,7 +227,7 @@ enum ResetHandling {
 /// applying the golden's reset events.
 func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], backend: Backend) throws -> Trajectory {
     let model = compiled.model
-    let kinematics = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
+    let kinematics = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
     var state = compiled.initialState
     var out = Trajectory()
     func record() {
@@ -241,7 +241,7 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
     record()
     switch backend {
     case .cpu:
-        let solver = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity,
+        let solver = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity,
                                    articulatedContactResponse: compiled.articulatedContactResponse)
         for k in 1...steps {
             try solver.stepChecked(&state, dt: dt)
@@ -251,7 +251,7 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
             record()
         }
     case .metal:
-        let solver = try FPGSMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity,
+        let solver = try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity,
                                          solveMode: .serial,
                                          articulatedContactResponse: compiled.articulatedContactResponse)
         solver.upload(state, resetSolverHistory: true)
@@ -272,13 +272,13 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
 /// scenes without solver history between steps (no contacts).
 func oneStepReplay(_ compiled: CompiledScene, golden: Trajectory, steps: Int, backend: Backend) throws -> Trajectory {
     let model = compiled.model
-    let kinematics = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
+    let kinematics = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
     var out = Trajectory()
     var state = compiled.initialState
     let dt = Float(compiled.dt)
-    let cpu = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
+    let cpu = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
     let metal = backend == .metal
-        ? try FPGSMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity, solveMode: .serial)
+        ? try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity, solveMode: .serial)
         : nil
     func record() {
         out.jointQ.append(compiled.newtonJointQ(state))

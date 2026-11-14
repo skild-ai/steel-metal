@@ -2,7 +2,7 @@
 
 Everything that simulates in steel-metal starts as a **`SceneDescription`** (`Sources/SteelScene`):
 this repository's own description of a rigid multibody scene. `SceneCompiler` turns it into the
-solver model (`FPGSModel`) and, when the solver's built-in narrow phase cannot hold the collision
+solver model (`SteelModel`) and, when the solver's built-in narrow phase cannot hold the collision
 geometry, into the inputs of SteelCollision's contact producer. There are five ways to get one:
 
 | Way in | Code | Command |
@@ -66,7 +66,7 @@ with producer contacts, for scripts and tests that do not want the viewer.
 | `excludedShapePairs` | shape pairs that never collide |
 | `visuals` | drawn-only meshes (`TriangleMesh`) or shapes on a body or the world, with a color |
 | `actuators` | the source model's actuators (informational) |
-| `worldCount`, `timing`, `solver`, `gravity`, `camera` | worlds; frame duration and substeps; `FPGSOptions`, solve mode and articulated contact response; a suggested view |
+| `worldCount`, `timing`, `solver`, `gravity`, `camera` | worlds; frame duration and substeps; `SteelOptions`, solve mode and articulated contact response; a suggested view |
 
 Kinematics are Newton's, which is also the convention of URDF and MJCF once frames are placed:
 `X_world_child = X_world_parent * parentFrame * J(q) * childFrame^-1`, `J(q)` a translation along
@@ -88,7 +88,7 @@ and body shapes copied, statics shared, exclusions copied); the viewer's `--worl
 `SceneCompiler.compile(_:options:)`; `SceneCompileOptions(lenient:contacts:maxHullVertices:)`.
 
 **Contact source** (`SceneContactSource`): `.automatic` (default) dry-runs the built-in mapping
-and keeps FPGS's built-in narrow phase when it represents the geometry exactly (spheres, boxes,
+and keeps Steel's built-in narrow phase when it represents the geometry exactly (spheres, boxes,
 capsules, one per body at its origin, static shapes, the z = 0 ground); otherwise the scene goes to
 SteelCollision's producer and `CompiledScene.contacts` holds a `RigidContactBinding`: the
 collision scene, the solver-body to collision-body map, the per-world export identities and the
@@ -111,7 +111,7 @@ On the producer path:
 | collision group | Newton's group rule per collider (`RigidCollisionFilter.newton`) | exact |
 | world | export identity per collider; worlds replicate world 0 | exact for replicated topologies |
 | excluded shape pairs | `excludedShapePairs` per collider, replicated per world | exact (Newton's parent/child filters arrive as exclusions) |
-| torsional / rolling friction | per solver body (`FPGSModel.bodyAngularFriction`); the static side of a contact counts as the ground's (Documentation/Friction.md) | exact for one value per body |
+| torsional / rolling friction | per solver body (`SteelModel.bodyAngularFriction`); the static side of a contact counts as the ground's (Documentation/Friction.md) | exact for one value per body |
 | friction / restitution combine | the solver options' `frictionCombine` / `restitutionCombine` (average, min, multiply, max) | exact |
 
 ### Rejected features
@@ -141,7 +141,7 @@ mode applies the approximation in brackets and lists it in `CompiledScene.issues
 | `contactMaterial` | non-finite or negative torsional/rolling friction; shapes of one body (or static shapes, on the producer path) with different torsional/rolling friction, which the solver holds per body (lenient: the larger); restitution outside [0, 1] |
 | `hullSize` | hulls above `maxHullVertices` (lenient: reduced from inside) |
 | `worlds` | worlds with different structure or filters, world-specific static geometry that differs (always) |
-| `solverOption` | (Newton adapter) a Steel option without an FPGS counterpart at a non-default value |
+| `solverOption` | (Newton adapter) a Steel option without an Steel counterpart at a non-default value |
 | `malformed` | a description that fails `validate()` (always) |
 
 ## URDF
@@ -264,7 +264,7 @@ SteelDemos, SteelControl, SteelC or the viewer's `SteelViewer` imports `SteelSce
 The conversion keeps indices (body, joint and shape `i` stay `i`) and Newton's coordinate and dof
 layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. Newton-only
 features are reported by the adapter with the compiler's features: Steel options without an
-FPGS counterpart (`solverOption`), `condim >= 4` and `torsion_radius` (`contactMaterial`), an
+Steel counterpart (`solverOption`), `condim >= 4` and `torsion_radius` (`contactMaterial`), an
 augmented drive with a finite effort below 1e5 (`driveEffortLimit`: Steel clamps only the
 explicit part of the drive, which the solver cannot do), `enable_joint_friction`
 (`jointFriction`). Limits are applied only when `enable_joint_limits`, velocity limits only with
@@ -400,7 +400,7 @@ swift run -c release arm-push-box
   per-body speed caps (1); per-body linear damping; nonzero spring rest coordinates (2: toaster,
   toy_piano). The Metal kernel cap of 32 joints per articulation stops toy_well (47 joints) on
   Metal. Massless intermediate bodies (MJCF multi-joint chains) rely on composite inertia; a
-  check that FPGS handles a zero-mass link with zero inertia in every path would help.
+  check that Steel handles a zero-mass link with zero inertia in every path would help.
 - **Collision (SteelCollision)**: the CPU convex narrow phase accepts at most 64 hull vertices
   (`ConvexNarrowPhase.maximumHullVertices`) against 256 on Metal, which is why the default hull
   budget is 64; and it fails GJK on toy_piano (colliders 28 and 54, `didNotConverge(stage: gjk)`)

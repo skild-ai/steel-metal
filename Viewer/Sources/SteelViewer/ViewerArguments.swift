@@ -45,7 +45,7 @@ public struct ViewerArguments {
 
     public static var usage: String {
         let backends = DemoBackend.all.map(\.description).joined(separator: ", ")
-        let modes = FPGSGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", ")
+        let modes = SteelGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", ")
         let loaders = ContentLoaders.entries.map { "  steel-viewer \($0.command) <path> [options]".padding(toLength: 46, withPad: " ", startingAt: 0) + $0.summary }
             .joined(separator: "\n")
         return """
@@ -128,7 +128,7 @@ public struct ViewerArguments {
                 parsed.configuration.backend = backend
             case "--mode":
                 let text = try value(flag)
-                guard let mode = FPGSGPUSolveMode(rawValue: text) else { throw fail("unknown mode \(text)") }
+                guard let mode = SteelGPUSolveMode(rawValue: text) else { throw fail("unknown mode \(text)") }
                 parsed.configuration.backend = .metal(mode)
             case "--paused": parsed.paused = true
             case "--no-controller": parsed.configuration.usesDefaultController = false

@@ -58,7 +58,7 @@ struct SettingsPanel: View {
             }
             Picker("Contact response", selection: Binding(get: { model.settings.articulatedContactResponse },
                                                           set: { response in model.change { $0.select(response: response) } })) {
-                ForEach(FPGSArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(SteelArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             if !model.settings.isNewtonCombination {
                 Text("colored with immediate is the historical dense-row schedule (not a Newton combination); choosing either control again applies Newton's rule: colored requires propagation.")

@@ -55,10 +55,10 @@ extension SceneCompiler {
 
 /// Newton's names for the description's layout maps.
 extension CompiledScene {
-    public func newtonJointQ(_ state: FPGSState) -> [Float] { jointQ(state) }
-    public func newtonJointQd(_ state: FPGSState) -> [Float] { jointQd(state) }
-    public func newtonBodyStates(_ fpgs: [FPGSBodyState]) -> [SceneBodyState] { bodyStates(fpgs) }
-    public func write(newtonJointQ q: [Float], jointQd qd: [Float], into state: inout FPGSState, worlds: Set<Int>? = nil) {
+    public func newtonJointQ(_ state: SteelState) -> [Float] { jointQ(state) }
+    public func newtonJointQd(_ state: SteelState) -> [Float] { jointQd(state) }
+    public func newtonBodyStates(_ steel: [SteelBodyState]) -> [SceneBodyState] { bodyStates(steel) }
+    public func write(newtonJointQ q: [Float], jointQd qd: [Float], into state: inout SteelState, worlds: Set<Int>? = nil) {
         write(jointQ: q, jointQd: qd, into: &state, worlds: worlds)
     }
 }
@@ -112,7 +112,7 @@ struct NewtonSceneConverter {
     func worldCount() throws -> Int {
         guard let w = doc.worlds, w.count > 1 else { return 1 }
         if let b = w.body.firstIndex(where: { $0 < 0 }) {
-            throw fail(.worlds, "worlds.body[\(b)]", "a global (world -1) dynamic body in a \(w.count)-world scene: FPGS replicates every body per world")
+            throw fail(.worlds, "worlds.body[\(b)]", "a global (world -1) dynamic body in a \(w.count)-world scene: Steel replicates every body per world")
         }
         if let j = w.joint.firstIndex(where: { $0 < 0 }) {
             throw fail(.worlds, "worlds.joint[\(j)]", "a global (world -1) joint in a \(w.count)-world scene")
@@ -214,7 +214,7 @@ struct NewtonSceneConverter {
             return effort > 0 ? effort : nil
         }
         if driven && effort > 0 && effort < NewtonSceneConversion.unboundedEffort {
-            try report(.driveEffortLimit, "\(location).effort", "augmented drive with effort limit \(effort): Steel clamps only the explicit drive force, FPGS would solve a bounded drive row (lenient: unbounded)")
+            try report(.driveEffortLimit, "\(location).effort", "augmented drive with effort limit \(effort): Steel clamps only the explicit drive force, Steel would solve a bounded drive row (lenient: unbounded)")
         }
         return nil
     }

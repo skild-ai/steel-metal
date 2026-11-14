@@ -1,11 +1,11 @@
 # Demos
 
-`SteelDemos` holds the demo scenes of `avbd-metal`'s `GPUSimDemos` that the Steel/FPGS solver
+`SteelDemos` holds the demo scenes of `avbd-metal`'s `GPUSimDemos` that the Steel/Steel solver
 can run: rigid bodies, stacks, articulations, joints, drives and robots built from primitives.
 They are headless (this repository has no renderer). `steel-demo` runs them from the command
 line, and a trajectory file lets a future viewer play a run back.
 
-Source: `avbd-metal`, branch `codex/fpgs-ordered-colored-solve`, commit `2f70381`,
+Source: `avbd-metal`, branch `codex/steel-ordered-colored-solve`, commit `2f70381`,
 `Sources/GPUSimDemos`.
 
 ## What was ported
@@ -32,7 +32,7 @@ showcases it excluded were not ported.
 steel-metal: `armsweep` (`DemosArmSweep.swift`), a keyframed servo arm that shows the control
 seam (Documentation/Control.md). `chain`,
 `springRatio`, `swirl`, `gearclock` and `androidCoaster` were never in the catalogue but are
-public builders, kept for tests; `springRatio` uses finite springs, which FPGS does not support.
+public builders, kept for tests; `springRatio` uses finite springs, which Steel does not support.
 
 ## What was left out, and why
 
@@ -51,14 +51,14 @@ public builders, kept for tests; `springRatio` uses finite springs, which FPGS d
 `DemoCatalog.entries` lists all 36 ported demos plus `armsweep`, each with a name, a one-line
 summary, tags and `makeScene(scale:params:)`. `DemoCatalog.unavailable` is empty: `treadmill`,
 whose paddle wheels are prescribed rotating surfaces (`PhysicsScene.spinners`), runs once contacts
-come from SteelCollision's producer, refreshed every substep (FPGS rejects it on built-in contacts
-with `FPGSInputError.kinematicContactsRequireExternalStream`).
+come from SteelCollision's producer, refreshed every substep (Steel rejects it on built-in contacts
+with `SteelInputError.kinematicContactsRequireExternalStream`).
 
 
 ### Contacts
 
 `DemoRunConfiguration.contacts` (`steel-demo run --contacts automatic|built-in|producer`) picks
-the contact source. FPGS's built-in narrow phase covers analytic boxes, spheres and capsules, one
+the contact source. Steel's built-in narrow phase covers analytic boxes, spheres and capsules, one
 shape per dynamic body at the body origin, static shapes at their own pose, and a ground plane.
 `DemoContactSupport.classify(_:)` reports which scenes this reproduces exactly; with the default
 `automatic`, every other scene runs on SteelCollision's producers (`RigidContactCPUProducer` for
@@ -73,7 +73,7 @@ demo did with avbd-metal's AVBD pipeline:
 
 The contact source is chosen in `DemoSetup` and applied by `DemoSolver`, so `steel-demo` and
 `steel-viewer demo` behave alike. On Metal the producer runs inside the resident loop
-(`FPGSResidentSolver` with `RigidContactGPUProducer`): poses are published, contacts detected and
+(`SteelResidentSolver` with `RigidContactGPUProducer`): poses are published, contacts detected and
 the step solved on the GPU, every substep, in one command buffer per `advance`, with no host
 round trip. Scenes the resident loop does not take (prescribed rotating surfaces: `treadmill`;
 sleeping) keep the host path (state read back each substep), as does the CPU oracle with
@@ -130,13 +130,13 @@ swift run -c release steel-demo run <name> [options]
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--backend <b>` | `cpu` (`FPGSCPUSolver`, the oracle) or `metal-<mode>` for each `FPGSGPUSolveMode` (`metal-serial`: one SIMD group per world, the throughput path; `metal-colored`: colored contact groups, the latency path). A bare mode name also works | `metal-serial` |
+| `--backend <b>` | `cpu` (`SteelCPUSolver`, the oracle) or `metal-<mode>` for each `SteelGPUSolveMode` (`metal-serial`: one SIMD group per world, the throughput path; `metal-colored`: colored contact groups, the latency path). A bare mode name also works | `metal-serial` |
 | `--mode <m>` | GPU solve mode; implies Metal | |
-| `--worlds <n>` | Batched copies of the scene in one model (`FPGSSceneCompiler.compile(worlds:)`) | 1 |
+| `--worlds <n>` | Batched copies of the scene in one model (`SteelSceneCompiler.compile(worlds:)`) | 1 |
 | `--steps <n>` | Scene frames to simulate | 120 |
 | `--dt <s>` | Frame length | the scene's `settings.dt` |
 | `--substeps <n>` | Solver steps per frame (solver `dt` = frame `dt` / substeps) | 4 |
-| `--iterations <n>`, `--velocity-iterations <n>` | FPGS position and velocity iterations | 6, 1 |
+| `--iterations <n>`, `--velocity-iterations <n>` | Steel position and velocity iterations | 6, 1 |
 | `--scale <n>` | `avbd-metal` size picker: 1 (original), 2, 4, 8, 16 | 1 |
 | `--param key=value` | Demo tunable (only `gaudifunicular` has any) | |
 | `--rows <n>` | Constraint rows per world | compiler recommendation |
@@ -145,10 +145,10 @@ swift run -c release steel-demo run <name> [options]
 | `--json` | Machine-readable result | |
 | `--no-controller` | Do not run the demo's default controller | the controller runs |
 
-Solver settings default to the FPGS preset of `avbd-metal`'s demo app: 4 substeps per scene
+Solver settings default to the Steel preset of `avbd-metal`'s demo app: 4 substeps per scene
 frame, 6 position iterations, 1 velocity iteration, 1 impact-completion sweep and point
-contacts (`patchWrenchContacts = false`); everything else is `FPGSOptions()`. The scenes'
-own `settings.iterations` are AVBD settings and are not used by FPGS (the app ignored them
+contacts (`patchWrenchContacts = false`); everything else is `SteelOptions()`. The scenes'
+own `settings.iterations` are AVBD settings and are not used by Steel (the app ignored them
 too). Like the app, the runner grows the row capacity when a step overflows it; it restarts
 the run from the initial state, so the reported run is complete and exact.
 
@@ -160,10 +160,10 @@ therefore submits one frame per Metal command buffer.
 The runner steps through `DemoSolver`, which wraps the CPU oracle or the Metal solver behind one
 interface (`advance`, `download`, `uploadControls`, `upload`); the viewer uses the same type.
 
-Backends and modes come from `FPGSGPUSolveMode.allCases`, so a new solve mode becomes a new
+Backends and modes come from `SteelGPUSolveMode.allCases`, so a new solve mode becomes a new
 `metal-<mode>` backend without changes here. A solver option that is not a solve mode (for
 example an articulated-contact response choice) would need one new flag that sets the
-corresponding `FPGSOptions` field in `DemoRunConfiguration.options()`.
+corresponding `SteelOptions` field in `DemoRunConfiguration.options()`.
 
 Output: the schedule, ms per frame, ms per solver step, world-steps per second (solver steps
 times worlds per wall-clock second), real-time factor and, on Metal, GPU time per step; a state
@@ -195,7 +195,7 @@ errors      none
 `trajectory.bin`: little-endian `float32`, frame-major, `[frame][world][body][7]` with
 `px py pz qx qy qz qw` per body (position of the body origin and its unit orientation
 quaternion, world frame, z up). Body order inside a world is the order of `bodies` in the index
-(FPGS order: articulation-first, not authoring order). Size: `frames * worlds * bodiesPerWorld * 28`
+(Steel order: articulation-first, not authoring order). Size: `frames * worlds * bodiesPerWorld * 28`
 bytes. Worlds are batched copies at the same place; a viewer offsets them itself.
 
 `trajectory.json`:
@@ -226,8 +226,8 @@ step. Other processes were using the GPU at the same time, so treat the numbers 
 All 105 runs finished without solver errors and with finite state, with two exceptions:
 
 - `gaudifunicular` on `metal-serial`: 9564 DOFs in one world exceed the serial schedule's
-  on-chip velocity budget (8144 floats); `FPGSMetalSolver` reports
-  `FPGSMetalModelError.worldDofs` and asks for colored solving. It runs colored.
+  on-chip velocity budget (8144 floats); `SteelMetalSolver` reports
+  `SteelMetalModelError.worldDofs` and asks for colored solving. It runs colored.
 - `boxofboxes` overflowed the compiler's recommended row capacity (2700 rows; the dense lattice
   demands about 2900-3000) on all three backends. The runner now grows the capacity and restarts,
   as the app did; the numbers below are from that rerun (4050 rows).
@@ -288,8 +288,8 @@ closures; this was not investigated further.
 
 - `Tests/SteelDemosTests` (`swift test --filter SteelDemosTests`): every catalogued demo compiles
   for both tree budgets and runs two frames of two substeps on the CPU oracle and on Metal in
-  every `FPGSGPUSolveMode` without solver errors or non-finite state; a scene too wide for the
-  serial schedule's on-chip velocity array (`FPGSMetalModelError.worldDofs`) is accepted on
+  every `SteelGPUSolveMode` without solver errors or non-finite state; a scene too wide for the
+  serial schedule's on-chip velocity array (`SteelMetalModelError.worldDofs`) is accepted on
   serial and must then run colored. Also: catalogue consistency, backend names, batched worlds
   stay identical, and a trajectory round trip. `STEEL_DEMO_SMOKE_FRAMES` raises the frame count.
 - Solver tests that use demo scenes run in `SteelMetalTests`.

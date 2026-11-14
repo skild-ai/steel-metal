@@ -4,16 +4,16 @@ import SteelControl
 import SteelCore
 import SteelMetal
 
-/// Where a demo runs. Metal modes come from `FPGSGPUSolveMode`, so a new
+/// Where a demo runs. Metal modes come from `SteelGPUSolveMode`, so a new
 /// solve mode appears here (and in the CLI) without edits.
 public enum DemoBackend: Hashable, Sendable, CustomStringConvertible {
-    /// `FPGSCPUSolver`, the inspectable reference implementation.
+    /// `SteelCPUSolver`, the inspectable reference implementation.
     case cpu
-    /// `FPGSMetalSolver` with the given GPU schedule.
-    case metal(FPGSGPUSolveMode)
+    /// `SteelMetalSolver` with the given GPU schedule.
+    case metal(SteelGPUSolveMode)
 
     public static var all: [DemoBackend] {
-        [.cpu] + FPGSGPUSolveMode.allCases.map { .metal($0) }
+        [.cpu] + SteelGPUSolveMode.allCases.map { .metal($0) }
     }
 
     public var description: String {
@@ -28,12 +28,12 @@ public enum DemoBackend: Hashable, Sendable, CustomStringConvertible {
         let lowered = name.lowercased()
         if lowered == "cpu" { self = .cpu; return }
         let modeName = lowered.hasPrefix("metal-") ? String(lowered.dropFirst(6)) : lowered
-        guard let mode = FPGSGPUSolveMode(rawValue: modeName) else { return nil }
+        guard let mode = SteelGPUSolveMode(rawValue: modeName) else { return nil }
         self = .metal(mode)
     }
 }
 
-/// Solver settings for one headless run. The defaults reproduce the FPGS
+/// Solver settings for one headless run. The defaults reproduce the Steel
 /// preset of avbd-metal's demo app: four solver substeps per authored scene
 /// step, six position iterations, one velocity iteration, one impact
 /// completion sweep, point contacts instead of coupled patch wrenches.
@@ -69,8 +69,8 @@ public struct DemoRunConfiguration: Sendable {
 
     public init() {}
 
-    public func options() -> FPGSOptions {
-        var options = FPGSOptions()
+    public func options() -> SteelOptions {
+        var options = SteelOptions()
         options.iterations = max(1, iterations)
         options.velocityIterations = max(0, velocityIterations)
         options.impactCompletionIterations = impactCompletionIterations
@@ -139,10 +139,10 @@ public struct DemoRunResult: Sendable {
 
 /// Why a run stopped early.
 public enum DemoRunFailure: Sendable, CustomStringConvertible {
-    /// `FPGSSceneCompiler` rejected the scene.
+    /// `SteelSceneCompiler` rejected the scene.
     case compile(String)
     /// The model exceeds a fixed Metal kernel limit for this schedule
-    /// (`FPGSMetalModelError`), for example a world too wide for serial solving.
+    /// (`SteelMetalModelError`), for example a world too wide for serial solving.
     case metalModelLimit(String)
     /// Metal device, pipeline or buffer setup failed.
     case setup(String)
@@ -179,7 +179,7 @@ public enum DemoRunError: Error, CustomStringConvertible {
     }
 }
 
-/// Body poses of one recorded frame, in FPGS body order over all worlds.
+/// Body poses of one recorded frame, in Steel body order over all worlds.
 public struct DemoFrame {
     public var index: Int
     public var time: Double
@@ -205,7 +205,7 @@ public enum DemoRunner {
     public static func run(scene: PhysicsScene, name: String,
                            configuration config: DemoRunConfiguration,
                            recorder: DemoTrajectoryRecorder? = nil,
-                           makeController: ((FPGSCompiledScene) throws -> Controller?)? = nil) throws -> DemoRunResult {
+                           makeController: ((SteelCompiledScene) throws -> Controller?)? = nil) throws -> DemoRunResult {
         let setup = try DemoSetup(scene: scene, name: name, configuration: config)
         let frameDt = setup.frameDt
         var result = DemoRunResult(
@@ -217,7 +217,7 @@ public enum DemoRunner {
 
         let clock = ContinuousClock()
         let compileStart = clock.now
-        let compiled: FPGSCompiledScene
+        let compiled: SteelCompiledScene
         do {
             compiled = try setup.compile()
         } catch {
@@ -240,7 +240,7 @@ public enum DemoRunner {
             return result
         }
         result.warnings = compiled.support.warnings.map(\.message)
-        result.bodiesPerWorld = compiled.bodyMap.sceneBodyOfFPGSBody.count
+        result.bodiesPerWorld = compiled.bodyMap.sceneBodyOfSteelBody.count
         result.dofsPerWorld = compiled.model.dofCount / max(compiled.model.worldCount, 1)
         var capacity = setup.initialCapacity(for: compiled)
         // Like avbd-metal's app, grow the row capacity when a step overflows
@@ -268,9 +268,9 @@ public enum DemoRunner {
     /// One run at a fixed row capacity. A row-capacity overflow is reported
     /// to the caller, which retries from the initial state with more rows.
     private static func attempt(_ partial: DemoRunResult, scene: PhysicsScene,
-                                compiled: FPGSCompiledScene,
+                                compiled: SteelCompiledScene,
                                 configuration config: DemoRunConfiguration,
-                                capacity: FPGSCapacity, dt: Float, frameDt: Float,
+                                capacity: SteelCapacity, dt: Float, frameDt: Float,
                                 recorder: DemoTrajectoryRecorder?, controller: Controller?,
                                 contacts: DemoContacts?) -> Attempt {
         var result = partial
@@ -279,8 +279,8 @@ public enum DemoRunner {
         let options = config.options()
         var overflow: Int?
         // Forward kinematics only: no built-in pair storage.
-        let kinematics = FPGSCPUSolver(model: model, options: options,
-                                       capacity: FPGSCapacity(maxRowsPerWorld: 64),
+        let kinematics = SteelCPUSolver(model: model, options: options,
+                                       capacity: SteelCapacity(maxRowsPerWorld: 64),
                                        contactStorage: .externalOnly)
         var state = compiled.initialState
         recorder?.begin(scene: scene, compiled: compiled, configuration: config, frameDt: frameDt)
@@ -304,7 +304,7 @@ public enum DemoRunner {
             try controller?.prepare(for: layout)
             solver = try DemoSolver(model: model, state: state, options: options, capacity: capacity,
                                     backend: config.backend, contacts: contacts)
-        } catch let error as FPGSMetalModelError {
+        } catch let error as SteelMetalModelError {
             result.failure = .metalModelLimit("\(error)")
             return finished(result, brokenClosures: 0)
         } catch {
@@ -336,7 +336,7 @@ public enum DemoRunner {
                 stepping += clock.now - start
                 if let demanded = DemoSolver.rowOverflowDemand(error) {
                     overflow = demanded
-                } else if error is FPGSMetalModelError {
+                } else if error is SteelMetalModelError {
                     result.failure = .metalModelLimit("\(error)")
                 } else {
                     let within = count == 1 ? "" : " (within frames \(frame)..<\(frame + count))"
@@ -361,8 +361,8 @@ public enum DemoRunner {
         return finished(result, brokenClosures: solver.brokenClosureCount)
     }
 
-    private static func finish(_ partial: DemoRunResult, state: FPGSState,
-                               kinematics: FPGSCPUSolver, peakRows: Int, rowCapacity: Int,
+    private static func finish(_ partial: DemoRunResult, state: SteelState,
+                               kinematics: SteelCPUSolver, peakRows: Int, rowCapacity: Int,
                                brokenClosures: Int,
                                recorder: DemoTrajectoryRecorder?) -> DemoRunResult {
         var result = partial
@@ -376,7 +376,7 @@ public enum DemoRunner {
         return result
     }
 
-    static func summarize(_ state: FPGSState, kinematics: FPGSCPUSolver,
+    static func summarize(_ state: SteelState, kinematics: SteelCPUSolver,
                           peakRows: Int, rowCapacity: Int,
                           brokenClosures: Int) -> DemoStateSummary {
         let finite = state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite)

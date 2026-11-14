@@ -1,6 +1,6 @@
 /// Constant PD set-points: holds the drive targets of chosen dofs at fixed values in every world.
 ///
-/// The drive gains and effort limits are the model's (`FPGSModel.targetKe`, `targetKd`,
+/// The drive gains and effort limits are the model's (`SteelModel.targetKe`, `targetKd`,
 /// `effortLimit`); this controller only chooses where the drives pull to.
 public final class SetPointController: Controller {
     /// Per-world dof indices this controller drives.

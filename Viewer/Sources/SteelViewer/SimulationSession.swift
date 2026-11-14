@@ -19,10 +19,10 @@ public final class SimulationSession {
     public let backend: DemoBackend
     public let layout: ControlLayout
     /// Host copy of the state after the last frame: coordinates, velocities, time and the controls.
-    public private(set) var state: FPGSState
+    public private(set) var state: SteelState
     /// Frames since creation or the last reset.
     public private(set) var frame = 0
-    public private(set) var capacity: FPGSCapacity
+    public private(set) var capacity: SteelCapacity
     public private(set) var statistics = SessionStatistics()
     /// The error that stopped the session; `reset()` clears it.
     public private(set) var failure: ViewerError?
@@ -37,7 +37,7 @@ public final class SimulationSession {
     /// The joint-space forces the spring added at the last substep, removed before the next.
     private var springForces: [Float] = []
     /// Forward kinematics only (no contact storage), for body poses.
-    private let kinematics: FPGSCPUSolver
+    private let kinematics: SteelCPUSolver
 
     public init(content: SimulationContent, backend: DemoBackend) throws {
         self.content = content
@@ -55,8 +55,8 @@ public final class SimulationSession {
             throw ViewerError.simulation("controller: \(error)")
         }
         solver = try Self.makeSolver(content, settings: settings, state: content.initialState, capacity: content.capacity)
-        kinematics = FPGSCPUSolver(model: content.model, options: content.options,
-                                   capacity: FPGSCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        kinematics = SteelCPUSolver(model: content.model, options: content.options,
+                                   capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
     }
 
     /// Simulated seconds since creation or the last reset.
@@ -252,8 +252,8 @@ public final class SimulationSession {
         return error
     }
 
-    private static func makeSolver(_ content: SimulationContent, settings: SimulationSettings, state: FPGSState,
-                                   capacity: FPGSCapacity) throws -> DemoSolver {
+    private static func makeSolver(_ content: SimulationContent, settings: SimulationSettings, state: SteelState,
+                                   capacity: SteelCapacity) throws -> DemoSolver {
         do {
             return try DemoSolver(model: settings.model(content.model), state: state,
                                   options: settings.options(loaded: content.options), capacity: capacity,

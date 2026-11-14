@@ -138,13 +138,13 @@ final class ClosureControllerTests: XCTestCase {
     }
 }
 
-/// The FPGSState bridge in a closed loop on the CPU solver: a hinge with a PD drive reaches the
+/// The SteelState bridge in a closed loop on the CPU solver: a hinge with a PD drive reaches the
 /// set-point the controller writes, in every world.
 final class StateBridgeTests: XCTestCase {
-    func hinge(worlds: Int) -> FPGSModel {
-        let body = FPGSBody(mass: 1, inertia: F3(0.02, 0.02, 0.02), com: F3(0.25, 0, 0))
-        let joint = FPGSJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 1, 0), targetKe: 50, targetKd: 5)
-        return FPGSModel(articulations: [FPGSArticulation(bodies: [body], joints: [joint])], worlds: worlds,
+    func hinge(worlds: Int) -> SteelModel {
+        let body = SteelBody(mass: 1, inertia: F3(0.02, 0.02, 0.02), com: F3(0.25, 0, 0))
+        let joint = SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 1, 0), targetKe: 50, targetKd: 5)
+        return SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [joint])], worlds: worlds,
                          gravity: F3(0, 0, 0))
     }
 
@@ -152,8 +152,8 @@ final class StateBridgeTests: XCTestCase {
         let model = hinge(worlds: 2)
         let layout = ControlLayout(model: model)
         XCTAssertEqual(layout, ControlLayout(worlds: 2, coordinatesPerWorld: 1, dofsPerWorld: 1))
-        let solver = FPGSCPUSolver(model: model)
-        var state = FPGSState(model: model)
+        let solver = SteelCPUSolver(model: model)
+        var state = SteelState(model: model)
         let controller = try SetPointController(dofs: [0], positions: [0.6])
         try controller.prepare(for: layout)
         let dt: Float = 1.0 / 240

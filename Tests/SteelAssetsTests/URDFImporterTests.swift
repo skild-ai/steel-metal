@@ -73,8 +73,8 @@ final class URDFImporterTests: XCTestCase {
         func trajectory(_ compiled: CompiledScene) throws -> [Float] {
             var model = compiled.model
             model.initialQ[0] = 0.5
-            let solver = FPGSCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
-            var state = FPGSState(model: model)
+            let solver = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
+            var state = SteelState(model: model)
             for _ in 0..<240 { try solver.stepChecked(&state, dt: Float(compiled.dt)) }
             return state.q + state.qd
         }

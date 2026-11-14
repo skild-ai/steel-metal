@@ -50,7 +50,7 @@ final class VisualMappingTests: XCTestCase {
         d.shapes[2].visible = false
         let compiled = try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: true))
         let visuals = VisualScene(description: d, compiled: compiled)
-        let box = compiled.fpgsBodyOfSceneBody[0], hidden = compiled.fpgsBodyOfSceneBody[1]
+        let box = compiled.steelBodyOfSceneBody[0], hidden = compiled.steelBodyOfSceneBody[1]
         func boxes(on body: Int) -> [SIMD3<Float>] {
             visuals.shapes.compactMap { shape in
                 guard shape.attachment == .body(body), case .box(let size) = shape.geometry else { return nil }

@@ -1,4 +1,4 @@
-"""steel_metal: the Steel (FeatherPGS) rigid-body solver on Metal, from Python.
+"""steel_metal: the Steel (Steel) rigid-body solver on Metal, from Python.
 
     import steel_metal as sm
     sim = sm.Sim(sm.pendulum_chain(3), worlds=1024, dt=1/240, substeps=4)

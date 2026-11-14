@@ -1,11 +1,11 @@
-/// A scene feature the FPGS solver model cannot represent exactly. Every rejection names one of
+/// A scene feature the Steel solver model cannot represent exactly. Every rejection names one of
 /// these, so a caller (or a test) can tell exactly which part of Newton's model was not compiled.
 public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     /// D6 joints other than a single dof, DISTANCE and CABLE joints.
     case jointType
     /// A FREE joint below the root of its articulation, or a free root whose `X_p` is not identity.
     case freeJoint
-    /// Articulation structure FPGS cannot hold: several roots in one articulation, a joint whose
+    /// Articulation structure Steel cannot hold: several roots in one articulation, a joint whose
     /// parent is in another articulation, a body that is the child of no joint or of several.
     case articulationTopology
     /// Loop joints (articulation -1) other than BALL and FIXED, or loop joints with drives, limits,
@@ -24,13 +24,13 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     /// Passive damping on FREE or FIXED joints.
     case passiveDamping
     /// An augmented (implicit) drive with a finite effort limit: Newton clamps only the explicit drive
-    /// force; FPGS turns a finite effort into a bounded row (Newton's `drive_mode="rows"`).
+    /// force; Steel turns a finite effort into a bounded row (Newton's `drive_mode="rows"`).
     case driveEffortLimit
     /// Kinematic (prescribed-motion) bodies.
     case kinematicBody
-    /// Nonzero linear damping (FPGS applies its linear drag to every body, Newton to free roots).
+    /// Nonzero linear damping (Steel applies its linear drag to every body, Newton to free roots).
     case linearDamping
-    /// Angular damping that differs between free-root bodies (FPGS has one value).
+    /// Angular damping that differs between free-root bodies (Steel has one value).
     case angularDamping
     /// Per-body speed caps (`max_linear_velocity`, `max_angular_velocity`).
     case speedCap
@@ -45,18 +45,18 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     case shapeOffset
     /// A plane that is not the z = 0 ground, or a plane on a dynamic body, or several planes.
     case plane
-    /// Contact gaps that differ between shapes (FPGS has one global margin).
+    /// Contact gaps that differ between shapes (Steel has one global margin).
     case contactGap
     /// Friction/restitution combine other than "average", torsional/rolling friction (condim >= 4,
     /// torsion radius), compliant contact.
     case contactMaterial
-    /// Collision groups, filters or worlds that cannot be expressed as FPGS body-pair exclusions
+    /// Collision groups, filters or worlds that cannot be expressed as Steel body-pair exclusions
     /// (for example a body excluded from the ground plane only).
     case collisionFilter
-    /// Multi-world structure FPGS cannot replicate: global dynamic bodies, worlds with different
+    /// Multi-world structure Steel cannot replicate: global dynamic bodies, worlds with different
     /// topology, world-specific static geometry that differs between worlds.
     case worlds
-    /// A Steel solver option without an FPGS counterpart (or with a non-default value).
+    /// A Steel solver option without an Steel counterpart (or with a non-default value).
     case solverOption
     /// A convex hull with more vertices than SteelCollision's producers accept
     /// (`ConvexAssetLimits.maximumVerticesPerHull`, 256); lenient: reduced from inside to that many

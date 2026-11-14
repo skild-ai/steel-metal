@@ -9,11 +9,11 @@ import SteelViewerRender
 public struct SimulationContent {
     /// The demo name or scene folder name.
     public var name: String
-    public var model: FPGSModel
-    public var initialState: FPGSState
-    public var options: FPGSOptions
+    public var model: SteelModel
+    public var initialState: SteelState
+    public var options: SteelOptions
     /// Row capacity to start with; the session grows it when a step overflows it.
-    public var capacity: FPGSCapacity
+    public var capacity: SteelCapacity
     /// Seconds per frame (one call of `SimulationSession.step()`).
     public var frameDt: Float
     /// Solver substeps per frame.
@@ -37,8 +37,8 @@ public struct SimulationContent {
     /// the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
 
-    public init(name: String, model: FPGSModel, initialState: FPGSState, options: FPGSOptions,
-                capacity: FPGSCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
+    public init(name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
+                capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
                 controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
                 contacts: DemoContacts? = nil) {
         self.name = name

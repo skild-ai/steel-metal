@@ -12,18 +12,18 @@ import simd
 /// Classify a solver error into a C status code.
 func steelClassify(_ error: Error) -> steel_status {
     switch error {
-    case let error as FPGSMetalRunError:
+    case let error as SteelMetalRunError:
         switch error {
         case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
-    case let error as FPGSStepError:
+    case let error as SteelStepError:
         switch error {
         case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         }
-    case let error as FPGSResidentError:
+    case let error as SteelResidentError:
         switch error {
         case .failedWorlds: return steel_status(STEEL_ERROR_SIM_FAILED)
         case .contactsIncomplete: return steel_status(STEEL_ERROR_CAPACITY)
@@ -31,22 +31,22 @@ func steelClassify(_ error: Error) -> steel_status {
         case .reentrant, .invalidWorlds, .invalidState, .foreignSnapshot:
             return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
         }
-    case let error as FPGSConfigurationError:
+    case let error as SteelConfigurationError:
         switch error {
         // Newton raises ValueError for this combination.
         case .coloredRequiresPropagation: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         }
-    case is FPGSMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
-    case is FPGSInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
-    case is FPGSShaderResourceError: return steel_status(STEEL_ERROR_METAL)
+    case is SteelMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
+    case is SteelInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+    case is SteelShaderResourceError: return steel_status(STEEL_ERROR_METAL)
     default: return steel_status(STEEL_ERROR_METAL)
     }
 }
 
 /// The shader directory as a C string with static storage.
 func steelShaderDirectory() throws -> UnsafePointer<CChar> {
-    let path = try FPGSShaderResources.shaderDirectory().path
+    let path = try SteelShaderResources.shaderDirectory().path
     shaderDirectoryLock.lock()
     defer { shaderDirectoryLock.unlock() }
     if let cached = shaderDirectoryString { return UnsafePointer(cached) }
@@ -88,7 +88,7 @@ struct SteelShapeRecord {
     var vertices: [F3]
 
     /// A centred primitive the built-in narrow phase represents exactly.
-    var builtIn: FPGSShape? {
+    var builtIn: SteelShape? {
         guard group == 0, pose == .identity else { return nil }
         switch type {
         case steel_shape_type(STEEL_SHAPE_SPHERE): return .sphere(radius: size.x)
@@ -111,7 +111,7 @@ struct SteelLinkRecord {
 
 /// Template for one world: a list of articulations, each a list of links,
 /// plus collision shapes and filters. Validates eagerly, because
-/// FPGSModel/FPGSJoint construction uses preconditions that would terminate
+/// SteelModel/SteelJoint construction uses preconditions that would terminate
 /// the host process.
 final class SteelModelBuilder {
     private(set) var articulations: [[steel_link_desc]] = []
@@ -175,7 +175,7 @@ final class SteelModelBuilder {
         }
         if articulations.isEmpty { beginArticulation() }
         let index = Int32(articulations[articulations.count - 1].count)
-        guard let type = FPGSJointType(rawValue: link.joint_type) else {
+        guard let type = SteelJointType(rawValue: link.joint_type) else {
             throw SteelCError.invalid("unknown joint type \(link.joint_type)")
         }
         if index == 0 {
@@ -362,12 +362,12 @@ final class SteelModelBuilder {
     /// their shape for the built-in narrow phase (and the ground plane is
     /// the model's); otherwise contacts come from the collision pipeline and
     /// the model has no shapes. A link never collides with its parent link.
-    func makeModel(worlds: Int, builtInShapes: Bool) throws -> FPGSModel {
+    func makeModel(worlds: Int, builtInShapes: Bool) throws -> SteelModel {
         let nonEmpty = articulations.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { throw SteelCError.invalid("model has no links") }
         var bodyBase = 0
         var excluded = Set<UInt64>()
-        var shapeOf = [FPGSShape](repeating: .none, count: links.count)
+        var shapeOf = [SteelShape](repeating: .none, count: links.count)
         var frictionOf = links.map(\.desc.friction), restitutionOf = links.map(\.desc.restitution)
         if builtInShapes {
             for shape in shapes {
@@ -376,15 +376,15 @@ final class SteelModelBuilder {
                 restitutionOf[shape.link] = shape.restitution
             }
         }
-        let built = nonEmpty.map { links -> FPGSArticulation in
+        let built = nonEmpty.map { links -> SteelArticulation in
             defer { bodyBase += links.count }
             let bodies = links.enumerated().map { index, link in
-                FPGSBody(mass: link.mass, inertia: F3(tuple3(link.inertia)), com: F3(tuple3(link.com)),
+                SteelBody(mass: link.mass, inertia: F3(tuple3(link.inertia)), com: F3(tuple3(link.com)),
                          shape: shapeOf[bodyBase + index], friction: frictionOf[bodyBase + index],
                          restitution: restitutionOf[bodyBase + index], gravityScale: link.gravity_scale)
             }
             let joints = links.enumerated().map { index, link in
-                FPGSJoint(type: FPGSJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
+                SteelJoint(type: SteelJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
                           parentAnchor: transform(link.parent_anchor), childAnchor: transform(link.child_anchor),
                           axis: F3(tuple3(link.axis)), armature: link.armature,
                           targetKe: link.target_ke, targetKd: link.target_kd,
@@ -396,9 +396,9 @@ final class SteelModelBuilder {
                 let a = UInt64(bodyBase + Int(link.parent)), b = UInt64(bodyBase + index)
                 excluded.insert(min(a, b) << 32 | max(a, b))
             }
-            return FPGSArticulation(bodies: bodies, joints: joints)
+            return SteelArticulation(bodies: bodies, joints: joints)
         }
-        var model = FPGSModel(articulations: built, worlds: worlds, gravity: F3(gravity))
+        var model = SteelModel(articulations: built, worlds: worlds, gravity: F3(gravity))
         model.collisionExcluded = excluded
         model.groundEnabled = builtInShapes && ground.enabled
         model.groundFriction = ground.friction
@@ -408,7 +408,7 @@ final class SteelModelBuilder {
 
     var linkCount: Int { links.count }
 
-    /// Layout of a link from joint types alone (model order), as FPGSModel lays it out.
+    /// Layout of a link from joint types alone (model order), as SteelModel lays it out.
     func linkInfo(_ link: Int, coordStart: Int? = nil, dofStart: Int? = nil) throws -> steel_link_info {
         guard links.indices.contains(link) else {
             throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
@@ -419,12 +419,12 @@ final class SteelModelBuilder {
         }
         var coord = 0, dof = 0
         for record in links[..<link] {
-            let type = FPGSJointType(rawValue: record.desc.joint_type)!
+            let type = SteelJointType(rawValue: record.desc.joint_type)!
             coord += type.coordCount
             dof += type.dofCount
         }
         let record = links[link]
-        let type = FPGSJointType(rawValue: record.desc.joint_type)!
+        let type = SteelJointType(rawValue: record.desc.joint_type)!
         var info = steel_link_info()
         info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
         info.name = record.name
@@ -467,8 +467,8 @@ final class SteelSimulation {
     let device: MTLDevice
     let worlds, coordsPerWorld, dofsPerWorld, linksPerWorld: Int
     let dt: Float
-    let resident: FPGSResidentSolver
-    private let model: FPGSModel
+    let resident: SteelResidentSolver
+    private let model: SteelModel
     /// Link records, names and shapes as the model was when the sim was created.
     let links: [SteelLinkRecord]
     let shapeLinks: [Int]
@@ -489,25 +489,25 @@ final class SteelSimulation {
         guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
             throw SteelCError.invalid("row and contact pair capacities must be at least 1")
         }
-        let mode: FPGSSolveMode
+        let mode: SteelSolveMode
         switch desc.solve_mode {
         case steel_solve_mode(STEEL_SOLVE_SERIAL): mode = .serial
         case steel_solve_mode(STEEL_SOLVE_COLORED): mode = .colored
         default: throw SteelCError.invalid("unknown solve mode \(desc.solve_mode)")
         }
-        let response: FPGSArticulatedContactResponse
+        let response: SteelArticulatedContactResponse
         switch desc.contact_response {
         case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
         case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
         default: throw SteelCError.invalid("unknown contact response \(desc.contact_response)")
         }
-        var options: FPGSOptions
+        var options: SteelOptions
         switch desc.options_preset {
-        case steel_options_preset(STEEL_PRESET_DEFAULT): options = FPGSOptions()
+        case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
         case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
         default: throw SteelCError.invalid("unknown options preset \(desc.options_preset)")
         }
-        let policy: FPGSResidentFailurePolicy
+        let policy: SteelResidentFailurePolicy
         switch desc.failure_policy {
         case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
         case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
@@ -515,12 +515,12 @@ final class SteelSimulation {
         default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
         }
         // Newton's validation: colored requires propagation.
-        let configuration = try FPGSSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
+        let configuration = try SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
+        let capacity = SteelCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
                                     maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
         if let imported = builder.imported {
             let contacts: SceneContactSource
@@ -541,13 +541,13 @@ final class SteelSimulation {
             options.velocityIterations = Int(desc.velocity_iterations)
             if let binding = compiled.contacts {
                 let pipeline = try SteelCollisionPipeline(binding: binding, model: model, linkFriction: linkFriction, device: device)
-                resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model),
+                resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model),
                     producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
                     worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
                     configuration: configuration, failurePolicy: policy)
                 self.pipeline = pipeline
             } else {
-                resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
+                resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: options,
                                                   capacity: capacity, configuration: configuration,
                                                   failurePolicy: policy, device: device)
                 pipeline = nil
@@ -585,13 +585,13 @@ final class SteelSimulation {
             let pipeline = try SteelCollisionPipeline(builder: builder, worlds: worlds, dt: desc.dt,
                                                       linkFriction: linkFriction, device: device)
             model.contactBodyOfShape = pipeline.contactBodyOfShape
-            resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model),
+            resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model),
                 producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
                 worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
                 configuration: configuration, failurePolicy: policy)
             self.pipeline = pipeline
         } else {
-            resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
+            resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: options,
                                               capacity: capacity, configuration: configuration,
                                               failurePolicy: policy, device: device)
             pipeline = nil
@@ -613,7 +613,7 @@ final class SteelSimulation {
     /// [w * links, (w + 1) * links) and DOFs [w * dofs, (w + 1) * dofs).
     /// Returns the per-world link frictions, which the collision pipeline applies to the shapes.
     @discardableResult
-    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout FPGSModel) throws -> [Float]? {
+    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout SteelModel) throws -> [Float]? {
         let bodies = model.bodyCount, dofs = model.dofCount
         func values(_ pointer: UnsafePointer<Float>?, _ count: Int, _ name: String,
                     _ valid: (Float) -> Bool) throws -> [Float]? {
@@ -722,7 +722,7 @@ final class SteelSimulation {
         return (0..<Int(count)).map { Int(pointer[$0]) }
     }
 
-    func source(_ source: steel_source) throws -> FPGSResidentSource {
+    func source(_ source: steel_source) throws -> SteelResidentSource {
         if let host = source.host {
             return .host(Array(UnsafeBufferPointer(start: host, count: Int(source.count))))
         }
@@ -735,7 +735,7 @@ final class SteelSimulation {
 
     func writeState(_ slot: steel_state_slot, worlds: UnsafePointer<UInt32>?, count: UInt64,
                     q: steel_source, qd: steel_source?) throws {
-        let target: FPGSResidentStateSlot
+        let target: SteelResidentStateSlot
         switch slot {
         case steel_state_slot(STEEL_STATE_CURRENT): target = .current
         case steel_state_slot(STEEL_STATE_RESET): target = .reset
@@ -749,7 +749,7 @@ final class SteelSimulation {
     func setState(q: [Float], qd: [Float]) throws {
         guard q.count == model.coordCount else { throw SteelCError.invalid("q has \(q.count) values, expected \(model.coordCount)") }
         guard qd.count == model.dofCount else { throw SteelCError.invalid("qd has \(qd.count) values, expected \(model.dofCount)") }
-        var state = FPGSState(model: model)
+        var state = SteelState(model: model)
         state.q = q
         state.qd = qd
         // Controls are caller-owned inputs: upload validates the zero
@@ -790,7 +790,7 @@ extension SteelSimulation {
             throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
         }
         let record = links[link]
-        let type = FPGSJointType(rawValue: record.desc.joint_type)!
+        let type = SteelJointType(rawValue: record.desc.joint_type)!
         var info = steel_link_info()
         info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
         info.name = record.name
@@ -798,7 +798,7 @@ extension SteelSimulation {
         info.joint_type = record.desc.joint_type
         info.parent = Int32(record.parent)
         info.articulation = UInt32(record.articulation)
-        // FPGS joint j of world 0 is model-wide link j.
+        // Steel joint j of world 0 is model-wide link j.
         info.coord_start = UInt32(model.jointQStart[link])
         info.coord_count = UInt32(type.coordCount)
         info.dof_start = UInt32(model.jointQdStart[link])
@@ -814,6 +814,6 @@ extension SteelSimulation {
 
 /// A snapshot handle: the solver snapshot plus the sim it belongs to.
 final class SteelSnapshot {
-    let snapshot: FPGSResidentSnapshot
-    init(_ snapshot: FPGSResidentSnapshot) { self.snapshot = snapshot }
+    let snapshot: SteelResidentSnapshot
+    init(_ snapshot: SteelResidentSnapshot) { self.snapshot = snapshot }
 }

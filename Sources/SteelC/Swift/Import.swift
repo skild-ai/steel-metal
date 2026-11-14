@@ -19,7 +19,7 @@ final class SteelImportedModel {
     /// Import report and compile approximations, one entry per line:
     /// `kind \t element \t attribute \t reason` (kind: ignored, converted, approximated).
     let report: UnsafeMutablePointer<CChar>
-    /// FPGS body (= model-wide link) of every collision shape, for the shape counts.
+    /// Steel body (= model-wide link) of every collision shape, for the shape counts.
     private(set) var shapeLinks: [Int] = []
     /// Description body of each link added through the C API in the current articulation.
     var addedArticulation: [Int] = []
@@ -59,7 +59,7 @@ final class SteelImportedModel {
 
     /// Compiles the description for `worlds` worlds; compile rejections become typed C errors.
     static func compile(_ description: SceneDescription, worlds: Int, contacts: SceneContactSource,
-                        lenient: Bool, options: FPGSOptions? = nil) throws -> CompiledScene {
+                        lenient: Bool, options: SteelOptions? = nil) throws -> CompiledScene {
         var d = try worlds > 1 ? description.replicated(worlds: worlds) : description
         if let options { d.solver.options = options }
         do {
@@ -115,7 +115,7 @@ final class SteelImportedModel {
         }
     }
 
-    /// Link records in FPGS body order of the one-world compilation: names, joint types,
+    /// Link records in Steel body order of the one-world compilation: names, joint types,
     /// parents, drives and limits of the joint's first dof, as `steel_link_info` reports them.
     func linkRecords(names: SteelNameTable) -> [SteelLinkRecord] {
         let m = layout.model
@@ -132,8 +132,8 @@ final class SteelImportedModel {
                 desc.effort_limit = m.effortLimit[ds]
             }
             let body = Int(m.jointChild[j])
-            let sceneBody = layout.sceneBodyOfFPGSBody[body]
-            let sceneJoint = layout.sceneJointOfFPGSJoint[j]
+            let sceneBody = layout.sceneBodyOfSteelBody[body]
+            let sceneJoint = layout.sceneJointOfSteelJoint[j]
             return SteelLinkRecord(desc: desc, name: names.intern(description.bodies[sceneBody].name),
                                    jointName: names.intern(description.joints[sceneJoint].name),
                                    articulation: Int(m.jointArticulation[j]), parent: Int(m.jointParent[j]))
@@ -144,15 +144,15 @@ final class SteelImportedModel {
 extension SteelCollisionPipeline {
     /// The pipeline of a compiled description: its binding's Metal producer, with per-world link
     /// frictions (domain randomization) written into the colliders of the dynamic bodies.
-    init(binding: RigidContactBinding, model: FPGSModel, linkFriction: [Float]?, device: MTLDevice) throws {
+    init(binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice) throws {
         var scene = binding.scene
         if let linkFriction {
-            var fpgsOfSceneBody: [Int: Int] = [:]
-            for (fpgs, body) in binding.bodyTargets.enumerated() { fpgsOfSceneBody[body] = fpgs }
+            var steelOfSceneBody: [Int: Int] = [:]
+            for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }
             for c in scene.colliders.indices {
-                if let fpgs = fpgsOfSceneBody[scene.colliders[c].body] {
-                    scene.colliders[c].friction = linkFriction[fpgs]
-                    scene.colliders[c].dynamicFriction = linkFriction[fpgs]
+                if let steel = steelOfSceneBody[scene.colliders[c].body] {
+                    scene.colliders[c].friction = linkFriction[steel]
+                    scene.colliders[c].dynamicFriction = linkFriction[steel]
                 }
             }
         }

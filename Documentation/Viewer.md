@@ -32,10 +32,10 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 
 | Option | Meaning |
 | --- | --- |
-| `--backend <b>`, `--mode <m>` | `cpu` or `metal-<mode>` for every `FPGSGPUSolveMode` (generated from the enum, like `steel-demo`); default `metal-serial` |
+| `--backend <b>`, `--mode <m>` | `cpu` or `metal-<mode>` for every `SteelGPUSolveMode` (generated from the enum, like `steel-demo`); default `metal-serial` |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
-| `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `FPGSSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
+| `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `SteelSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
 | `--fixed`, `--floating` | Files: weld the root to the world or put it on a free joint (URDF: fixed by default; MJCF: as authored) |
 | `--scale`, `--dt`, `--substeps`, `--iterations`, `--velocity-iterations`, `--param key=value` | Demos: as in `steel-demo` |
 | `--headless --frames <n> --output <path> [--size WxH]` | No window: simulate `n` frames, write the last one to `path.png`, or every frame (`frame_0000.png` is the initial state) to a directory |
@@ -157,7 +157,7 @@ Python hook keeps `ExternalPlayer` on the main thread.
 ### Where poses come from
 
 In the window, the session writes poses straight into the ring's shared buffers: the resident
-solver's own pose buffers (fresh after every run), `FPGSBodyPosePublisher` for the Metal solver
+solver's own pose buffers (fresh after every run), `SteelBodyPosePublisher` for the Metal solver
 (one small command after the frame), or forward kinematics on the CPU backend
 (`DemoSolver.publishPoses(into:)`). There is no state download for the poses and no CPU forward
 kinematics on Metal. The host still copies `q`/`qd` (about 0.01 ms) once per frame, because
@@ -215,7 +215,7 @@ off by default and can be switched on in the settings panel. The view draws at M
 Dragging a body pulls the grabbed point towards the pointer, which moves in the plane through the
 grab point facing the camera. Picking casts the pointer's ray against the body-attached shapes of
 every world (boxes and spheres exactly, capsules as swept spheres, tori and meshes by their
-bounding spheres). The spring is `FPGSCPUSolver.applyPointSpring`: a damped point spring at the
+bounding spheres). The spring is `SteelCPUSolver.applyPointSpring`: a damped point spring at the
 grab point mapped to joint-space forces (J^T f), re-evaluated before every solver substep while a
 body is held, from the host state. Its gains are avbd-metal's explicit-spring stability bounds for
 the grabbed body's mass m and the substep dt: k = min(50 max(1, m), 0.2 m / dt^2),
@@ -303,20 +303,20 @@ visible collision shape of a body with visuals is drawn. The window itself is no
 
 For the solver (`SteelMetal`):
 
-1. A frame-shaped run for `FPGSMetalSolver`, as the resident solver has: one non-blocking submit
+1. A frame-shaped run for `SteelMetalSolver`, as the resident solver has: one non-blocking submit
    per frame that also encodes the body-pose publication into caller buffers
-   (`FPGSBodyPosePublisher` today needs a command and a wait of its own after `run`), with
+   (`SteelBodyPosePublisher` today needs a command and a wait of its own after `run`), with
    completion reported by a handler instead of a wait. The viewer's runner is built for that shape
    (one call per frame, poses published to GPU buffers, a completion), and would then not wait on
    the GPU twice per frame for the non-resident solver. Labels on the solver's command buffers
    would make GPU traces readable (they show as "Command Buffer N").
-2. `FPGSResidentSolver.readDeviceState` re-reports the diagnostics of the last failed run, because
+2. `SteelResidentSolver.readDeviceState` re-reports the diagnostics of the last failed run, because
    it validates `bRunDiagnostics` without clearing them first; after a failure plus `upload`, an
    observation-only command throws the old error. The C layer works around it (reset-state poses
    come from CPU forward kinematics). Clearing the diagnostics at the start of `readDeviceState`
    would fix it.
 3. A GPU mouse spring: an optional per-world point-spring record (body, local anchor, target,
-   stiffness, damping, or steel-webgpu's effective-mass impulse) that `FPGSMetalSolver.run` applies
+   stiffness, damping, or steel-webgpu's effective-mass impulse) that `SteelMetalSolver.run` applies
    at every substep inside its command buffer. The viewer's CPU path then would not need a
    command buffer per substep while dragging.
 4. The planner capabilities in Documentation/Control.md (per-world state writes, copying a world

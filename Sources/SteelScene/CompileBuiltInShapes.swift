@@ -2,18 +2,18 @@ import simd
 import SteelCore
 import SteelMetal
 
-/// The scene's shapes on FPGS's built-in narrow phase: one analytic shape per body at the body
+/// The scene's shapes on Steel's built-in narrow phase: one analytic shape per body at the body
 /// origin, static shapes at their poses, the z = 0 ground.
 struct ShapePlan {
     struct BodyShape {
-        var shape: FPGSShape
+        var shape: SteelShape
         var friction: Float
         var restitution: Float
         var sceneShape: Int
     }
     struct Static {
         var world: Int
-        var shape: FPGSShape
+        var shape: SteelShape
         var pose: Transform
         var friction: Float
         var restitution: Float
@@ -63,7 +63,7 @@ extension CompileBuilder {
             let friction = Float(s.material.friction)
             let restitution = Float(s.material.restitution)
             let w = shapeWorld(s)
-            var shape: FPGSShape
+            var shape: SteelShape
             switch s.geometry {
             case .plane:
                 guard s.body == nil else { try report(.plane, loc, "a plane on a dynamic body"); continue }
@@ -95,7 +95,7 @@ extension CompileBuilder {
                 plan.active.insert(i)
                 continue
             }
-            // A body's shape sits on the body origin, axis-aligned with the FPGS body frame.
+            // A body's shape sits on the body origin, axis-aligned with the Steel body frame.
             let local = frames[body].toPrincipal(s.pose)
             guard simd_length(local.position) <= 1e-6, let aligned = align(shape, local.rotation) else {
                 try report(.shapeOffset, "\(loc).pose", "shape is offset or rotated relative to body \(body)'s (principal) frame; the built-in narrow phase centres one shape on the body origin")
@@ -119,7 +119,7 @@ extension CompileBuilder {
 
     /// Expresses a shape whose frame is rotated by `r` relative to the body frame as an axis-aligned
     /// shape of the body frame, when the rotation is a symmetry-preserving axis permutation.
-    func align(_ shape: FPGSShape, _ r: Quat) -> FPGSShape? {
+    func align(_ shape: SteelShape, _ r: Quat) -> SteelShape? {
         let m = simd_float3x3(r)
         let tol: Float = 1e-5
         switch shape {
@@ -190,7 +190,7 @@ extension CompileBuilder {
         return out
     }
 
-    mutating func applyStatics(_ plan: ShapePlan, model: inout FPGSModel) throws {
+    mutating func applyStatics(_ plan: ShapePlan, model: inout SteelModel) throws {
         let worldCount = d.worldCount
         if let g = plan.grounds.first {
             for other in plan.grounds.dropFirst() where other.friction != g.friction || other.restitution != g.restitution {
@@ -230,12 +230,12 @@ extension CompileBuilder {
         }
     }
 
-    static func capacity(model: FPGSModel, closuresPerWorld: Int) -> FPGSCapacity {
+    static func capacity(model: SteelModel, closuresPerWorld: Int) -> SteelCapacity {
         let perWorld = model.bodyCount / model.worldCount
         let shaped = (0..<perWorld).filter { model.bodyShape[$0] != .none }.count
         let partners = model.staticShapes.count + (model.groundEnabled ? 1 : 0) + max(shaped - 1, 0)
         let pairs = max(shaped * partners, 1)
-        let rows = pairs * FPGSWarmLayoutRows.perPair + 2 * model.maxWorldDofs + 6 * closuresPerWorld
-        return FPGSCapacity(maxRowsPerWorld: max(64, rows), maxContactPairsPerWorld: max(pairs, 1))
+        let rows = pairs * SteelWarmLayoutRows.perPair + 2 * model.maxWorldDofs + 6 * closuresPerWorld
+        return SteelCapacity(maxRowsPerWorld: max(64, rows), maxContactPairsPerWorld: max(pairs, 1))
     }
 }

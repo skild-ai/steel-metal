@@ -40,7 +40,7 @@ public final class BakedTargetPlayback: Controller {
         try self.init(targets: scene.targets, dofs: try Self.drivenDofs(scene: scene, compiled: compiled))
     }
 
-    /// The per-world FPGS dof of each driven column; see `init(scene:compiled:)`.
+    /// The per-world Steel dof of each driven column; see `init(scene:compiled:)`.
     public static func drivenDofs(scene: SteelScene, compiled: CompiledScene) throws -> [Int] {
         let name = "baked target playback"
         let joints = scene.joints
@@ -61,11 +61,11 @@ public final class BakedTargetPlayback: Controller {
         }
         let dofsPerWorld = compiled.model.dofCount / max(compiled.worldCount, 1)
         return try sceneDofs.prefix(scene.targets.driven).map { sceneDof in
-            let fpgs = compiled.fpgsDofOfSceneDof[sceneDof]
-            guard fpgs >= 0, compiled.worldOfSceneDof[sceneDof] == 0, fpgs < dofsPerWorld else {
+            let steel = compiled.steelDofOfSceneDof[sceneDof]
+            guard steel >= 0, compiled.worldOfSceneDof[sceneDof] == 0, steel < dofsPerWorld else {
                 throw ControlError.invalid(controller: name, "scene dof \(sceneDof) is not a dof of world 0's tree")
             }
-            return fpgs
+            return steel
         }
     }
 

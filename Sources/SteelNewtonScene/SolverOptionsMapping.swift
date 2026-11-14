@@ -77,8 +77,8 @@ enum SteelDefaults {
 
 /// What the compiler decided about the solver options of a scene.
 public struct CompiledSolverSettings: Sendable {
-    /// Solver options with every Newton-vs-FPGS default difference set explicitly.
-    public var options: FPGSOptions
+    /// Solver options with every Newton-vs-Steel default difference set explicitly.
+    public var options: SteelOptions
     /// Newton's `solve_mode` ("serial" or "colored"). On Newton's CPU path both run the serial sweep.
     public var newtonSolveMode: String
     /// Newton's `articulated_contact_response` ("immediate" or "propagation").
@@ -98,14 +98,14 @@ public struct CompiledSolverSettings: Sendable {
 }
 
 extension SceneCompiler {
-    /// Maps the scene's `solver` object (and top-level `iterations`) onto FPGS options. `dt` is the
+    /// Maps the scene's `solver` object (and top-level `iterations`) onto Steel options. `dt` is the
     /// substep length; `report` throws in strict mode.
     static func solverSettings(_ scene: SteelScene, dt: Double,
                                report: (SceneCompileIssue) throws -> Void) throws -> CompiledSolverSettings {
         let raw = scene.solver.raw
         // Newton's integration and contact/limit treatment (semi-implicit Euler, no diagonal load,
         // Steel's bias without impact targets, speed-aware limit gate); scene values override below.
-        var o = FPGSOptions.newtonSteel
+        var o = SteelOptions.newtonSteel
         func number(_ key: String) -> Double? { raw[key]?.doubleValue }
         func bool(_ key: String) -> Bool? { raw[key]?.boolValue }
         func string(_ key: String) -> String? { raw[key]?.stringValue }
@@ -118,20 +118,20 @@ extension SceneCompiler {
             try reject("iterations", "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use")
         }
         o.velocityIterations = scene.solver.integer("velocity_iterations") ?? 0
-        // Defaults that differ between Newton Steel and FPGS: always written.
-        o.contactRegularization = Float(number("contact_regularization") ?? 0)   // FPGS 0.01
-        o.beta = Float(number("baumgarte") ?? 0.2)                                // FPGS 0.1
+        // Defaults that differ between Newton Steel and Steel: always written.
+        o.contactRegularization = Float(number("contact_regularization") ?? 0)   // Steel 0.01
+        o.beta = Float(number("baumgarte") ?? 0.2)                                // Steel 0.1
         o.cfm = Float(number("cfm") ?? 1e-6)
         o.omega = Float(number("relaxation") ?? 1)
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
-        o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)   // FPGS 1.5
-        o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0) // FPGS 0.9
+        o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)   // Steel 1.5
+        o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0) // Steel 0.9
         o.massMatrixInterval = max(scene.solver.integer("update_mass_matrix_interval") ?? 1, 1)
         o.sleepEnabled = bool("enable_sleeping") ?? false
-        o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)       // FPGS 0.004
-        o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)     // FPGS 0.04
+        o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)       // Steel 0.004
+        o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)     // Steel 0.04
         o.sleepSteps = max(Int((( number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
-        // Steel bounds depenetration per body only when authored (default unbounded); FPGS caps it
+        // Steel bounds depenetration per body only when authored (default unbounded); Steel caps it
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
@@ -155,7 +155,7 @@ extension SceneCompiler {
         // friction patches (`friction_anchor_beta`, None selects 0.2, 0 point friction) and the
         // material combine modes.
         if let mode = string("friction_mode"), mode != "fixed_normal" {
-            try reject("friction_mode", "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); FPGS implements \"fixed_normal\"")
+            try reject("friction_mode", "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); Steel implements \"fixed_normal\"")
         }
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
@@ -166,7 +166,7 @@ extension SceneCompiler {
             }
             o.frictionAnchorBeta = Float(value)
         }
-        func combine(_ key: String) throws -> FPGSMaterialCombine {
+        func combine(_ key: String) throws -> SteelMaterialCombine {
             switch string(key) ?? "average" {
             case "average": return .average
             case "min": return .min
@@ -179,8 +179,8 @@ extension SceneCompiler {
         }
         o.frictionCombine = try combine("friction_combine")
         o.restitutionCombine = try combine("restitution_combine")
-        for (key, apply) in [("free_rigid_torsional_friction", { (o: inout FPGSOptions, v: Float) in o.freeRigidTorsionalFriction = v }),
-                             ("free_rigid_rolling_friction", { (o: inout FPGSOptions, v: Float) in o.freeRigidRollingFriction = v })] {
+        for (key, apply) in [("free_rigid_torsional_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidTorsionalFriction = v }),
+                             ("free_rigid_rolling_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidRollingFriction = v })] {
             guard let value = raw[key], !value.isNull else { continue }
             if let x = value.doubleValue, x.isFinite, x >= 0 { apply(&o, Float(x)) }
             else { try reject(key, "\(key) must be finite and non-negative [m], or null") }
@@ -228,7 +228,7 @@ extension SceneCompiler {
             case .null: matches = value.isNull
             }
             if !matches {
-                try reject(key, "non-default value \(value) has no FPGS counterpart (Steel default \(def))")
+                try reject(key, "non-default value \(value) has no Steel counterpart (Steel default \(def))")
             }
         }
         return CompiledSolverSettings(
@@ -240,17 +240,17 @@ extension SceneCompiler {
             jointFriction: bool("enable_joint_friction") ?? false)
     }
 
-    /// Newton's `articulated_contact_response`. This branch's FPGS solves articulated contacts with
-    /// the immediate response only. When FPGSOptions gains Newton's propagation response (the
+    /// Newton's `articulated_contact_response`. This branch's Steel solves articulated contacts with
+    /// the immediate response only. When SteelOptions gains Newton's propagation response (the
     /// option being added next to the serial/colored solve mode), map "propagation" here and the
     /// `floating_base_propagation` replay runs unchanged.
-    static func applyArticulatedContactResponse(_ response: String, to options: inout FPGSOptions,
+    static func applyArticulatedContactResponse(_ response: String, to options: inout SteelOptions,
                                                 report: (SceneCompileIssue) throws -> Void) throws {
         switch response {
         case "immediate":
             break
         case "propagation":
-            // A solver construction parameter (CompiledScene.configuration), not an FPGSOptions field.
+            // A solver construction parameter (CompiledScene.configuration), not an SteelOptions field.
             break
         default:
             try report(SceneCompileIssue(.solverOption, "solver.articulated_contact_response",

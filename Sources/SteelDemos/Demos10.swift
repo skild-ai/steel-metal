@@ -1,7 +1,7 @@
 import SteelCore
 import simd
 
-// Production-oriented rigid scenarios shared by AVBD and FPGS. These are
+// Production-oriented rigid scenarios shared by AVBD and Steel. These are
 // deliberately more structured than synthetic piles: compound bodies,
 // articulated mechanisms, free-body impacts, and dense resting manifolds all
 // appear in scenes a user can recognize and play with.

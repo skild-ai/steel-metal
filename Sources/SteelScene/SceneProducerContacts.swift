@@ -13,7 +13,7 @@ struct ProducerShapePlan {
         var sceneBody: Int?
         var shape: BodyShape
         var size: F3
-        /// In the FPGS (principal) body frame for body shapes, in the world for static ones.
+        /// In the Steel (principal) body frame for body shapes, in the world for static ones.
         var pose: Transform
         var hull: [F3]
         var friction: Float
@@ -202,10 +202,10 @@ extension CompileBuilder {
 
     // MARK: - Binding
 
-    /// The template collision scene (one body per FPGS body of world 0, one static body holding the
+    /// The template collision scene (one body per Steel body of world 0, one static body holding the
     /// static colliders) bound to the model; writes `model.contactBodyOfShape`.
-    func contactBinding(_ plan: ProducerShapePlan, localBodies: [Int], options: FPGSOptions,
-                        model: inout FPGSModel) throws -> RigidContactBinding {
+    func contactBinding(_ plan: ProducerShapePlan, localBodies: [Int], options: SteelOptions,
+                        model: inout SteelModel) throws -> RigidContactBinding {
         var template = PhysicsScene(name: d.name)
         template.settings.collisionMargin = plan.margin
         // The producer combines the two shapes' coefficients as the solver options say.
@@ -256,10 +256,10 @@ extension CompileBuilder {
                                        worlds: d.worldCount, filter: filter)
     }
 
-    /// Rows for producer contacts, as `FPGSSceneCompiler` recommends for its scenes (60 per body,
+    /// Rows for producer contacts, as `SteelSceneCompiler` recommends for its scenes (60 per body,
     /// closures on top); contact pairs as many as rows. A session grows it on overflow.
-    static func producerCapacity(model: FPGSModel, closuresPerWorld: Int) -> FPGSCapacity {
+    static func producerCapacity(model: SteelModel, closuresPerWorld: Int) -> SteelCapacity {
         let rows = max(64, model.bodyCount / max(model.worldCount, 1) * 60 + 6 * closuresPerWorld)
-        return FPGSCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: rows)
+        return SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: rows)
     }
 }

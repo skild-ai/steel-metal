@@ -5,7 +5,7 @@ import simd
 // This is the seam between contact generation (broad phase + narrow phase,
 // today implemented inside the AVBD GPU pipeline) and any rigid-body solver
 // backend. The AVBD solver keeps its manifold-with-solver-state layout as a
-// private detail; impulse-level backends (FeatherPGS) consume this flat
+// private detail; impulse-level backends (Steel) consume this flat
 // stream instead. One emitter can serve both: the stream carries geometry
 // and material only, never solver state.
 //
@@ -17,7 +17,7 @@ import simd
 //   world, not COM-relative). Static geometry (body -1) stores world-frame
 //   points.
 // - `normal` is in world frame and points FROM shape A TOWARD shape B.
-//   Consumers that want the B→A convention (FeatherPGS row builder) negate.
+//   Consumers that want the B→A convention (Steel row builder) negate.
 // - `thicknessA`/`thicknessB` are surface offsets (collision margins/shell
 //   radii) applied along the normal when reconstructing surface points:
 //   pA_surface = X_A * pointA - thicknessA * n_BtoA, and symmetrically.

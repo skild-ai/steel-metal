@@ -10,7 +10,7 @@ public enum DragPolicy: Equatable, Sendable {
 }
 
 /// A damped point spring pulling a body point towards a target, applied as joint-space forces
-/// (`FPGSCPUSolver.applyPointSpring`: J^T f at the grab point, including damping of its velocity).
+/// (`SteelCPUSolver.applyPointSpring`: J^T f at the grab point, including damping of its velocity).
 ///
 /// It is re-evaluated before every solver substep while active. Gains follow avbd-metal's
 /// explicit-spring stability bounds for the grabbed body's own mass m and the substep dt:
@@ -36,7 +36,7 @@ public struct MouseSpring: Equatable, Sendable {
     }
 }
 
-extension FPGSModel {
+extension SteelModel {
     /// Whether `policy` lets the mouse spring pull solver body `body`.
     func isDraggable(_ body: Int, policy: DragPolicy) -> Bool {
         guard (0..<bodyCount).contains(body), bodyMass[body] > 0 else { return false }

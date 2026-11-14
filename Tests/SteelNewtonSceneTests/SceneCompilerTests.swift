@@ -64,7 +64,7 @@ final class SceneCompilerTests: XCTestCase {
     let goldens = ["box_drop", "incline_stick", "incline_slip", "chain", "chain_limits_drive", "floating_base",
                    "multi_world", "reset_worlds"]
 
-    /// Every golden compiles, and FPGS forward kinematics of the compiled initial state reproduces the
+    /// Every golden compiles, and Steel forward kinematics of the compiled initial state reproduces the
     /// scene's body poses and COM twists (scene `bodies.q`/`twist`, Newton's own FK).
     func testGoldensCompileAndReproduceInitialBodies() throws {
         for name in goldens {
@@ -72,7 +72,7 @@ final class SceneCompilerTests: XCTestCase {
             let s = try golden.scene()
             let c = try SceneCompiler.compile(s)
             XCTAssertTrue(c.issues.isEmpty)
-            let kin = FPGSCPUSolver(model: c.model, options: c.options, capacity: c.capacity)
+            let kin = SteelCPUSolver(model: c.model, options: c.options, capacity: c.capacity)
             let bodies = c.newtonBodyStates(kin.worldBodyStates(c.initialState))
             let ref = golden.trajectory()
             for b in 0..<s.bodies.count {
@@ -87,26 +87,26 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
-    /// Every default that differs between Newton Steel and FPGS is written explicitly.
+    /// Every default that differs between Newton Steel and Steel is written explicitly.
     func testSolverDefaultsAreNewtons() throws {
         let c = try compile("box_drop")
         let o = c.options
         XCTAssertEqual(o.iterations, 12)
         XCTAssertEqual(o.velocityIterations, 0)
-        XCTAssertEqual(o.beta, 0.2)                          // FPGS 0.1
-        XCTAssertEqual(o.contactRegularization, 0)           // FPGS 0.01
-        XCTAssertEqual(o.contactSpeculativeScale, 1)         // FPGS 1.5
-        XCTAssertEqual(o.velocityLimitActivationFraction, 0) // FPGS 0.9
+        XCTAssertEqual(o.beta, 0.2)                          // Steel 0.1
+        XCTAssertEqual(o.contactRegularization, 0)           // Steel 0.01
+        XCTAssertEqual(o.contactSpeculativeScale, 1)         // Steel 1.5
+        XCTAssertEqual(o.velocityLimitActivationFraction, 0) // Steel 0.9
         XCTAssertEqual(o.cfm, 1e-6)
         XCTAssertEqual(o.omega, 1)
         XCTAssertEqual(o.restitutionVelocityThreshold, 0.5)
         XCTAssertEqual(o.massMatrixInterval, 1)
         XCTAssertFalse(o.sleepEnabled)
-        XCTAssertEqual(o.sleepLinearSpeed, 0.05)             // FPGS 0.004
-        XCTAssertEqual(o.sleepAngularSpeed, 0.15)            // FPGS 0.04
+        XCTAssertEqual(o.sleepLinearSpeed, 0.05)             // Steel 0.004
+        XCTAssertEqual(o.sleepAngularSpeed, 0.15)            // Steel 0.04
         XCTAssertEqual(o.sleepSteps, 120)                    // 0.5 s at 240 Hz
         XCTAssertEqual(o.angularDamping, 0.05)
-        XCTAssertEqual(o.maxDepenetrationVelocity, SceneCompiler.unboundedDepenetrationVelocity)  // FPGS 1
+        XCTAssertEqual(o.maxDepenetrationVelocity, SceneCompiler.unboundedDepenetrationVelocity)  // Steel 1
         XCTAssertEqual(o.contactMargin, 0.02, accuracy: 1e-9)  // two shape gaps of 0.01
         XCTAssertEqual(c.model.authoredAngularDamping, 0)
         XCTAssertEqual(c.dt, 1.0 / 240, accuracy: 1e-15)
@@ -169,7 +169,7 @@ final class SceneCompilerTests: XCTestCase {
     func testFloatingBaseLayoutAndFilters() throws {
         let c = try compile("floating_base")
         let m = c.model
-        XCTAssertEqual(m.jointType, [FPGSJointType.free.rawValue, FPGSJointType.revolute.rawValue, FPGSJointType.revolute.rawValue])
+        XCTAssertEqual(m.jointType, [SteelJointType.free.rawValue, SteelJointType.revolute.rawValue, SteelJointType.revolute.rawValue])
         let unlimited = [Float](repeating: -.infinity, count: 6)
         XCTAssertEqual(m.limitLower, unlimited + [Float(-1.2), Float(-1.2)])
         XCTAssertEqual(m.bodyShape[0], .box(F3(0.15, 0.08, 0.05)))
@@ -187,7 +187,7 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.model.worldCount, 4)
         XCTAssertEqual(c.model.bodyCount, 12)
         XCTAssertEqual(c.model.articulationCount, 8)
-        XCTAssertEqual(c.sceneBodyOfFPGSBody, Array(0..<12))
+        XCTAssertEqual(c.sceneBodyOfSteelBody, Array(0..<12))
         XCTAssertTrue(c.model.groundEnabled)
         XCTAssertTrue(c.model.staticShapes.isEmpty)
         // Each world starts from its own scene state.
@@ -237,8 +237,8 @@ final class SceneCompilerTests: XCTestCase {
         }
         XCTAssertEqual(single.worldCount, 1)
         let dt = Float(batch.dt)
-        let mb = try FPGSMetalSolver(model: batch.model, options: batch.options, capacity: batch.capacity, solveMode: .serial)
-        let ms = try FPGSMetalSolver(model: single.model, options: single.options, capacity: single.capacity, solveMode: .serial)
+        let mb = try SteelMetalSolver(model: batch.model, options: batch.options, capacity: batch.capacity, solveMode: .serial)
+        let ms = try SteelMetalSolver(model: single.model, options: single.options, capacity: single.capacity, solveMode: .serial)
         mb.upload(batch.initialState, resetSolverHistory: true)
         ms.upload(single.initialState, resetSolverHistory: true)
         var sb = batch.initialState, ss = single.initialState
@@ -271,7 +271,7 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(moments[2], 0.03, accuracy: 1e-7)
         XCTAssertGreaterThan(abs(c.principalRotation[0].angle), 1e-3)
         // World inertia is the authored one.
-        let kin = FPGSCPUSolver(model: m, options: c.options, capacity: c.capacity)
+        let kin = SteelCPUSolver(model: m, options: c.options, capacity: c.capacity)
         let states = kin.worldBodyStates(c.initialState)
         let rp = simd_float3x3(states[0].pose.rotation)
         let world = rp * simd_float3x3(diagonal: m.bodyInertia[0]) * rp.transpose
@@ -308,8 +308,8 @@ final class SceneCompilerTests: XCTestCase {
             Self.setArray(&json, "joints", "type", 2, 6)
             Self.setArray(&json, "joints", "dof_dim", 2, [1, 0])
         }
-        XCTAssertEqual(c.model.jointType[1], FPGSJointType.revolute.rawValue)
-        XCTAssertEqual(c.model.jointType[2], FPGSJointType.prismatic.rawValue)
+        XCTAssertEqual(c.model.jointType[1], SteelJointType.revolute.rawValue)
+        XCTAssertEqual(c.model.jointType[2], SteelJointType.prismatic.rawValue)
         try assertRejects("chain", .jointType) { json in
             // Joint 1 becomes a D6 with one linear and one angular dof.
             Self.edit(&json, "joints") { j in
@@ -334,7 +334,7 @@ final class SceneCompilerTests: XCTestCase {
     func testDistanceAndCableJoints() throws {
         try assertRejects("box_drop", .jointType) { json in Self.setArray(&json, "joints", "type", 0, 5) }
         let lenient = try compile("box_drop", lenient: true) { json in Self.setArray(&json, "joints", "type", 0, 5) }
-        XCTAssertEqual(lenient.model.jointType, [FPGSJointType.free.rawValue])
+        XCTAssertEqual(lenient.model.jointType, [SteelJointType.free.rawValue])
         XCTAssertEqual(lenient.issues.map(\.feature), [.jointType])
     }
 
@@ -390,7 +390,7 @@ final class SceneCompilerTests: XCTestCase {
             Self.setArray(&json, "joints", "child", 2, 3)
         }
         try assertRejects("chain", .loopJoint) { json in
-            // A revolute joint outside every articulation: a loop closure FPGS cannot hold.
+            // A revolute joint outside every articulation: a loop closure Steel cannot hold.
             Self.setArray(&json, "joints", "articulation", 3, -1)
         }
         try assertRejects("multi_world", .worlds) { json in
@@ -420,7 +420,7 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
-    /// Steel's friction options map onto FPGSOptions (Documentation/Friction.md).
+    /// Steel's friction options map onto SteelOptions (Documentation/Friction.md).
     func testMapsFrictionOptions() throws {
         let defaults = try compile("box_drop") { _ in }
         XCTAssertEqual(defaults.options.frictionModel, .newtonFixedNormal)

@@ -3,7 +3,7 @@ import SteelCollision
 import SteelCore
 import SteelMetal
 
-/// Compiles a `SceneDescription` into the FPGS solver model, and into the inputs of SteelCollision's
+/// Compiles a `SceneDescription` into the Steel solver model, and into the inputs of SteelCollision's
 /// contact producer when the built-in narrow phase cannot represent the scene's collision geometry
 /// (Documentation/Assets.md lists what is compiled and what is rejected).
 public enum SceneCompiler {
@@ -64,14 +64,14 @@ struct CompileBuilder {
 
     /// Per-world compilation result (replica-local indices).
     struct World {
-        var articulations: [FPGSArticulation] = []
-        /// Local FPGS body -> description body.
+        var articulations: [SteelArticulation] = []
+        /// Local Steel body -> description body.
         var sceneBody: [Int] = []
-        /// Local FPGS joint -> description joint.
+        /// Local Steel joint -> description joint.
         var sceneJoint: [Int] = []
-        /// FPGS joint type and parent per local joint (for the topology comparison).
+        /// Steel joint type and parent per local joint (for the topology comparison).
         var signature: [[Int32]] = []
-        var closures: [FPGSLoopClosure] = []
+        var closures: [SteelLoopClosure] = []
         var closureSignature: [[Int32]] = []
         var exclusions: Set<UInt64> = []
         var staticExclusions: Set<UInt64> = []
@@ -118,14 +118,14 @@ struct CompileBuilder {
         }
         for w in 1..<max(worldCount, 1) {
             if worlds[w].signature != worlds[0].signature || worlds[w].closureSignature != worlds[0].closureSignature {
-                throw fail(.worlds, "worlds", "world \(w) has a different articulation topology than world 0; FPGS replicates one template")
+                throw fail(.worlds, "worlds", "world \(w) has a different articulation topology than world 0; Steel replicates one template")
             }
             if worlds[w].exclusions != worlds[0].exclusions || worlds[w].staticExclusions != worlds[0].staticExclusions {
                 throw fail(.worlds, "worlds", "world \(w) has different collision filters than world 0")
             }
         }
 
-        var model = FPGSModel(articulations: worlds[0].articulations, worlds: worldCount,
+        var model = SteelModel(articulations: worlds[0].articulations, worlds: worldCount,
                               gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
         let bodiesPerWorld = worlds[0].sceneBody.count
         let jointsPerWorld = worlds[0].sceneJoint.count
@@ -133,14 +133,14 @@ struct CompileBuilder {
 
         // Coordinates, dofs and maps, from the description's joint arrays.
         let coordStarts = d.coordinateStarts, dofStarts = d.dofStarts
-        var fpgsCoordOfSceneCoord = [Int](repeating: -1, count: coordStarts[d.joints.count])
-        var fpgsDofOfSceneDof = [Int](repeating: -1, count: dofStarts[d.joints.count])
-        var sceneJointOfFPGSJoint = [Int](repeating: -1, count: model.jointCount)
-        var sceneBodyOfFPGSBody = [Int](repeating: -1, count: model.bodyCount)
+        var steelCoordOfSceneCoord = [Int](repeating: -1, count: coordStarts[d.joints.count])
+        var steelDofOfSceneDof = [Int](repeating: -1, count: dofStarts[d.joints.count])
+        var sceneJointOfSteelJoint = [Int](repeating: -1, count: model.jointCount)
+        var sceneBodyOfSteelBody = [Int](repeating: -1, count: model.bodyCount)
         for (w, world) in worlds.enumerated() {
             for (l, sj) in world.sceneJoint.enumerated() {
                 let g = w * jointsPerWorld + l
-                sceneJointOfFPGSJoint[g] = sj
+                sceneJointOfSteelJoint[g] = sj
                 let joint = d.joints[sj]
                 let cs = Int(model.jointQStart[g]), nc = Int(model.jointQStart[g + 1]) - cs
                 let ds = Int(model.jointQdStart[g]), nd = Int(model.jointQdStart[g + 1]) - ds
@@ -150,25 +150,25 @@ struct CompileBuilder {
                 let q = joint.position ?? joint.kind.neutralCoordinates
                 let qd = joint.velocity ?? [Double](repeating: 0, count: nd)
                 for k in 0..<nc {
-                    fpgsCoordOfSceneCoord[coordStarts[sj] + k] = cs + k
+                    steelCoordOfSceneCoord[coordStarts[sj] + k] = cs + k
                     model.initialQ[cs + k] = Float(q[k])
                 }
                 for k in 0..<nd {
-                    fpgsDofOfSceneDof[dofStarts[sj] + k] = ds + k
+                    steelDofOfSceneDof[dofStarts[sj] + k] = ds + k
                     model.initialQd[ds + k] = Float(qd[k])
                     model.armature[ds + k] = Float(joint.dofs[k].armature)
                 }
-                guard let type = FPGSJointType(rawValue: model.jointType[g]) else {
+                guard let type = SteelJointType(rawValue: model.jointType[g]) else {
                     throw fail(.malformed, "joints[\(sj)]", "unknown compiled joint type")
                 }
                 try writeDofs(of: sj, type: type, dofStart: ds, model: &model)
             }
-            for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfFPGSBody[w * bodiesPerWorld + l] = sb }
+            for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfSteelBody[w * bodiesPerWorld + l] = sb }
         }
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions
-        var fpgsBodyOfSceneBody = [Int](repeating: -1, count: d.bodies.count)
-        for (g, sb) in sceneBodyOfFPGSBody.enumerated() { fpgsBodyOfSceneBody[sb] = g }
+        var steelBodyOfSceneBody = [Int](repeating: -1, count: d.bodies.count)
+        for (g, sb) in sceneBodyOfSteelBody.enumerated() { steelBodyOfSceneBody[sb] = g }
 
         var contacts: RigidContactBinding?
         if let producerPlan {
@@ -181,11 +181,11 @@ struct CompileBuilder {
         } else {
             try applyStatics(plan, model: &model)
         }
-        model.authoredAngularDamping = 0   // free roots only, through FPGSOptions.angularDamping
+        model.authoredAngularDamping = 0   // free roots only, through SteelOptions.angularDamping
         model.authoredLinearDamping = 0
 
-        var worldOfCoord = [Int](repeating: 0, count: fpgsCoordOfSceneCoord.count)
-        var worldOfDof = [Int](repeating: 0, count: fpgsDofOfSceneDof.count)
+        var worldOfCoord = [Int](repeating: 0, count: steelCoordOfSceneCoord.count)
+        var worldOfDof = [Int](repeating: 0, count: steelDofOfSceneDof.count)
         var quats: [Int] = []
         for (j, joint) in d.joints.enumerated() {
             let w = bodyWorld(joint.child)
@@ -204,19 +204,19 @@ struct CompileBuilder {
         return CompiledScene(
             model: model, options: solverOptions, solveMode: d.solver.solveMode,
             articulatedContactResponse: d.solver.articulatedContactResponse,
-            initialState: FPGSState(model: model), dt: d.timing.stepDuration, substeps: d.timing.substeps,
+            initialState: SteelState(model: model), dt: d.timing.stepDuration, substeps: d.timing.substeps,
             worldCount: worldCount, capacity: capacity, issues: issues,
-            sceneBodyOfFPGSBody: sceneBodyOfFPGSBody, fpgsBodyOfSceneBody: fpgsBodyOfSceneBody,
-            sceneJointOfFPGSJoint: sceneJointOfFPGSJoint,
-            fpgsCoordOfSceneCoord: fpgsCoordOfSceneCoord, fpgsDofOfSceneDof: fpgsDofOfSceneDof,
+            sceneBodyOfSteelBody: sceneBodyOfSteelBody, steelBodyOfSceneBody: steelBodyOfSceneBody,
+            sceneJointOfSteelJoint: sceneJointOfSteelJoint,
+            steelCoordOfSceneCoord: steelCoordOfSceneCoord, steelDofOfSceneDof: steelDofOfSceneDof,
             worldOfSceneCoord: worldOfCoord, worldOfSceneDof: worldOfDof, sceneQuaternionStarts: quats,
-            principalRotation: sceneBodyOfFPGSBody.map { frames[$0].rotationFloat }, contacts: contacts,
+            principalRotation: sceneBodyOfSteelBody.map { frames[$0].rotationFloat }, contacts: contacts,
             jointNames: d.joints.map(\.name), bodyNames: d.bodies.map(\.name),
-            sceneDofStarts: dofStarts, fpgsCom: model.bodyCom)
+            sceneDofStarts: dofStarts, steelCom: model.bodyCom)
     }
 
     /// Joint frames, axes and body values of every world (worlds may differ in all but topology).
-    func writePerWorldValues(_ worlds: [World], into model: inout FPGSModel, bodiesPerWorld: Int, jointsPerWorld: Int) {
+    func writePerWorldValues(_ worlds: [World], into model: inout SteelModel, bodiesPerWorld: Int, jointsPerWorld: Int) {
         for (w, world) in worlds.enumerated() {
             var localJoint = 0
             var localBody = 0
@@ -254,7 +254,7 @@ struct CompileBuilder {
     }
 }
 
-/// Rows a contact pair can emit (8 points x 3 rows + a 6-row patch block), as FPGSWarmLayout.
-enum FPGSWarmLayoutRows {
+/// Rows a contact pair can emit (8 points x 3 rows + a 6-row patch block), as SteelWarmLayout.
+enum SteelWarmLayoutRows {
     static let perPair = 8 * 3 + 6
 }

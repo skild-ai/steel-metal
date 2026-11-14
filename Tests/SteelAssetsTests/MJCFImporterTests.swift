@@ -34,8 +34,8 @@ final class MJCFImporterTests: XCTestCase {
 
         var model = a.model
         model.initialQ[0] = Float(10 * Double.pi / 180)
-        let solver = FPGSCPUSolver(model: model, options: a.options, capacity: a.capacity)
-        var state = FPGSState(model: model)
+        let solver = SteelCPUSolver(model: model, options: a.options, capacity: a.capacity)
+        var state = SteelState(model: model)
         var crossings: [Double] = []
         var previous = state.q[0]
         for step in 1...3000 {

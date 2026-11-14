@@ -95,7 +95,7 @@ final class CollisionShaderLibrary {
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
     /// terminates the process when the bundle is not next to the main
     /// executable or at the build path (a relocated libSteelC.dylib), so the
-    /// search mirrors SteelMetal's `FPGSShaderResources`:
+    /// search mirrors SteelMetal's `SteelShaderResources`:
     /// 1. `STEEL_METAL_RESOURCES`: a directory containing this bundle (or the
     ///    bundle itself). If set, it must hold it.
     /// 2. Next to the binary image that contains this code.

@@ -8,7 +8,7 @@ public enum DemoContactSource: String, Hashable, Sendable, CaseIterable {
     /// The producer when the built-in narrow phase does not cover the scene
     /// exactly (`DemoContactSupport.classify` is not `.builtIn`).
     case automatic
-    /// FPGS's built-in analytic narrow phase.
+    /// Steel's built-in analytic narrow phase.
     case builtIn = "built-in"
     /// SteelCollision's producers: `RigidContactCPUProducer` for the CPU
     /// backend, `RigidContactGPUProducer` for Metal, fresh every substep.
@@ -30,7 +30,7 @@ public struct DemoContacts {
     public let binding: RigidContactBinding
 
     /// Pair capacity per collider of the Metal producer, as avbd-metal's demo
-    /// app configured it for dense FPGS scenes.
+    /// app configured it for dense Steel scenes.
     static let producerPairsPerBody = 48
 
     /// Contacts for a solver whose model was compiled from another source, for example a scene
@@ -41,17 +41,17 @@ public struct DemoContacts {
 
     /// - Parameters:
     ///   - scene: the authored single-world scene the model was compiled from.
-    public init(scene authored: PhysicsScene, compiled: FPGSCompiledScene) throws {
+    public init(scene authored: PhysicsScene, compiled: SteelCompiledScene) throws {
         let worlds = compiled.model.worldCount
         if worlds > 1, !compiled.model.kinematicRotations.isEmpty {
             throw DemoRunError.invalidConfiguration(
                 "prescribed rotating surfaces run with the contact producer in one world only")
         }
-        binding = try RigidContactBinding(template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfFPGSBody,
+        binding = try RigidContactBinding(template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfSteelBody,
                                           worlds: worlds)
     }
 
-    /// Collision-scene body of every FPGS body, all worlds, world-major.
+    /// Collision-scene body of every Steel body, all worlds, world-major.
     var bodyTargets: [Int] { binding.bodyTargets }
     var worldOrigins: [F3] { binding.worldOrigins }
 
@@ -65,16 +65,16 @@ public struct DemoContacts {
 /// the solver state to it.
 final class DemoContactFeed {
     private let contacts: DemoContacts
-    private let kinematics: FPGSCPUSolver
+    private let kinematics: SteelCPUSolver
     private let cpu: RigidContactCPUProducer?
     private let gpu: RigidContactGPUProducer?
     private let contactCapacity: Int
 
-    init(_ contacts: DemoContacts, model: FPGSModel, options: FPGSOptions, capacity: FPGSCapacity,
+    init(_ contacts: DemoContacts, model: SteelModel, options: SteelOptions, capacity: SteelCapacity,
          backend: DemoBackend) throws {
         self.contacts = contacts
-        kinematics = FPGSCPUSolver(model: model, options: options,
-                                   capacity: FPGSCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        kinematics = SteelCPUSolver(model: model, options: options,
+                                   capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
         contactCapacity = capacity.maxContactPairsPerWorld * collisionContactsPerPair * model.worldCount
         switch backend {
         case .cpu:
@@ -86,12 +86,12 @@ final class DemoContactFeed {
         }
     }
 
-    private func poses(_ state: FPGSState) -> BodyPoseStream {
-        kinematics.bodyPoseStream(state, sceneBodyOfFPGSBody: contacts.binding.bodyTargets)
+    private func poses(_ state: SteelState) -> BodyPoseStream {
+        kinematics.bodyPoseStream(state, sceneBodyOfSteelBody: contacts.binding.bodyTargets)
     }
 
     /// Contacts at `state` for the CPU oracle.
-    func hostContacts(_ state: FPGSState) throws -> RigidContactStream {
+    func hostContacts(_ state: SteelState) throws -> RigidContactStream {
         guard let cpu else { preconditionFailure("the Metal backend uses deviceContacts") }
         return try cpu.detect(poses: poses(state), capacity: contactCapacity)
     }
@@ -99,7 +99,7 @@ final class DemoContactFeed {
     /// Contacts at `state` for the Metal solver, for one step of `dt`: the
     /// speculative look-ahead covers exactly the step the contacts serve,
     /// since they are regenerated before every solver step.
-    func deviceContacts(_ state: FPGSState, dt: Float) throws -> RigidContactMetalStream {
+    func deviceContacts(_ state: SteelState, dt: Float) throws -> RigidContactMetalStream {
         guard let gpu else { preconditionFailure("the CPU backend uses hostContacts") }
         gpu.timeStep = dt
         try gpu.setBodyStates(poses(state).records)

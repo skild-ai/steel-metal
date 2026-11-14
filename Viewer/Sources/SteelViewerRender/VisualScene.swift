@@ -4,7 +4,7 @@ import SteelCore
 /// What to draw, independent of the renderer: shapes attached to the simulator's bodies or fixed in
 /// the world, a default camera, and whether the renderer's ground plane stands in for the floor.
 ///
-/// Bodies are numbered per world in solver (FPGS) order, so body `b` of world `w` is pose
+/// Bodies are numbered per world in solver (Steel) order, so body `b` of world `w` is pose
 /// `w * bodiesPerWorld + b` of the solver's body poses, and shape transforms are in the solver's
 /// body frames.
 public struct VisualScene {

@@ -40,7 +40,7 @@ SteelSceneIO + SteelNewtonScene interop). See [Documentation/Assets.md](Document
 ## Build and test
 
 Modules: `SteelCore` (math, scene description, contact stream types), `SteelControl`
-(controllers: set-points, keyframes, baked-target playback, closures) and `SteelMetal` (the FPGS
+(controllers: set-points, keyframes, baked-target playback, closures) and `SteelMetal` (the Steel
 solver, CPU reference and Metal kernels).
 
 ```bash
@@ -51,11 +51,11 @@ swift test --filter SteelCoreTests                     # core tests, debug build
 swift test --filter SteelControlTests                  # controllers, a few seconds
 swift test --package-path Viewer                       # viewer, headless (needs a Metal device)
 swift test -c release --filter SteelMetalTests         # solver fast tier, about 7 minutes
-FPGS_HEAVY=1 swift test -c release --filter SteelMetalTests   # adds the heavy tier
+STEEL_HEAVY=1 swift test -c release --filter SteelMetalTests   # adds the heavy tier
 ```
 
 Run the solver tests in release: the solver is 15 to 20 times slower at `-Onone` and the gates
-were calibrated on optimised floating point. The fast tier is the default; `FPGS_HEAVY=1` adds
+were calibrated on optimised floating point. The fast tier is the default; `STEEL_HEAVY=1` adds
 long-horizon gauntlets, stack stress, jitter and throughput tests, and throughput tests also
-check GPU load first (`FPGS_PERF_MAX_GPU_LOAD`, default 20%). A few other tests are opt-in
+check GPU load first (`STEEL_PERF_MAX_GPU_LOAD`, default 20%). A few other tests are opt-in
 through their own environment variables and report a skip message naming them.

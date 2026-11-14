@@ -16,7 +16,7 @@ final class BakedTargetPlaybackTests: XCTestCase {
         let compiled = try SceneCompiler.compile(scene, options: SceneCompileOptions(lenient: true))
         let dofs = try BakedTargetPlayback.drivenDofs(scene: scene, compiled: compiled)
         XCTAssertEqual(dofs.count, scene.targets.driven)
-        XCTAssertEqual(dofs, (0..<scene.targets.driven).map { compiled.fpgsDofOfSceneDof[$0] })
+        XCTAssertEqual(dofs, (0..<scene.targets.driven).map { compiled.steelDofOfSceneDof[$0] })
     }
 
     func testInterpolatesAtTheMidpointLikeSimJS() throws {

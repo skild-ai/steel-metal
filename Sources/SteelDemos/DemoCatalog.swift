@@ -1,9 +1,9 @@
 import simd
 import SteelCore
 
-/// How faithfully FPGS's built-in narrow phase covers a demo's contacts.
+/// How faithfully Steel's built-in narrow phase covers a demo's contacts.
 ///
-/// The FPGS solvers carry a small built-in narrow phase for analytic boxes,
+/// The Steel solvers carry a small built-in narrow phase for analytic boxes,
 /// spheres and capsules (one shape per body, at the body origin) plus static
 /// shapes and the ground plane. SteelCollision's producers cover the rest
 /// (convex hulls, tori, compound and offset colliders, moving surfaces);
@@ -37,7 +37,7 @@ public enum DemoContactSupport: Equatable, Sendable {
     }
 
     /// Classify a scene against the built-in narrow phase. This mirrors what
-    /// `FPGSSceneCompiler` hands to the solver: the first enabled collider of
+    /// `SteelSceneCompiler` hands to the solver: the first enabled collider of
     /// each dynamic body as a box, sphere or capsule at the body origin, every
     /// static collider at its own pose, and tori as no shape at all.
     public static func classify(_ scene: PhysicsScene) -> DemoContactSupport {

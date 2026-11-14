@@ -108,10 +108,10 @@ while !arguments.isEmpty {
 /// What the bench steps: the solver inputs of a compiled demo or scene folder.
 struct Workload {
     var name: String
-    var model: FPGSModel
-    var state: FPGSState
-    var options: FPGSOptions
-    var capacity: FPGSCapacity
+    var model: SteelModel
+    var state: SteelState
+    var options: SteelOptions
+    var capacity: SteelCapacity
     var contacts: DemoContacts?
     var substeps: Int
     var dt: Float
@@ -173,8 +173,8 @@ if let iterationOverride { options.iterations = iterationOverride }
 /// The solver a frame steps: `DemoSolver` (exactly what the viewer runs), or the resident loop and
 /// the Metal solver built the way `DemoSolver` builds them, which expose the profiling hooks.
 enum Stepper {
-    case resident(FPGSResidentSolver)
-    case metal(FPGSMetalSolver)
+    case resident(SteelResidentSolver)
+    case metal(SteelMetalSolver)
     case demo(DemoSolver)
 }
 
@@ -183,8 +183,8 @@ func makeSolver() throws -> Stepper {
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
-        let configuration = latency ? FPGSSolverConfiguration.latency : nil
-        let resident = try FPGSResidentSolver(model: workload.model, initialState: hostState, producer: producer,
+        let configuration = latency ? SteelSolverConfiguration.latency : nil
+        let resident = try SteelResidentSolver(model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
             capacity: capacity, solveMode: mode,
             articulatedContactResponse: configuration?.articulatedContactResponse ?? .immediate)
@@ -192,7 +192,7 @@ func makeSolver() throws -> Stepper {
         return .resident(resident)
     }
     if workload.contacts == nil && !latency {
-        let solver = try FPGSMetalSolver(model: workload.model, options: options, capacity: capacity, solveMode: mode)
+        let solver = try SteelMetalSolver(model: workload.model, options: options, capacity: capacity, solveMode: mode)
         if everySubstep { solver.contactCadence = .everySubstep }
         try solver.uploadChecked(hostState, resetSolverHistory: true)
         return .metal(solver)

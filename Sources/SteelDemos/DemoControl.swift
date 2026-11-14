@@ -13,7 +13,7 @@ extension DemoCatalogEntry {
     /// - Parameters:
     ///   - scene: the scene `compiled` was built from (`makeScene`).
     ///   - compiled: the compiled model the controller will drive.
-    public func makeDefaultController(scene: PhysicsScene, compiled: FPGSCompiledScene) throws -> Controller? {
+    public func makeDefaultController(scene: PhysicsScene, compiled: SteelCompiledScene) throws -> Controller? {
         let motors = scene.joints.filter { $0.motorTorque > 0 }
         switch name {
         case "actuatorload":
@@ -28,10 +28,10 @@ extension DemoCatalogEntry {
     }
 }
 
-extension FPGSCompiledScene {
+extension SteelCompiledScene {
     /// The per-world dof of the single-dof joint that attaches scene body `sceneBody` to its parent.
     public func dof(driving sceneBody: Int) throws -> Int {
-        guard let body = bodyMap.fpgsBodyOfSceneBody[sceneBody],
+        guard let body = bodyMap.steelBodyOfSceneBody[sceneBody],
               let joint = model.jointChild.firstIndex(of: Int32(body)) else {
             throw ControlError.invalid(controller: "demo controller", "scene body \(sceneBody) has no joint in the compiled model")
         }

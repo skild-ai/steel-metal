@@ -4,16 +4,16 @@ Newton's `SolverSteel` has two orthogonal switches. steel-metal names them the s
 
 | Newton | steel-metal |
 | --- | --- |
-| `solve_mode`: `"serial"` (default) or `"colored"` | `FPGSSolveMode` (= `FPGSGPUSolveMode`): `.serial`, `.colored` |
-| `articulated_contact_response`: `"immediate"` (default) or `"propagation"` | `FPGSArticulatedContactResponse`: `.immediate`, `.propagation` |
-| `ValueError` for `colored` without `propagation` | `FPGSSolverConfiguration.init` throws `FPGSConfigurationError.coloredRequiresPropagation` |
+| `solve_mode`: `"serial"` (default) or `"colored"` | `SteelSolveMode` (= `SteelGPUSolveMode`): `.serial`, `.colored` |
+| `articulated_contact_response`: `"immediate"` (default) or `"propagation"` | `SteelArticulatedContactResponse`: `.immediate`, `.propagation` |
+| `ValueError` for `colored` without `propagation` | `SteelSolverConfiguration.init` throws `SteelConfigurationError.coloredRequiresPropagation` |
 
 ```swift
-let training = try FPGSMetalSolver(model: model, configuration: .throughput) // serial + immediate (Newton default)
-let latency  = try FPGSMetalSolver(model: model, configuration: .latency)    // colored + propagation
-let other    = try FPGSMetalSolver(model: model,
-    configuration: FPGSSolverConfiguration(solveMode: .serial, articulatedContactResponse: .propagation))
-let oracle   = try FPGSCPUSolver(model: model, configuration: .serialPropagation)
+let training = try SteelMetalSolver(model: model, configuration: .throughput) // serial + immediate (Newton default)
+let latency  = try SteelMetalSolver(model: model, configuration: .latency)    // colored + propagation
+let other    = try SteelMetalSolver(model: model,
+    configuration: SteelSolverConfiguration(solveMode: .serial, articulatedContactResponse: .propagation))
+let oracle   = try SteelCPUSolver(model: model, configuration: .serialPropagation)
 ```
 
 - **Throughput** (`serial`): one SIMD group per world walks that world's rows in order; one dispatch
@@ -22,7 +22,7 @@ let oracle   = try FPGSCPUSolver(model: model, configuration: .serialPropagation
   body run on separate threads, one batch after another. Use it for one or a few worlds with many
   contacts.
 
-The old constructor `FPGSMetalSolver(model:..., solveMode: .colored)` is unchanged: it runs the
+The old constructor `SteelMetalSolver(model:..., solveMode: .colored)` is unchanged: it runs the
 historical colored schedule of dense (immediate) rows, which Newton does not offer
 (`configuration` reports `nil` for it). It is kept for source compatibility; the Newton-named API
 never selects it.
@@ -40,35 +40,35 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
-| `solve_mode` / `articulated_contact_response` validation (`ss:387-401`), defaults `serial`/`immediate` (`ss:2012`, `ss:2060`) | `FPGSSolverConfiguration` (`FPGSSolverConfiguration.swift:73-80`), `.newtonDefault`; `FPGSMetalSolver.init(configuration:)` (`FPGSMetalSolver.swift:376`), `FPGSCPUSolver.init(configuration:)` | same |
+| `solve_mode` / `articulated_contact_response` validation (`ss:387-401`), defaults `serial`/`immediate` (`ss:2012`, `ss:2060`) | `SteelSolverConfiguration` (`SteelSolverConfiguration.swift:73-80`), `.newtonDefault`; `SteelMetalSolver.init(configuration:)` (`SteelMetalSolver.swift:376`), `SteelCPUSolver.init(configuration:)` | same |
 | Deprecated spellings `matrix_free`, `split`, `propagation_colored` (`ss:311-384`) | not accepted | missing (not needed: no legacy callers) |
-| `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `fpgs_gs_solve` (`fpgs.metal:4368`) over `fpgs_gs_iterations` (`fpgs.metal:4302`); CPU `gsSolve` (`FPGSSolve.swift:2077`) | equivalent, see "Serial + immediate" |
-| `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `fpgs_prop_solve_serial` (`fpgs_propagation.metal:451`); CPU `gsSolve` propagation branch (`FPGSSolve.swift:2585`) | equivalent, see "Propagation" |
-| `colored` + `propagation` (`ss:12882` `_prepare_colored_sweep`, `ss:13135` `_launch_colored_sweep`) | Metal `fpgs_prop_solve_colored` (`fpgs_propagation.metal:456`); CPU oracle runs the serial order, as Newton does on CPU (`ss:2650`) | equivalent, see "Colored" |
-| `colored` + `immediate` | rejected by `FPGSSolverConfiguration`; the historical colored dense-row schedule stays reachable through the old `solveMode:` constructor (`fpgs_color_body_units` `fpgs.metal:4498`, `fpgs_gs_solve_contact_units` `fpgs.metal:5060`) | not a Newton mode |
+| `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:4368`) over `steel_gs_iterations` (`steel.metal:4302`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
+| `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve_serial` (`steel_propagation.metal:451`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
+| `colored` + `propagation` (`ss:12882` `_prepare_colored_sweep`, `ss:13135` `_launch_colored_sweep`) | Metal `steel_prop_solve_colored` (`steel_propagation.metal:456`); CPU oracle runs the serial order, as Newton does on CPU (`ss:2650`) | equivalent, see "Colored" |
+| `colored` + `immediate` | rejected by `SteelSolverConfiguration`; the historical colored dense-row schedule stays reachable through the old `solveMode:` constructor (`steel_color_body_units` `steel.metal:4498`, `steel_gs_solve_contact_units` `steel.metal:5060`) | not a Newton mode |
 
 ### Propagation options
 
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
-| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | `FPGSConfigurationError.unsupported` from both solvers (`FPGSSolverConfiguration.swift`, `propagationUnsupportedReason`) | same |
-| `propagation_same_articulation_rows=False` (default): same-articulation contacts stay dense (`k:5018-5023`) | same rule (`FPGSPropagation.swift:45`, `fpgs_propagation.metal:107`) | same |
+| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | `SteelConfigurationError.unsupported` from both solvers (`SteelSolverConfiguration.swift`, `propagationUnsupportedReason`) | same |
+| `propagation_same_articulation_rows=False` (default): same-articulation contacts stay dense (`k:5018-5023`) | same rule (`SteelPropagation.swift:45`, `steel_propagation.metal:107`) | same |
 | `propagation_same_articulation_rows=True` (exact cross response of two links) | not implemented, no option | missing |
 | `propagation_cached_response` / `_body_max` (cached `R`/`B` blocks instead of the tree walk; "equals the tree walk up to float reassociation") | not applicable: the response is formed once per step in generalized coordinates (see below), there is no per-iteration tree walk to cache | equivalent (performance option only) |
 | `propagation_color_order="contact"` (greedy coloring in contact order, uncolored contacts last) | units grouped by dependency level, which reproduces the serial sweep exactly | equivalent, different batch order (see "Colored") |
 | `propagation_color_order="longest_first"`, `"rotating"` | no option | missing |
-| `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `FPGSCapacity.maxRowsPerWorld` (default 64); overflow throws `FPGSMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
+| `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `SteelCapacity.maxRowsPerWorld` (default 64); overflow throws `SteelMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
 | Sleeping, contact torsion, compliance, non-`fixed_normal` friction modes with propagation (`ss:2927-2961`) | steel-metal has none of these Newton features in either response (sleeping exists for free bodies only and is orthogonal); friction patches, joint friction and free-rigid angular friction work with propagation (Documentation/Friction.md) | n/a |
-| `sweepResidualTolerance` (steel-metal-only early exit) | rejected with propagation at run (`FPGSMetalSolver.validateSolveSchedule`) | steel-metal extension, immediate only |
+| `sweepResidualTolerance` (steel-metal-only early exit) | rejected with propagation at run (`SteelMetalSolver.validateSolveSchedule`) | steel-metal extension, immediate only |
 
 ## Serial + immediate
 
 Both codebases build, per world, rows over the generalized coordinates of the touched articulations
 (at most two blocks), compute `Y = H^-1 J^T` and `diag = J Y + cfm` once per step, and sweep the rows
 in order, recomputing `J v` and updating `v += Y dλ` after every row (Newton docstring `ss:1435-1460`;
-steel-metal `computeResponses` `FPGSSolve.swift:1791`, Metal `fpgs_response` `fpgs.metal:3012`,
-`fpgs_solve_row` `fpgs.metal:4093`). One SIMD group owns a world; one dispatch per pass covers the
-batch and all sweeps (`FPGSMetalSolver.swift:2738-2770`). Free bodies are 6-DOF articulations here,
+steel-metal `computeResponses` `SteelSolve.swift:1791`, Metal `steel_response` `steel.metal:3012`,
+`steel_solve_row` `steel.metal:4093`). One SIMD group owns a world; one dispatch per pass covers the
+batch and all sweeps (`SteelMetalSolver.swift:2738-2770`). Free bodies are 6-DOF articulations here,
 so their rows are generalized rows with the body's 6x6 response; Newton has a separate free-body
 row family with the same response.
 
@@ -77,21 +77,21 @@ conformance work (golden replay) can close them one by one. None of them is chan
 
 | Topic | Newton | steel-metal |
 | --- | --- | --- |
-| Row order | `row_schedule="interleaved"`: joint rows then contacts then velocity limits | limits and finite-effort drives, closures (block-solved after the contacts), contacts, velocity limits (`FPGSSolve.swift:1003-1100`) |
-| Contact bias | `baumgarte=0.2`; speculative `contact_speculative_scale=1.0` | `beta=0.1` (`FPGSModel.swift:486`), `contactSpeculativeScale=1.5` (`:529`), `maxDepenetrationVelocity=1` |
-| Regularization | `contact_regularization=0` | `contactRegularization=0.01` (`FPGSModel.swift:550`), position pass only |
-| Friction | `friction_mode="fixed_normal"` with persistent friction patches (two anchors per region, `friction_anchor_beta=0.2`); point friction only with `friction_anchor_beta=0` | per-contact coupled 2x2 tangent block with Coulomb disk, static/kinetic band, slip events (`tangentBlock` `FPGSSolve.swift:2180`, `fpgs_solve_tangents` `fpgs.metal:3689`); optional patch-wrench rows (normal, tipping, torsion; `patchWrenchContacts=true` by default) and direct contact-tree solves (`fpgs_contact_trees` `fpgs.metal:6266`) |
-| Warm start | off (`contact_warmstart=False`) | on, by persistent contact identity, with an acceptance test against the zero start (`FPGSSolve.swift:2774`, `fpgs_warm_seed` `fpgs.metal:5681`) |
+| Row order | `row_schedule="interleaved"`: joint rows then contacts then velocity limits | limits and finite-effort drives, closures (block-solved after the contacts), contacts, velocity limits (`SteelSolve.swift:1003-1100`) |
+| Contact bias | `baumgarte=0.2`; speculative `contact_speculative_scale=1.0` | `beta=0.1` (`SteelModel.swift:486`), `contactSpeculativeScale=1.5` (`:529`), `maxDepenetrationVelocity=1` |
+| Regularization | `contact_regularization=0` | `contactRegularization=0.01` (`SteelModel.swift:550`), position pass only |
+| Friction | `friction_mode="fixed_normal"` with persistent friction patches (two anchors per region, `friction_anchor_beta=0.2`); point friction only with `friction_anchor_beta=0` | per-contact coupled 2x2 tangent block with Coulomb disk, static/kinetic band, slip events (`tangentBlock` `SteelSolve.swift:2180`, `steel_solve_tangents` `steel.metal:3689`); optional patch-wrench rows (normal, tipping, torsion; `patchWrenchContacts=true` by default) and direct contact-tree solves (`steel_contact_trees` `steel.metal:6266`) |
+| Warm start | off (`contact_warmstart=False`) | on, by persistent contact identity, with an acceptance test against the zero start (`SteelSolve.swift:2774`, `steel_warm_seed` `steel.metal:5681`) |
 | Joint limits | only with `enable_joint_limits=True` (default off), speed-aware activation gap | always on for finite limits, one unilateral row per side |
 | Drives | `drive_mode="augmented"`: implicit PD in `H`, explicit force clamped to effort | implicit PD in `H` for unbounded effort; a finite effort becomes a bounded drive row (comparable to `drive_mode="rows"` but a different law) |
-| Velocity pass | `velocity_iterations` (default 0) | `velocityIterations` (default 0) plus an automatic terminal pass for impacts and joint stops (`FPGSSolve.swift:2821`) |
-| Integration | symplectic Euler from the solved velocity (`ss:7895`) | CPU: its own integrator; Metal: adaptive kinetic integration (Heun/SSPRK3) with up to two contact curvature corrections (`FPGSLinkedFlow.swift`, Documentation/FPGS.md) |
+| Velocity pass | `velocity_iterations` (default 0) | `velocityIterations` (default 0) plus an automatic terminal pass for impacts and joint stops (`SteelSolve.swift:2821`) |
+| Integration | symplectic Euler from the solved velocity (`ss:7895`) | CPU: its own integrator; Metal: adaptive kinetic integration (Heun/SSPRK3) with up to two contact curvature corrections (`SteelLinkedFlow.swift`, Documentation/Solver.md) |
 | Loop closures | bilateral rows, optional pre-elimination | bilateral rows with relative compliance, solved as 3x3/6x6 blocks after the contacts |
 | Capacity | `articulation_constraint_max=32`, `free_body_constraint_max=512`; overflow drops rows and sets `constraint_overflow` | `maxRowsPerWorld=64`; overflow throws |
 
-## Newton-compatible options: `FPGSOptions.newtonSteel`
+## Newton-compatible options: `SteelOptions.newtonSteel`
 
-The table above is steel-metal's default behaviour, which stays unchanged. `FPGSOptions.newtonSteel`
+The table above is steel-metal's default behaviour, which stays unchanged. `SteelOptions.newtonSteel`
 selects Newton's equations for the differences diagnosed by the golden replays
 (Documentation/Conformance.md, D1-D4); `SceneCompiler` starts every Steel scene from it.
 
@@ -117,22 +117,22 @@ after ws/parity: `chain`, `chain_limits_drive`, `incline_stick`,
 
 D3 for the default options is not unified: Metal's linked flow covers driven and limited trees and
 the CPU oracle does not. Restricting Metal to the CPU rule breaks maintained tests that pin the
-linked flow on limited trees (`FPGSLinkedFlowTests`, `FPGSSplitTransportTests`,
-`FPGSWarmAcceptanceTests`); extending the CPU drift to driven trees is the other way and is not done.
-`FPGSNewtonPresetTests.testPresetDrivenLimitedChainAgreesAcrossBackends` checks CPU/Metal agreement
+linked flow on limited trees (`SteelLinkedFlowTests`, `SteelSplitTransportTests`,
+`SteelWarmAcceptanceTests`); extending the CPU drift to driven trees is the other way and is not done.
+`SteelNewtonPresetTests.testPresetDrivenLimitedChainAgreesAcrossBackends` checks CPU/Metal agreement
 under the preset.
 
 ## Masked history reset
 
-`resetHistory(worldMask:)` on `FPGSCPUSolver` and `FPGSMetalSolver` (`FPGSWorldReset.swift`) is
+`resetHistory(worldMask:)` on `SteelCPUSolver` and `SteelMetalSolver` (`SteelWorldReset.swift`) is
 Newton's `reset(state, world_mask)` for the history: the mask has `world_count + 1` entries (the last
-for global articulations, which FPGS does not have) or `world_count`. For the selected worlds it
+for global articulations, which Steel does not have) or `world_count`. For the selected worlds it
 clears warm-start impulses of contacts and closures, friction-patch anchors (on Metal re-stamped so a
 cleared anchor reads as at the start of a run), built-in contact feature slots and staged contacts,
 external pair identities, row and position impulses, broken closures, sleep state and Metal's
 kinetic-flow step control. The caller writes the worlds' state as before. Bitwise checks:
 `ResetReplayTests.testMaskedResetWithMaskedHistoryReset` (Metal, `reset_worlds`) and
-`FPGSNewtonPresetTests.testMaskedResetReplaysBitwiseOnBothBackends` (CPU and Metal). With
+`SteelNewtonPresetTests.testMaskedResetReplaysBitwiseOnBothBackends` (CPU and Metal). With
 `massMatrixInterval > 1` the reset refreshes every world's factor at the next step.
 
 ## Propagation
@@ -145,8 +145,8 @@ velocities, which also refreshes every twist. The row step uses the *split* resp
 number of contact-bearing bodies whose root path contains joint `j`, the response is
 `sum_j n_j u_j^T D_j^-1 u_j` instead of `sum_j u_j^T D_j^-1 u_j` (`k:8812`, `k:10159-10186`).
 
-steel-metal implements the same iteration in generalized coordinates (`FPGSPropagation.swift`,
-`fpgs_propagation.metal`):
+steel-metal implements the same iteration in generalized coordinates (`SteelPropagation.swift`,
+`steel_propagation.metal`):
 
 - The body twist `A_b v` is replaced by a private copy of the articulation velocity per
   contact-bearing body; a row reads `J v_b`, which equals Newton's `j . twist_b` because
@@ -165,14 +165,14 @@ steel-metal implements the same iteration in generalized coordinates (`FPGSPropa
 Differences from Newton's propagation:
 
 - The per-row contact law is steel-metal's (the table above): the propagation and immediate paths
-  share one row solver (`solveRow` in `FPGSSolve.swift`, `fpgs_solve_row` on Metal). Patch-wrench
+  share one row solver (`solveRow` in `SteelSolve.swift`, `steel_solve_row` on Metal). Patch-wrench
   rows and contact trees are an immediate-only extension; with propagation every contact is a point
   normal row plus a coupled tangent pair (`usesPatchWrenches`).
 - Regularized rows: Newton recomputes the regularization weight against the unsplit diagonal
   (`k:8966-8970`); steel-metal applies its own regularization term with the split diagonal.
 - Float32 factorization on Metal; the CPU oracle factors in double.
 
-Consequences that the tests check (`FPGSModeParityTests`):
+Consequences that the tests check (`SteelModeParityTests`):
 
 - One contact-bearing body per articulation: propagation equals immediate up to rounding, on CPU
   and on Metal (`testPropagationEqualsImmediateWithoutSharedJoints`).
@@ -192,7 +192,7 @@ result differs from its serial propagation result.
 
 steel-metal gives every unit the level `1 + max(level of its bodies' previous units)` and runs the
 levels in order, the units of a level on separate threads of one threadgroup per world
-(`fpgs_prop_prepare`, `fpgs_prop_solve_colored`). Units of a level share no body, and every body
+(`steel_prop_prepare`, `steel_prop_solve_colored`). Units of a level share no body, and every body
 sees its units in row order, so the colored sweep is exactly the serial propagation sweep executed in
 parallel: `testColoredPropagationReproducesSerialSweep` checks agreement to 2e-5 on a dense world.
 The price is more batches than a greedy coloring on graphs where the order allows reuse of colors.
@@ -212,8 +212,8 @@ parallel over coordinates.
 
 ## Measured latency and throughput
 
-`FPGS_MODE_BENCH=1 swift test -c release --filter FPGSModeBenchmarkTests` (optional
-`FPGS_MODE_BENCH_WORLDS`, `FPGS_MODE_BENCH_OUTPUT`). Scene per world: the two-footed slider walker,
+`STEEL_MODE_BENCH=1 swift test -c release --filter SteelModeBenchmarkTests` (optional
+`STEEL_MODE_BENCH_WORLDS`, `STEEL_MODE_BENCH_OUTPUT`). Scene per world: the two-footed slider walker,
 a two-link revolute arm resting on the ground and a free box (about 13 contacts, 12 iterations,
 dt 1/240, point contacts). Step latency is the median wall time of `run(steps: 1)` (encode, commit,
 wait); GPU/step and world-steps/s come from batched `run(steps: n)`. Apple M5, 2026-11-13, other

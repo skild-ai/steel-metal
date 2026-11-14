@@ -78,13 +78,13 @@ extension SteelImportedModel {
 
     /// A shape on model-wide link `link`, its pose in the link's description (file) frame.
     func addShape(link: Int, _ desc: steel_shape_desc, vertices: [SIMD3<Float>]) throws -> Int32 {
-        guard layout.sceneBodyOfFPGSBody.indices.contains(link) else {
-            throw SteelCError.invalid("shape link \(link) is not one of the model's \(layout.sceneBodyOfFPGSBody.count) links")
+        guard layout.sceneBodyOfSteelBody.indices.contains(link) else {
+            throw SteelCError.invalid("shape link \(link) is not one of the model's \(layout.sceneBodyOfSteelBody.count) links")
         }
         guard desc.collision_group == 0 else {
             throw SteelCError.invalid("link \(link): collision groups are not supported on a loaded model (its shapes use their file's groups)")
         }
-        let body = layout.sceneBodyOfFPGSBody[link]
+        let body = layout.sceneBodyOfSteelBody[link]
         let parent = description.joints.first { !$0.isLoopClosure && $0.child == body }?.parent
         try edit { d in
             let geometry = try Self.geometry(desc.type, size: desc.size, vertices: vertices, what: "link \(link)")

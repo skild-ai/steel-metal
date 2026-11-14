@@ -29,7 +29,7 @@ final class ResetReplayTests: XCTestCase {
     /// How the replay restores the selected worlds on the plain Metal solver.
     enum Restore {
         /// Write q/qd of the selected worlds and upload, keeping every world's solver history.
-        /// This is the only per-world operation `FPGSMetalSolver` offers.
+        /// This is the only per-world operation `SteelMetalSolver` offers.
         case stateOnly
         /// Write q/qd and upload with `resetSolverHistory: true`, which clears every world's history.
         case stateAndAllHistory
@@ -38,7 +38,7 @@ final class ResetReplayTests: XCTestCase {
     }
 
     func run(_ compiled: CompiledScene, restore: Restore?) throws -> Rows {
-        let solver = try FPGSMetalSolver(model: compiled.model, options: compiled.options,
+        let solver = try SteelMetalSolver(model: compiled.model, options: compiled.options,
                                          capacity: compiled.capacity, solveMode: .serial)
         var state = compiled.initialState
         solver.upload(state, resetSolverHistory: true)
@@ -115,11 +115,11 @@ final class ResetReplayTests: XCTestCase {
         }
     }
 
-    /// State write only (the per-world operation FPGSMetalSolver has). Isolation holds; the replay
+    /// State write only (the per-world operation SteelMetalSolver has). Isolation holds; the replay
     /// fails because the reset worlds keep their solver history.
     func testMaskedResetByStateWrite() throws {
         try check(.stateOnly,
-                  replayExpectation: "FPGSMetalSolver has no per-world history reset: the friction-patch anchors and warm-start impulses (bPatchFrictionAnchor, bWarmStore) of worlds 1 and 3 at step 120 carry into their replay (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.",
+                  replayExpectation: "SteelMetalSolver has no per-world history reset: the friction-patch anchors and warm-start impulses (bPatchFrictionAnchor, bWarmStore) of worlds 1 and 3 at step 120 carry into their replay (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.",
                   isolationExpectation: nil)
     }
 
@@ -134,6 +134,6 @@ final class ResetReplayTests: XCTestCase {
     func testMaskedResetWithFullHistoryReset() throws {
         try check(.stateAndAllHistory,
                   replayExpectation: nil,
-                  isolationExpectation: "FPGSMetalSolver.resetHistory() clears every world: worlds 0 and 2 lose their friction-patch anchors at step 120 (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.")
+                  isolationExpectation: "SteelMetalSolver.resetHistory() clears every world: worlds 0 and 2 lose their friction-patch anchors at step 120 (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.")
     }
 }
