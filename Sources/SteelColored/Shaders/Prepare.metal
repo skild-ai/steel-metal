@@ -55,8 +55,9 @@ struct Prepare {
     int2 sides = int2(-2);
     float2 multiplicity = float2(1.0f);
     bool rebuilding = false;
-    // While contacts are reduced at a detection: a sleeping pair keeps its candidates.
-    bool ignore_sleep = false;
+    // While the candidates of a detection are reduced (mark_reduced): `contacts` is the sorted
+    // detection with each contact's allowed gap after it, and a sleeping pair keeps its candidates.
+    bool at_detection = false;
     // Colors before the batches, as the last detection chose them.
     uint exact_colors = NCOL;
 
@@ -322,7 +323,11 @@ struct Prepare {
         const uint cy = uint(int(clamp(floor(position.y / F_BP_CELL + 0.5f), -31.0f, 31.0f)) + 31);
         const uint qx = uint(int(clamp(floor(position.x * 2000.0f), -32768.0f, 32767.0f)) + 32768);
         const uint qy = uint(int(clamp(floor(position.y * 2000.0f), -8192.0f, 8191.0f)) + 8192);
-        return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11)), position, c0.w, (qx << 15) | (qy << 1) | 1u};
+        // At a detection the candidates that are not within their gaps yet are reduced apart from
+        // those that are: they would take the extreme slots from the contacts that carry the
+        // bodies now, and a body resting on a rounded hull would rock between detections.
+        const uint approaching = at_detection && c0.w > contacts[MAXC * 5u + contact].z ? 1u << 17 : 0u;
+        return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, c0.w, (qx << 15) | (qy << 1) | 1u};
     }
     // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
     // directions 60 degrees apart, 6 the deepest, 7-12 the extremes over touching contacts
@@ -366,7 +371,7 @@ struct Prepare {
         return uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
     }
     bool pair_asleep(int a, int b) const {
-        if (SLEEP == 0u || ignore_sleep) { return false; }
+        if (SLEEP == 0u || at_detection) { return false; }
         const int na = links.node_of(a), nb = links.node_of(b);
         return (na < 0 || links.node_asleep(na)) && (nb < 0 || links.node_asleep(nb));
     }
@@ -1391,7 +1396,7 @@ struct Prepare {
     // as the rows'. Sleeping is ignored here.
     void mark_reduced(uint worker) {
         if (load(&counters[3]) == 0u) { return; }  // no detection this substep
-        ignore_sleep = true;
+        at_detection = true;
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
         for (uint i = worker; i < UH; i += PWG) { store(&schedule[S_HKEY + i], 0u); store(&schedule[S_HCNT + i], 0u); }
         for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0u); }
@@ -1413,7 +1418,7 @@ struct Prepare {
         for (uint c = worker; c < contact_count; c += PWG) {
             if (load(&schedule[S_CSLOT + c]) == class_dense) { store(&schedule[S_ROWOF + c], 1u); }
         }
-        ignore_sleep = false;
+        at_detection = false;
     }
 
     void run(uint worker) {
