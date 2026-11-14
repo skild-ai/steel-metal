@@ -46,6 +46,12 @@ func run(_ arguments: ViewerArguments) throws {
     let backend = arguments.configuration.backend
     if let headless = arguments.headless {
         let stage = try ViewerStage.session(content, backend: backend, playing: false)
+        // Debug: STEEL_VIEWER_CAMERA=ex,ey,ez,tx,ty,tz looks from eye e at target t.
+        if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_CAMERA"] {
+            let v = value.split(separator: ",").compactMap { Float($0) }
+            guard v.count == 6 else { throw ViewerError.invalidArgument("STEEL_VIEWER_CAMERA needs six numbers") }
+            OrbitCamera(VisualCamera(eye: SIMD3(v[0], v[1], v[2]), target: SIMD3(v[3], v[4], v[5]))).apply(to: stage.renderer)
+        }
         let capture = HeadlessCapture(stage: stage, width: headless.width, height: headless.height)
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
