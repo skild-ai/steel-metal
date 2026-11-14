@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
@@ -44,6 +44,50 @@ class LinkDesc(ctypes.Structure):
         ("shape_size", c_float3),
         ("friction", ctypes.c_float),
         ("restitution", ctypes.c_float),
+        ("name", ctypes.c_char_p),
+        ("joint_name", ctypes.c_char_p),
+    ]
+
+
+class ShapeDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("type", ctypes.c_int32),
+        ("size", c_float3),
+        ("pose", Transform),
+        ("friction", ctypes.c_float),
+        ("restitution", ctypes.c_float),
+        ("collision_group", ctypes.c_uint32),
+        ("vertices", ctypes.POINTER(ctypes.c_float)),
+        ("vertex_count", ctypes.c_uint32),
+    ]
+
+
+class LoadOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("fixed_base", ctypes.c_int32),
+        ("scale", ctypes.c_float),
+    ]
+
+
+class LinkInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("name", ctypes.c_char_p),
+        ("joint_name", ctypes.c_char_p),
+        ("joint_type", ctypes.c_int32),
+        ("parent", ctypes.c_int32),
+        ("articulation", ctypes.c_uint32),
+        ("coord_start", ctypes.c_uint32),
+        ("coord_count", ctypes.c_uint32),
+        ("dof_start", ctypes.c_uint32),
+        ("dof_count", ctypes.c_uint32),
+        ("shape_count", ctypes.c_uint32),
+        ("driven", ctypes.c_int32),
+        ("limit_lower", ctypes.c_float),
+        ("limit_upper", ctypes.c_float),
+        ("effort_limit", ctypes.c_float),
     ]
 
 
@@ -60,6 +104,7 @@ class SimDesc(ctypes.Structure):
         ("contact_response", ctypes.c_int32),
         ("options_preset", ctypes.c_int32),
         ("failure_policy", ctypes.c_int32),
+        ("contacts", ctypes.c_int32),
         ("link_mass_scale", ctypes.POINTER(ctypes.c_float)),
         ("link_friction", ctypes.POINTER(ctypes.c_float)),
         ("drive_gain_scale", ctypes.POINTER(ctypes.c_float)),
@@ -76,6 +121,8 @@ class SimInfo(ctypes.Structure):
         ("dt", ctypes.c_float),
         ("time", ctypes.c_double),
         ("substep_count", ctypes.c_uint64),
+        ("shapes_per_world", ctypes.c_uint32),
+        ("contact_pipeline", ctypes.c_int32),
     ]
 
 
@@ -103,7 +150,10 @@ class Source(ctypes.Structure):
 
 
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4}
-SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3}
+SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5}
+JOINT_NAMES = {code: name for name, code in JOINT.items()}
+CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
+CONTACT_NAMES = {code: name for name, code in CONTACTS.items()}
 SOLVE_MODE = {"serial": 0, "colored": 1}
 CONTACT_RESPONSE = {"immediate": 0, "propagation": 1}
 PRESET = {"default": 0, "newton": 1}
@@ -112,7 +162,7 @@ BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_
           "body_position": 5, "body_rotation": 6}
 INPUTS = ("target_pos", "target_vel", "joint_torque")
 STATE_CURRENT, STATE_RESET = 0, 1
-WORLD_FAILED, WORLD_LAST_CAPACITY, WORLD_LAST_NON_FINITE = 1, 2, 4
+WORLD_FAILED, WORLD_LAST_CAPACITY, WORLD_LAST_NON_FINITE, WORLD_LAST_CONTACTS = 1, 2, 4, 8
 
 
 LIBRARY_ENV = "STEEL_METAL_LIB"
@@ -176,6 +226,15 @@ def _load() -> ctypes.CDLL:
         "steel_sim_step_async": ([vp, ctypes.c_uint32], st),
         "steel_sim_synchronize": ([vp], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
+        "steel_shape_desc_init": ([P(ShapeDesc)], None),
+        "steel_model_add_shape": ([vp, ctypes.c_int32, P(ShapeDesc), P(ctypes.c_int32)], st),
+        "steel_model_filter_shape_pair": ([vp, ctypes.c_int32, ctypes.c_int32], st),
+        "steel_model_link_count": ([vp], ctypes.c_uint32),
+        "steel_model_shape_count": ([vp], ctypes.c_uint32),
+        "steel_model_get_link_info": ([vp, ctypes.c_uint32, P(LinkInfo)], st),
+        "steel_sim_get_link_info": ([vp, ctypes.c_uint32, P(LinkInfo)], st),
+        "steel_load_options_init": ([P(LoadOptions)], None),
+        "steel_model_load": ([ctypes.c_char_p, P(LoadOptions), P(vp)], st),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-from typing import Any, Optional, Sequence, Union
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -98,6 +99,89 @@ class Buffer:
                                       read_only=not self.writable)
 
 
+@dataclass(frozen=True)
+class LinkLayout:
+    """Where one link and its joint live in a Sim's arrays (per world).
+
+    ``coords`` indexes a row of ``joint_q``; ``dofs`` a row of ``joint_qd``
+    and of the inputs. ``parent`` is a model-wide link index (-1 = world)."""
+
+    index: int
+    name: str
+    joint_name: str
+    joint: str
+    parent: int
+    articulation: int
+    coords: slice
+    dofs: slice
+    shape_count: int
+    driven: bool
+    limits: tuple[float, float]
+    effort_limit: float
+
+    @staticmethod
+    def _from(index: int, info: native.LinkInfo) -> "LinkLayout":
+        return LinkLayout(index=index, name=(info.name or b"").decode(), joint_name=(info.joint_name or b"").decode(),
+                          joint=native.JOINT_NAMES[info.joint_type], parent=int(info.parent),
+                          articulation=int(info.articulation),
+                          coords=slice(int(info.coord_start), int(info.coord_start + info.coord_count)),
+                          dofs=slice(int(info.dof_start), int(info.dof_start + info.dof_count)),
+                          shape_count=int(info.shape_count), driven=bool(info.driven),
+                          limits=(float(info.limit_lower), float(info.limit_upper)),
+                          effort_limit=float(info.effort_limit))
+
+
+class Joint:
+    """Named, zero-copy views of one joint's columns in every world.
+
+    ``q`` [worlds, coords] and ``qd`` [worlds, dofs] are read-only views of the
+    state; ``target_pos``, ``target_vel`` and ``joint_torque`` [worlds, dofs]
+    are writable views of the inputs. They are numpy views of the Sim's own
+    memory: writing ``joint.target_pos[:] = 0.3`` sets that joint's drive
+    target in every world for the next step. The same ownership rules as the
+    Sim's buffers apply (no access while a ``wait=False`` step is queued)."""
+
+    def __init__(self, sim: "Sim", layout: LinkLayout):
+        self.layout = layout
+        self.name = layout.joint_name or layout.name
+        self._sim = sim
+
+    def __repr__(self) -> str:
+        return f"<steel_metal.Joint {self.name!r} {self.layout.joint} dofs={self.layout.dofs}>"
+
+    @property
+    def q(self) -> np.ndarray:
+        return self._sim.joint_q.numpy()[:, self.layout.coords]
+
+    @property
+    def qd(self) -> np.ndarray:
+        return self._sim.joint_qd.numpy()[:, self.layout.dofs]
+
+    @property
+    def target_pos(self) -> np.ndarray:
+        return self._sim.target_pos.numpy()[:, self.layout.dofs]
+
+    @target_pos.setter
+    def target_pos(self, value) -> None:
+        self.target_pos[...] = value
+
+    @property
+    def target_vel(self) -> np.ndarray:
+        return self._sim.target_vel.numpy()[:, self.layout.dofs]
+
+    @target_vel.setter
+    def target_vel(self, value) -> None:
+        self.target_vel[...] = value
+
+    @property
+    def joint_torque(self) -> np.ndarray:
+        return self._sim.joint_torque.numpy()[:, self.layout.dofs]
+
+    @joint_torque.setter
+    def joint_torque(self, value) -> None:
+        self.joint_torque[...] = value
+
+
 class Snapshot:
     """The complete state of some worlds of one Sim at one step: joint
     coordinates, velocities and all solver history, held in GPU memory.
@@ -136,6 +220,19 @@ class Sim:
     restored), "isolate" (flag them in ``failed`` and keep going) or "reset"
     (reset them at the end of the step). ``world_parameters`` sets per-world
     masses, frictions and drive gains (domain randomization; see ``randomize``).
+
+    ``contacts`` picks the contact pipeline: "auto" (the built-in analytic
+    narrow phase when every link has at most one centred sphere, box or
+    capsule and there are no groups or filters; the collision pipeline
+    otherwise), "built-in" (fails with UnsupportedModelError naming what it
+    cannot represent) or "pipeline" (SteelCollision's Metal producer inside the
+    resident loop: tori, convex hulls, several posed colliders per link,
+    groups, filters; ``max_contact_pairs_per_world`` bounds each world's
+    contact pairs, and a world over it fails alone, as ``on_failure`` says).
+
+    Joints and links are addressed by name: ``joint("elbow")``,
+    ``joint_index``, ``dof_slice``, ``coord_slice``, ``set_targets``; ``links``
+    lists the layout of every link.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -145,9 +242,10 @@ class Sim:
                  iterations: int = 12, velocity_iterations: int = 0, solve_mode: str = "serial",
                  contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
-                 world_parameters: Optional[WorldParameters] = None):
+                 world_parameters: Optional[WorldParameters] = None, contacts: str = "auto"):
         for name, value, table in (("solve_mode", solve_mode, native.SOLVE_MODE),
                                    ("contact_response", contact_response, native.CONTACT_RESPONSE),
+                                   ("contacts", contacts, native.CONTACTS),
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
             if value not in table:
                 raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
@@ -164,13 +262,14 @@ class Sim:
         desc.contact_response = native.CONTACT_RESPONSE[contact_response]
         desc.options_preset = native.PRESET[preset]
         desc.failure_policy = native.FAILURE_POLICY[on_failure]
+        desc.contacts = native.CONTACTS[contacts]
         desc.iterations = int(iterations)
         desc.velocity_iterations = int(velocity_iterations)
         desc.max_rows_per_world = int(max_rows_per_world)
         desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
         keep = []  # parameter arrays stay alive until the sim is created
         if world_parameters is not None:
-            links = sum(len(a) for a in model.articulations)
+            links = model.link_count
             for name, width in (("link_mass_scale", links), ("link_friction", links),
                                 ("drive_gain_scale", model_dofs(model))):
                 values = getattr(world_parameters, name)
@@ -186,7 +285,7 @@ class Sim:
             handle = ctypes.c_void_p()
             native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
-            native.lib.steel_model_destroy(model_handle)
+            model._release(model_handle)
         self._handle = handle
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
@@ -200,7 +299,17 @@ class Sim:
         self.dofs_per_world = int(info.dofs_per_world)
         self.links_per_world = int(info.links_per_world)
         self.dt = float(info.dt)
+        self.shapes_per_world = int(info.shapes_per_world)
+        self.contact_pipeline = native.CONTACT_NAMES[int(info.contact_pipeline)]
         self._buffers = {name: Buffer(self, name) for name in self.OUTPUTS + self.INPUTS}
+        layouts = []
+        for index in range(self.links_per_world):
+            out = native.LinkInfo()
+            native.check(native.lib.steel_sim_get_link_info(self._handle, index, ctypes.byref(out)))
+            layouts.append(LinkLayout._from(index, out))
+        self.links: list[LinkLayout] = layouts
+        self._by_joint = {l.joint_name: l for l in layouts if l.joint_name}
+        self._by_link = {l.name: l for l in layouts if l.name}
 
     # -- lifetime ---------------------------------------------------------
     def close(self) -> None:
@@ -274,6 +383,72 @@ class Sim:
     def substep_count(self) -> int:
         """Substeps since creation or the last full ``set_state``."""
         return int(self._info().substep_count)
+
+    # -- names and layout -------------------------------------------------
+    @property
+    def link_names(self) -> list[str]:
+        """Link names in model-wide order ("" for unnamed links)."""
+        return [l.name for l in self.links]
+
+    @property
+    def joint_names(self) -> list[str]:
+        """Joint names in model-wide order (the joint attaching each link; "" when unnamed)."""
+        return [l.joint_name for l in self.links]
+
+    def _layout(self, name: Union[str, int]) -> LinkLayout:
+        if isinstance(name, (int, np.integer)):
+            if not 0 <= int(name) < len(self.links):
+                raise KeyError(f"link index {name} is outside [0, {len(self.links)})")
+            return self.links[int(name)]
+        if name in self._by_joint:
+            return self._by_joint[name]
+        if name in self._by_link:
+            return self._by_link[name]
+        known = sorted(set(self._by_joint) | set(self._by_link))
+        raise KeyError(f"no joint or link named {name!r}; known: {known}")
+
+    def link_index(self, name: Union[str, int]) -> int:
+        """Model-wide index of a link, by link name or by the name of its joint.
+        Row ``link_index(n)`` of ``body_position[w]`` is that link's pose."""
+        return self._layout(name).index
+
+    joint_index = link_index  # a joint is the one attaching its link
+
+    def dof_slice(self, name: Union[str, int]) -> slice:
+        """Columns of ``joint_qd`` and of the inputs that belong to a joint."""
+        return self._layout(name).dofs
+
+    def coord_slice(self, name: Union[str, int]) -> slice:
+        """Columns of ``joint_q`` that belong to a joint."""
+        return self._layout(name).coords
+
+    def joint(self, name: Union[str, int]) -> Joint:
+        """Named zero-copy views of one joint's state and inputs (see ``Joint``)."""
+        self._check_open()
+        return Joint(self, self._layout(name))
+
+    def set_targets(self, targets: Mapping[Union[str, int], Any], *, velocity: bool = False,
+                    worlds: Worlds = None) -> None:
+        """Write drive targets by joint name: ``{"elbow": 0.4, "shoulder": [...]}``.
+        Values broadcast to [len(worlds), dofs of that joint] (for a one-dof
+        joint, a 1-D array is one value per world); ``worlds`` limits
+        the rows written (None = all). ``velocity`` writes ``target_vel``
+        instead of ``target_pos``. A host write, like ``set_inputs``."""
+        self.synchronize()
+        name = "target_vel" if velocity else "target_pos"
+        native.check(native.lib.steel_sim_bind_device_input(self._handle, native.BUFFER[name], None, 0, 0))
+        buffer = self._buffers[name]._numpy
+        rows = np.arange(self.worlds) if worlds is None else self._indices(worlds).astype(np.int64)
+        for joint, value in targets.items():
+            columns = self.dof_slice(joint)
+            width = columns.stop - columns.start
+            array = np.asarray(value, dtype=np.float32)
+            if width == 1 and array.ndim == 1 and array.shape[0] == rows.size:
+                array = array[:, None]  # one value per world for a one-dof joint
+            try:
+                buffer[rows, columns] = np.broadcast_to(array, (rows.size, width))
+            except ValueError as error:
+                raise InvalidArgumentError(f"{joint}: {error}") from None
 
     # -- world selections -------------------------------------------------
     def _mask(self, mask) -> Optional[np.ndarray]:
@@ -531,7 +706,16 @@ class Sim:
     @property
     def last_step_failures(self) -> np.ndarray:
         """Bool mask [worlds]: worlds that failed during the last step (row
-        capacity or non-finite state), including those ``on_failure="reset"``
-        has already reset."""
+        capacity, contact pair capacity or non-finite state), including those
+        ``on_failure="reset"`` has already reset."""
         self._check_open()
-        return (self._status() & (native.WORLD_LAST_CAPACITY | native.WORLD_LAST_NON_FINITE)) != 0
+        bits = native.WORLD_LAST_CAPACITY | native.WORLD_LAST_NON_FINITE | native.WORLD_LAST_CONTACTS
+        return (self._status() & bits) != 0
+
+    @property
+    def last_step_contact_failures(self) -> np.ndarray:
+        """Bool mask [worlds]: worlds whose contacts were incomplete during the
+        last step (more pairs than ``max_contact_pairs_per_world``; collision
+        pipeline only). Their pairs were dropped in those substeps."""
+        self._check_open()
+        return (self._status() & native.WORLD_LAST_CONTACTS) != 0

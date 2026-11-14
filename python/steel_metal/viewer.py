@@ -25,8 +25,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+import math
+
 from .errors import InvalidArgumentError, SteelError
-from .model import Pose, Vec3
+from .model import Box, Capsule, ConvexHull, Pose, Sphere, Torus, Vec3
 from .sim import Sim
 
 ABI_VERSION = 1
@@ -130,10 +132,58 @@ def _check(status: int) -> None:
         raise InvalidArgumentError(message) if status == 1 else ViewerError(message)
 
 
+def _rotate(q, v):
+    """Rotate vector v by unit quaternion q = (x, y, z, w)."""
+    x, y, z, w = q
+    tx, ty, tz = 2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])
+    return (v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx))
+
+
+def collision_shapes(sim: Sim) -> list[Shape]:
+    """The links' collision shapes as viewer shapes, in each link's frame.
+
+    Spheres, boxes and capsules are drawn exactly. The viewer has no torus or
+    mesh primitive, so a torus is drawn as a ring of 16 spheres of its minor
+    radius and a convex hull as its bounding box in the shape frame."""
+    shapes: list[Shape] = []
+    links = sim.model.links
+    for index, link in enumerate(links):
+        color = _PALETTE[index % len(_PALETTE)]
+        for collider in link.all_colliders():
+            shape, pose = collider.shape, collider.pose
+            if isinstance(shape, Sphere):
+                shapes.append(Shape(index, "sphere", (shape.radius,), pose, color))
+            elif isinstance(shape, Box):
+                shapes.append(Shape(index, "box", tuple(2 * h for h in shape.half_extents), pose, color))
+            elif isinstance(shape, Capsule):
+                shapes.append(Shape(index, "capsule", (2 * shape.half_length, shape.radius), pose, color))
+            elif isinstance(shape, Torus):
+                for k in range(16):
+                    angle = 2 * math.pi * k / 16
+                    local = (shape.major_radius * math.cos(angle), shape.major_radius * math.sin(angle), 0.0)
+                    offset = _rotate(pose.rotation, local)
+                    position = tuple(p + o for p, o in zip(pose.position, offset))
+                    shapes.append(Shape(index, "sphere", (shape.minor_radius,), Pose(position, pose.rotation), color))
+            elif isinstance(shape, ConvexHull):
+                lo = [min(v[i] for v in shape.vertices) for i in range(3)]
+                hi = [max(v[i] for v in shape.vertices) for i in range(3)]
+                centre = _rotate(pose.rotation, tuple(0.5 * (a + b) for a, b in zip(lo, hi)))
+                position = tuple(p + c for p, c in zip(pose.position, centre))
+                shapes.append(Shape(index, "box", tuple(b - a for a, b in zip(lo, hi)), Pose(position, pose.rotation),
+                                    color))
+    return shapes
+
+
 def default_shapes(sim: Sim) -> list[_ShapeDesc]:
-    """One box per link with the link's mass and principal inertia, centred on its COM."""
+    """The links' collision shapes (``collision_shapes``) when the model has
+    any; otherwise one box per link with the link's mass and principal
+    inertia, centred on its COM."""
+    links = getattr(sim.model, "links", None)
+    if links is None:  # a NativeModel: no Python-side geometry
+        raise InvalidArgumentError("a model loaded by libSteelC has no Python-side shapes: pass shapes=[...]")
+    if any(link.all_colliders() for link in links):
+        return [_shape_desc(shape) for shape in collision_shapes(sim)]
     descs = []
-    links = [link for articulation in sim.model.articulations for link in articulation]
     for index, link in enumerate(links):
         d = _ShapeDesc()
         _lib.steel_viewer_shape_init(ctypes.byref(d))
@@ -162,11 +212,13 @@ class Viewer:
     ``shapes`` describe what each link looks like; by default every link is drawn as the box with
     its mass and inertia. ``camera`` is ``(eye, target)``; by default the view is fitted to the
     bodies. Batched worlds are laid out on a grid ``spacing`` apart (default: fitted). The ground
-    plane (z = 0) is off by default: the Python Sim has no collision yet, and models such as
-    ``pendulum_chain`` hang below the origin."""
+    plane (z = 0) is drawn when the model has one (``ground=None``), so models such as
+    ``pendulum_chain`` that hang below the origin are not hidden."""
 
     def __init__(self, sim: Sim, shapes: Optional[Sequence[Shape]] = None, *,
-                 camera: Optional[tuple[Vec3, Vec3]] = None, ground: bool = False, spacing: float = 0.0):
+                 camera: Optional[tuple[Vec3, Vec3]] = None, ground: Optional[bool] = None, spacing: float = 0.0):
+        if ground is None:
+            ground = getattr(sim.model, "ground", None) is not None
         self._handle = None
         self.sim = sim  # the viewer reads its buffers: keep it alive
         descs = default_shapes(sim) if shapes is None else [_shape_desc(shape) for shape in shapes]

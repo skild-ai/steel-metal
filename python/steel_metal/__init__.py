@@ -9,17 +9,21 @@ See Documentation/PythonAPI.md.
 """
 
 from ._native import lib as _lib
-from .errors import (CapacityError, InvalidArgumentError, MetalError, NonFiniteStateError, SimFailedError,
-                     SteelError, UnsupportedModelError)
+from .errors import (CapacityError, InvalidArgumentError, MetalError, NonFiniteStateError, NotAvailableError,
+                     SimFailedError, SteelError, UnsupportedModelError)
 from ._native import shader_directory
-from .model import Box, Capsule, Ground, Link, Model, Pose, Sphere, free_box, pendulum_chain, quadruped
+from .model import (Box, Capsule, Collider, ConvexHull, Ground, Link, Model, Pose, Sphere, Torus, free_box,
+                    pendulum_chain, pushing_arm, quadruped)
 from .randomization import WorldParameters, randomize
-from .sim import Buffer, Sim, Snapshot
+from .sim import Buffer, Joint, LinkLayout, Sim, Snapshot
+from .assets import NativeModel, load, register_importer
 
 __version__ = _lib.steel_version_string().decode()
 
 __all__ = [
-    "Box", "Buffer", "CapacityError", "Capsule", "Ground", "InvalidArgumentError", "Link", "MetalError", "Model",
-    "NonFiniteStateError", "Pose", "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError",
-    "UnsupportedModelError", "WorldParameters", "free_box", "pendulum_chain", "quadruped", "randomize", "shader_directory", "__version__",
+    "Box", "Buffer", "CapacityError", "Capsule", "Collider", "ConvexHull", "Ground", "InvalidArgumentError", "Joint",
+    "Link", "LinkLayout", "MetalError", "Model", "NativeModel", "NonFiniteStateError", "NotAvailableError", "Pose",
+    "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError", "Torus", "UnsupportedModelError", "WorldParameters",
+    "free_box", "load", "pendulum_chain", "pushing_arm", "quadruped", "randomize", "register_importer",
+    "shader_directory", "__version__",
 ]

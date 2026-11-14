@@ -91,3 +91,24 @@ def test_bad_shapes_are_rejected(sim):
         viewer.Viewer(sim, [viewer.Shape(7, "box", (0.1, 0.1, 0.1))])
     with pytest.raises(sm.InvalidArgumentError):
         viewer.Viewer(sim, [viewer.Shape(0, "cone", (0.1,))])
+
+
+def test_collision_shapes_are_drawn(tmp_path):
+    cube = [(x, y, z) for x in (-0.1, 0.1) for y in (-0.1, 0.1) for z in (-0.05, 0.05)]
+    model = sm.pushing_arm()
+    model.add_articulation([sm.Link(joint="free", name="ring", parent_anchor=sm.Pose((0.0, -0.6, 0.3)),
+                                    colliders=[sm.Collider(sm.Torus(0.12, 0.03))]),
+                            ])
+    model.add_articulation([sm.Link(joint="free", name="crate", parent_anchor=sm.Pose((-0.5, 0.0, 0.3)),
+                                    shape=sm.ConvexHull(cube))])
+    model.filter(("ring", 0), ("crate", 0))
+    with sm.Sim(model, worlds=1, dt=1 / 240, substeps=4) as sim:
+        shapes = viewer.collision_shapes(sim)
+        kinds = [(s.link, s.kind) for s in shapes]
+        assert kinds.count((3, "sphere")) == 16  # the torus as a ring of spheres
+        assert (4, "box") in kinds and kinds.count((1, "capsule")) == 1 and (1, "box") in kinds
+        crate = next(s for s in shapes if s.link == 4)
+        np.testing.assert_allclose(crate.size, (0.2, 0.2, 0.1))
+        view = viewer.Viewer(sim)  # collision shapes and the ground by default
+        view.render_png(tmp_path / "arm.png", frames=5, size=(160, 120))
+        assert len(np.unique(png_pixels(tmp_path / "arm.png").reshape(-1, png_pixels(tmp_path / "arm.png").shape[2]), axis=0)) > 10

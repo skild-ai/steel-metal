@@ -40,4 +40,23 @@ void steel_sim_desc_init(steel_sim_desc *desc) {
     desc->contact_response = STEEL_RESPONSE_IMMEDIATE;
     desc->options_preset = STEEL_PRESET_DEFAULT;
     desc->failure_policy = STEEL_FAILURE_STRICT;
+    desc->contacts = STEEL_CONTACTS_AUTO;
+}
+
+void steel_shape_desc_init(steel_shape_desc *desc) {
+    if (!desc) return;
+    memset(desc, 0, sizeof *desc);
+    desc->struct_size = (uint32_t)sizeof *desc;
+    desc->type = STEEL_SHAPE_SPHERE;
+    desc->size[0] = 0.05f;
+    desc->pose.rotation[3] = 1.0f;
+    desc->friction = 0.8f;
+    desc->restitution = 0.0f;
+}
+
+void steel_load_options_init(steel_load_options *options) {
+    if (!options) return;
+    memset(options, 0, sizeof *options);
+    options->struct_size = (uint32_t)sizeof *options;
+    options->scale = 1.0f;
 }
