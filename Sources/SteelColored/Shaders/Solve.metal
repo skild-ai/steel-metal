@@ -846,6 +846,11 @@ struct Solve {
         const uint row = slot.row, unit = slot.unit;
         const int a = slot.a, b = slot.b, link_a = slot.link_a, link_b = slot.link_b;
         const uint share_a = slot.share_a, share_b = slot.share_b;
+        // A candidate that is not in contact in this substep has a row that does nothing, and
+        // must not hand twists back: in a batch its bodies' shares do not count it. Only the row a
+        // unit's torsion is solved with still takes its turn (prepare counts that one).
+        const bool inert = rows[row * ROWS + 1u].w == inert_bias;
+        if (inert && !(TORS == 1u && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed))) { return; }
         const Twist start_a = twist(a), start_b = twist(b);
         Twist ta = start_a, tb = start_b;
         const uint o = row * ROWS;
@@ -857,7 +862,8 @@ struct Solve {
         RowFrame f{n, t1, t2, ra, rb, ra, rb};
         if (EXTRA == 1u) { f.fra = rows[o + PO].xyz; f.frb = rows[o + PO + 1u].xyz; }
 
-        if (mode == apply_warm_start) {
+        if (inert) {
+        } else if (mode == apply_warm_start) {
             apply(ta, tb, s, f, row, response_normal, lambda.x);
             apply(ta, tb, s, f, row, response_tangent1, lambda.y);
             apply(ta, tb, s, f, row, response_tangent2, lambda.z);
@@ -1480,7 +1486,11 @@ struct Solve {
     uint warm_rank(uint i, uint contact_rows) const { return min(as_type<uint>(max(warm_value(i, contact_rows).x, 0.0f)), 0xfffffffeu) + 1u; }
     // The warm-start key of row i, or all ones for a row that stores none.
     uint warm_key(uint i, uint contact_rows) const {
-        if (i < contact_rows) { const uint o = i * ROWS; return uint(rows[o + 3u].w) | (uint(rows[o + 4u].w) << 16); }
+        if (i < contact_rows) {
+            const uint o = i * ROWS;
+            // An inert row has no impulse to keep.
+            return rows[o + 1u].w == inert_bias ? 0xffffffffu : (uint(rows[o + 3u].w) | (uint(rows[o + 4u].w) << 16));
+        }
         const uint o = A_DENSE + (i - contact_rows) * DPS;
         if (links.art[o + 21u] > 0.5f) { return 0xffffffffu; }
         return uint(links.art[o + 1u]) | (uint(links.art[o + 2u]) << 16);

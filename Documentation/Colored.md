@@ -72,8 +72,16 @@ marks the candidates it keeps.
 
 The refresh stage stores each candidate with its two witness points, one in each body's frame. Every
 substep it moves the witnesses with the bodies, takes the gap along the detection's normal, and
-writes the candidates that are within their gaps to the contact list, in order. The solver therefore
-gets the rows a detection in every substep would give it from the same contact points.
+writes the candidates the reduction kept to the contact list, in order: the same contacts in the
+same places for the whole frame, with only their points and gaps changing. Prepare builds a working
+row for a contact that is within its gap in that substep and an inert one, which the solve skips,
+for one that is not. The solver therefore gets the rows a detection in every substep would give it
+from the same contact points.
+
+Because the list keeps its shape, what prepare derives from which contacts there are (the body
+pairs, each pair's rows, the rows' order by color) is built once per detection and again only in
+a substep where a body falls asleep or wakes. The other substeps rebuild the rows' numbers in
+place. At 10000 bodies that takes prepare from 25 ms a frame to 11.
 
 A contact that the candidates missed, because a body changed course after the detection, is found
 at the next frame. `ColoredSolver.detectionSlack` (`--detection-slack X`) tightens that: detection
@@ -126,7 +134,7 @@ block's spectrum, which prepare stores with the row.
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
   that. Prepare and the contact refresh each run in one threadgroup, and so does the solve below
   3000 bodies, so time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about
-  7 ms, and 10080 awake ones 59 ms on an M5 (4 substeps of 13 sweeps over 44000 contacts).
+  7 ms, and 10080 awake ones 37 ms on an M5 (4 substeps of 13 sweeps over 44000 contacts).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |

@@ -109,6 +109,9 @@ enum ResponseBase : uint {
     response_normal = 0, response_tangent1 = 4, response_tangent2 = 8,
     response_spin = 12, response_roll1 = 16, response_roll2 = 20,
 };
+// The bias of a row that does nothing: the row of a contact candidate that is not within its gap
+// in this substep (Prepare.metal, build_row). It keeps its place among the rows for the frame.
+constant float inert_bias = 1e30f;
 // Where the angular friction of a row starts when the scene has it (ANG): the coefficients,
 // the inverse rolling matrix, the impulses.
 constant uint row_angular = 7u;

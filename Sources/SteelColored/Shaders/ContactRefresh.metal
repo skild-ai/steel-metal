@@ -4,14 +4,19 @@
 // only when the solve asks (a body outran what the last detection allowed for, Solve.metal). They
 // find candidates: every contact that can come within its shapes' gaps before the next detection,
 // which is a margin widened by how fast the pair is closing (NarrowPhase.metal). This stage keeps
-// the candidates and, each substep, hands the solver the ones that are within their gaps now:
+// the candidates and, each substep, hands them to prepare with their gaps as they are now:
 //
 // - after a detection: store every candidate with its two witness points, each in its body's frame;
 // - every substep: move the witnesses with the bodies, take the gap along the detection's normal,
-//   and write the candidates within their gaps to `contacts`, in order, as the contact list.
+//   and write the candidates the reduction kept to `contacts`, in order, as the contact list.
 //
-// So the solver sees what a detection in every substep would give it from the same contact points,
-// and a pair that closes between detections is caught when it does.
+// The list is therefore the same contacts in the same places in every substep until the next
+// detection, and only their points and gaps change. Prepare builds a working row for a contact
+// that is within its gap and an inert one otherwise (Prepare.metal, build_row), so the solver sees
+// what a detection in every substep would give it from the same contact points, a pair that
+// closes between detections is caught when it does, and everything prepare derives from which
+// contacts there are (body pairs, row order, colors) is built once per detection.
+// schedule[S_META + 4] tells prepare whether this substep's list is a new one.
 //
 // After a detection the candidates are also colored, once, for every substep until the next one
 // (Prepare.metal, "Colors and batches"): a contact keeps its color whichever substeps it is in.
@@ -248,7 +253,7 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
     const uint per_thread = (count + refresh_threads - 1u) / refresh_threads;
     const uint first = min(worker * per_thread, count), end = min(first + per_thread, count);
 
-    // Refresh this thread's candidates in place and count the ones within their gaps.
+    // Refresh this thread's candidates in place and count the ones the reduction kept.
     uint kept = 0u;
     for (uint c = first; c < end; c++) {
         const uint o = 1u + c * candidate_records;
@@ -258,7 +263,7 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
         const float3 on_b = to_world(poses, int(ids.y), candidates[o + 7u].xyz);
         const float gap = dot(normal, on_b - on_a);
         candidates[o] = float4(0.5f * (on_a + on_b), gap);
-        if (gap <= candidates[o + 5u].z) { kept++; }
+        if (candidates[o + 5u].z != never) { kept++; }
     }
     // Exclusive prefix sum of the counts over the threadgroup.
     const uint inclusive = simd_prefix_inclusive_sum(kept);
@@ -267,11 +272,14 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
     if (worker < 32u) { group_sums[worker] = simd_prefix_exclusive_sum(group_sums[worker]); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint slot = inclusive - kept + group_sums[worker / 32u];
-    if (worker == refresh_threads - 1u) { store(&counters[1], slot + kept); }
+    if (worker == refresh_threads - 1u) {
+        store(&counters[1], slot + kept);
+        store(&schedule[S_META + 4u], detected);
+    }
 
     for (uint c = first; c < end; c++) {
         const uint o = 1u + c * candidate_records;
-        if (!(candidates[o].w <= candidates[o + 5u].z)) { continue; }
+        if (candidates[o + 5u].z == never) { continue; }
         for (uint q = 0; q < 5u; q++) { contacts[slot * 5u + q] = candidates[o + q]; }
         contacts[MAXC * 5u + slot] = candidates[o + 5u];
         slot++;
