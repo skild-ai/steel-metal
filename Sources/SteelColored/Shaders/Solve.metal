@@ -488,6 +488,9 @@ struct Solve {
     device float4* rows;
     device atomic_uint* warm;
     device atomic_uint* stats;
+    // The joint-rate change of an articulation per unit impulse on each dof: one column of the
+    // inverse joint-space inertia per dof, NDA entries each, rebuilt at the start of the solve.
+    device float* joint_response;
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup for the whole solve.
@@ -933,9 +936,20 @@ struct Solve {
         }
         if (hit) { apply_tree_impulses(a); }
     }
-    void apply_dof_impulse(uint a, uint link, uint r, float impulse) {
-        links.art[links.block(link) + link_test_impulse + r] = impulse;
-        apply_tree_impulses(a);
+    // An impulse on one dof moves every joint rate of its articulation by the dof's response
+    // column. Link twists are refreshed once, after the articulation's joint rows.
+    void apply_dof_impulse(uint a, uint d, float impulse) {
+        const uint4 info = links.articulation(a);
+        for (uint k = 0; k < info.w; k++) { joint_rate[info.z + k] += joint_response[d * NDA + k] * impulse; }
+    }
+    void build_joint_response(uint d) {
+        const uint link = uint(links.dof_limit(d).w);
+        const uint a = uint(bodies().articulation(links.link_body(link)));
+        const uint4 info = links.articulation(a);
+        float impulse[NDA + 1u] = {}, response[NDA + 1u] = {};
+        impulse[d - info.z] = 1.0f;
+        links.solve_generalized(a, impulse, response);
+        for (uint k = 0; k < info.w; k++) { joint_response[d * NDA + k] = response[k]; }
     }
 
     // The joint rows of an articulation after a sweep: drive, joint-friction and limit rows over
@@ -943,23 +957,28 @@ struct Solve {
     void solve_joint_rows(uint a, bool velocity_limits, bool joint_rows) {
         device float* art = links.art;
         const uint4 info = links.articulation(a);
+        bool changed = false;
         if (joint_rows) {
             const uint listed = uint(art[A_RLN + a]);
             for (uint i = 0; i < listed; i++) {
                 const uint d = uint(art[A_RL + info.z + i]);
                 const uint link = uint(links.dof_limit(d).w);
-                solve_dof_rows(a, link, d - links.link_dof(link), d, false, true);
+                changed = solve_dof_rows(a, link, d - links.link_dof(link), d, false, true) || changed;
             }
         }
-        if (!(velocity_limits && VLIM_ON == 1u && art[A_AVL + a] > 0.5f)) { return; }
-        for (uint k = 0; k < info.y; k++) {
-            const uint link = info.x + k;
-            const uint type = links.link_type(link);
-            if (type != JT_REVOLUTE && type != JT_PRISMATIC && type != JT_D6) { continue; }
-            for (uint r = 0; r < links.link_dof_count(link); r++) { solve_dof_rows(a, link, r, links.link_dof(link) + r, true, false); }
+        if (velocity_limits && VLIM_ON == 1u && art[A_AVL + a] > 0.5f) {
+            for (uint k = 0; k < info.y; k++) {
+                const uint link = info.x + k;
+                const uint type = links.link_type(link);
+                if (type != JT_REVOLUTE && type != JT_PRISMATIC && type != JT_D6) { continue; }
+                for (uint r = 0; r < links.link_dof_count(link); r++) { changed = solve_dof_rows(a, link, r, links.link_dof(link) + r, true, false) || changed; }
+            }
         }
+        if (changed) { update_link_twists(a); }
     }
-    void solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
+    // Returns whether any row changed the joint rates.
+    bool solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
+        bool changed = false;
         device float* art = links.art;
         const float dt = params.dt;
         const float inverse_inertia = max(art[A_HINV + d], 1e-12f);
@@ -975,7 +994,7 @@ struct Solve {
             const float bound = drive.w > 0 ? drive.w * dt : 1e20f;
             const float old = art[A_DRV + d];
             const float impulse = clamp(old * (1.0f - x) - x * ca * joint_rate[d] + bias, -bound, bound);
-            if (impulse != old) { art[A_DRV + d] = impulse; apply_dof_impulse(a, link, r, impulse - old); }
+            if (impulse != old) { art[A_DRV + d] = impulse; apply_dof_impulse(a, d, impulse - old); changed = true; }
         }
         // Joint friction: a velocity row with |impulse| <= friction dt, plus the load term.
         float friction = passive.y;
@@ -983,7 +1002,7 @@ struct Solve {
         if (joint_rows && friction > 0) {
             const float old = art[A_FRIC + d];
             const float impulse = clamp(old - F_OMEGA * joint_rate[d] / inverse_inertia, -friction * dt, friction * dt);
-            if (impulse != old) { art[A_FRIC + d] = impulse; apply_dof_impulse(a, link, r, impulse - old); }
+            if (impulse != old) { art[A_FRIC + d] = impulse; apply_dof_impulse(a, d, impulse - old); changed = true; }
         }
         const float4 limit = links.dof_limit(d);
         if (joint_rows && art[A_LG + d] > 0.5f) {
@@ -997,15 +1016,17 @@ struct Solve {
                 const float impulse = max(old - F_OMEGA * (sign * joint_rate[d] + bias) / inverse_inertia, 0.0f);
                 if (impulse == old) { continue; }
                 art[A_LIM + 2u * d + side] = impulse;
-                apply_dof_impulse(a, link, r, sign * (impulse - old));
+                apply_dof_impulse(a, d, sign * (impulse - old));
+                changed = true;
             }
         }
         // Velocity limit: a stateless push back onto |rate| <= limit, with no bias. A driven dof
         // with the fused clamp gets the same push without dedicated rows.
         if (velocity_limits && passive.z >= 0 && art[A_VLG + d] > 0.5f) {
             const float over = joint_rate[d] - clamp(joint_rate[d], -passive.z, passive.z);
-            if (over != 0) { apply_dof_impulse(a, link, r, -over / inverse_inertia); }
+            if (over != 0) { apply_dof_impulse(a, d, -over / inverse_inertia); changed = true; }
         }
+        return changed;
     }
 
     // Displacement of world point x under a body's pose change this substep: the SE(3) logarithm
@@ -1216,6 +1237,7 @@ struct Solve {
         if (worker == 0u) { shared_pair = uint2(atomic_load_explicit(&schedule[S_META], memory_order_relaxed), min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL))); }
         for (uint i = worker; i < NCOL + 2u; i += solve_threads) { color_start[i] = atomic_load_explicit(&schedule[S_CSTART + i], memory_order_relaxed); }
         for (uint i = worker; i < ND; i += solve_threads) { joint_rate[i] = art[A_QDH + i]; }
+        for (uint d = worker; d < ND; d += solve_threads) { build_joint_response(d); }
         if (SLEEP == 1u) {
             for (uint a = worker; a < NA; a += solve_threads) {
                 if (!links.node_asleep(int(NB + a))) { continue; }
@@ -1515,6 +1537,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device atomic_uint* warm [[buffer(9)]],
                   device float* art [[buffer(10)]],
                   device atomic_uint* stats [[buffer(11)]],
+                  device float* joint_response [[buffer(12)]],
                   constant StepParams& params [[buffer(15)]],
                   uint worker [[thread_index_in_threadgroup]]) {
     threadgroup float4 body_twist[NBP2];
@@ -1524,7 +1547,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup uint color_start[NCOL + 2u];
     threadgroup float reduction[solve_threads];
     threadgroup float2 momentum;
-    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats,
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response,
                 Articulations{scene_f, scene_u, art, params}, params,
                 body_twist, link_impulse, joint_rate, shared_pair, color_start, reduction, momentum, false};
     stage.run(worker);
