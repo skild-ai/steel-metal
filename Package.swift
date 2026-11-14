@@ -39,7 +39,8 @@ let package = Package(
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
         // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
         .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
-        .testTarget(name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"]),
+        .testTarget(name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"],
+                    resources: [.copy("Fixtures")]),
     ],
     swiftLanguageVersions: [.v5]
 )
