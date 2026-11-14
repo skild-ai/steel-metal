@@ -64,14 +64,16 @@ final class GoldenReplayTests: XCTestCase {
     func testBounceCPU() throws { try run("bounce", .cpu) }
     func testBounceMetal() throws { try run("bounce", .metal) }
 
-    /// Newton's `articulated_contact_response="propagation"` with `solve_mode="colored"` (which
-    /// Newton's CPU path runs as the serial propagation sweep): Steel's propagation response, Metal in
-    /// serial mode (the serial propagation order, as on Newton's CPU).
-    func testFloatingBasePropagationCPU() throws {
-        try run("floating_base_propagation", .cpu, expectedFailure: Known.propagationLanding)
-    }
-    func testFloatingBasePropagationMetal() throws {
-        try run("floating_base_propagation", .metal, expectedFailure: Known.propagationLanding)
+    /// `floating_base_propagation` asks for `solve_mode="colored"`, which steel-metal does not run
+    /// (Documentation/Modes.md): the compiler rejects it with the typed unsupported-feature error
+    /// instead of replaying it on the serial sweep (Documentation/Conformance.md).
+    func testFloatingBasePropagationIsUnsupported() throws {
+        let golden = try Golden("floating_base_propagation")
+        XCTAssertThrowsError(try SceneCompiler.compile(golden.scene())) { error in
+            guard let error = error as? SceneCompileError else { return XCTFail("\(error)") }
+            XCTAssertEqual(error.issue.feature, .solverOption)
+            XCTAssertEqual(error.issue.location, "solver.solve_mode")
+        }
     }
 }
 
@@ -107,5 +109,4 @@ enum Known {
     static func oneStep(_ size: String) -> String {
         "One-step residual under SteelOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
     }
-    static let propagationLanding = "Propagation response under SteelOptions.newtonSteel with Steel's friction patches and free-root integration (D1, D2, D4, D5, D6 closed; the immediate-response floating_base passes): the flight matches to 1e-7 m, the first leg contact (step 51, one capsule-end anchor on an articulated link) leaves tolerance at step 52 (body_pos 5.8e-5 m > 5e-5), identically on CPU and Metal, and also with point friction on both sides. Not yet isolated; the immediate response with the same contacts matches, so the difference is in the propagation sweep."
 }

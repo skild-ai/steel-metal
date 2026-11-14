@@ -9,7 +9,7 @@ final class SteelDriveHistoryTests: XCTestCase {
     }
 
     func testLoadedDriveWarmStartOnMetal() throws {
-        try checkHistory(backends: ["serial", "colored"])
+        try checkHistory(backends: ["serial"])
     }
 
     func testDeviceSubsetResetClearsOnlySelectedDriveHistory() throws {
@@ -22,7 +22,7 @@ final class SteelDriveHistoryTests: XCTestCase {
         var options=SteelOptions();options.iterations=1;options.angularDamping=0
         let gpu=try SteelMetalSolver(model:model,options:options,
             capacity:SteelCapacity(maxRowsPerWorld:16,maxContactPairsPerWorld:1),
-            solveMode:.serial,contactStorage:.externalOnly)
+            contactStorage:.externalOnly)
         var state=SteelState(model:model);state.targetPos=[0.02,0.02,0.02]
         gpu.upload(state)
         func copy(_ source:MTLBuffer) throws -> MTLBuffer {
@@ -68,8 +68,7 @@ final class SteelDriveHistoryTests: XCTestCase {
             options.omega = 1; options.angularDamping = 0
             let cpu = SteelCPUSolver(model: model, options: options)
             let gpu = backend == "cpu" ? nil : try SteelMetalSolver(
-                model: model, options: options,
-                solveMode: backend == "serial" ? .serial : .colored)
+                model: model, options: options)
             var state = SteelState(model: model)
             state.targetPos = Array(repeating: 0.02, count: model.dofCount)
             gpu?.upload(state)

@@ -45,7 +45,6 @@ public struct ViewerArguments {
 
     public static var usage: String {
         let backends = DemoBackend.all.map(\.description).joined(separator: ", ")
-        let modes = SteelGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", ")
         let loaders = ContentLoaders.entries.map { "  steel-viewer \($0.command) <path> [options]".padding(toLength: 46, withPad: " ", startingAt: 0) + $0.summary }
             .joined(separator: "\n")
         return """
@@ -55,9 +54,7 @@ public struct ViewerArguments {
         \(loaders)
 
         options:
-          --backend <b>       \(backends) (default metal-serial);
-                              a bare GPU mode name also selects Metal
-          --mode <m>          GPU solve mode (\(modes)), implies Metal
+          --backend <b>       \(backends) (default metal)
           --paused            open paused (space plays, right arrow steps one frame)
           --no-controller     do not run the default controller (demos) or the baked
                               target playback (scene folders)
@@ -126,10 +123,6 @@ public struct ViewerArguments {
                 let text = try value(flag)
                 guard let backend = DemoBackend(name: text) else { throw fail("unknown backend \(text)") }
                 parsed.configuration.backend = backend
-            case "--mode":
-                let text = try value(flag)
-                guard let mode = SteelGPUSolveMode(rawValue: text) else { throw fail("unknown mode \(text)") }
-                parsed.configuration.backend = .metal(mode)
             case "--paused": parsed.paused = true
             case "--no-controller": parsed.configuration.usesDefaultController = false
             case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1)

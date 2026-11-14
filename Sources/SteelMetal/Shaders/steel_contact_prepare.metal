@@ -3,7 +3,7 @@ using namespace metal;
 
 // All addresses are bounded by immutable world/pair capacity. The scatter is
 // linear in producer pairs; sorting and persistence touch only one world's list.
-struct PrepareParams { uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity, grouped; };
+struct PrepareParams { uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity; };
 kernel void contact_world_clear(device atomic_uint* counts [[buffer(0)]],
     const device uint* header [[buffer(1)]], device uint* dispatchArgs [[buffer(2)]],
     constant uint& sourceCapacity [[buffer(3)]], uint w [[thread_position_in_grid]]) {
@@ -144,7 +144,6 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
     device uint* anchors [[buffer(19)]], device atomic_uint* errors [[buffer(20)]],
     device uint2* lookup [[buffer(21)]],
     device uint2* historyState [[buffer(22)]],
-    device int* identityColor [[buffer(23)]],
     uint w [[thread_position_in_grid]]) {
     uint base=w*p.capacity, count=min(counts[w],p.capacity);
     // A previous error is sticky throughout an encoded batch. Do not mutate
@@ -184,7 +183,6 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
             identity[base+i]=id;reserved[id]=1;occupied[id]=0;oldKeys[id]=shapes[src];
             for(uint r=0;r<WARM_ROWS;++r)warm[id*WARM_ROWS+r]=0;
             for(uint r=0;r<ANCHOR_WORDS;++r)anchors[id*ANCHOR_WORDS+r]=0;
-            for(uint k=0;k<WARM_ROWS/CONTACT_ROWS;++k)identityColor[id*(WARM_ROWS/CONTACT_ROWS)+k]=-1;
         }
         uint mask=occupied[id],claimed=0,reset=0,n=contactCounts[src];
         for(uint k=0;k<n;++k) {
@@ -280,9 +278,7 @@ kernel void contact_world_compact(constant PrepareParams& p [[buffer(0)]],
     for(uint i=0;i<count;++i) {
         uint from=world*p.capacity+i,to=uint(starts[world])+i;
         outSource[to]=source[from];outA[to]=inA[from];outB[to]=inB[from];outIdentity[to]=inIdentity[from];outWorld[to]=int(world);
-        // Colored schedules solve every witness of a pair as one unit; the
-        // first slot carries the same grouping flag the host adapter packs.
-        for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k]|((k==0 && p.grouped)?(1<<24):0);
+        for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k];
     }
 }
 
@@ -468,7 +464,6 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
     device int2* oldKeys [[buffer(7)]], device float* warm [[buffer(8)]],
     device uint* anchors [[buffer(9)]], device uint2* historyState [[buffer(10)]],
     device int* freeList [[buffer(11)]], device atomic_uint* errors [[buffer(12)]],
-    device int* identityColor [[buffer(13)]],
     uint w [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[33], offsets[32];
     threadgroup atomic_uint highest;
@@ -507,7 +502,6 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
         reserved[id] = 1; occupied[id] = 0; oldKeys[id] = shapes[sources[base+i]];
         for (uint r = 0; r < WARM_ROWS; ++r) warm[id*WARM_ROWS+r] = 0;
         for (uint r = 0; r < ANCHOR_WORDS; ++r) anchors[id*ANCHOR_WORDS+r] = 0;
-        for (uint k = 0; k < WARM_ROWS/CONTACT_ROWS; ++k) identityColor[id*(WARM_ROWS/CONTACT_ROWS)+k] = -1;
         atomic_fetch_max_explicit(&highest, id - base + 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -569,5 +563,5 @@ kernel void contact_pairs_compact(constant PrepareParams& p [[buffer(0)]],
     if (w >= p.worlds || i >= uint(starts[w+1]-starts[w])) return;
     uint from = w*p.capacity+i, to = uint(starts[w])+i;
     outSource[to]=source[from];outA[to]=inA[from];outB[to]=inB[from];outIdentity[to]=inIdentity[from];outWorld[to]=int(w);
-    for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k]|((k==0 && p.grouped)?(1<<24):0);
+    for(uint k=0;k<8;++k)outSlots[to*8+k]=inSlots[from*8+k];
 }

@@ -10,7 +10,7 @@ final class SteelJointFrictionTests: XCTestCase {
     static let dt: Float = 1.0 / 240
     static let g: Float = 9.81
 
-    enum Backend: CaseIterable { case cpu, throughput, serialPropagation, latency }
+    enum Backend: CaseIterable { case cpu, immediate, propagation }
 
     static func run(_ model: SteelModel, _ initial: SteelState, _ backend: Backend, steps: Int) throws -> SteelState {
         var state = initial
@@ -19,9 +19,8 @@ final class SteelJointFrictionTests: XCTestCase {
         case .cpu:
             let solver = SteelCPUSolver(model: model, options: options)
             for _ in 0..<steps { try solver.stepChecked(&state, dt: dt) }
-        case .throughput, .serialPropagation, .latency:
-            let configuration: SteelSolverConfiguration = backend == .throughput ? .throughput
-                : backend == .serialPropagation ? .serialPropagation : .latency
+        case .immediate, .propagation:
+            let configuration: SteelSolverConfiguration = backend == .immediate ? .immediate : .propagation
             let solver = try SteelMetalSolver(model: model, options: options, configuration: configuration)
             solver.upload(state)
             try solver.run(steps: steps, dt: dt)

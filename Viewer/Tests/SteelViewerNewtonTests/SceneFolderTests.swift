@@ -20,7 +20,7 @@ enum NewtonFixtures {
         try NewtonSceneFolderLoader.load(ContentLoadRequest(url: url))
     }
 
-    static func configuration(_ backend: DemoBackend = .metal(.serial), worlds: Int = 1) -> DemoRunConfiguration {
+    static func configuration(_ backend: DemoBackend = .metal, worlds: Int = 1) -> DemoRunConfiguration {
         var config = DemoRunConfiguration()
         config.backend = backend
         config.substeps = 2
@@ -32,7 +32,7 @@ enum NewtonFixtures {
     /// SteelViewerTests' HeadlessRenderTests checks demos).
     @MainActor
     static func assertRenderChanges(_ content: SimulationContent, frames: Int) throws {
-        let capture = HeadlessCapture(stage: try ViewerStage.session(content, backend: .metal(.serial), playing: false),
+        let capture = HeadlessCapture(stage: try ViewerStage.session(content, backend: .metal, playing: false),
                                       width: 480, height: 300)
         let first = try capture.render()
         for _ in 0..<frames { try capture.step() }
@@ -104,7 +104,7 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertEqual(scene.scene.bodiesPerWorld, folder.visuals.bodiesPerWorld + 1)
 
         let demo = try SimulationContent.demo(named: "pyramid", configuration: NewtonFixtures.configuration(worlds: 4))
-        let demoSession = try SimulationSession(content: demo, backend: .metal(.serial))
+        let demoSession = try SimulationSession(content: demo, backend: .metal)
         let grid = try RenderScene(device: device, visuals: demo.visuals, worlds: 4, poses: demoSession.bodyPoses())
         XCTAssertNil(grid.anchorBody)
         XCTAssertEqual(grid.scene.primitiveCount, 36)

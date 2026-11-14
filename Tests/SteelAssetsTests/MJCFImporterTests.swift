@@ -80,7 +80,7 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(c.contactSource, .producer)
         let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 60)
         XCTAssertTrue(out.finite)
-        let metal = try CompiledSceneRunner(compiled: c, backend: .metal(.serial)).run(frames: 60)
+        let metal = try CompiledSceneRunner(compiled: c, backend: .metal).run(frames: 60)
         XCTAssertTrue(metal.finite)
     }
 

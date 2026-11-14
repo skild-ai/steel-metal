@@ -32,7 +32,6 @@ void steel_sim_desc_init(steel_sim_desc *desc) {
     desc->struct_size = (uint32_t)sizeof *desc;
     desc->worlds = 1;
     desc->dt = 1.0f / 240.0f;
-    desc->solve_mode = STEEL_SOLVE_SERIAL;
     desc->iterations = 12;
     desc->velocity_iterations = 0;
     desc->max_rows_per_world = 64;

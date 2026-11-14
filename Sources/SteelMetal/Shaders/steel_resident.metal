@@ -22,15 +22,13 @@ constant uint SEGMENT_RAW = 0;
 // anchor at the start of a run reads as seen at step 0 when the first step is
 // 1); copying across steps shifts it by the step difference.
 constant uint SEGMENT_ANCHOR = 1;
-// Colored-schedule identity colors: -1 is empty, else (step << 8 | color).
-constant uint SEGMENT_COLOR = 2;
 // One word (`field`) of each `record`-word record; the rest is per-world
 // topology that must not be copied (closure broken flags).
-constant uint SEGMENT_FIELD = 3;
+constant uint SEGMENT_FIELD = 2;
 // Clearing re-arms closures: word `field` := word `aux` of each record.
-constant uint SEGMENT_REARM = 4;
+constant uint SEGMENT_REARM = 3;
 // Clearing copies the source (a per-world reset template) over the target.
-constant uint SEGMENT_TEMPLATE = 5;
+constant uint SEGMENT_TEMPLATE = 4;
 
 struct ClearHeader { uint worlds, segments, stamp, pad; };
 
@@ -49,7 +47,6 @@ kernel void resident_clear_worlds(constant ClearHeader& h [[buffer(0)]],
         uint word = g.record > 0 ? i % g.record : i;
         switch (g.kind) {
         case SEGMENT_ANCHOR: target[i] = word == g.field ? h.stamp : 0u; break;
-        case SEGMENT_COLOR: target[i] = 0xFFFFFFFFu; break;
         case SEGMENT_FIELD: if (word == g.field) target[i] = 0u; break;
         case SEGMENT_REARM: if (word == g.field) target[i] = target[i - g.field + g.aux]; break;
         case SEGMENT_TEMPLATE: target[i] = source[i]; break;
@@ -67,7 +64,7 @@ kernel void resident_consume_mask(constant ClearHeader& h [[buffer(0)]],
 
 struct CopyHeader {
     uint rows, segments;
-    int delta;     // target step minus source step (anchor and color stamps)
+    int delta;     // target step minus source step (anchor stamps)
     uint guarded;  // nonzero: skip everything if *abort != 0
 };
 
@@ -91,13 +88,6 @@ kernel void resident_copy_worlds(constant CopyHeader& h [[buffer(0)]],
         switch (g.kind) {
         case SEGMENT_ANCHOR:
             target[i] = word == g.field ? value + uint(h.delta) : value;
-            break;
-        case SEGMENT_COLOR:
-            if (int(value) >= 0) {
-                uint stamp = ((value >> 8) + uint(h.delta)) & 0xFFFFFFu;
-                value = (stamp << 8) | (value & 0xFFu);
-            }
-            target[i] = value;
             break;
         case SEGMENT_FIELD:
             if (word == g.field) target[i] = value;

@@ -207,16 +207,14 @@ final class SteelNormalWrenchTests: XCTestCase {
       solved.qd = cpu.vOut
       XCTAssertLessThanOrEqual(
         audit.measure(reader, solved).energy, before * 1.00001, "sample \(sample)")
-      for mode in SteelGPUSolveMode.allCases {
-        let gpu = try SteelMetalSolver(model: model, options: options, solveMode: mode)
-        gpu.upload(state)
-        try gpu.run(steps: 1, dt: 1 / 240)
-        let impulse = gpu.debugSnapshot().positionImpulses
-        XCTAssertEqual(impulse.count, 6)
-        XCTAssertLessThanOrEqual(
-          length(SIMD2(impulse[1], impulse[2])),
-          coefficient * max(impulse[0], 0) + 2e-6, "\(mode) sample \(sample)")
-      }
+      let gpu = try SteelMetalSolver(model: model, options: options)
+      gpu.upload(state)
+      try gpu.run(steps: 1, dt: 1 / 240)
+      let impulse = gpu.debugSnapshot().positionImpulses
+      XCTAssertEqual(impulse.count, 6)
+      XCTAssertLessThanOrEqual(
+        length(SIMD2(impulse[1], impulse[2])),
+        coefficient * max(impulse[0], 0) + 2e-6, "sample \(sample)")
     }
   }
   func testDisablingFrictionAlsoDisablesPatchSpinFriction() throws {
@@ -226,7 +224,7 @@ final class SteelNormalWrenchTests: XCTestCase {
           half: F3(repeating: 0.1), mass: 1, friction: 0.8, at: F3(0, 0, 0.1)),
         SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, friction: 0.8, at: F3(4, 0, 3)),
       ], worlds: 1)
-    for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+    for metal in [false, true] {
       var options = SteelOptions()
       options.frictionEnabled = false
       options.angularDamping = 0
@@ -234,19 +232,19 @@ final class SteelNormalWrenchTests: XCTestCase {
       options.iterations = 2
       var state = SteelState(model: model)
       state.qd[5] = 5
-      if let mode {
-        let gpu = try SteelMetalSolver(model: model, options: options, solveMode: mode)
+      if metal {
+        let gpu = try SteelMetalSolver(model: model, options: options)
         gpu.upload(state)
         try gpu.run(steps: 1, dt: 1 / 240)
         gpu.download(into: &state)
       } else {
         try SteelCPUSolver(model: model, options: options).stepChecked(&state, dt: 1 / 240)
       }
-      XCTAssertEqual(state.qd[5], 5, accuracy: 1e-5, "\(String(describing:mode))")
+      XCTAssertEqual(state.qd[5], 5, accuracy: 1e-5, "\(metal ? "metal" : "cpu")")
     }
   }
   func testTippingPatchDoesNotLeaveAClosingSupportVertex() throws {
-    for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+    for metal in [false, true] {
       for offset in [F3.zero, F3(0.03, -0.02, 0.01)] {
         var model = SteelModel(
           articulations: [
@@ -267,8 +265,8 @@ final class SteelNormalWrenchTests: XCTestCase {
         var state = SteelState(model: model)
         state.qd[3] = 10
         let v: [Float]
-        if let mode {
-          let gpu = try SteelMetalSolver(model: model, options: options, solveMode: mode)
+        if metal {
+          let gpu = try SteelMetalSolver(model: model, options: options)
           gpu.upload(state)
           try gpu.run(steps: 1, dt: 1 / 240)
           let ptr = gpu.bVOut.contents().assumingMemoryBound(to: Float.self)

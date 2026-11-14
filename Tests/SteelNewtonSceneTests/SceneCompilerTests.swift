@@ -110,7 +110,6 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(o.contactMargin, 0.02, accuracy: 1e-9)  // two shape gaps of 0.01
         XCTAssertEqual(c.model.authoredAngularDamping, 0)
         XCTAssertEqual(c.dt, 1.0 / 240, accuracy: 1e-15)
-        XCTAssertEqual(c.solveMode, .serial)
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
@@ -237,8 +236,8 @@ final class SceneCompilerTests: XCTestCase {
         }
         XCTAssertEqual(single.worldCount, 1)
         let dt = Float(batch.dt)
-        let mb = try SteelMetalSolver(model: batch.model, options: batch.options, capacity: batch.capacity, solveMode: .serial)
-        let ms = try SteelMetalSolver(model: single.model, options: single.options, capacity: single.capacity, solveMode: .serial)
+        let mb = try SteelMetalSolver(model: batch.model, options: batch.options, capacity: batch.capacity)
+        let ms = try SteelMetalSolver(model: single.model, options: single.options, capacity: single.capacity)
         mb.upload(batch.initialState, resetSolverHistory: true)
         ms.upload(single.initialState, resetSolverHistory: true)
         var sb = batch.initialState, ss = single.initialState

@@ -211,9 +211,9 @@ class Sim:
     y, z, w), [worlds, links_per_world, 4]. Controls (inputs, caller-owned):
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
 
-    Solver configuration (Newton's names, Documentation/Modes.md):
-    ``solve_mode`` "serial" or "colored", ``contact_response`` "immediate" or
-    "propagation" (colored requires propagation), ``preset`` "default" or
+    Solver configuration (Newton's names, Documentation/Modes.md): every world
+    sweeps its rows in order (Newton's ``solve_mode="serial"``);
+    ``contact_response`` "immediate" or "propagation", ``preset`` "default" or
     "newton" (``SteelOptions.newtonSteel``). ``on_failure`` is what a step does
     when a world fails (row capacity or non-finite state): "raise" (the step
     raises; stepping raises SimFailedError until the failed worlds are
@@ -239,12 +239,11 @@ class Sim:
     INPUTS = native.INPUTS
 
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
-                 iterations: int = 12, velocity_iterations: int = 0, solve_mode: str = "serial",
+                 iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto"):
-        for name, value, table in (("solve_mode", solve_mode, native.SOLVE_MODE),
-                                   ("contact_response", contact_response, native.CONTACT_RESPONSE),
+        for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
                                    ("contacts", contacts, native.CONTACTS),
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
             if value not in table:
@@ -258,7 +257,6 @@ class Sim:
         native.lib.steel_sim_desc_init(ctypes.byref(desc))
         desc.worlds = int(worlds)
         desc.dt = float(dt)
-        desc.solve_mode = native.SOLVE_MODE[solve_mode]
         desc.contact_response = native.CONTACT_RESPONSE[contact_response]
         desc.options_preset = native.PRESET[preset]
         desc.failure_policy = native.FAILURE_POLICY[on_failure]
@@ -291,8 +289,7 @@ class Sim:
         self.model = model  # what each world contains (the viewer draws its links)
         self.world_parameters = world_parameters
         self.substeps = int(substeps)
-        self.solve_mode, self.contact_response, self.preset, self.on_failure = (
-            solve_mode, contact_response, preset, on_failure)
+        self.contact_response, self.preset, self.on_failure = contact_response, preset, on_failure
         info = self._info()
         self.worlds = int(info.worlds)
         self.coords_per_world = int(info.coords_per_world)

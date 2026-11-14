@@ -8,54 +8,6 @@ import SteelCollision
 /// One backend-agnostic `PhysicsScene`, compiled and stepped on Steel —
 /// the engine-level half of scene/backend switching.
 final class SteelSceneCompilerTests: XCTestCase {
-    func testColoredWorldExceedsSerialScratchAndRejectsUnsafeModeSwitch() throws {
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let limit = (device.maxThreadgroupMemoryLength - 48 * 4) / 4
-        let free = SteelSystemTests.freeBox(
-            half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 1))
-        // External-only storage keeps this schedule test independent of an
-        // all-pairs collision allocation. Exercise closures as well as the
-        // optimized free-rigid schedule above the old whole-world limit.
-        for hasClosure in [false, true] {
-            let closures = hasClosure ? [SteelLoopClosure(
-                bodyA: -1, bodyB: 0, rA: F3(0, 0, 1), rB: .zero,
-                lockRotation: true)] : []
-            let model = SteelModel(
-                articulations: Array(repeating: free, count: limit / 6 + 1),
-                worlds: 1, closures: closures)
-            let solver = try SteelMetalSolver(
-                model: model, capacity: SteelCapacity(maxRowsPerWorld: 16),
-                device: device, solveMode: .colored, contactStorage: .externalOnly)
-            XCTAssertFalse(solver.supportsSerialSolve)
-            var state = SteelState(model: model)
-            solver.upload(state)
-            let empty = RigidContactStream(capacity: 1)
-            try solver.run(steps: 1, dt: 0.004, contacts: empty)
-            solver.download(into: &state)
-            XCTAssertTrue(state.q.allSatisfy(\.isFinite))
-            XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
-            XCTAssertEqual(state.qd[state.qd.count - 4], -9.81 * 0.004,
-                           accuracy: 1e-5)
-            let before = state
-            solver.solveMode = .serial
-            XCTAssertThrowsError(try solver.run(steps: 1, dt: 0.004, contacts: empty)) {
-                XCTAssertEqual($0 as? SteelMetalModelError,
-                               .worldDofs(count: model.dofCount, limit: limit))
-            }
-            XCTAssertThrowsError(try solver.runProfiled(dt: 0.004)) {
-                XCTAssertEqual($0 as? SteelMetalModelError,
-                               .worldDofs(count: model.dofCount, limit: limit))
-            }
-            solver.download(into: &state)
-            XCTAssertEqual(state.q, before.q)
-            XCTAssertEqual(state.qd, before.qd)
-            solver.solveMode = .colored
-            try solver.run(steps: 1, dt: 0.004, contacts: empty)
-            solver.download(into: &state)
-            XCTAssertTrue(state.q.allSatisfy(\.isFinite))
-        }
-    }
-
     func testMetalModelLimitIsTypedForCPUFallback() {
         guard let device = MTLCreateSystemDefaultDevice() else { return }
         // The serial kernel binds closure scratch even without active
@@ -507,7 +459,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         let capacity = SteelCapacity(maxRowsPerWorld: 64, maxContactPairsPerWorld: 3)
         for deviceStream in [false, true] {
             let solver = try SteelMetalSolver(model: compiled.model, capacity: capacity,
-                                             solveMode: .colored, contactStorage: .externalOnly)
+                                             contactStorage: .externalOnly)
             func prepare(_ shapes: [Int32]) throws {
                 var stream = RigidContactStream(capacity: shapes.count)
                 for shape in shapes {
@@ -686,15 +638,13 @@ final class SteelSceneCompilerTests: XCTestCase {
             }
             let h: Float = 0.01
             // Saturated implicit drive: 6 N on a 1 kg body for 10 ms.
-            for mode in SteelGPUSolveMode.allCases {
-                let gpu = try SteelMetalSolver(model: model, solveMode: mode)
-                var state = compiled.initialState
-                gpu.upload(state)
-                try gpu.run(steps: 1, dt: h, contacts: RigidContactStream(capacity: 1))
-                gpu.download(into: &state)
-                for v in state.qd { XCTAssertEqual(v, 0.06, accuracy: 2e-5) }
-                for q in state.q { XCTAssertEqual(q, 0.1206, accuracy: 2e-5) }
-            }
+            let gpu = try SteelMetalSolver(model: model)
+            var state = compiled.initialState
+            gpu.upload(state)
+            try gpu.run(steps: 1, dt: h, contacts: RigidContactStream(capacity: 1))
+            gpu.download(into: &state)
+            for v in state.qd { XCTAssertEqual(v, 0.06, accuracy: 2e-5) }
+            for q in state.q { XCTAssertEqual(q, 0.1206, accuracy: 2e-5) }
         }
     }
 

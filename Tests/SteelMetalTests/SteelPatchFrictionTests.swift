@@ -73,9 +73,9 @@ final class SteelPatchFrictionTests: XCTestCase {
                         let result = steelPatchFriction(W,b,vertices:square,normal:normal,center:.zero,friction:mu)
                         let forceError = length(SIMD2(result.impulse.x-expected.x,result.impulse.y-expected.y))/(mu*normal)
                         let torqueError = abs(result.impulse.z-expected.z)/(mu*normal*radius)
-                        XCTAssertLessThan(forceError, 0.004, "\(mode) radius=\(radius) N=\(normal) sample=\(sample) gap=\(result.gap)")
+                        XCTAssertLessThan(forceError, 0.004, "radius=\(radius) N=\(normal) sample=\(sample) gap=\(result.gap)")
                         XCTAssertLessThan(torqueError, 0.004)
-                        XCTAssertLessThan(result.gap, 2e-6, "\(mode) sample=\(sample) radius=\(radius) N=\(normal) iters=\(result.iterations)")
+                        XCTAssertLessThan(result.gap, 2e-6, "sample=\(sample) radius=\(radius) N=\(normal) iters=\(result.iterations)")
                         let f = SIMD3<Double>(result.impulse), dW = simd_double3x3(columns:(SIMD3(W[0]),SIMD3(W[1]),SIMD3(W[2])))
                         XCTAssertLessThanOrEqual(dot(f,SIMD3<Double>(b)+0.5*dW*f), 1e-6*Double(normal))
                         // Independent support-function bounds check combined
@@ -214,7 +214,7 @@ final class SteelPatchFrictionTests: XCTestCase {
         options.contactRegularization = 0; options.angularDamping = 0
         options.iterations = 12; options.velocityIterations = 1
         let dt: Float = 1 / 240
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             var state = SteelState(model: model)
             state.appliedTau[0] = 0.55 * 9.81
             state.appliedTau[5] = 0.075 * 9.81
@@ -234,8 +234,7 @@ final class SteelPatchFrictionTests: XCTestCase {
                     if row == 0 || row == 3 || row == 4 { normalMomentX += r.J[base+3]*value }
                 }
             } else {
-                let gpu = try SteelMetalSolver(model: model, options: options,
-                    solveMode: backend == "serial" ? .serial : .colored)
+                let gpu = try SteelMetalSolver(model: model, options: options)
                 gpu.upload(state); try gpu.run(steps: 1, dt: dt); gpu.download(into: &state)
                 let count = Int(gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self).pointee)
                 XCTAssertEqual(count, 6)

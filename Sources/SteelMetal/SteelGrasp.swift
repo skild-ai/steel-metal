@@ -15,9 +15,7 @@ import simd
 extension SteelModel {
     /// Reserve `count` grasp closures. Slots are compiled released, so they
     /// constrain nothing until the host binds one. Every slot is bound to
-    /// `placeholder` at compile time so the closure schedule serializes them
-    /// into separate waves: a retargeted slot can then never share a wave
-    /// with another slot, whichever body it later holds.
+    /// `placeholder` at compile time; binding retargets it.
     public mutating func reserveGraspSlots(_ count: Int, placeholder: Int)
         -> Range<Int> {
         precondition(count >= 0, "grasp slot count must be non-negative")
@@ -138,23 +136,5 @@ extension SteelMetalSolver {
         let words = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Float>.self)
         return words[closureWord(slot, 4)].z == 0
-    }
-}
-
-extension SteelMetalSolver {
-    /// Colored-schedule occupancy of the last encoded step: how many waves
-    /// carried units, how many units they carried, and how many units fell
-    /// past the palette into the serial overflow tail. A body that touches
-    /// more neighbours than the palette has colors forces that tail.
-    public var coloredWaveUsage: (waves: Int, units: Int, overflow: Int, largest: Int) {
-        let counts = bColorCounts.contents().assumingMemoryBound(to: UInt32.self)
-        var waves = 0, units = 0, largest = 0
-        for color in 0..<Self.maxColoredWaves {
-            let count = Int(counts[color])
-            units += count
-            largest = max(largest, count)
-            if count > 0 { waves = color + 1 }
-        }
-        return (waves, units, Int(counts[Self.maxColoredWaves]), largest)
     }
 }

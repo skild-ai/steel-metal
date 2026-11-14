@@ -252,7 +252,7 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
         }
     case .metal:
         let solver = try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity,
-                                         solveMode: .serial,
+                                         
                                          articulatedContactResponse: compiled.articulatedContactResponse)
         solver.upload(state, resetSolverHistory: true)
         for k in 1...steps {
@@ -278,7 +278,7 @@ func oneStepReplay(_ compiled: CompiledScene, golden: Trajectory, steps: Int, ba
     let dt = Float(compiled.dt)
     let cpu = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
     let metal = backend == .metal
-        ? try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity, solveMode: .serial)
+        ? try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity)
         : nil
     func record() {
         out.jointQ.append(compiled.newtonJointQ(state))

@@ -40,7 +40,7 @@ final class SteelPairedHingeTests: XCTestCase {
             XCTAssertEqual(compiled.model.armature.last!, 0.5)
             var options = SteelOptions(); options.iterations = 0; options.velocityIterations = 0
             let contacts = RigidContactStream(capacity: 0)
-            for backend in ["cpu","serial","colored"] {
+            for backend in ["cpu","serial"] {
                 func run(_ m: SteelModel) throws -> SteelState {
                     var state = SteelState(model: m)
                     state.appliedTau[6] = 0.2
@@ -48,8 +48,7 @@ final class SteelPairedHingeTests: XCTestCase {
                         let cpu = SteelCPUSolver(model: m, options: options)
                         for _ in 0..<60 { try cpu.step(&state, contacts: contacts, dt: 1/240) }
                     } else {
-                        let gpu = try SteelMetalSolver(model: m, options: options,
-                            solveMode: backend == "serial" ? .serial : .colored)
+                        let gpu = try SteelMetalSolver(model: m, options: options)
                         gpu.upload(state)
                         for _ in 0..<60 { try gpu.run(steps: 1, dt: 1/240, contacts: contacts) }
                         gpu.download(into: &state)

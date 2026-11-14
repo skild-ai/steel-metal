@@ -93,7 +93,8 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     public var frictionMode: String? { string("friction_mode") }
     /// "rows" solves drives as constraint rows; absent: implicit drives in the mass matrix.
     public var driveMode: String? { string("drive_mode") }
-    /// "immediate" or "propagation_colored" (Steel's contact scheduling; sim.js does not read it).
+    /// sim.js's contact scheduling: "immediate", or "propagation_colored" (Newton's colored
+    /// propagation sweep, rejected by the compiler).
     public var contactResponse: String? { string("contact_response") }
     /// "average", "min", "multiply" or "max".
     public var frictionCombine: String? { string("friction_combine") }

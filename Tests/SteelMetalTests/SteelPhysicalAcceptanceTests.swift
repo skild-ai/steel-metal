@@ -22,12 +22,12 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
         let effectiveInertia = inertia+mass*length*length
         let frequency = sqrt(mass*9.81*length/effectiveInertia)
         let initialEnergy = Double(mass*9.81*length)*(1-cos(Double(amplitude)))
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             let cpu = SteelCPUSolver(model: model)
             var state = SteelState(model: model)
             state.q[0] = amplitude
             let gpu: SteelMetalSolver? = backend == "cpu" ? nil : try SteelMetalSolver(
-                model: model, solveMode: backend == "serial" ? .serial : .colored)
+                model: model)
             gpu?.upload(state)
             for second in 1...10 {
                 if let gpu {
@@ -68,13 +68,13 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
         options.velocityIterations = 1
         let duration: Float = 5, dt: Float = 1/240
         let kinetic = 0.5*(mass*speed*speed + spinInertia*pow(speed/radius,2))
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             let cpu = SteelCPUSolver(model: model, options: options)
             var state = SteelState(model: model)
             state.qd[0] = speed
             state.qd[4] = speed/radius
             let gpu: SteelMetalSolver? = backend == "cpu" ? nil : try SteelMetalSolver(
-                model: model, options: options, solveMode: backend == "serial" ? .serial : .colored)
+                model: model, options: options)
             gpu?.upload(state)
             for _ in 0..<5 {
                 if let gpu {
@@ -103,15 +103,14 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
             worlds: 1, gravity: .zero)
         model.groundEnabled = false
         let expected = Double(0.5*(inertia+armature)*speed*speed)
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             let cpu = SteelCPUSolver(model: model)
             var state = SteelState(model: model)
             state.qd[2] = speed
             if backend == "cpu" {
                 for _ in 0..<2400 { try cpu.stepChecked(&state, dt: 1/240) }
             } else {
-                let gpu = try SteelMetalSolver(model: model,
-                    solveMode: backend == "serial" ? .serial : .colored)
+                let gpu = try SteelMetalSolver(model: model)
                 try gpu.uploadChecked(state)
                 try gpu.run(steps: 2400, dt: 1/240)
                 gpu.download(into: &state)
@@ -141,7 +140,7 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
         let capacity = SteelCapacity(maxRowsPerWorld: 64)
         for rate in [120, 240, 480] {
             let dt = 1/Float(rate)
-            for backend in ["cpu", "serial", "colored"] {
+            for backend in ["cpu", "serial"] {
                 var state = SteelState(model: model)
                 // Horizontal load below static friction, plus torque of
                 // 0.5*weight*halfWidth. Ground friction also contributes a
@@ -153,8 +152,7 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
                 }
                 let cpu = SteelCPUSolver(model: model, options: options, capacity: capacity)
                 let gpu: SteelMetalSolver? = backend == "cpu" ? nil : try SteelMetalSolver(
-                    model: model, options: options, capacity: capacity,
-                    solveMode: backend == "serial" ? .serial : .colored)
+                    model: model, options: options, capacity: capacity)
                 gpu?.upload(state)
                 var maxPenetration: Float = 0, maxSlip: Float = 0, maxTilt: Float = 0
                 var maxForceError: Float = 0, maxTorqueError: Float = 0

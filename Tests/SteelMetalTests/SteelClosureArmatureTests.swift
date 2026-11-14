@@ -38,16 +38,16 @@ final class SteelClosureArmatureTests: XCTestCase {
         for threshold: Float in [5, 10] {
             var m = model(armature: 4, worldPin: true)
             m.closureFracture = Array(repeating: threshold, count: 3)
-            for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-                if mode != nil && MTLCreateSystemDefaultDevice() == nil { continue }
+            for metal in [false, true] {
+                if metal && MTLCreateSystemDefaultDevice() == nil { continue }
                 let h: Float = 1/240
                 var state = SteelState(model: m)
                 for w in 0..<3 { state.appliedTau[w*12+11] = 10 }
                 // Rotor reaction is a/(I+a)*torque = 40/7 Nm.
                 let broken = threshold < 40.0/7
                 let expected = h*10/7 + (broken ? h*10/3 : h*10/7)
-                if let mode {
-                    let gpu = try SteelMetalSolver(model: m, options: options(), solveMode: mode)
+                if metal {
+                    let gpu = try SteelMetalSolver(model: m, options: options())
 
                     gpu.upload(state); try gpu.run(steps: 2, dt: h)
                     gpu.download(into: &state)
@@ -84,8 +84,8 @@ final class SteelClosureArmatureTests: XCTestCase {
             return m
         }
         let m = linked(true), referenceModel = linked(false)
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-            if mode != nil && MTLCreateSystemDefaultDevice() == nil { continue }
+        for metal in [false, true] {
+            if metal && MTLCreateSystemDefaultDevice() == nil { continue }
             for rate: Float in [60, 240] {
                 let h = 1/rate
                 var initial = SteelState(model: m)
@@ -99,8 +99,8 @@ final class SteelClosureArmatureTests: XCTestCase {
                 let cpuReference = SteelCPUSolver(model: referenceModel, options: options())
                 cpuReference.step(&reference, dt: h)
                 var actual = initial
-                if let mode {
-                    let gpu = try SteelMetalSolver(model: m, options: options(), solveMode: mode)
+                if metal {
+                    let gpu = try SteelMetalSolver(model: m, options: options())
 
                     gpu.upload(initial); try gpu.run(steps: 1, dt: h)
                     gpu.download(into: &actual)
@@ -109,7 +109,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                 }
                 for k in actual.qd.indices {
                     XCTAssertEqual(actual.qd[k], reference.qd[k], accuracy: 2e-5,
-                                   "\(String(describing: mode)) at \(rate) Hz, DOF \(k)")
+                                   "\(metal ? "metal" : "cpu") at \(rate) Hz, DOF \(k)")
                 }
             }
         }
@@ -122,8 +122,8 @@ final class SteelClosureArmatureTests: XCTestCase {
         let momentum = 2*u + 3*v
         let exactRelative = Quat(angle: a*simd_length(momentum)/(6+5*a),
                                  axis: simd_normalize(momentum)).act(v-u)
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-            if mode != nil && MTLCreateSystemDefaultDevice() == nil { continue }
+        for metal in [false, true] {
+            if metal && MTLCreateSystemDefaultDevice() == nil { continue }
             var errors: [Float] = []
             for rate in [60, 240] {
                 var state = SteelState(model: m)
@@ -133,8 +133,8 @@ final class SteelClosureArmatureTests: XCTestCase {
                 let cpu = SteelCPUSolver(model: m, options: options())
                 let audit = SteelIntegrationAuditTests()
                 let initialEnergy = audit.measure(cpu, state).energy
-                if let mode {
-                    let gpu = try SteelMetalSolver(model: m, options: options(), solveMode: mode)
+                if metal {
+                    let gpu = try SteelMetalSolver(model: m, options: options())
 
                     gpu.upload(state); try gpu.run(steps: rate, dt: 1/Float(rate))
                     gpu.download(into: &state)
@@ -154,15 +154,15 @@ final class SteelClosureArmatureTests: XCTestCase {
     }
 
     func testRotorTorqueAndGyroscopicResponse() throws {
-        try torqueResponse(mode: nil)
+        try torqueResponse(metal: false)
     }
 
     func testMetalRotorTorqueAndGyroscopicResponse() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        for mode in SteelGPUSolveMode.allCases { try torqueResponse(mode: mode) }
+        try torqueResponse(metal: true)
     }
 
-    private func torqueResponse(mode: SteelGPUSolveMode?) throws {
+    private func torqueResponse(metal: Bool) throws {
         for pinned in [false, true] {
             for a: Float in [0.0001, 0.5, 20] {
                 let m = model(armature: a, worldPin: pinned)
@@ -183,8 +183,8 @@ final class SteelClosureArmatureTests: XCTestCase {
                     }
                     let o = options()
                     var actual = initial
-                    if let mode {
-                        let gpu = try SteelMetalSolver(model: m, options: o, solveMode: mode)
+                    if metal {
+                        let gpu = try SteelMetalSolver(model: m, options: o)
 
                         gpu.upload(initial)
                         try gpu.run(steps: 1, dt: h)
@@ -241,7 +241,6 @@ final class SteelClosureArmatureTests: XCTestCase {
         let scale = max(1,env["STEEL_ROTOR_AUDIT_SCALE"].flatMap(Int.init) ?? 1)
         let trigger = env["STEEL_ROTOR_AUDIT_TRIGGER"].flatMap(Float.init)
         let externalOnly = env["STEEL_ROTOR_AUDIT_STORAGE"] == "external"
-        let mode = try XCTUnwrap(SteelGPUSolveMode(rawValue: env["STEEL_ROTOR_AUDIT_MODE"] ?? "colored"))
         // Optional interaction qualification: grab the heaviest dynamic body
         // at one second, move it sideways, then release at two seconds.
         let drag = env["STEEL_ROTOR_AUDIT_DRAG"] == "1"
@@ -250,15 +249,11 @@ final class SteelClosureArmatureTests: XCTestCase {
         let compiled = try SteelSceneCompiler.compile(from: scene,
             gravity: F3(0, 0, scene.settings.gravity))
         let m = compiled.model
-        let schedule = SteelClosureSchedule(m)
-        let waves = (0..<schedule.waveStart.count-1).map {
-            schedule.waveStart[$0+1]-schedule.waveStart[$0]
-        }
         let capacity = SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld)
         var o = SteelOptions(); o.iterations = 2; o.velocityIterations = 1
         o.closureExtraIterations = max(0, env["STEEL_ROTOR_AUDIT_CLOSURE_ITERATIONS"].flatMap(Int.init) ?? 0)
         let reader = SteelCPUSolver(model: m, options: o, capacity: capacity)
-        let gpu = try SteelMetalSolver(model: m, options: o, capacity: capacity, solveMode: mode,
+        let gpu = try SteelMetalSolver(model: m, options: o, capacity: capacity,
             contactStorage: externalOnly ? .externalOnly : .compatible)
 
         let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
@@ -289,11 +284,9 @@ final class SteelClosureArmatureTests: XCTestCase {
         }
         func saveAudit(complete: Bool) throws {
             try JSONSerialization.data(withJSONObject: ["scene": name, "scale": scale,
-                "mode": mode.rawValue, "drag": drag, "dragCadence": dragCadence,
+                "drag": drag, "dragCadence": dragCadence,
                 "storage": externalOnly ? "external" : "compatible", "dt": h, "steps": steps,
                 "closureExtraIterations": o.closureExtraIterations,
-                "orderedClosureWaveWidths": waves,
-
                 "failure": complete ? failure : "incomplete checkpoint", "peakSpeed": peak, "samples": samples], options: [.sortedKeys])
                 .write(to: URL(fileURLWithPath: output),options: .atomic)
         }

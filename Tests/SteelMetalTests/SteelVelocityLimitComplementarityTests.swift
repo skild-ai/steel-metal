@@ -48,13 +48,11 @@ final class SteelVelocityLimitComplementarityTests: XCTestCase {
             XCTAssertEqual(state.qd[dof],expected,accuracy:1e-5)
             XCTAssertEqual(state.q[dof],expected/120,accuracy:1e-6)
         }
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu=try SteelMetalSolver(model:model,options:options,solveMode:mode)
-            gpu.upload(initial);try gpu.run(steps:1,dt:1/120);gpu.download(into:&state)
-            for (dof,expected) in expected.enumerated() {
-                XCTAssertEqual(state.qd[dof],expected,accuracy:1e-5,"\(mode)")
-                XCTAssertEqual(state.q[dof],expected/120,accuracy:1e-6,"\(mode)")
-            }
+        let gpu=try SteelMetalSolver(model:model,options:options)
+        gpu.upload(initial);try gpu.run(steps:1,dt:1/120);gpu.download(into:&state)
+        for (dof,expected) in expected.enumerated() {
+            XCTAssertEqual(state.qd[dof],expected,accuracy:1e-5)
+            XCTAssertEqual(state.q[dof],expected/120,accuracy:1e-6)
         }
     }
 }

@@ -56,21 +56,19 @@ final class SteelWideArticulationTests: XCTestCase {
                 initial.qd[w * 70 + 56] = Float(w+1) * 0.2
                 initial.appliedTau[w * 70 + 63] = Float(w+1) * 0.3
             }
-            for mode in [SteelGPUSolveMode.serial, .colored] {
-                let gpu = try SteelMetalSolver(model: model, options: options,
-                                              capacity: capacity, solveMode: mode)
-                XCTAssertEqual(gpu.rowBlockDofs, 64)
-                gpu.upload(initial)
-                cpu.resetHistory()
-                var expected = initial, actual = initial
-                for step in 0..<8 {
-                    try cpu.step(&expected, contacts: contacts, dt: 0.0005)
-                    try gpu.run(steps: 1, dt: 0.0005, contacts: contacts)
-                    gpu.download(into: &actual)
-                    for d in actual.qd.indices {
-                        XCTAssertEqual(actual.qd[d], expected.qd[d], accuracy: 0.0005,
-                            "\(mode) worlds \(worlds) step \(step) dof \(d)")
-                    }
+            let gpu = try SteelMetalSolver(model: model, options: options,
+                                          capacity: capacity)
+            XCTAssertEqual(gpu.rowBlockDofs, 64)
+            gpu.upload(initial)
+            cpu.resetHistory()
+            var expected = initial, actual = initial
+            for step in 0..<8 {
+                try cpu.step(&expected, contacts: contacts, dt: 0.0005)
+                try gpu.run(steps: 1, dt: 0.0005, contacts: contacts)
+                gpu.download(into: &actual)
+                for d in actual.qd.indices {
+                    XCTAssertEqual(actual.qd[d], expected.qd[d], accuracy: 0.0005,
+                        "worlds \(worlds) step \(step) dof \(d)")
                 }
             }
         }

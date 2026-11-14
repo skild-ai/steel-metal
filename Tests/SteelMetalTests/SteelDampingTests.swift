@@ -15,11 +15,11 @@ final class SteelDampingTests: XCTestCase {
         model.groundEnabled = false
         var options = SteelOptions(); options.angularDamping = 0
         options.massMatrixInterval = 100
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+        for metal in [false, true] {
             var state = SteelState(model: model); state.qd[5] = 4
-            if let mode {
+            if metal {
                 let gpu = try SteelMetalSolver(model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: mode)
+                    capacity: SteelCapacity(maxRowsPerWorld: 16))
 
                 gpu.upload(state)
                 try gpu.run(steps: 1, dt: 1/60)
@@ -85,19 +85,18 @@ final class SteelDampingTests: XCTestCase {
                 return (energy,momentum)
             }
             let before = measure(initial)
-            let modes: [SteelGPUSolveMode?] = [nil, .serial, .colored]
-            for mode in modes {
+                        for metal in [false, true] {
                 var state = initial
-                if let mode {
+                if metal {
                     let gpu = try SteelMetalSolver(model: model, options: options,
-                        capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: mode)
+                        capacity: SteelCapacity(maxRowsPerWorld: 16))
 
                     gpu.upload(state)
                     try gpu.run(steps: 1, dt: 1/240)
                     gpu.download(into: &state)
                 } else { try SteelCPUSolver(model: model, options: options).stepChecked(&state, dt: 1/240) }
                 let after = measure(state)
-                print("ANGULAR_DRAG_COM mode=\(String(describing: mode)) authored=\(authored) drag=\(drag) linear=\(linear) energyBefore=\(before.0) after=\(after.0) momentumError=\(length(after.1-before.1))")
+                print("ANGULAR_DRAG_COM mode=\(metal ? "metal" : "cpu") authored=\(authored) drag=\(drag) linear=\(linear) energyBefore=\(before.0) after=\(after.0) momentumError=\(length(after.1-before.1))")
                 XCTAssertLessThanOrEqual(after.0, before.0*1.001)
                 XCTAssertLessThan(length(after.1-before.1), 0.01)
             }
@@ -116,9 +115,9 @@ final class SteelDampingTests: XCTestCase {
             model.authoredLinearDamping = drag
             var options = SteelOptions(); options.angularDamping = 0
             options.contactRegularization = 0
-            for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-                let gpu = try mode.map { try SteelMetalSolver(model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: $0) }
+            for metal in [false, true] {
+                let gpu = metal ? try SteelMetalSolver(model: model, options: options,
+                    capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
 
                 let cpu = gpu == nil ? SteelCPUSolver(model: model, options: options) : nil
                 for rate: Float in [60, 120, 240] {
@@ -133,7 +132,7 @@ final class SteelDampingTests: XCTestCase {
                         try cpu!.stepChecked(&state, dt: 1/rate)
                         impulse = cpu!.rows[0].lambda[0]
                     }
-                    let context = "\(String(describing: mode)) drag=\(drag) rate=\(rate)"
+                    let context = "\(metal ? "metal" : "cpu") drag=\(drag) rate=\(rate)"
                     XCTAssertEqual(impulse*rate, 2*9.81, accuracy: 5e-4, context)
                     XCTAssertEqual(state.q[2], 0.1, accuracy: 3e-6, context)
                     XCTAssertEqual(state.qd[2], 0, accuracy: 3e-5, context)
@@ -156,9 +155,9 @@ final class SteelDampingTests: XCTestCase {
         model.groundEnabled = false; model.authoredLinearDamping = 3
         var options = SteelOptions(); options.angularDamping = 0
         options.iterations = 0; options.velocityIterations = 0
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-            let gpu = try mode.map { try SteelMetalSolver(model: model, options: options,
-                capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: $0) }
+        for metal in [false, true] {
+            let gpu = metal ? try SteelMetalSolver(model: model, options: options,
+                capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
 
             for rate in [60, 120, 240] {
                 var state = SteelState(model: model); state.qd[0] = 4
@@ -177,7 +176,7 @@ final class SteelDampingTests: XCTestCase {
                     XCTAssertLessThanOrEqual(state.qd[0], previous)
                     previous = state.qd[0]
                 }
-                print("DAMPED_ROTOR mode=\(String(describing: mode)) rate=\(rate) peakVelocityError=\(peakError)")
+                print("DAMPED_ROTOR mode=\(metal ? "metal" : "cpu") rate=\(rate) peakVelocityError=\(peakError)")
                 XCTAssertLessThan(peakError, 2e-4)
             }
         }
@@ -215,9 +214,9 @@ final class SteelDampingTests: XCTestCase {
                     if angular { initial.appliedTau[w*18+a*6+5] = model.bodyInertia[w*3+a].z * acceleration }
                 }
             }
-            for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
-                let gpu = try mode.map { try SteelMetalSolver(model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: $0) }
+            for metal in [false, true] {
+                let gpu = metal ? try SteelMetalSolver(model: model, options: options,
+                    capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
 
                 let cpu = gpu == nil ? SteelCPUSolver(model: model, options: options) : nil
                 for rate: Float in [60, 120, 240] {
@@ -233,7 +232,7 @@ final class SteelDampingTests: XCTestCase {
                         let response = drag == 0 ? Double(h) : -expm1(-Double(drag)*Double(h))/Double(drag)
                         let expected = Float(Double(speeds[w])*decay+Double(acceleration)*response)
                         for a in bodies.indices {
-                            let context = "\(String(describing: mode)) drag=\(drag) rate=\(rate) g=\(acceleration) v=\(speeds[w]) body=\(a)"
+                            let context = "\(metal ? "metal" : "cpu") drag=\(drag) rate=\(rate) g=\(acceleration) v=\(speeds[w]) body=\(a)"
                             // Existing relative mass-factor loading is 1e-5.
                             XCTAssertEqual(state.qd[w*18+a*6+(angular ? 5 : 2)], expected, accuracy: 5e-5, context)
                         }
@@ -312,10 +311,10 @@ final class SteelDampingTests: XCTestCase {
             }
         }
         let initial = compiled.initialState, start = centers(initial)
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+        for metal in [false, true] {
             var state = initial, maximumDrift: Float = 0
-            let gpu = try mode.map { try SteelMetalSolver(model: model,
-                capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: $0) }
+            let gpu = metal ? try SteelMetalSolver(model: model,
+                capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
 
             let cpu = gpu == nil ? SteelCPUSolver(model: model) : nil
             gpu?.upload(state)
@@ -327,7 +326,7 @@ final class SteelDampingTests: XCTestCase {
                 let now = centers(state)
                 for a in start.indices { maximumDrift = max(maximumDrift, length(now[a]-start[a])) }
             }
-            print("DRAG_PAYLOAD mode=\(String(describing: mode)) maxCOMDrift=\(maximumDrift)")
+            print("DRAG_PAYLOAD mode=\(metal ? "metal" : "cpu") maxCOMDrift=\(maximumDrift)")
             XCTAssertLessThan(maximumDrift, 0.001)
             for b in 0..<model.bodyCount { XCTAssertLessThan(length(reader.bodyV[b].ang), 0.2) }
         }

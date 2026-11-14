@@ -71,9 +71,6 @@ public struct SimulationSettings: Equatable, Sendable {
     }
 
     /// Settings the session accepts: counts in range and substeps a multiple of the control period.
-    /// Newton's rule (`colored` requires `propagation`) is enforced by `newtonCompatible`; the
-    /// historical colored schedule of dense rows (`metal-colored` from the command line) remains
-    /// accepted.
     public func validate(controlSubsteps: Int) throws {
         guard Self.substepRange.contains(substeps), substeps % max(controlSubsteps, 1) == 0 else {
             throw ViewerError.invalidArgument("substeps must be a multiple of \(controlSubsteps) between 1 and \(Self.substepRange.upperBound)")
@@ -84,24 +81,5 @@ public struct SimulationSettings: Equatable, Sendable {
         guard gravityScale.isFinite, Self.gravityScales.contains(gravityScale) else {
             throw ViewerError.invalidArgument("gravity scale must be in \(Self.gravityScales)")
         }
-    }
-
-    /// Whether the solve mode and the articulated contact response form a combination Newton
-    /// accepts (`colored` requires `propagation`).
-    public var isNewtonCombination: Bool {
-        guard case .metal(.colored) = backend else { return true }
-        return articulatedContactResponse == .propagation
-    }
-
-    /// Selects a solve mode, keeping Newton's rule: `colored` switches the response to propagation.
-    public mutating func select(solveMode: SteelGPUSolveMode) {
-        backend = .metal(solveMode)
-        if solveMode == .colored { articulatedContactResponse = .propagation }
-    }
-
-    /// Selects a response, keeping Newton's rule: `immediate` switches a colored solve to serial.
-    public mutating func select(response: SteelArticulatedContactResponse) {
-        articulatedContactResponse = response
-        if response == .immediate, case .metal(.colored) = backend { backend = .metal(.serial) }
     }
 }

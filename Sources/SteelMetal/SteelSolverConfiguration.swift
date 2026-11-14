@@ -1,17 +1,5 @@
 import Foundation
 
-/// Newton `SolverSteel(solve_mode=...)`: the Gauss-Seidel sweep order.
-///
-/// - `serial` (Newton's default) is the **throughput** path: one SIMD group
-///   per world walks that world's rows in order, and one launch covers the
-///   whole batch and every sweep of a pass.
-/// - `colored` is the **latency** path: within one world, contacts that share
-///   no responding body are solved concurrently, one batch after another.
-///
-/// The same type is the historical `SteelGPUSolveMode`; see
-/// `SteelSolverConfiguration` for the combinations Newton accepts.
-public typealias SteelSolveMode = SteelGPUSolveMode
-
 /// Newton `SolverSteel(articulated_contact_response=...)`: how contacts of
 /// articulated bodies are solved.
 public enum SteelArticulatedContactResponse: String, Sendable, CaseIterable, Hashable {
@@ -28,77 +16,42 @@ public enum SteelArticulatedContactResponse: String, Sendable, CaseIterable, Has
     case propagation
 }
 
-/// A configuration Newton rejects, or one this backend does not support yet.
-/// Never silently replaced by another mode.
+/// A configuration this backend does not support. Never silently replaced by
+/// another one.
 public enum SteelConfigurationError: Error, Equatable, CustomStringConvertible {
-    /// Newton raises `ValueError`: `solve_mode="colored"` colors the
-    /// propagation rows and requires `articulated_contact_response="propagation"`.
-    case coloredRequiresPropagation
-    /// The combination is valid in Newton but this model or option set is not
-    /// supported by it here (Newton raises `NotImplementedError` for some of
-    /// the same cases, e.g. loop closures with propagation).
+    /// The option or model is not supported here (Newton raises
+    /// `NotImplementedError` for some of the same cases, e.g. loop closures
+    /// with propagation).
     case unsupported(String)
 
     public var description: String {
         switch self {
-        case .coloredRequiresPropagation:
-            return "solve mode 'colored' colors the propagation contact rows and requires "
-                + "articulated contact response 'propagation'; use solve mode 'serial' with "
-                + "articulated contact response 'immediate'"
-        case .unsupported(let reason):
-            return reason
+        case .unsupported(let reason): return reason
         }
     }
 }
 
-/// The solve schedule of Newton's `SolverSteel`, validated by Newton's rule:
-/// `colored` requires `propagation`. Defaults are Newton's defaults
-/// (`serial`, `immediate`).
-///
-/// | Combination | Use |
-/// | --- | --- |
-/// | `serial` + `immediate` | throughput: large batches of small worlds (training) |
-/// | `serial` + `propagation` | throughput, with body-space contact rows |
-/// | `colored` + `propagation` | latency: one or few worlds with many contacts |
-///
-/// `SteelMetalSolver(solveMode: .colored)` without a configuration keeps the
-/// historical colored schedule of dense (immediate) rows, which Newton does
-/// not offer; it is retained for source compatibility only.
+/// The Newton `SolverSteel` options that select the solve in this backend.
+/// The solvers here sweep each world's rows in order, one SIMD group per world
+/// on Metal: Newton's `solve_mode="serial"`, the only solve mode they run
+/// (Documentation/Modes.md).
 public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConvertible {
-    public let solveMode: SteelSolveMode
-    public let articulatedContactResponse: SteelArticulatedContactResponse
+    public var articulatedContactResponse: SteelArticulatedContactResponse
 
-    /// Throws `SteelConfigurationError.coloredRequiresPropagation` for
-    /// `colored` + `immediate`, as Newton raises `ValueError`.
-    public init(solveMode: SteelSolveMode = .serial,
-                articulatedContactResponse: SteelArticulatedContactResponse = .immediate) throws {
-        if solveMode == .colored && articulatedContactResponse != .propagation {
-            throw SteelConfigurationError.coloredRequiresPropagation
-        }
-        self.solveMode = solveMode
+    public init(articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
         self.articulatedContactResponse = articulatedContactResponse
     }
 
-    private init(validated solveMode: SteelSolveMode,
-                 _ response: SteelArticulatedContactResponse) {
-        self.solveMode = solveMode
-        articulatedContactResponse = response
-    }
-
-    /// Newton's default, the throughput-focused path: `serial` + `immediate`.
-    public static let throughput = SteelSolverConfiguration(validated: .serial, .immediate)
-    /// Body-space contact rows with the serial sweep: `serial` + `propagation`.
-    public static let serialPropagation = SteelSolverConfiguration(validated: .serial, .propagation)
-    /// The latency-focused path: `colored` + `propagation`.
-    public static let latency = SteelSolverConfiguration(validated: .colored, .propagation)
+    /// Newton's default: dense rows, `articulated_contact_response="immediate"`.
+    public static let immediate = SteelSolverConfiguration(articulatedContactResponse: .immediate)
+    /// Body-space contact rows, `articulated_contact_response="propagation"`.
+    public static let propagation = SteelSolverConfiguration(articulatedContactResponse: .propagation)
     /// Newton's constructor defaults.
-    public static let newtonDefault = throughput
-    /// Every combination Newton accepts.
-    public static let all: [SteelSolverConfiguration] = [throughput, serialPropagation, latency]
+    public static let newtonDefault = immediate
+    /// Every configuration this backend runs.
+    public static let all: [SteelSolverConfiguration] = [immediate, propagation]
 
-    public var description: String {
-        "\(solveMode.rawValue)+\(articulatedContactResponse.rawValue)"
-    }
+    public var description: String { articulatedContactResponse.rawValue }
 }
 
 extension SteelModel {

@@ -1,31 +1,18 @@
 # Steel Metal scheduling metadata
 
 `steel.metal` is specialized for row capacity and articulation block width by
-`SteelMetalSolver`. The serial world solve uses bounded threadgroup storage;
-colored solving keeps generalized velocities in device buffers and can exceed that
-world-size limit.
+`SteelMetalSolver`. The world solve (`steel_gs_solve`) keeps one world's
+velocities in bounded threadgroup storage, one SIMD group per world, or in
+private storage, one lane per world, for packed narrow worlds. The propagation
+sweep (`steel_propagation.metal`) keeps them in device memory.
 
-External contact slots pack the persistent feature slot in bits 0–7, the
-host color in bits 8–15, and a pair-group flag in bit 24. The flag is set only
-for externally colored patch mode. Geometry still decides whether to emit
-wrench rows or all point witnesses on the GPU.
+External contact slots hold the persistent feature slot of each witness (0–7).
+Geometry decides on the GPU whether to emit wrench rows or all point witnesses.
 
 `rowBlockMeta` has eight integers per row. Fields
 0–3 describe response blocks; 4 is the warm impulse identity. Field 6 holds
-support-hull size on tipping rows. On a grouped point **normal root**, field 6
-instead holds the negative, exclusive, world-local end row of that pair.
-Every newly emitted contact layout clears field 6 before writing its meaning.
-Field 7 holds a host color, or -2 on point roots owned by an earlier pair
-root. Precolored count/scatter skip negative colors.
-
-Every external contact pair owns one parallel unit and processes its constituent contacts
-in order. Each contact retains its original rows, warm identities, friction
-update and six-impulse scratch limit. Pairs exceeding the 64 colored waves
-use the serial overflow kernel, which honors the same group boundary.
-Warm accumulation visits each individual contact. Independent rigid worlds
-sum generalized responses in row order; linked host-colored worlds retain
-parallel atomic additions. It must not reinterpret pair boundaries and double-count
-witnesses. Built-in coloring does not use the external pair-group flag.
+support-hull size on tipping rows. Every newly emitted contact layout clears
+field 6 before writing its meaning.
 
 Floating-tree COM integration uses root flag bit 2 (value 4), independently
 of the isolated-body angular flow in bit 1. Models without eligible trees
@@ -60,9 +47,8 @@ and explicitly configured contact regularization participate in the comparison.
 Full and per-world resets clear the adaptive interval and failure status;
 a plain state upload preserves solver history unless explicitly reset.
 `steel_linked_dynamics` and `steel_linked_flow` compile with the common prelude of
-`steel.metal`, using private scratch for serial throughput and one cooperative
-SIMD group per colored articulation when shared workspace fits. Both execute
-the same physical equations. Kinetic ABA includes authored armature, not the
+`steel.metal` and use private per-thread scratch, one thread per articulation.
+Kinetic ABA includes authored armature, not the
 numerical diagonal loading retained in force/contact response factors.
 
 Patch normal force and tipping moments share a three-coordinate cone solve.
@@ -79,7 +65,7 @@ Jacobians with the current thread's response and needs no extra
 dispatch or per-world dense matrix. The auxiliary buffer has a second plane:
 the first and second tangent slots store their respective spin cross terms.
 Each response thread reads complete sibling Jacobians with its own local
-response, without racing another thread's response write. All schedules use
+response, without racing another thread's response write. Both responses use
 the same coefficients. The three-coordinate friction solve admits circular
 witness cones with the current normal force and pressure center; its bounded
 support search uses at most eight vertices and four active hull points.
@@ -99,7 +85,7 @@ full history resets and resident per-world resets clear this snapshot.
 The second tangent's first-plane auxiliary slot records incoming slip, computed
 from pre-predictor velocity and physical surface motion. Its metadata field 6
 identifies a geometrically retained positional stiction anchor, whose recovery
-must not be mistaken for new kinetic slip. Point, packed and cooperative solves
+must not be mistaken for new kinetic slip. Point, packed and SIMD-group solves
 read the same classification. Spare second-plane slots store incoming slip:
 normal/normal+1 for points, normal/normal+3/normal+4 for patches. The latter
 leave normal+1/+2 tangent/spin cross terms intact. A local straight-ray stopping
@@ -107,10 +93,10 @@ event divides the pressure budget between kinetic motion and the remaining
 static or restarted phase. No extra dispatch or history buffer is needed.
 
 The local normal solve is outlined in packed-world libraries and inlined in
-cooperative libraries. This follows paired code-generation measurements; it
+SIMD-group libraries. This follows paired code-generation measurements; it
 does not change equations or introduce a runtime dispatch. The patch-friction
-wrapper is outlined in both mappings to reduce the colored row loop's live
-working data; it uses the same local mathematics and iteration budget.
+wrapper is outlined in both mappings to reduce the row loop's live working
+data; it uses the same local mathematics and iteration budget.
 
 Hard sticking contact trees have an optional pipeline selected automatically
 from model layout. It operates on six-DOF rigid response owners, including

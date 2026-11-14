@@ -33,24 +33,22 @@ final class SteelFreeRotationTests: XCTestCase {
                 print("FREE_FLOW speed=\(speed) rate=\(rate) energy=\(peakEnergy) momentum=\(peakMomentum)")
                 XCTAssertLessThan(peakEnergy,0.002)
                 XCTAssertLessThan(peakMomentum,0.002)
-                for mode in [SteelGPUSolveMode.serial,.colored] {
-                    let gpu = try SteelMetalSolver(model:model,options:options,solveMode:mode)
-                    try gpu.uploadChecked(initial)
-                    var actual = initial
-                    var peakE: Float=0,peakL: Float=0
-                    for _ in 0..<10 {
-                        try gpu.run(steps:100,dt:1/rate)
-                        gpu.download(into:&actual)
-                        let rotation=Quat(ix:actual.q[3],iy:actual.q[4],iz:actual.q[5],r:actual.q[6])
-                        let omega=F3(actual.qd[3],actual.qd[4],actual.qd[5])
-                        let local=rotation.inverse.act(omega)
-                        peakL=max(peakL,length(rotation.act(principal*local)-initialMomentum)/length(initialMomentum))
-                        peakE=max(peakE,abs(dot(local,principal*local)/initialEnergy-1))
-                    }
-                    print("FREE_FLOW_GPU mode=\(mode) speed=\(speed) rate=\(rate) energy=\(peakE) momentum=\(peakL)")
-                    XCTAssertLessThan(peakE,0.002)
-                    XCTAssertLessThan(peakL,0.002)
+                let gpu = try SteelMetalSolver(model:model,options:options)
+                try gpu.uploadChecked(initial)
+                var actual = initial
+                var peakE: Float=0,peakL: Float=0
+                for _ in 0..<10 {
+                    try gpu.run(steps:100,dt:1/rate)
+                    gpu.download(into:&actual)
+                    let rotation=Quat(ix:actual.q[3],iy:actual.q[4],iz:actual.q[5],r:actual.q[6])
+                    let omega=F3(actual.qd[3],actual.qd[4],actual.qd[5])
+                    let local=rotation.inverse.act(omega)
+                    peakL=max(peakL,length(rotation.act(principal*local)-initialMomentum)/length(initialMomentum))
+                    peakE=max(peakE,abs(dot(local,principal*local)/initialEnergy-1))
                 }
+                print("FREE_FLOW_GPU speed=\(speed) rate=\(rate) energy=\(peakE) momentum=\(peakL)")
+                XCTAssertLessThan(peakE,0.002)
+                XCTAssertLessThan(peakL,0.002)
             }
         }
     }
@@ -92,7 +90,7 @@ final class SteelFreeRotationTests: XCTestCase {
             q = simd_quatd(vector: q.vector + dq * (h/6)).normalized
         }
         let reference = Quat(vector: SIMD4<Float>(q.vector))
-        for mode in ["cpu", "serial", "colored"] {
+        for mode in ["cpu", "serial"] {
             var errors: [(Float, Float)] = []
             for rate in [120, 240, 480, 960] {
                 var state = initial
@@ -100,8 +98,7 @@ final class SteelFreeRotationTests: XCTestCase {
                     let cpu = SteelCPUSolver(model: model, options: options)
                     for _ in 0..<(rate/4) { try cpu.stepChecked(&state, dt: 1/Float(rate)) }
                 } else {
-                    let gpu = try SteelMetalSolver(model: model, options: options,
-                        solveMode: mode == "serial" ? .serial : .colored)
+                    let gpu = try SteelMetalSolver(model: model, options: options)
                     gpu.upload(state); try gpu.run(steps: rate/4, dt: 1/Float(rate))
                     gpu.download(into: &state)
                 }
@@ -161,11 +158,11 @@ final class SteelFreeRotationTests: XCTestCase {
             }
         }
         let before = energies(initial)
-        for mode in ["cpu", "serial", "colored"] {
+        for mode in ["cpu", "serial"] {
             var state = initial
             cpu.resetHistory()
             let gpu = mode == "cpu" ? nil : try SteelMetalSolver(model: model,
-                options: options, solveMode: mode == "serial" ? .serial : .colored)
+                options: options)
             gpu?.upload(initial)
             var peak: Float = 0
             for step in 0..<600 {
@@ -191,7 +188,7 @@ final class SteelFreeRotationTests: XCTestCase {
         var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
         model.groundEnabled = false
         var options = SteelOptions(); options.angularDamping = 0
-        for mode in ["cpu", "serial", "colored"] {
+        for mode in ["cpu", "serial"] {
             var state = SteelState(model: model)
             state.appliedTau[3] = 0.1
             state.appliedTau[0] = 2
@@ -199,8 +196,7 @@ final class SteelFreeRotationTests: XCTestCase {
             if mode == "cpu" {
                 for _ in 0..<240 { try cpu.stepChecked(&state, dt: 1/240) }
             } else {
-                let gpu = try SteelMetalSolver(model: model, options: options,
-                    solveMode: mode == "serial" ? .serial : .colored)
+                let gpu = try SteelMetalSolver(model: model, options: options)
                 gpu.upload(state); try gpu.run(steps: 240, dt: 1/240)
                 gpu.download(into: &state)
             }
@@ -248,12 +244,12 @@ final class SteelFreeRotationTests: XCTestCase {
             return body.pose.rotation.act((principal+F3(repeating:armature))*local)
         }
         let first=momentum(initial),dt: Float=1/240
-        for mode in ["cpu","serial","colored"] {
+        for mode in ["cpu","serial"] {
             var state=initial
             if mode=="cpu" {
                 for _ in 0..<120 { try reader.stepChecked(&state,dt:dt) }
             } else {
-                let gpu=try SteelMetalSolver(model:model,options:options,solveMode:mode=="serial" ? .serial : .colored)
+                let gpu=try SteelMetalSolver(model:model,options:options)
                 try gpu.uploadChecked(initial);try gpu.run(steps:120,dt:dt);gpu.download(into:&state)
             }
             // Free roots store the authored parent pose in q and use a
@@ -272,13 +268,12 @@ final class SteelFreeRotationTests: XCTestCase {
         var options = SteelOptions(); options.angularDamping = 0
         let oracle = SteelCPUSolver(model: model, options: options)
         let before = oracle.worldBodyStates(compiled.initialState)
-        for mode in ["cpu", "serial", "colored"] {
+        for mode in ["cpu", "serial"] {
             var state = compiled.initialState
             if mode == "cpu" {
                 for _ in 0..<1000 { try oracle.stepChecked(&state, dt: scene.settings.dt) }
             } else {
-                let gpu = try SteelMetalSolver(model: model, options: options,
-                    solveMode: mode == "serial" ? .serial : .colored)
+                let gpu = try SteelMetalSolver(model: model, options: options)
                 gpu.upload(state); try gpu.run(steps: 1000, dt: scene.settings.dt)
                 gpu.download(into: &state)
             }

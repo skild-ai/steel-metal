@@ -39,30 +39,6 @@ inline ABAV aba_parent(ABAV f, XForm t) {
 #define STEEL_ABA_MAX_JOINTS MAX_DOFS
 #endif
 constant int ABA_JOINT_WIDTH = STEEL_ABA_MAX_JOINT_DOF;
-#if STEEL_FLOW_SHARED
-#define FLOW_SPACE threadgroup
-#define FLOW_WORKERS 32
-#else
-#define FLOW_SPACE thread
-#define FLOW_WORKERS 1
-#endif
-inline void flow_barrier() {
-#if STEEL_FLOW_SHARED
-    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-#endif
-}
-inline void flow_shared_barrier() {
-#if STEEL_FLOW_SHARED
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-#endif
-}
-inline float flow_error_max(float error) {
-#if STEEL_FLOW_SHARED
-    return simd_max(error);
-#else
-    return error;
-#endif
-}
 struct FlowABAScratch {
     ABAI inertia[STEEL_ABA_MAX_JOINTS];
     XForm transform[STEEL_ABA_MAX_JOINTS];
@@ -81,14 +57,14 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
                                       const device float *mass, const device float4 *principal,
                                       const device float4 *com, const device float *q,
                                       const device float *qd, device float *output, uint art,
-                                      FLOW_SPACE FlowABAScratch &scratch, const device int *levels, uint worker,
-                                      bool transport, const FLOW_SPACE float *transportVelocity,
-                                      FLOW_SPACE float *transportOutput, FLOW_SPACE FlowTransportScratch &mixed) {
+                                      thread FlowABAScratch &scratch,
+                                      bool transport, const thread float *transportVelocity,
+                                      thread float *transportOutput, thread FlowTransportScratch &mixed) {
     int js = T_AJS(art), je = T_AJS(art + 1), n = je - js, base = T_ADS(art), nd = T_ADC(art);
     bool valid=n<=STEEL_ABA_MAX_JOINTS && nd<=MAX_DOFS;
     for(int g=js;g<je;g++)valid=valid && !(T_JT(g)==JOINT_FREE && T_JP(g)>=0);
     if(!valid) {
-        for(int d=worker;d<nd;d+=FLOW_WORKERS){output[base+d]=NAN;if(transport)transportOutput[d]=NAN;}
+        for(int d=0;d<nd;d++){output[base+d]=NAN;if(transport)transportOutput[d]=NAN;}
         return;
     }
     auto initializeJoint = [&](int j) {
@@ -180,14 +156,6 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
     };
     auto eliminateJoint = [&](int j) {
         int g = js + j, ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
-#if STEEL_FLOW_SHARED
-        // Gather children in the same reverse order as the serial reduction.
-        for(int child=n-1;child>j;--child) if(scratch.parent[child]==j) {
-            scratch.inertia[j]=aba_add(scratch.inertia[j],aba_transform(scratch.inertia[child],scratch.transform[child]));
-            scratch.force[j]=aba_add(scratch.force[j],aba_parent(scratch.force[child],scratch.transform[child]));
-            if(transport)mixed.force[j]=aba_add(mixed.force[j],aba_parent(mixed.force[child],scratch.transform[child]));
-        }
-#endif
         float D[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0},
                                   L[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0};
         for (int c = 0; c < width; ++c) {
@@ -265,21 +233,12 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
                 aba_add(aba_add(scratch.force[j], aba_apply(reduced, scratch.bias[j])), impulse);
             if(transport) {
                 ABAV localMixed=aba_add(aba_add(mixed.force[j],aba_apply(reduced,mixed.bias[j])),impulseMixed);
-#if STEEL_FLOW_SHARED
-                mixed.force[j]=localMixed;
-#else
                 mixed.force[scratch.parent[j]]=aba_add(mixed.force[scratch.parent[j]],aba_parent(localMixed,scratch.transform[j]));
-#endif
             }
-#if STEEL_FLOW_SHARED
-            scratch.inertia[j]=reduced;
-            scratch.force[j]=local;
-#else
             scratch.inertia[scratch.parent[j]] = aba_add(
                 scratch.inertia[scratch.parent[j]], aba_transform(reduced, scratch.transform[j]));
             scratch.force[scratch.parent[j]] =
                 aba_add(scratch.force[scratch.parent[j]], aba_parent(local, scratch.transform[j]));
-#endif
         }
     };
     auto forwardAcceleration = [&](int j) {
@@ -332,25 +291,7 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
         scratch.velocity[j] = a;
         if(transport)mixed.velocity[j]=aMixed;
     };
-#if STEEL_FLOW_SHARED
-    for(int j=worker;j<n;j+=32)initializeJoint(j);
-    flow_shared_barrier();
-    int maximumLevel=levels[js];
-    for(int level=maximumLevel;level>=0;--level) {
-        for(int j=worker;j<n;j+=32)if(levels[js+j]==level)forwardVelocity(j);
-        flow_shared_barrier();
-    }
-    for(int level=0;level<=maximumLevel;++level) {
-        for(int j=worker;j<n;j+=32)if(levels[js+j]==level)eliminateJoint(j);
-        flow_shared_barrier();
-    }
-    for(int level=maximumLevel;level>=0;--level) {
-        for(int j=worker;j<n;j+=32)if(levels[js+j]==level)forwardAcceleration(j);
-        flow_shared_barrier();
-    }
-#else
     for(int j=0;j<n;j++){initializeJoint(j);forwardVelocity(j);}
     for(int j=n-1;j>=0;j--)eliminateJoint(j);
     for(int j=0;j<n;j++)forwardAcceleration(j);
-#endif
 }

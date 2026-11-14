@@ -94,7 +94,7 @@ struct NewtonSceneConverter {
         let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
-        d.solver = .init(options: settings.options, solveMode: settings.newtonSolveMode == "colored" ? .colored : .serial,
+        d.solver = .init(options: settings.options,
                          articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate)
         d.worldCount = try worldCount()
         d.bodies = convertBodies()

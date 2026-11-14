@@ -49,20 +49,13 @@ struct SettingsPanel: View {
                     in: SimulationSettings.velocityIterationRange) {
                 Text("Velocity iterations: \(model.settings.velocityIterations)")
             }
-            Picker("Backend", selection: Binding(get: { model.settings.backend }, set: { backend in
-                model.change { settings in
-                    if case .metal(let mode) = backend { settings.select(solveMode: mode) } else { settings.backend = backend }
-                }
-            })) {
+            Picker("Backend", selection: Binding(get: { model.settings.backend },
+                                                 set: { backend in model.change { $0.backend = backend } })) {
                 ForEach(DemoBackend.all, id: \.self) { Text(Self.backendLabel($0)).tag($0) }
             }
             Picker("Contact response", selection: Binding(get: { model.settings.articulatedContactResponse },
-                                                          set: { response in model.change { $0.select(response: response) } })) {
+                                                          set: { response in model.change { $0.articulatedContactResponse = response } })) {
                 ForEach(SteelArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            if !model.settings.isNewtonCombination {
-                Text("colored with immediate is the historical dense-row schedule (not a Newton combination); choosing either control again applies Newton's rule: colored requires propagation.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Picker("Options", selection: Binding(get: { model.settings.preset }, set: { preset in model.change { $0.preset = preset } })) {
                 Text("as loaded").tag(SimulationSettings.Preset.loaded)
@@ -154,7 +147,7 @@ struct SettingsPanel: View {
     static func backendLabel(_ backend: DemoBackend) -> String {
         switch backend {
         case .cpu: return "CPU"
-        case .metal(let mode): return "Metal \(mode.rawValue)"
+        case .metal: return "Metal"
         }
     }
 

@@ -8,7 +8,7 @@ final class SteelWrenchHistoryTests: XCTestCase {
         try checkHistory(backends:["cpu"])
     }
     func testRepresentationChangePreservesFeasibleWorldWrenchOnMetal() throws {
-        try checkHistory(backends:["serial","colored"])
+        try checkHistory(backends:["serial"])
     }
     private func checkHistory(backends:[String]) throws {
       for support in ["rectangle","line","point"] { for friction in [false,true] {
@@ -49,8 +49,7 @@ final class SteelWrenchHistoryTests: XCTestCase {
             options.frictionEnabled=friction
             var state = SteelState(model:model)
             let cpu = SteelCPUSolver(model:model,options:options)
-            let gpu = backend == "cpu" ? nil : try SteelMetalSolver(model:model,options:options,
-                solveMode:backend == "serial" ? .serial:.colored)
+            let gpu = backend == "cpu" ? nil : try SteelMetalSolver(model:model,options:options)
             if let gpu { gpu.upload(state);try gpu.run(steps:1,dt:0.004,contacts:contacts) }
             else { try cpu.step(&state,contacts:contacts,dt:0.004) }
             let jacobian = gpu?.bRowJ.contents().assumingMemoryBound(to:Float.self) ?? cpu.rows[0].J

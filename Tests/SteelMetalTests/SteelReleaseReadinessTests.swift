@@ -62,60 +62,29 @@ final class SteelReleaseReadinessTests: XCTestCase {
         for axis in 0..<3 {
             XCTAssertEqual(state.qd[3 + axis], expectedAngular[axis], accuracy: 2e-5)
         }
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu = try SteelMetalSolver(model: model, options: options, solveMode: mode)
-            gpu.upload(initial)
-            try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: 0))
-            let warm = gpu.bWarmStore.contents().assumingMemoryBound(to: Float.self)
-            warm[base] = 1
-            // Eigenvector sign can differ between compilers. Seed the same
-            // physical wrench using this backend's actual initial basis.
-            let jacobians = gpu.bRowJ.contents().assumingMemoryBound(to: Float.self)
-            for axis in 1...4 {
-                let j = jacobians + axis * gpu.rowStride
-                warm[base + axis] = axis < 3
-                    ? simd_dot(F3(j[0], j[1], j[2]), worldFriction)
-                    : simd_dot(F3(j[3], j[4], j[5]), worldMoment)
-            }
-            try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: .pi / 3))
-            var actual = initial
-            gpu.download(into: &actual)
-            XCTAssertEqual(actual.qd[0], worldFriction.x, accuracy: 2e-5, mode.rawValue)
-            XCTAssertEqual(actual.qd[1], worldFriction.y, accuracy: 2e-5, mode.rawValue)
-            for axis in 0..<3 {
-                XCTAssertEqual(actual.qd[3 + axis], expectedAngular[axis],
-                               accuracy: 2e-5, mode.rawValue)
-            }
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        gpu.upload(initial)
+        try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: 0))
+        let warm = gpu.bWarmStore.contents().assumingMemoryBound(to: Float.self)
+        warm[base] = 1
+        // Eigenvector sign can differ between compilers. Seed the same
+        // physical wrench using this backend's actual initial basis.
+        let jacobians = gpu.bRowJ.contents().assumingMemoryBound(to: Float.self)
+        for axis in 1...4 {
+            let j = jacobians + axis * gpu.rowStride
+            warm[base + axis] = axis < 3
+                ? simd_dot(F3(j[0], j[1], j[2]), worldFriction)
+                : simd_dot(F3(j[3], j[4], j[5]), worldMoment)
         }
-    }
-
-    func testSerialSkipsColoredScratchAndModeChangesPreserveContacts() throws {
-        let bodies = [Float(0), 0.5].map { x in
-            SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1,
-                                   at: F3(x, 0, 0.1))
+        try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: .pi / 3))
+        var actual = initial
+        gpu.download(into: &actual)
+        XCTAssertEqual(actual.qd[0], worldFriction.x, accuracy: 2e-5)
+        XCTAssertEqual(actual.qd[1], worldFriction.y, accuracy: 2e-5)
+        for axis in 0..<3 {
+            XCTAssertEqual(actual.qd[3 + axis], expectedAngular[axis],
+                           accuracy: 2e-5)
         }
-        let model = SteelModel(articulations: bodies, worlds: 2)
-        let gpu = try SteelMetalSolver(model: model)
-        let cpu = SteelCPUSolver(model: model)
-        var expected = SteelState(model: model)
-        gpu.upload(expected)
-        XCTAssertEqual(gpu.bBodyRowJ.length, 16)
-        for mode in [SteelGPUSolveMode.serial, .colored, .serial, .colored] {
-            gpu.solveMode = mode
-            for _ in 0..<20 { try cpu.stepChecked(&expected, dt: 0.004) }
-            try gpu.run(steps: 20, dt: 0.004)
-            var actual = expected
-            gpu.download(into: &actual)
-            for d in actual.qd.indices {
-                XCTAssertEqual(actual.qd[d], expected.qd[d], accuracy: 1e-3)
-            }
-            for q in actual.q.indices {
-                XCTAssertEqual(actual.q[q], expected.q[q], accuracy: 1e-3)
-            }
-        }
-        XCTAssertEqual(gpu.rowBlockDofs, 8)
-        XCTAssertEqual(gpu.bRowJ.length, 2 * 64 * 16 * 4)
-        XCTAssertEqual(gpu.bBodyRowJ.length, 2 * 64 * 16 * 4)
     }
 
     func testCompositeMassMatchesIndependentBodyEnergy() {
@@ -221,14 +190,12 @@ final class SteelReleaseReadinessTests: XCTestCase {
         for dof in state.qd.indices {
             XCTAssertEqual(state.qd[dof], 0.2 * initial.targetPos[dof], accuracy: 1e-5)
         }
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu = try SteelMetalSolver(model: model, solveMode: mode)
-            gpu.upload(initial)
-            try gpu.run(steps: 1, dt: 0.02)
-            gpu.download(into: &state)
-            for dof in state.qd.indices {
-                XCTAssertEqual(state.qd[dof], 0.2 * initial.targetPos[dof], accuracy: 1e-5)
-            }
+        let gpu = try SteelMetalSolver(model: model)
+        gpu.upload(initial)
+        try gpu.run(steps: 1, dt: 0.02)
+        gpu.download(into: &state)
+        for dof in state.qd.indices {
+            XCTAssertEqual(state.qd[dof], 0.2 * initial.targetPos[dof], accuracy: 1e-5)
         }
     }
 
@@ -269,13 +236,11 @@ final class SteelReleaseReadinessTests: XCTestCase {
             let cpu = SteelCPUSolver(model: model)
             try cpu.stepChecked(&state, dt: dt)
             XCTAssertEqual(state.qd[0], expectedVelocity, accuracy: 1e-5)
-            for mode in SteelGPUSolveMode.allCases {
-                let gpu = try SteelMetalSolver(model: model, solveMode: mode)
-                gpu.upload(initial)
-                try gpu.run(steps: 1, dt: dt)
-                gpu.download(into: &state)
-                XCTAssertEqual(state.qd[0], expectedVelocity, accuracy: 1e-5)
-            }
+            let gpu = try SteelMetalSolver(model: model)
+            gpu.upload(initial)
+            try gpu.run(steps: 1, dt: dt)
+            gpu.download(into: &state)
+            XCTAssertEqual(state.qd[0], expectedVelocity, accuracy: 1e-5)
         }
     }
     func testCheckedCPURejectsOverflowBeforeIntegrating() throws {
@@ -426,15 +391,13 @@ final class SteelReleaseReadinessTests: XCTestCase {
         for (effort, limit) in zip(efforts, [Float(5), 40, 100]) {
             XCTAssertLessThanOrEqual(effort, limit + 1e-4)
         }
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu = try SteelMetalSolver(model: compiled.model, solveMode: mode)
-            gpu.upload(compiled.initialState)
-            try gpu.run(steps: 1200, dt: dt)
-            var gpuState = compiled.initialState
-            gpu.download(into: &gpuState)
-            for dof in state.qd.indices {
-                XCTAssertEqual(gpuState.q[dof], state.q[dof], accuracy: 1e-3)
-            }
+        let gpu = try SteelMetalSolver(model: compiled.model)
+        gpu.upload(compiled.initialState)
+        try gpu.run(steps: 1200, dt: dt)
+        var gpuState = compiled.initialState
+        gpu.download(into: &gpuState)
+        for dof in state.qd.indices {
+            XCTAssertEqual(gpuState.q[dof], state.q[dof], accuracy: 1e-3)
         }
     }
 
@@ -483,48 +446,4 @@ final class SteelReleaseReadinessTests: XCTestCase {
         }
     }
 
-    func testGiantPyramidUsesColoredMetalWithProductionContacts() throws {
-        try skipUnlessHeavy()
-        let scene = try XCTUnwrap(Demos.make("pyramid", scale: 8))
-        let compiled = try SteelSceneCompiler.compile(
-            from: scene, gravity: F3(0, 0, scene.settings.gravity), budget: .metal)
-        XCTAssertEqual(compiled.model.dofCount, 12_480)
-        let capacity = SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld)
-        var options = SteelOptions()
-        options.iterations = 2
-        options.velocityIterations = 1
-        let gpu = try SteelMetalSolver(
-            model: compiled.model, options: options, capacity: capacity,
-            solveMode: .colored, contactStorage: .externalOnly)
-        XCTAssertFalse(gpu.supportsSerialSolve)
-        let poses = SteelCPUSolver(model: compiled.model, options: options,
-                                 capacity: capacity, contactStorage: .externalOnly)
-        let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
-        var state = compiled.initialState
-        gpu.upload(state)
-        var peakRows = 0
-        for _ in 0..<120 {
-            collision.setDrivenBodyStates(poses.bodyPoseStream(
-                state, sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody).records)
-            try collision.synchronize()
-            let contacts = try collision.detectRigidContactsMetal()
-            try gpu.run(steps: 1, dt: 1.0 / 240.0,
-                        metalContacts: SteelMetalContactStream(
-                            records: contacts.records, materials: contacts.materials,
-                            pairContactCounts: contacts.pairContactCounts,
-                            pairShapes: contacts.pairShapes, pairFeatures: contacts.pairFeatures, pairWorlds: contacts.pairWorlds,
-                            pairCount: contacts.pairCount,
-                            candidatePairCount: contacts.candidatePairCount,
-                            pairCapacity: contacts.pairCapacity))
-            gpu.download(into: &state)
-            peakRows = max(peakRows, gpu.rowCapacityUsage[0].emitted)
-            XCTAssertTrue(state.q.allSatisfy(\.isFinite))
-            XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
-            XCTAssertFalse(gpu.rowCapacityUsage[0].overflowed)
-        }
-        XCTAssertGreaterThan(peakRows, 0)
-        XCTAssertLessThan(state.qd.map(abs).max() ?? 0, 100)
-        XCTAssertGreaterThan(poses.worldPoses(state).map { $0.position.z }.min() ?? 0, -0.2)
-        print("Giant pyramid: 12,480 DOFs, colored Metal, 120 production steps, peak rows \(peakRows)")
-    }
 }

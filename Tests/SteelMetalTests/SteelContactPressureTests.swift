@@ -21,12 +21,12 @@ final class SteelContactPressureTests: XCTestCase {
         options.iterations = 1
         options.velocityIterations = 0
         options.angularDamping = 0
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             var state = SteelState(model: model)
             state.appliedTau[4] = -0.03*9.81
             let cpu = SteelCPUSolver(model: model, options: options)
             let gpu = backend == "cpu" ? nil : try SteelMetalSolver(model: model,
-                options: options, solveMode: backend == "serial" ? .serial : .colored)
+                options: options)
             gpu?.upload(state)
             var peak: Float = 0
             for step in 0..<120 {

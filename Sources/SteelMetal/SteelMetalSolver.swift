@@ -3,18 +3,8 @@ import Metal
 import simd
 import SteelCore
 
-public enum SteelGPUSolveMode: String, Sendable, CaseIterable, Hashable {
-    /// One simdgroup sweeps one world. Best for many small batched worlds.
-    case serial
-    /// Device-wide color dispatches solve independent units concurrently.
-    /// Best for contact-heavy individual worlds. Parallel floating-point
-    /// reductions need not be bit-identical across GPU families.
-    case colored
-}
-
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
-/// A world-size error applies only to serial solving: use colored Metal.
-/// Other model limits may require `SteelCPUSolver`; runtime/compilation
+/// Such a model may require `SteelCPUSolver`; runtime/compilation
 /// failures remain distinct and must not be silently treated as capacity.
 public enum SteelMetalModelError: Error, CustomStringConvertible, Equatable {
     case articulationDofs(count: Int, limit: Int)
@@ -28,7 +18,7 @@ public enum SteelMetalModelError: Error, CustomStringConvertible, Equatable {
         case .articulationJoints(let articulation, let count, let limit):
             return "articulation \(articulation) joint count \(count) exceeds the Metal kernel cap (\(limit))"
         case .worldDofs(let count, let limit):
-            return "world DOF count \(count) exceeds the serial shared-memory GS budget (\(limit)); use colored solving"
+            return "world DOF count \(count) exceeds the shared-memory Gauss-Seidel budget (\(limit))"
         }
     }
 }
@@ -100,19 +90,11 @@ public final class SteelMetalSolver {
             if options.angularDamping != oldValue.angularDamping { invalidateMassMatrix() }
         }
     }
-    /// GPU execution schedule. This changes parallel row ordering only; it
-    /// adds no iterations, stabilization, CPU graph work or physics tuning.
-    /// With the immediate response, `.colored` is the historical colored
-    /// schedule of dense rows (not a Newton combination); with propagation it
-    /// is Newton's colored propagation sweep.
-    public var solveMode: SteelGPUSolveMode
     /// Newton `articulated_contact_response`, fixed at construction.
     public let articulatedContactResponse: SteelArticulatedContactResponse
-    /// The Newton combination this solver runs, or nil for the historical
-    /// colored schedule of dense rows.
-    public var configuration: SteelSolverConfiguration? {
-        try? SteelSolverConfiguration(solveMode: solveMode,
-                                     articulatedContactResponse: articulatedContactResponse)
+    /// The Newton options this solver runs.
+    public var configuration: SteelSolverConfiguration {
+        SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse)
     }
     var propagation: SteelMetalPropagation?
     /// Patch-wrench rows are a steel-metal extension of the immediate
@@ -123,7 +105,7 @@ public final class SteelMetalSolver {
     }
     /// Specialized row block storage: 8, 16, 32 or 64 floats per endpoint.
     public let rowBlockDofs: Int
-    /// Positive for private one-lane worlds; zero for the cooperative solve.
+    /// Positive for private one-lane worlds; zero for one SIMD group per world.
     let serialWorldDofs: Int
     var rowStride: Int { 2 * rowBlockDofs }
     /// Runtime gravity, kept separate from immutable compiled topology.
@@ -140,7 +122,6 @@ public final class SteelMetalSolver {
     let deviceContactParams: MTLComputePipelineState
     var bDeviceContactParams: MTLBuffer?
     let publishMotion: MTLComputePipelineState
-    let cooperativeDynamics: MTLComputePipelineState?
     let dynamics: MTLComputePipelineState
     let contacts: MTLComputePipelineState
     /// Built-in contact reuse across substeps (`contactCadence`).
@@ -148,7 +129,6 @@ public final class SteelMetalSolver {
     let contactsRefresh: MTLComputePipelineState
     let externalContacts: MTLComputePipelineState
     let buildRows: MTLComputePipelineState
-    let reserveClosureRows, fillClosureRows: MTLComputePipelineState?
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
     let pairFillK: MTLComputePipelineState
@@ -158,38 +138,15 @@ public final class SteelMetalSolver {
     let frictionPatchFinishK: MTLComputePipelineState
     let response: MTLComputePipelineState
     let prepareClosures: MTLComputePipelineState
-    let colorBodyUnits: MTLComputePipelineState
-    let colorRoots, colorSurvivors, colorGreedy: MTLComputePipelineState
-    /// Stamped color of each persistent point slot (warm row triple) for
-    /// device coloring; -1 when none.
-    var bIdentityColor: MTLBuffer
-    /// Full recolor cadence for device coloring, in substeps.
-    static let deviceRecolorInterval = 120
-    let orderOverflow: MTLComputePipelineState
-    let colorPrefix: MTLComputePipelineState
-    let colorBodyScatter: MTLComputePipelineState
-    let precoloredMeta: MTLComputePipelineState
-    let precoloredCount: MTLComputePipelineState
-    let precoloredScatter: MTLComputePipelineState
     let velocityRhs: MTLComputePipelineState
     let contactTrees: MTLComputePipelineState?
     let bTreeValues, bTreeGraph, bTreeRows: MTLBuffer
-    /// Both schedules share the tangent disk law at every solve budget.
     let gsSolve: MTLComputePipelineState
-    let gsSolveContactUnits: MTLComputePipelineState
-    let gsSolveContactTail: MTLComputePipelineState
-    let gsSolveContactPairs: MTLComputePipelineState
-    let gsSolveContactPairsTail: MTLComputePipelineState
-    let gsSolveContactOverflow: MTLComputePipelineState
-    let gsSolveGeneralized: MTLComputePipelineState
-    let hasJointSolverRows: Bool
-    let gsSolveClosures: MTLComputePipelineState
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
-    let warmApplyGeneralizedPrefix: MTLComputePipelineState
-    let warmApplyGeneralizedRows: MTLComputePipelineState
+    let warmApplyGeneralized: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
     let warmStoreK: MTLComputePipelineState
     let fractureK: MTLComputePipelineState?
@@ -201,24 +158,9 @@ public final class SteelMetalSolver {
     static let slotsPerPair = 8
     /// Witness offsets and tangential separation of a staged contact (StagedLocal).
     static let stagedLocalStride = 48
-    /// One bit per legal parallel wave. Higher-degree graphs remain correct
-    /// through a final serial overflow bucket; this is execution capacity,
-    /// not solver tuning.
-    /// Production pair coloring uses one 64-bit mask per articulation.
-    /// Dispatch only the populated waves: dense contact graphs should not
-    /// serialize merely because they exceed a small fixed launch budget.
     /// Closure record layout on the device: meta, rA, rB, restRotation,
     /// fracture, target linear and target angular velocity, as 16-byte words.
     static let closureWords = 7
-    static let maxColoredWaves = UInt64.bitWidth
-    static let colorBucketCount = maxColoredWaves + 1
-    static let colorOffsetStride = colorBucketCount + 1
-    /// Batches of at most this many worlds run each device-colored sweep as
-    /// one threadgroup that walks every color, instead of one indirect launch
-    /// per color slot (most of them empty for a single world).
-    static let fusedColoredSweepMaxWorlds = 1
-    /// Threads of that threadgroup (bounded by the pipeline's limit).
-    static let fusedColoredSweepThreads = 1024
     /// Five 16-byte vectors in the matching Metal structure.
     static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
@@ -263,10 +205,7 @@ public final class SteelMetalSolver {
         var contactRegularization: Float = 0
         var groundFriction: Float = 0.8
         var groundRestitution: Float = 0
-        var colored: UInt32 = 0
         var positionPhase: UInt32 = 0 // 0: initial, 1: warm applied, 2: correction
-        var residualTolerance: Float = 0
-        var sweepIndex: UInt32 = 0
         var propagation: UInt32 = 0
         var massLoad: Float = 1e-5
         var impactTargets: UInt32 = 1
@@ -302,21 +241,6 @@ public final class SteelMetalSolver {
     var bRunDiagnostics: MTLBuffer
     /// One byte per articulation: nonzero means the integrator skips it.
     var bArtAsleep: MTLBuffer
-    /// Two slots per world of float bits: the largest impulse change seen in
-    /// the previous and the current sweep, followed by two counters of pair
-    /// unit visits and skips.
-    var bSweepResidual: MTLBuffer
-
-    /// Pair units visited and skipped by the sweep early exit since the
-    /// counters were last cleared. Zero unless a tolerance is set.
-    public var sweepUnitCounts: (visited: Int, skipped: Int) {
-        let words = bSweepResidual.contents().assumingMemoryBound(to: UInt32.self)
-        return (Int(words[2 * model.worldCount]), Int(words[2 * model.worldCount + 1]))
-    }
-    public func clearSweepUnitCounts() {
-        let words = bSweepResidual.contents().assumingMemoryBound(to: UInt32.self)
-        words[2 * model.worldCount] = 0; words[2 * model.worldCount + 1] = 0
-    }
     /// Consecutive quiet steps observed per articulation.
     var sleepQuiet: [Int32] = []
     /// Articulations the host has put to sleep, mirroring `bArtAsleep`.
@@ -326,7 +250,6 @@ public final class SteelMetalSolver {
     /// Single-body free articulations, the only ones eligible to sleep.
     var sleepEligible: [Bool] = []
     var bClosureRowStart, bClosureFactors: MTLBuffer
-    let closureSchedule: SteelClosureSchedule
     var bPairRowCount, bPairRowOffset: MTLBuffer
     var bPairWrench: MTLBuffer
     var bPatchSupport: MTLBuffer
@@ -341,10 +264,8 @@ public final class SteelMetalSolver {
     var bRowSolveAux: MTLBuffer
     var bRowType, bRowParent, bRowCount: MTLBuffer
     var bRowBlockMeta: MTLBuffer
-    var bBodyRowJ: MTLBuffer
-    var bRowColor, bColorMeta, bArtColorMask: MTLBuffer
-    var bColorCounts, bColorOffsets, bColorCursors: MTLBuffer
-    var bColorRoots, bColorUnits, bColorDispatchArgs: MTLBuffer
+    /// Body ids (int2) of every contact row, for the propagation response.
+    var bRowBodies: MTLBuffer
     var bWarmStore: MTLBuffer
     var bStaged: MTLBuffer
     /// Body-local witnesses of the staged built-in contacts, for substeps that
@@ -367,11 +288,6 @@ public final class SteelMetalSolver {
     let pairCount: Int
     let externalPairCapacity: Int
     let bodyHasResponseDof: [Bool]
-    /// Independent rigid bodies need no joint-row propagation between waves.
-    /// All colored solves use the original generalized response blocks.
-    let coloredFreeRigidOnly: Bool
-    /// Register-resident pair units need both row blocks in one SIMD group.
-    var usesPairUnits: Bool { rowBlockDofs <= 16 }
     var warmPairCapacity = 0
 
     struct ExternalPairKey: Hashable {
@@ -387,60 +303,43 @@ public final class SteelMetalSolver {
     var externalActiveIdentities: [Int32] = []
     var externalReservedIdentities: [Bool] = []
     var lastRunUsedExternalContacts: Bool?
-    /// Nonempty parallel waves in the last prepared external stream.
-    /// The exact serial overflow bucket is dispatched separately.
-    private(set) var externalColoredWaveCount = 0
     /// Host encode (after contact preparation) and completion wait of the
     /// last non-resident run; collected only with contact preparation timings.
     public private(set) var lastEncodeSeconds: TimeInterval = 0
     public private(set) var lastWaitSeconds: TimeInterval = 0
-    private(set) var externalColoredTailStart = 0
-    // Opt-in host timing for collapse/churn diagnostics; ordinary stepping
-    // pays no clock queries and does not read back GPU counters.
-    /// Host-side contact preparation and coloring run inside `run`, on the
-    /// CPU, once per substep. Turn this on to see how much of a step is that
-    /// setup rather than solving.
+    // Opt-in host timing; ordinary stepping pays no clock queries and does
+    // not read back GPU counters.
+    /// Host-side contact preparation runs inside `run`, on the CPU, once per
+    /// substep. Turn this on to see how much of a step is that setup rather
+    /// than solving.
     public var measureContactPreparation: Bool {
         get { collectContactPreparationTimings }
         set { collectContactPreparationTimings = newValue }
     }
-    /// Seconds the last step spent preparing the contact stream, and of that,
-    /// seconds spent graph-coloring it.
-    public var contactPreparationSeconds: (prepare: Double, color: Double) {
-        (externalPreparationSeconds, externalColoringSeconds)
-    }
+    /// Seconds the last step spent preparing the contact stream.
+    public var contactPreparationSeconds: Double { externalPreparationSeconds }
     var collectContactPreparationTimings = false
-    var externalColoringSeconds: Double = 0
     var externalPreparationSeconds: Double = 0
-    private var coloredScratchAllocated = false
 
-    /// Newton-named configuration: `SteelSolverConfiguration` enforces
-    /// Newton's rule that `colored` requires `propagation`.
     public convenience init(model: SteelModel, options: SteelOptions = SteelOptions(),
                             configuration: SteelSolverConfiguration,
                             capacity: SteelCapacity = SteelCapacity(),
                             device: MTLDevice? = nil,
                             contactStorage: SteelContactStorage = .compatible) throws {
         try self.init(model: model, options: options, capacity: capacity, device: device,
-                      solveMode: configuration.solveMode, contactStorage: contactStorage,
+                      contactStorage: contactStorage,
                       articulatedContactResponse: configuration.articulatedContactResponse)
     }
 
     public init(model: SteelModel, options: SteelOptions = SteelOptions(),
                 capacity: SteelCapacity = SteelCapacity(),
                 device: MTLDevice? = nil,
-                solveMode: SteelGPUSolveMode = .serial,
                 contactStorage: SteelContactStorage = .compatible,
                 articulatedContactResponse: SteelArticulatedContactResponse = .immediate) throws {
         let model = model.integrated(by: options.integrator)
         if articulatedContactResponse == .propagation,
            let reason = model.propagationUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
-        }
-        if solveMode == .colored, articulatedContactResponse == .immediate,
-           options.frictionModel == .newtonFixedNormal {
-            throw SteelConfigurationError.unsupported(
-                "SteelFrictionModel.newtonFixedNormal is not implemented for the legacy colored immediate schedule, which Newton does not offer; use .serial or colored with propagation")
         }
         self.articulatedContactResponse = articulatedContactResponse
         if let count = model.articulationDofCount.first(where: {
@@ -463,46 +362,24 @@ public final class SteelMetalSolver {
         let packedDofs = model.dofCount / max(model.worldCount, 1)
         let widest = Int(model.articulationDofCount.max() ?? 0)
         // Independent narrow worlds can fill SIMD lanes with useful work.
-        // Bound private velocity storage; wider articulations benefit from
-        // the existing cooperative DOF reductions (measured on Panda and H1).
+        // Bound private velocity storage; wider articulations keep one SIMD
+        // group per world (measured on Panda and H1).
         let packWorlds = model.worldCount >= 32 && packedDofs <= 32 && widest <= 16
         serialWorldDofs = packWorlds ? packedDofs : 0
         rowBlockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
         let rowStride = 2 * rowBlockDofs
         self.model = model
         hasCentroidalTranslation = model.centroidalTranslationFlows.contains(true)
-        closureSchedule = SteelClosureSchedule(model)
         hasJointPositionLimits = (0..<model.jointCount).contains { j in
             let type = model.jointType[j]
             let d = Int(model.jointQdStart[j])
             return (type == SteelJointType.revolute.rawValue || type == SteelJointType.prismatic.rawValue)
                 && (model.limitLower[d].isFinite || model.limitUpper[d].isFinite)
         }
-        hasJointSolverRows = hasJointPositionLimits || (0..<model.jointCount).contains { j in
-            let type = model.jointType[j]
-            guard type == SteelJointType.revolute.rawValue
-                || type == SteelJointType.prismatic.rawValue else { return false }
-            let d = Int(model.jointQdStart[j])
-            let velocityLimit = model.velocityLimit[d]
-            let effort = model.effortLimit[d]
-            return (velocityLimit.isFinite && velocityLimit > 0)
-                || (effort.isFinite && effort > 0
-                    && (model.targetKe[d] > 0 || model.targetKd[d] > 0))
-        }
         self.contactStorage = contactStorage
         self.options = options
-        self.solveMode = solveMode
         self.capacity = capacity
         bodyHasResponseDof = model.bodyHasResponseDof
-        coloredFreeRigidOnly = model.closureBodyA.isEmpty
-            && (0..<model.articulationCount).allSatisfy { art in
-                // A fully anchored welded assembly has no response to
-                // propagate, so it cannot couple independent moving bodies.
-                model.articulationDofCount[art] == 0
-                    || model.articulationRootIsFree[art] != 0
-                    && model.articulationJointStart[art + 1]
-                        - model.articulationJointStart[art] == 1
-            }
         gravity = model.gravity
         externalPairCapacity = model.contactBodyOfShape.isEmpty
             ? 0 : capacity.maxContactPairsPerWorld * model.worldCount
@@ -518,9 +395,7 @@ public final class SteelMetalSolver {
                 / MemoryLayout<Float>.stride,
             0)
         let worldDofs = model.dofCount / max(model.worldCount, 1)
-        let colored = solveMode == .colored && model.bodyCount > model.worldCount
-        guard colored || articulatedContactResponse == .propagation
-                || worldDofs <= worldDofLimit else {
+        guard articulatedContactResponse == .propagation || worldDofs <= worldDofLimit else {
             throw SteelMetalModelError.worldDofs(
                 count: worldDofs, limit: worldDofLimit)
         }
@@ -534,34 +409,18 @@ public final class SteelMetalSolver {
         let dynamicsWorldDofs = serialWorldDofs
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         let dynamicsCentroidal = hasCentroidalTranslation
-        func dynamicsLibrary(cooperative: Bool) throws -> MTLLibrary {
-            try Self.makeLibrary(
-                device: dev, maxRows: capacity.maxRowsPerWorld,
-                blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
-                hasBreakableClosures: hasBreakableClosures,
-                hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
-                hasClosureRotors: hasClosureRotors,
-                hasKinematicRotation: !model.kinematicRotations.isEmpty,
-                hasFreeRotationFlow: model.freeRotationFlows.contains(true),
-                hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true), hasContactTree: useContactTrees, cooperativeDynamics: cooperative,
-                hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
-                hasPropagation: articulatedContactResponse == .propagation)
-        }
-        let library = try dynamicsLibrary(cooperative: false)
-        // Parallel columns repay synchronization for wide articulated latency
-        // workloads. Keep serial training and narrow rigid worlds unchanged.
-        let cooperativeScratchBytes = (rowBlockDofs * rowBlockDofs + 4 * rowBlockDofs) * 4
-        if rowBlockDofs > 16 && cooperativeScratchBytes <= dev.maxThreadgroupMemoryLength {
-            let cooperativeLibrary = try dynamicsLibrary(cooperative: true)
-            let candidate = try dev.makeLabeledPipeline(
-                cooperativeLibrary.makeFunction(name: "steel_dynamics")!, variant: "cooperative")
-            // Shader validation can add scratch beyond the declared arrays.
-            // Use the actual pipeline footprint; retain the scalar fallback.
-            cooperativeDynamics = candidate.staticThreadgroupMemoryLength
-                <= dev.maxThreadgroupMemoryLength ? candidate : nil
-        } else {
-            cooperativeDynamics = nil
-        }
+        let library = try Self.makeLibrary(
+            device: dev, maxRows: capacity.maxRowsPerWorld,
+            blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
+            hasBreakableClosures: hasBreakableClosures,
+            hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
+            hasClosureRotors: hasClosureRotors,
+            hasKinematicRotation: !model.kinematicRotations.isEmpty,
+            hasFreeRotationFlow: model.freeRotationFlows.contains(true),
+            hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
+            hasContactTree: useContactTrees,
+            hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
+            hasPropagation: articulatedContactResponse == .propagation)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -573,17 +432,7 @@ public final class SteelMetalSolver {
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
         externalContacts = try pipeline("steel_external_contacts")
-        func rowPipeline(_ parallel: Bool) throws -> MTLComputePipelineState {
-            let constants = MTLFunctionConstantValues()
-            var value = parallel
-            constants.setConstantValue(&value, type: .bool, index: 2)
-            return try dev.makeLabeledPipeline(
-                library.makeFunction(name: "steel_build_rows", constantValues: constants), variant: parallel ? "parallel" : nil)
-        }
-        buildRows = try rowPipeline(false)
-        let hasParallelClosureWork = model.closureBodyA.count > model.worldCount
-        reserveClosureRows = hasParallelClosureWork ? try rowPipeline(true) : nil
-        fillClosureRows = hasParallelClosureWork ? try pipeline("steel_build_closure_rows") : nil
+        buildRows = try pipeline("steel_build_rows")
         pairCountK = try pipeline("steel_pair_count")
         pairScanK = try pipeline("steel_pair_scan")
         pairFillK = try pipeline("steel_pair_fill")
@@ -591,46 +440,12 @@ public final class SteelMetalSolver {
         frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
         response = try pipeline("steel_response")
         prepareClosures = try pipeline("steel_prepare_closures")
-        colorBodyUnits = try pipeline("steel_color_body_units")
-        colorRoots = try pipeline("steel_color_roots")
-        colorSurvivors = try pipeline("steel_color_survivors")
-        colorGreedy = try pipeline("steel_color_greedy")
-        orderOverflow = try pipeline("steel_order_overflow")
-        colorPrefix = try pipeline("steel_color_prefix")
-        colorBodyScatter = try pipeline("steel_color_body_scatter")
-        precoloredMeta = try pipeline("steel_precolored_meta")
-        precoloredCount = try pipeline("steel_precolored_count")
-        precoloredScatter = try pipeline("steel_precolored_scatter")
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
-        func contactPipeline(batched: Bool) throws -> MTLComputePipelineState {
-            let constants = MTLFunctionConstantValues()
-            var value = batched
-            constants.setConstantValue(&value, type: .bool, index: 3)
-            return try dev.makeLabeledPipeline(
-                library.makeFunction(name: "steel_gs_solve_contact_units", constantValues: constants), variant: batched ? "tail" : nil)
-        }
-        gsSolveContactUnits = try contactPipeline(batched: false)
-        gsSolveContactTail = try contactPipeline(batched: true)
-        func pairPipeline(batched: Bool) throws -> MTLComputePipelineState {
-            let constants = MTLFunctionConstantValues()
-            var value = batched
-            constants.setConstantValue(&value, type: .bool, index: 3)
-            return try dev.makeLabeledPipeline(
-                library.makeFunction(name: "steel_gs_solve_contact_pairs", constantValues: constants), variant: batched ? "tail" : nil)
-        }
-        gsSolveContactPairs = try pairPipeline(batched: false)
-        gsSolveContactPairsTail = try pairPipeline(batched: true)
-        gsSolveContactOverflow = try pipeline("steel_gs_solve_contact_overflow")
-        gsSolveGeneralized = try pipeline("steel_gs_solve_generalized")
-        gsSolveClosures = try pipeline("steel_gs_solve_closures")
         copyDofs = try pipeline("steel_copy_dofs")
         integrate = try pipeline("steel_integrate")
         warmSeed = try pipeline("steel_warm_seed")
-        warmApplyGeneralizedPrefix = try pipeline(
-            "steel_warm_apply_generalized_prefix")
-        warmApplyGeneralizedRows = try pipeline(
-            "steel_warm_apply_generalized_rows")
+        warmApplyGeneralized = try pipeline("steel_warm_apply_generalized")
         warmClearActiveHistory = try pipeline(
             "steel_warm_clear_active_history")
         warmStoreK = try pipeline("steel_warm_store")
@@ -885,7 +700,6 @@ public final class SteelMetalSolver {
             ? makeZeros(count: model.bodyCount * 2, stride: 16) : nil
         bRunDiagnostics = makeZeros(count: model.worldCount * 4, stride: 4)
         bArtAsleep = makeZeros(count: max(model.articulationCount, 1), stride: 1)
-        bSweepResidual = makeZeros(count: model.worldCount * 2 + 2, stride: 4)
         let pairWorkCapacity = max(warmPairCapacity, 1)
         bPairRowCount = makeZeros(count: pairWorkCapacity, stride: 4)
         bPairRowOffset = makeZeros(count: pairWorkCapacity, stride: 4)
@@ -910,11 +724,8 @@ public final class SteelMetalSolver {
         bRowJ = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowY = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowBlockMeta = makeZeros(count: rowsTotal * 8, stride: 4)
-        // These large buffers serve only the colored schedule. Allocate on
-        // first use so changing solveMode remains supported without paying
-        // the storage/bandwidth cost in serial workloads.
-        let coloredPlaceholder = makeZeros(count: 1, stride: 4)
-        bBodyRowJ = coloredPlaceholder
+        // Allocated below for the propagation response only.
+        bRowBodies = makeZeros(count: 1, stride: 8)
         bWarmStore = makeZeros(count: pairWorkCapacity
                                    * SteelWarmLayout.rowsPerPair
                                    + model.closureBodyA.count * 6,
@@ -933,11 +744,6 @@ public final class SteelMetalSolver {
         bRowDiag = makeZeros(count: rowsTotal, stride: 4)
         bClosureRowStart = makeZeros(count: model.closureBodyA.count, stride: 8)
         bClosureFactors = makeZeros(count: model.closureBodyA.count * 36, stride: 4)
-        if !model.closureBodyA.isEmpty {
-            bModel["closureWaveOrder"] = makeBuf(closureSchedule.order)
-            bModel["closureWaveStart"] = makeBuf(closureSchedule.waveStart)
-            bModel["closureWorldWaveStart"] = makeBuf(closureSchedule.worldWaveStart)
-        }
         bRowRhs = makeZeros(count: rowsTotal, stride: 4)
         bRowRhsU = makeZeros(count: rowsTotal, stride: 4)
         // Base plane: flags and existing block cross terms. Second plane:
@@ -947,21 +753,6 @@ public final class SteelMetalSolver {
         bRowLambda = makeZeros(count: rowsTotal, stride: 4)
         bRowType = makeZeros(count: rowsTotal, stride: 4)
         bRowParent = makeZeros(count: rowsTotal, stride: 4)
-        bRowColor = makeZeros(count: rowsTotal, stride: 4)
-        bColorMeta = makeZeros(count: model.worldCount * 5, stride: 4)
-        bColorCounts = makeZeros(count: Self.colorBucketCount, stride: 4)
-        bColorOffsets = makeZeros(count: Self.colorOffsetStride, stride: 4)
-        bColorCursors = makeZeros(count: Self.colorBucketCount, stride: 4)
-        bColorRoots = makeZeros(count: rowsTotal, stride: 4)
-        // Packed (world,row) for every unit, globally bucketed by color.
-        bColorUnits = coloredPlaceholder
-        // MTLDispatchThreadgroupsIndirectArguments is three UInt32 values.
-        bColorDispatchArgs = makeZeros(
-            count: Self.colorBucketCount, stride: 12)
-        // One mask holds the bounded parallel wave set. Higher-degree units
-        // enter the explicit serial overflow bucket.
-        bArtColorMask = makeZeros(
-            count: model.articulationCount, stride: 8)
         // Per-world slices: emitted rows, demanded rows, impacts, contact correction.
         bRowCount = makeZeros(count: model.worldCount * 4, stride: 4)
         bStaged = makeZeros(count: pairWorkCapacity,
@@ -970,8 +761,6 @@ public final class SteelMetalSolver {
             let motion = model.contactBodyOfShape.indices.map { model.surfaceRotation(shape: $0) }
             bKinematicShapeMotion = makeBuf(motion)
         }
-        bIdentityColor = makeBuf([Int32](repeating: -1,
-            count: max(warmPairCapacity, 1) * SteelWarmLayout.rowsPerPair / SteelWarmLayout.rowsPerContact))
         bExternalRecords = makeZeros(
             count: max(externalPairCapacity, 1) * Self.slotsPerPair,
             stride: MemoryLayout<RigidContactRecord>.stride)
@@ -1004,15 +793,12 @@ public final class SteelMetalSolver {
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
         if linkedEligibility.contains(true) { linkedFlow = try SteelLinkedFlow(self) }
         if articulatedContactResponse == .propagation {
-            // Body ids of every contact row, as the colored schedule records them.
-            let rows = model.worldCount * capacity.maxRowsPerWorld
-            guard let jacobians = dev.makeBuffer(length: max(rows * rowStride * 4, 16),
-                                                 options: .storageModeShared) else {
-                throw SteelMetalRunError.scratchAllocationFailed(
-                    name: "body row Jacobians", bytes: rows * rowStride * 4)
+            let bytes = model.worldCount * capacity.maxRowsPerWorld * 8
+            guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "contact row bodies", bytes: bytes)
             }
-            memset(jacobians.contents(), 0, jacobians.length)
-            bBodyRowJ = jacobians
+            memset(rowBodies.contents(), 0, rowBodies.length)
+            bRowBodies = rowBodies
             propagation = try SteelMetalPropagation(
                 library: library, device: dev, model: model, maxRows: maxRows,
                 rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: Int(acc))
@@ -1033,16 +819,13 @@ public final class SteelMetalSolver {
                             hasCentroidalTranslation: Bool = false,
                             hasLinkedFlow: Bool = false,
                             hasContactTree: Bool = false,
-                            cooperativeDynamics: Bool = false,
                             hasPassiveMaterial: Bool = false,
                             hasPropagation: Bool = false) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
         // and must never be concatenated into the release library.
-        let source = "#define STEEL_COOPERATIVE_DYNAMICS \(cooperativeDynamics ? 1 : 0)\n"
-            + "#define STEEL_HAS_PASSIVE_MATERIAL \(hasPassiveMaterial ? 1 : 0)\n"
+        let source = "#define STEEL_HAS_PASSIVE_MATERIAL \(hasPassiveMaterial ? 1 : 0)\n"
             + "#define STEEL_MAX_ROWS \(maxRows)\n"
-            + "#define STEEL_MAX_COLORS \(maxColoredWaves)\n"
             + "#define STEEL_BLOCK_DOFS \(blockDofs)\n"
             + "#define STEEL_SERIAL_WORLD_DOFS \(serialWorldDofs)\n"
             + "#define STEEL_HAS_BREAKABLE_CLOSURES "
@@ -1116,7 +899,6 @@ public final class SteelMetalSolver {
         p.contactSharedAnchor = options.contactSharedAnchor ? 1 : 0
         p.contactFrictionSharedAnchor = options.contactFrictionSharedAnchor ? 1 : 0
         p.contactRegularization = options.sanitizedContactRegularization
-        p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin
         p.contactSpecScale = options.contactSpeculativeScale
         p.iterations = UInt32(budget.positionIterations)
@@ -1129,7 +911,6 @@ public final class SteelMetalSolver {
         p.closureCompliance = options.closureCompliance
         p.groundFriction = model.groundFriction
         p.groundRestitution = model.groundRestitution
-        p.colored = usesColoredSchedule ? 1 : 0
         return p
     }
 
@@ -1282,94 +1063,6 @@ public final class SteelMetalSolver {
             clearPatchHistory(pair: pair)
         }
         return assignment.slots
-    }
-
-    /// Pack a deterministic contact-unit color above the persistent feature
-    /// slot. Production streams already require this compact body metadata on
-    /// the host, so this adds no graph copy or contact-point readback.
-    private func packContactColors(
-        pairA: [Int32], pairB: [Int32], counts: [Int],
-        slots: inout [Int32]
-    ) -> Int {
-        let started = collectContactPreparationTimings ? Date.timeIntervalSinceReferenceDate : 0
-        defer {
-            if collectContactPreparationTimings {
-                externalColoringSeconds = Date.timeIntervalSinceReferenceDate - started
-            }
-        }
-        var articulationMasks = [UInt64](repeating: 0, count: model.articulationCount)
-        // With concurrency above one, a wave may hold up to `capacity` pairs
-        // per articulation; the final per-wave load becomes each pair's
-        // mass-splitting factor, packed above the color for the row builder.
-        // Only pair units accumulate shared velocities; wider blocks and patch
-        // rows solve on the generic unit, which owns its endpoints outright.
-        let capacity = usesPairUnits && !options.patchWrenchContacts && options.frictionEnabled
-            ? max(1, min(16, options.concurrentContactsPerBody)) : 1
-        var articulationLoad = capacity > 1
-            ? [UInt8](repeating: 0, count: model.articulationCount * Self.maxColoredWaves) : []
-        var pairColor = [Int](repeating: Self.maxColoredWaves, count: pairA.count)
-        var pairArts = [(Int, Int)](repeating: (-1, -1), count: pairA.count)
-        var waveCount = 0
-        var waveUnits = [Int](repeating: 0, count: Self.maxColoredWaves)
-        for pair in pairA.indices where counts[pair] > 0 {
-            var color = Self.maxColoredWaves
-            let a = pairA[pair] >= 0
-                ? Int(model.jointArticulation[Int(pairA[pair])]) : -1
-            let b = pairB[pair] >= 0
-                ? Int(model.jointArticulation[Int(pairB[pair])]) : -1
-            pairArts[pair] = (a, b)
-            var used: UInt64 = 0
-            if a >= 0 { used |= articulationMasks[a] }
-            if b >= 0 { used |= articulationMasks[b] }
-            // Graph colors serialize shared articulation responses,
-            // not the entire transitive contact order. Reuse a free
-            // color so a long low-degree graph cannot flood the tail.
-            let available = ~used
-            if available != 0 {
-                color = available.trailingZeroBitCount
-                waveCount = max(waveCount, color + 1)
-                waveUnits[color] += 1
-                if capacity > 1 {
-                    for art in [a, b] where art >= 0 {
-                        let load = art * Self.maxColoredWaves + color
-                        articulationLoad[load] += 1
-                        if articulationLoad[load] >= capacity {
-                            articulationMasks[art] |= UInt64(1) << UInt64(color)
-                        }
-                    }
-                } else {
-                    let bit = UInt64(1) << UInt64(color)
-                    if a >= 0 { articulationMasks[a] |= bit }
-                    if b >= 0 { articulationMasks[b] |= bit }
-                }
-            }
-            pairColor[pair] = color
-        }
-        for pair in pairA.indices {
-            let color = pairColor[pair]
-            var split = 0
-            if capacity > 1 && color < Self.maxColoredWaves {
-                let (a, b) = pairArts[pair]
-                let loadA = a >= 0 ? Int(articulationLoad[a * Self.maxColoredWaves + color]) : 1
-                let loadB = b >= 0 ? Int(articulationLoad[b * Self.maxColoredWaves + color]) : 1
-                split = ((loadA - 1) & 0xF) | (((loadB - 1) & 0xF) << 4)
-            }
-            for contact in 0..<counts[pair] {
-                let index = pair * Self.slotsPerPair + contact
-                // All witnesses of a pair share response owners. Color the
-                // pair once, independently of the contact law or regularization.
-                slots[index] = (slots[index] & 0xff) | Int32(color << 8) | Int32(split << 16) | (1 << 24)
-            }
-        }
-        // Batch only the suffix that already fits one existing workgroup
-        // (eight SIMD groups, one unit each) per color. Large waves keep
-        // their device-wide parallelism.
-        let groups = 8
-        externalColoredTailStart = waveCount
-        while externalColoredTailStart > 0 && waveUnits[externalColoredTailStart - 1] <= groups {
-            externalColoredTailStart -= 1
-        }
-        return waveCount
     }
 
     private func beginPairReservations() {
@@ -1617,11 +1310,6 @@ public final class SteelMetalSolver {
         retireInactivePairIdentities()
         externalActiveIdentities = identities
         let activeCounts = runs.map(\.count)
-        externalColoredWaveCount = usesColoredSchedule
-            ? packContactColors(
-                pairA: pairA, pairB: pairB, counts: activeCounts,
-                slots: &slotMap)
-            : 0
         updateSleep(
             pairArticulations: pairA.indices.map { pair in
                 (pairA[pair] >= 0 ? Int(model.jointArticulation[Int(pairA[pair])]) : -1,
@@ -1776,7 +1464,7 @@ public final class SteelMetalSolver {
                 continue
             }
             // Nothing on this pair can move: drop it before it costs an
-            // upload, rows, a color and a solve.
+            // upload, rows and a solve.
             if pairIsDormant(bodyA, bodyB) { continue }
             pairsPerWorld[world] += 1
             guard pairsPerWorld[world] <= capacity.maxContactPairsPerWorld else {
@@ -1834,11 +1522,6 @@ public final class SteelMetalSolver {
         retireInactivePairIdentities()
         externalActiveIdentities = identities
         let activeCounts = runs.map(\.count)
-        externalColoredWaveCount = usesColoredSchedule
-            ? packContactColors(
-                pairA: pairA, pairB: pairB, counts: activeCounts,
-                slots: &slotMap)
-            : 0
         updateSleep(
             pairArticulations: pairA.indices.map { pair in
                 (pairA[pair] >= 0 ? Int(model.jointArticulation[Int(pairA[pair])]) : -1,
@@ -1876,59 +1559,17 @@ public final class SteelMetalSolver {
         }
     }
 
-    /// A one-body world has no independent contact work. Contacts in a
-    /// multi-body world may run together only on disjoint articulations;
-    /// separate links still share the same generalized impulse response.
-    private var usesColoredSchedule: Bool {
-        solveMode == .colored
-            && articulatedContactResponse == .immediate
-            && model.bodyCount > model.worldCount
-    }
-
-    /// Only the serial schedule keeps a whole world's velocities on chip.
-    /// Colored contact/closure solving uses device buffers and bounded
-    /// per-articulation scratch, so this is not a Metal model-size limit.
-    public var supportsSerialSolve: Bool {
-        let velocityBytes = ((model.maxWorldDofs * 4 + 15) / 16) * 16
-        return velocityBytes + 48 * MemoryLayout<Float>.stride
-            <= device.maxThreadgroupMemoryLength
-    }
-
+    /// The immediate response keeps a whole world's velocities on chip; the
+    /// propagation sweep keeps them in device memory, so the threadgroup
+    /// budget does not apply to it.
     func validateSolveSchedule() throws {
-        if articulatedContactResponse == .propagation {
-            // The propagation sweep keeps velocities in device memory, so the
-            // serial threadgroup budget does not apply.
-            guard options.sweepResidualTolerance == 0 else {
-                throw SteelConfigurationError.unsupported(
-                    "sweepResidualTolerance is not supported with articulated contact response 'propagation'")
-            }
-            return
-        }
-        guard usesColoredSchedule || supportsSerialSolve else {
+        guard articulatedContactResponse == .immediate else { return }
+        let velocityBytes = ((model.maxWorldDofs * 4 + 15) / 16) * 16
+        guard velocityBytes + 48 * MemoryLayout<Float>.stride <= device.maxThreadgroupMemoryLength else {
             throw SteelMetalModelError.worldDofs(
                 count: model.maxWorldDofs,
                 limit: (device.maxThreadgroupMemoryLength - 48 * 4) / 4)
         }
-    }
-
-    func prepareColoredScratch() throws {
-        guard usesColoredSchedule, !coloredScratchAllocated else { return }
-        let rows = model.worldCount * capacity.maxRowsPerWorld
-        func allocate(_ name: String, _ floats: Int) throws -> MTLBuffer {
-            let bytes = floats * MemoryLayout<Float>.stride
-            guard bytes <= device.maxBufferLength,
-                  let buffer = device.makeBuffer(length: bytes, options: .storageModeShared)
-            else { throw SteelMetalRunError.scratchAllocationFailed(name: name, bytes: bytes) }
-            buffer.label = "Steel \(name)"
-            memset(buffer.contents(), 0, bytes)
-            return buffer
-        }
-        let jacobians = try allocate("body row Jacobians", rows * rowStride)
-        let units = try allocate("color units", rows * 2)
-        // Publish only after every allocation succeeds; a retry sees the
-        // same unmodified state and can allocate again.
-        bBodyRowJ = jacobians; bColorUnits = units
-        coloredScratchAllocated = true
     }
 
     /// Encode + run `steps` physics steps in ONE command buffer (throughput:
@@ -1991,7 +1632,6 @@ public final class SteelMetalSolver {
         }
         let timing = collectContactPreparationTimings
         let encodeStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
-        try prepareColoredScratch()
         memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
         memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
         if steps > 0 {
@@ -2133,7 +1773,6 @@ public final class SteelMetalSolver {
         guard model.kinematicRotations.isEmpty || externalPairCount != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
-        try prepareColoredScratch()
         memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
         memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
         prepareContactSourceTransition(
@@ -2243,9 +1882,6 @@ public final class SteelMetalSolver {
         }
         let activePairCount = externalPairCount ?? pairCount
         let useExternalContacts = externalPairCount != nil
-        // A host-prepared stream arrives precolored with a known wave count;
-        // device-prepared contacts color on the GPU and dispatch every wave.
-        let hostColored = useExternalContacts && devicePairCount == nil
         var p = params(dt: dt, velocityPass: false,
                        pairCount: activePairCount)
         var pVel = params(dt: dt, velocityPass: true,
@@ -2326,14 +1962,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
-        if usesColoredSchedule, let cooperativeDynamics {
-            enc.setComputePipelineState(cooperativeDynamics)
-            enc.dispatchThreadgroups(
-                MTLSize(width: model.articulationCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        } else {
-            dispatch(enc, dynamics, threads: model.articulationCount)
-        }
+        dispatch(enc, dynamics, threads: model.articulationCount)
         try splitStage("Steel contacts")
 
         // K2 contacts: either the compatibility primitive narrow phase or
@@ -2443,12 +2072,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowCount, offset: 0, index: 28)
         enc.setBuffer(M("artDofStart"), offset: 0, index: 29)
         enc.setBuffer(M("artDofCount"), offset: 0, index: 30)
-        if usesColoredSchedule, let reserveClosureRows, let fillClosureRows {
-            dispatch(enc, reserveClosureRows, threads: model.worldCount)
-            dispatch(enc, fillClosureRows, threads: model.closureBodyA.count)
-        } else {
-            dispatch(enc, buildRows, threads: model.worldCount)
-        }
+        dispatch(enc, buildRows, threads: model.worldCount)
 
         // K3b/c/d — contact rows: parallel demand count, serial per-world
         // scan (+ velocity-limit tail, preserving CPU row order), parallel
@@ -2504,9 +2128,9 @@ public final class SteelMetalSolver {
             for (index, buffer) in [bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
                                     M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
                                     M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS,
-                                    bBodyComWorld, bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
+                                    bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
                                     bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
-                                    pairContactSlot, bBodyQ, bBodyRowJ, M("bodyRadius"),
+                                    pairContactSlot, bBodyQ, bRowBodies, M("bodyRadius"),
                                     bFrictionPatches, M("bodyAngularFriction"),
                                     M("staticAngularFriction")].enumerated() {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
@@ -2526,7 +2150,6 @@ public final class SteelMetalSolver {
             enc.setBuffer(M("artDofCount"), offset: 0, index: 10)
             enc.setBuffer(bArtOrigin, offset: 0, index: 11)
             enc.setBuffer(bJointS, offset: 0, index: 12)
-            enc.setBuffer(bBodyComWorld, offset: 0, index: 13)
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 14)
             enc.setBuffer(bRowJ, offset: 0, index: 15)
             enc.setBuffer(bRowPhi, offset: 0, index: 16)
@@ -2543,13 +2166,12 @@ public final class SteelMetalSolver {
             enc.setBuffer(bBodyQ, offset: 0, index: 27)
             enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 28)
             enc.setBuffer(bWarmStore, offset: 0, index: 29)
-            enc.setBuffer(bBodyRowJ, offset: 0, index: 30)
+            enc.setBuffer(bRowBodies, offset: 0, index: 30)
             dispatchPairs(pairFillK)
         }
         try splitStage("Steel response")
 
         // K4 response + rhs.
-        let colored = usesColoredSchedule
         bindPositionParameters()
         enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
         enc.setBuffer(M("dofArticulation"), offset: 0, index: 2)
@@ -2585,131 +2207,6 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
         propagation?.encodePrepare(self, enc, bind: bindPositionParameters)
-        if colored {
-            enc.setComputePipelineState(fillZero)
-            enc.setBuffer(bColorCounts, offset: 0, index: 0)
-            var colorCount = UInt32(Self.colorBucketCount)
-            enc.setBytes(&colorCount, length: 4, index: 1)
-            dispatch(enc, fillZero, threads: Self.colorBucketCount)
-
-            if hostColored {
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowParent, offset: 0, index: 3)
-                enc.setBuffer(bColorMeta, offset: 0, index: 4)
-                dispatch(enc, precoloredMeta, threads: model.worldCount)
-
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 3)
-                enc.setBuffer(bColorCounts, offset: 0, index: 4)
-                enc.setBuffer(bColorMeta, offset: 0, index: 5)
-                enc.setBuffer(bRowColor, offset: 0, index: 6)
-                dispatch(enc, precoloredCount,
-                         threads: model.worldCount * maxRows)
-            } else if model.articulationCount / max(model.worldCount, 1) > 1024 {
-                // Threadgroup masks cover 1024 articulations per world; wider
-                // worlds keep the device-mask walk.
-                enc.setComputePipelineState(colorBodyUnits)
-                bindPositionParameters()
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowParent, offset: 0, index: 3)
-                enc.setBuffer(bBodyRowJ, offset: 0, index: 4)
-                enc.setBuffer(bRowColor, offset: 0, index: 5)
-                enc.setBuffer(bColorMeta, offset: 0, index: 6)
-                enc.setBuffer(bArtColorMask, offset: 0, index: 7)
-                enc.setBuffer(bColorCounts, offset: 0, index: 8)
-                enc.setBuffer(bColorRoots, offset: 0, index: 9)
-                enc.setBuffer(M("bodyJoint"), offset: 0, index: 10)
-                enc.setBuffer(M("jointArticulation"), offset: 0, index: 11)
-                var serialColorAssignment: UInt32 = 1
-                enc.setBytes(&serialColorAssignment, length: 4, index: 12)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 13)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: model.worldCount, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-            } else {
-                // Device coloring: stable root compaction, then the same
-                // producer-order greedy palette as the host adapter, walked by
-                // one SIMD group per world with masks in threadgroup memory.
-                enc.setComputePipelineState(colorRoots)
-                bindPositionParameters()
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowParent, offset: 0, index: 3)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 4)
-                enc.setBuffer(bRowColor, offset: 0, index: 5)
-                enc.setBuffer(bColorMeta, offset: 0, index: 6)
-                enc.setBuffer(bArtColorMask, offset: 0, index: 7)
-                enc.setBuffer(bColorRoots, offset: 0, index: 8)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: model.worldCount, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
-                enc.setBuffer(bColorMeta, offset: 0, index: 1)
-                enc.setBuffer(bColorRoots, offset: 0, index: 2)
-                enc.setBuffer(bBodyRowJ, offset: 0, index: 3)
-                enc.setBuffer(M("bodyJoint"), offset: 0, index: 4)
-                enc.setBuffer(M("jointArticulation"), offset: 0, index: 5)
-                enc.setBuffer(bArtColorMask, offset: 0, index: 6)
-                enc.setBuffer(bRowColor, offset: 0, index: 7)
-                enc.setBuffer(bColorCounts, offset: 0, index: 8)
-                enc.setBuffer(bColorMeta, offset: 0, index: 9)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 10)
-                enc.setBuffer(bIdentityColor, offset: 0, index: 11)
-                // Survivors keep their colors between full recolors.
-                if stepCounter % Self.deviceRecolorInterval != 0 {
-                    dispatch(enc, colorSurvivors, threads: model.worldCount * maxRows)
-                }
-                enc.setComputePipelineState(colorGreedy)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: model.worldCount, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-            }
-
-            enc.setComputePipelineState(colorPrefix)
-            enc.setBuffer(bColorCounts, offset: 0, index: 0)
-            enc.setBuffer(bColorOffsets, offset: 0, index: 1)
-            enc.setBuffer(bColorCursors, offset: 0, index: 2)
-            enc.setBuffer(bColorDispatchArgs, offset: 0, index: 3)
-            // Independent rigid units retain one SIMD group per threadgroup;
-            // linked articulation blocks retain their eight-group packing.
-            var unitsPerGroup: UInt32 = coloredFreeRigidOnly ? 1 : 8
-            enc.setBytes(&unitsPerGroup, length: 4, index: 4)
-            dispatch(enc, colorPrefix, threads: 32, threadgroup: 32)
-
-            if hostColored {
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 3)
-                enc.setBuffer(bColorCursors, offset: 0, index: 4)
-                enc.setBuffer(bColorUnits, offset: 0, index: 5)
-                dispatch(enc, precoloredScatter,
-                         threads: model.worldCount * maxRows)
-            } else {
-                enc.setComputePipelineState(colorBodyScatter)
-                bindPositionParameters()
-                enc.setBuffer(bRowColor, offset: 0, index: 4)
-                enc.setBuffer(bColorCursors, offset: 0, index: 5)
-                enc.setBuffer(bColorUnits, offset: 0, index: 6)
-                enc.setBuffer(bColorMeta, offset: 0, index: 7)
-                enc.setBuffer(bColorRoots, offset: 0, index: 8)
-                dispatch(enc, colorBodyScatter,
-                         threads: model.worldCount * maxRows)
-            }
-            if !hostColored || externalColoredWaveCount == Self.maxColoredWaves {
-                enc.setComputePipelineState(orderOverflow)
-                bindPositionParameters()
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(bRowType, offset: 0, index: 2)
-                enc.setBuffer(bRowColor, offset: 0, index: 3)
-                enc.setBuffer(bColorOffsets, offset: 0, index: 4)
-                enc.setBuffer(bColorUnits, offset: 0, index: 5)
-                enc.dispatchThreadgroups(indirectBuffer: bColorDispatchArgs,
-                    indirectBufferOffset: Self.maxColoredWaves * 12,
-                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-            }
-        }
         try splitStage("Steel warm start")
 
         // K6 GS position solve (init from v̂)
@@ -2720,54 +2217,6 @@ public final class SteelMetalSolver {
             var n = UInt32(model.dofCount)
             enc.setBytes(&n, length: 4, index: 2)
             dispatch(enc, copyDofs, threads: model.dofCount)
-        }
-        func dispatchColoredWaves(
-            _ wavePipeline: MTLComputePipelineState,
-            colorBufferIndex: Int,
-            overflow overflowPipeline: MTLComputePipelineState
-        ) {
-            enc.setComputePipelineState(wavePipeline)
-            let waveCount = hostColored
-                ? externalColoredWaveCount : Self.maxColoredWaves
-            // Device-colored small batches run the whole sweep in one
-            // threadgroup: one launch instead of one (mostly empty) indirect
-            // launch per color slot. Units of a color are independent, so
-            // each unit computes exactly what its own launch would.
-            let fusedSweep = !hostColored && model.worldCount <= Self.fusedColoredSweepMaxWorlds
-                && SteelScheduleOverrides.fusedColoredSweeps
-            let tailStart = fusedSweep ? 0
-                : hostColored && waveCount - externalColoredTailStart >= 2
-                ? externalColoredTailStart : waveCount
-            for color in 0..<tailStart {
-                var value = UInt32(color)
-                enc.setBytes(&value, length: 4, index: colorBufferIndex)
-                enc.dispatchThreadgroups(
-                    indirectBuffer: bColorDispatchArgs,
-                    indirectBufferOffset: color * 12,
-                    threadsPerThreadgroup: MTLSize(
-                        width: coloredFreeRigidOnly ? 32 : 256, height: 1, depth: 1))
-            }
-            if tailStart < waveCount {
-                var range = SIMD2<UInt32>(UInt32(tailStart), UInt32(waveCount))
-                enc.setBytes(&range, length: MemoryLayout.size(ofValue: range), index: colorBufferIndex)
-                let tail = usesPairUnits ? gsSolveContactPairsTail : gsSolveContactTail
-                enc.setComputePipelineState(tail)
-                let width = fusedSweep
-                    ? min(Self.fusedColoredSweepThreads, tail.maxTotalThreadsPerThreadgroup) / 32 * 32
-                    : 256
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
-            }
-            // An external graph using fewer than all colors cannot overflow.
-            // Avoid encoding a zero-work dispatch on every sweep in that case.
-            if !hostColored || waveCount == Self.maxColoredWaves {
-                enc.setComputePipelineState(overflowPipeline)
-                enc.dispatchThreadgroups(
-                    indirectBuffer: bColorDispatchArgs,
-                    indirectBufferOffset: Self.maxColoredWaves * 12,
-                    threadsPerThreadgroup: MTLSize(
-                        width: 32, height: 1, depth: 1))
-            }
         }
         func encodeContactTrees(_ pp: inout Params, rhs: MTLBuffer) {
             guard let contactTrees, pp.contactRegularization==0, pp.frictionEnabled != 0,
@@ -2783,126 +2232,32 @@ public final class SteelMetalSolver {
             enc.dispatchThreadgroups(MTLSize(width:model.worldCount,height:1,depth:1),
                 threadsPerThreadgroup:MTLSize(width:width,height:1,depth:1))
         }
-        func encodeGS(_ pp: inout Params, rhs: MTLBuffer,
-                      pipeline: MTLComputePipelineState, colored: Bool) {
+        func encodeGS(_ pp: inout Params, rhs: MTLBuffer) {
             if let propagation {
-                propagation.encodeSolve(self, enc, params: &pp, rhs: rhs,
-                                        colored: solveMode == .colored)
+                propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 return
             }
-            func bindRows() {
-                enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
-                enc.setBuffer(bRowCount, offset: 0, index: 3)
-                enc.setBuffer(bRowJ, offset: 0, index: 4)
-                enc.setBuffer(bRowY, offset: 0, index: 5)
-                enc.setBuffer(bRowDiag, offset: 0, index: 6)
-                enc.setBuffer(rhs, offset: 0, index: 7)
-                enc.setBuffer(bRowType, offset: 0, index: 8)
-                enc.setBuffer(bRowParent, offset: 0, index: 9)
-                enc.setBuffer(bRowMu, offset: 0, index: 10)
-                enc.setBuffer(bRowLambda, offset: 0, index: 11)
-                enc.setBuffer(bVOut, offset: 0, index: 12)
-                enc.setBuffer(bPatchSupport, offset: 0, index: 13)
-                enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
-                enc.setBuffer(bRowRest, offset: 0, index: 15)
-                enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
-                enc.setBuffer(bClosureFactors, offset: 0, index: 18)
-                enc.setBuffer(bTreeRows,offset:0,index:19)
-            }
-            if !colored {
-                bindRows()
-                enc.setComputePipelineState(pipeline)
-            }
-            let closureScratchBytes = model.closureBodyA.isEmpty ? 0 : 48 * 4
-            if colored {
-                // Pair units keep both row blocks in SIMD lanes; wider
-                // articulation blocks retain the generic cooperative unit.
-                let unitPipeline = usesPairUnits
-                    ? gsSolveContactPairs : gsSolveContactUnits
-                let overflowPipeline = gsSolveContactOverflow
-                let originalPass = pp.velocityPass
-                let completion = min(Int(pp.iterations),
-                    options.impactCompletionIterations ?? Int(pp.iterations))
-                let iterations = originalPass != 0
-                    ? Int(needsImpactPass ? max(Int(pp.velocityIterations), completion)
-                                          : Int(pp.velocityIterations))
-                    : Int(pp.iterations)
-
-                // Both free and linked bodies update generalized velocities
-                // directly, including in the serial overflow tail. Each
-                // contact unit owns one SIMD group in its existing launch layout.
-                func bindContactRows() {
-                    bindRows()
-                    enc.setBuffer(bColorOffsets, offset: 0, index: 17)
-                    enc.setBuffer(bColorUnits, offset: 0, index: 18)
-                    enc.setBuffer(bRowColor, offset: 0, index: 20)
-                    enc.setBuffer(bTreeRows, offset: 0, index: 21)
-                }
-                let rebindContacts = (!coloredFreeRigidOnly && hasJointSolverRows)
-                    || closureScratchBytes > 0
-                if !rebindContacts { bindContactRows() }
-                for iteration in 0..<iterations {
-                    if debugGroups { enc.pushDebugGroup("sweep \(iteration + 1)/\(iterations)") }
-                    defer { if debugGroups { enc.popDebugGroup() } }
-                    // Complete impacts with the same parallel schedule. Extra
-                    // sweeps skip worlds without arrivals on the device.
-                    if originalPass != 0 && iteration >= Int(pp.velocityIterations) {
-                        pp.velocityPass = 2
-                    }
-                    pp.sweepIndex = UInt32(iteration)
-                    if pp.residualTolerance > 0 {
-                        // Clear this sweep's residual slot; the previous
-                        // sweep's slot is what the units consult.
-                        enc.setComputePipelineState(fillZero)
-                        enc.setBuffer(bSweepResidual,
-                                      offset: (iteration & 1) * model.worldCount * 4, index: 0)
-                        var count = UInt32(model.worldCount)
-                        enc.setBytes(&count, length: 4, index: 1)
-                        dispatch(enc, fillZero, threads: model.worldCount)
-                    }
-                    // Closures and contacts have their own passes. Without
-                    // limits or bounded drives this kernel would only walk
-                    // every emitted row and skip it, once per solver sweep.
-                    if !coloredFreeRigidOnly && hasJointSolverRows {
-                        bindRows()
-                        enc.setComputePipelineState(gsSolveGeneralized)
-                        enc.dispatchThreadgroups(
-                            MTLSize(width: model.worldCount, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    }
-
-                    if rebindContacts { bindContactRows() }
-                    else { enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0) }
-                    enc.setBuffer(bSweepResidual, offset: 0, index: 22)
-                    dispatchColoredWaves(
-                        unitPipeline, colorBufferIndex: 19,
-                        overflow: overflowPipeline)
-
-                    if closureScratchBytes > 0 {
-                        bindRows()
-                        enc.setComputePipelineState(gsSolveClosures)
-                        enc.setBuffer(bColorMeta, offset: 0, index: 19)
-                        enc.setBuffer(bClosureRowStart, offset: 0, index: 16)
-                        enc.setBuffer(M("closureWaveOrder"), offset: 0, index: 17)
-                        enc.setBuffer(M("closureWaveStart"), offset: 0, index: 20)
-                        enc.setBuffer(M("closureWorldWaveStart"), offset: 0, index: 21)
-                        let groups = min(closureSchedule.parallelism,
-                            max(1,gsSolveClosures.maxTotalThreadsPerThreadgroup/32))
-                        enc.setThreadgroupMemoryLength(
-                            groups * closureScratchBytes, index: 0)
-                        enc.dispatchThreadgroups(
-                            MTLSize(width: model.worldCount,
-                                    height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(
-                                width: 32 * groups, height: 1, depth: 1))
-                    }
-                }
-                pp.velocityPass = originalPass
-                return
-            }
+            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
+            enc.setBuffer(bRowCount, offset: 0, index: 3)
+            enc.setBuffer(bRowJ, offset: 0, index: 4)
+            enc.setBuffer(bRowY, offset: 0, index: 5)
+            enc.setBuffer(bRowDiag, offset: 0, index: 6)
+            enc.setBuffer(rhs, offset: 0, index: 7)
+            enc.setBuffer(bRowType, offset: 0, index: 8)
+            enc.setBuffer(bRowParent, offset: 0, index: 9)
+            enc.setBuffer(bRowMu, offset: 0, index: 10)
+            enc.setBuffer(bRowLambda, offset: 0, index: 11)
+            enc.setBuffer(bVOut, offset: 0, index: 12)
+            enc.setBuffer(bPatchSupport, offset: 0, index: 13)
+            enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
+            enc.setBuffer(bRowRest, offset: 0, index: 15)
+            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
+            enc.setBuffer(bClosureFactors, offset: 0, index: 18)
+            enc.setBuffer(bTreeRows, offset: 0, index: 19)
+            enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
-                let threads = min(128, pipeline.maxTotalThreadsPerThreadgroup)
+                let threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
                 enc.setThreadgroupMemoryLength(16, index: 0)
                 enc.setThreadgroupMemoryLength(16, index: 1)
                 enc.dispatchThreadgroups(
@@ -2956,42 +2311,23 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowRhs, offset: 0, index: 13)
         }
         dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
-        if colored || linkedFlow != nil {
-            enc.setComputePipelineState(warmApplyGeneralizedPrefix)
+        if linkedFlow != nil {
+            // The linked flow realizes the seed here, in row order, before
+            // accepting the warm start.
+            enc.setComputePipelineState(warmApplyGeneralized)
             bindPositionParameters()
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
             enc.setBuffer(bRowLambda, offset: 0, index: 2)
             enc.setBuffer(bRowY, offset: 0, index: 3)
             enc.setBuffer(bVOut, offset: 0, index: 4)
-            enc.setBuffer(bColorMeta, offset: 0, index: 5)
-            enc.setBuffer(bRowCount, offset: 0, index: 6)
-            // A generic colored model with no linked flow walks only the
-            // limit-and-closure prefix here; its contact rows follow in the
-            // parallel row kernel. Independent rigid worlds and linked flow
-            // keep the whole ordered walk, avoiding coordinate conversions
-            // and nondeterministic contact accumulation respectively.
-            let splitContacts = !coloredFreeRigidOnly && linkedFlow == nil && hostColored
-            var prefixOnly: UInt32 = splitContacts ? 1 : 0
-            enc.setBytes(&prefixOnly, length: 4, index: 7)
+            enc.setBuffer(bRowCount, offset: 0, index: 5)
             // One thread per world coordinate (up to the pipeline's limit).
             let worldDofs = model.dofCount / max(model.worldCount, 1)
             let warmThreads = min((worldDofs + 31) / 32 * 32,
-                                  warmApplyGeneralizedPrefix.maxTotalThreadsPerThreadgroup / 32 * 32)
+                                  warmApplyGeneralized.maxTotalThreadsPerThreadgroup / 32 * 32)
             enc.dispatchThreadgroups(
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: max(warmThreads, 32), height: 1, depth: 1))
-            if splitContacts {
-                enc.setComputePipelineState(warmApplyGeneralizedRows)
-                bindPositionParameters()
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
-                enc.setBuffer(bRowLambda, offset: 0, index: 2)
-                enc.setBuffer(bRowY, offset: 0, index: 3)
-                enc.setBuffer(bVOut, offset: 0, index: 4)
-                enc.setBuffer(bColorMeta, offset: 0, index: 5)
-                enc.setBuffer(bRowCount, offset: 0, index: 6)
-                dispatch(enc, warmApplyGeneralizedRows,
-                         threads: model.worldCount * maxRows)
-            }
         }
         if let linkedFlow {
             p.positionPhase = 1 // Generalized warm apply already realized the seed.
@@ -3001,7 +2337,7 @@ public final class SteelMetalSolver {
             encodeContactTrees(&p,rhs:bRowRhs)
         }
         try splitStage("Steel position solve")
-        encodeGS(&p, rhs: bRowRhs, pipeline: gsSolve, colored: colored)
+        encodeGS(&p, rhs: bRowRhs)
 
         if let linkedFlow {
             var refinement = p
@@ -3012,7 +2348,7 @@ public final class SteelMetalSolver {
                 linkedFlow.updateCurvatureTargets(self,enc,refinement,sign:-1)
                 linkedFlow.predict(self,enc,refinement,velocity:bVOut)
                 linkedFlow.updateCurvatureTargets(self,enc,refinement,sign:1)
-                encodeGS(&refinement,rhs:bRowRhs,pipeline:gsSolve,colored:colored)
+                encodeGS(&refinement, rhs: bRowRhs)
             }
         }
         try splitStage("Steel warm persistence")
@@ -3142,9 +2478,7 @@ public final class SteelMetalSolver {
             linkedFlow?.acceptWarmStart(self,enc,pVel)
             encodeContactTrees(&pVel,rhs:bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
-            encodeGS(&pVel, rhs: bRowRhsU,
-                     pipeline: gsSolve,
-                     colored: colored)
+            encodeGS(&pVel, rhs: bRowRhsU)
             if let linkedFlow {
                 try splitStage("Steel kinetic drift")
                 linkedFlow.encode(self, enc, p)

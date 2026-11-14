@@ -39,7 +39,7 @@ final class SteelNewtonFrictionTests: XCTestCase {
         return options
     }
 
-    enum Backend: CaseIterable { case cpu, throughput, serialPropagation, latency }
+    enum Backend: CaseIterable { case cpu, immediate, propagation }
 
     /// Steps every world for `steps` steps and returns each step's state.
     static func run(_ model: SteelModel, _ initial: SteelState, _ options: SteelOptions, _ backend: Backend,
@@ -50,9 +50,8 @@ final class SteelNewtonFrictionTests: XCTestCase {
         case .cpu:
             let solver = SteelCPUSolver(model: model, options: options)
             for _ in 0..<steps { try solver.stepChecked(&state, dt: dt); out.append(state) }
-        case .throughput, .serialPropagation, .latency:
-            let configuration: SteelSolverConfiguration = backend == .throughput ? .throughput
-                : backend == .serialPropagation ? .serialPropagation : .latency
+        case .immediate, .propagation:
+            let configuration: SteelSolverConfiguration = backend == .immediate ? .immediate : .propagation
             let solver = try SteelMetalSolver(model: model, options: options, configuration: configuration)
             solver.upload(state)
             for _ in 0..<steps {
@@ -160,7 +159,7 @@ final class SteelNewtonFrictionTests: XCTestCase {
         for beta: Float in [0.2, 0] {
             let options = Self.options(anchorBeta: beta)
             let reference = try Self.run(model, initial, options, .cpu, steps: 120)
-            for backend in [Backend.throughput, .serialPropagation, .latency] {
+            for backend in [Backend.immediate, .propagation] {
                 let states = try Self.run(model, initial, options, backend, steps: 120)
                 var worst: Float = 0
                 for (a, b) in zip(states, reference) {
@@ -169,11 +168,5 @@ final class SteelNewtonFrictionTests: XCTestCase {
                 XCTAssertLessThan(worst, 2e-4, "beta \(beta) \(backend): max |q - q_cpu| \(worst)")
             }
         }
-    }
-
-    /// Newton's friction is a Newton schedule only: the legacy colored dense-row schedule rejects it.
-    func testLegacyColoredScheduleRejectsNewtonFriction() {
-        let (model, _) = Self.pushedBoxes([0])
-        XCTAssertThrowsError(try SteelMetalSolver(model: model, options: .newtonSteel, solveMode: .colored))
     }
 }

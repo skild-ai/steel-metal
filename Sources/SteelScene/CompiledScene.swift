@@ -31,13 +31,10 @@ public struct CompiledScene {
     public var model: SteelModel
     /// Solver options: the description's, with the contact margin and free-body damping written.
     public var options: SteelOptions
-    public let solveMode: SteelSolveMode
     public let articulatedContactResponse: SteelArticulatedContactResponse
-    /// The solve mode with the response, validated.
+    /// The solver configuration the scene asks for.
     public var configuration: SteelSolverConfiguration {
-        get throws {
-            try SteelSolverConfiguration(solveMode: solveMode, articulatedContactResponse: articulatedContactResponse)
-        }
+        SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse)
     }
     /// Initial state: the joints' positions and velocities and the drive targets.
     public let initialState: SteelState

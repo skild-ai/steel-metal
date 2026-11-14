@@ -20,32 +20,30 @@ final class SteelFloatingDynamicsTests: XCTestCase {
     options.iterations = 12
     let reader = SteelCPUSolver(model: model, options: options)
     let audit = SteelIntegrationAuditTests()
-    for mode in SteelGPUSolveMode.allCases {
-      for rate in [60, 240] {
-        let gpu = try SteelMetalSolver(
-          model: model, options: options,
-          capacity: SteelCapacity(maxRowsPerWorld: 64), solveMode: mode)
-        var state = SteelState(model: model)
-        state.qd = [0.3, -0.2, 0.1, 2, 3, -1, 4, -2, 3, -3, 2, -1]
-        let initial = audit.measure(reader, state)
-        gpu.upload(state)
-        var growth = 0.0
-        var angular = 0.0
-        for _ in 0..<((rate == 60 ? 20 : 4) * rate) {
-          try gpu.run(steps: 1, dt: 1 / Float(rate))
-          gpu.download(into: &state)
-          let sample = audit.measure(reader, state)
-          let spring = (7..<state.q.count).reduce(0.0) { $0 + 30 * pow(Double(state.q[$1]), 2) }
-          growth = max(growth, (sample.energy + spring) / initial.energy - 1)
-          angular = max(
-            angular,
-            length(sample.angularMomentum - initial.angularMomentum)
-              / max(1, length(initial.angularMomentum)))
-        }
-        print("CONTROLLED_PHYSICAL", mode, rate, "growth", growth, "angular", angular)
-        XCTAssertLessThan(growth, 0.02)
-        XCTAssertLessThan(angular, 0.02)
+    for rate in [60, 240] {
+      let gpu = try SteelMetalSolver(
+        model: model, options: options,
+        capacity: SteelCapacity(maxRowsPerWorld: 64))
+      var state = SteelState(model: model)
+      state.qd = [0.3, -0.2, 0.1, 2, 3, -1, 4, -2, 3, -3, 2, -1]
+      let initial = audit.measure(reader, state)
+      gpu.upload(state)
+      var growth = 0.0
+      var angular = 0.0
+      for _ in 0..<((rate == 60 ? 20 : 4) * rate) {
+        try gpu.run(steps: 1, dt: 1 / Float(rate))
+        gpu.download(into: &state)
+        let sample = audit.measure(reader, state)
+        let spring = (7..<state.q.count).reduce(0.0) { $0 + 30 * pow(Double(state.q[$1]), 2) }
+        growth = max(growth, (sample.energy + spring) / initial.energy - 1)
+        angular = max(
+          angular,
+          length(sample.angularMomentum - initial.angularMomentum)
+            / max(1, length(initial.angularMomentum)))
       }
+      print("CONTROLLED_PHYSICAL", rate, "growth", growth, "angular", angular)
+      XCTAssertLessThan(growth, 0.02)
+      XCTAssertLessThan(angular, 0.02)
     }
   }
 
@@ -68,41 +66,39 @@ final class SteelFloatingDynamicsTests: XCTestCase {
     let reader = SteelCPUSolver(model: model, options: options)
     let audit = SteelIntegrationAuditTests()
     var records: [[String: Any]] = []
-    for mode in SteelGPUSolveMode.allCases {
-      for rate in [60, 240] {
-        let gpu = try SteelMetalSolver(
-          model: model, options: options,
-          capacity: SteelCapacity(maxRowsPerWorld: 8), solveMode: mode)
-        var state = SteelState(model: model)
-        state.qd = [0.3, -0.2, 0.1, 2, 3, -1, 4, -2, 3, -3, 2, -1]
-        for i in 7..<state.q.count { state.q[i] = Float(i % 3 - 1) * 0.2 }
-        let initial = audit.measure(reader, state)
-        gpu.upload(state)
-        var energy = 0.0
-        var linear = 0.0
-        var angular = 0.0
-        for _ in 0..<((rate == 60 ? 20 : 4) * rate) {
-          try gpu.run(steps: 1, dt: 1 / Float(rate))
-          gpu.download(into: &state)
-          let sample = audit.measure(reader, state)
-          energy = max(energy, abs(sample.energy / initial.energy - 1))
-          linear = max(
-            linear, length(sample.momentum - initial.momentum) / max(1, length(initial.momentum)))
-          angular = max(
-            angular,
-            length(sample.angularMomentum - initial.angularMomentum)
-              / max(1, length(initial.angularMomentum)))
-        }
-        let record: [String: Any] = [
-          "mode": mode.rawValue, "rate": rate, "energyError": energy,
-          "linearMomentumError": linear, "angularMomentumError": angular,
-        ]
-        records.append(record)
-        print("FLOATING_PHYSICAL", record)
-        XCTAssertLessThan(energy, 0.002)
-        XCTAssertLessThan(linear, 0.001)
-        XCTAssertLessThan(angular, 0.001)
+    for rate in [60, 240] {
+      let gpu = try SteelMetalSolver(
+        model: model, options: options,
+        capacity: SteelCapacity(maxRowsPerWorld: 8))
+      var state = SteelState(model: model)
+      state.qd = [0.3, -0.2, 0.1, 2, 3, -1, 4, -2, 3, -3, 2, -1]
+      for i in 7..<state.q.count { state.q[i] = Float(i % 3 - 1) * 0.2 }
+      let initial = audit.measure(reader, state)
+      gpu.upload(state)
+      var energy = 0.0
+      var linear = 0.0
+      var angular = 0.0
+      for _ in 0..<((rate == 60 ? 20 : 4) * rate) {
+        try gpu.run(steps: 1, dt: 1 / Float(rate))
+        gpu.download(into: &state)
+        let sample = audit.measure(reader, state)
+        energy = max(energy, abs(sample.energy / initial.energy - 1))
+        linear = max(
+          linear, length(sample.momentum - initial.momentum) / max(1, length(initial.momentum)))
+        angular = max(
+          angular,
+          length(sample.angularMomentum - initial.angularMomentum)
+            / max(1, length(initial.angularMomentum)))
       }
+      let record: [String: Any] = [
+        "rate": rate, "energyError": energy,
+        "linearMomentumError": linear, "angularMomentumError": angular,
+      ]
+      records.append(record)
+      print("FLOATING_PHYSICAL", record)
+      XCTAssertLessThan(energy, 0.002)
+      XCTAssertLessThan(linear, 0.001)
+      XCTAssertLessThan(angular, 0.001)
     }
     if let path = ProcessInfo.processInfo.environment["STEEL_FLOATING_DYNAMICS_OUTPUT"] {
       try JSONSerialization.data(withJSONObject: records, options: [.sortedKeys])
@@ -133,45 +129,42 @@ final class SteelFloatingDynamicsTests: XCTestCase {
         options.angularDamping = 0
         let reader = SteelCPUSolver(model: model, options: options)
         let audit = SteelIntegrationAuditTests()
-        for mode in SteelGPUSolveMode.allCases {
-          let gpu = try SteelMetalSolver(
-            model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 8),
-            solveMode: mode)
-          var state = SteelState(model: model)
-          for j in 7..<state.q.count { state.q[j] = Float(j % 3 - 1) * 0.2 }
-          let initial = audit.measure(reader, state)
-          gpu.upload(state)
-          try gpu.run(steps: 10, dt: 0.01)
-          gpu.download(into: &state)
-          let measured = audit.measure(reader, state)
-          let t = 0.1
-          let rate = Double(drag)
-          let velocityTime = drag == 0 ? t : -expm1(-rate * t) / rate
-          let positionTime = drag == 0 ? 0.5 * t * t : (t - velocityTime) / rate
-          let totalMass = model.bodyMass.reduce(Float(0), +)
-          let expectedVelocity =
-            SIMD3<Double>(Double(gravity.x), Double(gravity.y), Double(gravity.z)) * velocityTime
-          let internalSpeed = state.qd.dropFirst(3).map(abs).max() ?? 0
-          let velocityError = length(measured.momentum / Double(totalMass) - expectedVelocity)
-          var deformation = 0.0
-          for b in measured.positions.indices {
-            let delta = SIMD3<Double>(
-              measured.positions[b][0] - initial.positions[b][0],
-              measured.positions[b][1] - initial.positions[b][1],
-              measured.positions[b][2] - initial.positions[b][2])
-            deformation = max(
-              deformation,
-              length(
-                delta - SIMD3<Double>(Double(gravity.x), Double(gravity.y), Double(gravity.z))
-                  * positionTime))
-          }
-          print(
-            "UNIFORM_GRAVITY", mode, payload, drag, "internal", internalSpeed, "velocity",
-            velocityError, "position", deformation)
-          XCTAssertLessThan(internalSpeed, 1e-6, "Uniform gravity cannot torque an internal joint")
-          XCTAssertLessThan(velocityError, 2e-6)
-          XCTAssertLessThan(deformation, 3e-6)
+        let gpu = try SteelMetalSolver(
+          model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 8))
+        var state = SteelState(model: model)
+        for j in 7..<state.q.count { state.q[j] = Float(j % 3 - 1) * 0.2 }
+        let initial = audit.measure(reader, state)
+        gpu.upload(state)
+        try gpu.run(steps: 10, dt: 0.01)
+        gpu.download(into: &state)
+        let measured = audit.measure(reader, state)
+        let t = 0.1
+        let rate = Double(drag)
+        let velocityTime = drag == 0 ? t : -expm1(-rate * t) / rate
+        let positionTime = drag == 0 ? 0.5 * t * t : (t - velocityTime) / rate
+        let totalMass = model.bodyMass.reduce(Float(0), +)
+        let expectedVelocity =
+          SIMD3<Double>(Double(gravity.x), Double(gravity.y), Double(gravity.z)) * velocityTime
+        let internalSpeed = state.qd.dropFirst(3).map(abs).max() ?? 0
+        let velocityError = length(measured.momentum / Double(totalMass) - expectedVelocity)
+        var deformation = 0.0
+        for b in measured.positions.indices {
+          let delta = SIMD3<Double>(
+            measured.positions[b][0] - initial.positions[b][0],
+            measured.positions[b][1] - initial.positions[b][1],
+            measured.positions[b][2] - initial.positions[b][2])
+          deformation = max(
+            deformation,
+            length(
+              delta - SIMD3<Double>(Double(gravity.x), Double(gravity.y), Double(gravity.z))
+                * positionTime))
         }
+        print(
+          "UNIFORM_GRAVITY", payload, drag, "internal", internalSpeed, "velocity",
+          velocityError, "position", deformation)
+        XCTAssertLessThan(internalSpeed, 1e-6, "Uniform gravity cannot torque an internal joint")
+        XCTAssertLessThan(velocityError, 2e-6)
+        XCTAssertLessThan(deformation, 3e-6)
       }
     }
   }

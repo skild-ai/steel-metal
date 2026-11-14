@@ -6,16 +6,13 @@ import Metal
 /// `Shaders/steel_propagation.metal` for the kernels).
 final class SteelMetalPropagation {
     let prepare: MTLComputePipelineState
-    let solveSerial: MTLComputePipelineState
-    let solveColored: MTLComputePipelineState
+    let solve: MTLComputePipelineState
     let dofJoint, dofParent: MTLBuffer
     let slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart: MTLBuffer
-    let bodyVelocity, bodyList, worldMeta, units, levelStart: MTLBuffer
+    let bodyVelocity, bodyList, worldBodyCount: MTLBuffer
     let jointShare, bodyMark, artMark, tree: MTLBuffer
     /// Per world: the rows touching each articulation, in row order (prepare kernel).
     let rowsByArticulation: MTLBuffer
-    /// Threads per world of the colored sweep.
-    let coloredThreads: Int
 
     init(library: MTLLibrary, device: MTLDevice, model: SteelModel,
          maxRows: Int, rowStride: Int, blockDofs: Int, factorFloats: Int) throws {
@@ -27,9 +24,7 @@ final class SteelMetalPropagation {
             return try device.makeLabeledPipeline(function)
         }
         prepare = try pipeline("steel_prop_prepare")
-        solveSerial = try pipeline("steel_prop_solve_serial")
-        solveColored = try pipeline("steel_prop_solve_colored")
-        coloredThreads = min(256, solveColored.maxTotalThreadsPerThreadgroup) / 32 * 32
+        solve = try pipeline("steel_prop_solve")
         func buffer(_ name: String, bytes: Int) throws -> MTLBuffer {
             let length = max(bytes, 16)
             guard length <= device.maxBufferLength,
@@ -56,9 +51,7 @@ final class SteelMetalPropagation {
         lambdaStart = try buffer("sweep start impulses", bytes: rows * 4)
         bodyVelocity = try buffer("body velocity copies", bytes: model.bodyCount * blockDofs * 4)
         bodyList = try buffer("body lists", bytes: 2 * rows * 16)
-        worldMeta = try buffer("world metadata", bytes: model.worldCount * 16)
-        units = try buffer("units", bytes: 2 * rows * 4)
-        levelStart = try buffer("levels", bytes: model.worldCount * (maxRows + 2) * 4)
+        worldBodyCount = try buffer("world body counts", bytes: model.worldCount * 4)
         jointShare = try buffer("joint sharing", bytes: model.jointCount * 4)
         bodyMark = try buffer("body marks", bytes: model.bodyCount * 4)
         artMark = try buffer("articulation marks", bytes: model.articulationCount * 4)
@@ -76,10 +69,10 @@ final class SteelMetalPropagation {
         enc.setComputePipelineState(prepare)
         bind()
         let buffers: [MTLBuffer] = [
-            gpu.bRowCount, gpu.bRowType, gpu.bRowParent, gpu.bRowBlockMeta, gpu.bBodyRowJ,
+            gpu.bRowCount, gpu.bRowType, gpu.bRowParent, gpu.bRowBlockMeta, gpu.bRowBodies,
             M("bodyJoint"), M("jointArticulation"), M("jointAncestor"), M("artLStart"), gpu.bL,
             dofJoint, dofParent, gpu.bRowJ, gpu.bRowY, gpu.bRowDiag,
-            slotBody, ySplit, diagSplit, k01Split, bodyList, worldMeta, units, levelStart,
+            slotBody, ySplit, diagSplit, k01Split, bodyList, worldBodyCount,
             jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount"), rowsByArticulation]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         gpu.dispatch(enc, prepare, threads: gpu.model.worldCount)
@@ -87,19 +80,18 @@ final class SteelMetalPropagation {
 
     /// One position or velocity pass of the propagation sweep.
     func encodeSolve(_ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
-                     params: inout SteelMetalSolver.Params, rhs: MTLBuffer, colored: Bool) {
-        let pipeline = colored ? solveColored : solveSerial
-        enc.setComputePipelineState(pipeline)
+                     params: inout SteelMetalSolver.Params, rhs: MTLBuffer) {
+        enc.setComputePipelineState(solve)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         let buffers: [MTLBuffer] = [
             gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, gpu.bRowY, gpu.bRowDiag, rhs,
             gpu.bRowType, gpu.bRowParent, gpu.bRowMu, gpu.bRowLambda, gpu.bVOut,
             gpu.bPatchSupport, gpu.bRowSolveAux, gpu.bRowRest, gpu.bPatchFrictionAnchor,
             slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart, bodyVelocity,
-            bodyList, worldMeta, units, levelStart, rowsByArticulation, gpu.bModel["dofArticulation"]!]
+            bodyList, worldBodyCount, rowsByArticulation, gpu.bModel["dofArticulation"]!]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         enc.dispatchThreadgroups(
             MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: colored ? coloredThreads : 32, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 }

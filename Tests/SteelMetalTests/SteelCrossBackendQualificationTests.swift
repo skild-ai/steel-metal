@@ -189,9 +189,8 @@ final class SteelCrossBackendQualificationTests: XCTestCase {
             }
             result.append(Fixture(name:s.name,scene:s,duration:2,bodies:ids,kind:"loaded-slide"))
         } } }
-        // A second independent dynamic body prevents the colored adapter's
-        // one-body serial shortcut. It has no collider and cannot interact
-        // with the measured fixture; every backend receives it identically.
+        // A second independent dynamic body with no collider: it cannot
+        // interact with the measured fixture; every backend receives it identically.
         for index in result.indices where result[index].scene.bodies.filter(\.isDynamic).count == 1 {
             result[index].scene.addBody(size: F3(repeating: 0.2), density: 125,
                 friction: 0, position: F3(100, 0, 10), collisionEnabled: false)

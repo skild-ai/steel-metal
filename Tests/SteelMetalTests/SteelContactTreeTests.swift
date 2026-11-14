@@ -26,60 +26,58 @@ final class SteelContactTreeTests: XCTestCase {
         for (count,worlds) in [(2,33),(20,3)] {
             let model=model(count:count,worlds:worlds,offset:0)
             let capacity=SteelCapacity(maxRowsPerWorld:count*32)
-            for mode in [SteelGPUSolveMode.serial,.colored] {
-                let gpu=try SteelMetalSolver(model:model,options:options,capacity:capacity,solveMode:mode)
-                // Row capacity is sized for one substep's speculative margin.
-                gpu.contactCadence = .everySubstep
-                XCTAssertNotNil(gpu.contactTrees)
-                var state=SteelState(model:model)
-                gpu.upload(state);try gpu.run(steps:24,dt:dt);gpu.download(into:&state)
-                let initial=state.q,initialVelocity=state.qd
-                for world in 0..<worlds {
-                    if world%3==1 { state.appliedTau[(world*count+count-1)*6+2]=50*20 }
-                    if world%3==2 {
-                        for body in 0..<count { state.appliedTau[(world*count+body)*6]=(body==count-1 ? 50:1)*10 }
-                    }
+            let gpu=try SteelMetalSolver(model:model,options:options,capacity:capacity)
+            // Row capacity is sized for one substep's speculative margin.
+            gpu.contactCadence = .everySubstep
+            XCTAssertNotNil(gpu.contactTrees)
+            var state=SteelState(model:model)
+            gpu.upload(state);try gpu.run(steps:24,dt:dt);gpu.download(into:&state)
+            let initial=state.q,initialVelocity=state.qd
+            for world in 0..<worlds {
+                if world%3==1 { state.appliedTau[(world*count+count-1)*6+2]=50*20 }
+                if world%3==2 {
+                    for body in 0..<count { state.appliedTau[(world*count+body)*6]=(body==count-1 ? 50:1)*10 }
                 }
-                gpu.uploadControls(state)
-                try gpu.run(steps:60,dt:dt);gpu.download(into:&state)
-                for world in 0..<worlds {
-                    let top=world*count+count-1,q=top*7,d=top*6
-                    XCTAssertTrue(state.q[(world*count*7)..<((world+1)*count*7)].allSatisfy(\.isFinite))
-                    if world%3==0 {
-                        XCTAssertEqual(state.q[q+2],initial[q+2],accuracy:0.001)
-                        XCTAssertEqual(state.q[q],initial[q],accuracy:0.001)
-                    } else if world%3==1 {
-                        // The top body must leave its support and obey the
-                        // independent constant-force velocity solution.
-                        // Position retains the engine's semi-implicit Euler
-                        // quadrature: its known O(h) error is an integration
-                        // limitation, separate from a stale contact impulse.
-                        let a:Float=20-9.81
-                        XCTAssertEqual(state.q[q+2]-initial[q+2],initialVelocity[d+2]*duration+0.5*a*duration*(duration+dt),accuracy:0.001)
-                        XCTAssertEqual(state.qd[d+2],a*duration,accuracy:0.001)
-                    } else {
-                        XCTAssertGreaterThan(state.q[q]-initial[q],0.05)
-                    }
+            }
+            gpu.uploadControls(state)
+            try gpu.run(steps:60,dt:dt);gpu.download(into:&state)
+            for world in 0..<worlds {
+                let top=world*count+count-1,q=top*7,d=top*6
+                XCTAssertTrue(state.q[(world*count*7)..<((world+1)*count*7)].allSatisfy(\.isFinite))
+                if world%3==0 {
+                    XCTAssertEqual(state.q[q+2],initial[q+2],accuracy:0.001)
+                    XCTAssertEqual(state.q[q],initial[q],accuracy:0.001)
+                } else if world%3==1 {
+                    // The top body must leave its support and obey the
+                    // independent constant-force velocity solution.
+                    // Position retains the engine's semi-implicit Euler
+                    // quadrature: its known O(h) error is an integration
+                    // limitation, separate from a stale contact impulse.
+                    let a:Float=20-9.81
+                    XCTAssertEqual(state.q[q+2]-initial[q+2],initialVelocity[d+2]*duration+0.5*a*duration*(duration+dt),accuracy:0.001)
+                    XCTAssertEqual(state.qd[d+2],a*duration,accuracy:0.001)
+                } else {
+                    XCTAssertGreaterThan(state.q[q]-initial[q],0.05)
                 }
-                // Remove the lift and let the heavy payload land again. The
-                // lower support must survive both loss and return of load;
-                // checking the airborne payload alone would miss that failure.
-                for world in 0..<worlds where world%3==1 {
-                    state.appliedTau[(world*count+count-1)*6+2]=0
-                }
-                gpu.uploadControls(state)
-                for _ in 0..<60 {
-                    try gpu.run(steps:4,dt:dt);gpu.download(into:&state)
-                    for world in 0..<worlds where world%3==1 { for body in 0..<count-1 {
-                        let q=(world*count+body)*7
-                        XCTAssertEqual(state.q[q+2],initial[q+2],accuracy:0.005,"support through unloading/reloading")
-                    }}
-                }
-                for world in 0..<worlds where world%3==1 {
-                    let top=world*count+count-1
-                    XCTAssertEqual(state.q[top*7+2],initial[top*7+2],accuracy:0.005,"payload lands and stays supported")
-                    XCTAssertLessThan(abs(state.qd[top*6+2]),0.02)
-                }
+            }
+            // Remove the lift and let the heavy payload land again. The
+            // lower support must survive both loss and return of load;
+            // checking the airborne payload alone would miss that failure.
+            for world in 0..<worlds where world%3==1 {
+                state.appliedTau[(world*count+count-1)*6+2]=0
+            }
+            gpu.uploadControls(state)
+            for _ in 0..<60 {
+                try gpu.run(steps:4,dt:dt);gpu.download(into:&state)
+                for world in 0..<worlds where world%3==1 { for body in 0..<count-1 {
+                    let q=(world*count+body)*7
+                    XCTAssertEqual(state.q[q+2],initial[q+2],accuracy:0.005,"support through unloading/reloading")
+                }}
+            }
+            for world in 0..<worlds where world%3==1 {
+                let top=world*count+count-1
+                XCTAssertEqual(state.q[top*7+2],initial[top*7+2],accuracy:0.005,"payload lands and stays supported")
+                XCTAssertLessThan(abs(state.qd[top*6+2]),0.02)
             }
         }
     }
@@ -109,17 +107,15 @@ final class SteelContactTreeTests: XCTestCase {
             cpu.buildRows(state,contacts:cpu.collide(state,dt:dt),dt:dt)
             cpu.computeResponses(dt:dt);cpu.computeRhs(dt:dt);cpu.vOut=cpu.vHat
             XCTAssertEqual(!cpu.solveContactTrees(world:0,unbiased:false,dt:dt).isEmpty,(behavior == "rest" || behavior == "release"),behavior)
-            for mode in [SteelGPUSolveMode.serial,.colored] {
-                let gpu=try SteelMetalSolver(model:model,options:o,solveMode:mode)
-                gpu.upload(state);try gpu.run(steps:1,dt:dt)
-                let count=gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self).pointee
-                let selected=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
-                if behavior == "release" {
-                    let lambda=gpu.bRowLambda.contents().assumingMemoryBound(to:Float.self)
-                    for row in 0..<Int(count) { XCTAssertEqual(lambda[row],0,accuracy:1e-6) }
-                }
-                XCTAssertEqual((0..<Int(count)).contains { selected[$0] != 0 },(behavior == "rest" || behavior == "release"),behavior)
+            let gpu=try SteelMetalSolver(model:model,options:o)
+            gpu.upload(state);try gpu.run(steps:1,dt:dt)
+            let count=gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self).pointee
+            let selected=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
+            if behavior == "release" {
+                let lambda=gpu.bRowLambda.contents().assumingMemoryBound(to:Float.self)
+                for row in 0..<Int(count) { XCTAssertEqual(lambda[row],0,accuracy:1e-6) }
             }
+            XCTAssertEqual((0..<Int(count)).contains { selected[$0] != 0 },(behavior == "rest" || behavior == "release"),behavior)
         }
     }
 
@@ -128,11 +124,10 @@ final class SteelContactTreeTests: XCTestCase {
             let model=model(count:5,scale:scale,payload:1000)
             let capacity=SteelCapacity(maxRowsPerWorld:512)
             let dt:Float=1/240
-            for backend in ["cpu","serial","colored"] {
+            for backend in ["cpu","serial"] {
                 var state=SteelState(model:model)
                 let cpu=SteelCPUSolver(model:model,options:options,capacity:capacity)
-                let gpu=backend == "cpu" ? nil:try SteelMetalSolver(model:model,options:options,capacity:capacity,
-                    solveMode:backend == "serial" ? .serial:.colored)
+                let gpu=backend == "cpu" ? nil:try SteelMetalSolver(model:model,options:options,capacity:capacity)
                 gpu?.upload(state)
                 for _ in 0..<120 {
                     if let gpu { try gpu.run(steps:1,dt:dt);gpu.download(into:&state) }
@@ -178,25 +173,22 @@ final class SteelContactTreeTests: XCTestCase {
         XCTAssertFalse(steelSupportsContactTreeLayout(model))
         let cpu=SteelCPUSolver(model:model,options:options)
         XCTAssertFalse(cpu.contactTreeLayoutSupported)
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu=try SteelMetalSolver(model:model,options:options,solveMode:mode)
-            XCTAssertNil(gpu.contactTrees)
-            var state=SteelState(model:model)
-            gpu.upload(state);try gpu.run(steps:1,dt:1/240);gpu.download(into:&state)
-            XCTAssertTrue(state.q.allSatisfy(\.isFinite));XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
-            for d in 0..<12 { XCTAssertEqual(state.qd[d],state.qd[12+d],accuracy:1e-5) }
-        }
+        let gpu=try SteelMetalSolver(model:model,options:options)
+        XCTAssertNil(gpu.contactTrees)
+        var state=SteelState(model:model)
+        gpu.upload(state);try gpu.run(steps:1,dt:1/240);gpu.download(into:&state)
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite));XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
+        for d in 0..<12 { XCTAssertEqual(state.qd[d],state.qd[12+d],accuracy:1e-5) }
     }
 
     func testLongNativeOffsetSupport() throws {
         guard ProcessInfo.processInfo.environment["STEEL_TREE_LONG"] == "1" else { throw XCTSkip("ten-second native support qualification") }
-        for count in [20,40] { for rate:Float in [120,240] { for backend in ["cpu","serial","colored"] {
+        for count in [20,40] { for rate:Float in [120,240] { for backend in ["cpu","serial"] {
             let model=model(count:count),dt=1/rate
             let capacity=SteelCapacity(maxRowsPerWorld:count*32)
             var state=SteelState(model:model)
             let cpu=SteelCPUSolver(model:model,options:options,capacity:capacity)
-            let gpu=backend == "cpu" ? nil:try SteelMetalSolver(model:model,options:options,capacity:capacity,
-                solveMode:backend == "serial" ? .serial:.colored)
+            let gpu=backend == "cpu" ? nil:try SteelMetalSolver(model:model,options:options,capacity:capacity)
             gpu?.upload(state)
             var loss:Float=0,drift:Float=0,tilt:Float=0,lateSpeed:Float=0
             // Sample at 60 Hz; the existing five-body qualification matrix
@@ -269,13 +261,11 @@ final class SteelContactTreeTests: XCTestCase {
                     XCTAssertEqual(cpu.vOut[start+d],0,accuracy:2e-4,mode)
                 }
             }}
-            for modeGPU in SteelGPUSolveMode.allCases {
-                let gpu=try SteelMetalSolver(model:model,options:options,solveMode:modeGPU)
-                gpu.upload(state);try gpu.run(steps:1,dt:dt)
-                let count=Int(gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self).pointee)
-                let mask=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
-                XCTAssertEqual((0..<count).contains { mask[$0] != 0 },eligible,"\(mode) \(modeGPU)")
-            }
+            let gpu=try SteelMetalSolver(model:model,options:options)
+            gpu.upload(state);try gpu.run(steps:1,dt:dt)
+            let count=Int(gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self).pointee)
+            let mask=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
+            XCTAssertEqual((0..<count).contains { mask[$0] != 0 },eligible)
         }
     }
 

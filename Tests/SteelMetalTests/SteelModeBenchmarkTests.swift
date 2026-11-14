@@ -43,14 +43,10 @@ final class SteelModeBenchmarkTests: XCTestCase {
         options.patchWrenchContacts = false
         let capacity = SteelCapacity(maxRowsPerWorld: 96)
         let modes: [(String, (SteelModel) throws -> SteelMetalSolver)] = [
-            ("serial+immediate", { try SteelMetalSolver(model: $0, options: options,
-                                                       configuration: .throughput, capacity: capacity) }),
-            ("serial+propagation", { try SteelMetalSolver(model: $0, options: options,
-                                                         configuration: .serialPropagation, capacity: capacity) }),
-            ("colored+propagation", { try SteelMetalSolver(model: $0, options: options,
-                                                          configuration: .latency, capacity: capacity) }),
-            ("legacy colored+immediate", { try SteelMetalSolver(model: $0, options: options, capacity: capacity,
-                                                               solveMode: .colored) }),
+            ("immediate", { try SteelMetalSolver(model: $0, options: options,
+                                                configuration: .immediate, capacity: capacity) }),
+            ("propagation", { try SteelMetalSolver(model: $0, options: options,
+                                                  configuration: .propagation, capacity: capacity) }),
         ]
         let dt: Float = 1.0 / 240
         var results: [Row] = []

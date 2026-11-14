@@ -17,15 +17,9 @@ kernel void steel_adaptive_flow(
     const device uint *active [[buffer(20)]], const device float *forceVelocity [[buffer(21)]],
     const device int *rowCount [[buffer(22)]], const device int *rowMeta [[buffer(23)]],
     const device float4 *worldCom [[buffer(24)]], const device float *jointS [[buffer(25)]],
-    device float4 *centroidalTargets [[buffer(26)]], const device int *levels [[buffer(27)]],
+    device float4 *centroidalTargets [[buffer(26)]],
     const device int *rowType [[buffer(28)]],
-    uint threadIndex [[thread_position_in_grid]], uint group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-#if STEEL_FLOW_SHARED
-    uint index=group, worker=lane;
-#else
-    uint index=threadIndex, worker=0;
-#endif
+    uint index [[thread_position_in_grid]]) {
     uint art = active[2 * index];
     if (art >= P.articulationCount)
         return;
@@ -41,7 +35,7 @@ kernel void steel_adaptive_flow(
     // q follows u, and u == v reduces to the ordinary kinetic flow.
     bool transporting=false;
     if(!predicting)for(int d=0;d<n;d++)transporting=transporting || positionVelocity[ds+d]!=qd[ds+d];
-    if(worker==0 && !predicting && T_JT(js)==JOINT_FREE) {
+    if(!predicting && T_JT(js)==JOINT_FREE) {
         // Targets belong to the force/contact clock before kinetic drift.
         // No convective bias belongs here: the kick excluded it already.
         float3 origin=worldCom[T_JC(js)].xyz;
@@ -67,9 +61,8 @@ kernel void steel_adaptive_flow(
         centroidalTargets[2*art]=float4(origin+centerMass.xyz/centerMass.w+displacement,centerMass.w);
         centroidalTargets[2*art+1]=float4(terminal,0);
     }
-    flow_barrier();
     if(predicting) {
-        for(int d=worker;d<n;d+=FLOW_WORKERS)vStage[ds+d]=0;
+        for(int d=0;d<n;d++)vStage[ds+d]=0;
         int world=active[2*index+1];bool contact=false;
         for(int r=0;r<rowCount[world];r++) {
             if(!steel_curvature_row(rowType[world*MAX_ROWS+r]))continue;
@@ -81,7 +74,7 @@ kernel void steel_adaptive_flow(
     }
 
     if (failed[art]) {
-        for (int d = worker; d < n; d += FLOW_WORKERS) acceleration[ds + d] = NAN;
+        for (int d = 0; d < n; d++) acceleration[ds + d] = NAN;
         return;
     }
     float travel = 0, radialTravel = 0;
@@ -109,32 +102,30 @@ kernel void steel_adaptive_flow(
     // changes when a slider changes its reflected inertia. Include predicted
     // speed so applied forces wake a stationary articulation.
     if (travel == 0 || P.dt * (travel + radialTravel) <= 1e-4f) {
-        for(int d=worker;d<n;d+=FLOW_WORKERS)acceleration[ds+d]=qd[ds+d];
+        for(int d=0;d<n;d++)acceleration[ds+d]=qd[ds+d];
         return;
     }
-    FLOW_SPACE FlowABAScratch abaScratch;
-    FLOW_SPACE FlowTransportScratch transportScratch;
-    FLOW_SPACE float currentQ[STEEL_FLOW_COORDS], currentV[MAX_DOFS], raw[STEEL_FLOW_COORDS];
-    FLOW_SPACE float kq[3 * STEEL_FLOW_COORDS], kv[3 * MAX_DOFS];
-    FLOW_SPACE float currentT[MAX_DOFS], stageT[MAX_DOFS], kt[3*MAX_DOFS];
-    for (int c = worker; c < nc; c += FLOW_WORKERS) {
+    FlowABAScratch abaScratch;
+    FlowTransportScratch transportScratch;
+    float currentQ[STEEL_FLOW_COORDS], currentV[MAX_DOFS], raw[STEEL_FLOW_COORDS];
+    float kq[3 * STEEL_FLOW_COORDS], kv[3 * MAX_DOFS];
+    float currentT[MAX_DOFS], stageT[MAX_DOFS], kt[3*MAX_DOFS];
+    for (int c = 0; c < nc; c++) {
         currentQ[c] = initialQ[cs + c];
         raw[c] = currentQ[c];
     }
-    for (int d = worker; d < n; d += FLOW_WORKERS) {
+    for (int d = 0; d < n; d++) {
         currentV[d] = transporting ? positionVelocity[ds+d] : qd[ds+d];
         currentT[d] = qd[ds+d];
         stageT[d] = currentT[d];
         vStage[ds + d] = currentV[d];
     }
     auto evaluate = [&](int slot) {
-        flow_barrier();
-        for (int c = worker; c < nc; c += FLOW_WORKERS) {
+        for (int c = 0; c < nc; c++) {
             qStage[cs + c] = raw[c];
             kq[slot * STEEL_FLOW_COORDS + c] = 0;
         }
-        flow_barrier();
-        for (int j = js + worker; j < je; j += FLOW_WORKERS) {
+        for (int j = js; j < je; j++) {
             int type = T_JT(j), c = T_JQS(j), d = T_JQD(j);
             if (type == JOINT_FIXED)
                 continue;
@@ -160,17 +151,14 @@ kernel void steel_adaptive_flow(
                     kq[slot * STEEL_FLOW_COORDS + c - cs + k] = v[k];
             }
         }
-        flow_barrier();
         steel_general_aba_evaluate(P, topo, dofParams, xp, xc, axes, mass, principal, com, qStage,
-                                  vStage, acceleration, art, abaScratch, levels, worker, transporting, stageT, kt+slot*MAX_DOFS, transportScratch);
-        flow_barrier();
-        for (int d = worker; d < n; d += FLOW_WORKERS)
+                                  vStage, acceleration, art, abaScratch, transporting, stageT, kt+slot*MAX_DOFS, transportScratch);
+        for (int d = 0; d < n; d++)
             kv[slot * MAX_DOFS + d] = acceleration[ds + d];
-        flow_barrier();
         if(transporting) {
             // Space angular velocities use right-invariant fields:
             // [u,v] = -u x v; scalar and COM translation fields commute.
-            for(int j=js+worker;j<je;j+=FLOW_WORKERS) {
+            for(int j=js;j<je;j++) {
                 int type=T_JT(j);
                 if(type!=JOINT_BALL && type!=JOINT_FREE)continue;
                 int d=T_JQD(j)-ds+(type==JOINT_FREE?3:0);
@@ -179,30 +167,26 @@ kernel void steel_adaptive_flow(
                 float3 bracket=0.5f*cross(u,v);
                 for(int k=0;k<3;k++)kt[slot*MAX_DOFS+d+k]+=bracket[k];
             }
-            flow_barrier();
         }
-        flow_barrier();
     };
     evaluate(0);
     if(predicting) {
         float defect=0;
-        for(int d=worker;d<n;d+=FLOW_WORKERS)
+        for(int d=0;d<n;d++)
             defect=max(defect,0.5f*P.dt*P.dt*abs(kv[d]));
-        defect=flow_error_max(defect);
         bool local=P.dt*(travel+radialTravel)<=sqrt(tolerance) && defect<=0.1f*tolerance;
         if(!local) {
             // The displacement integral weights acceleration by (h-t).
             // Sampling at h/3 preserves its constant and linear terms without
             // integrating another complete trajectory inside the contact solve.
             float sample=P.dt/3;
-            for(int c=worker;c<nc;c+=FLOW_WORKERS)raw[c]=currentQ[c]+sample*kq[c];
-            for(int d=worker;d<n;d+=FLOW_WORKERS)vStage[ds+d]=currentV[d]+sample*kv[d];
+            for(int c=0;c<nc;c++)raw[c]=currentQ[c]+sample*kq[c];
+            for(int d=0;d<n;d++)vStage[ds+d]=currentV[d]+sample*kv[d];
             evaluate(1);
         }
-        for(int d=worker;d<n;d+=FLOW_WORKERS)
+        for(int d=0;d<n;d++)
             vStage[ds+d]=0.5f*P.dt*kv[(local?0:MAX_DOFS)+d];
-        flow_barrier();
-        if(!local)for(int j=js+worker;j<je;j+=FLOW_WORKERS) {
+        if(!local)for(int j=js;j<je;j++) {
             int type=T_JT(j);
             if(type!=JOINT_BALL && type!=JOINT_FREE)continue;
             int d=T_JQD(j)-ds+(type==JOINT_FREE?3:0);
@@ -222,9 +206,9 @@ kernel void steel_adaptive_flow(
     // A cheap embedded Euler/Heun estimate pays only one additional evaluation
     // on rejection; the initial derivative is still the first adaptive stage.
     if (suggested[art] <= 0 || suggested[art] >= P.dt * 0.9f) {
-        for (int c = worker; c < nc; c += FLOW_WORKERS)
+        for (int c = 0; c < nc; c++)
             raw[c] = currentQ[c] + P.dt * kq[c];
-        for (int d = worker; d < n; d += FLOW_WORKERS) {
+        for (int d = 0; d < n; d++) {
             vStage[ds + d] = currentV[d] + P.dt * kv[d];
             if(transporting)stageT[d]=currentT[d]+P.dt*kt[d];
         }
@@ -232,14 +216,14 @@ kernel void steel_adaptive_flow(
         work+=evaluationCost;
         reusePredictor = true;
         float budget = tolerance * min(1.0f, P.dt / 0.003f), error = 0;
-        for (int c = worker; c < nc; c += FLOW_WORKERS) {
+        for (int c = 0; c < nc; c++) {
             float value = currentQ[c] + 0.5f * P.dt * (kq[c] + kq[STEEL_FLOW_COORDS + c]);
             error = max(error, abs(0.5f * P.dt * (kq[STEEL_FLOW_COORDS + c] - kq[c])) / budget);
             if (!isfinite(value))
                 error = INFINITY;
             raw[c] = value;
         }
-        for (int d = worker; d < n; d += FLOW_WORKERS) {
+        for (int d = 0; d < n; d++) {
             float value = currentV[d] + 0.5f * P.dt * (kv[d] + kv[MAX_DOFS + d]);
             error = max(error, abs(0.5f * P.dt * (kv[MAX_DOFS + d] - kv[d])) /
                                    (budget * (1 + max(abs(currentV[d]), abs(value)))));
@@ -254,30 +238,28 @@ kernel void steel_adaptive_flow(
                 stageT[d]=transported;
             }
         }
-        flow_barrier();
-        error=flow_error_max(error);
         if (error <= 1) {
-            for (int c = worker; c < nc; c += FLOW_WORKERS)
+            for (int c = 0; c < nc; c++)
                 currentQ[c] = raw[c];
-            for (int d = worker; d < n; d += FLOW_WORKERS) {
+            for (int d = 0; d < n; d++) {
                 currentV[d] = vStage[ds + d];
                 if(transporting)currentT[d]=stageT[d];
             }
             remaining = 0;
-            if(worker==0) suggested[art] = P.dt;
+            suggested[art] = P.dt;
         }
     }
     while (remaining > P.dt * 1e-7f && work + 3*evaluationCost <= 2048) {
         const float proposed = h;
         h = min(h, remaining);
         for (int stage = (reusePredictor && h == P.dt ? 2 : 1); stage < 3; stage++) {
-            for (int c = worker; c < nc; c += FLOW_WORKERS) {
+            for (int c = 0; c < nc; c++) {
                 float sum = 0;
                 for (int k = 0; k < stage; k++)
                     sum += flowA[stage][k] * kq[k * STEEL_FLOW_COORDS + c];
                 raw[c] = currentQ[c] + h * sum;
             }
-            for (int d = worker; d < n; d += FLOW_WORKERS) {
+            for (int d = 0; d < n; d++) {
                 float sum = 0;
                 for (int k = 0; k < stage; k++)
                     sum += flowA[stage][k] * kv[k * MAX_DOFS + d];
@@ -292,13 +274,13 @@ kernel void steel_adaptive_flow(
             work+=evaluationCost;
         }
         reusePredictor = false;
-        for (int c = worker; c < nc; c += FLOW_WORKERS) {
+        for (int c = 0; c < nc; c++) {
             float sum = 0;
             for (int k = 0; k < 3; k++)
                 sum += flowB[k] * kq[k * STEEL_FLOW_COORDS + c];
             raw[c] = currentQ[c] + h * sum;
         }
-        for (int d = worker; d < n; d += FLOW_WORKERS) {
+        for (int d = 0; d < n; d++) {
             float sum = 0;
             for (int k = 0; k < 3; k++)
                 sum += flowB[k] * kv[k * MAX_DOFS + d];
@@ -310,7 +292,7 @@ kernel void steel_adaptive_flow(
             }
         }
         float error = 0;
-        for (int c = worker; c < nc; c += FLOW_WORKERS) {
+        for (int c = 0; c < nc; c++) {
             float sum = 0;
             for (int k = 1; k < 3; k++)
                 sum += flowE[k] * (kq[k * STEEL_FLOW_COORDS + c] - kq[c]);
@@ -318,7 +300,7 @@ kernel void steel_adaptive_flow(
             if (!isfinite(raw[c]))
                 error = INFINITY;
         }
-        for (int d = worker; d < n; d += FLOW_WORKERS) {
+        for (int d = 0; d < n; d++) {
             float sum = 0;
             for (int k = 1; k < 3; k++)
                 sum += flowE[k] * (kv[k * MAX_DOFS + d] - kv[d]);
@@ -333,14 +315,12 @@ kernel void steel_adaptive_flow(
                 if(!isfinite(stageT[d]))error=INFINITY;
             }
         }
-        flow_barrier();
-        error=flow_error_max(error);
         float factor = error > 0 ? clamp(0.9f * pow(error, -1.0f / 3), 0.2f, 2.0f) : 2;
         if (error <= 1) {
-            for (int c = worker; c < nc; c += FLOW_WORKERS) {
+            for (int c = 0; c < nc; c++) {
                 currentQ[c] = raw[c];
             }
-            for (int d = worker; d < n; d += FLOW_WORKERS) {
+            for (int d = 0; d < n; d++) {
                 currentV[d] = vStage[ds + d];
                 if(transporting)currentT[d]=stageT[d];
             }
@@ -349,7 +329,7 @@ kernel void steel_adaptive_flow(
             // A shortened final remainder is not an accuracy-driven rejection.
             // Preserve the proposal for the next physics step; its estimator
             // still rejects it if the force/contact update makes it too large.
-            if(worker==0) suggested[art] = remaining <= P.dt*1e-7f ? max(proposed,h) : h;
+            suggested[art] = remaining <= P.dt*1e-7f ? max(proposed,h) : h;
             if (remaining > P.dt * 1e-7f) {
                 evaluate(0);
                 work+=evaluationCost;
@@ -361,17 +341,16 @@ kernel void steel_adaptive_flow(
             break;
     }
     if (remaining > P.dt * 1e-7f) {
-        if(worker==0) failed[art] = 1;
-        for (int d = worker; d < n; d += FLOW_WORKERS)
+        failed[art] = 1;
+        for (int d = 0; d < n; d++)
             acceleration[ds + d] = NAN;
         return;
     }
-    for (int c = worker; c < nc; c += FLOW_WORKERS)
+    for (int c = 0; c < nc; c++)
         q[cs + c] = currentQ[c];
-    for (int d = worker; d < n; d += FLOW_WORKERS)
+    for (int d = 0; d < n; d++)
         acceleration[ds + d] = transporting ? currentT[d] : currentV[d];
-    flow_barrier();
-    for (int j = js + worker; j < je; j += FLOW_WORKERS) {
+    for (int j = js; j < je; j++) {
         int t = T_JT(j);
         if (t != JOINT_BALL && t != JOINT_FREE)
             continue;
@@ -380,8 +359,7 @@ kernel void steel_adaptive_flow(
         for (int k = 0; k < 4; k++)
             q[c + k] = r[k];
     }
-    flow_barrier();
-    for (int j = js + worker; j < je; j += FLOW_WORKERS) {
+    for (int j = js; j < je; j++) {
         int t = T_JT(j), c = T_JQS(j), d = T_JQD(j);
         if (t == JOINT_FIXED)
             continue;

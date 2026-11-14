@@ -33,8 +33,6 @@ func steelClassify(_ error: Error) -> steel_status {
         }
     case let error as SteelConfigurationError:
         switch error {
-        // Newton raises ValueError for this combination.
-        case .coloredRequiresPropagation: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         }
     case is SteelMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
@@ -489,12 +487,6 @@ final class SteelSimulation {
         guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
             throw SteelCError.invalid("row and contact pair capacities must be at least 1")
         }
-        let mode: SteelSolveMode
-        switch desc.solve_mode {
-        case steel_solve_mode(STEEL_SOLVE_SERIAL): mode = .serial
-        case steel_solve_mode(STEEL_SOLVE_COLORED): mode = .colored
-        default: throw SteelCError.invalid("unknown solve mode \(desc.solve_mode)")
-        }
         let response: SteelArticulatedContactResponse
         switch desc.contact_response {
         case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
@@ -514,8 +506,7 @@ final class SteelSimulation {
         case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
         default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
         }
-        // Newton's validation: colored requires propagation.
-        let configuration = try SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
+        let configuration = SteelSolverConfiguration(articulatedContactResponse: response)
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }

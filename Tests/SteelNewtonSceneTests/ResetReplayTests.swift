@@ -39,7 +39,7 @@ final class ResetReplayTests: XCTestCase {
 
     func run(_ compiled: CompiledScene, restore: Restore?) throws -> Rows {
         let solver = try SteelMetalSolver(model: compiled.model, options: compiled.options,
-                                         capacity: compiled.capacity, solveMode: .serial)
+                                         capacity: compiled.capacity)
         var state = compiled.initialState
         solver.upload(state, resetSolverHistory: true)
         let q0 = compiled.newtonJointQ(compiled.initialState)

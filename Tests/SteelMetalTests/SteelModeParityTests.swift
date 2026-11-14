@@ -4,9 +4,8 @@ import simd
 import SteelCore
 @testable import SteelMetal
 
-/// Newton's solve-mode matrix: `solve_mode` (serial | colored) and
-/// `articulated_contact_response` (immediate | propagation).
-/// See Documentation/Modes.md.
+/// Newton's `articulated_contact_response` (immediate | propagation) with the
+/// serial sweep. See Documentation/Modes.md.
 final class SteelModeParityTests: XCTestCase {
     static let identity = Quat(real: 1, imag: .zero)
 
@@ -58,29 +57,17 @@ final class SteelModeParityTests: XCTestCase {
 
     // MARK: - API and validation
 
-    func testConfigurationFollowsNewtonValidationAndDefaults() throws {
-        let defaults = try SteelSolverConfiguration()
+    func testConfigurationDefaultsAreNewtons() {
+        let defaults = SteelSolverConfiguration()
         XCTAssertEqual(defaults, .newtonDefault)
-        XCTAssertEqual(defaults.solveMode, .serial)
         XCTAssertEqual(defaults.articulatedContactResponse, .immediate)
-        XCTAssertEqual(SteelSolverConfiguration.throughput.description, "serial+immediate")
-        XCTAssertEqual(SteelSolverConfiguration.latency.description, "colored+propagation")
-        XCTAssertEqual(try SteelSolverConfiguration(solveMode: .serial,
-                                                   articulatedContactResponse: .propagation),
-                       .serialPropagation)
-        XCTAssertEqual(try SteelSolverConfiguration(solveMode: .colored,
-                                                   articulatedContactResponse: .propagation),
-                       .latency)
-        XCTAssertThrowsError(try SteelSolverConfiguration(solveMode: .colored)) { error in
-            XCTAssertEqual(error as? SteelConfigurationError, .coloredRequiresPropagation)
-        }
-        XCTAssertThrowsError(try SteelSolverConfiguration(
-            solveMode: .colored, articulatedContactResponse: .immediate))
-        XCTAssertEqual(Set(SteelSolverConfiguration.all.map(\.description)),
-                       ["serial+immediate", "serial+propagation", "colored+propagation"])
+        XCTAssertEqual(SteelSolverConfiguration.immediate.description, "immediate")
+        XCTAssertEqual(SteelSolverConfiguration.propagation.description, "propagation")
+        XCTAssertEqual(SteelSolverConfiguration(articulatedContactResponse: .propagation), .propagation)
+        XCTAssertEqual(SteelSolverConfiguration.all, [.immediate, .propagation])
     }
 
-    func testSolversExposeConfigurationAndKeepLegacyColoredSchedule() throws {
+    func testSolversExposeConfiguration() throws {
         let model = SteelModel(articulations: [Self.sliderWalker()], worlds: 2)
         for configuration in SteelSolverConfiguration.all {
             let gpu = try SteelMetalSolver(model: model, options: Self.options,
@@ -91,11 +78,6 @@ final class SteelModeParityTests: XCTestCase {
                                         configuration: configuration)
             XCTAssertEqual(cpu.articulatedContactResponse, configuration.articulatedContactResponse)
         }
-        // Source compatibility: the historical colored schedule of dense rows
-        // remains constructible, and reports that it is not a Newton mode.
-        let legacy = try SteelMetalSolver(model: model, solveMode: .colored)
-        XCTAssertEqual(legacy.articulatedContactResponse, .immediate)
-        XCTAssertNil(legacy.configuration)
     }
 
     func testPropagationRejectsLoopClosuresLoudly() throws {
@@ -109,15 +91,13 @@ final class SteelModeParityTests: XCTestCase {
         let model = SteelModel(articulations: [arm], worlds: 1, closures: [
             SteelLoopClosure(bodyA: -1, bodyB: 1, rA: F3(0.3, 0, 0), rB: F3(0.1, 0, 0), lockRotation: false),
         ])
-        for configuration in [SteelSolverConfiguration.serialPropagation, .latency] {
-            XCTAssertThrowsError(try SteelMetalSolver(model: model, configuration: configuration)) {
-                guard case .unsupported = $0 as? SteelConfigurationError else {
-                    return XCTFail("unexpected error \($0)")
-                }
+        XCTAssertThrowsError(try SteelMetalSolver(model: model, configuration: .propagation)) {
+            guard case .unsupported = $0 as? SteelConfigurationError else {
+                return XCTFail("unexpected error \($0)")
             }
-            XCTAssertThrowsError(try SteelCPUSolver(model: model, configuration: configuration))
         }
-        XCTAssertNoThrow(try SteelMetalSolver(model: model, configuration: .throughput))
+        XCTAssertThrowsError(try SteelCPUSolver(model: model, configuration: .propagation))
+        XCTAssertNoThrow(try SteelMetalSolver(model: model, configuration: .immediate))
     }
 
     // MARK: - Split response
@@ -129,7 +109,7 @@ final class SteelModeParityTests: XCTestCase {
         let model = SteelModel(articulations: [Self.sliderWalker()], worlds: 1, gravity: .zero)
         let options = Self.options
         let cpu = try SteelCPUSolver(model: model, options: options,
-                                    configuration: .serialPropagation)
+                                    configuration: .propagation)
         var state = SteelState(model: model)
         state.qd[0] = -0.5
         cpu.step(&state, dt: 1.0 / 240)
@@ -192,17 +172,15 @@ final class SteelModeParityTests: XCTestCase {
         initial.qd[8 + 2] = -0.7
         initial.qd[8] = 2.0    // world 1: arm swings down faster
         let steps = 90
-        let cpuImmediate = try stepCPU(model, .throughput, initial, steps: steps)
-        let cpuPropagation = try stepCPU(model, .serialPropagation, initial, steps: steps)
+        let cpuImmediate = try stepCPU(model, .immediate, initial, steps: steps)
+        let cpuPropagation = try stepCPU(model, .propagation, initial, steps: steps)
         assertClose(cpuPropagation, cpuImmediate, accuracy: 2e-4, "CPU propagation vs immediate")
-        let gpuImmediate = try stepMetal(model, .throughput, initial, steps: steps)
-        for configuration in [SteelSolverConfiguration.serialPropagation, .latency] {
-            let gpu = try stepMetal(model, configuration, initial, steps: steps)
-            assertClose(gpu, gpuImmediate, accuracy: 2e-4, "Metal \(configuration) vs immediate")
-        }
+        let gpuImmediate = try stepMetal(model, .immediate, initial, steps: steps)
+        let gpuPropagation = try stepMetal(model, .propagation, initial, steps: steps)
+        assertClose(gpuPropagation, gpuImmediate, accuracy: 2e-4, "Metal propagation vs immediate")
         // The arm tip reached the ground: its link carries propagation rows.
         let cpu = try SteelCPUSolver(model: model, options: Self.options,
-                                    configuration: .serialPropagation)
+                                    configuration: .propagation)
         var state = initial
         var armRows = 0
         for _ in 0..<steps {
@@ -215,8 +193,8 @@ final class SteelModeParityTests: XCTestCase {
         XCTAssertGreaterThan(armRows, 0)
     }
 
-    /// Shared joints: the Metal sweeps (serial and colored) reproduce the CPU
-    /// oracle, and propagation is a different algorithm than immediate here.
+    /// Shared joints: the Metal sweep reproduces the CPU oracle, and
+    /// propagation is a different algorithm than immediate here.
     func testSharedJointPropagationMetalMatchesCPU() throws {
         let model = SteelModel(articulations: [Self.sliderWalker(), Self.sliderWalker(at: 0.6)],
                               worlds: 3)
@@ -230,26 +208,22 @@ final class SteelModeParityTests: XCTestCase {
             }
         }
         let steps = 60
-        let cpuImmediate = try stepCPU(model, .throughput, initial, steps: steps)
-        let gpuImmediate = try stepMetal(model, .throughput, initial, steps: steps)
+        let cpuImmediate = try stepCPU(model, .immediate, initial, steps: steps)
+        let gpuImmediate = try stepMetal(model, .immediate, initial, steps: steps)
         assertClose(gpuImmediate, cpuImmediate, accuracy: 1e-4, "control: immediate Metal vs CPU")
 
-        let cpu = try stepCPU(model, .serialPropagation, initial, steps: steps)
-        for configuration in [SteelSolverConfiguration.serialPropagation, .latency] {
-            let gpu = try stepMetal(model, configuration, initial, steps: steps)
-            assertClose(gpu, cpu, accuracy: 1e-4, "Metal \(configuration) vs CPU propagation")
-        }
+        let cpu = try stepCPU(model, .propagation, initial, steps: steps)
+        let gpu = try stepMetal(model, .propagation, initial, steps: steps)
+        assertClose(gpu, cpu, accuracy: 1e-4, "Metal propagation vs CPU propagation")
         // With few sweeps the Jacobi-across-bodies iterates of propagation
         // differ from immediate Gauss-Seidel (both converge to one solution).
         var few = Self.options
         few.iterations = 2
-        let fewImmediate = try stepCPU(model, .throughput, initial, steps: 1, options: few)
-        let fewPropagation = try stepCPU(model, .serialPropagation, initial, steps: 1, options: few)
+        let fewImmediate = try stepCPU(model, .immediate, initial, steps: 1, options: few)
+        let fewPropagation = try stepCPU(model, .propagation, initial, steps: 1, options: few)
         var difference: Float = 0
         for (a, b) in zip(fewPropagation.qd, fewImmediate.qd) { difference = max(difference, abs(a - b)) }
         XCTAssertGreaterThan(difference, 1e-3, "split response must change the iterates")
-        let fewMetal = try stepMetal(model, .latency, initial, steps: 1, options: few)
-        assertClose(fewMetal, fewPropagation, accuracy: 1e-5, "unconverged colored propagation vs CPU")
         // Feet stay on the ground (no sinking), carriage supported.
         for w in 0..<3 {
             for walker in 0..<2 {
@@ -258,10 +232,9 @@ final class SteelModeParityTests: XCTestCase {
         }
     }
 
-    /// The colored propagation sweep runs units of one dependency level in
-    /// parallel; levels reproduce the serial order, so the two schedules
-    /// agree to rounding on a dense multi-body world.
-    func testColoredPropagationReproducesSerialSweep() throws {
+    /// A dense multi-body world: the Metal propagation sweep follows the CPU
+    /// oracle.
+    func testPropagationMetalMatchesCPUOnDenseWorld() throws {
         var articulations: [SteelArticulation] = []
         for k in 0..<6 {
             articulations.append(SteelSystemTests.freeBox(
@@ -289,11 +262,9 @@ final class SteelModeParityTests: XCTestCase {
             gpu.download(into: &state)
             return state
         }
-        let serial = try run(.serialPropagation)
-        let colored = try run(.latency)
-        assertClose(colored, serial, accuracy: 2e-5, "colored vs serial propagation")
+        let serial = try run(.propagation)
         let cpu = try SteelCPUSolver(model: model, options: Self.options,
-                                    configuration: .serialPropagation, capacity: capacity)
+                                    configuration: .propagation, capacity: capacity)
         var state = initial
         for _ in 0..<40 { cpu.step(&state, dt: 1.0 / 240) }
         // Free boxes and sliders share the CPU integrator; the revolute arm

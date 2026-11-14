@@ -67,7 +67,7 @@ final class SteelResidentProducerTests: XCTestCase {
         }
 
         func resident(capacity: SteelCapacity? = nil, policy: SteelResidentFailurePolicy = .strict,
-                      worldPairCapacity: Int? = nil, mode: SteelGPUSolveMode = .serial) throws
+                      worldPairCapacity: Int? = nil) throws
             -> (SteelResidentSolver, RigidContactGPUProducer) {
             let producer = try producer(worldPairCapacity: worldPairCapacity)
             let capacity = capacity ?? SteelCapacity(maxRowsPerWorld: max(compiled.recommendedRowsPerWorld, 256),
@@ -75,8 +75,7 @@ final class SteelResidentProducerTests: XCTestCase {
             let resident = try SteelResidentSolver(model: compiled.model, initialState: compiled.initialState,
                 producer: producer, bodyTargets: bodyTargets,
                 worldOrigins: Array(repeating: .zero, count: compiled.model.worldCount),
-                capacity: capacity, solveMode: mode,
-                articulatedContactResponse: mode == .colored ? .propagation : .immediate, failurePolicy: policy)
+                capacity: capacity, failurePolicy: policy)
             return (resident, producer)
         }
     }
@@ -92,20 +91,18 @@ final class SteelResidentProducerTests: XCTestCase {
     }
 
     func testSnapshotRestoreReplaysBitwiseWithProducer() throws {
-        for mode in [SteelGPUSolveMode.serial, .colored] {
-            let setup = try Setup(Self.pile(), worlds: 3)
-            let (resident, _) = try setup.resident(mode: mode)
-            try resident.run(steps: 40, dt: Self.dt)
-            let snapshot = try resident.snapshot()
-            try resident.run(steps: 60, dt: Self.dt)
-            let expected = try state(resident, setup.compiled)
-            XCTAssertGreaterThan(resident.lastRunContactPairDemand.max() ?? 0, 4, "the pile must be in contact")
-            try resident.restore(snapshot)
-            try resident.run(steps: 60, dt: Self.dt)
-            let replayed = try state(resident, setup.compiled)
-            XCTAssertEqual(replayed.q, expected.q, "\(mode)")
-            XCTAssertEqual(replayed.qd, expected.qd, "\(mode)")
-        }
+        let setup = try Setup(Self.pile(), worlds: 3)
+        let (resident, _) = try setup.resident()
+        try resident.run(steps: 40, dt: Self.dt)
+        let snapshot = try resident.snapshot()
+        try resident.run(steps: 60, dt: Self.dt)
+        let expected = try state(resident, setup.compiled)
+        XCTAssertGreaterThan(resident.lastRunContactPairDemand.max() ?? 0, 4, "the pile must be in contact")
+        try resident.restore(snapshot)
+        try resident.run(steps: 60, dt: Self.dt)
+        let replayed = try state(resident, setup.compiled)
+        XCTAssertEqual(replayed.q, expected.q)
+        XCTAssertEqual(replayed.qd, expected.qd)
     }
 
     func testBranchCopiesContactHistoryBitwiseWithProducer() throws {

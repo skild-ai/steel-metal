@@ -19,17 +19,15 @@ final class SteelAffinePatchTests: XCTestCase {
         }
         var options=SteelOptions();options.frictionEnabled=false
         options.contactRegularization=0;options.angularDamping=0;options.iterations=1
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu=try SteelMetalSolver(model:model,options:options,solveMode:mode)
-            var state=SteelState(model:model);gpu.upload(state)
-            try gpu.run(steps:1,dt:0.01,contacts:contacts);gpu.download(into:&state)
-            XCTAssertEqual(state.qd[2],0.01,accuracy:2e-6)
-            XCTAssertEqual(state.qd[3],0.03,accuracy:2e-6)
-            XCTAssertEqual(state.qd[4],0.02,accuracy:2e-6)
-            for p in points {
-                let gap:Float = -0.001+0.002*p.x-0.003*p.y
-                XCTAssertEqual(state.qd[2]+p.y*state.qd[3]-p.x*state.qd[4]+10*gap,0,accuracy:2e-6)
-            }
+        let gpu=try SteelMetalSolver(model:model,options:options)
+        var state=SteelState(model:model);gpu.upload(state)
+        try gpu.run(steps:1,dt:0.01,contacts:contacts);gpu.download(into:&state)
+        XCTAssertEqual(state.qd[2],0.01,accuracy:2e-6)
+        XCTAssertEqual(state.qd[3],0.03,accuracy:2e-6)
+        XCTAssertEqual(state.qd[4],0.02,accuracy:2e-6)
+        for p in points {
+            let gap:Float = -0.001+0.002*p.x-0.003*p.y
+            XCTAssertEqual(state.qd[2]+p.y*state.qd[3]-p.x*state.qd[4]+10*gap,0,accuracy:2e-6)
         }
     }
     func testTiltedHardPatchPreservesWitnessEquationsOnCPU() throws {

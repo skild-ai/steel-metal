@@ -10,7 +10,7 @@ import XCTest
 final class SessionTests: XCTestCase {
     func testStepsFramesAndResets() throws {
         let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        let session = try SimulationSession(content: content, backend: .metal(.serial))
+        let session = try SimulationSession(content: content, backend: .metal)
         let start = session.bodyPoses()
         XCTAssertEqual(start.count, 36)
         try session.step(frames: 3)
@@ -38,7 +38,7 @@ final class SessionTests: XCTestCase {
 
     func testBatchedWorldsHaveOnePosePerBodyAndWorld() throws {
         let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration(worlds: 3))
-        let session = try SimulationSession(content: content, backend: .metal(.serial))
+        let session = try SimulationSession(content: content, backend: .metal)
         try session.step()
         let poses = session.bodyPoses()
         XCTAssertEqual(poses.count, 3 * session.bodiesPerWorld)
@@ -50,7 +50,7 @@ final class SessionTests: XCTestCase {
     func testDefaultControllerDrivesTheDemo() throws {
         let content = try SimulationContent.demo(named: "armsweep", configuration: Fixtures.configuration())
         XCTAssertTrue(content.controller is KeyframeController)
-        let session = try SimulationSession(content: content, backend: .metal(.serial))
+        let session = try SimulationSession(content: content, backend: .metal)
         try session.step(frames: 60)
         let controller = try XCTUnwrap(content.controller as? KeyframeController)
         XCTAssertNotEqual(session.state.targetPos[controller.dofs[0]], 0, "the turret target has moved")

@@ -7,11 +7,10 @@ import simd
 ///
 /// A dense manipulation scene spends most of its time with almost every body
 /// resting on a support while one or two move. Those resting bodies still
-/// cost a contact pair, its rows, a color in the schedule and a solve every
-/// substep. Sleeping removes all of that: the integrator skips the
-/// articulation, and any pair whose dynamic sides are all asleep is dropped
-/// before it is uploaded, so it never reaches the row builder or the
-/// coloring.
+/// cost a contact pair, its rows and a solve every substep. Sleeping removes
+/// all of that: the integrator skips the articulation, and any pair whose
+/// dynamic sides are all asleep is dropped before it is uploaded, so it never
+/// reaches the row builder.
 ///
 /// Scope is deliberately narrow. Only a single-body free articulation, a
 /// free rigid body, is eligible. An articulated mechanism keeps running, so

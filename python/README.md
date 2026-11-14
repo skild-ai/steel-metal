@@ -78,7 +78,8 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
   restore replay bitwise and a state-only copy does not; state writes of chosen worlds from
   numpy and MLX, validated; per-world reset states; Newton's history reset; the isolate and reset
   failure policies keep the other worlds bitwise; strict recovery by resetting the failed world;
-  Newton's colored-requires-propagation error; pipelined steps equal blocking steps.
+  an unknown contact response is rejected and propagation runs; pipelined steps equal blocking
+  steps.
 - `tests/test_mpc.py`: random shooting over branched worlds swings a pendulum upright.
 - `tests/test_randomization.py`: per-world masses, frictions and gains; seeded and reproducible.
 - `tests/test_relocation.py`: a staged copy runs from a temporary directory with its own shaders.

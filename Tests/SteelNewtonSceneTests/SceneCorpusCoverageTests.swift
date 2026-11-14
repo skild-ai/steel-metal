@@ -94,7 +94,7 @@ final class SceneCorpusCoverageTests: XCTestCase {
             return row
         }
         row.cpu = step(compiled, .cpu)
-        row.metal = step(compiled, .metal(.serial))
+        row.metal = step(compiled, .metal)
         return row
     }
 

@@ -138,17 +138,15 @@ final class SteelClosureTests: XCTestCase {
         XCTAssertEqual(cpu.brokenClosureCount, 0)
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }
-        for mode in SteelGPUSolveMode.allCases {
-            let metal = try SteelMetalSolver(
-                model: model, options: options, solveMode: mode)
-            var metalState = compiled.initialState
-            metalState.qd[3] = 4
-            metal.upload(metalState)
-            try metal.run(steps: 1, dt: dt)
-            XCTAssertEqual(metal.brokenClosureCount, 1, mode.rawValue)
-            metal.resetHistory()
-            XCTAssertEqual(metal.brokenClosureCount, 0, mode.rawValue)
-        }
+        let metal = try SteelMetalSolver(
+            model: model, options: options)
+        var metalState = compiled.initialState
+        metalState.qd[3] = 4
+        metal.upload(metalState)
+        try metal.run(steps: 1, dt: dt)
+        XCTAssertEqual(metal.brokenClosureCount, 1)
+        metal.resetHistory()
+        XCTAssertEqual(metal.brokenClosureCount, 0)
     }
 
     func testPinnedRopeHoldsWithBoundedEnergy() throws {
@@ -383,21 +381,39 @@ final class SteelClosureTests: XCTestCase {
         guard MTLCreateSystemDefaultDevice() != nil else { return }
         let reader = SteelCPUSolver(
             model: compiled.model, options: options, capacity: capacity)
-        for mode in SteelGPUSolveMode.allCases {
-            let metal = try SteelMetalSolver(
-                model: compiled.model, options: options, capacity: capacity,
-                solveMode: mode)
-            var metalState = compiled.initialState
-            metal.upload(metalState)
-            for _ in 0..<240 {
-                try metal.run(steps: 1, dt: dt,
-                              contacts: contacts(metalState, reader: reader))
-                metal.download(into: &metalState)
+        let metal = try SteelMetalSolver(
+            model: compiled.model, options: options, capacity: capacity)
+        var metalState = compiled.initialState
+        metal.upload(metalState)
+        for _ in 0..<240 {
+            try metal.run(steps: 1, dt: dt,
+                          contacts: contacts(metalState, reader: reader))
+            metal.download(into: &metalState)
+        }
+        XCTAssertTrue(metalState.qd.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(
+            metal.brokenClosureCount, 0,
+            "the projectile did not fracture the Metal wall")
+    }
+
+    func testRowCapacityDropsOnlyCompleteClosures() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil,"Metal unavailable")
+        let bodies = (0..<5).map { _ in SteelArticulation(
+            bodies: [SteelBody(mass: 1,inertia: F3(repeating: 1),shape: .none)],
+            joints: [SteelJoint(type: .free,parent: -1,child: 0)]) }
+        var model = SteelModel(articulations: bodies,worlds: 2,gravity: .zero,
+            closures: (0..<4).map { SteelLoopClosure(bodyA: Int32($0),bodyB: Int32($0+1),
+                rA: .zero,rB: .zero,lockRotation: $0.isMultiple(of: 2)) })
+        model.groundEnabled = false
+        for rows in [5,11] {
+            let gpu = try SteelMetalSolver(model: model,
+                capacity: SteelCapacity(maxRowsPerWorld: rows))
+            gpu.upload(SteelState(model: model))
+            XCTAssertThrowsError(try gpu.run(steps: 1,dt: 1/240))
+            for usage in gpu.rowCapacityUsage {
+                XCTAssertEqual(usage.demanded,18)
+                XCTAssertEqual(usage.emitted,rows == 5 ? 3 : 9)
             }
-            XCTAssertTrue(metalState.qd.allSatisfy(\.isFinite), mode.rawValue)
-            XCTAssertGreaterThan(
-                metal.brokenClosureCount, 0,
-                "the projectile did not fracture the Metal wall (\(mode))")
         }
     }
 }

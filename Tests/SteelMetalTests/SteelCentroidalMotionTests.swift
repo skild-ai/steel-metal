@@ -54,16 +54,16 @@ final class SteelCentroidalMotionTests: XCTestCase {
       return (center / 6, momentum / 6)
     }
     for rate in [60, 240] {
-      for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+      for metal in [false, true] {
         var state = SteelState(model: model)
         state.qd[3] = 0.6
         state.qd[6] = -0.3
         state.qd[9] = 0.15
         let before = properties(state)
-        if let mode {
+        if metal {
           let gpu = try SteelMetalSolver(
             model: model, options: options,
-            capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: mode)
+            capacity: SteelCapacity(maxRowsPerWorld: 16))
           gpu.upload(state)
           try gpu.run(steps: rate, dt: 1 / Float(rate))
           gpu.download(into: &state)
@@ -74,7 +74,7 @@ final class SteelCentroidalMotionTests: XCTestCase {
         let after = properties(state)
         let error = length(after.0 - (before.0 + before.1 + gravity / 2))
         print(
-          "CENTROIDAL_BALLISTIC mode=\(String(describing: mode)) rate=\(rate) COMError=\(error)")
+          "CENTROIDAL_BALLISTIC mode=\(metal ? "metal" : "cpu") rate=\(rate) COMError=\(error)")
         XCTAssertLessThan(error, 0.002)
         XCTAssertLessThan(length(after.1 - (before.1 + gravity)), 0.002)
       }
@@ -83,7 +83,7 @@ final class SteelCentroidalMotionTests: XCTestCase {
 
   func testFloatingMechanismLinearMomentumAndForceResponse() throws {
     try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-    for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+    for metal in [false, true] {
       for rate in [60, 240] {
         for forced in [false, true] {
           for frame in [
@@ -101,11 +101,9 @@ final class SteelCentroidalMotionTests: XCTestCase {
             options.iterations = 0
             options.velocityIterations = 0
             let solver = SteelCPUSolver(model: model, options: options)
-            let gpu = try mode.map {
-              try SteelMetalSolver(
+            let gpu = metal ? try SteelMetalSolver(
                 model: model, options: options,
-                capacity: SteelCapacity(maxRowsPerWorld: 16), solveMode: $0)
-            }
+                capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
             let reader = SteelCPUSolver(model: model, options: options)
             let audit = SteelIntegrationAuditTests()
             var state = SteelState(model: model)
@@ -149,7 +147,7 @@ final class SteelCentroidalMotionTests: XCTestCase {
                 angularError, length(measured.angularMomentum - before.angularMomentum))
             }
             print(
-              "CENTROIDAL_MECHANISM mode=\(String(describing: mode)) rate=\(rate) forced=\(forced) momentumError=\(momentumError) workBalanceError=\(energyError) angularError=\(angularError)"
+              "CENTROIDAL_MECHANISM mode=\(metal ? "metal" : "cpu") rate=\(rate) forced=\(forced) momentumError=\(momentumError) workBalanceError=\(energyError) angularError=\(angularError)"
             )
             XCTAssertLessThan(momentumError, 0.002)
             XCTAssertLessThan(energyError, 0.02)

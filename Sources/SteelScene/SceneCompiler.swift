@@ -202,7 +202,7 @@ struct CompileBuilder {
             ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
             : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
         return CompiledScene(
-            model: model, options: solverOptions, solveMode: d.solver.solveMode,
+            model: model, options: solverOptions,
             articulatedContactResponse: d.solver.articulatedContactResponse,
             initialState: SteelState(model: model), dt: d.timing.stepDuration, substeps: d.timing.substeps,
             worldCount: worldCount, capacity: capacity, issues: issues,

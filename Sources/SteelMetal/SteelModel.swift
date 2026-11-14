@@ -490,23 +490,11 @@ public struct SteelOptions: Sendable {
     /// `velocityIterations`; nil keeps the full position budget. A lower cap
     /// trades completion accuracy for latency and must be qualified per task.
     public var impactCompletionIterations: Int? = nil
-    /// Contact pairs sharing a body that one Colored wave may solve at once.
-    /// Above one, those pairs relax against split body masses and the body
-    /// takes the averaged change (mass splitting), which cuts the wave count
-    /// at some cost in convergence per sweep; the accumulation is atomic and
-    /// therefore not bit-reproducible. Applies to point-contact pair units on
-    /// the host-colored schedule; two is the qualified value, four is unstable.
-    public var concurrentContactsPerBody: Int = 1
     /// Let articulations that have held still stop being simulated. A dense
     /// manipulation scene spends most of its time with almost every body at
-    /// rest on a support; those bodies still cost rows, colors and a solve
-    /// every substep. A sleeping articulation is skipped by the integrator
-    /// and its contact pairs with other sleepers are dropped before upload.
-    /// Stop sweeping a world once no impulse in it changed by more than this
-    /// (N·s) during a sweep. The remaining sweeps of that pass are skipped
-    /// on the device; the host still encodes them, so the cost of a skipped
-    /// sweep is one empty dispatch per colour wave. Zero disables it.
-    public var sweepResidualTolerance: Float = 0
+    /// rest on a support; those bodies still cost rows and a solve every
+    /// substep. A sleeping articulation is skipped by the integrator and its
+    /// contact pairs with other sleepers are dropped before upload.
     public var sleepEnabled: Bool = false
     /// Speeds a body must stay below to be considered at rest.
     public var sleepLinearSpeed: Float = 0.004        // m/s
@@ -797,7 +785,7 @@ public struct SteelModel: Sendable {
     public var closureFracture: [Float] = []
     public var closureFractureLinear: [Int32] = []
     /// Closures that start released. A runtime slot reserves its rows and
-    /// schedule position without constraining anything until the host binds
+    /// row position without constraining anything until the host binds
     /// it; without this it would weld its placeholder body on the first step.
     public var closureStartsReleased: [Int32] = []
     public var closureWorldStart: [Int32] = [0]

@@ -11,7 +11,7 @@ import XCTest
 final class HeadlessRenderTests: XCTestCase {
     static let width = 480, height = 300
 
-    func capture(_ content: SimulationContent, backend: DemoBackend = .metal(.serial)) throws -> HeadlessCapture {
+    func capture(_ content: SimulationContent, backend: DemoBackend = .metal) throws -> HeadlessCapture {
         HeadlessCapture(stage: try ViewerStage.session(content, backend: backend, playing: false),
                         width: Self.width, height: Self.height)
     }

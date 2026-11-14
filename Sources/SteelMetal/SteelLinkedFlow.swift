@@ -13,15 +13,12 @@ final class SteelLinkedFlow {
     let warmAcceptancePipeline: MTLComputePipelineState
     let curvatureTargetPipeline: MTLComputePipelineState
     let pipeline: MTLComputePipelineState
-    let sharedPipeline: MTLComputePipelineState?
     let predictionPipeline: MTLComputePipelineState
-    let sharedPredictionPipeline: MTLComputePipelineState?
     let acceleration, stageCoordinates, stageVelocity: MTLBuffer
     let failed: MTLBuffer
     let suggested: MTLBuffer
     let coordinates: MTLBuffer
     let centroidalTargets: MTLBuffer
-    let jointLevels: MTLBuffer
 
     static func eligibility(_ model: SteelModel) -> [Bool] {
         let isolated = model.freeRotationFlows
@@ -69,16 +66,6 @@ final class SteelLinkedFlow {
             activeBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
         }
         activeArticulations = activeBuffer
-        var levels = [Int32](repeating: 0, count: model.jointCount)
-        for j in (0..<model.jointCount).reversed() {
-            let parent = Int(model.jointAncestor[j])
-            if parent >= 0 { levels[parent] = max(levels[parent], levels[j] + 1) }
-        }
-        let levelBuffer = try buffer(levels.count * 4, "Steel kinetic tree levels")
-        levels.withUnsafeBytes { bytes in
-            levelBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
-        }
-        jointLevels = levelBuffer
         let width = active.map { Int(model.articulationDofCount[$0]) }.max()!
         let jointRanges = active.map { Int(model.articulationJointStart[$0])..<Int(model.articulationJointStart[$0 + 1]) }
         let jointCount = jointRanges.map(\.count).max()!
@@ -97,7 +84,7 @@ final class SteelLinkedFlow {
             "STEEL_LINKED_FLOW_LIBRARY": 1, "STEEL_LINKED_DOFS": width,
             "STEEL_BLOCK_DOFS": gpu.rowBlockDofs, "STEEL_MAX_ROWS": gpu.maxRows,
             "STEEL_ABA_MAX_JOINTS": jointCount, "STEEL_ABA_MAX_JOINT_DOF": jointWidth,
-            "STEEL_FLOW_COORDS": coordinateCount, "STEEL_FLOW_SHARED": 0,
+            "STEEL_FLOW_COORDS": coordinateCount,
         ].mapValues { NSNumber(value: $0) }
         func makePipeline(_ library: MTLLibrary, predicting: Bool) throws -> MTLComputePipelineState {
             let constants=MTLFunctionConstantValues()
@@ -113,20 +100,6 @@ final class SteelLinkedFlow {
         curvatureTargetPipeline = try device.makeLabeledPipeline(library.makeFunction(name:"steel_update_curvature_targets")!)
         pipeline = try makePipeline(library,predicting:false)
         predictionPipeline = try makePipeline(library,predicting:true)
-        options.preprocessorMacros!["STEEL_FLOW_SHARED"] = NSNumber(value: 1)
-        // Both layouts execute the same equations. A large articulation must
-        // remain supported when its shared workspace exceeds this GPU's limit.
-        if let sharedLibrary = try? SteelShaderResources.library(device: device, source: source, options: options),
-           let state = try? makePipeline(sharedLibrary,predicting:false),
-           let prediction = try? makePipeline(sharedLibrary,predicting:true),
-           state.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength,
-           prediction.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength {
-            sharedPipeline = state
-            sharedPredictionPipeline = prediction
-        } else {
-            sharedPipeline = nil
-            sharedPredictionPipeline = nil
-        }
         previousProjection = try buffer(gpu.bRowLambda.length, "Steel previous projected curvature")
         acceleration = try buffer(gpu.bQd.length, "Steel kinetic acceleration")
         stageCoordinates = try buffer(gpu.bQ.length, "Steel kinetic stage coordinates")
@@ -146,8 +119,7 @@ final class SteelLinkedFlow {
                 _ parameters: SteelMetalSolver.Params, predictionVelocity: MTLBuffer? = nil) {
         var parameters = parameters, tolerance: Float = 5e-4
         let predicting=parameters.velocityPass==3
-        let shared = gpu.solveMode == .colored ? (predicting ? sharedPredictionPipeline : sharedPipeline) : nil
-        let selected = shared ?? (predicting ? predictionPipeline : pipeline)
+        let selected = predicting ? predictionPipeline : pipeline
         encoder.setComputePipelineState(selected)
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (index, name) in ["topo", "dofParams", "jointXp", "jointXc", "jointAxis",
@@ -162,17 +134,12 @@ final class SteelLinkedFlow {
                               gpu.bRowCount, gpu.bRowBlockMeta].enumerated() {
             encoder.setBuffer(value, offset: 0, index: index + 18)
         }
-        for (index, value) in [gpu.bBodyComWorld, gpu.bJointS, centroidalTargets, jointLevels].enumerated() {
+        for (index, value) in [gpu.bBodyComWorld, gpu.bJointS, centroidalTargets].enumerated() {
             encoder.setBuffer(value, offset: 0, index: index + 24)
         }
         encoder.setBuffer(gpu.bRowType, offset: 0, index: 28)
-        if shared != nil {
-            encoder.dispatchThreadgroups(MTLSize(width: activeCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        } else {
-            encoder.dispatchThreads(MTLSize(width: activeCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(32, selected.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        }
+        encoder.dispatchThreads(MTLSize(width: activeCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(32, selected.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 
     func beginContactCorrection(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,

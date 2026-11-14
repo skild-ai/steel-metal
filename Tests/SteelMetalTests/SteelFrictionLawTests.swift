@@ -7,7 +7,7 @@ import SteelCollision
 
 final class SteelFrictionLawTests: XCTestCase {
     func testOpposingForceOnCPU() throws { try checkOpposingForce(backends:["cpu"]) }
-    func testOpposingForceOnMetal() throws { try checkOpposingForce(backends:["serial","colored"]) }
+    func testOpposingForceOnMetal() throws { try checkOpposingForce(backends:["serial"]) }
 
     private func checkOpposingForce(backends: [String]) throws {
         let art=SteelArticulation(bodies:[SteelBody(mass:1,inertia:F3(repeating:1),shape:.none)],
@@ -32,8 +32,7 @@ final class SteelFrictionLawTests: XCTestCase {
                     }
                 }
                 let cpu=SteelCPUSolver(model:model,options:options)
-                let gpu=backend=="cpu" ? nil:try SteelMetalSolver(model:model,options:options,
-                    solveMode:backend=="serial" ? .serial:.colored)
+                let gpu=backend=="cpu" ? nil:try SteelMetalSolver(model:model,options:options)
                 gpu?.upload(state)
                 for step in 1...Int(hz/10) {
                     var contacts=RigidContactStream(capacity:worlds*points.count)
@@ -76,12 +75,11 @@ final class SteelFrictionLawTests: XCTestCase {
         model.groundEnabled=false;model.contactBodyOfShape=[1,-1]
         var options=SteelOptions();options.iterations=2;options.velocityIterations=1
         options.contactRegularization=0;options.angularDamping=0
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             var state=SteelState(model:model)
             for w in 0..<33 { state.qd[w*2+1] = -0.01;state.appliedTau[w*2+1]=5 }
             let cpu=SteelCPUSolver(model:model,options:options)
-            let gpu=backend=="cpu" ? nil:try SteelMetalSolver(model:model,options:options,
-                solveMode:backend=="serial" ? .serial:.colored)
+            let gpu=backend=="cpu" ? nil:try SteelMetalSolver(model:model,options:options)
             gpu?.upload(state)
             for step in 1...4 {
                 var contacts=RigidContactStream(capacity:33)
@@ -117,13 +115,13 @@ final class SteelFrictionLawTests: XCTestCase {
                         pointA:p,thicknessA:0,pointB:p,thicknessB:0,normal:F3(0,0,-1),friction:0.25),
                         material:RigidContactMaterial(restitution:0,staticFriction:0.75))
                 }}
-                for omega: Float in [0.7,1,1.3] { for backend in ["cpu","serial","colored"] {
+                for omega: Float in [0.7,1,1.3] { for backend in ["cpu","serial"] {
                     options.omega=omega
                     var state=SteelState(model:model)
                     state.appliedTau[0]=7.4*mass;state.appliedTau[6]=7.6*mass
                     if backend=="cpu" { try SteelCPUSolver(model:model,options:options).step(&state,contacts:contacts,dt:1/240) }
                     else {
-                        let gpu=try SteelMetalSolver(model:model,options:options,solveMode:backend=="serial" ? .serial:.colored)
+                        let gpu=try SteelMetalSolver(model:model,options:options)
                         gpu.upload(state);try gpu.run(steps:1,dt:1/240,contacts:contacts);gpu.download(into:&state)
                     }
                     let context="\(backend) patch=\(patch) omega=\(omega) mass=\(mass)"
@@ -151,7 +149,7 @@ final class SteelFrictionLawTests: XCTestCase {
                     pointA:p,thicknessA:0,pointB:p,thicknessB:0,normal:F3(0,0,-1),friction:0.25),
                     material:RigidContactMaterial(restitution:0,staticFriction:0.75))
             }
-            for backend in ["cpu","serial","colored"] {
+            for backend in ["cpu","serial"] {
                 var state=SteelState(model:model)
                 // The free predictor is exactly at rest, admitting a zero
                 // net tangential impulse. Physical motion nevertheless stops
@@ -159,7 +157,7 @@ final class SteelFrictionLawTests: XCTestCase {
                 state.qd[0] = -9/240;state.appliedTau[0]=9
                 if backend=="cpu" { try SteelCPUSolver(model:model,options:options).step(&state,contacts:contacts,dt:1/240) }
                 else {
-                    let gpu=try SteelMetalSolver(model:model,options:options,solveMode:backend=="serial" ? .serial:.colored)
+                    let gpu=try SteelMetalSolver(model:model,options:options)
                     XCTAssertNotNil(gpu.contactTrees)
                     gpu.upload(state);try gpu.run(steps:1,dt:1/240,contacts:contacts);gpu.download(into:&state)
                 }
@@ -184,15 +182,14 @@ final class SteelFrictionLawTests: XCTestCase {
             material: RigidContactMaterial(restitution: 0, staticFriction: 0.75))
         for load: Float in [0.5, 0.9] {
             let expected: Float = load < 0.75 ? 0 : (load-0.25)*9.81*0.01
-            for backend in ["cpu", "serial", "colored"] {
+            for backend in ["cpu", "serial"] {
                 var state = SteelState(model: model)
                 state.appliedTau[0] = load*9.81
                 if backend == "cpu" {
                     let cpu = SteelCPUSolver(model: model, options: options)
                     try cpu.step(&state, contacts: contacts, dt: 0.01)
                 } else {
-                    let gpu = try SteelMetalSolver(model: model, options: options,
-                        solveMode: backend == "serial" ? .serial : .colored)
+                    let gpu = try SteelMetalSolver(model: model, options: options)
 
                     gpu.upload(state)
                     try gpu.run(steps: 1, dt: 0.01, contacts: contacts)
@@ -234,7 +231,7 @@ final class SteelFrictionLawTests: XCTestCase {
             let h: Float = 1/240
             for load: Float in [0.5,0.9] {
               for distribution in ["uniform", "support", "end"] {
-                for backend in ["cpu","serial","colored"] {
+                for backend in ["cpu","serial"] {
                     var state = SteelState(model: m)
                     if distribution == "uniform" {
                         for b in 0..<count { state.appliedTau[b*6] = 10*load }
@@ -250,8 +247,7 @@ final class SteelFrictionLawTests: XCTestCase {
                         let rows = cpu.rows[0]
                         support = (0..<rows.count).filter { rows.type[$0] == .contact }.reduce(Float(0)) { $0+rows.lambda[$1] }
                     } else {
-                        let gpu = try SteelMetalSolver(model: m,options: options,
-                            solveMode: backend == "serial" ? .serial : .colored)
+                        let gpu = try SteelMetalSolver(model: m,options: options)
 
                         gpu.upload(state);try gpu.run(steps: 1,dt: h,contacts: contacts);gpu.download(into: &state)
                         let snap = gpu.debugSnapshot()
@@ -279,11 +275,11 @@ final class SteelFrictionLawTests: XCTestCase {
     }
 
     func testSlidingUsesDynamicFrictionOnMetal() throws {
-        try checkSlidingUntilStopping(backends: ["serial", "colored"])
-        try checkSlidingUntilStopping(backends: ["serial", "colored"], spin: true)
-        try checkSlidingUntilStopping(backends: ["serial", "colored"], spin: true, dynamicFriction: 0)
-        try checkSlidingUntilStopping(backends: ["serial", "colored"], worlds: 33, articulated: true)
-        try checkSlidingUntilStopping(backends: ["serial", "colored"], spin: true, worlds: 33)
+        try checkSlidingUntilStopping(backends: ["serial"])
+        try checkSlidingUntilStopping(backends: ["serial"], spin: true)
+        try checkSlidingUntilStopping(backends: ["serial"], spin: true, dynamicFriction: 0)
+        try checkSlidingUntilStopping(backends: ["serial"], worlds: 33, articulated: true)
+        try checkSlidingUntilStopping(backends: ["serial"], spin: true, worlds: 33)
     }
 
     private func checkSlidingUntilStopping(backends: [String], spin: Bool = false,
@@ -316,8 +312,7 @@ final class SteelFrictionLawTests: XCTestCase {
             let coordinates = state.q.count/worlds
             for w in 0..<worlds { state.qd[w*dofs+coordinate] = w%3==0 ? 1:w%3==1 ? slow:0 }
             let cpu = SteelCPUSolver(model: model,options: options)
-            let gpu = backend == "cpu" ? nil : try SteelMetalSolver(model: model,options: options,
-                solveMode: backend == "serial" ? .serial : .colored)
+            let gpu = backend == "cpu" ? nil : try SteelMetalSolver(model: model,options: options)
 
             gpu?.upload(state)
             for step in 1...6 {
@@ -422,7 +417,7 @@ final class SteelFrictionLawTests: XCTestCase {
             options.velocityIterations = 0
             options.angularDamping = 0
             options.contactRegularization = 0
-            for backend in ["cpu", "serial", "colored"] {
+            for backend in ["cpu", "serial"] {
                 var state = SteelState(model: model)
                 state.qd[0] = 3
                 state.qd[1] = 2
@@ -439,8 +434,7 @@ final class SteelFrictionLawTests: XCTestCase {
                     try cpu.step(&state, contacts: contacts, dt: 0.01)
                     snapshot = cpu.debugSnapshot(state: state)
                 } else {
-                    let gpu = try SteelMetalSolver(model: model, options: options,
-                        solveMode: backend == "serial" ? .serial : .colored)
+                    let gpu = try SteelMetalSolver(model: model, options: options)
 
                     gpu.upload(state)
                     try gpu.run(steps: 1, dt: 0.01, contacts: contacts)
@@ -487,10 +481,10 @@ final class SteelFrictionLawTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 12; options.velocityIterations = 1
         options.contactRegularization = 0; options.angularDamping = 0
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             let cpu = SteelCPUSolver(model:compiled.model,options:options,capacity:capacity)
             let gpu = backend=="cpu" ? nil:try SteelMetalSolver(model:compiled.model,
-                options:options,capacity:capacity,solveMode:backend=="serial" ? .serial:.colored)
+                options:options,capacity:capacity)
             let producer = try RigidContactCPUProducer(scene:scene)
             var state = compiled.initialState
             gpu?.upload(state)

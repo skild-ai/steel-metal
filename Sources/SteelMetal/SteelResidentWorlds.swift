@@ -113,7 +113,7 @@ public enum SteelResidentStateSlot: Sendable {
 
 /// The complete per-world state of some worlds at one step: q, qd and every
 /// piece of solver history (warm starts, friction anchors, staged contacts,
-/// colors, row impulses, closure fracture, integrator step control, mass
+/// row impulses, closure fracture, integrator step control, mass
 /// factor). Held in GPU memory; restore it with `SteelResidentSolver.restore`.
 public final class SteelResidentSnapshot {
     /// The worlds it was taken from, in row order.
@@ -139,7 +139,7 @@ public final class SteelResidentSnapshot {
 /// One per-world region of a solver buffer, in 32-bit words: world w owns
 /// words [base + w * stride, base + w * stride + width).
 struct SteelResidentSegment {
-    enum Kind: UInt32 { case raw = 0, anchor, color, field, rearm, template }
+    enum Kind: UInt32 { case raw = 0, anchor, field, rearm, template }
     let name: String
     let buffer: MTLBuffer
     let base, stride, width: Int
@@ -195,7 +195,6 @@ final class SteelResidentWorldOps {
         let arts = model.articulationCount / worlds
         let closures = model.closureBodyA.count / worlds
         let warmRows = SteelWarmLayout.rowsPerPair
-        let colorsPerPair = SteelWarmLayout.rowsPerPair / SteelWarmLayout.rowsPerContact
         let anchorWords = SteelMetalSolver.patchFrictionAnchorStride / 4
         let closureWords = SteelMetalSolver.closureWords * 4
         // Pair slots of one world: the built-in pairs are replicated per world
@@ -229,8 +228,6 @@ final class SteelResidentWorldOps {
         let anchors = S(name: "friction anchors", buffer: solver.bPatchFrictionAnchor, base: 0,
                         stride: pairs * anchorWords, width: pairs * anchorWords,
                         kind: .anchor, record: anchorWords, field: 16)
-        let colors = S(name: "identity colors", buffer: solver.bIdentityColor, base: 0,
-                       stride: pairs * colorsPerPair, width: pairs * colorsPerPair, kind: .color)
         let rowLambda = S(name: "row impulses", buffer: solver.bRowLambda, base: 0, stride: rows, width: rows)
         let positionLambda = S(name: "position impulses", buffer: solver.bPositionLambda, base: 0,
                                stride: rows, width: rows)
@@ -248,7 +245,7 @@ final class SteelResidentWorldOps {
             linked = [S(name: "kinetic failure", buffer: flow.failed, base: 0, stride: arts, width: arts),
                       S(name: "kinetic interval", buffer: flow.suggested, base: 0, stride: arts, width: arts)]
         }
-        var clearList = [warmPairs, warmClosures, anchors, colors, rowLambda, positionLambda, rearm] + linked
+        var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + linked
         if let preparation {
             clearList.append(S(name: "occupied pair slots", buffer: preparation.occupied, base: 0,
                                stride: pairs, width: pairs))
@@ -281,7 +278,7 @@ final class SteelResidentWorldOps {
                         stride: pairs * SteelMetalSolver.slotsPerPair * 2,
                         width: pairs * SteelMetalSolver.slotsPerPair * 2)]
         }
-        carried = ([warmPairs, warmClosures, anchors, colors, rowLambda, positionLambda] + linked + extra)
+        carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + linked + extra)
             .filter { $0.width > 0 }
 
         var starts: [UInt32] = []

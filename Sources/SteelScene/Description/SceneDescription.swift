@@ -52,13 +52,11 @@ public struct SceneDescription: Sendable {
     /// bodies set it, `angularDamping`; everything else is passed through.
     public struct Solver: Sendable {
         public var options: SteelOptions
-        public var solveMode: SteelSolveMode
         public var articulatedContactResponse: SteelArticulatedContactResponse
 
-        public init(options: SteelOptions = Solver.defaultOptions, solveMode: SteelSolveMode = .serial,
+        public init(options: SteelOptions = Solver.defaultOptions,
                     articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
             self.options = options
-            self.solveMode = solveMode
             self.articulatedContactResponse = articulatedContactResponse
         }
 

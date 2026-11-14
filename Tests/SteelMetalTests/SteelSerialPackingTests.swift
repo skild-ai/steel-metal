@@ -6,7 +6,7 @@ import SteelCore
 
 final class SteelSerialPackingTests: XCTestCase {
     func testUnequalArticulatedWorldsAndPartialGroupsRemainIndependent() throws {
-        func run(_ worlds: Int, firstCase: Int = 0, steps: Int, switchModes: Bool = false) throws -> (SteelState, Int, Int, [Int32]) {
+        func run(_ worlds: Int, firstCase: Int = 0, steps: Int) throws -> (SteelState, Int, Int, [Int32]) {
             let model = SteelModel(articulations: [SteelChainTests.freeBaseBiped(),
                 SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 2,
                     restitution: 0.4, at: F3(2,0,0.1))], worlds: worlds)
@@ -30,14 +30,7 @@ final class SteelSerialPackingTests: XCTestCase {
                 }
             }
             gpu.upload(state)
-            if switchModes {
-                for mode: SteelGPUSolveMode in [.serial, .colored, .serial] {
-                    gpu.solveMode = mode
-                    try gpu.run(steps: steps/3, dt: 1/240)
-                }
-            } else {
-                try gpu.run(steps: steps, dt: 1/240)
-            }
+            try gpu.run(steps: steps, dt: 1/240)
             gpu.download(into: &state)
             XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite))
             let counts = Array(UnsafeBufferPointer(start: gpu.bRowCount.contents()
@@ -55,12 +48,6 @@ final class SteelSerialPackingTests: XCTestCase {
             XCTAssertEqual(Array(a.0.qd[w*a.2..<(w+1)*a.2]),
                            Array(a.0.qd[(w%7)*a.2..<(w%7+1)*a.2]))
         }
-        // Switching into colored and back must restore the packed dispatch
-        // while retaining per-world warm history and independent state.
-        let switched = try run(37,steps: 48,switchModes: true)
-        let switchedWide = try run(65,steps: 48,switchModes: true)
-        XCTAssertEqual(switched.0.q, Array(switchedWide.0.q.prefix(switched.0.q.count)))
-        XCTAssertEqual(switched.0.qd, Array(switchedWide.0.qd.prefix(switched.0.qd.count)))
         // Independent ordinary 32-lane solve; one step isolates arithmetic order
         // from contact-rich trajectory divergence. No force or material retuning.
         let packed = try run(33,steps: 1)

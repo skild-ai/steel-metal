@@ -49,8 +49,7 @@ final class SteelKinematicRotationTests: XCTestCase {
         if backend == "cpu" {
             try SteelCPUSolver(model: model, options: o).step(&state, contacts: contacts, dt: dt)
         } else {
-            let gpu = try SteelMetalSolver(model: model, options: o,
-                solveMode: backend == "serial" ? .serial : .colored)
+            let gpu = try SteelMetalSolver(model: model, options: o)
             gpu.upload(state)
             try gpu.run(steps: 1, dt: dt, contacts: contacts)
             gpu.download(into: &state)
@@ -59,7 +58,7 @@ final class SteelKinematicRotationTests: XCTestCase {
     }
 
     func testMovingSurfaceStickSlipAndImpact() throws {
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             for reversed in [false,true] {
                 for speed: Float in [2,5] {
                     let m = fixture(omega: F3(0,0,speed))
@@ -89,7 +88,7 @@ final class SteelKinematicRotationTests: XCTestCase {
     }
 
     func testPatchTracksSurfaceTranslationAndSpin() throws {
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             for reversed in [false,true] {
                 let m = fixture(omega: F3(0,0,2))
                 let s = try run(m, contacts: contacts(patch: true, reversed: reversed,
@@ -107,7 +106,7 @@ final class SteelKinematicRotationTests: XCTestCase {
         let model = fixture(omega:F3(10,0,0),gravity:.zero)
         for restitution: Float in [0,0.5,1] {
             let impulse = (1+restitution)/2
-            for backend in ["cpu","serial","colored"] {
+            for backend in ["cpu","serial"] {
                 for reversed in [false,true] {
                     let state = try run(model,contacts:contacts(patch:true,reversed:reversed,
                         friction:0,staticFriction:0,restitution:restitution),dt:0.01,backend:backend)
@@ -129,7 +128,7 @@ final class SteelKinematicRotationTests: XCTestCase {
         // free relative rotation. Both masses translate; only the touched body spins.
         let m = fixture(omega: F3(0,0,2), articulated: true)
         let reader = SteelCPUSolver(model: m)
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             let state = try run(m, contacts: contacts(patch: true,
                 friction: 50, staticFriction: 100), dt: 0.1, backend: backend)
             let bodies = reader.worldBodyStates(state)
@@ -146,7 +145,7 @@ final class SteelKinematicRotationTests: XCTestCase {
         var c = contacts(friction: 3, staticFriction: 3)
         c.records[0].shapeB = -1
         var initial = SteelState(model: m); initial.qd[1] = 2
-        for backend in ["cpu","serial","colored"] {
+        for backend in ["cpu","serial"] {
             let state = try run(m, state: initial, contacts: c, dt: 0.1, backend: backend)
             XCTAssertEqual(state.qd[1], 0, accuracy: 1e-4, backend)
         }
@@ -186,14 +185,12 @@ final class SteelKinematicRotationTests: XCTestCase {
         try cpu.step(&state, contacts: c, dt: h)
         XCTAssertTrue(cpu.patchFrictionAnchors[0].hasPositionAnchor)
         XCTAssertLessThan(length(cpu.patchFrictionAnchors[0].localB - expected), 1e-6)
-        for mode: SteelGPUSolveMode in [.serial,.colored] {
-            let gpu = try SteelMetalSolver(model: m, options: options, solveMode: mode)
+        let gpu = try SteelMetalSolver(model: m, options: options)
 
-            gpu.upload(SteelState(model: m))
-            try gpu.run(steps: 1, dt: h, contacts: c)
-            let anchor = gpu.bPatchFrictionAnchor.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-            XCTAssertLessThan(length(F3(anchor[1].x,anchor[1].y,anchor[1].z) - expected), 1e-6)
-        }
+        gpu.upload(SteelState(model: m))
+        try gpu.run(steps: 1, dt: h, contacts: c)
+        let anchor = gpu.bPatchFrictionAnchor.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        XCTAssertLessThan(length(F3(anchor[1].x,anchor[1].y,anchor[1].z) - expected), 1e-6)
     }
 
 
@@ -245,12 +242,8 @@ final class SteelKinematicRotationTests: XCTestCase {
         let boxes = max(0, env["STEEL_TREADMILL_BOXES"].flatMap(Int.init) ?? 8)
 
         let forceDt: Float = 1/240
-        let modes = SteelGPUSolveMode.allCases.filter {
-            env["STEEL_TREADMILL_MODE"] == nil || $0.rawValue == env["STEEL_TREADMILL_MODE"]
-        }
         let speeds: [Float] = env["STEEL_TREADMILL_SPEED"].flatMap(Float.init).map { [$0] } ?? [0,1.2,-1.2]
-        XCTAssertFalse(modes.isEmpty)
-        for mode in modes {
+        do {
             for speed in speeds {
                 var scene = Demos.treadmill(boxes: boxes)
                 for i in scene.spinners.indices { scene.spinners[i].omega = speed }
@@ -264,7 +257,7 @@ final class SteelKinematicRotationTests: XCTestCase {
                 if let value = env["STEEL_TREADMILL_CLOSURE_GAMMA"] {
                     options.closureCompliance = try XCTUnwrap(Float(value))
                 }
-                let gpu = try SteelMetalSolver(model: m, options: options, capacity: capacity, solveMode: mode)
+                let gpu = try SteelMetalSolver(model: m, options: options, capacity: capacity)
 
                 let reader = SteelCPUSolver(model: m, options: options, capacity: capacity)
                 let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
@@ -285,7 +278,7 @@ final class SteelKinematicRotationTests: XCTestCase {
                     try gpu.run(steps: 1, dt: forceDt, metalContacts: contacts)
                     gpu.download(into: &state)
                     } catch {
-                        results.append(["mode": mode.rawValue, "speed": speed,
+                        results.append(["speed": speed,
                             "step": step, "time": state.time, "failure": String(describing: error),
 
                             "fullPeakClosureGap": fullPeakGap, "peakCOMSpeed": peakSpeed])
@@ -333,7 +326,7 @@ final class SteelKinematicRotationTests: XCTestCase {
                 }
                 circulation /= Double(samples)
                 XCTAssertEqual(state.time, Double(steps)*Double(Float(1)/240), accuracy: 1e-9)
-                results.append(["mode": mode.rawValue, "speed": speed,
+                results.append(["speed": speed,
                     "steps": steps, "boxes": boxes, "time": state.time,
 
                     "closureGamma": options.closureCompliance,
@@ -345,11 +338,11 @@ final class SteelKinematicRotationTests: XCTestCase {
                     "peakRecoveryError": peakRecoveryError])
                 try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted,.sortedKeys])
                     .write(to: URL(fileURLWithPath: output))
-                XCTAssertLessThan(peakGap, 0.02, "\(mode) speed=\(speed)")
-                XCTAssertLessThan(fullPeakGap, 0.02, "full trajectory \(mode) speed=\(speed)")
+                XCTAssertLessThan(peakGap, 0.02, "speed=\(speed)")
+                XCTAssertLessThan(fullPeakGap, 0.02, "full trajectory speed=\(speed)")
                 if speed != 0 {
                     XCTAssertGreaterThan(circulation * Double(speed.sign == .minus ? -1 : 1), 0.1,
-                        "\(mode) roller speed=\(speed)")
+                        "roller speed=\(speed)")
                 } else {
                     XCTAssertLessThan(abs(circulation), 0.1, "unpowered belt should not self-drive")
                 }

@@ -45,13 +45,11 @@ final class SteelPassiveJointTests: XCTestCase {
                     XCTAssertEqual(state.qd[type == .ball ? 2 : 0], expectedSpeed, accuracy: 1e-3) // Includes the existing 1e-5 relative factor loading.
                 }
                 if MTLCreateSystemDefaultDevice() != nil {
-                    for mode in [SteelGPUSolveMode.serial, .colored] {
-                        let gpu = try SteelMetalSolver(model: m, options: options, solveMode: mode)
-                        gpu.upload(initial); try gpu.run(steps: 40, dt: h)
-                        var result = initial; gpu.download(into: &result)
-                        for d in state.qd.indices { XCTAssertEqual(result.qd[d], state.qd[d], accuracy: 2e-4) }
-                        for q in state.q.indices { XCTAssertEqual(result.q[q], state.q[q], accuracy: 2e-4) }
-                    }
+                    let gpu = try SteelMetalSolver(model: m, options: options)
+                    gpu.upload(initial); try gpu.run(steps: 40, dt: h)
+                    var result = initial; gpu.download(into: &result)
+                    for d in state.qd.indices { XCTAssertEqual(result.qd[d], state.qd[d], accuracy: 2e-4) }
+                    for q in state.q.indices { XCTAssertEqual(result.q[q], state.q[q], accuracy: 2e-4) }
                 }
             }
         }
@@ -96,13 +94,11 @@ final class SteelPassiveJointTests: XCTestCase {
             let relative: Float = -4 / pow(1.06, 20)
             XCTAssertEqual(state.qd[jointVelocity], relative, accuracy: 2e-4)
             XCTAssertEqual(4*state.qd[rootVelocity]+2*state.qd[jointVelocity], 0, accuracy: 2e-4)
-            for mode in [SteelGPUSolveMode.serial, .colored] {
-                let gpu = try SteelMetalSolver(model: m, options: options, solveMode: mode)
-                gpu.upload(initial); try gpu.run(steps: 20, dt: 0.01)
-                var result = initial; gpu.download(into: &result)
-                XCTAssertEqual(result.qd[jointVelocity], relative, accuracy: 2e-4)
-                XCTAssertEqual(4*result.qd[rootVelocity]+2*result.qd[jointVelocity], 0, accuracy: 2e-4)
-            }
+            let gpu = try SteelMetalSolver(model: m, options: options)
+            gpu.upload(initial); try gpu.run(steps: 20, dt: 0.01)
+            var result = initial; gpu.download(into: &result)
+            XCTAssertEqual(result.qd[jointVelocity], relative, accuracy: 2e-4)
+            XCTAssertEqual(4*result.qd[rootVelocity]+2*result.qd[jointVelocity], 0, accuracy: 2e-4)
         }
     }
 
@@ -156,19 +152,17 @@ final class SteelPassiveJointTests: XCTestCase {
             XCTAssertLessThanOrEqual(energy(reference), startEnergy + 0.02)
         }
         XCTAssertLessThan(energy(reference), startEnergy - 0.1)
-        for mode in [SteelGPUSolveMode.serial, .colored] {
-            let gpu = try SteelMetalSolver(model: m, options: options, solveMode: mode)
-            gpu.upload(initial)
-            for _ in 0..<12 {
-                try gpu.run(steps: 20, dt: 1/240)
-                var result = initial; gpu.download(into: &result)
-                XCTAssertTrue(result.q.allSatisfy(\.isFinite) && result.qd.allSatisfy(\.isFinite))
-                XCTAssertLessThanOrEqual(energy(result), startEnergy + 0.02)
-            }
+        let gpu = try SteelMetalSolver(model: m, options: options)
+        gpu.upload(initial)
+        for _ in 0..<12 {
+            try gpu.run(steps: 20, dt: 1/240)
             var result = initial; gpu.download(into: &result)
-            XCTAssertLessThan(energy(result), startEnergy - 0.1)
-            for i in result.q.indices { XCTAssertEqual(result.q[i], reference.q[i], accuracy: 0.003) }
+            XCTAssertTrue(result.q.allSatisfy(\.isFinite) && result.qd.allSatisfy(\.isFinite))
+            XCTAssertLessThanOrEqual(energy(result), startEnergy + 0.02)
         }
+        var result = initial; gpu.download(into: &result)
+        XCTAssertLessThan(energy(result), startEnergy - 0.1)
+        for i in result.q.indices { XCTAssertEqual(result.q[i], reference.q[i], accuracy: 0.003) }
     }
 
     func testMaterialDynamicsCost() throws {
@@ -181,9 +175,8 @@ final class SteelPassiveJointTests: XCTestCase {
             for (name, k, c) in [("free", Float(0), Float(0)), ("damped", 0, 0.1), ("elastic", 0.2, 0.1)] {
                 try autoreleasepool {
                     let m = rope(k: k, c: c, worlds: worlds)
-                    let mode: SteelGPUSolveMode = worlds == 1 ? .colored : .serial
                     let gpu = try SteelMetalSolver(model: m, options: options,
-                        capacity: SteelCapacity(maxRowsPerWorld: 16, maxContactPairsPerWorld: 1), solveMode: mode)
+                        capacity: SteelCapacity(maxRowsPerWorld: 16, maxContactPairsPerWorld: 1))
                     var initial = SteelState(model: m)
                     let tilt = Quat(angle: 0.7, axis: simd_normalize(F3(1,1,0))).vector
                     for w in 0..<worlds {
@@ -201,10 +194,9 @@ final class SteelPassiveJointTests: XCTestCase {
                         XCTAssertEqual(Array(result.q[(w*32)..<(w*32+32)]), Array(result.q.prefix(32)))
                     }
                     let seconds = times.sorted()[times.count/2]
-                    records.append(["material": name, "worlds": worlds, "mode": mode.rawValue,
-                        "gpuSecondsPerStep": seconds, "worldStepsPerGPUSecond": Double(worlds)/seconds,
+                    records.append(["material": name, "worlds": worlds, "gpuSecondsPerStep": seconds, "worldStepsPerGPUSecond": Double(worlds)/seconds,
                         "scope": "eight ball links and 20x payload; dynamics only; different material physics"])
-                    print("PASSIVE_COST \(mode.rawValue) \(worlds) \(name): \(seconds*1000) ms/step")
+                    print("PASSIVE_COST \(worlds) \(name): \(seconds*1000) ms/step")
                 }
             }
         }

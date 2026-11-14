@@ -4,32 +4,20 @@ import SteelControl
 import SteelCore
 import SteelMetal
 
-/// Where a demo runs. Metal modes come from `SteelGPUSolveMode`, so a new
-/// solve mode appears here (and in the CLI) without edits.
-public enum DemoBackend: Hashable, Sendable, CustomStringConvertible {
+/// Where a demo runs.
+public enum DemoBackend: String, Hashable, Sendable, CaseIterable, CustomStringConvertible {
     /// `SteelCPUSolver`, the inspectable reference implementation.
     case cpu
-    /// `SteelMetalSolver` with the given GPU schedule.
-    case metal(SteelGPUSolveMode)
+    /// `SteelMetalSolver` (or the resident loop with a contact producer).
+    case metal
 
-    public static var all: [DemoBackend] {
-        [.cpu] + SteelGPUSolveMode.allCases.map { .metal($0) }
-    }
+    public static var all: [DemoBackend] { allCases }
 
-    public var description: String {
-        switch self {
-        case .cpu: return "cpu"
-        case .metal(let mode): return "metal-\(mode.rawValue)"
-        }
-    }
+    public var description: String { rawValue }
 
-    /// Accepts `cpu`, `metal-<mode>` and a bare `<mode>` for Metal.
+    /// Accepts `cpu` and `metal`, in any case.
     public init?(name: String) {
-        let lowered = name.lowercased()
-        if lowered == "cpu" { self = .cpu; return }
-        let modeName = lowered.hasPrefix("metal-") ? String(lowered.dropFirst(6)) : lowered
-        guard let mode = SteelGPUSolveMode(rawValue: modeName) else { return nil }
-        self = .metal(mode)
+        self.init(rawValue: name.lowercased())
     }
 }
 
@@ -38,7 +26,7 @@ public enum DemoBackend: Hashable, Sendable, CustomStringConvertible {
 /// step, six position iterations, one velocity iteration, one impact
 /// completion sweep, point contacts instead of coupled patch wrenches.
 public struct DemoRunConfiguration: Sendable {
-    public var backend: DemoBackend = .metal(.serial)
+    public var backend: DemoBackend = .metal
     /// avbd-metal size picker: 1 = small (original), 2, 4, 8, 16.
     public var scale = 1
     /// Independent copies of the scene, batched in one model.

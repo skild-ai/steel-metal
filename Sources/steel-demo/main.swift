@@ -13,9 +13,7 @@ usage:
   steel-demo run <name> [options]
 
 run options:
-  --backend <b>       \(backendNames) (default metal-serial);
-                      a bare GPU mode name also selects Metal
-  --mode <m>          GPU solve mode (\(SteelGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", "))), implies Metal
+  --backend <b>       \(backendNames) (default metal)
   --worlds <n>        batched copies of the scene in one model (default 1)
   --steps <n>         scene frames to simulate (default 120)
   --dt <s>            frame length in seconds (default: the scene's authored dt)
@@ -155,12 +153,6 @@ case "run":
             let text = value(flag)
             guard let backend = DemoBackend(name: text) else { fail("unknown backend \(text); use one of: \(backendNames)") }
             config.backend = backend
-        case "--mode":
-            let text = value(flag)
-            guard let mode = SteelGPUSolveMode(rawValue: text) else {
-                fail("unknown mode \(text); use one of: \(SteelGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", "))")
-            }
-            config.backend = .metal(mode)
         case "--worlds": config.worlds = int(flag)
         case "--steps", "--frames": config.frames = int(flag)
         case "--dt":

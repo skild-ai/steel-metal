@@ -119,7 +119,7 @@ final class SteelHardContactTests: XCTestCase {
                 options.closureComplianceSoft = 0
                 options.closureSingularDiag = 1e-9
                 options.restitutionVelocityThreshold = 0
-                for backend in ["cpu", "serial", "colored"] {
+                for backend in ["cpu", "serial"] {
                     var state = initial
                     let capacity = SteelCapacity(maxRowsPerWorld: 256)
                     let elapsed: TimeInterval
@@ -131,7 +131,7 @@ final class SteelHardContactTests: XCTestCase {
                         elapsed = Date().timeIntervalSince(start)
                     } else {
                         let gpu = try SteelMetalSolver(model: model, options: options,
-                            capacity: capacity, solveMode: backend == "serial" ? .serial : .colored,
+                            capacity: capacity,
                             contactStorage: .externalOnly)
                         gpu.upload(state)
                         let start = Date()

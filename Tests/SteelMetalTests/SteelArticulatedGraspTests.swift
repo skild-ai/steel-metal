@@ -49,8 +49,8 @@ final class SteelArticulatedGraspTests:XCTestCase {
         let reader=SteelCPUSolver(model:model,options:options)
         var records:[[String:Any]]=[]
         defer {try? JSONSerialization.data(withJSONObject:records,options:[.sortedKeys]).write(to:URL(fileURLWithPath:path))}
-        for mode in SteelGPUSolveMode.allCases where env["STEEL_NATIVE_MODE"] == nil || env["STEEL_NATIVE_MODE"] == mode.rawValue {
-            let gpu=try SteelMetalSolver(model:model,options:options,capacity:SteelCapacity(maxRowsPerWorld:128),solveMode:mode)
+        do {
+            let gpu=try SteelMetalSolver(model:model,options:options,capacity:SteelCapacity(maxRowsPerWorld:128))
 
             var state=SteelState(model:model)
             for (d,value) in targets(height:0.13).enumerated() {state.q[d]=value;state.targetPos[d]=value}
@@ -60,7 +60,7 @@ final class SteelArticulatedGraspTests:XCTestCase {
             var lift:Float=0,slip:Float=0,tracking:Float=0,penetration:Float=0,effort:Float=0
             var penetrationTime:Float=0,normalCenterError:Float=0,completedPenetration:Float=0
             var holdOffset:F3?,trace:[[String:Any]]=[]
-            defer {records.append(["mode":mode.rawValue,"rate":rate,"holdSeconds":hold,
+            defer {records.append(["rate":rate,"holdSeconds":hold,
                 "positionIterations":options.iterations,"velocityIterations":options.velocityIterations,
                 "maximumLift":lift,"maximumHoldSlip":slip,"maximumPalmTrackingError":tracking,
                 "maximumRowPenetration":penetration,"maximumEffortRatio":effort,"trace":trace,
@@ -119,7 +119,7 @@ final class SteelArticulatedGraspTests:XCTestCase {
                     "relative":[relative.x,relative.y,relative.z]])
             }
             let final=reader.bodyPoseStream(state,sceneBodyOfSteelBody:[0,1,2,3,4,5]).records[5]
-            print("ARM_GRASP mode=\(mode) rate=\(rate) lift=\(lift) slip=\(slip) tracking=\(tracking) penetration=\(penetration) completedPenetration=\(completedPenetration) effort=\(effort)")
+            print("ARM_GRASP rate=\(rate) lift=\(lift) slip=\(slip) tracking=\(tracking) penetration=\(penetration) completedPenetration=\(completedPenetration) effort=\(effort)")
             XCTAssertGreaterThan(lift,0.23);XCTAssertLessThan(slip,0.002)
             XCTAssertLessThan(normalCenterError,0.001)
             XCTAssertLessThan(tracking,0.015)

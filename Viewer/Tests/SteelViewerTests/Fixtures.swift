@@ -16,7 +16,7 @@ enum Fixtures {
     }
 
     /// A short, fast demo configuration: two substeps per frame on the given backend.
-    static func configuration(_ backend: DemoBackend = .metal(.serial), worlds: Int = 1) -> DemoRunConfiguration {
+    static func configuration(_ backend: DemoBackend = .metal, worlds: Int = 1) -> DemoRunConfiguration {
         var config = DemoRunConfiguration()
         config.backend = backend
         config.substeps = 2

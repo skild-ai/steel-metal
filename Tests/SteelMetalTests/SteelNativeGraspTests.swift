@@ -13,8 +13,7 @@ final class SteelNativeGraspTests: XCTestCase {
         let holdSeconds=Int(ProcessInfo.processInfo.environment["STEEL_NATIVE_HOLD_SECONDS"] ?? "1")!
         precondition((1...60).contains(holdSeconds))
         let holdEnd=Float(2+holdSeconds),lowerEnd=holdEnd+1
-        let selected=ProcessInfo.processInfo.environment["STEEL_NATIVE_MODE"]
-        for mode in SteelGPUSolveMode.allCases where selected == nil || selected == mode.rawValue {
+        do {
             let gripper=SteelArticulation(bodies:[
                 SteelBody(mass:2,inertia:F3(repeating:0.1)),
                 SteelBody(mass:0.2,inertia:F3(repeating:0.001),shape:.box(F3(0.02,0.06,0.10))),
@@ -35,7 +34,7 @@ final class SteelNativeGraspTests: XCTestCase {
             options.velocityIterations=1
             options.patchWrenchContacts=ProcessInfo.processInfo.environment["STEEL_NATIVE_POINTS"] != "1"
             let gpu=try SteelMetalSolver(model:model,options:options,
-                capacity:SteelCapacity(maxRowsPerWorld:128),solveMode:mode)
+                capacity:SteelCapacity(maxRowsPerWorld:128))
 
             var state=SteelState(model:model);gpu.upload(state)
             let reader=SteelCPUSolver(model:model,options:options)
@@ -78,7 +77,7 @@ final class SteelNativeGraspTests: XCTestCase {
                     }
                 }
                 if step%rate==rate-1 {
-                    print("NATIVE_PINCH mode=\(mode) rate=\(rate) holdSeconds=\(holdSeconds) time=\(time) z=\(poses[3].position.z) lift=\(lift) slip=\(holdSlip) penetration=\(penetration) effort=\(effortRatio)")
+                    print("NATIVE_PINCH rate=\(rate) holdSeconds=\(holdSeconds) time=\(time) z=\(poses[3].position.z) lift=\(lift) slip=\(holdSlip) penetration=\(penetration) effort=\(effortRatio)")
                 }
             }
             if let path=ProcessInfo.processInfo.environment["STEEL_NATIVE_TRACE"] {

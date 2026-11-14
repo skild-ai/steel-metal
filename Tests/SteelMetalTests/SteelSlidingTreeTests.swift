@@ -30,28 +30,26 @@ final class SteelSlidingTreeTests: XCTestCase {
             // This audit exercises the hard-contact tree solve explicitly.
             options.contactRegularization=0
             options.iterations=12;options.velocityIterations=1;options.contactMargin=0.0001*scale
-            for mode in SteelGPUSolveMode.allCases {
-                let gpu=try SteelMetalSolver(model:model,options:options,
-                    capacity:SteelCapacity(maxRowsPerWorld:count*32),solveMode:mode)
-                let rigid=try SteelMetalSolver(model:reference,options:options,
-                    capacity:SteelCapacity(maxRowsPerWorld:count*32),solveMode:mode)
-                var actual=SteelState(model:model),expected=SteelState(model:reference)
-                for i in 0..<count {
-                    actual.qd[i*6]=scale;actual.qd[i*6+1]=0.3*scale
-                    actual.qd[i*6+5]=spinning ? 3:0
-                }
-                expected.qd=Array(actual.qd.prefix(6))
-                gpu.upload(actual);rigid.upload(expected)
-                try gpu.run(steps:1,dt:1/240);try rigid.run(steps:1,dt:1/240)
-                gpu.download(into:&actual);rigid.download(into:&expected)
-                let rows=Int(gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self)[0])
-                let selected=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
-                XCTAssertTrue((0..<rows).contains{selected[$0] != 0},"tree candidate must be exercised: count=\(count) scale=\(scale) spin=\(spinning) \(mode)")
-                for i in 0..<count {for d in 0..<6 {
-                    XCTAssertEqual(actual.qd[i*6+d],expected.qd[d],accuracy:d<3 ? 0.001*scale:0.001,
-                        "count=\(count) scale=\(scale) spin=\(spinning) \(mode) body=\(i) dof=\(d)")
-                }}
+            let gpu=try SteelMetalSolver(model:model,options:options,
+                capacity:SteelCapacity(maxRowsPerWorld:count*32))
+            let rigid=try SteelMetalSolver(model:reference,options:options,
+                capacity:SteelCapacity(maxRowsPerWorld:count*32))
+            var actual=SteelState(model:model),expected=SteelState(model:reference)
+            for i in 0..<count {
+                actual.qd[i*6]=scale;actual.qd[i*6+1]=0.3*scale
+                actual.qd[i*6+5]=spinning ? 3:0
             }
+            expected.qd=Array(actual.qd.prefix(6))
+            gpu.upload(actual);rigid.upload(expected)
+            try gpu.run(steps:1,dt:1/240);try rigid.run(steps:1,dt:1/240)
+            gpu.download(into:&actual);rigid.download(into:&expected)
+            let rows=Int(gpu.bRowCount.contents().assumingMemoryBound(to:Int32.self)[0])
+            let selected=gpu.bTreeRows.contents().assumingMemoryBound(to:UInt32.self)
+            XCTAssertTrue((0..<rows).contains{selected[$0] != 0},"tree candidate must be exercised: count=\(count) scale=\(scale) spin=\(spinning)")
+            for i in 0..<count {for d in 0..<6 {
+                XCTAssertEqual(actual.qd[i*6+d],expected.qd[d],accuracy:d<3 ? 0.001*scale:0.001,
+                    "count=\(count) scale=\(scale) spin=\(spinning) body=\(i) dof=\(d)")
+            }}
         } } }
     }
 }

@@ -160,21 +160,20 @@ final class SteelMetalSolverTests: XCTestCase {
               accuracy: 5e-4, "final velocity")
     }
 
-    func testExactContactTargetsBypassRegularizationInBothGPUModes() throws {
+    func testExactContactTargetsBypassRegularizationOnMetal() throws {
         func run(_ model: SteelModel, initial: SteelState,
                  regularization: Float,
-                 mode: SteelGPUSolveMode?) throws -> SteelState {
+                 metal: Bool) throws -> SteelState {
             var options = SteelOptions()
             options.iterations = 1
             options.velocityIterations = 0
             options.contactRegularization = regularization
             options.patchWrenchContacts = false
             var state = initial
-            if let mode {
+            if metal {
                 let solver = try SteelMetalSolver(
                     model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 64),
-                    solveMode: mode)
+                    capacity: SteelCapacity(maxRowsPerWorld: 64))
                 solver.upload(state)
                 try solver.run(steps: 1, dt: 0.005)
                 solver.download(into: &state)
@@ -195,7 +194,7 @@ final class SteelMetalSolverTests: XCTestCase {
         speculativeInitial.qd[2] = -1
         let speculativeHard = try run(
             speculativeModel, initial: speculativeInitial,
-            regularization: 0, mode: nil)
+            regularization: 0, metal: false)
 
         // Restitution likewise owns an exact rebound target.
         var bounceModel = SteelModel(
@@ -207,21 +206,19 @@ final class SteelMetalSolverTests: XCTestCase {
         bounceInitial.qd[2] = -1
         let bounceHard = try run(
             bounceModel, initial: bounceInitial,
-            regularization: 0, mode: nil)
+            regularization: 0, metal: false)
 
-        for mode in SteelGPUSolveMode.allCases {
-            let speculative = try run(
-                speculativeModel, initial: speculativeInitial,
-                regularization: 1, mode: mode)
-            XCTAssertEqual(speculative.qd[2], speculativeHard.qd[2],
-                           accuracy: 2e-5, "speculative \(mode)")
+        let speculative = try run(
+            speculativeModel, initial: speculativeInitial,
+            regularization: 1, metal: true)
+        XCTAssertEqual(speculative.qd[2], speculativeHard.qd[2],
+                       accuracy: 2e-5, "speculative")
 
-            let bounce = try run(
-                bounceModel, initial: bounceInitial,
-                regularization: 1, mode: mode)
-            XCTAssertEqual(bounce.qd[2], bounceHard.qd[2],
-                           accuracy: 2e-5, "restitution \(mode)")
-        }
+        let bounce = try run(
+            bounceModel, initial: bounceInitial,
+            regularization: 1, metal: true)
+        XCTAssertEqual(bounce.qd[2], bounceHard.qd[2],
+                       accuracy: 2e-5, "restitution")
     }
 
     func testPersistentWarmHistoryReleasesOnLiftOff() throws {
@@ -572,243 +569,6 @@ final class SteelMetalSolverTests: XCTestCase {
         XCTAssertEqual(r1, r2, "Metal trajectories are not bit-deterministic")
     }
 
-    func testColoredPropagationTracksSerialAcrossRigidAndArticulatedContacts()
-        throws {
-        func run(_ model: SteelModel, initial: SteelState,
-                 mode: SteelGPUSolveMode, steps: Int, dt: Float) throws
-            -> SteelState {
-            var options = SteelOptions()
-            options.iterations = 4
-            options.velocityIterations = 1
-            let capacity = SteelCapacity(
-                maxRowsPerWorld: max(64, model.bodyCount * 24))
-            let gpu = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: mode)
-            var state = initial
-            gpu.upload(state)
-            try gpu.run(steps: steps, dt: dt)
-            gpu.download(into: &state)
-            return state
-        }
-
-        // Body graph: four free articulations form a vertical contact chain.
-        // Adjacent contacts conflict; disjoint contacts can share a color.
-        let stack = (0..<4).map { index in
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.1), mass: 1,
-                at: F3(0, 0, 0.1 + 0.2 * Float(index)))
-        }
-        let stackModel = SteelModel(articulations: stack, worlds: 1)
-        let stackInitial = SteelState(model: stackModel)
-        let stackSerial = try run(
-            stackModel, initial: stackInitial, mode: .serial,
-            steps: 80, dt: 0.002)
-        let stackColored = try run(
-            stackModel, initial: stackInitial, mode: .colored,
-            steps: 80, dt: 0.002)
-        for i in stackSerial.q.indices {
-            XCTAssertEqual(stackColored.q[i], stackSerial.q[i],
-                           accuracy: 2e-4, "stack q[\(i)]")
-        }
-
-        // Both feet belong to one reduced-coordinate articulation. They must
-        // never share a color even though they touch different leaf bodies:
-        // each H^-1 J^T response propagates through the whole biped tree.
-        // Add an independent rigid body so this world does use the colored
-        // kernel; the biped's two leaf contacts must still conflict.
-        let bipedModel = SteelModel(articulations: [
-            SteelChainTests.freeBaseBiped(),
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(1, 0, 0.08)),
-        ], worlds: 1)
-        var bipedInitial = SteelState(model: bipedModel)
-        for d in 0..<bipedModel.dofCount where bipedModel.targetKe[d] > 0 {
-            bipedInitial.targetPos[d] = 0.3
-        }
-        let bipedSerial = try run(
-            bipedModel, initial: bipedInitial, mode: .serial,
-            steps: 120, dt: 0.004)
-        let bipedColored = try run(
-            bipedModel, initial: bipedInitial, mode: .colored,
-            steps: 120, dt: 0.004)
-        XCTAssertTrue(bipedColored.q.allSatisfy(\.isFinite))
-        let maxDifference = zip(bipedColored.q, bipedSerial.q)
-            .map { abs($0 - $1) }.max() ?? 0
-        // Exact articulation colors preserve the ordered response between
-        // feet; only floating-point arithmetic differs from the serial path.
-        XCTAssertLessThan(maxDifference, 0.002)
-    }
-
-    func testColoredScheduleIsDeterministic() throws {
-        let bodies = (0..<8).map { index in
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(Float(index % 4) * 0.17,
-                       Float(index / 4) * 0.17, 0.08))
-        }
-        let model = SteelModel(articulations: bodies, worlds: 1)
-        let options = SteelOptions()
-        let capacity = SteelCapacity(maxRowsPerWorld: 256)
-        func run() throws -> [Float] {
-            let gpu = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: .colored)
-            var state = SteelState(model: model)
-            gpu.upload(state)
-            try gpu.run(steps: 50, dt: 0.003)
-            gpu.download(into: &state)
-            return state.q
-        }
-        XCTAssertEqual(try run(), try run())
-    }
-
-    func testColoredExternalWarmStartMatchesIndependentSerialContacts()
-        throws {
-        var model = SteelModel(articulations: [
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.1), mass: 1,
-                at: F3(-0.3, 0, 0.1)),
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.1), mass: 1,
-                at: F3(0.3, 0, 0.1)),
-        ], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        model.contactBodyOfShape = [0, 1, -1]
-        var stream = RigidContactStream(capacity: 4)
-        for shape in 0..<2 {
-            let x = shape == 0 ? Float(-0.3) : Float(0.3)
-            for (feature, localX) in [Float(-0.05), 0.05].enumerated() {
-                stream.append(RigidContactRecord(
-                    shapeA: Int32(shape), shapeB: 2, worldIndex: 0,
-                    feature: Int32(feature),
-                    pointA: F3(localX, 0, -0.1), thicknessA: 0,
-                    pointB: F3(x + localX, 0, 0), thicknessB: 0,
-                    normal: F3(0, 0, -1), friction: 0.6),
-                    material: RigidContactMaterial(
-                        restitution: 0, staticFriction: 0.8))
-            }
-        }
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: 64, maxContactPairsPerWorld: 2)
-        func run(_ mode: SteelGPUSolveMode, patchWrench: Bool) throws
-            -> SteelState {
-            var options = SteelOptions()
-            options.iterations = 2
-            options.velocityIterations = 1
-            options.patchWrenchContacts = patchWrench
-            let solver = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: mode)
-            var state = SteelState(model: model)
-            state.qd[2] = -1
-            state.qd[8] = -1
-            solver.upload(state)
-            for _ in 0..<3 {
-                try solver.run(steps: 1, dt: 1.0 / 240.0,
-                               contacts: stream)
-            }
-            solver.download(into: &state)
-            return state
-        }
-        for patchWrench in [true, false] {
-            let serial = try run(.serial, patchWrench: patchWrench)
-            let colored = try run(.colored, patchWrench: patchWrench)
-            for index in serial.q.indices {
-                XCTAssertEqual(colored.q[index], serial.q[index],
-                               accuracy: 2e-5,
-                               "patch=\(patchWrench) q[\(index)]")
-            }
-            for index in serial.qd.indices {
-                XCTAssertEqual(colored.qd[index], serial.qd[index],
-                               accuracy: 2e-5,
-                               "patch=\(patchWrench) qd[\(index)]")
-            }
-        }
-    }
-
-    func testColoredExternalWarmStartStaysStableOnArticulatedLinks()
-        throws {
-        var model = SteelModel(articulations: [
-            SteelChainTests.freeBaseBiped(),
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(1, 0, 0.08)),
-        ], worlds: 1)
-        model.groundEnabled = false
-        // Two feet from one articulation plus an independent rigid body.
-        let contactBodies = [3, 6, 7]
-        model.contactBodyOfShape = contactBodies.map(Int32.init) + [-1]
-        let initial = SteelState(model: model)
-        let poses = SteelCPUSolver(model: model).worldPoses(initial)
-        var stream = RigidContactStream(capacity: contactBodies.count)
-        for (shape, body) in contactBodies.enumerated() {
-            let radius: Float = body == 7 ? 0.08 : 0.03
-            let local = F3(0, 0, -radius)
-            let world = poses[body].point(local)
-            stream.append(RigidContactRecord(
-                shapeA: Int32(shape), shapeB: 3, worldIndex: 0,
-                feature: 0, pointA: local, thicknessA: 0,
-                pointB: F3(world.x, world.y, 0), thicknessB: 0,
-                normal: F3(0, 0, -1), friction: 0.7),
-                material: RigidContactMaterial(
-                    restitution: 0, staticFriction: 0.9))
-        }
-        var options = SteelOptions()
-        options.iterations = 3
-        options.velocityIterations = 1
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: 128, maxContactPairsPerWorld: 3)
-        func run(_ mode: SteelGPUSolveMode) throws -> SteelState {
-            let solver = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: mode)
-            var state = initial
-            solver.upload(state)
-            for _ in 0..<3 {
-                try solver.run(steps: 1, dt: 1.0 / 240.0,
-                               contacts: stream)
-            }
-            solver.download(into: &state)
-            return state
-        }
-        let serial = try run(.serial)
-        let colored = try run(.colored)
-        XCTAssertTrue(colored.q.allSatisfy(\.isFinite))
-        XCTAssertTrue(colored.qd.allSatisfy(\.isFinite))
-        let maxDifference = zip(colored.q, serial.q)
-            .map { abs($0 - $1) }.max() ?? 0
-        XCTAssertLessThan(maxDifference, 0.0001)
-    }
-
-    func testColoredRowCapacityDoesNotConsumeThreadgroupMemory() throws {
-        // Regression: the old kernel copied three Int32 arrays sized to the
-        // reserved row CAPACITY into threadgroup memory. The box-pile budget
-        // therefore requested ~148 KB even when only a few rows were live.
-        // Colors now remain device-resident and the colored solve has no
-        // capacity-dependent threadgroup allocation.
-        let bodies = [
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(-0.2, 0, 0.08)),
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(0.2, 0, 0.08)),
-        ]
-        let model = SteelModel(articulations: bodies, worlds: 1)
-        let gpu = try SteelMetalSolver(
-            model: model,
-            capacity: SteelCapacity(maxRowsPerWorld: 12_288),
-            solveMode: .colored)
-        var state = SteelState(model: model)
-        gpu.upload(state)
-        try gpu.run(steps: 2, dt: 0.002)
-        gpu.download(into: &state)
-        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
-        XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
-    }
-
     func testBipedThroughput() throws {
         try skipUnlessPerformanceReady()
         // Humanoid-shaped workload: free base + two 3-link legs per world
@@ -834,49 +594,6 @@ final class SteelMetalSolverTests: XCTestCase {
               String(format: "%.3f", dt) + "s)")
         XCTAssertTrue(s.q.allSatisfy { $0.isFinite })
         XCTAssertGreaterThan(worldSteps, 100_000)
-    }
-
-    func testColoredDenseSingleWorldThroughput() throws {
-        try skipUnlessPerformanceReady()
-        // Independent resting bodies are the favorable, common colored case:
-        // every ground wrench is color zero and device-wide scalar unit
-        // threads solve them concurrently. Compilation and warmup are excluded.
-        let bodies = (0..<24).map { index in
-            SteelSystemTests.freeBox(
-                half: F3(repeating: 0.08), mass: 1,
-                at: F3(Float(index % 6) * 0.19,
-                       Float(index / 6) * 0.19, 0.08))
-        }
-        let model = SteelModel(articulations: bodies, worlds: 1)
-        let capacity = SteelCapacity(maxRowsPerWorld: 384)
-        func measure(_ mode: SteelGPUSolveMode, iterations: Int,
-                     velocityIterations: Int) throws -> Double {
-            var options = SteelOptions()
-            options.iterations = iterations
-            options.velocityIterations = velocityIterations
-            let gpu = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: mode)
-            gpu.upload(SteelState(model: model))
-            try gpu.run(steps: 20, dt: 0.002)
-            let start = Date()
-            try gpu.run(steps: 500, dt: 0.002)
-            return Date().timeIntervalSince(start)
-        }
-        for (iterations, velocityIterations, label) in [
-            (2, 1, "production"), (12, 0, "solve-heavy")
-        ] {
-            let serial = try measure(
-                .serial, iterations: iterations,
-                velocityIterations: velocityIterations)
-            let colored = try measure(
-                .colored, iterations: iterations,
-                velocityIterations: velocityIterations)
-            print(String(format:
-                "Steel dense %@ single-world: serial %.3f s, colored %.3f s, %.2fx",
-                label, serial, colored, serial / colored))
-            XCTAssertLessThanOrEqual(colored, serial * 1.05, label)
-        }
     }
 
     func testThroughput() throws {

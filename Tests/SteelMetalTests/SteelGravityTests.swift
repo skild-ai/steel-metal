@@ -19,8 +19,7 @@ final class SteelGravityTests: XCTestCase {
             solver.gravity = gravity
             for _ in 0..<steps { try solver.stepChecked(&state, dt: 0.001) }
         } else {
-            let solver = try SteelMetalSolver(model: compiled.model, options: options,
-                solveMode: backend == "serial" ? .serial : .colored)
+            let solver = try SteelMetalSolver(model: compiled.model, options: options)
             solver.gravity = gravity
             solver.upload(state)
             try solver.run(steps: steps, dt: 0.001)
@@ -39,7 +38,7 @@ final class SteelGravityTests: XCTestCase {
         }
         let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 3, budget: .metal)
         for gravity in [F3(0, 0, -10), F3(0, -5, 0)] {
-            for backend in ["cpu", "serial", "colored"] {
+            for backend in ["cpu", "serial"] {
                 let state = try advance(compiled, backend: backend, gravity: gravity, steps: 10, forceX: 4)
                 for body in 0..<compiled.model.bodyCount {
                     let local = body % scales.count
@@ -70,7 +69,7 @@ final class SteelGravityTests: XCTestCase {
         XCTAssertEqual(compiled.model.dofCount, 3)
         // Torque = 3 kg * 10 m/s² * 2 m; I = 1+2*1² + 1+3*2².
         // The gravity-disabled upper body still contributes all of its inertia.
-        for backend in ["cpu", "serial", "colored"] {
+        for backend in ["cpu", "serial"] {
             let state = try advance(compiled, backend: backend, gravity: F3(0, 0, -10))
             for value in state.qd { XCTAssertEqual(value, 60 / 16 * 0.001, accuracy: 2e-7, backend) }
         }

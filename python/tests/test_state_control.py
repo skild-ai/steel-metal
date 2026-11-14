@@ -179,15 +179,12 @@ def test_strict_failure_recovers_by_resetting_only_the_failed_world():
 
 def test_solve_configuration():
     model = sm.free_box(half_extents=(0.1, 0.1, 0.05), height=0.05)
-    with pytest.raises(sm.InvalidArgumentError, match="propagation"):
-        sm.Sim(model, worlds=1, solve_mode="colored")  # Newton's ValueError
     with pytest.raises(sm.InvalidArgumentError, match="contact_response"):
         sm.Sim(model, worlds=1, contact_response="dense")
-    for mode, response, preset in [("serial", "propagation", "newton"), ("colored", "propagation", "default")]:
-        with sm.Sim(model, worlds=2, solve_mode=mode, contact_response=response, preset=preset) as sim:
-            for _ in range(30):
-                sim.step()
-            np.testing.assert_allclose(sim.joint_q.numpy()[:, 2], 0.05, atol=5e-3)
+    with sm.Sim(model, worlds=2, contact_response="propagation", preset="newton") as sim:
+        for _ in range(30):
+            sim.step()
+        np.testing.assert_allclose(sim.joint_q.numpy()[:, 2], 0.05, atol=5e-3)
 
 
 def test_pipelined_steps_match_blocking_steps(boxes):

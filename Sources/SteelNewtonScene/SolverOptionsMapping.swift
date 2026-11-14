@@ -79,8 +79,6 @@ enum SteelDefaults {
 public struct CompiledSolverSettings: Sendable {
     /// Solver options with every Newton-vs-Steel default difference set explicitly.
     public var options: SteelOptions
-    /// Newton's `solve_mode` ("serial" or "colored"). On Newton's CPU path both run the serial sweep.
-    public var newtonSolveMode: String
     /// Newton's `articulated_contact_response` ("immediate" or "propagation").
     public var articulatedContactResponse: String
     /// Joint position limits are compiled (`enable_joint_limits`).
@@ -135,20 +133,16 @@ extension SceneCompiler {
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
-        let solveMode = string("solve_mode") ?? "serial"
-        if solveMode != "serial" && solveMode != "colored" {
-            try reject("solve_mode", "unknown solve mode \"\(solveMode)\"")
+        switch string("solve_mode") ?? "serial" {
+        case "serial": break
+        case "colored": try reject("solve_mode", SceneCompiler.coloredUnsupported)
+        case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
-        if solveMode == "colored" && o.sleepEnabled {
-            try reject("solve_mode", "Newton rejects enable_sleeping with solve_mode=\"colored\"")
+        if string("contact_response") == "propagation_colored" {
+            // sim.js spelling of Newton's colored propagation sweep.
+            try reject("contact_response", SceneCompiler.coloredUnsupported)
         }
-        let response = string("articulated_contact_response") ?? {
-            // sim.js spelling: "immediate" or "propagation_colored".
-            switch string("contact_response") {
-            case "propagation_colored": return "propagation"
-            default: return "immediate"
-            }
-        }()
+        let response = string("articulated_contact_response") ?? "immediate"
         try applyArticulatedContactResponse(response, to: &o, report: report)
 
         // Contact friction (Documentation/Friction.md): Steel's fixed_normal law with persistent
@@ -160,7 +154,7 @@ extension SceneCompiler {
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
                 try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
-                return CompiledSolverSettings(options: o, newtonSolveMode: "serial", articulatedContactResponse: "immediate",
+                return CompiledSolverSettings(options: o, articulatedContactResponse: "immediate",
                                               jointLimits: false, jointVelocityLimits: false, restitution: true,
                                               driveMode: "augmented")
             }
@@ -232,7 +226,7 @@ extension SceneCompiler {
             }
         }
         return CompiledSolverSettings(
-            options: o, newtonSolveMode: solveMode, articulatedContactResponse: response,
+            options: o, articulatedContactResponse: response,
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,
@@ -240,10 +234,12 @@ extension SceneCompiler {
             jointFriction: bool("enable_joint_friction") ?? false)
     }
 
-    /// Newton's `articulated_contact_response`. This branch's Steel solves articulated contacts with
-    /// the immediate response only. When SteelOptions gains Newton's propagation response (the
-    /// option being added next to the serial/colored solve mode), map "propagation" here and the
-    /// `floating_base_propagation` replay runs unchanged.
+    /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
+    /// steel-metal sweeps every world's rows in order; the colored latency schedule is the separate
+    /// SteelColored backend, which is not available yet.
+    static let coloredUnsupported = "solve_mode \"colored\" is not supported: steel-metal runs the serial sweep only (the colored latency backend, SteelColored, is not available yet)"
+
+    /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
     static func applyArticulatedContactResponse(_ response: String, to options: inout SteelOptions,
                                                 report: (SceneCompileIssue) throws -> Void) throws {
         switch response {

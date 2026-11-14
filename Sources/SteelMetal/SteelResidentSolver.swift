@@ -151,7 +151,7 @@ public final class SteelResidentSolver {
     /// The solver's step counter: substeps since construction or `upload`.
     public var stepCount: Int { solver.stepCounter }
 
-    /// Built-in contacts, Newton-named configuration.
+    /// Built-in contacts.
     public convenience init(model: SteelModel, initialState: SteelState,
                             options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
                             configuration: SteelSolverConfiguration = .newtonDefault,
@@ -161,12 +161,11 @@ public final class SteelResidentSolver {
         }
         try self.init(model: model, initialState: initialState, producer: nil, bodyTargets: nil,
                       worldOrigins: nil, options: options, capacity: capacity, device: device,
-                      solveMode: configuration.solveMode,
                       articulatedContactResponse: configuration.articulatedContactResponse,
                       failurePolicy: failurePolicy)
     }
 
-    /// External contact producer, Newton-named configuration.
+    /// External contact producer.
     public convenience init(model: SteelModel, initialState: SteelState,
                             producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
                             options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
@@ -174,27 +173,26 @@ public final class SteelResidentSolver {
                             failurePolicy: SteelResidentFailurePolicy = .strict) throws {
         try self.init(model: model, initialState: initialState, producer: producer,
                       bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
-                      capacity: capacity, device: producer.device, solveMode: configuration.solveMode,
+                      capacity: capacity, device: producer.device,
                       articulatedContactResponse: configuration.articulatedContactResponse,
                       failurePolicy: failurePolicy)
     }
 
-    /// External contact producer (historical solve-mode spelling).
+    /// External contact producer, with the contact response spelled out.
     public convenience init(model: SteelModel, initialState: SteelState,
                             producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
                             options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
-                            solveMode: SteelGPUSolveMode = .serial,
                             articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
                             failurePolicy: SteelResidentFailurePolicy = .strict) throws {
         try self.init(model: model, initialState: initialState, producer: producer,
                       bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
-                      capacity: capacity, device: producer.device, solveMode: solveMode,
+                      capacity: capacity, device: producer.device,
                       articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
     }
 
     private init(model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
                  bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
-                 device: MTLDevice, solveMode: SteelGPUSolveMode,
+                 device: MTLDevice,
                  articulatedContactResponse: SteelArticulatedContactResponse,
                  failurePolicy: SteelResidentFailurePolicy) throws {
         guard model.kinematicRotations.isEmpty else {
@@ -211,10 +209,9 @@ public final class SteelResidentSolver {
         self.device = device
         self.failurePolicy = failurePolicy
         solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, device: device,
-            solveMode: solveMode, contactStorage: producer == nil ? .compatible : .externalOnly,
+            contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
         try solver.validateSolveSchedule()
-        try solver.prepareColoredScratch()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
@@ -450,7 +447,7 @@ public final class SteelResidentSolver {
 
     /// Newton's `SolverSteel.reset(state, world_mask)`: clear the solver
     /// history of the selected worlds (warm starts, friction anchors, staged
-    /// contacts, colors, row impulses, closure fracture, integrator step
+    /// contacts, row impulses, closure fracture, integrator step
     /// control) and leave every state alone (Conformance/RESET.md).
     public func resetHistory(worldMask: [Bool]) throws {
         try checkUsable("history reset")

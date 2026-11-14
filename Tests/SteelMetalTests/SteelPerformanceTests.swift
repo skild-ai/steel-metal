@@ -217,7 +217,6 @@ final class SteelPerformanceTests: XCTestCase {
         guard let output=env["STEEL_CONTACT_LOAD_OUTPUT"] else { throw XCTSkip("opt-in heavy-load GPU measurement") }
         try skipUnlessPerformanceReady()
         let worlds=Int(env["STEEL_CONTACT_LOAD_WORLDS"] ?? "1")!
-        let mode=try XCTUnwrap(SteelGPUSolveMode(rawValue:env["STEEL_CONTACT_LOAD_MODE"] ?? "serial"))
         var o=SteelOptions();o.contactRegularization=0;o.angularDamping=0
         o.iterations=Int(env["STEEL_CONTACT_LOAD_ITERATIONS"] ?? "12")!;o.velocityIterations=1
         let count=20,dt:Float=1/240
@@ -227,7 +226,7 @@ final class SteelPerformanceTests: XCTestCase {
             parts.append(SteelSystemTests.freeBox(half:F3(repeating:0.1),mass:mass,at:F3(x,0,0.1+Float(i)*0.2)))
         }
         let model=SteelModel(articulations:parts,worlds:worlds)
-        let gpu=try SteelMetalSolver(model:model,options:o,capacity:SteelCapacity(maxRowsPerWorld:count*16),solveMode:mode)
+        let gpu=try SteelMetalSolver(model:model,options:o,capacity:SteelCapacity(maxRowsPerWorld:count*16))
         var state=SteelState(model:model)
         gpu.upload(state)
         var loss:Float=0,drift:Float=0,tilt:Float=0,lateSpeed:Float=0
@@ -247,8 +246,7 @@ final class SteelPerformanceTests: XCTestCase {
         gpu.download(into:&state)
         let finite=state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite)
         let passed=finite && loss<0.005 && drift<0.01 && tilt<0.02 && lateSpeed<0.02
-        let record:[String:Any]=["worlds":worlds,"bodiesPerWorld":count,"mode":mode.rawValue,
-            "iterations":o.iterations,"velocityIterations":o.velocityIterations,
+        let record:[String:Any]=["worlds":worlds,"bodiesPerWorld":count,"iterations":o.iterations,"velocityIterations":o.velocityIterations,
             "passed":passed,"heightLoss":loss,"drift":drift,"tilt":tilt,"lateSpeed":lateSpeed,
             "seconds":seconds,"measuredSteps":steps,"worldStepsPerSecond":Double(worlds*steps)/seconds]
         try JSONSerialization.data(withJSONObject:record,options:[.sortedKeys]).write(to:URL(fileURLWithPath:output))

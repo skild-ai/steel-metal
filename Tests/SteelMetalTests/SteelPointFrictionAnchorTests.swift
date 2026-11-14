@@ -8,7 +8,7 @@ final class SteelPointFrictionAnchorTests: XCTestCase {
     /// Four individual normal witnesses on a plane, with one-coefficient
     /// friction. A small material displacement must recover; clearing history
     /// must remove that recovery, and a supercritical load must still slide.
-    private func checkMaterialHistory(_ mode: SteelGPUSolveMode?) throws {
+    private func checkMaterialHistory(metal: Bool) throws {
         let model = SteelModel(articulations: [SteelSystemTests.freeBox(
             half: F3(repeating: 0.1), mass: 1, at: F3(0,0,0.1))], worlds: 1)
         var options = SteelOptions()
@@ -17,8 +17,8 @@ final class SteelPointFrictionAnchorTests: XCTestCase {
         options.angularDamping = 0
         options.iterations = 12
         let cpu = SteelCPUSolver(model: model, options: options)
-        let gpu = try mode.map { try SteelMetalSolver(model: model, options: options,
-            capacity: SteelCapacity(maxRowsPerWorld: 32), solveMode: $0) }
+        let gpu = metal ? try SteelMetalSolver(model: model, options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 32)) : nil
         let dt: Float = 1/240
         func step(_ state: inout SteelState, reset: Bool = false) throws {
             if let gpu {
@@ -92,10 +92,10 @@ final class SteelPointFrictionAnchorTests: XCTestCase {
             "a nonplanar set must not acquire a planar material frame")
     }
 
-    func testCPUMaterialHistoryAndRelease() throws { try checkMaterialHistory(nil) }
+    func testCPUMaterialHistoryAndRelease() throws { try checkMaterialHistory(metal: false) }
 
     func testMetalMaterialHistoryAndRelease() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        for mode in SteelGPUSolveMode.allCases { try checkMaterialHistory(mode) }
+        try checkMaterialHistory(metal: true)
     }
 }

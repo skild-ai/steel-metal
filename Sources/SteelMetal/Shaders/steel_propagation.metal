@@ -8,11 +8,7 @@
 // exact response Y (the tree propagation). Each row is solved by the same
 // steel_solve_row law as the immediate response.
 //
-// Serial: one SIMD group per world walks the propagation units in row order.
-// Colored: one threadgroup per world; units are grouped by dependency level
-// (a unit's level is one more than the last level of either of its bodies),
-// so units of a level share no responding body and run on separate threads,
-// and the batch order reproduces the serial sweep exactly.
+// One SIMD group per world walks the propagation units in row order.
 
 constant constexpr int PROP_DENSE = -2;
 
@@ -66,7 +62,7 @@ kernel void steel_prop_prepare(
     const device int* rowType          [[buffer(2)]],
     const device int* rowParent        [[buffer(3)]],
     const device int* rowBlockMeta     [[buffer(4)]],
-    const device float* bodyRowJ       [[buffer(5)]],
+    const device int2* rowBodies       [[buffer(5)]],
     const device int* bodyJoint        [[buffer(6)]],
     const device int* jointArticulation[[buffer(7)]],
     const device int* jointAncestor    [[buffer(8)]],
@@ -82,16 +78,14 @@ kernel void steel_prop_prepare(
     device float* rowDiagSplit         [[buffer(18)]],
     device float* rowK01Split          [[buffer(19)]],
     device int4* bodyList              [[buffer(20)]],
-    device int4* worldMeta             [[buffer(21)]],
-    device int* units                  [[buffer(22)]],
-    device int* levelStart             [[buffer(23)]],
-    device int* jointShare             [[buffer(24)]],
-    device int* bodyMark               [[buffer(25)]],
-    device int* artMark                [[buffer(26)]],
-    device float* tree                 [[buffer(27)]],
-    const device int* artDofStart      [[buffer(28)]],
-    const device int* artDofCount      [[buffer(29)]],
-    device int* rowsByArticulation     [[buffer(30)]],
+    device int* worldBodyCount         [[buffer(21)]],
+    device int* jointShare             [[buffer(22)]],
+    device int* bodyMark               [[buffer(23)]],
+    device int* artMark                [[buffer(24)]],
+    device float* tree                 [[buffer(25)]],
+    const device int* artDofStart      [[buffer(26)]],
+    const device int* artDofCount      [[buffer(27)]],
+    device int* rowsByArticulation     [[buffer(28)]],
     uint w [[thread_position_in_grid]])
 {
     if (w >= P.worldCount) return;
@@ -105,9 +99,7 @@ kernel void steel_prop_prepare(
         slotBody[gi] = int2(PROP_DENSE);
         int t = rowType[gi];
         if (t != ROW_CONTACT && t != ROW_FRICTION && t != ROW_ROLLING && t != ROW_SPIN) continue;
-        const device float* Jb = bodyRowJ + gi * ROW_STRIDE;
-        int b0 = as_type<int>(Jb[ROW_STRIDE - 2]);
-        int b1 = as_type<int>(Jb[ROW_STRIDE - 1]);
+        int b0 = rowBodies[gi].x, b1 = rowBodies[gi].y;
         int a0 = b0 >= 0 ? jointArticulation[bodyJoint[b0]] : -1;
         int a1 = b1 >= 0 ? jointArticulation[bodyJoint[b1]] : -1;
         // Two links of one articulation share one block: keep it dense
@@ -208,46 +200,7 @@ kernel void steel_prop_prepare(
         rowK01Split[gi] = k01;
     }
 
-    // Dependency levels of the propagation units (a unit's level is one more
-    // than the last level of either of its bodies), then a stable counting
-    // sort of the unit roots by level. units[w] holds 2*MAX_ROWS entries: the
-    // sorted roots, then the roots in row order tagged with their level.
-    device int* levels = levelStart + w * (MAX_ROWS + 2);
-    device int* sorted = units + w * 2 * MAX_ROWS;
-    device int* tagged = sorted + MAX_ROWS;
-    for (int l = 0; l < MAX_ROWS + 2; l++) levels[l] = 0;
-    for (int b = 0; b < bodies; b++) bodyMark[list[b].x] = 0;
-    int unitCount = 0, levelCount = 0;
-    for (int i = 0; i < m; ) {
-        uint gi = w * MAX_ROWS + i;
-        int end = steel_unit_end(i, m, w, rowType, rowParent);
-        if (slotBody[gi].x != PROP_DENSE) {
-            int2 s = slotBody[gi];
-            int level = 1 + max(s.x >= 0 ? bodyMark[s.x] : 0, s.y >= 0 ? bodyMark[s.y] : 0);
-            if (s.x >= 0) bodyMark[s.x] = level;
-            if (s.y >= 0) bodyMark[s.y] = level;
-            levels[level] += 1;
-            levelCount = max(levelCount, level);
-            tagged[unitCount++] = (level << 16) | i;
-        }
-        i = end;
-    }
-    // levels[l] = first sorted unit of level l (1-based); levels[levelCount+1] = unitCount.
-    int running = 0;
-    for (int l = 1; l <= levelCount + 1; l++) {
-        int count = levels[l];
-        levels[l] = running;
-        running += count;
-    }
-    for (int u = 0; u < unitCount; u++) {
-        int level = tagged[u] >> 16;
-        sorted[levels[level]] = tagged[u] & 0xffff;
-        levels[level] += 1;
-    }
-    // Undo the cursor advance: levels[l] is again the start of level l.
-    for (int l = levelCount; l >= 1; l--) levels[l] = l > 1 ? levels[l - 1] : 0;
-    levels[levelCount + 1] = unitCount;
-    worldMeta[w] = int4(bodies, unitCount, levelCount, 0);
+    worldBodyCount[w] = bodies;
 
     // The rows touching each articulation's block, in row order (slot 0
     // before slot 1): the ordered applies walk only these instead of every
@@ -333,22 +286,41 @@ struct SteelPropDelta {
     }
 };
 
-template<bool Colored>
-inline void steel_prop_solve_world(
-    constant Params& P,
-    const device int* rowBlockMeta, const device int* rowCount,
-    const device float* rowJ, const device float* rowY, const device float* rowDiag,
-    const device float* rowRhs, const device int* rowType, const device int* rowParent,
-    const device float* rowMu, device float* rowLambda, device float* vOut,
-    const device float2* patchSupport, const device float* rowContactFlags,
-    const device float* rowStaticMu, device PatchFrictionAnchor* patchAnchors,
-    const device int2* slotBody, const device float* rowYSplit,
-    const device float* rowDiagSplit, device float* flagsSplit,
-    const device float* rowK01Split, device float* lambdaStart,
-    device float* bodyVelocity, const device int4* bodyList,
-    const device int4* worldMeta, const device int* units, const device int* levelStart,
-    const device int* rowsByArticulation, const device int* dofArticulation,
-    uint w, uint tid, uint threads, uint lane, uint simd)
+// One SIMD group per world: dense rows, then the propagation units in row
+// order against the private body copies, then the tree propagation and the
+// velocity limits.
+kernel void steel_prop_solve(
+    constant Params& P                  [[buffer(0)]],
+    const device int* rowBlockMeta      [[buffer(1)]],
+    const device int* rowCount          [[buffer(2)]],
+    const device float* rowJ            [[buffer(3)]],
+    const device float* rowY            [[buffer(4)]],
+    const device float* rowDiag         [[buffer(5)]],
+    const device float* rowRhs          [[buffer(6)]],
+    const device int* rowType           [[buffer(7)]],
+    const device int* rowParent         [[buffer(8)]],
+    const device float* rowMu           [[buffer(9)]],
+    device float* rowLambda             [[buffer(10)]],
+    device float* vOut                  [[buffer(11)]],
+    const device float2* patchSupport   [[buffer(12)]],
+    const device float* rowContactFlags [[buffer(13)]],
+    const device float* rowStaticMu     [[buffer(14)]],
+    device PatchFrictionAnchor* patchAnchors [[buffer(15)]],
+    const device int2* slotBody         [[buffer(16)]],
+    const device float* rowYSplit       [[buffer(17)]],
+    const device float* rowDiagSplit    [[buffer(18)]],
+    device float* flagsSplit            [[buffer(19)]],
+    const device float* rowK01Split     [[buffer(20)]],
+    device float* lambdaStart           [[buffer(21)]],
+    device float* bodyVelocity          [[buffer(22)]],
+    const device int4* bodyList         [[buffer(23)]],
+    const device int* worldBodyCount    [[buffer(24)]],
+    const device int* rowsByArticulation [[buffer(25)]],
+    const device int* dofArticulation   [[buffer(26)]],
+    uint w [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     if (w >= P.worldCount) return;
     if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
@@ -360,7 +332,6 @@ inline void steel_prop_solve_world(
     device float* v = vOut + dofBase;
     const uint base = w * MAX_ROWS;
     const uint plane = P.worldCount * MAX_ROWS;
-    const bool lead = simd == 0;
 
     // Event flags may change between passes; refresh the split copy, with
     // the split tangent coupling of propagation tangent pairs.
@@ -382,25 +353,21 @@ inline void steel_prop_solve_world(
     const uint iterations = P.velocityPass
         ? max(P.velocityIterations, rowCount[2 * P.worldCount + w] != 0 ? P.iterations : 0u)
         : P.iterations;
-    const int4 meta = worldMeta[w];
+    const int bodyCount = worldBodyCount[w];
     const device int4* bodies = bodyList + w * 2 * MAX_ROWS;
-    const device int* sorted = units + w * 2 * MAX_ROWS;
-    const device int* levels = levelStart + w * (MAX_ROWS + 2);
     for (uint iter = 0; iter < iterations; iter++) {
         const bool record = iter + 1 == iterations;
         // Dense rows: limits, drives and same-articulation contacts.
-        if (lead) {
-            for (int i = 0; i < m; ) {
-                uint gi = base + i;
-                if (slotBody[gi].x != PROP_DENSE || rowType[gi] == ROW_VELOCITY_LIMIT) { i++; continue; }
-                i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY,
-                    rowDiag, rowRhs, flagsSplit, rowType, rowParent, rowMu, rowLambda,
-                    patchSupport, rowStaticMu, patchAnchors, v, record);
-            }
+        for (int i = 0; i < m; ) {
+            uint gi = base + i;
+            if (slotBody[gi].x != PROP_DENSE || rowType[gi] == ROW_VELOCITY_LIMIT) { i++; continue; }
+            i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY,
+                rowDiag, rowRhs, flagsSplit, rowType, rowParent, rowMu, rowLambda,
+                patchSupport, rowStaticMu, patchAnchors, v, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Private body copies and the sweep's starting impulses.
-        for (int k = int(tid); k < meta.x * BLOCK_DOFS; k += int(threads)) {
+        for (int k = int(tid); k < bodyCount * BLOCK_DOFS; k += int(threads)) {
             int4 entry = bodies[k / BLOCK_DOFS];
             int d = k % BLOCK_DOFS;
             if (d < entry.z) bodyVelocity[entry.x * BLOCK_DOFS + d] = v[entry.y - dofBase + d];
@@ -408,31 +375,15 @@ inline void steel_prop_solve_world(
         for (int i = int(tid); i < m; i += int(threads))
             if (slotBody[base + i].x != PROP_DENSE) lambdaStart[base + i] = rowLambda[base + i];
         threadgroup_barrier(mem_flags::mem_device);
-        if (Colored) {
-            for (int level = 1; level <= meta.z; level++) {
-                for (int u = levels[level] + int(tid); u < levels[level + 1]; u += int(threads)) {
-                    int first = sorted[u];
-                    int end = steel_unit_end(first, m, w, rowType, rowParent);
-                    SteelPropVelocity view = steel_prop_view(base + first, dofBase,
-                        rowBlockMeta, slotBody, bodyVelocity);
-                    for (int i = first; i < end; )
-                        i = steel_solve_row<1>(i, end, w, dofBase, 0u, P, rowBlockMeta, rowJ,
-                            rowYSplit, rowDiagSplit, rowRhs, flagsSplit, rowType, rowParent,
-                            rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, view, record);
-                }
-                threadgroup_barrier(mem_flags::mem_device);
-            }
-        } else if (lead) {
-            for (int i = 0; i < m; ) {
-                uint gi = base + i;
-                if (slotBody[gi].x == PROP_DENSE) { i++; continue; }
-                int end = steel_unit_end(i, m, w, rowType, rowParent);
-                SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
-                while (i < end)
-                    i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ,
-                        rowYSplit, rowDiagSplit, rowRhs, flagsSplit, rowType, rowParent,
-                        rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, view, record);
-            }
+        for (int i = 0; i < m; ) {
+            uint gi = base + i;
+            if (slotBody[gi].x == PROP_DENSE) { i++; continue; }
+            int end = steel_unit_end(i, m, w, rowType, rowParent);
+            SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
+            while (i < end)
+                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ,
+                    rowYSplit, rowDiagSplit, rowRhs, flagsSplit, rowType, rowParent,
+                    rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, view, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Tree propagation: the sweep's impulse change with the exact response.
@@ -440,66 +391,12 @@ inline void steel_prop_solve_world(
         steel_prop_apply_rows(w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v,
                              rowsByArticulation, dofArticulation, delta);
         threadgroup_barrier(mem_flags::mem_device);
-        if (lead) {
-            for (int i = 0; i < m; i++) {
-                if (rowType[base + i] != ROW_VELOCITY_LIMIT) continue;
-                steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY,
-                    rowDiag, rowRhs, flagsSplit, rowType, rowParent, rowMu, rowLambda,
-                    patchSupport, rowStaticMu, patchAnchors, v, record);
-            }
+        for (int i = 0; i < m; i++) {
+            if (rowType[base + i] != ROW_VELOCITY_LIMIT) continue;
+            steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY,
+                rowDiag, rowRhs, flagsSplit, rowType, rowParent, rowMu, rowLambda,
+                patchSupport, rowStaticMu, patchAnchors, v, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
-}
-
-#define STEEL_PROP_SOLVE_ARGS \
-    constant Params& P                  [[buffer(0)]], \
-    const device int* rowBlockMeta      [[buffer(1)]], \
-    const device int* rowCount          [[buffer(2)]], \
-    const device float* rowJ            [[buffer(3)]], \
-    const device float* rowY            [[buffer(4)]], \
-    const device float* rowDiag         [[buffer(5)]], \
-    const device float* rowRhs          [[buffer(6)]], \
-    const device int* rowType           [[buffer(7)]], \
-    const device int* rowParent         [[buffer(8)]], \
-    const device float* rowMu           [[buffer(9)]], \
-    device float* rowLambda             [[buffer(10)]], \
-    device float* vOut                  [[buffer(11)]], \
-    const device float2* patchSupport   [[buffer(12)]], \
-    const device float* rowContactFlags [[buffer(13)]], \
-    const device float* rowStaticMu     [[buffer(14)]], \
-    device PatchFrictionAnchor* patchAnchors [[buffer(15)]], \
-    const device int2* slotBody         [[buffer(16)]], \
-    const device float* rowYSplit       [[buffer(17)]], \
-    const device float* rowDiagSplit    [[buffer(18)]], \
-    device float* flagsSplit            [[buffer(19)]], \
-    const device float* rowK01Split     [[buffer(20)]], \
-    device float* lambdaStart           [[buffer(21)]], \
-    device float* bodyVelocity          [[buffer(22)]], \
-    const device int4* bodyList         [[buffer(23)]], \
-    const device int4* worldMeta        [[buffer(24)]], \
-    const device int* units             [[buffer(25)]], \
-    const device int* levelStart        [[buffer(26)]], \
-    const device int* rowsByArticulation [[buffer(27)]], \
-    const device int* dofArticulation   [[buffer(28)]], \
-    uint w [[threadgroup_position_in_grid]], \
-    uint tid [[thread_position_in_threadgroup]], \
-    uint threads [[threads_per_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], \
-    uint simd [[simdgroup_index_in_threadgroup]]
-
-#define STEEL_PROP_SOLVE_CALL \
-    P, rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs, rowType, rowParent, rowMu, \
-    rowLambda, vOut, patchSupport, rowContactFlags, rowStaticMu, patchAnchors, slotBody, \
-    rowYSplit, rowDiagSplit, flagsSplit, rowK01Split, lambdaStart, bodyVelocity, bodyList, \
-    worldMeta, units, levelStart, rowsByArticulation, dofArticulation, w, tid, threads, lane, simd
-
-// Throughput: one SIMD group per world, propagation units in row order.
-kernel void steel_prop_solve_serial(STEEL_PROP_SOLVE_ARGS) {
-    steel_prop_solve_world<false>(STEEL_PROP_SOLVE_CALL);
-}
-
-// Latency: one threadgroup per world, units of a dependency level in parallel.
-kernel void steel_prop_solve_colored(STEEL_PROP_SOLVE_ARGS) {
-    steel_prop_solve_world<true>(STEEL_PROP_SOLVE_CALL);
 }

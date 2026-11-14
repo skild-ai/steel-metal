@@ -24,7 +24,7 @@ final class ImportedContentTests: XCTestCase {
         let capsules = content.visuals.shapes.filter { if case .capsule = $0.geometry { return true } else { return false } }
         XCTAssertEqual(capsules.count, 1)
         XCTAssertTrue(content.notes.contains { $0.contains("ignored") && $0.contains("transmission") })
-        let session = try SimulationSession(content: content, backend: .metal(.serial))
+        let session = try SimulationSession(content: content, backend: .metal)
         try session.step(frames: 10)
         XCTAssertTrue(session.state.q.allSatisfy(\.isFinite))
     }
@@ -55,7 +55,7 @@ final class ImportedContentTests: XCTestCase {
                 JointKeyframe(time: 5.0, positions: [-1.0, 0.3, 0.6]),
             ])
         }
-        let session = try SimulationSession(content: content, backend: .metal(.serial))
+        let session = try SimulationSession(content: content, backend: .metal)
         let boxBody = try XCTUnwrap(content.model.bodyCount > 0 ? Optional(content.model.bodyCount - 1) : nil)
         let start = session.bodyPoses()[boxBody].position
         try session.step(frames: 300)

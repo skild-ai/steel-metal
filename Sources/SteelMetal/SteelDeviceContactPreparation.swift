@@ -7,7 +7,7 @@ import SteelCore
 /// for downstream dispatch without a host count read.
 final class SteelDeviceContactPreparation {
     private struct Parameters {
-        var worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity, grouped: UInt32
+        var worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity: UInt32
     }
     private let clear, scatter, validate, prepare, resetWorlds, prefix, compact: MTLComputePipelineState
     private let pairsRank, pairsBegin, pairsInsertOld, pairsIdentify, pairsAllocate, pairsSlots, pairsRelease, pairsCompact: MTLComputePipelineState
@@ -103,8 +103,7 @@ final class SteelDeviceContactPreparation {
             capacity: UInt32(solver.capacity.maxContactPairsPerWorld), sourceCapacity: 0,
             shapes: UInt32(model.contactBodyOfShape.count),
             bodiesPerWorld: UInt32(model.bodyCount / max(model.worldCount, 1)),
-            hashCapacity:UInt32(hashCapacity),
-            grouped: solver.solveMode == .colored ? 1 : 0)
+            hashCapacity: UInt32(hashCapacity))
     }
 
     func encodeReset(mask: MTLBuffer, initialQ: MTLBuffer, initialQd: MTLBuffer,
@@ -173,8 +172,7 @@ final class SteelDeviceContactPreparation {
                   identities, slots, keys, reserved, lookup, lookupNew, historyState, errors])
             dispatch(pairsIdentify, worldCount * capacity)
             bind([counts, sourcePairs, storage.pairShapes, identities, reserved, occupied, keys,
-                  solver.bWarmStore, solver.bPatchFrictionAnchor, historyState, freeList, errors,
-                  solver.bIdentityColor])
+                  solver.bWarmStore, solver.bPatchFrictionAnchor, historyState, freeList, errors])
             dispatchWorldGroups(pairsAllocate)
             bind([counts, sourcePairs, storage.pairContactCounts, storage.pairFeatures, identities,
                   slots, occupied, features, solver.bWarmStore, solver.bPatchFrictionAnchor, errors])
@@ -205,7 +203,6 @@ final class SteelDeviceContactPreparation {
         }
         encoder.setBuffer(lookup,offset:0,index:21)
         encoder.setBuffer(historyState,offset:0,index:22)
-        encoder.setBuffer(solver.bIdentityColor,offset:0,index:23)
         dispatch(validate, solver.model.worldCount)
         dispatch(prepare, solver.model.worldCount)
         }

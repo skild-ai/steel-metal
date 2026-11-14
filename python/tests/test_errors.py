@@ -57,8 +57,8 @@ def test_invalid_sim_arguments():
         sm.Sim(model, worlds=0)
     with pytest.raises(sm.InvalidArgumentError, match="dt"):
         sm.Sim(model, worlds=1, dt=0.0)
-    with pytest.raises(sm.InvalidArgumentError):
-        sm.Sim(model, worlds=1, solve_mode="fastest")
+    with pytest.raises(sm.InvalidArgumentError, match="preset"):
+        sm.Sim(model, worlds=1, preset="fastest")
     with pytest.raises(sm.InvalidArgumentError, match="no links"):
         sm.Sim(sm.Model(), worlds=1)
 

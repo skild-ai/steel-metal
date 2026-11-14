@@ -23,7 +23,7 @@ final class SteelContactPreparationTests: XCTestCase {
             gravity: F3(0, 0, scene.settings.gravity), budget: .metal)
         let gpu = try SteelMetalSolver(model: compiled.model,
             capacity: SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld),
-            solveMode: .colored, contactStorage: .externalOnly)
+            contactStorage: .externalOnly)
         let device = gpu.device
         func buffer<T>(_ values: [T]) -> MTLBuffer {
             values.withUnsafeBytes {

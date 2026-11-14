@@ -481,9 +481,7 @@ final class SteelDemoSceneTests: XCTestCase {
                 throw XCTSkip("no Metal device")
             }
             let solver = try SteelMetalSolver(
-                model: model, options: options, capacity: capacity,
-                solveMode: environment["STEEL_SCENE_GPU_MODE"] == "serial"
-                    ? .serial : .colored)
+                model: model, options: options, capacity: capacity)
 
             let poseReader = SteelCPUSolver(
                 model: model, options: options, capacity: capacity)
@@ -690,8 +688,7 @@ final class SteelDemoSceneTests: XCTestCase {
                 print("gauntlet gpu skipped \(name): \(support.summary)")
                 continue
             }
-            // This gauntlet remains a bounded Metal smoke matrix; the large
-            // single-world colored path has its own Pyramid performance gate.
+            // This gauntlet remains a bounded Metal smoke matrix.
             let bodyLimit = Int(ProcessInfo.processInfo.environment[
                 "STEEL_SCENE_GPU_BODY_LIMIT"] ?? "") ?? 96
             let bodies = scene.bodies.filter(\.isDynamic).count

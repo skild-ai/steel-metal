@@ -208,22 +208,20 @@ final class SteelWarmAcceptanceTests: XCTestCase {
     model.groundEnabled = false
     var options = SteelOptions()
     options.angularDamping = 0
-    for mode in SteelGPUSolveMode.allCases {
-      let gpu = try SteelMetalSolver(
-        model: model, options: options,
-        capacity: SteelCapacity(maxRowsPerWorld: 8), solveMode: mode)
-      var state = SteelState(model: model)
-      state.q[1] = 1
-      state.qd = [4, 0.5]
-      gpu.upload(state)
-      try gpu.run(steps: 1, dt: 0.01)
-      // At this pose M_theta = .1 + .01 + m*r^2. The implicit damper
-      // obeys lambda = -h*d*(omega + lambda/M), independently of later drift.
-      let expected: Float = -4 / (1 / 1.11 + 1 / (0.01 * 0.2))
-      let actual = gpu.bPositionLambda.contents().assumingMemoryBound(to: Float.self)[0]
-      print("VELOCITY_DRIVE_CLOCK", mode, actual, expected)
-      XCTAssertEqual(actual, expected, accuracy: 2e-7)
-    }
+    let gpu = try SteelMetalSolver(
+      model: model, options: options,
+      capacity: SteelCapacity(maxRowsPerWorld: 8))
+    var state = SteelState(model: model)
+    state.q[1] = 1
+    state.qd = [4, 0.5]
+    gpu.upload(state)
+    try gpu.run(steps: 1, dt: 0.01)
+    // At this pose M_theta = .1 + .01 + m*r^2. The implicit damper
+    // obeys lambda = -h*d*(omega + lambda/M), independently of later drift.
+    let expected: Float = -4 / (1 / 1.11 + 1 / (0.01 * 0.2))
+    let actual = gpu.bPositionLambda.contents().assumingMemoryBound(to: Float.self)[0]
+    print("VELOCITY_DRIVE_CLOCK", actual, expected)
+    XCTAssertEqual(actual, expected, accuracy: 2e-7)
   }
 
 }

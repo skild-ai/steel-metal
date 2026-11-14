@@ -114,15 +114,11 @@ public final class SimulationSession {
     /// The backend in effect (the settings' backend).
     public var currentBackend: DemoBackend { settings.backend }
 
-    /// The solver path actually running: backend and solve mode, articulated contact response,
+    /// The solver path actually running: backend, articulated contact response,
     /// options preset when not the loaded ones, and where contacts come from.
     public var solverPath: String {
         var parts = ["\(settings.backend)"]
-        if case .metal(.colored) = settings.backend, settings.articulatedContactResponse == .immediate {
-            parts.append("immediate response (historical colored schedule)")
-        } else {
-            parts.append("\(settings.articulatedContactResponse.rawValue) response")
-        }
+        parts.append("\(settings.articulatedContactResponse.rawValue) response")
         if settings.preset == .newtonSteel { parts.append("Newton SolverSteel options") }
         if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
         parts.append(solver.contactPath)

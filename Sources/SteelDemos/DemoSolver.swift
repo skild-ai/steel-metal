@@ -52,11 +52,11 @@ public final class DemoSolver {
         self.backend = backend
         self.model = model
         cpuState = state
-        if case .metal(let mode) = backend, let contacts, Self.residentEligible(model: model, options: options) {
+        if backend == .metal, let contacts, Self.residentEligible(model: model, options: options) {
             let producer = try contacts.makeGPUProducer()
             resident = try SteelResidentSolver(model: model, initialState: state, producer: producer,
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
-                capacity: capacity, solveMode: mode, articulatedContactResponse: articulatedContactResponse)
+                capacity: capacity, articulatedContactResponse: articulatedContactResponse)
             residentTime = state.time
             contactFeed = nil
             cpu = nil
@@ -72,13 +72,13 @@ public final class DemoSolver {
             cpu = articulatedContactResponse == .immediate
                 ? SteelCPUSolver(model: model, options: options, capacity: capacity)
                 : try SteelCPUSolver(model: model, options: options,
-                                    configuration: try SteelSolverConfiguration(solveMode: .serial,
-                                                                               articulatedContactResponse: articulatedContactResponse),
+                                    configuration: SteelSolverConfiguration(
+                                        articulatedContactResponse: articulatedContactResponse),
                                     capacity: capacity)
             metal = nil
-        case .metal(let mode):
+        case .metal:
             cpu = nil
-            let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, solveMode: mode,
+            let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity,
                                              articulatedContactResponse: articulatedContactResponse)
             try solver.uploadChecked(state, resetSolverHistory: true)
             metal = solver

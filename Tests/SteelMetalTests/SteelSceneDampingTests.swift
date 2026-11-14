@@ -19,10 +19,10 @@ final class SteelSceneDampingTests: XCTestCase {
             var initial = SteelState(model: m)
             initial.qd[5] = 2; initial.qd[11] = -2
             let expected: Float = -4 / pow(1 + 0.06/(1+inertia), 20)
-            for mode in [nil, SteelGPUSolveMode.serial, .colored] {
+            for metal in [false, true] {
                 var state = initial
-                if let mode {
-                    let gpu = try SteelMetalSolver(model: m, options: o, solveMode: mode)
+                if metal {
+                    let gpu = try SteelMetalSolver(model: m, options: o)
                     gpu.upload(initial); try gpu.run(steps: 20, dt: 0.01); gpu.download(into: &state)
                 } else {
                     let cpu = SteelCPUSolver(model: m, options: o)
@@ -64,7 +64,7 @@ final class SteelSceneDampingTests: XCTestCase {
                 o.patchWrenchContacts = false; o.contactRegularization = 0; o.angularDamping = 0
                 let gpu = try SteelMetalSolver(model: m, options: o,
                     capacity: SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld),
-                    solveMode: .colored, contactStorage: .externalOnly)
+                    contactStorage: .externalOnly)
                 let reader = SteelCPUSolver(model: m, options: o)
                 var state = compiled.initialState
                 let balls = (0..<m.jointCount).filter { m.jointType[$0] == SteelJointType.ball.rawValue }

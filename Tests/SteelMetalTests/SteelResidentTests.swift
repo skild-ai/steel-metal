@@ -214,7 +214,7 @@ final class SteelResidentTests: XCTestCase {
 
     func testPropagationConfigurationBranchesBitwise() throws {
         let model = Self.contactModel(worlds: 3)
-        let configuration = try SteelSolverConfiguration(solveMode: .serial, articulatedContactResponse: .propagation)
+        let configuration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
         let sim = try SteelResidentSolver(model: model, initialState: Self.initialState(model),
                                          options: .newtonSteel, configuration: configuration)
         _ = try rollout(sim, 20)

@@ -45,14 +45,12 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
         var reference = state
         try cpu.step(&reference, contacts: empty, dt: dt)
         XCTAssertEqual(reference.qd[ds+2], dt / effectiveInertia, accuracy: 1e-6)
-        for mode in [SteelGPUSolveMode.serial, .colored] {
-            let gpu = try SteelMetalSolver(model: model, options: options, solveMode: mode)
-            gpu.upload(state)
-            try gpu.run(steps: 1, dt: dt, contacts: empty)
-            var result = state
-            gpu.download(into: &result)
-            XCTAssertEqual(result.qd[ds+2], dt / effectiveInertia, accuracy: 1e-6)
-        }
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        gpu.upload(state)
+        try gpu.run(steps: 1, dt: dt, contacts: empty)
+        var result = state
+        gpu.download(into: &result)
+        XCTAssertEqual(result.qd[ds+2], dt / effectiveInertia, accuracy: 1e-6)
     }
 
     func testBudgetCutPreservesHingeAxisLimitsAndDrive() throws {

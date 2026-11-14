@@ -24,7 +24,7 @@ final class SteelImpactTests: XCTestCase {
                     }
                     var options = SteelOptions()
                     options.contactRegularization = 0; options.angularDamping = 0
-                    for backend in ["cpu","serial","colored"] {
+                    for backend in ["cpu","serial"] {
                         var state = SteelState(model: model)
                         state.qd[2] = -1
                         let rows: Int
@@ -33,8 +33,7 @@ final class SteelImpactTests: XCTestCase {
                             try cpu.step(&state,contacts: contacts,dt: dt)
                             rows = cpu.rows[0].count
                         } else {
-                            let gpu = try SteelMetalSolver(model: model,options: options,
-                                solveMode: backend == "serial" ? .serial:.colored)
+                            let gpu = try SteelMetalSolver(model: model,options: options)
                             gpu.upload(state)
                             try gpu.run(steps: 1,dt: dt,contacts: contacts)
                             gpu.download(into: &state)
@@ -59,23 +58,21 @@ final class SteelImpactTests: XCTestCase {
         var options = SteelOptions(); options.angularDamping = 0
         options.contactRegularization = 0; options.velocityIterations = 0
         options.frictionEnabled = false
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu = try SteelMetalSolver(model:model,options:options,
-                capacity:SteelCapacity(maxRowsPerWorld:64),solveMode:mode)
-            XCTAssertGreaterThan(gpu.serialWorldDofs,0)
-            var state = SteelState(model:model)
-            for w in 0..<33 {
-                state.q[w*14+2] += Float(w%3)/3/240
-                state.qd[w*12+3] = w.isMultiple(of:2) ? 10 : -10
-            }
-            gpu.upload(state); try gpu.run(steps:1,dt:1/240)
-            gpu.download(into:&state)
-            for w in 0..<33 {
-                XCTAssertEqual(state.qd[w*12+2],0.8,accuracy:2e-4,"\(mode) world=\(w)")
-                XCTAssertEqual(state.qd[w*12+3],w.isMultiple(of:2) ? -2 : 2,
-                    accuracy:2e-3,"\(mode) world=\(w)")
-                XCTAssertEqual(state.qd[w*12+8],0,accuracy:1e-6,"dummy world=\(w)")
-            }
+        let gpu = try SteelMetalSolver(model:model,options:options,
+            capacity:SteelCapacity(maxRowsPerWorld:64))
+        XCTAssertGreaterThan(gpu.serialWorldDofs,0)
+        var state = SteelState(model:model)
+        for w in 0..<33 {
+            state.q[w*14+2] += Float(w%3)/3/240
+            state.qd[w*12+3] = w.isMultiple(of:2) ? 10 : -10
+        }
+        gpu.upload(state); try gpu.run(steps:1,dt:1/240)
+        gpu.download(into:&state)
+        for w in 0..<33 {
+            XCTAssertEqual(state.qd[w*12+2],0.8,accuracy:2e-4,"world=\(w)")
+            XCTAssertEqual(state.qd[w*12+3],w.isMultiple(of:2) ? -2 : 2,
+                accuracy:2e-3,"world=\(w)")
+            XCTAssertEqual(state.qd[w*12+8],0,accuracy:1e-6,"dummy world=\(w)")
         }
     }
 
@@ -115,18 +112,18 @@ final class SteelImpactTests: XCTestCase {
                 let expectedEnergy = initialEnergy-0.5*(1-restitution*restitution)/response
                 for rate: Float in [120,240] {
                   for fraction: Float in [0,0.25,0.75] {
-                    for mode: SteelGPUSolveMode? in [nil,.serial,.colored] {
+                    for metal in [false, true] {
                         var state = SteelState(model:model); state.qd[3] = 10
                         state.q[2] += fraction/rate
-                        if let mode {
+                        if metal {
                             let gpu = try SteelMetalSolver(model:model,options:options,
-                                capacity:SteelCapacity(maxRowsPerWorld:64),solveMode:mode)
+                                capacity:SteelCapacity(maxRowsPerWorld:64))
                             gpu.upload(state); try gpu.run(steps:1,dt:1/rate)
                             gpu.download(into:&state)
                         } else {
                             try SteelCPUSolver(model:model,options:options).stepChecked(&state,dt:1/rate)
                         }
-                        let context = "\(String(describing:mode)) articulated=\(articulated) mass=\(mass) e=\(restitution) rate=\(rate) phase=\(fraction)"
+                        let context = "\(metal ? "metal" : "cpu") articulated=\(articulated) mass=\(mass) e=\(restitution) rate=\(rate) phase=\(fraction)"
                         XCTAssertEqual(state.qd[2],expectedLinear,accuracy:2e-4,context)
                         XCTAssertEqual(state.qd[3],expectedAngular,accuracy:2e-3,context)
                         let v = F3(state.qd[0],state.qd[1],state.qd[2])
@@ -177,11 +174,11 @@ final class SteelImpactTests: XCTestCase {
             model.groundFriction=0
             var options=SteelOptions();options.contactRegularization=0;options.angularDamping=0
             options.velocityIterations=0;options.contactMargin=0.1
-            for mode: SteelGPUSolveMode? in [nil,.serial,.colored] {
+            for metal in [false, true] {
                 var state=SteelState(model:model);state.qd[1] = -3
-                if let mode {
+                if metal {
                     let solver=try SteelMetalSolver(model:model,options:options,
-                        capacity:SteelCapacity(maxRowsPerWorld:32),solveMode:mode)
+                        capacity:SteelCapacity(maxRowsPerWorld:32))
                     solver.upload(state);try solver.run(steps:1,dt:h);solver.download(into:&state)
                 } else { try SteelCPUSolver(model:model,options:options).stepChecked(&state,dt:h) }
                 // The z collision cannot affect the independent x-axis drive.
@@ -190,7 +187,7 @@ final class SteelImpactTests: XCTestCase {
                 let impulse=2*1.00001*state.qd[0]-20*h
                 let authored=h*(-200*state.q[0]-20*state.qd[0])
                 XCTAssertEqual(impulse,authored,accuracy:2e-5,
-                    "cap=\(cap) mode=\(String(describing:mode))")
+                    "cap=\(cap) mode=\(metal ? "metal" : "cpu")")
             }
         }
     }
@@ -216,16 +213,16 @@ final class SteelImpactTests: XCTestCase {
                     initial.q[w*14+2] += speed*time-0.5*acceleration*time*time
                     initial.qd[w*12+2] = -speed
                 }
-                for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+                for metal in [false, true] {
                     var options = SteelOptions()
                     options.angularDamping = 0
                     options.velocityIterations = 0
                     options.contactMargin = 0.1
                     options.contactRegularization = 0
                     var state = initial
-                    if let mode {
+                    if metal {
                         let gpu = try SteelMetalSolver(model: model, options: options,
-                            capacity: SteelCapacity(maxRowsPerWorld: 32), solveMode: mode)
+                            capacity: SteelCapacity(maxRowsPerWorld: 32))
                         gpu.upload(initial)
                         try gpu.run(steps: 1, dt: h)
                         gpu.download(into: &state)
@@ -233,7 +230,7 @@ final class SteelImpactTests: XCTestCase {
                         try SteelCPUSolver(model: model, options: options).stepChecked(&state, dt: h)
                     }
                     for w in phases.indices {
-                        let context = "\(String(describing: mode)) rate=\(rate) e=\(restitution) speed=\(speed) acceleration=\(acceleration) phase=\(phases[w])"
+                        let context = "\(metal ? "metal" : "cpu") rate=\(rate) e=\(restitution) speed=\(speed) acceleration=\(acceleration) phase=\(phases[w])"
                         let remaining = h*(1-phases[w])
                         let separatingAcceleration = max(acceleration, 0)
                         XCTAssertEqual(state.q[w*14+2], 0.1+0.5*separatingAcceleration*remaining*remaining,
@@ -264,21 +261,21 @@ final class SteelImpactTests: XCTestCase {
         for w in gaps.indices { initial.q[w*8] = gaps[w]; initial.targetPos[w*7] = -1 }
         for rate: Float in [60,120,240] {
           for relaxation in [0,1] {
-            for mode: SteelGPUSolveMode? in [nil,.serial,.colored] {
+            for metal in [false, true] {
                 var options = SteelOptions(); options.angularDamping = 0
                 options.contactRegularization = 0; options.contactMargin = 0.1
                 options.velocityIterations = relaxation
                 var state = initial
-                if let mode {
+                if metal {
                     let gpu = try SteelMetalSolver(model:model,options:options,
-                        capacity:SteelCapacity(maxRowsPerWorld:32),solveMode:mode)
+                        capacity:SteelCapacity(maxRowsPerWorld:32))
 
                     gpu.upload(initial)
                     try gpu.run(steps:1,dt:1/rate)
                     gpu.download(into:&state)
                 } else { try SteelCPUSolver(model:model,options:options).stepChecked(&state,dt:1/rate) }
                 for w in gaps.indices {
-                    let context = "jointStop=\(jointStop) \(String(describing:mode)) rate=\(rate) relaxation=\(relaxation) gap=\(gaps[w])"
+                    let context = "jointStop=\(jointStop) \(metal ? "metal" : "cpu") rate=\(rate) relaxation=\(relaxation) gap=\(gaps[w])"
                     XCTAssertEqual(state.q[w*8],0,accuracy:3e-6,context)
                     XCTAssertEqual(state.qd[w*7],0,accuracy:3e-5,context)
                 }
@@ -307,17 +304,17 @@ final class SteelImpactTests: XCTestCase {
                 for w in phases.indices {initial.q[w*8] = -side*3*phases[w]*h;initial.qd[w*7]=side*3}
                 for relaxation in [0,1] {
                     var options=SteelOptions();options.angularDamping=0;options.velocityIterations=relaxation
-                    for mode: SteelGPUSolveMode? in [nil,.serial,.colored] {
+                    for metal in [false, true] {
                         var state=initial
-                        if let mode {
+                        if metal {
                             let gpu=try SteelMetalSolver(model:model,options:options,
-                                capacity:SteelCapacity(maxRowsPerWorld:16),solveMode:mode)
+                                capacity:SteelCapacity(maxRowsPerWorld:16))
 
                             gpu.upload(initial)
                             try gpu.run(steps:1,dt:h);gpu.download(into:&state)
                         } else {try SteelCPUSolver(model:model,options:options).stepChecked(&state,dt:h)}
                         for w in phases.indices {
-                            let context="\(type) side=\(side) \(String(describing:mode)) rate=\(rate) relaxation=\(relaxation) phase=\(phases[w])"
+                            let context="\(type) side=\(side) \(metal ? "metal" : "cpu") rate=\(rate) relaxation=\(relaxation) phase=\(phases[w])"
                             XCTAssertEqual(state.q[w*8],0,accuracy:3e-6,context)
                             XCTAssertEqual(state.qd[w*7],0,accuracy:3e-5,context)
                         }
@@ -326,34 +323,6 @@ final class SteelImpactTests: XCTestCase {
             }
           }
         }
-    }
-
-    func testColoredImpactCompletionExceedsSerialWorldMemoryBudget() throws {
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let count = device.maxThreadgroupMemoryLength / (6*4) + 1
-        let dummy = SteelArticulation(bodies: [SteelBody(mass: 1,
-            inertia: F3(repeating: 0.1))], joints: [SteelJoint(type: .free,
-                parent: -1, child: 0, armature: 0)])
-        var bodies = (-1...1).map {
-            SteelSystemTests.freeSphere(radius: 0.1, mass: 1, friction: 0,
-                restitution: 1, at: F3(Float($0)*0.203, 0, 0))
-        }
-        bodies += Array(repeating: dummy, count: count-3)
-        var model = SteelModel(articulations: bodies, worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        var options = SteelOptions()
-        options.angularDamping = 0
-        let gpu = try SteelMetalSolver(model: model, options: options,
-            capacity: SteelCapacity(maxRowsPerWorld: 32), device: device, solveMode: .colored)
-        var state = SteelState(model: model)
-        state.qd[0] = 1; state.qd[12] = -1
-        gpu.upload(state)
-        try gpu.run(steps: 1, dt: 0.01)
-        gpu.download(into: &state)
-        XCTAssertEqual(state.qd[0], -1, accuracy: 3e-5)
-        XCTAssertEqual(state.qd[12], 1, accuracy: 3e-5)
-        XCTAssertEqual(state.q[0], -0.207, accuracy: 3e-6)
-        XCTAssertTrue(state.qd.dropFirst(18).allSatisfy { $0 == 0 })
     }
 
     func testSimultaneousThreeBodyImpactPreservesMomentumEnergyAndEventPosition() throws {
@@ -371,13 +340,13 @@ final class SteelImpactTests: XCTestCase {
             initial.qd[w*18] = 1
             initial.qd[w*18+12] = -1
         }
-        for mode: SteelGPUSolveMode? in [nil, .serial, .colored] {
+        for metal in [false, true] {
             var options = SteelOptions()
             options.angularDamping = 0
             var state = initial
-            if let mode {
+            if metal {
                 let gpu = try SteelMetalSolver(model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 64), solveMode: mode)
+                    capacity: SteelCapacity(maxRowsPerWorld: 64))
                 gpu.upload(initial)
                 try gpu.run(steps: 1, dt: h)
                 gpu.download(into: &state)
@@ -403,8 +372,7 @@ final class SteelImpactTests: XCTestCase {
         for e: Float in [0.01, 0.05, 0.5, 1] {
             let ball = SteelSystemTests.freeSphere(radius: 0.1, mass: 1,
                 friction: 0, restitution: e, at: F3(0, 0, 0.1))
-            // A second independent body keeps colored execution on its actual
-            // colored path instead of the one-articulation serial shortcut.
+            // A second, independent body that never touches the ball.
             let dummy = SteelArticulation(bodies: [SteelBody(mass: 1,
                 inertia: F3(repeating: 0.1))], joints: [SteelJoint(type: .free,
                 parent: -1, child: 0, parentAnchor: Transform(position: F3(10,0,3),
@@ -418,36 +386,34 @@ final class SteelImpactTests: XCTestCase {
                 initial.q[w*14+2] = w == 0 ? 0.6 : (w == 1 ? 0.1 : 0.1+3*time-0.5*a*time*time)
                 initial.qd[w*12+2] = w < 2 ? 0 : -3
             }
-            for mode in SteelGPUSolveMode.allCases {
-                var options = SteelOptions()
-                options.angularDamping = 0
-                options.contactMargin = 0.1
-                let gpu = try SteelMetalSolver(model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 32), solveMode: mode)
-                for velocityIterations in [0, 1] {
-                    options.velocityIterations = velocityIterations
-                    gpu.options = options
-                    let cpu = SteelCPUSolver(model: model, options: options)
-                    var expected = initial, actual = initial
-                    try cpu.stepChecked(&expected, dt: h)
-                    gpu.upload(initial, resetSolverHistory: true)
-                    try gpu.run(steps: 1, dt: h)
-                    gpu.download(into: &actual)
-                    for i in expected.q.indices {
-                        XCTAssertEqual(actual.q[i], expected.q[i], accuracy: 3e-6, "\(mode) q[\(i)]")
-                    }
-                    for i in expected.qd.indices {
-                        XCTAssertEqual(actual.qd[i], expected.qd[i], accuracy: 3e-5, "\(mode) qd[\(i)]")
-                    }
-                    for w in 2..<18 {
-                        let phi = initial.q[w*14+2]-0.1
-                        let targets = try XCTUnwrap(steelImpactTargets(gap: phi,
-                            start: -3, predicted: -3+a*h, restitution: e, dt: h, threshold: 0.5))
-                        XCTAssertEqual(actual.q[w*14+2], 0.1+phi+h*targets.velocity.x, accuracy: 3e-6)
-                        XCTAssertEqual(actual.qd[w*12+2], targets.velocity.y, accuracy: 3e-5)
-                        let energy = 0.5*actual.qd[w*12+2]*actual.qd[w*12+2]-a*(actual.q[w*14+2]-0.1)
-                        XCTAssertLessThanOrEqual(energy, 4.5-a*phi+1e-4)
-                    }
+            var options = SteelOptions()
+            options.angularDamping = 0
+            options.contactMargin = 0.1
+            let gpu = try SteelMetalSolver(model: model, options: options,
+                capacity: SteelCapacity(maxRowsPerWorld: 32))
+            for velocityIterations in [0, 1] {
+                options.velocityIterations = velocityIterations
+                gpu.options = options
+                let cpu = SteelCPUSolver(model: model, options: options)
+                var expected = initial, actual = initial
+                try cpu.stepChecked(&expected, dt: h)
+                gpu.upload(initial, resetSolverHistory: true)
+                try gpu.run(steps: 1, dt: h)
+                gpu.download(into: &actual)
+                for i in expected.q.indices {
+                    XCTAssertEqual(actual.q[i], expected.q[i], accuracy: 3e-6, "q[\(i)]")
+                }
+                for i in expected.qd.indices {
+                    XCTAssertEqual(actual.qd[i], expected.qd[i], accuracy: 3e-5, "qd[\(i)]")
+                }
+                for w in 2..<18 {
+                    let phi = initial.q[w*14+2]-0.1
+                    let targets = try XCTUnwrap(steelImpactTargets(gap: phi,
+                        start: -3, predicted: -3+a*h, restitution: e, dt: h, threshold: 0.5))
+                    XCTAssertEqual(actual.q[w*14+2], 0.1+phi+h*targets.velocity.x, accuracy: 3e-6)
+                    XCTAssertEqual(actual.qd[w*12+2], targets.velocity.y, accuracy: 3e-5)
+                    let energy = 0.5*actual.qd[w*12+2]*actual.qd[w*12+2]-a*(actual.q[w*14+2]-0.1)
+                    XCTAssertLessThanOrEqual(energy, 4.5-a*phi+1e-4)
                 }
             }
         }

@@ -58,6 +58,10 @@
  * compiled by SceneCompiler when a sim is created; steel_load_options gained
  * `lenient`; STEEL_ERROR_ASSET and STEEL_ERROR_UNSUPPORTED_FEATURE;
  * steel_last_error_element; steel_model_get_import_report.
+ *
+ * Version 5 (from 4): steel_sim_desc lost solve_mode and STEEL_SOLVE_SERIAL /
+ * STEEL_SOLVE_COLORED: every sim sweeps each world's rows in order (Newton's
+ * solve_mode="serial"); the colored schedule was removed.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -69,7 +73,7 @@
 extern "C" {
 #endif
 
-#define STEEL_ABI_VERSION 4u
+#define STEEL_ABI_VERSION 5u
 
 typedef int32_t steel_status;
 enum {
@@ -244,13 +248,9 @@ steel_status steel_model_get_import_report(const steel_model *model, const char 
 
 /* ------------------------------------------------------------------ sim --- */
 
-/* Newton SolverSteel(solve_mode=...): serial (one SIMD group per world:
-   throughput) or colored (independent contacts in parallel: latency). */
-typedef int32_t steel_solve_mode;
-enum { STEEL_SOLVE_SERIAL = 0, STEEL_SOLVE_COLORED = 1 };
-
-/* Newton SolverSteel(articulated_contact_response=...). Colored requires
-   propagation, as in Newton (whose ValueError is STEEL_ERROR_INVALID_ARGUMENT). */
+/* Newton SolverSteel(articulated_contact_response=...). Both sweep each
+   world's rows in order, one SIMD group per world (Newton's
+   solve_mode="serial"). */
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1 };
 
@@ -291,7 +291,6 @@ typedef struct steel_sim_desc {
     uint32_t struct_size;
     uint32_t worlds;                     /* independent replicas of the model */
     float dt;                            /* seconds per solver substep */
-    steel_solve_mode solve_mode;
     uint32_t iterations;                 /* position iterations */
     uint32_t velocity_iterations;
     uint32_t max_rows_per_world;         /* constraint row capacity */
@@ -307,7 +306,7 @@ typedef struct steel_sim_desc {
     const float *drive_gain_scale;  /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
 } steel_sim_desc;
 
-/* Defaults: 1 world, dt 1/240, serial + immediate, default options, 12
+/* Defaults: 1 world, dt 1/240, immediate contact response, default options, 12
    iterations, 0 velocity iterations, 64 rows, 16 contact pairs per world,
    strict failures, automatic contacts, no per-world parameters. */
 void steel_sim_desc_init(steel_sim_desc *desc);

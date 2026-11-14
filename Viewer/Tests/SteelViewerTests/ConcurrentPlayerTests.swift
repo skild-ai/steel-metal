@@ -34,7 +34,7 @@ final class ConcurrentPlayerTests: XCTestCase {
 
     func testSingleStepIsExactlyOneFrameAndAPausedSceneDoesNotDrift() throws {
         let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        let player = try player(content, backend: .metal(.serial))
+        let player = try player(content, backend: .metal)
         player.stepOnce()
         try wait(player) { $0.frame == 1 }
         usleep(200_000)
@@ -42,7 +42,7 @@ final class ConcurrentPlayerTests: XCTestCase {
         XCTAssertEqual(player.snapshot.time, Double(content.frameDt), accuracy: 1e-9)
 
         // The same frame as a session stepped on this thread, poses from the GPU publication.
-        let reference = try SimulationSession(content: content, backend: .metal(.serial))
+        let reference = try SimulationSession(content: content, backend: .metal)
         try reference.step()
         player.advance(wallSeconds: 0)
         let shown = try XCTUnwrap(player.renderScene.shownPoses).poses()
@@ -54,7 +54,7 @@ final class ConcurrentPlayerTests: XCTestCase {
         try wait(player) { $0.frame == 0 }
         player.advance(wallSeconds: 0)
         let reset = try XCTUnwrap(player.renderScene.shownPoses).poses()
-        let initial = try SimulationSession(content: content, backend: .metal(.serial)).bodyPoses()
+        let initial = try SimulationSession(content: content, backend: .metal).bodyPoses()
         XCTAssertLessThan(maxDistance(reset, initial), 1e-5, "reset shows the initial state")
     }
 
@@ -74,7 +74,7 @@ final class ConcurrentPlayerTests: XCTestCase {
 
     func testSettingsApplyBetweenFramesAndBadOnesAreRefused() throws {
         let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        let player = try player(content, backend: .metal(.serial))
+        let player = try player(content, backend: .metal)
         var settings = player.snapshot.settings
         settings.substeps = 4
         settings.iterations = 3
@@ -85,14 +85,13 @@ final class ConcurrentPlayerTests: XCTestCase {
         XCTAssertEqual(player.snapshot.statistics.substeps, 4)
         XCTAssertEqual(player.status.substeps, 4)
 
-        settings.select(solveMode: .colored)
-        XCTAssertEqual(settings.articulatedContactResponse, .propagation, "Newton: colored requires propagation")
+        settings.articulatedContactResponse = .propagation
         player.apply(settings)
         player.stepOnce()
         try wait(player) { $0.frame == 2 }
-        XCTAssertEqual(player.snapshot.settings.backend, .metal(.colored))
-        XCTAssertEqual(player.status.backend, "metal-colored")
-        XCTAssertEqual(player.status.solverPath, "metal-colored, propagation response, built-in contacts")
+        XCTAssertEqual(player.snapshot.settings.articulatedContactResponse, .propagation)
+        XCTAssertEqual(player.status.backend, "metal")
+        XCTAssertEqual(player.status.solverPath, "metal, propagation response, built-in contacts")
         XCTAssertEqual(player.snapshot.lastApplied, "solver rebuilt from the current state (history cleared)")
 
         var bad = settings
@@ -119,7 +118,7 @@ final class ConcurrentPlayerTests: XCTestCase {
 
     func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
         let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: false, concurrent: true)
+        let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)
         XCTAssertNotNil(stage.settingsPanel, "the window's session has a settings panel")
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
         let model = SettingsModel(stage: stage, player: player)

@@ -14,7 +14,7 @@ final class SteelAngularFrictionTests: XCTestCase {
     static let mass: Float = 1
     static var inertia: Float { 0.4 * mass * radius * radius }
 
-    enum Backend: CaseIterable { case cpu, throughput, serialPropagation, latency }
+    enum Backend: CaseIterable { case cpu, immediate, propagation }
 
     static func sphere(torsional: Float, rolling: Float) -> SteelModel {
         var body = SteelBody(mass: mass, inertia: F3(repeating: inertia), shape: .sphere(radius: radius), friction: 0.8)
@@ -34,9 +34,8 @@ final class SteelAngularFrictionTests: XCTestCase {
         case .cpu:
             let solver = SteelCPUSolver(model: model, options: options)
             for _ in 0..<steps { try solver.stepChecked(&state, dt: dt) }
-        case .throughput, .serialPropagation, .latency:
-            let configuration: SteelSolverConfiguration = backend == .throughput ? .throughput
-                : backend == .serialPropagation ? .serialPropagation : .latency
+        case .immediate, .propagation:
+            let configuration: SteelSolverConfiguration = backend == .immediate ? .immediate : .propagation
             let solver = try SteelMetalSolver(model: model, options: options, configuration: configuration)
             solver.upload(state)
             for _ in 0..<steps { try solver.run(steps: 1, dt: dt) }

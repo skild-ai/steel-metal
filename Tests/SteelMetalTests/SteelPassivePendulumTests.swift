@@ -171,88 +171,86 @@ final class SteelPassivePendulumTests: XCTestCase {
         let energyBound = energyScale * 0.02
         let rate = 240, steps = 20 * rate
         var records: [[String: Any]] = []
-        for mode in SteelGPUSolveMode.allCases {
-            let gpu = try SteelMetalSolver(model: model, options: options,
-                capacity: capacity, solveMode: mode)
-            let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
-            var state = compiled.initialState
-            gpu.upload(state)
-            var peakEnergy = initial.energy
-            var peakFresh: Float = 0, peakCarried: Float = 0, peakSpeed: Float = 0
-            var peakCompleted = 0.0, overlapAtWorstTransport = 0.0
-            var worstTransportStep = 0
-            var completed = 0
-            var checkpoints: [[String: Any]] = []
-            for step in 1...steps {
-                let before = reader.worldPoses(state)
-                collision.setDrivenBodyStates(reader.bodyPoseStream(state,
-                    sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody).records)
-                try collision.synchronize()
-                let contacts = try collision.detectRigidContactsMetal()
-                try gpu.run(steps: 1, dt: 1 / Float(rate), metalContacts: SteelMetalContactStream(
-                    records: contacts.records, materials: contacts.materials,
-                    pairContactCounts: contacts.pairContactCounts, pairShapes: contacts.pairShapes,
-                    pairFeatures: contacts.pairFeatures, pairWorlds: contacts.pairWorlds,
-                    pairCount: contacts.pairCount, candidatePairCount: contacts.candidatePairCount,
-                    pairCapacity: contacts.pairCapacity))
-                gpu.download(into: &state)
-                XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite))
-                let sample = audit.measure(reader, state)
-                peakEnergy = max(peakEnergy, sample.energy)
-                peakSpeed = max(peakSpeed, state.qd.map(abs).max() ?? 0)
-                let after = reader.worldPoses(state)
-                let completedDepth = completedPenetration(after)
-                peakCompleted = max(peakCompleted, completedDepth)
-                let priorCarried = peakCarried
-                let counts = contacts.pairContactCounts.contents().assumingMemoryBound(to: Int32.self)
-                let witnesses = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
-                func point(_ shape: Int32, _ local: F3, _ poses: [Transform]) -> F3 {
-                    guard shape >= 0,
-                          let body = compiled.bodyMap.steelBodyOfSceneBody[scene.colliders[Int(shape)].body]
-                    else { return local }
-                    return poses[body].point(local)
-                }
-                for pair in 0..<contacts.pairCount {
-                    for slot in 0..<min(8, max(0, Int(counts[pair]))) {
-                        let w = witnesses[pair * 8 + slot]
-                        func depth(_ poses: [Transform]) -> Float {
-                            dot(w.normal, point(w.shapeA, w.pointA, poses) - point(w.shapeB, w.pointB, poses))
-                                + w.thicknessA + w.thicknessB
-                        }
-                        peakFresh = max(peakFresh, depth(before))
-                        peakCarried = max(peakCarried, depth(after))
-                    }
-                }
-                if peakCarried > priorCarried { overlapAtWorstTransport = completedDepth; worstTransportStep = step }
-                completed = step
-                if step.isMultiple(of: rate) {
-                    checkpoints.append(["step": step, "energy": sample.energy,
-                        "peakEnergy": peakEnergy, "peakFreshPenetration": peakFresh,
-                        "peakCarriedPenetration": peakCarried, "peakCompletedPenetration": peakCompleted])
-                }
-                // Abort an obviously failed experiment without producing
-                // thousands of duplicate assertions or an oversized trace.
-                if peakEnergy - initial.energy > 10 * energyBound || peakFresh > thickness { break }
+        let gpu = try SteelMetalSolver(model: model, options: options,
+            capacity: capacity)
+        let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
+        var state = compiled.initialState
+        gpu.upload(state)
+        var peakEnergy = initial.energy
+        var peakFresh: Float = 0, peakCarried: Float = 0, peakSpeed: Float = 0
+        var peakCompleted = 0.0, overlapAtWorstTransport = 0.0
+        var worstTransportStep = 0
+        var completed = 0
+        var checkpoints: [[String: Any]] = []
+        for step in 1...steps {
+            let before = reader.worldPoses(state)
+            collision.setDrivenBodyStates(reader.bodyPoseStream(state,
+                sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody).records)
+            try collision.synchronize()
+            let contacts = try collision.detectRigidContactsMetal()
+            try gpu.run(steps: 1, dt: 1 / Float(rate), metalContacts: SteelMetalContactStream(
+                records: contacts.records, materials: contacts.materials,
+                pairContactCounts: contacts.pairContactCounts, pairShapes: contacts.pairShapes,
+                pairFeatures: contacts.pairFeatures, pairWorlds: contacts.pairWorlds,
+                pairCount: contacts.pairCount, candidatePairCount: contacts.candidatePairCount,
+                pairCapacity: contacts.pairCapacity))
+            gpu.download(into: &state)
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite))
+            let sample = audit.measure(reader, state)
+            peakEnergy = max(peakEnergy, sample.energy)
+            peakSpeed = max(peakSpeed, state.qd.map(abs).max() ?? 0)
+            let after = reader.worldPoses(state)
+            let completedDepth = completedPenetration(after)
+            peakCompleted = max(peakCompleted, completedDepth)
+            let priorCarried = peakCarried
+            let counts = contacts.pairContactCounts.contents().assumingMemoryBound(to: Int32.self)
+            let witnesses = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+            func point(_ shape: Int32, _ local: F3, _ poses: [Transform]) -> F3 {
+                guard shape >= 0,
+                      let body = compiled.bodyMap.steelBodyOfSceneBody[scene.colliders[Int(shape)].body]
+                else { return local }
+                return poses[body].point(local)
             }
-            let record: [String: Any] = ["mode": mode.rawValue, "steps": completed,
-                "expectedSteps": steps, "rate": rate, "iterations": options.iterations,
-                "velocityIterations": options.velocityIterations,
-                "contactRegularization": options.contactRegularization,
-                "initialEnergy": initial.energy, "peakEnergyIncrease": peakEnergy - initial.energy,
-                "energyScale": energyScale, "energyBound": energyBound,
-                "peakFreshPenetration": peakFresh, "peakCarriedPenetration": peakCarried,
-                "peakCompletedPenetration": peakCompleted, "overlapAtWorstTransport": overlapAtWorstTransport,
-                "worstTransportStep": worstTransportStep,
-                "penetrationBound": penetrationBound, "peakJointSpeed": peakSpeed,
-                "checkpoints": checkpoints]
-            records.append(record)
-            try JSONSerialization.data(withJSONObject: records, options: [.sortedKeys])
-                .write(to: URL(fileURLWithPath: output), options: .atomic)
-            print("PASSIVE_PENDULUM \(mode): \(record)")
-            XCTAssertEqual(completed, steps)
-            XCTAssertLessThanOrEqual(peakEnergy - initial.energy, energyBound, "\(mode) artificial energy growth")
-            XCTAssertLessThanOrEqual(Double(peakFresh), penetrationBound, "\(mode) fresh contact depth")
-            XCTAssertLessThanOrEqual(peakCompleted, penetrationBound, "\(mode) independently measured completed overlap")
+            for pair in 0..<contacts.pairCount {
+                for slot in 0..<min(8, max(0, Int(counts[pair]))) {
+                    let w = witnesses[pair * 8 + slot]
+                    func depth(_ poses: [Transform]) -> Float {
+                        dot(w.normal, point(w.shapeA, w.pointA, poses) - point(w.shapeB, w.pointB, poses))
+                            + w.thicknessA + w.thicknessB
+                    }
+                    peakFresh = max(peakFresh, depth(before))
+                    peakCarried = max(peakCarried, depth(after))
+                }
+            }
+            if peakCarried > priorCarried { overlapAtWorstTransport = completedDepth; worstTransportStep = step }
+            completed = step
+            if step.isMultiple(of: rate) {
+                checkpoints.append(["step": step, "energy": sample.energy,
+                    "peakEnergy": peakEnergy, "peakFreshPenetration": peakFresh,
+                    "peakCarriedPenetration": peakCarried, "peakCompletedPenetration": peakCompleted])
+            }
+            // Abort an obviously failed experiment without producing
+            // thousands of duplicate assertions or an oversized trace.
+            if peakEnergy - initial.energy > 10 * energyBound || peakFresh > thickness { break }
         }
+        let record: [String: Any] = ["steps": completed,
+            "expectedSteps": steps, "rate": rate, "iterations": options.iterations,
+            "velocityIterations": options.velocityIterations,
+            "contactRegularization": options.contactRegularization,
+            "initialEnergy": initial.energy, "peakEnergyIncrease": peakEnergy - initial.energy,
+            "energyScale": energyScale, "energyBound": energyBound,
+            "peakFreshPenetration": peakFresh, "peakCarriedPenetration": peakCarried,
+            "peakCompletedPenetration": peakCompleted, "overlapAtWorstTransport": overlapAtWorstTransport,
+            "worstTransportStep": worstTransportStep,
+            "penetrationBound": penetrationBound, "peakJointSpeed": peakSpeed,
+            "checkpoints": checkpoints]
+        records.append(record)
+        try JSONSerialization.data(withJSONObject: records, options: [.sortedKeys])
+            .write(to: URL(fileURLWithPath: output), options: .atomic)
+        print("PASSIVE_PENDULUM \(record)")
+        XCTAssertEqual(completed, steps)
+        XCTAssertLessThanOrEqual(peakEnergy - initial.energy, energyBound, "artificial energy growth")
+        XCTAssertLessThanOrEqual(Double(peakFresh), penetrationBound, "fresh contact depth")
+        XCTAssertLessThanOrEqual(peakCompleted, penetrationBound, "independently measured completed overlap")
     }
 }

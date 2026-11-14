@@ -7,7 +7,7 @@ import SteelMetal
 @testable import SteelDemos
 
 /// Every catalogued demo compiles and steps briefly on the CPU oracle and on
-/// Metal in every `SteelGPUSolveMode`, without solver errors or non-finite
+/// Metal, without solver errors or non-finite
 /// state. Sized to stay fast in a debug build: a couple of frames of two
 /// substeps each. `STEEL_DEMO_SMOKE_FRAMES` raises the frame count.
 final class DemoSmokeTests: XCTestCase {
@@ -41,13 +41,10 @@ final class DemoSmokeTests: XCTestCase {
         XCTAssertEqual(Set(Demos.all), Set(names).union(DemoCatalog.unavailable.map(\.name)))
     }
 
-    func testBackendsFollowTheSolverModes() {
-        XCTAssertEqual(DemoBackend.all.count, 1 + SteelGPUSolveMode.allCases.count)
+    func testBackendNamesRoundTrip() {
+        XCTAssertEqual(DemoBackend.all, [.cpu, .metal])
         for backend in DemoBackend.all {
             XCTAssertEqual(DemoBackend(name: backend.description), backend)
-        }
-        for mode in SteelGPUSolveMode.allCases {
-            XCTAssertEqual(DemoBackend(name: mode.rawValue), .metal(mode))
         }
         XCTAssertNil(DemoBackend(name: "metal-nonsense"))
     }
@@ -81,18 +78,14 @@ final class DemoSmokeTests: XCTestCase {
 
     func testEveryDemoRunsOnMetal() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        for mode in SteelGPUSolveMode.allCases {
-            try runAll(.metal(mode))
-        }
+        try runAll(.metal)
     }
 
     func runAll(_ backend: DemoBackend) throws {
         for entry in DemoCatalog.entries {
             let result = try DemoRunner.run(entry, configuration: Self.configuration(backend))
-            if case .metalModelLimit(let message) = result.failure,
-               case .metal(let mode) = backend, mode != .colored {
-                // A documented kernel limit of this schedule, not a solver
-                // error: the scene must then run on the colored schedule.
+            if case .metalModelLimit(let message) = result.failure, backend == .metal {
+                // A documented Metal kernel limit, not a solver error.
                 print("\(entry.name) on \(backend): \(message)")
                 continue
             }
@@ -106,7 +99,7 @@ final class DemoSmokeTests: XCTestCase {
 
     func testBatchedWorldsStayIndependentAndIdentical() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        var config = Self.configuration(.metal(.serial))
+        var config = Self.configuration(.metal)
         config.worlds = 3
         config.frames = 10
         let entry = try XCTUnwrap(DemoCatalog.entry(named: "stack"))

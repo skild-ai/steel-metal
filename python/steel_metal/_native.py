@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
@@ -97,7 +97,6 @@ class SimDesc(ctypes.Structure):
         ("struct_size", ctypes.c_uint32),
         ("worlds", ctypes.c_uint32),
         ("dt", ctypes.c_float),
-        ("solve_mode", ctypes.c_int32),
         ("iterations", ctypes.c_uint32),
         ("velocity_iterations", ctypes.c_uint32),
         ("max_rows_per_world", ctypes.c_uint32),
@@ -155,7 +154,6 @@ SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hul
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
 CONTACT_NAMES = {code: name for name, code in CONTACTS.items()}
-SOLVE_MODE = {"serial": 0, "colored": 1}
 CONTACT_RESPONSE = {"immediate": 0, "propagation": 1}
 PRESET = {"default": 0, "newton": 1}
 FAILURE_POLICY = {"raise": 0, "isolate": 1, "reset": 2}

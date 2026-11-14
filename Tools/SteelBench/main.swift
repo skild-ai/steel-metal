@@ -12,9 +12,6 @@ import SteelSceneIO
 
 let usage = """
 usage: steel-bench <demo name | Newton scene folder> [options]
-  --backend <b>      metal-serial (default), metal-colored (the viewer's two Metal backends: serial or
-                     the historical colored schedule, immediate response) or latency (colored with
-                     propagation, Newton's colored mode)
   --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
   --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
                      contact feed, since the resident loop does not sleep)
@@ -36,8 +33,6 @@ usage: steel-bench <demo name | Newton scene folder> [options]
                      labelled. Runs instead of the timing.
   --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
   --iterations <n>   override the position iterations of the scene
-  --legacy-schedule  the schedule before Documentation/Performance.md's changes where it is
-                     switchable: contacts every substep, one launch per color slot
   --contacts-every-substep   collide before every substep (the historical cadence) instead of
                      once per frame
   --json             one JSON line instead of text
@@ -51,13 +46,13 @@ func fail(_ message: String) -> Never {
 var arguments = Array(CommandLine.arguments.dropFirst())
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
-var backend = DemoBackend.metal(.serial)
+let backend = DemoBackend.metal
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
 var contactSource = SceneContactSource.automatic
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
-var perSubstep = false, profile = false, json = false, noSleep = false, latency = false
+var perSubstep = false, profile = false, json = false, noSleep = false
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -69,11 +64,6 @@ while !arguments.isEmpty {
         return n
     }
     switch flag {
-    case "--backend":
-        let name = value()
-        if name == "latency" { latency = true; backend = .metal(.colored); continue }
-        guard let b = DemoBackend(name: name), case .metal = b else { fail("--backend: metal-serial, metal-colored or latency") }
-        backend = b
     case "--no-sleep": noSleep = true
     case "--contacts":
         switch value() {
@@ -90,7 +80,6 @@ while !arguments.isEmpty {
     case "--capture-step": captureStep = int()
     case "--iterations": iterationOverride = max(1, int())
     case "--contacts-every-substep": everySubstep = true
-    case "--legacy-schedule": everySubstep = true; SteelScheduleOverrides.fusedColoredSweeps = false
     case "--idle": idleMilliseconds = int()
     case "--pipelined": pipelined = true
     case "--cadence":
@@ -179,25 +168,21 @@ enum Stepper {
 }
 
 func makeSolver() throws -> Stepper {
-    guard case .metal(let mode) = backend else { fail("Metal only") }
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
-        let configuration = latency ? SteelSolverConfiguration.latency : nil
         let resident = try SteelResidentSolver(model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
-            capacity: capacity, solveMode: mode,
-            articulatedContactResponse: configuration?.articulatedContactResponse ?? .immediate)
+            capacity: capacity)
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)
     }
-    if workload.contacts == nil && !latency {
-        let solver = try SteelMetalSolver(model: workload.model, options: options, capacity: capacity, solveMode: mode)
+    if workload.contacts == nil {
+        let solver = try SteelMetalSolver(model: workload.model, options: options, capacity: capacity)
         if everySubstep { solver.contactCadence = .everySubstep }
         try solver.uploadChecked(hostState, resetSolverHistory: true)
         return .metal(solver)
     }
-    if latency { fail("latency: resident producer scenes only") }
     return .demo(try DemoSolver(model: workload.model, state: hostState, options: options, capacity: capacity,
                                 backend: backend, contacts: workload.contacts))
 }

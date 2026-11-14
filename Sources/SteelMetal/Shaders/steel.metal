@@ -10,8 +10,8 @@ using namespace metal;
 // Design: batched RL workloads supply parallelism as thousands of
 // independent worlds, so per-articulation serial work is FUSED into single
 // thread-per-articulation kernels (zero inter-stage launches, state in
-// registers). PGS uses either one simdgroup per world or optional device-wide
-// colored unit dispatches. Numerics match SteelCPUSolver formula for formula;
+// registers). PGS uses one simdgroup per world (or one lane per world for
+// packed narrow worlds). Numerics match SteelCPUSolver formula for formula;
 // the CPU solver is the oracle.
 //
 // Capacities are compile-time (validated host-side):
@@ -26,7 +26,7 @@ using namespace metal;
 #ifndef STEEL_BLOCK_DOFS
 #define STEEL_BLOCK_DOFS 32
 #endif
-// At least 8: colored rows store six endpoint values plus pair metadata.
+// At least 8: a free body's block holds six coordinates.
 constant constexpr int BLOCK_DOFS = STEEL_BLOCK_DOFS;
 // Preserve the compact dynamics specialization for existing <=32-DOF models.
 #ifdef STEEL_LINKED_DOFS
@@ -45,16 +45,6 @@ constant constexpr int MAX_ROWS = STEEL_MAX_ROWS;
 constant constexpr int SLOTS_PER_PAIR = 8;
 constant constexpr int POINT_WARM_ROWS_PER_PAIR = SLOTS_PER_PAIR * 3;
 constant constexpr int WARM_ROWS_PER_PAIR = POINT_WARM_ROWS_PER_PAIR + 6;
-#ifndef STEEL_MAX_COLORS
-#define STEEL_MAX_COLORS 64
-#endif
-constant constexpr int MAX_COLORS = STEEL_MAX_COLORS;
-constant constexpr int COLOR_BUCKETS = MAX_COLORS + 1;
-constant constexpr int COLOR_OFFSET_STRIDE = COLOR_BUCKETS + 1;
-// Immutable topology selects scalar endpoint updates for independent rigid
-// bodies and one SIMD group per generalized contact unit for linked bodies.
-constant bool PARALLEL_CLOSURE_ROWS [[function_constant(2)]];
-constant bool BATCH_CONTACT_COLORS [[function_constant(3)]];
 
 constant constexpr int JOINT_PRISMATIC = 0;
 constant constexpr int JOINT_REVOLUTE = 1;
@@ -142,15 +132,9 @@ struct Params {
     float contactRegularization;
     float groundFriction;
     float groundRestitution;
-    uint colored;
     uint positionPhase; // 0: initial, 1: warm applied, 2: correction
-    // Sweep early exit: a world whose largest impulse change in the previous
-    // sweep stayed below the tolerance skips the rest of the pass. Zero
-    // disables it and leaves every sweep exactly as before.
-    float residualTolerance;
-    uint sweepIndex;
     // Nonzero for articulated_contact_response="propagation": contact rows
-    // record their body ids for the propagation sweep (as colored rows do).
+    // record their body ids for the propagation sweep.
     uint propagation;
     // Relative diagonal load of the factored mass matrix (SteelOptions).
     float massLoad;
@@ -210,13 +194,6 @@ inline XForm xinv(XForm t) {
     return r;
 }
 inline float3 xpoint(XForm t, float3 p) { return qrot(t.q, p) + t.p.xyz; }
-
-// Spatial vectors: (lin, ang) as two float3 in flat arrays of stride 6.
-inline float sdot(const device float* a, const device float* b) {
-    float s = 0;
-    for (int i = 0; i < 6; i++) s += a[i] * b[i];
-    return s;
-}
 
 // 64-byte composite inertia: float4 COM/mass and a COM-centered tensor.
 // This replaces the 144-byte origin-centered matrix without changing CRBA's
@@ -362,11 +339,7 @@ kernel void steel_dynamics(
 #if STEEL_HAS_CLOSURE_ROTORS
     device float4* closureMotion           [[buffer(20)]],
 #endif
-#if STEEL_COOPERATIVE_DYNAMICS
-    uint art [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]])
-#else
     uint art [[thread_position_in_grid]])
-#endif
 {
     if (art >= P.articulationCount) return;
     const int jStart = T_AJS(art);
@@ -391,17 +364,6 @@ kernel void steel_dynamics(
 #endif
     float3 translationVelocity = 0;
 
-#if STEEL_COOPERATIVE_DYNAMICS
-    // One SIMD group owns an articulation. Keep the physical assembly and
-    // each dot-product order; distribute independent Cholesky column entries.
-    // At 64 DOFs this workspace is below the 32 KiB threadgroup limit.
-    threadgroup float sharedRoot;
-    threadgroup float H[MAX_DOFS * MAX_DOFS];
-    threadgroup float tauLocal[MAX_DOFS];
-    threadgroup float driveK[MAX_DOFS];
-    threadgroup float factorScale[MAX_DOFS];
-    if (lane == 0) {
-#endif
     // Preserve incoming momentum. Authored speed bounds participate in the
     // coupled constraint solve, including release of inactive limit impulses.
     for (int d = 0; d < n; d++) {
@@ -576,10 +538,8 @@ kernel void steel_dynamics(
     if (T_ARF(art) & 4) centroidalBias[art] = float4(linearBias, 0);
 #endif
     // ── backward RNEA + drives ─────────────────────────────────────────
-#if !STEEL_COOPERATIVE_DYNAMICS
     float tauLocal[MAX_DOFS];
     float driveK[MAX_DOFS];
-#endif
     {
         if (kineticFlow) {
             if (uniformTranslation) {
@@ -695,9 +655,7 @@ kernel void steel_dynamics(
     // ── CRBA: composite inertia accumulated IN PLACE in bodyIsBuf ──────
     // Skipped when the mass matrix is being reused: L persists in device
     // memory, and H(q) drifts slowly (Newton update_mass_matrix_interval).
-#if !STEEL_COOPERATIVE_DYNAMICS
     float H[MAX_DOFS * MAX_DOFS];
-#endif
     if (P.refreshMass) {
         for (int i = 0; i < n * n; i++) H[i] = 0;
         for (int j = jEnd - 1; j >= jStart; j--) {
@@ -744,28 +702,15 @@ kernel void steel_dynamics(
             H[d * n + d] += D_ARM(dofBase + d) + driveK[d];
     }
 
-#if STEEL_COOPERATIVE_DYNAMICS
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-#endif
     // ── Cholesky + trisolve + predictor ────────────────────────────────
     device float* L = Lbuf + T_ALS(art);
     // Diagonally equilibrated Cholesky. Factor the unit-diagonal matrix,
     // then store the scaled factor of H; see the CPU oracle.
-#if !STEEL_COOPERATIVE_DYNAMICS
     float factorScale[MAX_DOFS];
-#endif
     if (P.refreshMass) {
-#if STEEL_COOPERATIVE_DYNAMICS
-        for (int jc = lane; jc < n; jc += 32)
-#else
         for (int jc = 0; jc < n; jc++)
-#endif
             factorScale[jc] = sqrt(max(H[jc * n + jc], 1.0e-30f));
     }
-#if STEEL_COOPERATIVE_DYNAMICS
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
     // Factor only on refresh; the trisolve + predictor below always run.
     for (int jc = 0; P.refreshMass && jc < n; jc++) {
         float invScaleJ = 1.0f / factorScale[jc];
@@ -773,9 +718,6 @@ kernel void steel_dynamics(
         // a failed pivot leaves later Schur columns indefinite and can turn a
         // harmless near-free twist mode into an overflowing factor.
         constexpr float normalizedFloor = 1.0e-5f;
-#if STEEL_COOPERATIVE_DYNAMICS
-        if (lane == 0) {
-#endif
         float pivot = 1.0f + P.massLoad;
         for (int k = 0; k < jc; k++) {
             float r = L[jc * n + k] * invScaleJ;
@@ -783,16 +725,8 @@ kernel void steel_dynamics(
         }
         float root = sqrt(max(pivot, normalizedFloor));
         L[jc * n + jc] = factorScale[jc] * root;
-#if STEEL_COOPERATIVE_DYNAMICS
-        sharedRoot = root;
-        }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        float invRoot = 1.0f / sharedRoot;
-        for (int i = jc + 1 + lane; i < n; i += 32) {
-#else
         float invRoot = 1.0f / root;
         for (int i = jc + 1; i < n; i++) {
-#endif
             float invScaleI = 1.0f / factorScale[i];
             float v = H[i * n + jc] * invScaleI * invScaleJ;
             for (int k = 0; k < jc; k++)
@@ -800,13 +734,7 @@ kernel void steel_dynamics(
                     * (L[jc * n + k] * invScaleJ);
             L[i * n + jc] = factorScale[i] * v * invRoot;
         }
-#if STEEL_COOPERATIVE_DYNAMICS
-        threadgroup_barrier(mem_flags::mem_device);
-#endif
     }
-#if STEEL_COOPERATIVE_DYNAMICS
-    if (lane == 0) {
-#endif
     float x[MAX_DOFS];
     for (int d = 0; d < n; d++) x[d] = tauLocal[d];
     for (int i = 0; i < n; i++) {
@@ -832,9 +760,6 @@ kernel void steel_dynamics(
         }
     }
 }
-#if STEEL_COOPERATIVE_DYNAMICS
-}
-#endif
 
 // Fresh pose/velocity publication needs kinematics only, never an additional
 // mass matrix, inverse dynamics evaluation or factorization. Output velocity is
@@ -1628,17 +1553,6 @@ kernel void steel_contacts(
 // of staged contacts + limit rows + velocity-limit rows, J via chain walk).
 // ════════════════════════════════════════════════════════════════════════
 
-struct RowData {
-    // per (world, row):
-    device float* J;         // MAX_ROWS * MAX_WORLD_DOFS
-    device float* phi;
-    device float* mu;
-    device float* restitution;
-    device float* targetVelocity;
-    device int* type;
-    device int* parent;
-};
-
 struct ClosureGPU {
     int4 meta;        // bodyA, bodyB, lockRotation, identityBase
     float4 rA;          // xyz anchor, w passive angular damping
@@ -1923,8 +1837,7 @@ kernel void steel_build_rows(
         }
     }
 
-    // Reserve complete blocks in the original world order. The colored
-    // specialization fills those disjoint ranges in a parallel dispatch.
+    // Closure blocks, in world order.
     for (int c = closureWorldStart[w]; c < closureWorldStart[w+1]; c++) {
         closureRowStart[c] = int2(int(w),-1);
 #if STEEL_HAS_BREAKABLE_CLOSURES
@@ -1937,15 +1850,13 @@ kernel void steel_build_rows(
         demanded += n;
         if (count+n > MAX_ROWS) continue;
         closureRowStart[c].y = count;
-        if (!PARALLEL_CLOSURE_ROWS) {
-            steel_write_closure_rows(c,count,w,P,bodyQ,rowBlockMeta,jointQdStart,jointAncestor,jointArticulation,
+        steel_write_closure_rows(c,count,w,P,bodyQ,rowBlockMeta,jointQdStart,jointAncestor,jointArticulation,
             artDofStart,artDofCount,closures,
 #if STEEL_HAS_CLOSURE_ROTORS
             closureMotion,
 #endif
             artOrigin,jointS,bodyJoint,rowJ,rowPhi,rowMu,rowRest,rowTargetVel,
             rowType,rowParent);
-        }
         count += n;
     }
 
@@ -1956,46 +1867,6 @@ kernel void steel_build_rows(
     rowCount[w] = count;
     rowCount[P.worldCount + w] = demanded;
     rowCount[2 * P.worldCount + w] = 0; // impact event flag
-}
-
-kernel void steel_build_closure_rows(
-    constant Params& P                 [[buffer(0)]],
-    const device XForm* bodyQ          [[buffer(1)]],
-    device int* rowBlockMeta           [[buffer(2)]], // 8 ints/row (+identity)
-    const device int* jointQdStart     [[buffer(5)]],
-    const device int* jointAncestor    [[buffer(6)]],
-    const device int* jointArticulation[[buffer(7)]],
-    const device int* artDofStart      [[buffer(29)]],
-    const device int* artDofCount      [[buffer(30)]],
-    const device ClosureGPU* closures  [[buffer(10)]],
-    const device int* closureWorldStart[[buffer(11)]],
-    device int2* closureRowStart       [[buffer(15)]],
-#if STEEL_HAS_CLOSURE_ROTORS
-    const device float4* closureMotion [[buffer(16)]],
-#endif
-    const device float4* artOrigin     [[buffer(18)]],
-    const device float* jointS         [[buffer(19)]],
-    const device int* bodyJoint        [[buffer(20)]],  // body → its joint
-    device float* rowJ                 [[buffer(21)]],
-    device float* rowPhi               [[buffer(22)]],
-    device float* rowMu                [[buffer(23)]],
-    device float* rowRest              [[buffer(24)]],
-    device float* rowTargetVel         [[buffer(25)]],
-    device int* rowType                [[buffer(26)]],
-    device int* rowParent              [[buffer(27)]],
-    uint c [[thread_position_in_grid]])
-{
-    if (c >= uint(closureWorldStart[P.worldCount])) return;
-    int2 start = closureRowStart[c];
-    if (start.y < 0) return;
-    uint w = uint(start.x);
-    steel_write_closure_rows(int(c),start.y,w,P,bodyQ,rowBlockMeta,jointQdStart,jointAncestor,jointArticulation,
-            artDofStart,artDofCount,closures,
-#if STEEL_HAS_CLOSURE_ROTORS
-            closureMotion,
-#endif
-            artOrigin,jointS,bodyJoint,rowJ,rowPhi,rowMu,rowRest,rowTargetVel,
-            rowType,rowParent);
 }
 
 // Keep the event-time calculation in sync with SteelImpact.swift. Position
@@ -2136,8 +2007,7 @@ inline bool steel_affine_patch_gap(const device StagedContact* contacts,
 // K3b — per-pair contact row demand (parallel).
 // One contact row along `direction`: the Jacobian at points[0] on bodies[0]
 // (sign +1) and points[1] on bodies[1] (sign -1) by walking each body's chain,
-// the body twists of the colored and propagation schedules, and every other
-// row field reset. Shared by steel_pair_fill's point rows and the Newton
+// the body ids for the propagation response, and every other row field reset. Shared by steel_pair_fill's point rows and the Newton
 // friction-patch rows.
 inline void steel_contact_row(constant Params& P, uint w, int count,
     thread const int* bodies, thread const float3* points, float3 direction,
@@ -2145,9 +2015,9 @@ inline void steel_contact_row(constant Params& P, uint w, int count,
     const device int* jointQdStart, const device int* jointAncestor,
     const device int* artDofStart, const device int* artDofCount,
     const device float4* artOrigin, const device float* jointS,
-    const device float4* bodyComWorld, device int* rowBlockMeta, device float* rowJ,
+    device int* rowBlockMeta, device float* rowJ,
     device float* rowPhi, device float* rowMu, device float* rowRest,
-    device float* rowTargetVel, device int* rowParent, device float* bodyRowJ,
+    device float* rowTargetVel, device int* rowParent, device int2* rowBodies,
     bool angular = false)
 {
     // angular: a pure angular row about `direction` (Newton's free-rigid
@@ -2158,37 +2028,19 @@ inline void steel_contact_row(constant Params& P, uint w, int count,
     bool sameArt = artA >= 0 && artA == artB;
     uint gi = w * MAX_ROWS + count;
     device float* Jr = rowJ + gi * ROW_STRIDE;
-    device float* Jbody = (P.colored || P.propagation) ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
     for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jr[d0] = 0;
-    if (P.colored || P.propagation) {
-        for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jbody[d0] = 0;
-        Jbody[ROW_STRIDE - 2] = as_type<float>(bodies[0]);
-        Jbody[ROW_STRIDE - 1] = as_type<float>(bodies[1]);
-    }
+    if (P.propagation) rowBodies[gi] = int2(bodies[0], bodies[1]);
     rowBlockMeta[gi * 8 + 0] = -1;
     rowBlockMeta[gi * 8 + 1] = 0;
     rowBlockMeta[gi * 8 + 2] = -1;
     rowBlockMeta[gi * 8 + 3] = 0;
     rowBlockMeta[gi * 8 + 5] = 0;
     rowBlockMeta[gi * 8 + 6] = 0;
-    rowBlockMeta[gi * 8 + 7] = -1;
     rowPhi[gi] = 0; rowMu[gi] = 0; rowRest[gi] = 0;
     rowTargetVel[gi] = 0; rowParent[gi] = -1;
     for (int sd = 0; sd < 2; sd++) {
         int body = bodies[sd];
         if (body < 0) continue;
-        float3 linear = angular ? float3(0) : signs[sd] * direction;
-        float3 angularPart = angular ? signs[sd] * direction
-            : cross(points[sd] - bodyComWorld[body].xyz, linear);
-        int bodyOffset = sd * BLOCK_DOFS;
-        if (P.colored) {
-            Jbody[bodyOffset + 0] = linear.x;
-            Jbody[bodyOffset + 1] = linear.y;
-            Jbody[bodyOffset + 2] = linear.z;
-            Jbody[bodyOffset + 3] = angularPart.x;
-            Jbody[bodyOffset + 4] = angularPart.y;
-            Jbody[bodyOffset + 5] = angularPart.z;
-        }
         int joint = bodyJoint[body];
         int art = jointArticulation[joint];
         int slot = (sd == 1 && !sameArt && bodies[0] >= 0) ? 1 : 0;
@@ -2633,24 +2485,23 @@ kernel void steel_friction_patch_fill(
     const device int* artDofCount      [[buffer(10)]],
     const device float4* artOrigin     [[buffer(11)]],
     const device float* jointS         [[buffer(12)]],
-    const device float4* bodyComWorld  [[buffer(13)]],
-    device int* rowBlockMeta           [[buffer(14)]],
-    device float* rowJ                 [[buffer(15)]],
-    device float* rowPhi               [[buffer(16)]],
-    device float* rowMu                [[buffer(17)]],
-    device float* rowRest              [[buffer(18)]],
-    device float* rowTargetVel         [[buffer(19)]],
-    device int* rowType                [[buffer(20)]],
-    device int* rowParent              [[buffer(21)]],
-    const device int* pairWorld        [[buffer(22)]],
-    const device int* pairIdentity     [[buffer(23)]],
-    const device int* pairContactSlot  [[buffer(24)]],
-    const device XForm* bodyQ          [[buffer(25)]],
-    device float* bodyRowJ             [[buffer(26)]],
-    const device float* bodyRadius     [[buffer(27)]],
-    device FrictionPatchPair* patches  [[buffer(28)]],
-    const device float2* bodyAngular   [[buffer(29)]],
-    const device float2* staticAngular [[buffer(30)]],
+    device int* rowBlockMeta           [[buffer(13)]],
+    device float* rowJ                 [[buffer(14)]],
+    device float* rowPhi               [[buffer(15)]],
+    device float* rowMu                [[buffer(16)]],
+    device float* rowRest              [[buffer(17)]],
+    device float* rowTargetVel         [[buffer(18)]],
+    device int* rowType                [[buffer(19)]],
+    device int* rowParent              [[buffer(20)]],
+    const device int* pairWorld        [[buffer(21)]],
+    const device int* pairIdentity     [[buffer(22)]],
+    const device int* pairContactSlot  [[buffer(23)]],
+    const device XForm* bodyQ          [[buffer(24)]],
+    device int2* rowBodies             [[buffer(25)]],
+    const device float* bodyRadius     [[buffer(26)]],
+    device FrictionPatchPair* patches  [[buffer(27)]],
+    const device float2* bodyAngular   [[buffer(28)]],
+    const device float2* staticAngular [[buffer(29)]],
     uint pair [[thread_position_in_grid]])
 {
     if (pair >= P.pairCount) return;
@@ -2708,8 +2559,7 @@ kernel void steel_friction_patch_fill(
             const device StagedContact& sc = staged[pair].contacts[p.slot[c]];
             float3 nBA = -sc.normal.xyz;           // internal B→A
             float3 witness[2] = { sc.pointA.xyz, sc.pointB.xyz };
-            int packedSlot = pairContactSlot[pair * SLOTS_PER_PAIR + p.slot[c]];
-            int warmSlot = packedSlot & 0xff;
+            int warmSlot = pairContactSlot[pair * SLOTS_PER_PAIR + p.slot[c]];
             int normalRow = count;
             uint gi = w * MAX_ROWS + count;
             // Newton's shared anchors (k contact_row_points): the witness midpoint.
@@ -2719,14 +2569,13 @@ kernel void steel_friction_patch_fill(
             bool sharedFriction = P.contactSharedAnchor != 0 || P.contactFrictionSharedAnchor != 0;
             steel_contact_row(P, w, count, bodies, normalPoints, nBA, bodyJoint, jointArticulation,
                 jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
-                bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
-                rowParent, bodyRowJ);
+                rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
+                rowParent, rowBodies);
 #if STEEL_HAS_KINEMATIC_ROTATION
             rowTargetVel[gi] = dot(nBA, surface_velocity(staged[pair].motionB, witness[1])
                 - surface_velocity(staged[pair].motionA, witness[0]));
 #endif
             rowBlockMeta[gi * 8 + 4] = persistent * WARM_ROWS_PER_PAIR + warmSlot * 3;
-            rowBlockMeta[gi * 8 + 7] = (packedSlot >> 8) & 0xff;
             rowType[gi] = ROW_CONTACT;
             rowPhi[gi] = dot(nBA, witness[0] - witness[1]);
             rowMu[gi] = sc.material.x;
@@ -2754,8 +2603,8 @@ kernel void steel_friction_patch_fill(
                 gi = w * MAX_ROWS + count;
                 steel_contact_row(P, w, count, bodies, points, dirs[k], bodyJoint, jointArticulation,
                     jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
-                    bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
-                    rowParent, bodyRowJ);
+                    rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
+                    rowParent, rowBodies);
                 float bias = P.frictionAnchorBeta * dot(error, dirs[k]) / P.dt;
 #if STEEL_HAS_KINEMATIC_ROTATION
                 rowTargetVel[gi] = dot(dirs[k], surface_velocity(staged[pair].motionB, points[1])
@@ -2783,8 +2632,8 @@ kernel void steel_friction_patch_fill(
                 gi = w * MAX_ROWS + count;
                 steel_contact_row(P, w, count, bodies, points, axes[k], bodyJoint, jointArticulation,
                     jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
-                    bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
-                    rowParent, bodyRowJ, true);
+                    rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
+                    rowParent, rowBodies, true);
                 rowType[gi] = k < 2 ? ROW_ROLLING : ROW_SPIN;
                 rowParent[gi] = normalRow;
                 rowMu[gi] = coefficient;
@@ -3322,7 +3171,6 @@ kernel void steel_pair_fill(
     const device int* artDofCount      [[buffer(10)]],
     const device float4* artOrigin     [[buffer(11)]],
     const device float* jointS         [[buffer(12)]],
-    const device float4* bodyComWorld  [[buffer(13)]],
     device int* rowBlockMeta           [[buffer(14)]],
     device float* rowJ                 [[buffer(15)]],
     device float* rowPhi               [[buffer(16)]],
@@ -3339,7 +3187,7 @@ kernel void steel_pair_fill(
     const device XForm* bodyQ          [[buffer(27)]],
     device PatchFrictionAnchor* patchAnchors [[buffer(28)]],
     device float* warmStore            [[buffer(29)]],
-    device float* bodyRowJ             [[buffer(30)]],
+    device int2* rowBodies             [[buffer(30)]],
     uint pair [[thread_position_in_grid]])
 {
     if (pair >= P.pairCount) return;
@@ -3601,38 +3449,18 @@ kernel void steel_pair_fill(
             bool angular = r >= 3;
             uint gi = w * MAX_ROWS + count;
             device float* Jr = J + count * ROW_STRIDE;
-            device float* Jbody = (P.colored || P.propagation) ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
             for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jr[d0] = 0;
-            if (P.colored || P.propagation) {
-                for (int d0 = 0; d0 < ROW_STRIDE; d0++) Jbody[d0] = 0;
-                Jbody[ROW_STRIDE - 2] = as_type<float>(bodies[0]);
-                Jbody[ROW_STRIDE - 1] = as_type<float>(bodies[1]);
-            }
+            if (P.propagation) rowBodies[gi] = int2(bodies[0], bodies[1]);
             rowBlockMeta[gi * 8 + 0] = -1;
             rowBlockMeta[gi * 8 + 1] = 0;
             rowBlockMeta[gi * 8 + 2] = -1;
             rowBlockMeta[gi * 8 + 3] = 0;
             rowBlockMeta[gi * 8 + 6] = 0;
-            rowBlockMeta[gi * 8 + 7] = -1;
             rowPhi[gi] = 0; rowMu[gi] = 0; rowRest[gi] = 0;
             rowTargetVel[gi] = 0; rowParent[gi] = -1;
             for (int sd = 0; sd < 2; sd++) {
                 int body = bodies[sd];
                 if (body < 0) continue;
-                float sign = signs[sd];
-                float3 linear = angular ? float3(0) : sign * dirs[r];
-                float3 angularPart = angular
-                    ? sign * dirs[r]
-                    : cross(c - bodyComWorld[body].xyz, linear);
-                int bodyOffset = sd * BLOCK_DOFS;
-                if (P.colored) {
-                    Jbody[bodyOffset + 0] = linear.x;
-                    Jbody[bodyOffset + 1] = linear.y;
-                    Jbody[bodyOffset + 2] = linear.z;
-                    Jbody[bodyOffset + 3] = angularPart.x;
-                    Jbody[bodyOffset + 4] = angularPart.y;
-                    Jbody[bodyOffset + 5] = angularPart.z;
-                }
                 int joint = bodyJoint[body];
                 int art = jointArticulation[joint];
                 int slot = (sd == 1 && !sameArt && bodies[0] >= 0) ? 1 : 0;
@@ -3666,8 +3494,6 @@ kernel void steel_pair_fill(
                 * WARM_ROWS_PER_PAIR + POINT_WARM_ROWS_PER_PAIR + r;
             if (r == 0) {
                 rowType[gi] = ROW_CONTACT;
-                rowBlockMeta[gi * 8 + 7] =
-                    (pairContactSlot[pair * SLOTS_PER_PAIR] >> 8) & 0xff;
                 rowPhi[gi] = gapTarget.x;
                 rowMu[gi] = fric;
                 rowRest[gi] = rest;
@@ -3702,8 +3528,6 @@ kernel void steel_pair_fill(
         }
         return;
     }
-    int pairFirst = count;
-    bool groupPoints = (pairContactSlot[pair * SLOTS_PER_PAIR] & (1 << 24)) != 0;
     int pressurePair = pairIdentity[pair];
     int pressureBase = pressurePair*WARM_ROWS_PER_PAIR;
     if (warmStore[pressureBase+POINT_WARM_ROWS_PER_PAIR] > 0
@@ -3788,20 +3612,18 @@ kernel void steel_pair_fill(
             uint gi = w * MAX_ROWS + count;
             steel_contact_row(P, w, count, bodies, points, dirs[r], bodyJoint, jointArticulation,
                 jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
-                bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
-                rowParent, bodyRowJ);
+                rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
+                rowParent, rowBodies);
 #if STEEL_HAS_KINEMATIC_ROTATION
             rowTargetVel[gi] = dot(dirs[r],
                 surface_velocity(staged[pair].motionB,c.pointB.xyz)
                 - surface_velocity(staged[pair].motionA,c.pointA.xyz));
 #endif
-            int packedSlot = pairContactSlot[pair * SLOTS_PER_PAIR + k];
-            int warmSlot = packedSlot & 0xff;
+            int warmSlot = pairContactSlot[pair * SLOTS_PER_PAIR + k];
             rowBlockMeta[gi * 8 + 4] = pairIdentity[pair]
                 * WARM_ROWS_PER_PAIR + warmSlot * 3 + r;
             if (r == 0) {
                 rowType[gi] = ROW_CONTACT;
-                rowBlockMeta[gi * 8 + 7] = (packedSlot >> 8) & 0xff;
                 rowPhi[gi] = phi;
                 rowMu[gi] = c.material.x;
                 rowRest[gi] = c.material.y;
@@ -3821,21 +3643,6 @@ kernel void steel_pair_fill(
 #endif
             }
             count++;
-        }
-    }
-    if (groupPoints && count > pairFirst) {
-        // Preserve every point row and its scalar law. Only scheduling is
-        // grouped: all endpoints belong to the same precolored pair.
-        uint root = w * MAX_ROWS + pairFirst;
-        rowBlockMeta[root * 8 + 6] = -count;
-        rowBlockMeta[root * 8 + 7] =
-            (pairContactSlot[pair * SLOTS_PER_PAIR] >> 8) & 0xff;
-        // Wave concurrency of each endpoint (mass-splitting factors minus one).
-        rowBlockMeta[root * 8 + 5] =
-            (pairContactSlot[pair * SLOTS_PER_PAIR] >> 16) & 0xff;
-        for (int row = pairFirst + 1; row < count; row++) {
-            uint gi = w * MAX_ROWS + row;
-            if (rowType[gi] == ROW_CONTACT) rowBlockMeta[gi * 8 + 7] = -2;
         }
     }
 }
@@ -4225,7 +4032,7 @@ inline void steel_solve_closure_block(
     if (Lanes > 1) simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Every row in one authored block has the same articulation slots.
-    // Sum responses locally; only the cooperative variant needs a barrier.
+    // Sum responses locally; only the SIMD-group variant needs a barrier.
     int gFirst = int(w) * MAX_ROWS + first;
     for (int s = 0; s < 2; s++) {
         int base = rowBlockMeta[gFirst * 8 + s * 2 + 0] - dofBase;
@@ -4760,7 +4567,7 @@ inline int steel_patch_vertices(int moment,const device int* meta,
 // The matrix's three cross terms are cached in the existing response pass.
 // Only residuals and impulse updates traverse articulation DOFs each sweep.
 // Paired Metal measurements favor outlining for the packed-world loop and
-// inlining for cooperative articulations. Keep the choice with that mapping.
+// inlining for SIMD-group worlds. Keep the choice with that mapping.
 template<int Lanes, typename Velocity>
 #if STEEL_SERIAL_WORLD_DOFS > 0
 __attribute__((noinline))
@@ -4927,9 +4734,9 @@ void steel_solve_patch_friction(int first,uint w,int dofBase,uint lane,bool repa
 }
 
 // Solve one scalar row, or the coupled tangent pair beginning at `i`.
-// Returning the next row keeps the serial and colored schedules on exactly
-// the same row implementation. A colored contact unit calls this repeatedly;
-// its normal, friction and patch-moment rows therefore remain sequential.
+// Returning the next row keeps the immediate and propagation sweeps on exactly
+// the same row implementation. A propagation unit calls this repeatedly; its
+// normal and friction rows therefore remain sequential.
 template<int Lanes = 32, typename Velocity>
 inline int steel_solve_row(
     int i, int unitEnd, uint w, int dofBase, uint lane,
@@ -5174,7 +4981,7 @@ inline void steel_gs_iterations(
         }
     }
 
-    // Rows remain ordered within each world. The cooperative variant spreads
+    // Rows remain ordered within each world. The SIMD-group variant spreads
     // DOFs across lanes; the packed variant owns all coordinates on one lane.
     // Closure priority remains the explicit closure-only budget.
     // Point-frame masks are consumed at the next substep, unlike patch slip
@@ -5330,1204 +5137,6 @@ inline int steel_unit_end(
     return end;
 }
 
-// A contact response changes every linked endpoint in its articulation.
-// Color by articulation, including welded bodies, to preserve Gauss-Seidel.
-// Generalized-only rows run in a short ordered pass before the color waves.
-// Two atomic words retain 64 colors without requiring 64-bit atomics.
-inline ulong steel_color_mask(const device atomic_uint* masks, int art) {
-    uint lo = atomic_load_explicit(masks + art * 2, memory_order_relaxed);
-    uint hi = atomic_load_explicit(masks + art * 2 + 1, memory_order_relaxed);
-    return ulong(lo) | (ulong(hi) << 32);
-}
-inline void steel_mark_color(device atomic_uint* masks, int art, int color) {
-    if (color >= MAX_COLORS) return;
-    atomic_fetch_or_explicit(masks + art * 2 + color / 32,
-                            1u << (color % 32), memory_order_relaxed);
-}
-
-kernel void steel_color_body_units(
-    constant Params& P                [[buffer(0)]],
-    const device int* rowCount        [[buffer(1)]],
-    const device int* rowType         [[buffer(2)]],
-    const device int* rowParent       [[buffer(3)]],
-    const device float* bodyRowJ      [[buffer(4)]],
-    device int* rowColor              [[buffer(5)]],
-    device int* colorMeta             [[buffer(6)]],
-    device atomic_uint* artMasks     [[buffer(7)]],
-    device atomic_uint* colorCounts   [[buffer(8)]],
-    device int* colorRoots            [[buffer(9)]],
-    const device int* bodyJoint       [[buffer(10)]],
-    const device int* jointArticulation[[buffer(11)]],
-    constant uint& serialColorAssignment [[buffer(12)]],
-    const device int* rowBlockMeta [[buffer(13)]],
-    uint w [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    if (w >= P.worldCount) return;
-    int artsPerWorld = int(P.articulationCount / P.worldCount);
-    int artBase = int(w) * artsPerWorld;
-    for (int a = int(lane); a < artsPerWorld * 2; a += 32) {
-        atomic_store_explicit(artMasks + artBase * 2 + a, 0u,
-                              memory_order_relaxed);
-    }
-
-    int m = rowCount[w];
-    if (lane == 0) {
-        int unitCount = 0, bilStart = m, bilEnd = 0, contactStart = m;
-        for (int i = 0; i < m; ) {
-            uint gi = w * MAX_ROWS + i;
-            if (steel_closure_row(rowType[gi])) {
-                bilStart = min(bilStart, i);
-                int end = clamp(rowParent[gi], i + 1, m);
-                bilEnd = max(bilEnd, end);
-                i = end;
-                continue;
-            }
-            int end = steel_unit_end(i, m, w, rowType, rowParent);
-            if (rowType[gi] == ROW_CONTACT) {
-                contactStart = min(contactStart, i);
-                // A grouped pair's later witnesses belong to its root unit.
-                if (rowBlockMeta[gi * 8 + 7] != -2)
-                    colorRoots[w * MAX_ROWS + unitCount++] = i;
-            }
-            i = end;
-        }
-        int meta = int(w) * 5;
-        colorMeta[meta] = 0;
-        colorMeta[meta + 1] = bilStart;
-        colorMeta[meta + 2] = bilEnd;
-        colorMeta[meta + 3] = unitCount;
-        colorMeta[meta + 4] = contactStart;
-    }
-    simdgroup_barrier(mem_flags::mem_device);
-
-    int unitCount = colorMeta[w * 5 + 3];
-    if (serialColorAssignment != 0) {
-        // Deterministic greedy edge coloring over articulation responses.
-        // Reusing colors changes sweep order, never response completeness.
-        if (lane == 0) {
-            int waves = 0;
-            for (int unit = 0; unit < unitCount; unit++) {
-                int row = colorRoots[w * MAX_ROWS + unit];
-                uint gi = w * MAX_ROWS + row;
-                const device float* J = bodyRowJ + gi * ROW_STRIDE;
-                int bodyA = as_type<int>(J[ROW_STRIDE - 2]);
-                int bodyB = as_type<int>(J[ROW_STRIDE - 1]);
-                int a = bodyA < 0 ? -1 : jointArticulation[bodyJoint[bodyA]];
-                int b = bodyB < 0 ? -1 : jointArticulation[bodyJoint[bodyB]];
-                ulong used = 0;
-                if (a >= 0) used |= steel_color_mask(artMasks, a);
-                if (b >= 0) used |= steel_color_mask(artMasks, b);
-                ulong available = ~used;
-                int color = available != 0 ? int(ctz(available)) : MAX_COLORS;
-
-                if (a >= 0) steel_mark_color(artMasks, a, color);
-                if (b >= 0) steel_mark_color(artMasks, b, color);
-                rowColor[gi] = color;
-                atomic_fetch_add_explicit(colorCounts + color, 1u, memory_order_relaxed);
-                if (color < MAX_COLORS) waves = max(waves, color + 1);
-            }
-            colorMeta[w * 5] = waves;
-        }
-        return;
-    }
-    for (int base = 0; base < unitCount; base += 32) {
-        int unit = base + int(lane);
-        bool active = unit < unitCount;
-        int row = active ? colorRoots[w * MAX_ROWS + unit] : -1;
-        uint gi = active ? w * MAX_ROWS + row : 0;
-        const device float* J = active
-            ? bodyRowJ + gi * ROW_STRIDE : bodyRowJ;
-        int bodyA = active ? as_type<int>(J[ROW_STRIDE - 2]) : -1;
-        int bodyB = active ? as_type<int>(J[ROW_STRIDE - 1]) : -1;
-        // Reuse the mask allocation with articulation keys. No two units in
-        // a wave may write the same generalized velocity block.
-        if (bodyA >= 0) bodyA = jointArticulation[bodyJoint[bodyA]];
-        if (bodyB >= 0) bodyB = jointArticulation[bodyJoint[bodyB]];
-        int color = MAX_COLORS;
-        bool pending = active;
-        for (int round = 0; round < MAX_COLORS; round++) {
-            int candidate = -1;
-            if (pending) {
-                ulong used = 0;
-                if (bodyA >= 0) {
-                    used |= steel_color_mask(artMasks, bodyA);
-                }
-                if (bodyB >= 0) {
-                    used |= steel_color_mask(artMasks, bodyB);
-                }
-                ulong available = ~used;
-                if (available != 0) candidate = int(ctz(available));
-            }
-            // Masks only gain bits. If every remaining unit has no free
-            // color, further rounds cannot change the result; completed
-            // batches likewise need no more conflict broadcasts.
-            if (!simd_any(pending && candidate >= 0)) break;
-            bool loses = false;
-            for (uint other = 0; other < 32; other++) {
-                uint otherPending = simd_broadcast(
-                    pending ? 1u : 0u, other);
-                int otherColor = simd_broadcast(candidate, other);
-                int otherA = simd_broadcast(bodyA, other);
-                int otherB = simd_broadcast(bodyB, other);
-                bool shares = bodyA >= 0 && (bodyA == otherA || bodyA == otherB);
-                shares = shares || (bodyB >= 0
-                    && (bodyB == otherA || bodyB == otherB));
-                loses = loses || (other < lane && otherPending != 0
-                    && candidate >= 0 && otherColor == candidate && shares);
-            }
-            if (pending && candidate >= 0 && !loses) {
-                color = candidate;
-                if (bodyA >= 0) {
-                    steel_mark_color(artMasks, bodyA, color);
-                }
-                if (bodyB >= 0) {
-                    steel_mark_color(artMasks, bodyB, color);
-                }
-                pending = false;
-            }
-            simdgroup_barrier(mem_flags::mem_device);
-        }
-        if (active) {
-            rowColor[gi] = color;
-            atomic_fetch_add_explicit(colorCounts + color, 1u,
-                                      memory_order_relaxed);
-        }
-        simdgroup_barrier(mem_flags::mem_device);
-    }
-    if (lane == 0) {
-        int colorCount = 0;
-        for (int unit = 0; unit < unitCount; unit++) {
-            int row = colorRoots[w * MAX_ROWS + unit];
-            int color = rowColor[w * MAX_ROWS + row];
-            if (color < MAX_COLORS) colorCount = max(colorCount, color + 1);
-        }
-        colorMeta[w * 5] = colorCount;
-    }
-}
-
-// ════════════════════════════════════════════════════════════════════════
-// Parallel greedy unit coloring for device-prepared contacts.
-//
-// Roots are compacted per world by a stable scan. Each round, every pending
-// unit proposes the lowest color absent from both endpoint articulations and
-// claims it per (articulation, color) by atomic minimum on the unit index; a
-// unit that holds both claims commits. Masks only gain bits and claims are
-// resolved by index, so the result is deterministic. Dispatch sizes for the
-// next round come from the device, so converged rounds launch nothing.
-// ════════════════════════════════════════════════════════════════════════
-constant constexpr uint COLOR_THREADS = 1024;
-
-inline uint steel_color_scan(uint value, uint tid, threadgroup uint* partial,
-                            threadgroup uint* offsets, thread uint& total) {
-    uint lane = tid & 31, simd = tid >> 5;
-    uint prefix = simd_prefix_exclusive_sum(value);
-    uint simdTotal = simd_sum(value);
-    if (lane == 0) partial[simd] = simdTotal;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0) {
-        uint v = partial[lane];
-        uint off = simd_prefix_exclusive_sum(v);
-        offsets[lane] = off;
-        if (lane == 31) partial[32] = off + v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    total = partial[32];
-    uint result = offsets[simd] + prefix;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return result;
-}
-
-inline int2 steel_unit_articulations(uint gi, const device float* bodyRowJ,
-    const device int* bodyJoint, const device int* jointArticulation)
-{
-    const device float* J = bodyRowJ + gi * ROW_STRIDE;
-    int bodyA = as_type<int>(J[ROW_STRIDE - 2]);
-    int bodyB = as_type<int>(J[ROW_STRIDE - 1]);
-    return int2(bodyA < 0 ? -1 : jointArticulation[bodyJoint[bodyA]],
-                bodyB < 0 ? -1 : jointArticulation[bodyJoint[bodyB]]);
-}
-
-kernel void steel_color_roots(
-    constant Params& P                [[buffer(0)]],
-    const device int* rowCount        [[buffer(1)]],
-    const device int* rowType         [[buffer(2)]],
-    const device int* rowParent       [[buffer(3)]],
-    const device int* rowBlockMeta    [[buffer(4)]],
-    device int* rowColor              [[buffer(5)]],
-    device atomic_int* colorMeta      [[buffer(6)]],
-    device atomic_uint* artMasks      [[buffer(7)]],
-    device int* colorRoots            [[buffer(8)]],
-    uint w [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    threadgroup uint partial[33], offsets[32];
-    threadgroup atomic_int bilStart, bilEnd, contactStart;
-    if (tid == 0) {
-        atomic_store_explicit(&bilStart, rowCount[w], memory_order_relaxed);
-        atomic_store_explicit(&bilEnd, 0, memory_order_relaxed);
-        atomic_store_explicit(&contactStart, rowCount[w], memory_order_relaxed);
-    }
-    int artsPerWorld = int(P.articulationCount / P.worldCount);
-    for (int a = int(tid); a < artsPerWorld * 2; a += int(COLOR_THREADS))
-        atomic_store_explicit(artMasks + (int(w) * artsPerWorld) * 2 + a, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    int m = rowCount[w];
-    uint chunk = (uint(m) + COLOR_THREADS - 1) / COLOR_THREADS;
-    uint begin = min(tid * chunk, uint(m)), end = min(begin + chunk, uint(m));
-    uint mine = 0;
-    for (uint i = begin; i < end; ++i) {
-        uint gi = w * MAX_ROWS + i;
-        int type = rowType[gi];
-        if (steel_closure_row(type)) {
-            atomic_fetch_min_explicit(&bilStart, int(i), memory_order_relaxed);
-            atomic_fetch_max_explicit(&bilEnd, clamp(rowParent[gi], int(i) + 1, m), memory_order_relaxed);
-        } else if (type == ROW_CONTACT) {
-            atomic_fetch_min_explicit(&contactStart, int(i), memory_order_relaxed);
-            bool root = rowBlockMeta[gi * 8 + 7] != -2;
-            rowColor[gi] = root ? -1 : -2;
-            mine += root ? 1u : 0u;
-        }
-    }
-    uint total;
-    uint rank = steel_color_scan(mine, tid, partial, offsets, total);
-    for (uint i = begin; i < end; ++i) {
-        uint gi = w * MAX_ROWS + i;
-        if (rowType[gi] == ROW_CONTACT && rowBlockMeta[gi * 8 + 7] != -2)
-            colorRoots[w * MAX_ROWS + rank++] = int(i);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        int meta = int(w) * 5;
-        atomic_store_explicit(colorMeta + meta, 0, memory_order_relaxed);
-        atomic_store_explicit(colorMeta + meta + 1, atomic_load_explicit(&bilStart, memory_order_relaxed), memory_order_relaxed);
-        atomic_store_explicit(colorMeta + meta + 2, atomic_load_explicit(&bilEnd, memory_order_relaxed), memory_order_relaxed);
-        atomic_store_explicit(colorMeta + meta + 3, int(total), memory_order_relaxed);
-        atomic_store_explicit(colorMeta + meta + 4, atomic_load_explicit(&contactStart, memory_order_relaxed), memory_order_relaxed);
-    }
-}
-
-// Claims carry only round and unit, so cells must not survive a substep.
-kernel void steel_color_clear_claims(constant Params& P [[buffer(0)]],
-    device uint* artClaim [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid < P.articulationCount * MAX_COLORS) artClaim[tid] = 0;
-}
-
-
-// Persistent pairs keep their colors: two pairs present in consecutive
-// substeps conflict only when they share a body, and that never changes,
-// so the surviving palette stays valid. A stored color carries the substep
-// that assigned or confirmed it; a pair absent for a substep starts over.
-// Only such units are colored greedily, in producer order, against the
-// surviving masks; a periodic full recolor bounds fragmentation.
-constant constexpr uint COLOR_STAMP_SHIFT = 8;
-inline int steel_stored_color(int entry, uint stepIndex) {
-    if (entry < 0) return -1;
-    uint stamp = uint(entry) >> COLOR_STAMP_SHIFT;
-    uint previous = (stepIndex - 1u) & 0xFFFFFFu;
-    return stamp == previous ? entry & 0xFF : -1;
-}
-inline int steel_color_entry(int color, uint stepIndex) {
-    return int(((stepIndex & 0xFFFFFFu) << COLOR_STAMP_SHIFT) | uint(color & 0xFF));
-}
-
-kernel void steel_color_survivors(
-    constant Params& P                [[buffer(0)]],
-    const device int* colorMeta       [[buffer(1)]],
-    const device int* colorRoots      [[buffer(2)]],
-    const device float* bodyRowJ      [[buffer(3)]],
-    const device int* bodyJoint       [[buffer(4)]],
-    const device int* jointArticulation [[buffer(5)]],
-    device atomic_uint* artMasks      [[buffer(6)]],
-    device int* rowColor              [[buffer(7)]],
-    device atomic_uint* colorCounts   [[buffer(8)]],
-    device atomic_int* colorMetaOut   [[buffer(9)]],
-    const device int* rowBlockMeta    [[buffer(10)]],
-    device int* identityColor         [[buffer(11)]],
-    uint tid [[thread_position_in_grid]])
-{
-    uint w = tid / MAX_ROWS, unit = tid % MAX_ROWS;
-    if (w >= P.worldCount || int(unit) >= colorMeta[w * 5 + 3]) return;
-    uint gi = w * MAX_ROWS + uint(colorRoots[tid]);
-    int warm = rowBlockMeta[gi * 8 + 4];
-    if (warm < 0) return;
-    // A unit is a pair (grouped witnesses) or one witness point; either way
-    // its root row's warm identity names a unique point slot.
-    int identity = warm / 3;
-    int color = steel_stored_color(identityColor[identity], P.stepIndex);
-    if (color < 0 || color >= MAX_COLORS) return;
-    identityColor[identity] = steel_color_entry(color, P.stepIndex);
-    int2 arts = steel_unit_articulations(gi, bodyRowJ, bodyJoint, jointArticulation);
-    rowColor[gi] = color;
-    if (arts.x >= 0) steel_mark_color(artMasks, arts.x, color);
-    if (arts.y >= 0) steel_mark_color(artMasks, arts.y, color);
-    atomic_fetch_add_explicit(colorCounts + color, 1u, memory_order_relaxed);
-    atomic_fetch_max_explicit(colorMetaOut + w * 5, color + 1, memory_order_relaxed);
-}
-
-// Producer-order greedy over the uncolored units, one SIMD group per world,
-// identical to the host adapter's palette on a full recolor. Articulation
-// masks live in threadgroup memory and each batch of 32 units prefetches
-// its state across lanes, so the serial walk pays no device round trip.
-constant constexpr int COLOR_TG_ARTS = 1024;
-
-kernel void steel_color_greedy(
-    constant Params& P                [[buffer(0)]],
-    const device int* colorMeta       [[buffer(1)]],
-    const device int* colorRoots      [[buffer(2)]],
-    const device float* bodyRowJ      [[buffer(3)]],
-    const device int* bodyJoint       [[buffer(4)]],
-    const device int* jointArticulation [[buffer(5)]],
-    device atomic_uint* artMasks      [[buffer(6)]],
-    device int* rowColor              [[buffer(7)]],
-    device atomic_uint* colorCounts   [[buffer(8)]],
-    device atomic_int* colorMetaOut   [[buffer(9)]],
-    const device int* rowBlockMeta    [[buffer(10)]],
-    device int* identityColor         [[buffer(11)]],
-    uint w [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    threadgroup uint masks[2 * COLOR_TG_ARTS];
-    threadgroup uint counts[COLOR_BUCKETS];
-    int artsPerWorld = int(P.articulationCount / P.worldCount);
-    int artBase = int(w) * artsPerWorld;
-    for (int a = int(lane); a < 2 * artsPerWorld; a += 32)
-        masks[a] = atomic_load_explicit(artMasks + artBase * 2 + a, memory_order_relaxed);
-    for (int c = int(lane); c < COLOR_BUCKETS; c += 32) counts[c] = 0;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    int unitCount = colorMeta[w * 5 + 3];
-    int waves = 0;
-    for (int base = 0; base < unitCount; base += 32) {
-        int unit = base + int(lane);
-        bool active = unit < unitCount;
-        int row = active ? colorRoots[w * MAX_ROWS + unit] : 0;
-        uint gi = w * MAX_ROWS + uint(row);
-        bool pending = active && rowColor[gi] == -1;
-        int2 arts = pending ? steel_unit_articulations(gi, bodyRowJ, bodyJoint, jointArticulation) : int2(-1);
-        int warm = pending ? rowBlockMeta[gi * 8 + 4] : -1;
-        simd_vote votes = simd_ballot(pending);
-        uint remaining = uint(simd_vote::vote_t(votes));
-        while (remaining != 0) {
-            int i = int(ctz(remaining));
-            remaining &= remaining - 1u;
-            int a = simd_broadcast(arts.x, ushort(i)) - artBase;
-            int b = simd_broadcast(arts.y, ushort(i)) - artBase;
-            uint target = simd_broadcast(gi, ushort(i));
-            int identity = simd_broadcast(warm, ushort(i));
-            if (lane != 0) continue;
-            ulong used = 0;
-            if (a >= 0) used |= ulong(masks[a * 2]) | (ulong(masks[a * 2 + 1]) << 32);
-            if (b >= 0) used |= ulong(masks[b * 2]) | (ulong(masks[b * 2 + 1]) << 32);
-            ulong available = ~used;
-            int color = available != 0 ? int(ctz(available)) : MAX_COLORS;
-            if (color < MAX_COLORS) {
-                uint bit = 1u << uint(color % 32);
-                if (a >= 0) masks[a * 2 + color / 32] |= bit;
-                if (b >= 0) masks[b * 2 + color / 32] |= bit;
-                waves = max(waves, color + 1);
-            }
-            rowColor[target] = color;
-            if (identity >= 0 && color < MAX_COLORS)
-                identityColor[identity / 3] = steel_color_entry(color, P.stepIndex);
-            counts[color] += 1;
-        }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int c = int(lane); c < COLOR_BUCKETS; c += 32)
-        if (counts[c]) atomic_fetch_add_explicit(colorCounts + c, counts[c], memory_order_relaxed);
-    for (int a = int(lane); a < 2 * artsPerWorld; a += 32)
-        atomic_store_explicit(artMasks + artBase * 2 + a, masks[a], memory_order_relaxed);
-    if (lane == 0) atomic_fetch_max_explicit(colorMetaOut + w * 5, waves, memory_order_relaxed);
-}
-
-// Production contact streams already expose compact pair/body metadata to the
-// host for identity planning. Their deterministic pair colors arrive packed
-// in rowBlockMeta[7], so the GPU only builds the device-wide launch buckets.
-kernel void steel_precolored_meta(
-    const device int* rowCount        [[buffer(1)]],
-    const device int* rowType         [[buffer(2)]],
-    const device int* rowParent       [[buffer(3)]],
-    device int* colorMeta             [[buffer(4)]],
-    uint w [[thread_position_in_grid]])
-{
-    int m = rowCount[w], first = m, end = 0, contactStart = m;
-    for (int i = 0; i < m; i++) {
-        uint gi = w * MAX_ROWS + i;
-        int type = rowType[gi];
-        if (type == ROW_CONTACT) { contactStart = i; break; }
-        if (steel_closure_row(type)) {
-            first = min(first, i);
-            end = max(end, clamp(rowParent[gi], i + 1, m));
-        }
-    }
-    int meta = int(w) * 5;
-    colorMeta[meta] = 0;
-    colorMeta[meta + 1] = first;
-    colorMeta[meta + 2] = end;
-    colorMeta[meta + 3] = 0;
-    colorMeta[meta + 4] = contactStart;
-}
-
-kernel void steel_precolored_count(
-    const device int* rowCount        [[buffer(1)]],
-    const device int* rowType         [[buffer(2)]],
-    const device int* rowBlockMeta    [[buffer(3)]],
-    device atomic_uint* colorCounts   [[buffer(4)]],
-    device atomic_int* colorMeta      [[buffer(5)]],
-    device int* rowColor              [[buffer(6)]],
-    uint tid [[thread_position_in_grid]])
-{
-    uint w = tid / MAX_ROWS;
-    uint row = tid % MAX_ROWS;
-    if (int(row) >= rowCount[w]) return;
-    uint gi = w * MAX_ROWS + row;
-    if (rowType[gi] != ROW_CONTACT) return;
-    int packedColor = rowBlockMeta[gi * 8 + 7];
-    rowColor[gi] = min(packedColor, MAX_COLORS);
-    if (packedColor < 0) return; // another root owns this pair's point rows
-    int color = min(packedColor, MAX_COLORS);
-    atomic_fetch_add_explicit(colorCounts + color, 1u,
-                              memory_order_relaxed);
-    atomic_fetch_add_explicit(colorMeta + w * 5 + 3, 1,
-                              memory_order_relaxed);
-    if (color < MAX_COLORS) {
-        atomic_fetch_max_explicit(colorMeta + w * 5, color + 1,
-                                  memory_order_relaxed);
-    }
-}
-
-kernel void steel_precolored_scatter(
-    const device int* rowCount        [[buffer(1)]],
-    const device int* rowType         [[buffer(2)]],
-    const device int* rowBlockMeta    [[buffer(3)]],
-    device atomic_uint* colorCursors  [[buffer(4)]],
-    device int2* colorUnits           [[buffer(5)]],
-    uint tid [[thread_position_in_grid]])
-{
-    uint w = tid / MAX_ROWS;
-    uint row = tid % MAX_ROWS;
-    if (int(row) >= rowCount[w]) return;
-    uint gi = w * MAX_ROWS + row;
-    if (rowType[gi] != ROW_CONTACT) return;
-    int packedColor = rowBlockMeta[gi * 8 + 7];
-    if (packedColor < 0) return; // another root owns this pair's point rows
-    int color = min(packedColor, MAX_COLORS);
-    uint slot = atomic_fetch_add_explicit(
-        colorCursors + color, 1u, memory_order_relaxed);
-    colorUnits[slot] = int2(int(w), int(row));
-}
-
-struct SteelDispatchArgs { uint x, y, z; };
-
-// Prefix the small fixed color histogram and build indirect launch counts.
-// Empty colors encode zero threadgroups, so they consume no GPU threads.
-kernel void steel_color_prefix(
-    const device atomic_uint* colorCounts [[buffer(0)]],
-    device uint* colorOffsets             [[buffer(1)]],
-    device atomic_uint* colorCursors      [[buffer(2)]],
-    device SteelDispatchArgs* dispatchArgs [[buffer(3)]],
-    constant uint& unitsPerGroup          [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    uint carry = 0;
-    for (uint base = 0; base < COLOR_BUCKETS; base += 32) {
-        uint c = base + lane;
-        uint count = c < COLOR_BUCKETS
-            ? atomic_load_explicit(colorCounts + c, memory_order_relaxed) : 0u;
-        uint offset = carry + simd_prefix_exclusive_sum(count);
-        if (c < COLOR_BUCKETS) {
-            colorOffsets[c] = offset;
-            atomic_store_explicit(colorCursors + c, offset, memory_order_relaxed);
-            uint groups = c == MAX_COLORS
-                ? (count == 0 ? 0u : 1u) : (count + unitsPerGroup - 1u) / unitsPerGroup;
-            dispatchArgs[c] = SteelDispatchArgs{groups, 1u, 1u};
-        }
-        carry += simd_sum(count);
-    }
-    if (lane == 0) colorOffsets[COLOR_BUCKETS] = carry;
-}
-
-// Scatter compact (world,row) unit descriptors into the global color buckets.
-kernel void steel_color_body_scatter(
-    constant Params& P                [[buffer(0)]],
-    const device int* rowColor        [[buffer(4)]],
-    device atomic_uint* colorCursors  [[buffer(5)]],
-    device int2* colorUnits           [[buffer(6)]],
-    const device int* colorMeta       [[buffer(7)]],
-    const device int* colorRoots      [[buffer(8)]],
-    uint tid [[thread_position_in_grid]])
-{
-    uint w = tid / MAX_ROWS;
-    uint unit = tid % MAX_ROWS;
-    if (w >= P.worldCount) return;
-    int unitCount = colorMeta[w * 5 + 3];
-    if (int(unit) >= unitCount) return;
-    int row = colorRoots[w * MAX_ROWS + unit];
-    int color = rowColor[w * MAX_ROWS + row];
-    uint slot = atomic_fetch_add_explicit(
-        colorCursors + color, 1u, memory_order_relaxed);
-    colorUnits[slot] = int2(int(w), row);
-}
-
-// Each unit immediately applies its complete generalized response.
-// Articulation coloring gives each unit exclusive velocity blocks in its wave.
-__attribute__((always_inline))
-inline void steel_solve_colored_unit(
-    int2 unit, uint lane, constant Params& P,
-    const device int* rowBlockMeta, const device int* rowCount,
-    const device float* rowJ, const device float* rowY,
-    const device float* rowDiag, const device float* rowRhs,
-    const device int* rowType, const device int* rowParent,
-    const device float* rowMu, device float* rowLambda, device float* velocity,
-    const device float2* patchSupport, const device float* rowContactFlags,
-    const device float* rowStaticMu, device PatchFrictionAnchor* patchAnchors,
-    const device uint* treeRows)
-{
-    uint w = uint(unit.x);
-    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
-    if (P.positionPhase == 2 && rowCount[3 * P.worldCount + w] == 0) return;
-    int first = unit.y;
-    int groupEnd = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 6];
-    groupEnd = groupEnd < 0 ? min(-groupEnd, rowCount[w])
-        : steel_unit_end(first, rowCount[w], w, rowType, rowParent);
-    while (first < groupEnd) {
-        int end = steel_unit_end(first, groupEnd, w, rowType, rowParent);
-        int i = first;
-        while (i < end) {
-            #if STEEL_HAS_CONTACT_TREE
-            if(P.iterations>0 && P.patchWrench && P.frictionEnabled && P.contactRegularization==0 && treeRows[w*MAX_ROWS+i]){i++;continue;}
-            #endif
-            i = steel_solve_row(
-                i, end, w, 0, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
-                rowRhs, rowContactFlags, rowType, rowParent, rowMu, rowLambda,
-                patchSupport, rowStaticMu, patchAnchors, velocity);
-            simdgroup_barrier(mem_flags::mem_device);
-        }
-        first = end;
-    }
-}
-
-kernel void steel_gs_solve_contact_units(
-    constant Params& P                 [[buffer(0)]],
-    const device int* rowBlockMeta     [[buffer(1)]],
-    const device int* rowCount         [[buffer(3)]],
-    const device float* rowJ           [[buffer(4)]],
-    const device float* rowY           [[buffer(5)]],
-    const device float* rowDiag        [[buffer(6)]],
-    const device float* rowRhs         [[buffer(7)]],
-    const device int* rowType          [[buffer(8)]],
-    const device int* rowParent        [[buffer(9)]],
-    const device float* rowMu          [[buffer(10)]],
-    device float* rowLambda            [[buffer(11)]],
-    device float* velocity             [[buffer(12)]],
-    const device float2* patchSupport  [[buffer(13)]],
-    const device float* rowContactFlags[[buffer(14)]],
-    const device float* rowStaticMu    [[buffer(15)]],
-    device PatchFrictionAnchor* patchAnchors [[buffer(16)]],
-    const device uint* colorOffsets    [[buffer(17)]],
-    const device int2* colorUnits      [[buffer(18)]],
-    constant uint* colors             [[buffer(19)]],
-    const device uint* treeRows [[buffer(21)]],
-    uint tid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint groups [[simdgroups_per_threadgroup]])
-{
-    if (!BATCH_CONTACT_COLORS) {
-        // Preserve the ordinary kernel's single-unit control flow; keeping
-        // the color loop here regressed dense timings even when specialized off.
-        uint slot = colorOffsets[colors[0]] + tid / 32u;
-        if (slot >= colorOffsets[colors[0] + 1]) return;
-        steel_solve_colored_unit(colorUnits[slot], lane, P,
-                rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs,
-                rowType, rowParent, rowMu, rowLambda, velocity,
-                patchSupport, rowContactFlags, rowStaticMu, patchAnchors, treeRows);
-        return;
-    }
-    for (uint color = colors[0]; color < colors[1]; ++color) {
-        for (uint slot = colorOffsets[color] + tid / 32u;
-             slot < colorOffsets[color + 1]; slot += groups) {
-            steel_solve_colored_unit(colorUnits[slot], lane, P,
-                rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs,
-                rowType, rowParent, rowMu, rowLambda, velocity,
-                patchSupport, rowContactFlags, rowStaticMu, patchAnchors, treeRows);
-        }
-        // A color can transfer velocity ownership to another SIMD group.
-        // Empty units participate, too; the entire suffix is one workgroup.
-        threadgroup_barrier(mem_flags::mem_device);
-    }
-}
-
-// ════════════════════════════════════════════════════════════════════════
-// Register-resident pair units for bounded articulation response blocks.
-//
-// One SIMD group solves one precolored pair unit. Lane l holds coordinate
-// l of the generalized row layout [slot 0 block | slot 1 block], so both
-// articulation blocks live in registers across every point row of the
-// pair, each row's Jacobian and response are one coalesced load, and the
-// next point's rows are fetched before the current point is solved. A color
-// therefore costs one overlapped memory round per point, without the
-// per-row metadata walks, velocity round trips and barriers of the generic
-// unit. The point equations are exactly those of steel_solve_row
-// (unilateral contact) and steel_solve_tangents (coupled Coulomb pair); a
-// unit that is not a sequence of such point triples writes its registers
-// back and finishes on the generic unit path. Articulation coloring already
-// guarantees that no two units of one color share an endpoint.
-// ════════════════════════════════════════════════════════════════════════
-constant constexpr bool PAIR_LANES_FIT = 2 * BLOCK_DOFS <= 32;
-
-struct SteelPointRows {
-    float J[3], Y[3];               // this lane's coordinate of each row
-    float diag[3], rhs[3], lambda[3], aux[3];
-    float start[2];
-    float mu, staticMu;
-    int type[3], parent[3], warm;
-    int base[3][2], width[3][2];
-};
-
-inline SteelPointRows steel_pair_load_point(
-    uint g0, uint lane, float2 splitScale, constant Params& P,
-    const device int* rowBlockMeta, const device float* rowJ,
-    const device float* rowY, const device float* rowDiag,
-    const device float* rowRhs, const device int* rowType,
-    const device int* rowParent, const device float* rowMu,
-    const device float* rowLambda, const device float* rowContactFlags,
-    const device float* rowStaticMu)
-{
-    SteelPointRows r;
-    int slot = int(lane) / BLOCK_DOFS, d = int(lane) % BLOCK_DOFS;
-    // Mass splitting: this unit solves against its endpoint's split copy
-    // (mass / n), so the response of a coordinate scales by its concurrency.
-    float splitResponse = slot == 0 ? splitScale.x : splitScale.y;
-    for (int a = 0; a < 3; a++) {
-        uint gi = g0 + uint(a);
-        r.base[a][0] = rowBlockMeta[gi * 8 + 0];
-        r.width[a][0] = rowBlockMeta[gi * 8 + 1];
-        r.base[a][1] = rowBlockMeta[gi * 8 + 2];
-        r.width[a][1] = rowBlockMeta[gi * 8 + 3];
-        // Only active generalized coordinates participate in the reduction;
-        // padding beyond each response block has no physical meaning.
-        bool coordinate = int(lane) < ROW_STRIDE
-            && d < r.width[a][slot < 2 ? slot : 1];
-        r.J[a] = coordinate ? rowJ[gi * ROW_STRIDE + lane] : 0.0f;
-        r.Y[a] = coordinate ? rowY[gi * ROW_STRIDE + lane] * splitResponse : 0.0f;
-        r.diag[a] = rowDiag[gi];
-        r.rhs[a] = rowRhs[gi];
-        r.lambda[a] = rowLambda[gi];
-        r.aux[a] = rowContactFlags[gi];
-        r.type[a] = rowType[gi];
-        r.parent[a] = rowParent[gi];
-    }
-    r.warm = rowBlockMeta[g0 * 8 + 4];
-    r.mu = rowMu[g0 + 1];
-    r.staticMu = rowStaticMu[g0 + 1];
-    uint plane = P.worldCount * MAX_ROWS + g0;
-    r.start[0] = rowContactFlags[plane];
-    r.start[1] = rowContactFlags[plane + 1];
-    if (splitScale.x != 1.0f || splitScale.y != 1.0f) {
-        // Mass splitting: effective masses follow the scaled responses.
-        for (int a = 0; a < 3; a++) r.diag[a] = P.cfm + simd_sum(r.J[a] * r.Y[a]);
-        r.aux[1] = simd_sum(r.J[2] * r.Y[1]);
-    }
-    return r;
-}
-
-// A point triple in the form the generic schedule solves as one unilateral
-// row followed by one coupled tangent pair. Anything else is generic.
-inline bool steel_pair_point_canonical(thread const SteelPointRows& r, int n) {
-    if (r.type[0] != ROW_CONTACT || r.type[1] != ROW_FRICTION
-        || r.type[2] != ROW_FRICTION || r.parent[1] != n || r.parent[2] != n)
-        return false;
-    if (!(r.diag[1] > 0) || !(r.diag[2] > 0) || r.warm < 0
-        || r.warm % WARM_ROWS_PER_PAIR >= POINT_WARM_ROWS_PER_PAIR) return false;
-    for (int s = 0; s < 2; s++) {
-        if (r.base[0][s] != r.base[1][s] || r.base[1][s] != r.base[2][s]
-            || r.width[0][s] != r.width[1][s] || r.width[1][s] != r.width[2][s])
-            return false;
-    }
-    return true;
-}
-
-// Same update as steel_solve_row's unilateral contact branch and
-// steel_solve_tangents, on the lane-distributed twist `v`. Every lane
-// evaluates the scalar law redundantly; only reductions cross lanes.
-inline float steel_pair_solve_point(
-    thread SteelPointRows& r, uint g0, uint lane, constant Params& P,
-    thread float& v, bool materialAnchor, thread uint& anchorState,
-    device float* rowLambda)
-{
-    const float3 before = float3(r.lambda[0], r.lambda[1], r.lambda[2]);
-    // ── unilateral normal row ────────────────────────────────────────
-    float normalLambda = r.lambda[0];
-    if (r.diag[0] > P.cfm * 4) {
-        float residual = simd_sum(r.J[0] * v) + r.rhs[0];
-        float old = normalLambda;
-        float solveDiag = r.diag[0];
-        float g = P.contactRegularization;
-        if (P.velocityPass == 0 && g > 0
-            && (as_type<uint>(r.aux[0]) & CONTACT_HARD_TARGET) == 0) {
-            float rawDiag = max(r.diag[0] - P.cfm, 0.0f);
-            float alpha = g * rawDiag;
-            residual += alpha * old;
-            solveDiag = r.diag[0] + alpha;
-        }
-        float delta = -residual / solveDiag;
-        float neu = max(old + P.omega * delta, 0.0f);
-        float deltaImpulse = neu - old;
-        normalLambda = neu;
-        if (deltaImpulse != 0) v += r.Y[0] * deltaImpulse;
-    }
-
-    // ── coupled tangent pair ─────────────────────────────────────────
-    float dynamicMu = max(r.mu, 0.0f);
-    float staticMu = max(r.staticMu, dynamicMu);
-    bool hasStaticBand = staticMu > dynamicMu + 1e-6f || materialAnchor;
-    float velocity[2], old[2];
-    velocity[0] = simd_sum(r.J[1] * v);
-    velocity[1] = simd_sum(r.J[2] * v);
-    old[0] = r.lambda[1];
-    old[1] = r.lambda[2];
-    float k00 = r.diag[1], k11 = r.diag[2];
-    float k01 = r.aux[1];
-    float determinant = k00 * k11 - k01 * k01;
-    float determinantFloor = max(P.cfm * P.cfm, abs(k00 * k11) * 1e-6f);
-    bool fullRank = isfinite(determinant) && determinant > determinantFloor;
-    float2 solveResidual = float2(velocity[0] + r.rhs[1], velocity[1] + r.rhs[2]);
-#if STEEL_HAS_KINEMATIC_ROTATION
-    // Point rows: steel_surface_target is zero for a material anchor and
-    // -rhs otherwise (warm ids below the patch band).
-    if (!materialAnchor) {
-        velocity[0] += r.rhs[1];
-        velocity[1] += r.rhs[2];
-    }
-#endif
-    float2 loadCandidate = float2(0);
-    if (hasStaticBand) {
-        if (fullRank) {
-            loadCandidate = float2(old[0], old[1])
-                + float2(-k11 * velocity[0] + k01 * velocity[1],
-                         k01 * velocity[0] - k00 * velocity[1]) / determinant;
-        } else {
-            loadCandidate = float2(old[0], old[1])
-                - float2(velocity[0] / k00, velocity[1] / k11);
-        }
-    }
-    uint tangentFlags = as_type<uint>(r.aux[2]);
-    bool alreadySlipped = (tangentFlags & CONTACT_STARTED_SLIDING) != 0;
-    float normal = max(normalLambda, 0.0f);
-    bool sliding = false;
-    float friction = dynamicMu;
-    if (hasStaticBand) {
-        float staticRadius = staticMu * normal;
-        float tolerance = staticRadius * 1e-5f;
-        sliding = alreadySlipped || length(loadCandidate) > staticRadius + tolerance;
-        friction = sliding ? dynamicMu : staticMu;
-    }
-    float radius = friction * normal;
-    float2 residualToSolve = sliding ? float2(velocity[0], velocity[1]) : solveResidual;
-    float2 bb = P.omega * residualToSolve
-        - float2(k00 * old[0] + k01 * old[1], k01 * old[0] + k11 * old[1]);
-    float2 candidate = steel_friction_disk(k00, k11, k01, bb, radius);
-    if (alreadySlipped) {
-        float2 start = float2(r.start[0], r.start[1]);
-        float2 free = float2(velocity[0], velocity[1])
-            - float2(k00 * old[0] + k01 * old[1], k01 * old[0] + k11 * old[1]);
-        bool sticking;
-        if (steel_friction_disk_event(k00, k11, k01, free, start, normal,
-                                     dynamicMu, staticMu, candidate, sticking))
-            sliding = !sticking;
-    }
-    if (lane == 0) {
-        rowLambda[g0] = normalLambda;
-        rowLambda[g0 + 1] = candidate[0];
-        rowLambda[g0 + 2] = candidate[1];
-    }
-    const float change = max(abs(normalLambda - before.x),
-                             max(abs(candidate[0] - before.y), abs(candidate[1] - before.z)));
-    if (materialAnchor) {
-        // steel_record_point_sticking on the register copy of meta.y.
-        uint bit = 1u << uint((r.warm % WARM_ROWS_PER_PAIR) / 3);
-        if (normal > 0) anchorState |= bit << 8;
-        else anchorState &= ~(bit << 8);
-        if (!sliding && normal > 0) anchorState |= bit;
-        else anchorState &= ~bit;
-    }
-    float d0 = candidate[0] - old[0];
-    float d1 = candidate[1] - old[1];
-    if (d0 != 0 || d1 != 0) v += r.Y[1] * d0 + r.Y[2] * d1;
-    return change;
-}
-
-__attribute__((always_inline))
-inline void steel_solve_pair_unit_body(
-    int2 unit, uint lane, constant Params& P,
-    const device int* rowBlockMeta, const device int* rowCount,
-    const device float* rowJ, const device float* rowY,
-    const device float* rowDiag, const device float* rowRhs,
-    const device int* rowType, const device int* rowParent,
-    const device float* rowMu, device float* rowLambda, device float* velocity,
-    const device float2* patchSupport, const device float* rowContactFlags,
-    const device float* rowStaticMu, device PatchFrictionAnchor* patchAnchors,
-    const device uint* treeRows, thread float& worst)
-{
-    uint w = uint(unit.x);
-
-    int first = unit.y;
-    int groupEnd = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 6];
-    groupEnd = groupEnd < 0 ? min(-groupEnd, rowCount[w])
-        : steel_unit_end(first, rowCount[w], w, rowType, rowParent);
-    int n = first;
-    bool generic = !PAIR_LANES_FIT;
-#if STEEL_HAS_CONTACT_TREE
-    generic = generic || (P.iterations > 0 && P.patchWrench && P.frictionEnabled
-        && P.contactRegularization == 0);
-#endif
-    if (!generic && n + 2 < groupEnd) {
-        // Wave concurrency of each endpoint: responses scale by 1/n and the
-        // unit accumulates its velocity change instead of owning the twist.
-        int split = rowBlockMeta[(w * MAX_ROWS + uint(first)) * 8 + 5];
-        float2 splitScale = float2(float((split & 0xF) + 1), float(((split >> 4) & 0xF) + 1));
-        bool shared = split != 0;
-        SteelPointRows cur = steel_pair_load_point(w * MAX_ROWS + uint(n), lane, splitScale, P,
-            rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowType, rowParent,
-            rowMu, rowLambda, rowContactFlags, rowStaticMu);
-        // Endpoints are shared by every row of a precolored pair; a unit
-        // whose later rows disagree returns to the generic path below.
-        int baseA = cur.base[0][0], baseB = cur.base[0][1];
-        int widthA = cur.width[0][0], widthB = cur.width[0][1];
-        int slot = int(lane) / BLOCK_DOFS, d = int(lane) % BLOCK_DOFS;
-        bool mine = int(lane) < ROW_STRIDE && d < (slot == 0 ? widthA : widthB);
-        int coordinate = (slot == 0 ? baseA : baseB) + d;
-        float v = mine ? velocity[coordinate] : 0.0f;
-        float v0 = v;
-        int anchor = cur.warm >= 0 ? cur.warm / WARM_ROWS_PER_PAIR : -1;
-        uint anchorState = 0, anchorFlags = 0;
-        if (anchor >= 0) {
-            anchorState = patchAnchors[anchor].meta.y;
-            anchorFlags = patchAnchors[anchor].meta.w;
-        }
-        bool materialAnchor = anchor >= 0
-            && (anchorFlags & ANCHOR_POINT_POSITION) != 0u;
-        while (n + 2 < groupEnd) {
-            bool hasNext = n + 5 < groupEnd;
-            SteelPointRows nxt;
-            if (hasNext) nxt = steel_pair_load_point(w * MAX_ROWS + uint(n + 3), lane, splitScale, P,
-                rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowType, rowParent,
-                rowMu, rowLambda, rowContactFlags, rowStaticMu);
-            if (!steel_pair_point_canonical(cur, n)
-                || cur.base[0][0] != baseA || cur.base[0][1] != baseB
-                || cur.width[0][0] != widthA || cur.width[0][1] != widthB
-                || (cur.warm / WARM_ROWS_PER_PAIR) != anchor) break;
-            worst = max(worst, steel_pair_solve_point(cur, w * MAX_ROWS + uint(n), lane, P, v,
-                materialAnchor, anchorState, rowLambda));
-            n += 3;
-            if (!hasNext) break;
-            cur = nxt;
-        }
-        if (mine) {
-            // The body takes the average of its split copies: each unit adds
-            // its copy's change divided by the endpoint's concurrency.
-            float share = slot == 0 ? splitScale.x : splitScale.y;
-            if (shared) atomic_fetch_add_explicit((device atomic_float*)velocity + coordinate, (v - v0) / share, memory_order_relaxed);
-            else velocity[coordinate] = v;
-        }
-        if (lane == 0 && anchor >= 0 && materialAnchor)
-            patchAnchors[anchor].meta.y = anchorState;
-        if (n >= groupEnd) return;
-        simdgroup_barrier(mem_flags::mem_device);
-    }
-    // Generic remainder: rows the register path did not consume. Their
-    // changes are not measured, so this world can never report converged.
-    if (n < groupEnd) worst = INFINITY;
-    while (n < groupEnd) {
-        int end = steel_unit_end(n, groupEnd, w, rowType, rowParent);
-        int i = n;
-        while (i < end) {
-            #if STEEL_HAS_CONTACT_TREE
-            if(P.iterations>0 && P.patchWrench && P.frictionEnabled && P.contactRegularization==0 && treeRows[w*MAX_ROWS+i]){i++;continue;}
-            #endif
-            i = steel_solve_row(
-                i, end, w, 0, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
-                rowRhs, rowContactFlags, rowType, rowParent, rowMu, rowLambda,
-                patchSupport, rowStaticMu, patchAnchors, velocity);
-            simdgroup_barrier(mem_flags::mem_device);
-        }
-        n = end;
-    }
-}
-
-// The colored pair unit with sweep early exit. A world that reported no
-// impulse change above the tolerance in the previous sweep is skipped, and
-// this sweep's largest change is published for the next one.
-inline void steel_solve_pair_unit(
-    int2 unit, uint lane, constant Params& P,
-    const device int* rowBlockMeta, const device int* rowCount,
-    const device float* rowJ, const device float* rowY,
-    const device float* rowDiag, const device float* rowRhs,
-    const device int* rowType, const device int* rowParent,
-    const device float* rowMu, device float* rowLambda, device float* velocity,
-    const device float2* patchSupport, const device float* rowContactFlags,
-    const device float* rowStaticMu, device PatchFrictionAnchor* patchAnchors,
-    const device uint* treeRows, device atomic_uint* residual)
-{
-    uint w = uint(unit.x);
-    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
-    if (P.positionPhase == 2 && rowCount[3 * P.worldCount + w] == 0) return;
-    const bool gated = P.residualTolerance > 0;
-    // Past the two residual slots per world sit two counters: unit visits
-    // and unit skips, so the gate's effect can be read without a stopwatch.
-    device atomic_uint* stats = residual + 2 * P.worldCount;
-    if (gated && lane == 0) atomic_fetch_add_explicit(stats, 1u, memory_order_relaxed);
-    if (gated && P.sweepIndex > 0) {
-        uint previous = atomic_load_explicit(
-            residual + ((P.sweepIndex - 1) & 1) * P.worldCount + w, memory_order_relaxed);
-        if (as_type<float>(previous) < P.residualTolerance) {
-            if (lane == 0) atomic_fetch_add_explicit(stats + 1, 1u, memory_order_relaxed);
-            return;
-        }
-    }
-    float worst = 0;
-    steel_solve_pair_unit_body(unit, lane, P, rowBlockMeta, rowCount, rowJ, rowY,
-        rowDiag, rowRhs, rowType, rowParent, rowMu, rowLambda, velocity,
-        patchSupport, rowContactFlags, rowStaticMu, patchAnchors, treeRows, worst);
-    if (gated && lane == 0)
-        atomic_fetch_max_explicit(residual + (P.sweepIndex & 1) * P.worldCount + w,
-                                  as_type<uint>(worst), memory_order_relaxed);
-}
-
-kernel void steel_gs_solve_contact_pairs(
-    constant Params& P                 [[buffer(0)]],
-    const device int* rowBlockMeta     [[buffer(1)]],
-    const device int* rowCount         [[buffer(3)]],
-    const device float* rowJ           [[buffer(4)]],
-    const device float* rowY           [[buffer(5)]],
-    const device float* rowDiag        [[buffer(6)]],
-    const device float* rowRhs         [[buffer(7)]],
-    const device int* rowType          [[buffer(8)]],
-    const device int* rowParent        [[buffer(9)]],
-    const device float* rowMu          [[buffer(10)]],
-    device float* rowLambda            [[buffer(11)]],
-    device float* velocity             [[buffer(12)]],
-    const device float2* patchSupport  [[buffer(13)]],
-    const device float* rowContactFlags[[buffer(14)]],
-    const device float* rowStaticMu    [[buffer(15)]],
-    device PatchFrictionAnchor* patchAnchors [[buffer(16)]],
-    const device uint* colorOffsets    [[buffer(17)]],
-    const device int2* colorUnits      [[buffer(18)]],
-    constant uint* colors             [[buffer(19)]],
-    const device uint* treeRows [[buffer(21)]],
-    device atomic_uint* residual [[buffer(22)]],
-    uint tid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint groups [[simdgroups_per_threadgroup]])
-{
-    if (!BATCH_CONTACT_COLORS) {
-        uint slot = colorOffsets[colors[0]] + tid / 32u;
-        if (slot >= colorOffsets[colors[0] + 1]) return;
-        steel_solve_pair_unit(colorUnits[slot], lane, P,
-            rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs,
-            rowType, rowParent, rowMu, rowLambda, velocity,
-            patchSupport, rowContactFlags, rowStaticMu, patchAnchors, treeRows, residual);
-        return;
-    }
-    for (uint color = colors[0]; color < colors[1]; ++color) {
-        for (uint slot = colorOffsets[color] + tid / 32u;
-             slot < colorOffsets[color + 1]; slot += groups) {
-            steel_solve_pair_unit(colorUnits[slot], lane, P,
-                rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs,
-                rowType, rowParent, rowMu, rowLambda, velocity,
-                patchSupport, rowContactFlags, rowStaticMu, patchAnchors, treeRows, residual);
-        }
-        // Later colors may own the endpoints this color just updated.
-        threadgroup_barrier(mem_flags::mem_device);
-    }
-}
-
-// Compact the rare overflow roots once in deterministic world/row order.
-// Every sweep can then visit just these units, rather than rescan all rows.
-kernel void steel_order_overflow(
-    constant Params& P [[buffer(0)]],
-    const device int* rowCount [[buffer(1)]],
-    const device int* rowType [[buffer(2)]],
-    const device int* rowColor [[buffer(3)]],
-    const device uint* colorOffsets [[buffer(4)]],
-    device int2* colorUnits [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    uint output = colorOffsets[MAX_COLORS];
-    for (uint w = 0; w < P.worldCount; w++) {
-        for (int base = 0; base < rowCount[w]; base += 32) {
-            int row = base + int(lane);
-            uint take = row < rowCount[w] && rowType[w*MAX_ROWS+row] == ROW_CONTACT
-                && rowColor[w*MAX_ROWS+row] == MAX_COLORS ? 1u : 0u;
-            uint offset = simd_prefix_exclusive_sum(take);
-            if (take) colorUnits[output + offset] = int2(int(w),row);
-            output += simd_sum(take);
-        }
-    }
-}
-
-kernel void steel_gs_solve_contact_overflow(
-    constant Params& P                 [[buffer(0)]],
-    const device int* rowBlockMeta     [[buffer(1)]],
-    const device int* rowCount         [[buffer(3)]],
-    const device float* rowJ           [[buffer(4)]],
-    const device float* rowY           [[buffer(5)]],
-    const device float* rowDiag        [[buffer(6)]],
-    const device float* rowRhs         [[buffer(7)]],
-    const device int* rowType          [[buffer(8)]],
-    const device int* rowParent        [[buffer(9)]],
-    const device float* rowMu          [[buffer(10)]],
-    device float* rowLambda            [[buffer(11)]],
-    device float* velocity             [[buffer(12)]],
-    const device float2* patchSupport  [[buffer(13)]],
-    const device float* rowContactFlags[[buffer(14)]],
-    const device float* rowStaticMu    [[buffer(15)]],
-    device PatchFrictionAnchor* patchAnchors [[buffer(16)]],
-    const device uint* colorOffsets    [[buffer(17)]],
-    const device int2* colorUnits      [[buffer(18)]],
-    const device int* rowColor         [[buffer(20)]],
-    const device uint* treeRows [[buffer(21)]],
-    uint tid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    if (tid >= 32u) return;
-    for (uint slot = colorOffsets[MAX_COLORS]; slot < colorOffsets[MAX_COLORS+1]; slot++) {
-        int2 unit = colorUnits[slot];
-        uint w = uint(unit.x);
-        int first = unit.y;
-        if ((P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0)
-            || (P.positionPhase == 2 && rowCount[3 * P.worldCount + w] == 0)) continue;
-        int groupEnd = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 6];
-        groupEnd = groupEnd < 0 ? min(-groupEnd, rowCount[w])
-            : steel_unit_end(first, rowCount[w], w, rowType, rowParent);
-        while (first < groupEnd) {
-            int end = steel_unit_end(first, groupEnd, w, rowType, rowParent);
-            int i = first;
-            while (i < end) {
-                #if STEEL_HAS_CONTACT_TREE
-                if(P.iterations>0 && P.patchWrench && P.frictionEnabled && P.contactRegularization==0 && treeRows[w*MAX_ROWS+i]){i++;continue;}
-                #endif
-                i = steel_solve_row(
-                    i, end, w, 0, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
-                    rowRhs, rowContactFlags, rowType, rowParent, rowMu, rowLambda,
-                    patchSupport, rowStaticMu, patchAnchors, velocity);
-                simdgroup_barrier(mem_flags::mem_device);
-            }
-            first = end;
-        }
-    }
-}
-
-// Generalized-only limits retain authored order within each SIMD group. It is small
-// and runs before contact colors update the generalized velocity blocks.
-kernel void steel_gs_solve_generalized(
-    constant Params& P                 [[buffer(0)]],
-    const device int* rowBlockMeta     [[buffer(1)]],
-    const device int* rowCount         [[buffer(3)]],
-    const device float* rowJ           [[buffer(4)]],
-    const device float* rowY           [[buffer(5)]],
-    const device float* rowDiag        [[buffer(6)]],
-    const device float* rowRhs         [[buffer(7)]],
-    const device int* rowType          [[buffer(8)]],
-    const device int* rowParent        [[buffer(9)]],
-    const device float* rowMu          [[buffer(10)]],
-    device float* rowLambda            [[buffer(11)]],
-    device float* velocity             [[buffer(12)]],
-    const device float2* patchSupport  [[buffer(13)]],
-    const device float* rowContactFlags[[buffer(14)]],
-    const device float* rowStaticMu    [[buffer(15)]],
-    device PatchFrictionAnchor* patchAnchors [[buffer(16)]],
-    uint w [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    if (w >= P.worldCount) return;
-    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
-    if (P.positionPhase == 2 && rowCount[3 * P.worldCount + w] == 0) return;
-    int m = rowCount[w];
-    int dofBase = int(w) * int(P.dofCount / P.worldCount);
-    device float* worldVelocity = velocity + dofBase;
-    for (int i = 0; i < m; ) {
-        uint gi = w * MAX_ROWS + i;
-        if (steel_closure_row(rowType[gi])) {
-            i = clamp(rowParent[gi], i + 1, m);
-            continue;
-        }
-        int end = steel_unit_end(i, m, w, rowType, rowParent);
-        if (rowType[gi] == ROW_CONTACT) { i = end; continue; }
-        i = steel_solve_row(
-            i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
-            rowRhs, rowContactFlags, rowType, rowParent, rowMu, rowLambda,
-            patchSupport,
-            rowStaticMu, patchAnchors, worldVelocity);
-        simdgroup_barrier(mem_flags::mem_device);
-    }
-}
-
-// One threadgroup/world, up to eight SIMD groups solving commuting blocks.
-// Topological waves retain the original GS dependencies without more launches.
-kernel void steel_gs_solve_closures(
-    constant Params& P                 [[buffer(0)]],
-    const device int* rowBlockMeta     [[buffer(1)]],
-    const device int* rowCount         [[buffer(3)]],
-    const device float* rowJ           [[buffer(4)]],
-    const device float* rowY           [[buffer(5)]],
-    const device float* rowDiag        [[buffer(6)]],
-    const device float* rowRhs         [[buffer(7)]],
-    const device int* rowParent        [[buffer(9)]],
-    const device float* rowMu          [[buffer(10)]],
-    device float* rowLambda            [[buffer(11)]],
-    device float* vOut                 [[buffer(12)]],
-    const device int2* closureRowStart  [[buffer(16)]],
-    const device int* closureWaveOrder  [[buffer(17)]],
-    const device float* closureFactors [[buffer(18)]],
-    const device int* colorMeta        [[buffer(19)]],
-    const device int* closureWaveStart  [[buffer(20)]],
-    const device int* closureWorldWaveStart [[buffer(21)]],
-    threadgroup float* scratch         [[threadgroup(0)]],
-    uint w [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint group [[simdgroup_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]])
-{
-    if (w >= P.worldCount) return;
-    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
-    if (P.positionPhase == 2 && rowCount[3 * P.worldCount + w] == 0) return;
-    int first = colorMeta[w * 5 + 1];
-    int end = colorMeta[w * 5 + 2];
-    if (first >= end) return;
-    int dofBase = int(w) * int(P.dofCount / P.worldCount);
-    device float* velocity = vOut + dofBase;
-    uint groups = threads/32;
-    if (groups > 1) {
-        threadgroup float* localScratch = scratch + group*48;
-        for (uint extra = 0; extra <= P.closureExtraIters; extra++) {
-            for (int wave = closureWorldWaveStart[w]; wave < closureWorldWaveStart[w+1]; wave++) {
-                for (int slot = closureWaveStart[wave]+int(group);
-                     slot < closureWaveStart[wave+1]; slot += int(groups)) {
-                    int c = closureWaveOrder[slot], i = closureRowStart[c].y;
-                    if (i < first || i >= end) continue; // broken/capacity-rejected
-                    int blockEnd = clamp(rowParent[w*MAX_ROWS+i],i+1,end);
-                    steel_solve_closure_block(i,blockEnd,w,dofBase,lane,P,
-                        rowBlockMeta,rowJ,rowY,rowDiag,rowRhs,rowMu,rowLambda,
-                        closureFactors,velocity,localScratch);
-                }
-                threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-            }
-        }
-        return;
-    }
-    for (uint extra = 0; extra <= P.closureExtraIters; extra++) {
-        for (int i = first; i < end; ) {
-            int blockEnd = clamp(
-                rowParent[w * MAX_ROWS + i], i + 1, end);
-            steel_solve_closure_block(
-                i, blockEnd, w, dofBase, lane, P, rowBlockMeta, rowJ,
-                rowY, rowDiag, rowRhs, rowMu, rowLambda, closureFactors, velocity, scratch);
-            i = blockEnd;
-        }
-    }
-}
-
 kernel void steel_warm_seed(
     constant Params& P              [[buffer(0)]],
     const device int* rowBlockMeta  [[buffer(1)]],
@@ -6597,31 +5206,26 @@ kernel void steel_warm_seed(
     rowLambda[gi] = lambda;
 }
 
-// Direct generalized warm starts use the same ordered response sum as serial
-// GS. Independent rigid worlds apply every row here without coordinate
-// conversions; linked host-colored worlds can split off their contact suffix.
 // The ordered warm start: every coordinate receives its rows' impulses in
 // row order, which keeps the float sums those of a serial walk. One thread
 // owns one coordinate of the world at a time and keeps it in a register;
 // each SIMD group reads 32 rows' metadata at once and broadcasts it, so the
 // walk costs no device read-modify-write chain per row. The explicit fma is
 // the contraction the serial walk compiled to: results are bitwise equal.
-kernel void steel_warm_apply_generalized_prefix(
+kernel void steel_warm_apply_generalized(
     constant Params& P              [[buffer(0)]],
     const device int* rowBlockMeta  [[buffer(1)]],
     const device float* rowLambda   [[buffer(2)]],
     const device float* rowY        [[buffer(3)]],
     device float* velocity          [[buffer(4)]],
-    const device int* colorMeta     [[buffer(5)]],
-    const device int* rowCount      [[buffer(6)]],
-    constant uint& prefixOnly      [[buffer(7)]],
+    const device int* rowCount      [[buffer(5)]],
     uint w [[threadgroup_position_in_grid]],
     uint local [[thread_position_in_threadgroup]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
     if (w >= P.worldCount) return;
-    const int end = prefixOnly != 0 ? colorMeta[w * 5 + 4] : rowCount[w];
+    const int end = rowCount[w];
     const int nD = int(P.dofCount / P.worldCount);
     const int dofBase = int(w) * nD;
     for (int first = 0; first < nD; first += int(threads)) {
@@ -6651,52 +5255,6 @@ kernel void steel_warm_apply_generalized_prefix(
             }
         }
         if (owns) velocity[coordinate] = v;
-    }
-}
-
-// Warm start is a linear sum, so it needs neither contact colors nor the
-// inter-color barriers required by Gauss-Seidel. Metal has no portable float
-// fetch-add on every supported family; use a relaxed CAS on the float bits.
-inline void steel_atomic_add_float(device atomic_uint* address, float value)
-{
-    if (value == 0) return;
-    uint expected = atomic_load_explicit(address, memory_order_relaxed);
-    while (true) {
-        uint desired = as_type<uint>(as_type<float>(expected) + value);
-        if (atomic_compare_exchange_weak_explicit(
-                address, &expected, desired,
-                memory_order_relaxed, memory_order_relaxed)) return;
-    }
-}
-
-// The contact suffix of the warm start, one thread per row. A warm start is
-// a linear sum, so rows may add into the generalized velocity in any order;
-// only the association of the float sum varies, at the ULP. Independent
-// rigid worlds retain ordered accumulation. The serial prefix walk keeps limits and
-// closures in order; this kernel takes everything after them.
-kernel void steel_warm_apply_generalized_rows(
-    constant Params& P              [[buffer(0)]],
-    const device int* rowBlockMeta  [[buffer(1)]],
-    const device float* rowLambda   [[buffer(2)]],
-    const device float* rowY        [[buffer(3)]],
-    device atomic_uint* velocity    [[buffer(4)]],
-    const device int* colorMeta     [[buffer(5)]],
-    const device int* rowCount      [[buffer(6)]],
-    uint tid [[thread_position_in_grid]])
-{
-    const uint w = tid / MAX_ROWS;
-    if (w >= P.worldCount) return;
-    const int row = int(tid % MAX_ROWS);
-    if (row < colorMeta[w * 5 + 4] || row >= rowCount[w]) return;
-    const uint gi = tid;
-    const float lambda = rowLambda[gi];
-    if (lambda == 0) return;
-    const device float* Y = rowY + gi * ROW_STRIDE;
-    for (int slot = 0; slot < 2; slot++) {
-        int start = rowBlockMeta[gi * 8 + slot * 2];
-        int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
-        for (int d = 0; d < width; d++)
-            steel_atomic_add_float(velocity + start + d, Y[slot * BLOCK_DOFS + d] * lambda);
     }
 }
 

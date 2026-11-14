@@ -38,14 +38,14 @@ let content = try SimulationContent.asset(asset, name: "arm-push-box") { compile
 let arguments = CommandLine.arguments.dropFirst()
 if arguments.first == "--headless", let output = arguments.dropFirst().first {
     try MainActor.assumeIsolated {
-        let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: false)
+        let stage = try ViewerStage.session(content, backend: .metal, playing: false)
         let files = try HeadlessCapture(stage: stage, width: 1280, height: 720).capture(frames: 300, to: URL(fileURLWithPath: output))
         print("wrote \(files.map(\.path).joined(separator: ", "))")
     }
 } else {
     MainActor.assumeIsolated {
         do {
-            let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: true, concurrent: true)
+            let stage = try ViewerStage.session(content, backend: .metal, playing: true, concurrent: true)
             ViewerWindow.run(stage: stage, title: "arm-push-box — steel-viewer")
         } catch {
             print("arm-push-box: \(error)")

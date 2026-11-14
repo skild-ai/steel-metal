@@ -39,7 +39,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(c.contactSource, .producer)
         XCTAssertFalse(c.model.groundEnabled)
         XCTAssertEqual(c.model.contactBodyOfShape, [-1, 0, 0])   // ground (static), then the two spheres
-        for backend in [DemoBackend.cpu, .metal(.serial)] {
+        for backend in [DemoBackend.cpu, .metal] {
             let out = try CompiledSceneRunner(compiled: c, backend: backend).run(frames: 90)
             XCTAssertTrue(out.finite)
             let z = out.state.q[2]   // free joint position z of the body origin
@@ -92,7 +92,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let c = try SceneCompiler.compile(r)
         XCTAssertEqual(c.worldCount, 3)
         XCTAssertEqual(c.contacts?.worldCount, 3)
-        let out = try CompiledSceneRunner(compiled: c, backend: .metal(.serial)).run(frames: 60)
+        let out = try CompiledSceneRunner(compiled: c, backend: .metal).run(frames: 60)
         let dofs = c.model.dofCount / 3
         // Identical worlds stay identical.
         for w in 1..<3 { XCTAssertEqual(Array(out.state.qd[w * dofs..<(w + 1) * dofs]), Array(out.state.qd[0..<dofs])) }

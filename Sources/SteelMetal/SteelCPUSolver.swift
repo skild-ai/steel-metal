@@ -361,9 +361,7 @@ public final class SteelCPUSolver {
     let contactPairWarmCapacity: Int
 
     /// How contacts of articulated bodies are solved (Newton
-    /// `articulated_contact_response`). The CPU oracle has one sweep order:
-    /// with propagation it is the serial order, which the colored Metal
-    /// schedule reproduces batch by batch.
+    /// `articulated_contact_response`). Both responses sweep the rows in order.
     public let articulatedContactResponse: SteelArticulatedContactResponse
     /// Per-body private velocity copies of the propagation sweep.
     var propagationVelocity: [Float] = []
@@ -378,8 +376,8 @@ public final class SteelCPUSolver {
             && options.frictionModel == .steelMetal
     }
 
-    /// Newton-named configuration. The CPU oracle runs both solve modes in
-    /// the serial order (as Newton does on CPU).
+    /// Throws `SteelConfigurationError.unsupported` for a model the
+    /// configuration cannot run.
     public convenience init(model: SteelModel, options: SteelOptions = SteelOptions(),
                             configuration: SteelSolverConfiguration,
                             capacity: SteelCapacity = SteelCapacity(),

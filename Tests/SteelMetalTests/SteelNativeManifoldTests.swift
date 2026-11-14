@@ -44,15 +44,13 @@ final class SteelNativeManifoldTests: XCTestCase {
                     XCTAssertEqual(actual,expected,accuracy:scale*2e-6,"world \(w), motion \(k)")
                 }
             }
-            for mode in SteelGPUSolveMode.allCases {
-                let gpu=try SteelMetalSolver(model:model,options:options,solveMode:mode)
-                gpu.upload(state);try gpu.run(steps:1,dt:dt)
-                let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
-                for w in 0..<worlds {
-                    let expected=Set(contacts.filter { $0.world==w }.map(\.identity))
-                    let actual=Set((0..<8).filter { staged[(w*8+$0)*4+2].w != 0 }.map { w*8+$0 })
-                    XCTAssertEqual(actual,expected,"\(mode), world \(w)")
-                }
+            let gpu=try SteelMetalSolver(model:model,options:options)
+            gpu.upload(state);try gpu.run(steps:1,dt:dt)
+            let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
+            for w in 0..<worlds {
+                let expected=Set(contacts.filter { $0.world==w }.map(\.identity))
+                let actual=Set((0..<8).filter { staged[(w*8+$0)*4+2].w != 0 }.map { w*8+$0 })
+                XCTAssertEqual(actual,expected,"world \(w)")
             }
         }
     }
@@ -63,40 +61,38 @@ final class SteelNativeManifoldTests: XCTestCase {
         b.joints[0].parentAnchor.rotation=Quat(angle:0.3,axis:F3(0,0,1))
         var model=SteelModel(articulations:[a,b],worlds:1);model.gravity = .zero
         var options=SteelOptions();options.angularDamping=0;options.patchWrenchContacts=false
-        for mode in SteelGPUSolveMode.allCases {
-            let cpu=SteelCPUSolver(model:model,options:options)
-            let gpu=try SteelMetalSolver(model:model,options:options,
-                capacity:SteelCapacity(maxRowsPerWorld:128),solveMode:mode)
-            let pair=try XCTUnwrap(cpu.pairBodyA.indices.first {cpu.pairBodyA[$0]==0 && cpu.pairBodyB[$0]==1})
-            let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
-            var state=SteelState(model:model);gpu.upload(state)
-            var previous:[UInt32:Int]=[:],counts=Set<Int>()
-            for offset:Float in [0,0.03,0.08,-0.04,0.4,0,-0.03] {
-                state.q[7]=offset
-                // Deliberately edit pose while retaining history to exercise
-                // live feature churn. Production upload resets history.
-                _ = state.q.withUnsafeBytes {memcpy(gpu.bQ.contents(),$0.baseAddress!,$0.count)}
-                memset(gpu.bQd.contents(),0,gpu.bQd.length);gpu.invalidateMassMatrix()
-                cpu.prepareStep(state,dt:1/120)
-                let contacts=cpu.collide(state).filter {$0.bodyA==0 && $0.bodyB==1}
-                try gpu.run(steps:1,dt:1/120)
-                var current:[UInt32:Int]=[:]
-                for slot in 0..<8 where staged[(pair*8+slot)*4+2].w != 0 {
-                    let point=staged[(pair*8+slot)*4],feature=UInt32(point.w)
-                    XCTAssertNil(current[feature],"Distinct retained vertices need distinct feature identities")
-                    current[feature]=slot
-                    if let old=previous[feature] {XCTAssertEqual(slot,old)}
-                    let contact=try XCTUnwrap(contacts.first {$0.identity==pair*8+slot})
-                    XCTAssertLessThan(simd_length(contact.pointA-F3(point.x,point.y,point.z)),2e-6)
-                }
-                XCTAssertEqual(contacts.count,current.count)
-                counts.insert(current.count);previous=current
+        let cpu=SteelCPUSolver(model:model,options:options)
+        let gpu=try SteelMetalSolver(model:model,options:options,
+            capacity:SteelCapacity(maxRowsPerWorld:128))
+        let pair=try XCTUnwrap(cpu.pairBodyA.indices.first {cpu.pairBodyA[$0]==0 && cpu.pairBodyB[$0]==1})
+        let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
+        var state=SteelState(model:model);gpu.upload(state)
+        var previous:[UInt32:Int]=[:],counts=Set<Int>()
+        for offset:Float in [0,0.03,0.08,-0.04,0.4,0,-0.03] {
+            state.q[7]=offset
+            // Deliberately edit pose while retaining history to exercise
+            // live feature churn. Production upload resets history.
+            _ = state.q.withUnsafeBytes {memcpy(gpu.bQ.contents(),$0.baseAddress!,$0.count)}
+            memset(gpu.bQd.contents(),0,gpu.bQd.length);gpu.invalidateMassMatrix()
+            cpu.prepareStep(state,dt:1/120)
+            let contacts=cpu.collide(state).filter {$0.bodyA==0 && $0.bodyB==1}
+            try gpu.run(steps:1,dt:1/120)
+            var current:[UInt32:Int]=[:]
+            for slot in 0..<8 where staged[(pair*8+slot)*4+2].w != 0 {
+                let point=staged[(pair*8+slot)*4],feature=UInt32(point.w)
+                XCTAssertNil(current[feature],"Distinct retained vertices need distinct feature identities")
+                current[feature]=slot
+                if let old=previous[feature] {XCTAssertEqual(slot,old)}
+                let contact=try XCTUnwrap(contacts.first {$0.identity==pair*8+slot})
+                XCTAssertLessThan(simd_length(contact.pointA-F3(point.x,point.y,point.z)),2e-6)
             }
-            XCTAssertTrue(counts.contains(0));XCTAssertTrue(counts.contains(8))
-            XCTAssertGreaterThan(counts.count,2,"Exercise changing clipping topology")
-            gpu.resetHistory();cpu.resetHistory()
-            for slot in 0..<8 {XCTAssertEqual(staged[(pair*8+slot)*4+2].w,0)}
+            XCTAssertEqual(contacts.count,current.count)
+            counts.insert(current.count);previous=current
         }
+        XCTAssertTrue(counts.contains(0));XCTAssertTrue(counts.contains(8))
+        XCTAssertGreaterThan(counts.count,2,"Exercise changing clipping topology")
+        gpu.resetHistory();cpu.resetHistory()
+        for slot in 0..<8 {XCTAssertEqual(staged[(pair*8+slot)*4+2].w,0)}
     }
 
     func testBoxClippingRetainsTheWholeSupportBoundary() throws {
@@ -136,21 +132,19 @@ final class SteelNativeManifoldTests: XCTestCase {
                     }
                 }
                 check(contacts.map {($0.pointA+$0.pointB)*0.5},"CPU octagon=\(octagon) reversed=\(reversed)")
-                for mode in SteelGPUSolveMode.allCases {
-                    let gpu=try SteelMetalSolver(model:model,options:options,
-                        capacity:SteelCapacity(maxRowsPerWorld:128),solveMode:mode)
-                    gpu.upload(initial);try gpu.run(steps:1,dt:1/120)
-                    let aa=try XCTUnwrap(gpu.bModel["pairBodyA"]).contents().assumingMemoryBound(to:Int32.self)
-                    let bb=try XCTUnwrap(gpu.bModel["pairBodyB"]).contents().assumingMemoryBound(to:Int32.self)
-                    let pair=try XCTUnwrap((0..<cpu.pairBodyA.count).first {aa[$0]==0 && bb[$0]==1})
-                    let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
-                    var points:[F3]=[]
-                    for slot in 0..<8 where staged[(pair*8+slot)*4+2].w != 0 {
-                        let p=(staged[(pair*8+slot)*4]+staged[(pair*8+slot)*4+1])*0.5
-                        points.append(F3(p.x,p.y,p.z))
-                    }
-                    check(points,"\(mode) octagon=\(octagon) reversed=\(reversed)")
+                let gpu=try SteelMetalSolver(model:model,options:options,
+                    capacity:SteelCapacity(maxRowsPerWorld:128))
+                gpu.upload(initial);try gpu.run(steps:1,dt:1/120)
+                let aa=try XCTUnwrap(gpu.bModel["pairBodyA"]).contents().assumingMemoryBound(to:Int32.self)
+                let bb=try XCTUnwrap(gpu.bModel["pairBodyB"]).contents().assumingMemoryBound(to:Int32.self)
+                let pair=try XCTUnwrap((0..<cpu.pairBodyA.count).first {aa[$0]==0 && bb[$0]==1})
+                let staged=gpu.bStaged.contents().assumingMemoryBound(to:SIMD4<Float>.self)
+                var points:[F3]=[]
+                for slot in 0..<8 where staged[(pair*8+slot)*4+2].w != 0 {
+                    let p=(staged[(pair*8+slot)*4]+staged[(pair*8+slot)*4+1])*0.5
+                    points.append(F3(p.x,p.y,p.z))
                 }
+                check(points,"octagon=\(octagon) reversed=\(reversed)")
             }
         }
     }
