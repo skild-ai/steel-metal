@@ -11,6 +11,9 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
                         uint3 cell [[thread_position_in_grid]]) {
     const uint i = cell.x, j = cell.y;
     if (i >= NS || j >= NS || i >= j) { return; }
+    // counters[3] says whether contacts are detected this substep (Solve.metal); a host that
+    // dispatches the detection stages in every substep relies on this.
+    if (load(&counters[3]) == 0u) { return; }
     const Bodies bodies{scene_f};
     const int body_i = int(scene_f[SF_SHAPE + i * 7u].x);
     const int body_j = int(scene_f[SF_SHAPE + j * 7u].x);
@@ -23,12 +26,4 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
     if (any(min_i > max_j) || any(min_j > max_i)) { return; }
     const uint slot = fetch_add(&counters[0], 1u);
     if (slot < MAXP) { pairs[slot] = uint2(i, j); }
-}
-
-// Stage 3: the narrow phase runs one threadgroup per pair; this writes its dispatch size.
-kernel void narrow_phase_arguments(device atomic_uint* counters [[buffer(4)]],
-                                   device uint* arguments [[buffer(12)]]) {
-    arguments[0] = min(load(&counters[0]), uint(MAXP));
-    arguments[1] = 1u;
-    arguments[2] = 1u;
 }

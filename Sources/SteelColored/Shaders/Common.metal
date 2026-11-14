@@ -27,7 +27,7 @@ struct StepParams {
     uint integral_count;
     float regularization;
     float detection_slack;  // see request_detection in Solve.metal; 0 or less: never
-    uint pad2;
+    uint narrow_groups;  // threadgroups the narrow phase is dispatched with
     float4 pick_local;   // grab point in the body's centre-of-mass frame, w = body index
     float4 pick_target;  // world target, w = 1 while dragging
 };

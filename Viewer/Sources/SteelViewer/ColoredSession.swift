@@ -74,18 +74,8 @@ public final class ColoredSession: PlayableSession {
         return path
     }
 
-    /// Scene capacities the last frame reached, where contacts or pairs beyond them were dropped.
-    public var notices: [String] {
-        let counted = solver.statistics
-        var notices: [String] = []
-        if counted.peakContacts > ColoredScenePacker.Capacity.contacts {
-            notices.append("contacts peaked at \(counted.peakContacts), over the capacity of \(ColoredScenePacker.Capacity.contacts): the excess was dropped")
-        }
-        if counted.peakPairs > ColoredScenePacker.Capacity.pairs {
-            notices.append("broad-phase pairs peaked at \(counted.peakPairs), over the capacity of \(ColoredScenePacker.Capacity.pairs): the excess was dropped")
-        }
-        return notices
-    }
+    /// What the backend dropped for want of capacity since the last reset.
+    public var notices: [String] { solver.statistics.overflows }
 
     public func step(frames: Int = 1) throws {
         if let failure { throw failure }

@@ -83,6 +83,7 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
                             device atomic_uint* counters [[buffer(4)]],
                             device float4* contacts [[buffer(6)]],
                             device atomic_uint* schedule [[buffer(7)]],
+                            device atomic_uint* stats [[buffer(11)]],
                             device float4* candidates [[buffer(12)]],
                             constant StepParams& params [[buffer(15)]],
                             uint worker [[thread_index_in_threadgroup]]) {
@@ -103,7 +104,11 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
         // The header record holds the candidate count, and what the narrow phase emitted, which is
         // more when the capacity was exceeded.
         const uint emitted = load(&counters[1]), found = min(emitted, uint(MAXC));
-        if (worker == 0u) { candidates[0] = float4(float(found), float(emitted), 0, 0); }
+        if (worker == 0u) {
+            candidates[0] = float4(float(found), float(emitted), 0, 0);
+            // The host reads the peak number of contacts detected: past MAXC the rest were dropped.
+            atomic_fetch_max_explicit(&stats[10], emitted, memory_order_relaxed);
+        }
         for (uint c = worker; c < found; c += refresh_threads) {
             const uint o = 1u + c * candidate_records;
             for (uint q = 0; q < 5u; q++) { candidates[o + q] = contacts[c * 5u + q]; }

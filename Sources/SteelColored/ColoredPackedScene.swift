@@ -23,8 +23,6 @@ public enum ColoredBuffer: String, CaseIterable, Sendable {
     /// Articulation state and scratch.
     case articulations = "art"
     case statistics = "stats"
-    /// The narrow phase's indirect dispatch arguments.
-    case indirectArguments = "indirect"
     case sortScratch = "scratch"
     /// Contacts as the narrow phase emits them, before sorting.
     case rawContacts = "craw"

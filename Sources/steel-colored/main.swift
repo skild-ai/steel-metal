@@ -54,7 +54,7 @@ while !arguments.isEmpty {
 guard !folders.isEmpty else { fail("usage: steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--poses FILE]") }
 guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
 
-print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
+print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms")
 for folder in folders {
     do {
         let scene = try ColoredScenePacker.pack(sceneFolder: URL(fileURLWithPath: folder))
@@ -73,8 +73,11 @@ for folder in folders {
         let finite = (0..<scene.bodyCount * 8).allSatisfy { floats[$0].isFinite }
         let statistics = solver.statistics
         let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
-        print(String(format: "%@ %6.2f ms  (worst %6.2f)  %4d bodies  %5d contacts  %2d colors  %3d asleep  %@", name, times[times.count / 2], times[times.count - 1],
+        let over = times.filter { $0 > 5 }.count
+        print(String(format: "%@ %6.2f ms  (99%% %6.2f, worst %6.2f, %3d over 5)  %4d bodies  %5d contacts  %2d colors  %3d asleep  %@", name,
+                     times[times.count / 2], times[min(times.count - 1, times.count * 99 / 100)], times[times.count - 1], over,
                      scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes, finite ? "" : "NOT FINITE"))
+        for overflow in statistics.overflows { print("    \(overflow)") }
         if profiled > 0 {
             var seconds: [ColoredStage: Double] = [:]
             for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }

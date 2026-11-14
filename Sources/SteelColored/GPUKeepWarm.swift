@@ -1,21 +1,28 @@
 import Foundation
 import Metal
 
-/// Keeps the GPU at its working clock between the frames of a paced simulation.
+/// Brings the GPU to its working clock and keeps it there between the frames of a paced simulation.
 ///
-/// Apple GPUs drop to a low-power state within about a millisecond of idling, so a frame submitted
-/// once per display interval runs about three times slower than the same frame submitted back to
-/// back. Between frames this submits a trivial kernel (one threadgroup, about 50 microseconds)
-/// every half millisecond, which holds the clock; measured on an M5, frames of up to about 5 ms
-/// then run paced at their back-to-back speed. It stays out of the way while a frame is running and
+/// Apple GPUs drop to a low-power state within a fraction of a millisecond of idling and need tens
+/// of milliseconds of sustained work to come back, so a frame submitted once per display interval
+/// runs three to four times slower than the same frame submitted back to back. Measured on an M5:
+/// a trivial kernel resubmitted every 0.1 ms between frames holds every scene at its back-to-back
+/// speed, and every 0.2 ms does not. So:
+///
+/// - Between frames, one thread resubmits a trivial kernel (one threadgroup, about 50 microseconds)
+///   as soon as the last one finishes. It stays out of the way while a frame is running.
+/// - When that starts after an idle period, and whenever the simulation reports a frame much
+///   slower than its recent best, a burst of full-width work for a few tens of milliseconds brings
+///   the clock up first.
+///
+/// The price while simulating is one busy CPU thread and one GPU threadgroup between frames. It
 /// parks a quarter of a second after the last frame, so a paused simulation costs nothing.
-///
-/// Known limit: frames longer than about 5 ms still slow down when paced (9 ms became 16 ms). That
-/// slowdown goes away when the submitting thread busy-waits instead of sleeping, so it is on the
-/// CPU side of frame submission, and this class does not address it.
 final class GPUKeepWarm {
-    private static let interval: TimeInterval = 0.0005
     private static let lingering: TimeInterval = 0.25
+    /// How long a spin-up burst runs, and how much slower than the recent best a frame has to be
+    /// to ask for one.
+    private static let burst: TimeInterval = 0.04
+    private static let slowFactor = 1.8
 
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
@@ -23,6 +30,10 @@ final class GPUKeepWarm {
     private let state = NSCondition()
     private var lastTouch = Date.distantPast
     private var framesRunning = 0
+    private var burstWanted = false
+    /// The shortest frame of the recent past, in GPU seconds, decaying slowly so a scene that gets
+    /// heavier is not mistaken for a slow clock.
+    private var bestFrame = Double.infinity
     private var stopped = false
     private var worker: Thread?
 
@@ -55,12 +66,18 @@ final class GPUKeepWarm {
         state.unlock()
     }
 
-    /// A frame completed: hold the clock from now until the next one.
-    func frameFinished() {
+    /// A frame completed in `gpuSeconds`: hold the clock from now until the next one, and bring it
+    /// up first if that frame was much slower than the recent best.
+    func frameFinished(gpuSeconds: Double) {
         state.lock()
         framesRunning -= 1
         lastTouch = Date()
+        if gpuSeconds > 0 {
+            if gpuSeconds > bestFrame * Self.slowFactor { burstWanted = true }
+            bestFrame = min(gpuSeconds, bestFrame * 1.02)
+        }
         if worker == nil && !stopped {
+            burstWanted = true
             let thread = Thread { [weak self] in self?.run() }
             thread.name = "steel keep-warm"
             thread.qualityOfService = .userInteractive
@@ -76,14 +93,35 @@ final class GPUKeepWarm {
         state.unlock()
     }
 
+    /// Full-width work, back to back, for `burst` seconds or until a frame starts.
+    private func spinUp() {
+        let until = Date().addingTimeInterval(Self.burst)
+        while Date() < until {
+            state.lock()
+            let interrupted = framesRunning > 0 || stopped
+            state.unlock()
+            if interrupted { return }
+            guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(scratch, offset: 0, index: 0)
+            encoder.dispatchThreadgroups(MTLSize(width: 512, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            encoder.endEncoding()
+            commands.commit()
+            commands.waitUntilCompleted()
+        }
+    }
+
     private func run() {
         while true {
             state.lock()
             let active = !stopped && Date().timeIntervalSince(lastTouch) < Self.lingering
             let idle = framesRunning == 0
+            let burst = idle && burstWanted
+            if burst { burstWanted = false }
             if !active { worker = nil }
             state.unlock()
             guard active else { return }
+            if burst { spinUp(); continue }
             if idle, let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() {
                 encoder.setComputePipelineState(pipeline)
                 encoder.setBuffer(scratch, offset: 0, index: 0)
@@ -92,7 +130,8 @@ final class GPUKeepWarm {
                 commands.commit()
                 commands.waitUntilCompleted()
             }
-            Thread.sleep(forTimeInterval: Self.interval)
+            // No pause: the next ping goes out at once. While a frame runs, yield instead of spinning.
+            if !idle { Thread.sleep(forTimeInterval: 0.0002) }
         }
     }
 }

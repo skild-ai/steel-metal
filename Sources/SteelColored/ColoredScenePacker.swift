@@ -19,6 +19,8 @@ public enum ColoredScenePacker {
         /// Batches after the exact colors, for the rows of bodies that carry more than the palette.
         public static let batches = 8
         public static let substeps = 32
+        /// Metal's limit on a kernel's threadgroup memory.
+        public static let threadgroupBytes = 32768
         public static let articulations = 256
     }
 
@@ -76,7 +78,9 @@ public enum ColoredScenePacker {
     /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
     static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH"], grownBuffers: [ColoredBuffer.schedule, .rows],
                             // Row offsets after the elliptic block, which is longer here when the scene has one.
-                            shiftedByEllipticBlock: ["CO", "MO", "ROWS"])
+                            shiftedByEllipticBlock: ["CO", "MO", "ROWS"],
+                            // The reference dispatches its narrow phase indirectly; nothing here does.
+                            omittedBuffers: ["indirect"])
 
     public static func pack(sceneFolder: URL) throws -> ColoredPackedScene {
         try pack(ColoredSceneFile(folder: sceneFolder))
@@ -584,6 +588,15 @@ public enum ColoredScenePacker {
             }
         }
 
+        // The solve keeps every body's twist and link impulse, and every joint rate, in threadgroup
+        // memory, which Metal limits; that bounds the scene's size. Say so here, where the scene
+        // is known, instead of leaving it to a shader compile error.
+        let solveThreadgroupBytes = max(bodyCount, 1) * 2 * 16 * 2 + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
+        guard solveThreadgroupBytes <= Capacity.threadgroupBytes else {
+            let room = (Capacity.threadgroupBytes - (max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64)) / 64
+            throw ColoredSceneError.unsupported("\(bodyCount) bodies with \(dofCount) joint dofs: the colored solve holds body twists in threadgroup memory, which fits about \(room) bodies for this scene")
+        }
+
         func contents<Element>(_ size: Int, _ initial: [Element]? = nil) -> ColoredPackedScene.Contents {
             let rounded = max(16, (size + 15) / 16 * 16)
             guard let initial, !initial.isEmpty else { return .init(size: rounded) }
@@ -608,7 +621,6 @@ public enum ColoredScenePacker {
             .warmStart: contents((Capacity.warmStartHash * 10 + Capacity.anchorHash * 30) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
-            .indirectArguments: contents(16, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),
         ]
 

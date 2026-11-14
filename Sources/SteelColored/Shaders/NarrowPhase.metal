@@ -1124,7 +1124,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          const device uint2* pairs [[buffer(5)]],
                          device float4* raw [[buffer(6)]],
                          constant StepParams& params [[buffer(15)]],
-                         uint3 pair [[threadgroup_position_in_grid]],
+                         uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]]) {
     threadgroup float lane_value[32];
     threadgroup uint lane_index[32];
@@ -1134,6 +1134,14 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup SegmentQuery shared_segment;
     NarrowPhase narrow{scene_f, scene_u, poses, twists, params, pairs, counters, raw,
                        lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment, ManifoldJob{}};
-    narrow.collide(pair.x, lane);
-    if (narrow.job.pending) { narrow.run_manifold(); }
+    // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
+    // broad phase found (reading that back would make the frame wait for the CPU). Each
+    // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that
+    // number is; it is fastest when there is a threadgroup per pair.
+    const uint pair_count = min(load(&counters[0]), uint(MAXP));
+    for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
+        narrow.job = ManifoldJob{};
+        narrow.collide(pair, lane);
+        if (narrow.job.pending) { narrow.run_manifold(); }
+    }
 }

@@ -1,0 +1,118 @@
+# The colored backend
+
+`SteelColored` is steel-metal's latency path: one world, stepped as fast as one frame can go. It
+runs scene folders (`scene.json` + `scene.bin`), which it packs itself, and is separate from
+`SteelMetal`, the serial solver for many worlds at once.
+
+```bash
+swift run -c release --package-path Viewer steel-viewer scene <folder> --backend colored
+swift run -c release steel-colored <folder>... [--pace 60] [--profile 20]
+```
+
+`steel-colored` prints the simulation's GPU time per frame (median, 99th percentile, worst, frames
+over 5 ms) and anything dropped for want of capacity. `--pace HZ` submits one frame per display
+interval, as a viewer does; without it frames run back to back.
+
+## What a frame is
+
+A frame is one command buffer with one compute pass holding every substep. `ColoredSolver.step()`
+returns as soon as it is committed. Every dispatch in a frame has a size the host chose before
+encoding, so nothing in a frame waits for the CPU: there are no indirect dispatches and no
+read-backs.
+
+| Stage | Kernel | Runs |
+|---|---|---|
+| shape poses | `shape_poses` | at a detection |
+| broad phase | `broad_phase` | at a detection |
+| narrow phase | `narrow_phase` | at a detection |
+| contact sort | `contact_sort_blocks`, `contact_sort_merge` | at a detection |
+| contact reduction | `reduce_detected` | at a detection |
+| contact refresh | `contact_refresh` | every substep |
+| prepare | `prepare` | every substep |
+| solve | `solve` | every substep |
+
+The detection stages are encoded for a frame's first substep only. The narrow phase needs one
+threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
+as many as the last finished detection found, with a quarter to spare, and each threadgroup strides
+over the pairs, so every pair is examined whatever that number is.
+
+## Contacts once per frame
+
+Detection finds candidates: contacts within their shapes' gaps, or closing fast enough at the
+contact point to get there before the next detection (plus half a frame of free fall, for a pair
+that starts closing from rest). Shape boxes are swept along their bodies' velocities for the broad
+phase. The body-pair reduction then marks the candidates it keeps.
+
+The refresh stage stores each candidate with its two witness points, one in each body's frame. Every
+substep it moves the witnesses with the bodies, takes the gap along the detection's normal, and
+writes the candidates that are within their gaps to the contact list, in order. The solver therefore
+gets the rows a detection in every substep would give it from the same contact points.
+
+A contact that the candidates missed, because a body changed course after the detection, is found
+at the next frame. `ColoredSolver.detectionSlack` (`--detection-slack X`) tightens that: detection
+runs again within the frame when a body has left the path its motion at detection gave it by more
+than that fraction of its bounding radius. The detection stages are then encoded for every substep
+and return at once unless the solve asked for them. On scenes full of bouncing or pouring bodies
+the solve asks in most substeps, so the slack is off unless set.
+
+## Colors and batches
+
+Two rows that touch the same body cannot be solved in the same color, so a sweep is as long as the
+most rows any body carries. The palette has two parts:
+
+- **Exact colors**, as many as all but the outlier bodies need (at most one body in fifty, and at
+  least one, may be an outlier). Rows in an exact color conflict with nothing there: Gauss-Seidel.
+- **Eight batches** for the contacts that find no exact color free. In a batch a body may carry
+  several rows. Each solves against its own share of the body (with m rows of the body in the batch
+  the row sees the body's response m times larger), and the body takes the mean of the changes when
+  the batch ends, through a fixed-point sum that does not depend on the order of the additions.
+
+Batches are used only when they shorten the sweep; a scene whose bodies all carry similar numbers of
+rows is colored exactly. Contacts are colored once, at detection, the ones that are touching first.
+There is no serial tail.
+
+A step repeats exactly: the same scene stepped twice gives the same poses bit for bit.
+
+## Articulations
+
+Joint limit, drive, friction and velocity-limit rows apply their impulses through a table of each
+dof's response (a column of the inverse joint-space inertia), built once per substep. Contacts on
+links respond immediately and are propagated through the tree once per sweep. Torsional and rolling
+friction on articulated contacts is a 5 x 5 block per contact, minimized over its cone from the
+block's spectrum, which prepare stores with the row.
+
+## Limits
+
+- **Bodies.** The solve keeps body twists in threadgroup memory, which fits about 490 bodies. The
+  packer refuses a larger scene and says how many fit.
+- **Capacities.** 16384 broad-phase pairs, 8192 detected contacts, 2048 contact body pairs, 512 rows
+  inside articulations. What exceeds a capacity is dropped, and `ColoredStatistics.overflows`, the
+  viewer's notices and `steel-colored` say so.
+- **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
+  on the serial backends; asking for `--backend colored` there is an error that says so.
+- **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
+  which change every substep, and the packer refuses it.
+- **Settings while running.** Substeps, iterations and gravity can change. The velocity iteration
+  count, and the iteration at which friction starts when the scene sets one, are compiled into the
+  kernels; changing them is refused with the reason.
+
+## Pacing
+
+A frame submitted once per display interval runs three to four times slower than the same frame
+submitted back to back, because the GPU drops to a low-power state within a fraction of a
+millisecond of idling and needs tens of milliseconds of sustained work to come back. `GPUKeepWarm`
+prevents it: between frames one thread resubmits a trivial kernel as soon as the last one finishes
+(measured on an M5, a gap of 0.1 ms holds every scene at its back-to-back speed and 0.2 ms does
+not), and a short burst of full-width work brings the clock up when the simulation starts or a
+frame comes back much slower than the recent best. It costs one busy CPU thread and one GPU
+threadgroup between frames while simulating, and parks a quarter of a second after the last frame.
+`steel-colored --no-keep-warm` shows the difference.
+
+## Packing
+
+`ColoredScenePacker` builds the static tables, the initial state and the kernel constants from a
+scene folder. It is checked against the reference packer of the WebGPU implementation it descends
+from: with `STEEL_COLORED_SCENES` and `STEEL_COLORED_REFERENCE` set, `ColoredScenePackerTests`
+compares constants and initial buffers for every scene. The tables this backend adds (batches, the
+slot table's third record, the friction block's spectrum) are listed in
+`ColoredScenePacker.additions`.

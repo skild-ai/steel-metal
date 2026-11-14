@@ -43,7 +43,7 @@ final class ColoredScenePackerTests: XCTestCase {
             differences.append("constant \(key) is not in the reference")
         }
         let buffers = try XCTUnwrap(manifest["buffers"] as? [String: [String: Any]])
-        for (name, entry) in buffers {
+        for (name, entry) in buffers where !ColoredScenePacker.additions.omittedBuffers.contains(name) {
             guard let buffer = ColoredBuffer(rawValue: name), let contents = packed.buffers[buffer] else { differences.append("buffer \(name) is missing"); continue }
             let referenceSize = (entry["size"] as? NSNumber)?.intValue ?? -1
             let grown = ColoredScenePacker.additions.grownBuffers.contains(buffer)

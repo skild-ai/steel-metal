@@ -37,6 +37,7 @@ struct Prepare {
     device atomic_uint* schedule;
     device float4* rows;
     device atomic_uint* warm;
+    device atomic_uint* stats;
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup.
@@ -793,7 +794,11 @@ struct Prepare {
             store(&schedule[S_SLOT2U + slot], unit);
             unit++;
         }
-        if (worker == PWG - 1u) { unit_total = min(scan_values[worker] & 0xffffu, uint(MAXU)); }
+        if (worker == PWG - 1u) {
+            // The host reads the peak number of body pairs found: past MAXU the rest get no rows.
+            atomic_fetch_max_explicit(&stats[9], scan_values[worker] & 0xffffu, memory_order_relaxed);
+            unit_total = min(scan_values[worker] & 0xffffu, uint(MAXU));
+        }
     }
 
     // Link responses for the contact-bearing links, with Steel's joint split: n_j counts the
@@ -1382,6 +1387,7 @@ struct Prepare {
     // articulation. The candidates are then what reduction keeps, so their colors are as tight
     // as the rows'. Sleeping is ignored here.
     void mark_reduced(uint worker) {
+        if (load(&counters[3]) == 0u) { return; }  // no detection this substep
         ignore_sleep = true;
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
         for (uint i = worker; i < UH; i += PWG) { store(&schedule[S_HKEY + i], 0u); store(&schedule[S_HCNT + i], 0u); }
@@ -1474,6 +1480,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* schedule [[buffer(7)]],
                     device float4* rows [[buffer(8)]],
                     device atomic_uint* warm [[buffer(9)]],
+                    device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
                     constant StepParams& params [[buffer(15)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
@@ -1487,7 +1494,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
-    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm,
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
                   unit_key, scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
@@ -1504,6 +1511,7 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* schedule [[buffer(7)]],
                     device float4* rows [[buffer(8)]],
                     device atomic_uint* warm [[buffer(9)]],
+                    device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
                     constant StepParams& params [[buffer(15)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
@@ -1517,7 +1525,7 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
-    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm,
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
                   unit_key, scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};

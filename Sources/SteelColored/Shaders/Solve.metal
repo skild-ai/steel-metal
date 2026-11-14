@@ -598,9 +598,6 @@ struct Solve {
     // every body's twist when contacts were last detected, and where that twist would have carried
     // each body's centre by now.
     device float4* motion;
-    // Indirect dispatch arguments of the detection stages, and of the narrow phase.
-    device uint* detection_arguments;
-    device uint* narrow_arguments;
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup for the whole solve.
@@ -1731,24 +1728,21 @@ struct Solve {
                 motion[4u * NB + b] = poses[P_BODY + b * 2u];
             }
         }
-        if (worker != 0u) { return; }
-        store(&counters[3], detect ? 1u : 0u);
-        // Threadgroup counts of shape poses, broad phase, narrow-phase arguments, contact sort
-        // blocks and merge, and contact reduction; all zero when detection is skipped, and the
-        // narrow phase's with them.
-        const uint3 groups[6] = {uint3((NS + 63u) / 64u, 1u, 1u), uint3((NS + 15u) / 16u, (NS + 15u) / 16u, 1u), uint3(1u), uint3(MAXC / CSB, 1u, 1u), uint3(8u, 1u, 1u), uint3(1u)};
-        for (uint stage = 0; stage < 6u; stage++) {
-            for (uint k = 0; k < 3u; k++) { detection_arguments[stage * 4u + k] = detect ? groups[stage][k] : 0u; }
-        }
-        if (!detect) { narrow_arguments[0] = 0u; narrow_arguments[1] = 0u; narrow_arguments[2] = 0u; }
+        // The detection stages read this (the refresh stage clears it once they have run).
+        if (worker == 0u) { store(&counters[3], detect ? 1u : 0u); }
     }
 
+    // Counters the host reads: the last substep's contacts, colors and sleeping bodies, and the
+    // peaks of colors, broad-phase pairs and dense rows (prepare and the refresh stage record the
+    // peaks of body pairs and detected contacts). Then the pair and contact counts are reset for
+    // the next substep.
     void record_statistics() {
         const uint contact_count = load(&counters[1]);
-        atomic_fetch_max_explicit(&stats[1], contact_count, memory_order_relaxed);
         atomic_fetch_max_explicit(&stats[2], shared_pair.y, memory_order_relaxed);
-        atomic_fetch_max_explicit(&stats[3], shared_pair.x, memory_order_relaxed);
-        atomic_fetch_max_explicit(&stats[4], load(&counters[0]), memory_order_relaxed);
+        const uint pairs = load(&counters[0]);
+        atomic_fetch_max_explicit(&stats[4], pairs, memory_order_relaxed);
+        // The pairs of the last detection: the host sizes the narrow phase's dispatch by it.
+        if (pairs != 0u) { atomic_store_explicit(&stats[11], pairs, memory_order_relaxed); }
         atomic_store_explicit(&stats[5], contact_count, memory_order_relaxed);
         atomic_store_explicit(&stats[6], shared_pair.y, memory_order_relaxed);
         atomic_store_explicit(&stats[8], atomic_load_explicit(&schedule[S_META + 5u], memory_order_relaxed), memory_order_relaxed);
@@ -1807,8 +1801,6 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device atomic_uint* stats [[buffer(11)]],
                   device float* joint_response [[buffer(12)]],
                   device float4* motion [[buffer(6)]],
-                  device uint* detection_arguments [[buffer(5)]],
-                  device uint* narrow_arguments [[buffer(13)]],
                   constant StepParams& params [[buffer(15)]],
                   uint worker [[thread_index_in_threadgroup]]) {
     threadgroup float4 body_twist[NBP2];
@@ -1820,7 +1812,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup float2 momentum;
     threadgroup uint shared_bodies;
     threadgroup uint exact_colors;
-    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion, detection_arguments, narrow_arguments,
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
                 Articulations{scene_f, scene_u, art, params}, params,
                 body_twist, link_impulse, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors, false};
     stage.run(worker);
