@@ -1,5 +1,6 @@
 import Foundation
 import simd
+import SteelControl
 import SteelCore
 import SteelMetal
 
@@ -59,6 +60,9 @@ public struct DemoRunConfiguration: Sendable {
     /// Constraint rows per world; nil = the compiler's recommendation. The
     /// runner grows it (and restarts) if a step overflows it.
     public var rowsPerWorld: Int?
+    /// Run the demo's default controller (`DemoCatalogEntry.makeDefaultController`), once per
+    /// frame. Off: the drives hold the targets authored in the scene.
+    public var usesDefaultController = true
 
     public init() {}
 
@@ -185,58 +189,57 @@ public enum DemoRunner {
                            configuration config: DemoRunConfiguration,
                            recorder: DemoTrajectoryRecorder? = nil) throws -> DemoRunResult {
         let scene = entry.makeScene(scale: config.scale, params: config.params)
-        return try run(scene: scene, name: entry.name, configuration: config, recorder: recorder)
+        let makeController = config.usesDefaultController
+            ? { try entry.makeDefaultController(scene: scene, compiled: $0) } : nil
+        return try run(scene: scene, name: entry.name, configuration: config, recorder: recorder,
+                       makeController: makeController)
     }
 
+    /// Runs `scene`. `makeController` builds a controller for the compiled model, which then runs
+    /// once per frame, before the frame's substeps.
     public static func run(scene: PhysicsScene, name: String,
                            configuration config: DemoRunConfiguration,
-                           recorder: DemoTrajectoryRecorder? = nil) throws -> DemoRunResult {
-        guard config.worlds >= 1 else { throw DemoRunError.invalidConfiguration("worlds must be at least 1") }
-        guard config.frames >= 0 else { throw DemoRunError.invalidConfiguration("steps must be nonnegative") }
-        guard config.substeps >= 1 else { throw DemoRunError.invalidConfiguration("substeps must be at least 1") }
-        let support = DemoContactSupport.classify(scene)
-        if case .requiresExternalContacts(let why) = support {
-            throw DemoRunError.unavailable(name, why)
-        }
-        let frameDt = config.frameDt ?? scene.settings.dt
-        guard frameDt.isFinite, frameDt > 0 else {
-            throw DemoRunError.invalidConfiguration("dt must be finite and positive")
-        }
-        let dt = frameDt / Float(config.substeps)
+                           recorder: DemoTrajectoryRecorder? = nil,
+                           makeController: ((FPGSCompiledScene) throws -> Controller?)? = nil) throws -> DemoRunResult {
+        let setup = try DemoSetup(scene: scene, name: name, configuration: config)
+        let frameDt = setup.frameDt
         var result = DemoRunResult(
-            demo: name, configuration: config, contactSupport: support, warnings: [],
+            demo: name, configuration: config, contactSupport: setup.contactSupport, warnings: [],
             bodiesPerWorld: 0, dofsPerWorld: 0, frameDt: frameDt, framesCompleted: 0,
             compileSeconds: 0, setupSeconds: 0, stepSeconds: 0, gpuSeconds: nil,
             failure: nil, summary: nil)
 
-        let budget: FPGSSceneCompiler.TreeBudget = config.backend == .cpu ? .cpu : .metal
         let clock = ContinuousClock()
         let compileStart = clock.now
         let compiled: FPGSCompiledScene
         do {
-            compiled = try FPGSSceneCompiler.compile(
-                from: scene, worlds: config.worlds,
-                gravity: F3(0, 0, scene.settings.gravity), budget: budget)
+            compiled = try setup.compile()
         } catch {
             result.failure = .compile("\(error)")
             return result
         }
         result.compileSeconds = seconds(clock.now - compileStart)
+        let controller: Controller?
+        do {
+            controller = try makeController?(compiled)
+        } catch {
+            result.failure = .setup("controller: \(error)")
+            return result
+        }
         result.warnings = compiled.support.warnings.map(\.message)
         result.bodiesPerWorld = compiled.bodyMap.sceneBodyOfFPGSBody.count
         result.dofsPerWorld = compiled.model.dofCount / max(compiled.model.worldCount, 1)
-        let rows = config.rowsPerWorld ?? compiled.recommendedRowsPerWorld
-        var capacity = FPGSCapacity(maxRowsPerWorld: max(1, rows))
+        var capacity = setup.initialCapacity(for: compiled)
         // Like avbd-metal's app, grow the row capacity when a step overflows
         // it, and restart from the initial state so the run stays exact.
         for _ in 0..<8 {
             switch attempt(result, scene: scene, compiled: compiled, configuration: config,
-                           capacity: capacity, dt: dt, frameDt: frameDt, recorder: recorder) {
+                           capacity: capacity, dt: setup.solverDt, frameDt: frameDt, recorder: recorder,
+                           controller: controller) {
             case .done(let finished):
                 return finished
             case .overflow(let demanded):
-                let current = capacity.maxRowsPerWorld
-                capacity = FPGSCapacity(maxRowsPerWorld: max(demanded, current + current / 2))
+                capacity = DemoSetup.grown(capacity, demanded: demanded)
                 result.rowCapacityRegrowths += 1
             }
         }
@@ -255,7 +258,7 @@ public enum DemoRunner {
                                 compiled: FPGSCompiledScene,
                                 configuration config: DemoRunConfiguration,
                                 capacity: FPGSCapacity, dt: Float, frameDt: Float,
-                                recorder: DemoTrajectoryRecorder?) -> Attempt {
+                                recorder: DemoTrajectoryRecorder?, controller: Controller?) -> Attempt {
         var result = partial
         let clock = ContinuousClock()
         let model = compiled.model
@@ -274,97 +277,74 @@ public enum DemoRunner {
                                       poses: kinematics.worldPoses(state)))
         }
         var peakRows = 0
-        var brokenClosures = 0
-
-        switch config.backend {
-        case .cpu:
-            let setupStart = clock.now
-            let solver = FPGSCPUSolver(model: model, options: options, capacity: capacity)
-            result.setupSeconds = seconds(clock.now - setupStart)
-            record(0)
-            var stepping = Duration.zero
-            frames: for frame in 0..<config.frames {
-                let start = clock.now
-                for _ in 0..<config.substeps {
-                    do {
-                        try solver.stepChecked(&state, dt: dt)
-                    } catch FPGSStepError.rowCapacityExceeded(let usage) {
-                        overflow = usage.map { $0.demanded }.max() ?? 0
-                        stepping += clock.now - start
-                        break frames
-                    } catch {
-                        result.failure = .step(frame: frame, "\(error)")
-                        stepping += clock.now - start
-                        break frames
-                    }
-                    peakRows = max(peakRows, solver.rowCapacityUsage.map(\.demanded).max() ?? 0)
-                }
-                stepping += clock.now - start
-                result.framesCompleted = frame + 1
-                record(frame + 1)
-            }
-            result.stepSeconds = seconds(stepping)
-            brokenClosures = solver.brokenClosureCount
-        case .metal(let mode):
-            let setupStart = clock.now
-            let solver: FPGSMetalSolver
-            do {
-                solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity,
-                                             solveMode: mode)
-                try solver.uploadChecked(state, resetSolverHistory: true)
-            } catch let error as FPGSMetalModelError {
-                result.failure = .metalModelLimit("\(error)")
-                return .done(finish(result, state: state, kinematics: kinematics,
-                                    peakRows: peakRows, rowCapacity: capacity.maxRowsPerWorld,
-                                    brokenClosures: brokenClosures, recorder: recorder))
-            } catch {
-                result.failure = .setup("\(error)")
-                return .done(finish(result, state: state, kinematics: kinematics,
-                                    peakRows: peakRows, rowCapacity: capacity.maxRowsPerWorld,
-                                    brokenClosures: brokenClosures, recorder: recorder))
-            }
-            result.setupSeconds = seconds(clock.now - setupStart)
-            record(0)
-            let chunk = config.recordEvery.map { max(1, $0) } ?? max(1, config.framesPerSubmission)
-            var stepping = Duration.zero
-            var gpu = 0.0
-            var frame = 0
-            while frame < config.frames {
-                let count = min(chunk, config.frames - frame)
-                let start = clock.now
-                do {
-                    try solver.run(steps: count * config.substeps, dt: dt)
-                } catch let error as FPGSMetalModelError {
-                    stepping += clock.now - start
-                    result.failure = .metalModelLimit("\(error)")
-                    break
-                } catch FPGSMetalRunError.rowCapacityExceeded(let usage) {
-                    overflow = usage.map { $0.demanded }.max() ?? 0
-                    break
-                } catch {
-                    stepping += clock.now - start
-                    result.failure = .step(frame: frame, "\(error) (within frames \(frame)..<\(frame + count))")
-                    break
-                }
-                stepping += clock.now - start
-                gpu += solver.lastGPUTime
-                peakRows = max(peakRows, solver.rowCapacityUsage.map(\.demanded).max() ?? 0)
-                frame += count
-                result.framesCompleted = frame
-                if config.recordEvery != nil {
-                    solver.download(into: &state)
-                    record(frame)
-                }
-            }
-            solver.download(into: &state)
-            result.stepSeconds = seconds(stepping)
-            result.gpuSeconds = gpu
-            brokenClosures = solver.brokenClosureCount
+        func finished(_ result: DemoRunResult, brokenClosures: Int) -> Attempt {
+            .done(finish(result, state: state, kinematics: kinematics, peakRows: peakRows,
+                         rowCapacity: capacity.maxRowsPerWorld, brokenClosures: brokenClosures,
+                         recorder: recorder))
         }
+
+        let layout = ControlLayout(model: model)
+        let setupStart = clock.now
+        let solver: DemoSolver
+        do {
+            try controller?.prepare(for: layout)
+            solver = try DemoSolver(model: model, state: state, options: options, capacity: capacity,
+                                    backend: config.backend)
+        } catch let error as FPGSMetalModelError {
+            result.failure = .metalModelLimit("\(error)")
+            return finished(result, brokenClosures: 0)
+        } catch {
+            result.failure = .setup("\(error)")
+            return finished(result, brokenClosures: 0)
+        }
+        result.setupSeconds = seconds(clock.now - setupStart)
+        record(0)
+        // The CPU and controlled runs step frame by frame (exact failure frames, one control step
+        // per frame); Metal otherwise submits several frames per command buffer, or one recorded
+        // interval.
+        let perSubmission = config.backend == .cpu ? 1 : max(1, config.framesPerSubmission)
+        let chunk = controller != nil ? 1 : config.recordEvery.map { max(1, $0) } ?? perSubmission
+        var stepping = Duration.zero
+        var gpu = 0.0
+        var frame = 0
+        while frame < config.frames {
+            let count = min(chunk, config.frames - frame)
+            if let controller {
+                solver.download(into: &state)
+                controller.control(ControlTime(time: state.time, step: frame, period: Double(frameDt)),
+                                   state: &state, layout: layout)
+                solver.uploadControls(state)
+            }
+            let start = clock.now
+            do {
+                try solver.advance(substeps: count * config.substeps, dt: dt)
+            } catch {
+                stepping += clock.now - start
+                if let demanded = DemoSolver.rowOverflowDemand(error) {
+                    overflow = demanded
+                } else if error is FPGSMetalModelError {
+                    result.failure = .metalModelLimit("\(error)")
+                } else {
+                    let within = count == 1 ? "" : " (within frames \(frame)..<\(frame + count))"
+                    result.failure = .step(frame: frame, "\(error)\(within)")
+                }
+                break
+            }
+            stepping += clock.now - start
+            gpu += solver.lastGPUTime ?? 0
+            peakRows = max(peakRows, solver.peakRowDemand)
+            frame += count
+            result.framesCompleted = frame
+            if config.recordEvery != nil {
+                solver.download(into: &state)
+                record(frame)
+            }
+        }
+        solver.download(into: &state)
+        result.stepSeconds = seconds(stepping)
+        if case .metal = config.backend { result.gpuSeconds = gpu }
         if let overflow { return .overflow(demanded: overflow) }
-        return .done(finish(result, state: state, kinematics: kinematics, peakRows: peakRows,
-                            rowCapacity: capacity.maxRowsPerWorld,
-                            brokenClosures: brokenClosures, recorder: recorder))
+        return finished(result, brokenClosures: solver.brokenClosureCount)
     }
 
     private static func finish(_ partial: DemoRunResult, state: FPGSState,
