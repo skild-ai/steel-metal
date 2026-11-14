@@ -1,0 +1,45 @@
+// Stage 1: world pose and bounding box of every shape, from the bodies' centre-of-mass poses.
+//
+// poses holds, as float4 pairs: body centre and orientation at P_BODY, shape position and
+// orientation at P_SHAPE, shape box minimum and maximum at P_AABB.
+// A shape record in scene_f is seven float4: (body, hull, -, margin), local position, local
+// orientation, (type, ...), then type parameters.
+
+constant float shape_plane = 4.0f;
+
+kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
+                        device float4* poses [[buffer(2)]],
+                        uint3 cell [[thread_position_in_grid]]) {
+    const uint shape = cell.x;
+    if (shape >= NS) { return; }
+    const Bodies bodies{scene_f};
+    const uint record = SF_SHAPE + shape * 7u;
+    const int body = int(scene_f[record].x);
+    const uint hull = uint(scene_f[record].y);
+
+    float3 origin = float3(0);
+    float4 orientation = float4(0, 0, 0, 1);
+    if (body >= 0) {
+        const float3 centre = poses[P_BODY + uint(body) * 2u].xyz;
+        orientation = poses[P_BODY + uint(body) * 2u + 1u];
+        origin = centre - rotate(orientation, bodies.centre_local(body));
+    }
+    const float3 position = origin + rotate(orientation, scene_f[record + 1].xyz);
+    const float4 rotation = normalize(multiply(orientation, scene_f[record + 2]));
+    poses[P_SHAPE + shape * 2u] = float4(position, 0);
+    poses[P_SHAPE + shape * 2u + 1u] = rotation;
+
+    if (scene_f[record + 3].x == shape_plane) {  // unbounded
+        poses[P_AABB + shape * 2u] = float4(float3(-1e6f), 0);
+        poses[P_AABB + shape * 2u + 1u] = float4(float3(1e6f), 0);
+        return;
+    }
+    const float3 hull_centre = scene_f[SF_HAABB + hull * 2u].xyz;
+    const float3 hull_half = scene_f[SF_HAABB + hull * 2u + 1u].xyz;
+    const float3x3 axes = rotation_matrix(rotation);
+    const float3 centre = position + axes * hull_centre;
+    const float3 extent = abs(axes[0]) * hull_half.x + abs(axes[1]) * hull_half.y + abs(axes[2]) * hull_half.z
+        + float3(scene_f[record].w);
+    poses[P_AABB + shape * 2u] = float4(centre - extent, 0);
+    poses[P_AABB + shape * 2u + 1u] = float4(centre + extent, 0);
+}

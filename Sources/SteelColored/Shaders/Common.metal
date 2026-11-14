@@ -1,0 +1,101 @@
+// Shared by every kernel of the colored step: the per-substep parameters, quaternion helpers and
+// the body table.
+//
+// A scene is packed into two static tables, `scene_f` (float4 records) and `scene_u` (words), and
+// the dynamic buffers the kernels pass along: poses, twists, pairs, contacts, rows, the warm-start
+// tables and the articulation state. The packer supplies every size and table offset as a
+// preprocessor constant (NS shapes, NB bodies, SF_BODY the body table's offset, and so on), so one
+// source serves every scene.
+#include <metal_stdlib>
+using namespace metal;
+
+// One block per substep. The host writes it; kernels only read it.
+struct StepParams {
+    float dt;
+    uint substep;
+    uint parity;
+    uint iterations;
+    float phase;
+    float frame_dt;
+    float beta;
+    float max_depenetration;
+    float4 gravity;
+    float pad0;
+    float warm_scale;
+    uint path_frames;
+    uint driven;
+    uint integral_count;
+    float regularization;
+    uint pad1;
+    uint pad2;
+    float4 pick_local;   // grab point in the body's centre-of-mass frame, w = body index
+    float4 pick_target;  // world target, w = 1 while dragging
+};
+
+static inline uint load(device atomic_uint* word) { return atomic_load_explicit(word, memory_order_relaxed); }
+static inline void store(device atomic_uint* word, uint value) { atomic_store_explicit(word, value, memory_order_relaxed); }
+static inline uint fetch_add(device atomic_uint* word, uint value) { return atomic_fetch_add_explicit(word, value, memory_order_relaxed); }
+
+static inline float3 rotate(float4 q, float3 v) {
+    const float3 u = q.xyz;
+    const float s = q.w;
+    return 2.0f * dot(u, v) * u + (s * s - dot(u, u)) * v + 2.0f * s * cross(u, v);
+}
+static inline float4 conjugate(float4 q) { return float4(-q.xyz, q.w); }
+static inline float3 rotate_inverse(float4 q, float3 v) { return rotate(conjugate(q), v); }
+static inline float4 multiply(float4 a, float4 b) {
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+static inline float4 axis_angle(float3 axis, float angle) { return float4(axis * sin(0.5f * angle), cos(0.5f * angle)); }
+static inline float3x3 rotation_matrix(float4 q) {
+    return float3x3(rotate(q, float3(1, 0, 0)), rotate(q, float3(0, 1, 0)), rotate(q, float3(0, 0, 1)));
+}
+static inline uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+// The body table: eight float4 per body.
+//   0: inverse mass, kind (1 free, 2 articulation link, 3 immovable link), articulation, link
+//   1: centre of mass in the body frame, mass
+//   2-4: inertia rows, with w = bounding radius, angular damping, linear speed cap
+//   5-7: inverse inertia rows, with w = angular speed cap, depenetration cap, flags (bit 0 kinematic)
+enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
+
+struct Bodies {
+    const device float4* scene_f;
+
+    uint record(int body) const { return SF_BODY + uint(body) * 8u; }
+    float inverse_mass(int body) const { return scene_f[record(body)].x; }
+    uint kind(int body) const { return uint(scene_f[record(body)].y); }
+    int articulation(int body) const { return int(scene_f[record(body)].z); }
+    int link(int body) const { return int(scene_f[record(body)].w); }
+    float3 centre_local(int body) const { return scene_f[record(body) + 1].xyz; }
+    float mass(int body) const { return scene_f[record(body) + 1].w; }
+    float radius(int body) const { return body < 0 ? 1e30f : scene_f[record(body) + 2].w; }
+    uint flags(int body) const { return body < 0 ? 0u : uint(scene_f[record(body) + 7].w); }
+    // Angular damping, linear speed cap, angular speed cap, depenetration speed cap (< 0: none).
+    float4 limits(int body) const {
+        const uint o = record(body);
+        return float4(scene_f[o + 3].w, scene_f[o + 4].w, scene_f[o + 5].w, scene_f[o + 6].w);
+    }
+    float depenetration_cap(int a, int b) const {
+        float cap = 1e20f;
+        if (a >= 0) { const float l = limits(a).w; if (l > 0) { cap = min(cap, l); } }
+        if (b >= 0) { const float l = limits(b).w; if (l > 0) { cap = min(cap, l); } }
+        return cap;
+    }
+    float3x3 inertia(int body) const {
+        const uint o = record(body);
+        return transpose(float3x3(scene_f[o + 2].xyz, scene_f[o + 3].xyz, scene_f[o + 4].xyz));
+    }
+    float3x3 inverse_inertia(int body) const {
+        const uint o = record(body);
+        return transpose(float3x3(scene_f[o + 5].xyz, scene_f[o + 6].xyz, scene_f[o + 7].xyz));
+    }
+    bool same_articulation(int a, int b) const {
+        return a >= 0 && b >= 0 && kind(a) == body_link && kind(b) == body_link && articulation(a) == articulation(b);
+    }
+    // No contact can move it: world geometry, an immovable link or a kinematic body.
+    bool is_fixed(int body) const { return body < 0 || kind(body) == body_immovable || (flags(body) & 1u) != 0u; }
+};
