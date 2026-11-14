@@ -90,10 +90,7 @@ final class FPGSLinkedFlow {
         }.max()!
         var source = ""
         for name in ["fpgs", "fpgs_linked_dynamics", "fpgs_linked_flow"] {
-            guard let url = Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Shaders") else {
-                throw NSError(domain: "FPGS", code: 2, userInfo: [NSLocalizedDescriptionKey: "missing \(name).metal resource"])
-            }
-            source += try String(contentsOf: url, encoding: .utf8) + "\n"
+            source += try FPGSShaderResources.source(name) + "\n"
         }
         let options = MTLCompileOptions()
         options.preprocessorMacros = [
@@ -112,7 +109,7 @@ final class FPGSLinkedFlow {
             descriptor.maxTotalThreadsPerThreadgroup = 32
             return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
         }
-        let library = try device.makeLibrary(source: source, options: options)
+        let library = try FPGSShaderResources.library(device: device, source: source, options: options)
         beginCorrectionPipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_begin_contact_correction")!)
         warmAcceptancePipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_accept_warm_start")!)
         curvatureTargetPipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_update_curvature_targets")!)
@@ -121,7 +118,7 @@ final class FPGSLinkedFlow {
         options.preprocessorMacros!["FPGS_FLOW_SHARED"] = NSNumber(value: 1)
         // Both layouts execute the same equations. A large articulation must
         // remain supported when its shared workspace exceeds this GPU's limit.
-        if let sharedLibrary = try? device.makeLibrary(source: source, options: options),
+        if let sharedLibrary = try? FPGSShaderResources.library(device: device, source: source, options: options),
            let state = try? makePipeline(sharedLibrary,predicting:false),
            let prediction = try? makePipeline(sharedLibrary,predicting:true),
            state.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength,

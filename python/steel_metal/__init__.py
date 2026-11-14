@@ -11,12 +11,15 @@ See Documentation/PythonAPI.md.
 from ._native import lib as _lib
 from .errors import (CapacityError, InvalidArgumentError, MetalError, NonFiniteStateError, SimFailedError,
                      SteelError, UnsupportedModelError)
-from .model import Link, Model, Pose, pendulum_chain
-from .sim import Buffer, Sim
+from ._native import shader_directory
+from .model import Box, Capsule, Ground, Link, Model, Pose, Sphere, free_box, pendulum_chain, quadruped
+from .randomization import WorldParameters, randomize
+from .sim import Buffer, Sim, Snapshot
 
 __version__ = _lib.steel_version_string().decode()
 
 __all__ = [
-    "Buffer", "CapacityError", "InvalidArgumentError", "Link", "MetalError", "Model", "NonFiniteStateError",
-    "Pose", "Sim", "SimFailedError", "SteelError", "UnsupportedModelError", "pendulum_chain", "__version__",
+    "Box", "Buffer", "CapacityError", "Capsule", "Ground", "InvalidArgumentError", "Link", "MetalError", "Model",
+    "NonFiniteStateError", "Pose", "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError",
+    "UnsupportedModelError", "WorldParameters", "free_box", "pendulum_chain", "quadruped", "randomize", "shader_directory", "__version__",
 ]

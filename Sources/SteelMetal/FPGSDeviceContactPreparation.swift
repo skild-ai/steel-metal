@@ -16,7 +16,9 @@ final class FPGSDeviceContactPreparation {
     /// keep one serial owner per world, which is cheaper at that scale.
     let pairParallel: Bool
     let historyState: MTLBuffer
-    private let counts, keys, occupied, features, reserved, bodyMap, responds, dispatchArgs: MTLBuffer
+    private let counts, keys, features, reserved, bodyMap, responds, dispatchArgs: MTLBuffer
+    /// Per world-local pair slot: nonzero while the slot holds a live identity.
+    let occupied: MTLBuffer
     let errors, totalPairs, solveDispatch: MTLBuffer
     private let sourcePairs, bodyA, bodyB, identities, slots, worlds: MTLBuffer
     private var parameters: Parameters
@@ -28,15 +30,12 @@ final class FPGSDeviceContactPreparation {
         }
         self.solver = solver
         let device = solver.device
-        guard let url = Bundle.module.url(forResource: "fpgs_contact_prepare", withExtension: "metal", subdirectory: "Shaders") else {
-            throw FPGSMetalRunError.invalidContactBuffers("missing contact preparation shader")
-        }
         let constants = "#define WARM_ROWS \(FPGSWarmLayout.rowsPerPair)\n"
             + "#define POINT_ROWS \(FPGSWarmLayout.pointRowsPerPair)\n"
             + "#define CONTACT_ROWS \(FPGSWarmLayout.rowsPerContact)\n"
             + "#define ANCHOR_WORDS \(FPGSMetalSolver.patchFrictionAnchorStride / 4)\n"
             + "#define CLOSURE_WORDS \(FPGSMetalSolver.closureWords)\n"
-        let library = try device.makeLibrary(source: constants + String(contentsOf: url), options: nil)
+        let library = try FPGSShaderResources.library(device: device, source: constants + FPGSShaderResources.source("fpgs_contact_prepare"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
         }

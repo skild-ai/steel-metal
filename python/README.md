@@ -5,9 +5,10 @@ rules for zero-copy buffers, and the C ABI are described in
 [Documentation/PythonAPI.md](../Documentation/PythonAPI.md).
 
 This package is pure Python. It loads `libSteelC.dylib`, which SwiftPM builds from
-`Sources/SteelC`, through ctypes. It looks for the library in this repository's
-`.build/release/` and then `.build/debug/`. Set `STEEL_METAL_BUILD=debug` (or `release`) to
-pick one.
+`Sources/SteelC`, through ctypes. It looks for the library at `$STEEL_METAL_LIB`, then in
+`steel_metal/_lib/` (a copy staged by `stage_native.py`), then in this repository's
+`.build/release/` and `.build/debug/`. Set `STEEL_METAL_BUILD=debug` (or `release`) to pick
+one of the last two.
 
 ## Requirements
 
@@ -39,10 +40,13 @@ swift build -c release --package-path Viewer --product SteelViewerC
 
 For a debug build, use `swift build --product SteelC`, then run the tests with
 `STEEL_METAL_BUILD=debug .venv/bin/python -m pytest -q`. The first sim on a machine compiles
-Metal shaders (about 10 s). After that, Metal's shader cache makes sim creation fast.
+Metal shaders (about 10 s). After that, Metal's shader cache makes sim creation fast, and a second
+sim of the same configuration in one process reuses the compiled libraries.
 
 To use the package from elsewhere, put `python/` on `PYTHONPATH`, or run
-`uv pip install -e python`. The library is still loaded from this checkout's `.build` directory.
+`uv pip install -e python`. To make it independent of this checkout's `.build` directory, stage
+the library with its shaders into the package (`python stage_native.py`, or `--out DIR` and
+`STEEL_METAL_LIB=DIR/libSteelC.dylib`): the library finds the shader bundle next to itself.
 
 ## What the tests cover
 
@@ -57,8 +61,35 @@ To use the package from elsewhere, put `python/` on `PYTHONPATH`, or run
   while `mx.array` snapshots; DLPack exports are released; MLX reset masks work.
 - `tests/test_errors.py`: non-finite state, then failed until `set_state`; row-capacity
   overflow; invalid models, sim arguments and inputs; models beyond Metal limits; closed sims.
+- `tests/test_body_poses.py`: body poses are the forward kinematics of `joint_q` through step,
+  reset and `set_state`, zero-copy in MLX.
+- `tests/test_contacts.py`: a free box rests on the ground plane (and falls without one); a
+  quadruped stands on its feet; shapes are validated.
+- `tests/test_state_control.py`: immediate masked reset replays bitwise; branch and snapshot
+  restore replay bitwise and a state-only copy does not; state writes of chosen worlds from
+  numpy and MLX, validated; per-world reset states; Newton's history reset; the isolate and reset
+  failure policies keep the other worlds bitwise; strict recovery by resetting the failed world;
+  Newton's colored-requires-propagation error; pipelined steps equal blocking steps.
+- `tests/test_mpc.py`: random shooting over branched worlds swings a pendulum upright.
+- `tests/test_randomization.py`: per-world masses, frictions and gains; seeded and reproducible.
+- `tests/test_relocation.py`: a staged copy runs from a temporary directory with its own shaders.
+- `tests/test_viewer.py`: the viewer hook (skipped unless `libSteelViewerC.dylib` is built).
 
 ## Benchmark
+
+Pipelined submission (`step(wait=False)`, ABI 2), same 3-link chain with constant controls, on a
+GPU shared with other jobs (so treat 5-10% differences as noise):
+
+| worlds | open-loop (blocking) ms | pipelined ms | speed-up |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 0.894 | 0.514 | 1.74x |
+| 4,096 | 1.656 | 1.252 | 1.32x |
+| 16,384 | 6.855 | 6.396 | 1.07x |
+
+With ABI 2 the C buffers are the solver's own memory, so a step no longer copies observations
+and controls; step times are unchanged within that noise (numpy mode, before -> after:
+1,024 0.885 -> 0.908 ms, 4,096 1.539 -> 1.558 ms, 16,384 5.615 -> 5.60 to 6.10 ms over two runs).
+The tables below are from before ABI 2.
 
 `bench.py` reports world-steps per second for N-link pendulum chains. Every mode runs the same
 PD controller, so the physics work is identical. Each step is split into *coupling*

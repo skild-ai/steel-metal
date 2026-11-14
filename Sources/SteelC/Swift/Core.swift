@@ -22,11 +22,38 @@ func steelClassify(_ error: Error) -> steel_status {
         case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         }
+    case let error as FPGSResidentError:
+        switch error {
+        case .failedWorlds: return steel_status(STEEL_ERROR_SIM_FAILED)
+        case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
+        case .reentrant, .invalidWorlds, .invalidState, .foreignSnapshot:
+            return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+        }
+    case let error as FPGSConfigurationError:
+        switch error {
+        // Newton raises ValueError for this combination.
+        case .coloredRequiresPropagation: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+        case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
+        }
     case is FPGSMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
     case is FPGSInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+    case is FPGSShaderResourceError: return steel_status(STEEL_ERROR_METAL)
     default: return steel_status(STEEL_ERROR_METAL)
     }
 }
+
+/// The shader directory as a C string with static storage.
+func steelShaderDirectory() throws -> UnsafePointer<CChar> {
+    let path = try FPGSShaderResources.shaderDirectory().path
+    shaderDirectoryLock.lock()
+    defer { shaderDirectoryLock.unlock() }
+    if let cached = shaderDirectoryString { return UnsafePointer(cached) }
+    let copy = strdup(path)!
+    shaderDirectoryString = copy
+    return UnsafePointer(copy)
+}
+private let shaderDirectoryLock = NSLock()
+nonisolated(unsafe) private var shaderDirectoryString: UnsafeMutablePointer<CChar>?
 
 // MARK: - Model
 
@@ -36,6 +63,7 @@ func steelClassify(_ error: Error) -> steel_status {
 final class SteelModelBuilder {
     private(set) var articulations: [[steel_link_desc]] = []
     var gravity = SIMD3<Float>(0, 0, -9.81)
+    var ground: (enabled: Bool, friction: Float, restitution: Float) = (false, 0.8, 0)
 
     func beginArticulation() { articulations.append([]) }
 
@@ -80,6 +108,12 @@ final class SteelModelBuilder {
         guard link.limit_lower <= link.limit_upper else {
             throw SteelCError.invalid("link \(index): limit_lower > limit_upper")
         }
+        try finite("shape_size", tuple3(link.shape_size), nonnegative: true)
+        try finite("friction", [link.friction], nonnegative: true)
+        guard link.restitution.isFinite, link.restitution >= 0, link.restitution <= 1 else {
+            throw SteelCError.invalid("link \(index): restitution must be in [0, 1] (got \(link.restitution))")
+        }
+        _ = try shape(link, index: index)
         for rotation in [link.parent_anchor.rotation, link.child_anchor.rotation] where simd_length(SIMD4(tuple4(rotation))) < 1e-6 {
             throw SteelCError.invalid("link \(index): anchor rotation quaternion is zero")
         }
@@ -90,18 +124,40 @@ final class SteelModelBuilder {
         return index
     }
 
-    /// Instantiate `worlds` replicas. Every link gets one external collision
-    /// shape (shape i -> local body i); the resident pipeline requires a
-    /// nonempty shape table even when no producer ever emits a contact.
+    /// The collision shape of a link, validated.
+    func shape(_ link: steel_link_desc, index: Int32) throws -> FPGSShape {
+        let size = tuple3(link.shape_size)
+        func positive(_ values: ArraySlice<Float>) throws {
+            guard values.allSatisfy({ $0 > 0 }) else {
+                throw SteelCError.invalid("link \(index): shape_size \(Array(values)) must be positive")
+            }
+        }
+        switch link.shape_type {
+        case steel_shape_type(STEEL_SHAPE_NONE): return .none
+        case steel_shape_type(STEEL_SHAPE_SPHERE): try positive(size[0..<1]); return .sphere(radius: size[0])
+        case steel_shape_type(STEEL_SHAPE_BOX): try positive(size[0..<3]); return .box(F3(size[0], size[1], size[2]))
+        case steel_shape_type(STEEL_SHAPE_CAPSULE):
+            try positive(size[0..<1])
+            guard size[1] >= 0 else { throw SteelCError.invalid("link \(index): capsule half length is negative") }
+            return .capsule(radius: size[0], halfLength: size[1])
+        default: throw SteelCError.invalid("link \(index): unknown shape type \(link.shape_type)")
+        }
+    }
+
+    /// Instantiate `worlds` replicas. Contacts come from the solver's built-in
+    /// narrow phase over these shapes and the ground plane; a link never
+    /// collides with its parent link.
     func makeModel(worlds: Int) throws -> FPGSModel {
         let nonEmpty = articulations.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { throw SteelCError.invalid("model has no links") }
         var bodyBase = 0
-        let built = nonEmpty.map { links -> FPGSArticulation in
+        var excluded = Set<UInt64>()
+        let built = try nonEmpty.map { links -> FPGSArticulation in
             defer { bodyBase += links.count }
-            let bodies = links.map { link in
+            let bodies = try links.enumerated().map { index, link in
                 FPGSBody(mass: link.mass, inertia: F3(tuple3(link.inertia)), com: F3(tuple3(link.com)),
-                         gravityScale: link.gravity_scale)
+                         shape: try shape(link, index: Int32(index)), friction: link.friction,
+                         restitution: link.restitution, gravityScale: link.gravity_scale)
             }
             let joints = links.enumerated().map { index, link in
                 FPGSJoint(type: FPGSJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
@@ -112,10 +168,17 @@ final class SteelModelBuilder {
                           effortLimit: link.effort_limit, limitLower: link.limit_lower,
                           limitUpper: link.limit_upper, velocityLimit: link.velocity_limit)
             }
+            for (index, link) in links.enumerated() where link.parent >= 0 {
+                let a = UInt64(bodyBase + Int(link.parent)), b = UInt64(bodyBase + index)
+                excluded.insert(min(a, b) << 32 | max(a, b))
+            }
             return FPGSArticulation(bodies: bodies, joints: joints)
         }
         var model = FPGSModel(articulations: built, worlds: worlds, gravity: F3(gravity))
-        model.contactBodyOfShape = (0..<bodyBase).map(Int32.init)
+        model.collisionExcluded = excluded
+        model.groundEnabled = ground.enabled
+        model.groundFriction = ground.friction
+        model.groundRestitution = ground.restitution
         return model
     }
 
@@ -131,94 +194,22 @@ private func transform(_ t: steel_transform) -> Transform {
     return Transform(position: F3(t.position.0, t.position.1, t.position.2), rotation: q)
 }
 
-// MARK: - Collision producer
-
-/// A collision producer that never emits a contact. The resident pipeline
-/// requires a producer; this one lets articulations without collision (the
-/// vertical slice) run until a real producer (analytic ground/primitive pairs,
-/// or the scene I/O collision pipeline) is available.
-///
-/// Its motion target receives every body's pose from the resident solver's
-/// publication pass (body i -> target i): float4 positions (xyz, w unused) and
-/// float4 (x, y, z, w) rotations, which the C ABI exposes as the
-/// BODY_POSITION / BODY_ROTATION output buffers.
-final class SteelNullContactProducer: RigidContactMetalProducer {
-    let device: MTLDevice
-    let target: RigidBodyMetalMotionTarget
-    private let batch: RigidContactMetalBatch
-    private var reserved: MTLCommandBuffer?
-
-    init(device: MTLDevice, bodyCount: Int) throws {
-        func zeros(_ bytes: Int) throws -> MTLBuffer {
-            guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
-                throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot allocate \(bytes) bytes for the contact producer")
-            }
-            memset(buffer.contents(), 0, bytes)
-            return buffer
-        }
-        self.device = device
-        let bytes = max(bodyCount, 1) * 16
-        let rotations = try zeros(bytes)
-        let quaternions = rotations.contents().bindMemory(to: SIMD4<Float>.self, capacity: max(bodyCount, 1))
-        for body in 0..<max(bodyCount, 1) { quaternions[body] = SIMD4(0, 0, 0, 1) }
-        target = RigidBodyMetalMotionTarget(positions: try zeros(bytes), rotations: rotations,
-            linearVelocities: try zeros(bytes), angularVelocities: try zeros(bytes), bodyCount: bodyCount)
-        target.positions.label = "steel.body_position"
-        target.rotations.label = "steel.body_rotation"
-        // Capacity one pair; the header says zero pairs were emitted.
-        let storage = RigidContactMetalStorage(records: try zeros(8 * 64), materials: try zeros(8 * 8),
-            pairContactCounts: try zeros(4), pairShapes: try zeros(8), pairFeatures: try zeros(32),
-            pairWorlds: try zeros(4), pairCapacity: 1)
-        batch = RigidContactMetalBatch(storage: storage, header: try zeros(16))
-    }
-
-    func prepareRigidMotionTarget() throws -> RigidBodyMetalMotionTarget { target }
-
-    func reserveRigidEncoding(into command: MTLCommandBuffer) throws {
-        if let reserved, reserved !== command,
-           reserved.status != .completed && reserved.status != .error {
-            throw SteelCError(Int32(STEEL_ERROR_INTERNAL), "contact producer already reserved by an unfinished command")
-        }
-        reserved = command
-    }
-
-    func cancelRigidEncoding(_ command: MTLCommandBuffer) throws {
-        if reserved === command { reserved = nil }
-    }
-
-    func encodeRigidContacts(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch { batch }
-}
 
 // MARK: - Simulation
 
-/// Batched simulation with sim-owned, shared-storage I/O buffers.
-///
-/// The solver's own state buffers are only reachable inside the resident
-/// run callbacks, so the observation and control buffers exposed through the
-/// C ABI are separate MTLBuffers, copied on the GPU inside the step's command
-/// buffer: controls -> solver before the first substep, solver q/qd ->
-/// observations after the last substep.
+/// A batched simulation over the resident solver. The buffers handed out
+/// through the C ABI are the solver's own memory: q, qd and body poses are
+/// outputs; the three control blocks of the solver's control buffer are
+/// inputs. Nothing is copied per step except device-bound inputs.
 final class SteelSimulation {
     static let inputIDs: [Int] = [Int(STEEL_BUFFER_TARGET_POS), Int(STEEL_BUFFER_TARGET_VEL), Int(STEEL_BUFFER_JOINT_TORQUE)]
-    static let poseIDs: [Int] = [Int(STEEL_BUFFER_BODY_POSITION), Int(STEEL_BUFFER_BODY_ROTATION)]
 
     let device: MTLDevice
     let worlds, coordsPerWorld, dofsPerWorld, linksPerWorld: Int
     let dt: Float
+    let resident: FPGSResidentSolver
     private let model: FPGSModel
-    private let producer: SteelNullContactProducer
-    private let resident: FPGSResidentSolver
-    /// Forward kinematics only, for the body poses of reset states.
-    private let kinematics: FPGSCPUSolver
-    /// Indexed by steel_buffer_id.
-    let buffers: [MTLBuffer]
-    private let mask: MTLBuffer
-    private var resetQ: [Float], resetQd: [Float]
-    /// Body poses of the reset state (positions, then rotations), float4 per body.
-    private var resetPoses: (positions: [SIMD4<Float>], rotations: [SIMD4<Float>]) = ([], [])
-    private var resetPending = false
     private var bindings: [Int: (buffer: MTLBuffer, offset: Int)] = [:]
-    private var failure: String?
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
@@ -232,92 +223,99 @@ final class SteelSimulation {
         guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
             throw SteelCError.invalid("row and contact pair capacities must be at least 1")
         }
-        let mode: FPGSGPUSolveMode
+        let mode: FPGSSolveMode
         switch desc.solve_mode {
         case steel_solve_mode(STEEL_SOLVE_SERIAL): mode = .serial
         case steel_solve_mode(STEEL_SOLVE_COLORED): mode = .colored
         default: throw SteelCError.invalid("unknown solve mode \(desc.solve_mode)")
         }
+        let response: FPGSArticulatedContactResponse
+        switch desc.contact_response {
+        case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
+        case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
+        default: throw SteelCError.invalid("unknown contact response \(desc.contact_response)")
+        }
+        var options: FPGSOptions
+        switch desc.options_preset {
+        case steel_options_preset(STEEL_PRESET_DEFAULT): options = FPGSOptions()
+        case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
+        default: throw SteelCError.invalid("unknown options preset \(desc.options_preset)")
+        }
+        let policy: FPGSResidentFailurePolicy
+        switch desc.failure_policy {
+        case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
+        case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
+        case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
+        default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
+        }
+        // Newton's validation: colored requires propagation.
+        let configuration = try FPGSSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        let model = try builder.makeModel(worlds: worlds)
-        var options = FPGSOptions()
+        var model = try builder.makeModel(worlds: worlds)
+        try Self.applyWorldParameters(desc, to: &model)
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
                                     maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
-        let producer = try SteelNullContactProducer(device: device, bodyCount: model.bodyCount)
-        let initial = FPGSState(model: model)
-        resident = try FPGSResidentSolver(model: model, initialState: initial, producer: producer,
-            bodyTargets: Array(0..<model.bodyCount),
-            worldOrigins: Array(repeating: F3.zero, count: worlds),
-            options: options, capacity: capacity, solveMode: mode)
+        resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
+                                          capacity: capacity, configuration: configuration,
+                                          failurePolicy: policy, device: device)
         self.device = device
         self.model = model
-        self.producer = producer
-        kinematics = FPGSCPUSolver(model: model, options: options, capacity: FPGSCapacity(maxRowsPerWorld: 64),
-                                   contactStorage: .externalOnly)
         self.worlds = worlds
         coordsPerWorld = model.coordCount / worlds
         dofsPerWorld = model.dofCount / worlds
         linksPerWorld = model.bodyCount / worlds
         dt = desc.dt
-        func shared(_ count: Int, _ name: String) throws -> MTLBuffer {
-            let bytes = max(count * 4, 16)
-            guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
-                throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot allocate \(name) (\(bytes) bytes)")
+    }
+
+    /// Per-world masses, frictions and drive gains (domain randomization).
+    /// Every replica starts from the same template, so world w owns bodies
+    /// [w * links, (w + 1) * links) and DOFs [w * dofs, (w + 1) * dofs).
+    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout FPGSModel) throws {
+        let bodies = model.bodyCount, dofs = model.dofCount
+        func values(_ pointer: UnsafePointer<Float>?, _ count: Int, _ name: String,
+                    _ valid: (Float) -> Bool) throws -> [Float]? {
+            guard let pointer else { return nil }
+            let array = Array(UnsafeBufferPointer(start: pointer, count: count))
+            if let index = array.firstIndex(where: { !$0.isFinite || !valid($0) }) {
+                throw SteelCError.invalid("\(name)[\(index)] = \(array[index]) is out of range")
             }
-            memset(buffer.contents(), 0, bytes)
-            buffer.label = "steel.\(name)"
-            return buffer
+            return array
         }
-        buffers = [try shared(model.coordCount, "joint_q"), try shared(model.dofCount, "joint_qd"),
-                   try shared(model.dofCount, "target_pos"), try shared(model.dofCount, "target_vel"),
-                   try shared(model.dofCount, "joint_torque"),
-                   producer.target.positions, producer.target.rotations]
-        mask = try shared(worlds, "reset_mask")
-        resetQ = initial.q
-        resetQd = initial.qd
-        write(initial.q, to: Int(STEEL_BUFFER_JOINT_Q))
-        write(initial.qd, to: Int(STEEL_BUFFER_JOINT_QD))
-        write(initial.targetPos, to: Int(STEEL_BUFFER_TARGET_POS))
-        write(initial.targetVel, to: Int(STEEL_BUFFER_TARGET_VEL))
-        publishResetPoses(initial.q)
-    }
-
-    /// Shape of a buffer, world-major: [worlds, n], or [worlds, links, 4] for body poses.
-    func shape(_ id: Int) -> [Int] {
-        if Self.poseIDs.contains(id) { return [worlds, linksPerWorld, 4] }
-        return [worlds, id == Int(STEEL_BUFFER_JOINT_Q) ? coordsPerWorld : dofsPerWorld]
-    }
-
-    /// Element count of a buffer (all buffers are float32).
-    func elementCount(_ id: Int) -> Int { shape(id).reduce(1, *) }
-
-    /// Writes the body poses of the reset state `q` into the pose buffers and keeps a copy for
-    /// masked resets. Forward kinematics on the CPU: `FPGSResidentSolver.readDeviceState` would
-    /// publish them on the GPU, but after a failed step it re-reports that step's stale
-    /// diagnostics, so it cannot serve set_state's recovery.
-    private func publishResetPoses(_ q: [Float]) {
-        var state = FPGSState(model: model)
-        state.q = q
-        let poses = kinematics.worldPoses(state)
-        resetPoses = (poses.map { SIMD4($0.position, 0) }, poses.map { $0.rotation.vector })
-        for (id, values) in [(Int(STEEL_BUFFER_BODY_POSITION), resetPoses.positions),
-                             (Int(STEEL_BUFFER_BODY_ROTATION), resetPoses.rotations)] {
-            values.withUnsafeBytes { bytes in
-                guard let base = bytes.baseAddress, bytes.count > 0 else { return }
-                buffers[id].contents().copyMemory(from: base, byteCount: bytes.count)
+        if let scale = try values(desc.link_mass_scale, bodies, "link_mass_scale", { $0 > 0 }) {
+            for body in 0..<bodies {
+                model.bodyMass[body] *= scale[body]
+                model.bodyInertia[body] *= scale[body]
+            }
+        }
+        if let friction = try values(desc.link_friction, bodies, "link_friction", { $0 >= 0 }) {
+            model.bodyFriction = friction
+        }
+        if let scale = try values(desc.drive_gain_scale, dofs, "drive_gain_scale", { $0 >= 0 }) {
+            for dof in 0..<dofs {
+                model.targetKe[dof] *= scale[dof]
+                model.targetKd[dof] *= scale[dof]
             }
         }
     }
 
-    private func write(_ values: [Float], to id: Int) {
-        values.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress, bytes.count > 0 else { return }
-            buffers[id].contents().copyMemory(from: base, byteCount: bytes.count)
+    /// The MTLBuffer, byte offset, shape and direction of a buffer id.
+    func view(_ id: Int) throws -> (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool) {
+        let state = resident.state
+        let dofBlock = worlds * dofsPerWorld * 4
+        switch id {
+        case STEEL_BUFFER_JOINT_Q: return (state.coordinates, 0, [worlds, coordsPerWorld], false)
+        case STEEL_BUFFER_JOINT_QD: return (state.velocities, 0, [worlds, dofsPerWorld], false)
+        case STEEL_BUFFER_TARGET_POS: return (state.controls, 0, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_TARGET_VEL: return (state.controls, dofBlock, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_JOINT_TORQUE: return (state.controls, 2 * dofBlock, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_BODY_POSITION: return (state.bodyPositions, 0, [worlds, linksPerWorld, 4], false)
+        case STEEL_BUFFER_BODY_ROTATION: return (state.bodyRotations, 0, [worlds, linksPerWorld, 4], false)
+        default: throw SteelCError.invalid("unknown buffer id \(id)")
         }
     }
 
@@ -326,7 +324,7 @@ final class SteelSimulation {
         guard buffer.device.registryID == device.registryID else {
             throw SteelCError.invalid("bound MTLBuffer belongs to a different Metal device")
         }
-        let expected = elementCount(id) * 4
+        let expected = worlds * dofsPerWorld * 4
         guard length == expected else {
             throw SteelCError.invalid("bound input has \(length) bytes, expected \(expected)")
         }
@@ -341,83 +339,73 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(_ substeps: Int) throws {
+    func step(_ substeps: Int, wait: Bool = true) throws {
         let bound = bindings
         bindings = [:]
-        if let failure {
-            throw SteelCError(Int32(STEEL_ERROR_SIM_FAILED), "simulation failed earlier (\(failure)); call set_state to recover")
-        }
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
-        let pending = resetPending
-        let dofs = model.dofCount, coords = model.coordCount
-        let inputs = Self.inputIDs.map { buffers[$0] }
-        let (q, qd) = (buffers[Int(STEEL_BUFFER_JOINT_Q)], buffers[Int(STEEL_BUFFER_JOINT_QD)])
-        var encodedAll = false
-        do {
-            try resident.run(steps: substeps, dt: dt, resetMask: pending ? mask : nil, afterStepInterval: substeps,
-                beforeStep: { command, state, index in
-                    guard index == 0 else { return }
-                    guard let blit = command.makeBlitCommandEncoder() else {
-                        throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
-                    }
-                    for (id, source) in bound.sorted(by: { $0.key < $1.key }) {
-                        blit.copy(from: source.buffer, sourceOffset: source.offset, to: self.buffers[id],
-                                  destinationOffset: 0, size: dofs * 4)
-                    }
-                    // Controls are three global DOF blocks: position, velocity, torque.
-                    if dofs > 0 {
-                        for (block, input) in inputs.enumerated() {
-                            blit.copy(from: input, sourceOffset: 0, to: state.controls,
-                                      destinationOffset: block * dofs * 4, size: dofs * 4)
-                        }
-                    }
-                    blit.endEncoding()
-                },
-                afterStep: { command, state, _ in
-                    guard let blit = command.makeBlitCommandEncoder() else {
-                        throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
-                    }
-                    if coords > 0 { blit.copy(from: state.coordinates, sourceOffset: 0, to: q, destinationOffset: 0, size: coords * 4) }
-                    if dofs > 0 { blit.copy(from: state.velocities, sourceOffset: 0, to: qd, destinationOffset: 0, size: dofs * 4) }
-                    blit.endEncoding()
-                    encodedAll = true
-                })
-        } catch {
-            if encodedAll {
-                // The command was submitted: the GPU consumed the reset mask and
-                // advanced state. The resident solver now refuses to run until
-                // upload, so record why.
-                resetPending = false
+        let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
+        let bytes = worlds * dofsPerWorld * 4
+        var submitted = false
+        defer {
+            if submitted {
                 time += Double(substeps) * Double(dt)
                 substepCount += UInt64(substeps)
-                failure = String(describing: error)
             }
-            throw error
         }
-        resetPending = false
-        time += Double(substeps) * Double(dt)
-        substepCount += UInt64(substeps)
+        try resident.run(steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
+            beforeStep: { command, _, index in
+                guard index == 0, !views.isEmpty, bytes > 0 else { return }
+                guard let blit = command.makeBlitCommandEncoder() else {
+                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                }
+                for (target, source) in views {
+                    blit.copy(from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                              destinationOffset: target.offset, size: bytes)
+                }
+                blit.endEncoding()
+            },
+            afterStep: { _, _, _ in submitted = true })
     }
 
-    /// Mark worlds for reset (applied on the GPU at the start of the next
-    /// step) and publish their reset state to the observation buffers now.
-    func reset(_ selected: (Int) -> Bool) {
-        let flags = mask.contents().assumingMemoryBound(to: UInt32.self)
-        let q = buffers[Int(STEEL_BUFFER_JOINT_Q)].contents().assumingMemoryBound(to: Float.self)
-        let qd = buffers[Int(STEEL_BUFFER_JOINT_QD)].contents().assumingMemoryBound(to: Float.self)
-        let positions = buffers[Int(STEEL_BUFFER_BODY_POSITION)].contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let rotations = buffers[Int(STEEL_BUFFER_BODY_ROTATION)].contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let (nq, nd, nb) = (coordsPerWorld, dofsPerWorld, linksPerWorld)
-        for world in 0..<worlds where selected(world) {
-            flags[world] = 1
-            resetPending = true
-            for i in 0..<nq { q[world * nq + i] = resetQ[world * nq + i] }
-            for i in 0..<nd { qd[world * nd + i] = resetQd[world * nd + i] }
-            for i in world * nb..<(world + 1) * nb {
-                positions[i] = resetPoses.positions[i]
-                rotations[i] = resetPoses.rotations[i]
-            }
+    /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.
+    func mask(_ pointer: UnsafePointer<UInt8>?, _ count: UInt64) throws -> [Bool] {
+        guard let pointer else { return Array(repeating: true, count: worlds) }
+        guard count == UInt64(worlds) || count == UInt64(worlds + 1) else {
+            throw SteelCError.invalid("mask has \(count) entries, expected \(worlds) or \(worlds + 1)")
         }
+        return (0..<Int(count)).map { pointer[$0] != 0 }
+    }
+
+    func indices(_ pointer: UnsafePointer<UInt32>?, _ count: UInt64, default all: [Int]? = nil) throws -> [Int] {
+        guard let pointer else {
+            if let all { return all }
+            throw SteelCError.invalid("world index list is null")
+        }
+        return (0..<Int(count)).map { Int(pointer[$0]) }
+    }
+
+    func source(_ source: steel_source) throws -> FPGSResidentSource {
+        if let host = source.host {
+            return .host(Array(UnsafeBufferPointer(start: host, count: Int(source.count))))
+        }
+        guard let raw = source.mtl_buffer,
+              let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
+            throw SteelCError.invalid("steel_source has neither host floats nor an MTLBuffer")
+        }
+        return .device(buffer, offset: Int(source.byte_offset))
+    }
+
+    func writeState(_ slot: steel_state_slot, worlds: UnsafePointer<UInt32>?, count: UInt64,
+                    q: steel_source, qd: steel_source?) throws {
+        let target: FPGSResidentStateSlot
+        switch slot {
+        case steel_state_slot(STEEL_STATE_CURRENT): target = .current
+        case steel_state_slot(STEEL_STATE_RESET): target = .reset
+        default: throw SteelCError.invalid("unknown state slot \(slot)")
+        }
+        let selected = try indices(worlds, count, default: Array(0..<self.worlds))
+        try resident.writeState(target, worlds: selected, coordinates: try source(q),
+                                velocities: try qd.map { try source($0) })
     }
 
     func setState(q: [Float], qd: [Float]) throws {
@@ -426,20 +414,38 @@ final class SteelSimulation {
         var state = FPGSState(model: model)
         state.q = q
         state.qd = qd
-        // Controls are caller-owned inputs copied in by every step; the
-        // uploaded values only seed the solver's per-world reset template.
+        // Controls are caller-owned inputs: upload validates the zero
+        // controls of `state`, then the caller's bytes are put back as they were.
+        let controls = resident.state.controls
+        let saved = Array(UnsafeBufferPointer(start: controls.contents().assumingMemoryBound(to: Float.self),
+                                              count: 3 * model.dofCount))
         state.targetPos = Array(repeating: 0, count: model.dofCount)
         state.targetVel = Array(repeating: 0, count: model.dofCount)
-        try resident.upload(state)
-        resetQ = q
-        resetQd = qd
-        write(q, to: Int(STEEL_BUFFER_JOINT_Q))
-        write(qd, to: Int(STEEL_BUFFER_JOINT_QD))
-        memset(mask.contents(), 0, mask.length)
-        resetPending = false
-        failure = nil
+        state.appliedTau = Array(repeating: 0, count: model.dofCount)
+        let result = Result { try resident.upload(state) }
+        saved.withUnsafeBufferPointer { values in
+            guard let base = values.baseAddress else { return }
+            controls.contents().assumingMemoryBound(to: Float.self).update(from: base, count: values.count)
+        }
+        try result.get()
         time = 0
         substepCount = 0
-        publishResetPoses(q)
     }
+
+    func worldStatus() throws -> [UInt8] {
+        try resident.synchronize()
+        var status = [UInt8](repeating: 0, count: worlds)
+        for w in resident.failedWorlds { status[w] |= UInt8(STEEL_WORLD_FAILED) }
+        for failure in resident.lastRunFailures {
+            if failure.rowCapacityExceeded { status[failure.world] |= UInt8(STEEL_WORLD_LAST_CAPACITY) }
+            if failure.nonFinite { status[failure.world] |= UInt8(STEEL_WORLD_LAST_NON_FINITE) }
+        }
+        return status
+    }
+}
+
+/// A snapshot handle: the solver snapshot plus the sim it belongs to.
+final class SteelSnapshot {
+    let snapshot: FPGSResidentSnapshot
+    init(_ snapshot: FPGSResidentSnapshot) { self.snapshot = snapshot }
 }

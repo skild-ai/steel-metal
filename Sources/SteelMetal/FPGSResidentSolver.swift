@@ -1,192 +1,738 @@
+import Foundation
 import Metal
 import SteelCore
 
-/// Buffers valid for GPU encoding inside a resident run. Layout is world-major
-/// q/qd; controls contains three global DOF blocks: position, velocity, torque.
-/// Read state and write controls on the GPU. State resets use the reset mask;
-/// do not mutate/read shared storage on the CPU while a run is being encoded.
+/// The resident solver's own state memory. Every buffer is a shared-storage
+/// MTLBuffer owned by the solver; buffers and their CPU addresses never change
+/// for the solver's lifetime. Layout is world-major and contiguous.
+///
+/// | Buffer | Layout (float32) | Written by |
+/// | --- | --- | --- |
+/// | `coordinates` | `[worlds, coordinatesPerWorld]` (q) | the solver |
+/// | `velocities` | `[worlds, dofsPerWorld]` (qd) | the solver |
+/// | `controls` | three blocks of `[worlds, dofsPerWorld]`: drive position target, drive velocity target, joint force | the caller |
+/// | `bodyTransforms` | `[worlds, bodiesPerWorld, 8]`: position xyz, 0, rotation xyzw (body frame in world) | the solver |
+/// | `bodyPositions`, `bodyRotations` | `[worlds, bodiesPerWorld, 4]`: position xyz, 0; rotation xyzw (renderer layout) | the solver |
+/// | `resetCoordinates`, `resetVelocities` | as q and qd: the per-world reset templates | the solver |
+///
+/// Ownership rules:
+/// - Between calls (no run in progress) the host may read every buffer, and
+///   may write `controls` directly. Runs read `controls` on the GPU and never
+///   write them. Change q, qd and the templates only through
+///   `writeState`/`reset`/`branch`/`restore`/`upload`: they validate, clear
+///   the solver history of the written worlds and refresh the body poses.
+/// - Inside run callbacks, GPU work encoded into the run's command may read
+///   the state and write `controls` (and a reset mask); the host must not
+///   touch the memory until the call returns.
+/// - After every call that returns (and after init), `bodyTransforms`,
+///   `bodyPositions` and `bodyRotations` are the forward kinematics of
+///   `coordinates`. When a run throws, q and qd hold
+///   what the GPU produced (the failed state of a failed run).
 public struct FPGSResidentState {
     public let coordinates, velocities, controls, bodyTransforms: MTLBuffer
-    public let resetCoordinates, resetVelocities, resetControls: MTLBuffer
-    public let coordinatesPerWorld, dofsPerWorld, worldCount: Int
+    public let bodyPositions, bodyRotations: MTLBuffer
+    public let resetCoordinates, resetVelocities: MTLBuffer
+    public let coordinatesPerWorld, dofsPerWorld, bodiesPerWorld, worldCount: Int
 }
 
-/// Owns an exclusive FPGS state/history domain. One submission per rollout,
-/// fresh collision every substep, no legacy host-contact identity transitions.
-/// Like the underlying solvers, this object requires serialized caller access.
+/// Owns an exclusive FPGS state/history domain on the GPU: one submission per
+/// run, fresh collision every substep. Like the underlying solvers, this object
+/// requires serialized caller access.
+///
+/// Contacts come from one of two sources, fixed at construction:
+/// - **Built-in** (the initializers without a producer): the solver's
+///   analytic narrow phase over the model's primitives (the ground plane,
+///   static shapes, and per-body spheres, boxes and capsules), the generator
+///   `FPGSMetalSolver.run(steps:dt:)` uses.
+/// - **External producer** (`producer:bodyTargets:worldOrigins:`): a
+///   `RigidContactMetalProducer` (a collision pipeline) receives body motion
+///   before every substep and emits contacts on the GPU, which are prepared
+///   into device-owned, world-local pair identities. Branching and snapshots
+///   are unavailable with a producer, because the producer's own contact
+///   matching history is outside this solver.
+///
+/// Per-world operations (`reset`, `resetHistory`, `writeState`, `branch`,
+/// `snapshot`/`restore`) each run as one GPU command, leave the other worlds
+/// bitwise untouched and never advance physics.
 public final class FPGSResidentSolver {
     public let model: FPGSModel
     public let options: FPGSOptions
     public let device: MTLDevice
-    public var lastGPUTime: Double { solver.lastGPUTime }
-    let solver: FPGSMetalSolver // Temporary internal visibility for resident qualification.
-    private let producer: RigidContactMetalProducer
-    private let preparation: FPGSDeviceContactPreparation
+    public let failurePolicy: FPGSResidentFailurePolicy
+    /// GPU seconds of the last submitted command.
+    public private(set) var lastGPUTime: Double = 0
+    let solver: FPGSMetalSolver
+    private let producer: RigidContactMetalProducer?
+    private let preparation: FPGSDeviceContactPreparation?
+    /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: FPGSDeviceMotionPublication
-    private let resetQ, resetQd, resetControls: MTLBuffer
+    /// Publishes the body poses; the same object as `publication` when built-in.
+    private let poses: FPGSDeviceMotionPublication
+    private let bodyPositions, bodyRotations: MTLBuffer
+    private let ops: FPGSResidentWorldOps
+    private let resetQ, resetQd: MTLBuffer
+    private let quaternionStarts: MTLBuffer
     private var running = false
+    /// A command-level failure (Metal error, rejected producer contacts):
+    /// the whole domain is unusable until `upload`.
     private var failure: Error?
+    private var failed: [Bool]
+    /// Failures of the last run, in world order (with `autoReset`, the worlds that were reset).
+    public private(set) var lastRunFailures: [FPGSResidentWorldFailure] = []
+    /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
+    /// waited for, oldest first.
+    private var inFlight: [MTLCommandBuffer] = []
+    /// Non-blocking runs whose diagnostics have not been read: they share one
+    /// diagnostics buffer, cleared by the first of them.
+    private var unsyncedRuns = false
+    /// Most non-blocking runs queued on the GPU at once; a further submission
+    /// first waits for the oldest. At least 1.
+    public var maxCommandsInFlight = 2
+    /// True while non-blocking runs are submitted but not synchronized.
+    public var hasPendingWork: Bool { unsyncedRuns }
     /// Sample GPU stage intervals of the first substep of the next run.
     public var profileNextStep = false
     /// Milliseconds per labeled stage of that substep; "other" is the
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
 
-    /// Newton-named configuration (see `FPGSSolverConfiguration`).
+    /// The solver's step counter: substeps since construction or `upload`.
+    public var stepCount: Int { solver.stepCounter }
+
+    /// Built-in contacts, Newton-named configuration.
+    public convenience init(model: FPGSModel, initialState: FPGSState,
+                            options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
+                            configuration: FPGSSolverConfiguration = .newtonDefault,
+                            failurePolicy: FPGSResidentFailurePolicy = .strict, device: MTLDevice? = nil) throws {
+        guard let device = device ?? MTLCreateSystemDefaultDevice() else {
+            throw FPGSMetalRunError.executionFailed(status: 0, message: "no Metal device")
+        }
+        try self.init(model: model, initialState: initialState, producer: nil, bodyTargets: nil,
+                      worldOrigins: nil, options: options, capacity: capacity, device: device,
+                      solveMode: configuration.solveMode,
+                      articulatedContactResponse: configuration.articulatedContactResponse,
+                      failurePolicy: failurePolicy)
+    }
+
+    /// External contact producer, Newton-named configuration.
     public convenience init(model: FPGSModel, initialState: FPGSState,
                             producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
                             options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
-                            configuration: FPGSSolverConfiguration) throws {
+                            configuration: FPGSSolverConfiguration,
+                            failurePolicy: FPGSResidentFailurePolicy = .strict) throws {
         try self.init(model: model, initialState: initialState, producer: producer,
                       bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
-                      capacity: capacity, solveMode: configuration.solveMode,
-                      articulatedContactResponse: configuration.articulatedContactResponse)
+                      capacity: capacity, device: producer.device, solveMode: configuration.solveMode,
+                      articulatedContactResponse: configuration.articulatedContactResponse,
+                      failurePolicy: failurePolicy)
     }
 
-    public init(model: FPGSModel, initialState: FPGSState,
-                producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
-                options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
-                solveMode: FPGSGPUSolveMode = .serial,
-                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) throws {
+    /// External contact producer (historical solve-mode spelling).
+    public convenience init(model: FPGSModel, initialState: FPGSState,
+                            producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
+                            options: FPGSOptions = FPGSOptions(), capacity: FPGSCapacity = FPGSCapacity(),
+                            solveMode: FPGSGPUSolveMode = .serial,
+                            articulatedContactResponse: FPGSArticulatedContactResponse = .immediate,
+                            failurePolicy: FPGSResidentFailurePolicy = .strict) throws {
+        try self.init(model: model, initialState: initialState, producer: producer,
+                      bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+                      capacity: capacity, device: producer.device, solveMode: solveMode,
+                      articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
+    }
+
+    private init(model: FPGSModel, initialState: FPGSState, producer: RigidContactMetalProducer?,
+                 bodyTargets: [Int]?, worldOrigins: [F3]?, options: FPGSOptions, capacity: FPGSCapacity,
+                 device: MTLDevice, solveMode: FPGSGPUSolveMode,
+                 articulatedContactResponse: FPGSArticulatedContactResponse,
+                 failurePolicy: FPGSResidentFailurePolicy) throws {
         guard model.kinematicRotations.isEmpty else {
             throw FPGSInputError.kinematicContactsRequireExternalStream
+        }
+        guard !options.sleepEnabled else {
+            throw FPGSResidentError.unsupported(
+                "sleeping is driven by the host contact stream and is not available in the resident loop")
         }
         try initialState.validateInput(for: model)
         self.model = model
         self.options = options
         self.producer = producer
-        device = producer.device
-        solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity,
-            device: producer.device, solveMode: solveMode, contactStorage: .externalOnly,
+        self.device = device
+        self.failurePolicy = failurePolicy
+        solver = try FPGSMetalSolver(model: model, options: options, capacity: capacity, device: device,
+            solveMode: solveMode, contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
         try solver.validateSolveSchedule()
         try solver.prepareColoredScratch()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
-        let target = try producer.prepareRigidMotionTarget()
-        guard bodyTargets.allSatisfy({ $0 >= -1 && $0 < target.bodyCount }) else {
-            throw FPGSMetalRunError.invalidContactBuffers("body target exceeds producer body count")
-        }
-        publication = try FPGSDeviceMotionPublication(solver: solver, bodyTargets: bodyTargets,
-            worldOrigins: worldOrigins, positions: target.positions, rotations: target.rotations,
-            linear: target.linearVelocities, angular: target.angularVelocities)
-        preparation = try FPGSDeviceContactPreparation(solver: solver)
-        func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
-            guard let buffer = producer.device.makeBuffer(bytes:source.contents(),length:source.length,options:.storageModeShared) else {
-                throw FPGSMetalRunError.scratchAllocationFailed(name:"reset state",bytes:source.length)
+        func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
+            guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
+                throw FPGSMetalRunError.scratchAllocationFailed(name: name, bytes: bytes)
             }
+            memset(buffer.contents(), 0, buffer.length)
+            buffer.label = "FPGS resident \(name)"
             return buffer
         }
-        resetQ = try snapshot(solver.bQ)
-        resetQd = try snapshot(solver.bQd)
-        resetControls = try snapshot(solver.bControls)
-
+        bodyPositions = try zeros(model.bodyCount * 16, "body positions")
+        bodyRotations = try zeros(model.bodyCount * 16, "body rotations")
+        let unused = try zeros(model.bodyCount * 16, "unused velocities")
+        let ownPoses = try FPGSDeviceMotionPublication(solver: solver, bodyTargets: Array(0..<model.bodyCount),
+            worldOrigins: Array(repeating: .zero, count: model.worldCount),
+            positions: bodyPositions, rotations: bodyRotations, linear: unused, angular: unused)
+        poses = ownPoses
+        if let producer {
+            let target = try producer.prepareRigidMotionTarget()
+            let bodyTargets = bodyTargets ?? []
+            guard bodyTargets.allSatisfy({ $0 >= -1 && $0 < target.bodyCount }) else {
+                throw FPGSMetalRunError.invalidContactBuffers("body target exceeds producer body count")
+            }
+            publication = try FPGSDeviceMotionPublication(solver: solver, bodyTargets: bodyTargets,
+                worldOrigins: worldOrigins ?? [], positions: target.positions, rotations: target.rotations,
+                linear: target.linearVelocities, angular: target.angularVelocities)
+            preparation = try FPGSDeviceContactPreparation(solver: solver)
+        } else {
+            publication = ownPoses
+            preparation = nil
+        }
+        resetQ = try zeros(solver.bQ.length, "reset coordinates")
+        resetQd = try zeros(solver.bQd.length, "reset velocities")
+        resetQ.contents().copyMemory(from: solver.bQ.contents(), byteCount: solver.bQ.length)
+        resetQd.contents().copyMemory(from: solver.bQd.contents(), byteCount: solver.bQd.length)
+        ops = try FPGSResidentWorldOps(solver: solver, preparation: preparation, resetQ: resetQ, resetQd: resetQd)
+        let starts = ops.quaternionStarts
+        let quaternions = try zeros(starts.count * 4, "quaternion starts")
+        starts.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { quaternions.contents().copyMemory(from: base, byteCount: bytes.count) }
+        }
+        quaternionStarts = quaternions
+        failed = Array(repeating: false, count: model.worldCount)
+        try clearAllHistory()
     }
 
-    private var deviceState: FPGSResidentState {
-        FPGSResidentState(coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls, bodyTransforms: solver.bBodyQ,
-            resetCoordinates: resetQ, resetVelocities: resetQd, resetControls: resetControls,
-            coordinatesPerWorld: model.coordCount/model.worldCount, dofsPerWorld: model.dofCount/model.worldCount,
-            worldCount: model.worldCount)
+    /// The solver's state buffers (see `FPGSResidentState` for the ownership rules).
+    public var state: FPGSResidentState {
+        FPGSResidentState(coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls,
+            bodyTransforms: solver.bBodyQ, bodyPositions: bodyPositions, bodyRotations: bodyRotations,
+            resetCoordinates: resetQ, resetVelocities: resetQd,
+            coordinatesPerWorld: model.coordCount / model.worldCount,
+            dofsPerWorld: model.dofCount / model.worldCount,
+            bodiesPerWorld: model.bodyCount / model.worldCount, worldCount: model.worldCount)
     }
+
+    /// True when an external contact producer supplies the contacts.
+    public var usesExternalContacts: Bool { producer != nil }
+
+    /// Worlds that failed in an earlier run and have not been restored since.
+    public var failedWorlds: [Int] { failed.indices.filter { failed[$0] } }
+
+    // MARK: - Commands
+
+    /// Refuse reentrant calls and a failed domain; by default also wait for
+    /// pending non-blocking runs, so every other call sees completed state.
+    private func checkUsable(_ what: String, synchronizing: Bool = true) throws {
+        guard !running else { throw FPGSResidentError.reentrant(what) }
+        if let failure { throw failure }
+        if synchronizing { try synchronize() }
+    }
+
+    /// Wait for every non-blocking run, then report their outcome as a
+    /// blocking run would: command failures, then world failures under
+    /// `failurePolicy` (strict throws here). A no-op without pending runs.
+    public func synchronize() throws {
+        guard !running else { throw FPGSResidentError.reentrant("synchronize inside a run") }
+        let pending = inFlight
+        inFlight = []
+        for command in pending { command.waitUntilCompleted() }
+        if let failure { throw failure }
+        do { for command in pending { try finish(command) } } catch { failure = error; throw error }
+        guard unsyncedRuns else { return }
+        unsyncedRuns = false
+        try completeRuns()
+    }
+
+    /// Producer checks and the failure policy for the runs since the
+    /// diagnostics were last cleared.
+    private func completeRuns() throws {
+        if let preparation {
+            let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
+            guard errorBits == 0 else {
+                failure = FPGSMetalRunError.invalidContactBuffers("resident contact preparation failed (bits \(errorBits)); restore state")
+                throw failure!
+            }
+            let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
+            guard invalid == 0 else {
+                failure = FPGSMetalRunError.invalidDeviceContacts(invalid)
+                throw failure!
+            }
+        }
+        try applyFailurePolicy()
+    }
+
+    /// One synchronous command outside a run: reserve the producer, encode,
+    /// commit, wait and check completion.
+    private func submit(_ encode: (MTLCommandBuffer) throws -> Void) throws {
+        guard let command = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
+        try producer?.reserveRigidEncoding(into: command)
+        do { try encode(command) } catch {
+            try producer?.cancelRigidEncoding(command)
+            throw error
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        do { try finish(command) } catch { failure = error; throw error }
+    }
+
+    private func finish(_ command: MTLCommandBuffer) throws {
+        guard command.status == .completed, command.error == nil else {
+            throw FPGSMetalRunError.executionFailed(status: Int(command.status.rawValue),
+                message: command.error?.localizedDescription ?? "command did not complete")
+        }
+        lastGPUTime = max(command.gpuEndTime - command.gpuStartTime, 0)
+    }
+
+    /// Publish motion (to the producer, if any) and the body poses.
+    private func encodePoses(into encoder: MTLComputeCommandEncoder) {
+        publication.encode(into: encoder)
+        if poses !== publication { poses.encode(into: encoder) }
+    }
+
+    private func computeEncoder(_ command: MTLCommandBuffer) throws -> MTLComputeCommandEncoder {
+        guard let encoder = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
+        return encoder
+    }
+
+    private func sharedBuffer<T>(_ values: [T], _ name: String) throws -> MTLBuffer {
+        let bytes = values.count * MemoryLayout<T>.stride
+        guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
+            throw FPGSMetalRunError.scratchAllocationFailed(name: name, bytes: bytes)
+        }
+        values.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { buffer.contents().copyMemory(from: base, byteCount: bytes) }
+        }
+        return buffer
+    }
+
+    private func indexBuffer(_ values: [Int], _ name: String) throws -> MTLBuffer {
+        try sharedBuffer(values.map(UInt32.init), name)
+    }
+
+    /// A UInt32 mask buffer selecting `worlds`.
+    private func maskBuffer(_ worlds: [Int]) throws -> MTLBuffer {
+        var mask = [UInt32](repeating: 0, count: model.worldCount)
+        for w in worlds { mask[w] = 1 }
+        return try sharedBuffer(mask, "world mask")
+    }
+
+    /// Validate a world list: in range, no duplicates.
+    private func checkWorlds(_ worlds: [Int], _ what: String) throws {
+        var seen = Set<Int>()
+        for w in worlds {
+            guard w >= 0 && w < model.worldCount else {
+                throw FPGSResidentError.invalidWorlds("\(what): world \(w) is outside 0..<\(model.worldCount)")
+            }
+            guard seen.insert(w).inserted else {
+                throw FPGSResidentError.invalidWorlds("\(what): world \(w) is listed twice")
+            }
+        }
+    }
+
+    /// A mask with `world_count + 1` entries (Newton: the last selects global
+    /// entities, of which FPGS has none) or `world_count`.
+    private func worlds(fromMask mask: [Bool]) throws -> [Int] {
+        guard mask.count == model.worldCount || mask.count == model.worldCount + 1 else {
+            throw FPGSResidentError.invalidWorlds(
+                "mask has \(mask.count) entries; expected \(model.worldCount) or \(model.worldCount + 1)")
+        }
+        return (0..<model.worldCount).filter { mask[$0] }
+    }
+
+    private func afterWrite(restored worlds: [Int]) {
+        for w in worlds { failed[w] = false }
+        // Every step refreshes the factor at the default interval; a longer
+        // interval refreshes all worlds at the next step (Newton's rule).
+        if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
+    }
+
+    private func clearAllHistory() throws {
+        let mask = try maskBuffer(Array(0..<model.worldCount))
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount, stamp: solver.stepCounter,
+                            consumeMask: false, into: encoder)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
+    }
+
+    // MARK: - Reset and state writes
+
+    /// Put `worlds` back to their reset state: q and qd from the per-world
+    /// templates (`writeState(.reset, ...)`; initially the construction state)
+    /// with their solver history cleared and failure flags dropped. Controls
+    /// are not touched. Does not advance physics; body poses are refreshed.
+    public func reset(worlds: [Int]) throws {
+        try checkUsable("reset")
+        try checkWorlds(worlds, "reset")
+        guard !worlds.isEmpty else { return }
+        let mask = try maskBuffer(worlds)
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                            stamp: solver.stepCounter, consumeMask: false, into: encoder)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
+        afterWrite(restored: worlds)
+    }
+
+    /// `reset(worlds:)` with a Newton-layout mask (`world_count + 1` entries,
+    /// or `world_count`).
+    public func reset(worldMask: [Bool]) throws {
+        try reset(worlds: try worlds(fromMask: worldMask))
+    }
+
+    /// Newton's `SolverSteel.reset(state, world_mask)`: clear the solver
+    /// history of the selected worlds (warm starts, friction anchors, staged
+    /// contacts, colors, row impulses, closure fracture, integrator step
+    /// control) and leave every state alone (Conformance/RESET.md).
+    public func resetHistory(worldMask: [Bool]) throws {
+        try checkUsable("history reset")
+        let worlds = try worlds(fromMask: worldMask)
+        guard !worlds.isEmpty else { return }
+        let mask = try maskBuffer(worlds)
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount,
+                            stamp: solver.stepCounter, consumeMask: false, into: encoder)
+            encoder.endEncoding()
+        }
+        if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
+    }
+
+    /// Write q (and qd; nil means zero) of `worlds` from compact rows: row i
+    /// is world `worlds[i]`, with `coordinatesPerWorld` (`dofsPerWorld`)
+    /// floats per row. Rows are validated on the GPU first (finite, unit
+    /// quaternions); a rejected write changes nothing.
+    ///
+    /// `.current` also clears the written worlds' solver history and failure
+    /// flags and refreshes their body poses: Newton's write of joint_q and
+    /// joint_qd, eval_fk and reset(world_mask) in one call. `.reset` replaces
+    /// their reset templates only.
+    public func writeState(_ slot: FPGSResidentStateSlot = .current, worlds: [Int],
+                           coordinates: FPGSResidentSource, velocities: FPGSResidentSource?) throws {
+        try checkUsable("state write")
+        try checkWorlds(worlds, "state write")
+        guard !worlds.isEmpty else { return }
+        let rows = worlds.count
+        let nq = model.coordCount / model.worldCount, nd = model.dofCount / model.worldCount
+        func resolve(_ source: FPGSResidentSource, _ width: Int, _ name: String) throws -> (buffer: MTLBuffer, offset: Int) {
+            switch source {
+            case .host(let values):
+                guard values.count == rows * width else {
+                    throw FPGSResidentError.invalidState("\(name) has \(values.count) values; expected \(rows) x \(width)")
+                }
+                return (try sharedBuffer(values, name), 0)
+            case .device(let buffer, let offset):
+                guard buffer.device.registryID == device.registryID else {
+                    throw FPGSResidentError.invalidState("\(name) buffer belongs to another Metal device")
+                }
+                guard offset >= 0, offset % 4 == 0, offset + rows * width * 4 <= buffer.length else {
+                    throw FPGSResidentError.invalidState("\(name) range [\(offset), \(offset + rows * width * 4)) "
+                        + "is unaligned or exceeds the buffer (\(buffer.length) bytes)")
+                }
+                return (buffer, offset)
+            }
+        }
+        let q = try resolve(coordinates, nq, "q")
+        let qd: (buffer: MTLBuffer, offset: Int)
+        if let velocities {
+            qd = try resolve(velocities, nd, "qd")
+        } else {
+            qd = (try sharedBuffer([Float](repeating: 0, count: rows * nd), "zero qd"), 0)
+        }
+        // Validate on the GPU: device sources are never read by the host.
+        let error = try sharedBuffer([UInt32(0), UInt32.max], "state write error")
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeValidate(rows: rows, coords: nq, dofs: nd, q: q, qd: qd,
+                               quaternions: quaternionStarts, error: error, into: encoder)
+            encoder.endEncoding()
+        }
+        let flags = error.contents().assumingMemoryBound(to: UInt32.self)
+        if flags[0] != 0 {
+            let row = Int(flags[1])
+            let reason = flags[0] & 1 != 0 ? "a non-finite q or qd" : "a non-unit quaternion (squared-norm tolerance 1e-3)"
+            throw FPGSResidentError.invalidState("row \(row) (world \(worlds[row])) has \(reason)")
+        }
+        let targets = slot == .current ? ops.state
+            : ops.templates.map { FPGSResidentSegment(name: $0.name, buffer: $0.source!, base: 0,
+                                                       stride: $0.stride, width: $0.width) }
+        let sources = targets.map { $0.name == "q" ? q : qd }
+        var table: [FPGSResidentSegmentGPU] = []
+        for (segment, source) in zip(targets, sources) {
+            // Device sources may start at an offset; bases are in words.
+            let base = UInt32(source.offset / 4), width = UInt32(segment.width)
+            table.append(FPGSResidentSegmentGPU(target: segment.buffer.gpuAddress, source: source.buffer.gpuAddress,
+                targetBase: UInt32(segment.base), targetStride: UInt32(segment.stride),
+                sourceBase: base, sourceStride: width, width: width,
+                kind: FPGSResidentSegment.Kind.raw.rawValue, record: 0, field: 0, aux: 0, pad: 0))
+        }
+        let rowIndex = try indexBuffer(Array(0..<rows), "row index")
+        let worldIndex = try indexBuffer(worlds, "world index")
+        let mask = try maskBuffer(worlds)
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeCopy(table, buffers: targets.map(\.buffer) + [q.buffer, qd.buffer], rows: rows,
+                           sourceWorlds: rowIndex, targetWorlds: worldIndex, delta: 0, into: encoder)
+            if slot == .current {
+                ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount,
+                                stamp: solver.stepCounter, consumeMask: false, into: encoder)
+                encodePoses(into: encoder)
+            }
+            encoder.endEncoding()
+        }
+        if slot == .current { afterWrite(restored: worlds) }
+    }
+
+    // MARK: - Branching and snapshots
+
+    private func carriedSegments(_ what: String) throws -> [FPGSResidentSegment] {
+        guard let carried = ops.carried else {
+            throw FPGSResidentError.unsupported("\(what) is not available with an external contact producer: "
+                + "its contact-matching history is outside the solver")
+        }
+        return ops.state + carried
+    }
+
+    /// Copy the complete state of `source` (q, qd and all solver history) to
+    /// every world in `targets` on the GPU: under the same controls, each
+    /// target then steps bitwise as `source` does. A target equal to `source`
+    /// is left as is. Controls and reset templates are not copied; a failed
+    /// source makes its targets failed.
+    public func branch(from source: Int, to targets: [Int]) throws {
+        try checkUsable("branch")
+        let segments = try carriedSegments("branching")
+        try checkWorlds([source], "branch source")
+        try checkWorlds(targets, "branch targets")
+        let targets = targets.filter { $0 != source }
+        guard !targets.isEmpty else { return }
+        let sources = try indexBuffer(Array(repeating: source, count: targets.count), "branch source")
+        let destinations = try indexBuffer(targets, "branch targets")
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeCopy(ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
+                           sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
+        for w in targets { failed[w] = failed[source] }
+    }
+
+    /// Capture the complete state of `worlds` (all worlds when nil) into
+    /// private GPU memory.
+    public func snapshot(worlds: [Int]? = nil) throws -> FPGSResidentSnapshot {
+        try checkUsable("snapshot")
+        let segments = try carriedSegments("a snapshot")
+        let worlds = worlds ?? Array(0..<model.worldCount)
+        try checkWorlds(worlds, "snapshot")
+        guard !worlds.isEmpty else { throw FPGSResidentError.invalidWorlds("a snapshot needs at least one world") }
+        let buffers = try segments.map { segment -> MTLBuffer in
+            let bytes = worlds.count * segment.width * 4
+            guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModePrivate) else {
+                throw FPGSMetalRunError.scratchAllocationFailed(name: "snapshot \(segment.name)", bytes: bytes)
+            }
+            buffer.label = "FPGS snapshot \(segment.name)"
+            return buffer
+        }
+        let sources = try indexBuffer(worlds, "snapshot worlds")
+        let rows = try indexBuffer(Array(0..<worlds.count), "snapshot rows")
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeCopy(ops.toCompact(segments, buffers), buffers: segments.map(\.buffer) + buffers,
+                           rows: worlds.count, sourceWorlds: sources, targetWorlds: rows, delta: 0, into: encoder)
+            encoder.endEncoding()
+        }
+        return FPGSResidentSnapshot(worlds: worlds, step: solver.stepCounter, owner: ObjectIdentifier(self),
+                                    buffers: buffers, failed: worlds.map { failed[$0] })
+    }
+
+    /// Write a snapshot back: row i into `worlds[i]` (default: the worlds it
+    /// was taken from). A one-world snapshot may be restored into any number
+    /// of worlds. History stamps are shifted by the steps taken since the
+    /// capture, so a restored world replays bitwise what followed the
+    /// snapshot. With `massMatrixInterval > 1` that holds only when the shift
+    /// is a multiple of the interval; otherwise every world refreshes its mass
+    /// factor at the next step.
+    public func restore(_ snapshot: FPGSResidentSnapshot, worlds: [Int]? = nil) throws {
+        try checkUsable("restore")
+        guard snapshot.owner == ObjectIdentifier(self) else { throw FPGSResidentError.foreignSnapshot }
+        let segments = try carriedSegments("restore")
+        let targets = worlds ?? snapshot.worlds
+        try checkWorlds(targets, "restore")
+        guard targets.count == snapshot.worlds.count || snapshot.worlds.count == 1 else {
+            throw FPGSResidentError.invalidWorlds(
+                "restore into \(targets.count) worlds from a snapshot of \(snapshot.worlds.count)")
+        }
+        guard !targets.isEmpty else { return }
+        let rows = targets.indices.map { snapshot.worlds.count == 1 ? 0 : $0 }
+        let delta = solver.stepCounter - snapshot.step
+        let sources = try indexBuffer(rows, "snapshot rows")
+        let destinations = try indexBuffer(targets, "restore worlds")
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            ops.encodeCopy(ops.fromCompact(segments, snapshot.buffers),
+                           buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
+                           sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
+        for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
+        let interval = max(options.massMatrixInterval, 1)
+        if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
+    }
+
+    // MARK: - Runs
 
     /// Encode a GPU observation of the current state, with fresh body poses and
     /// no physics advance. The callback is read-only and must not retain the
     /// state buffers, submit the command or reenter this owner. Output buffers
     /// belong to the caller. Completion synchronizes once at this boundary.
     public func readDeviceState(_ encode: (MTLCommandBuffer, FPGSResidentState) throws -> Void) throws {
-        guard !running else { throw FPGSMetalRunError.invalidContactBuffers("recursive resident read") }
-        if let failure { throw failure }
+        try checkUsable("recursive resident read")
         running = true
         defer { running = false }
+        let state = self.state
         guard let command = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
-        try producer.reserveRigidEncoding(into: command)
+        try producer?.reserveRigidEncoding(into: command)
         do {
-            guard let poses = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-            publication.encode(into: poses)
+            let poses = try computeEncoder(command)
+            encodePoses(into: poses)
             poses.endEncoding()
-            try encode(command, deviceState)
+            try encode(command, state)
         } catch {
-            try producer.cancelRigidEncoding(command)
+            try producer?.cancelRigidEncoding(command)
             throw error
         }
         command.commit()
         command.waitUntilCompleted()
-        do { try solver.finishResidentCommand(command) }
-        catch { failure = error; throw error }
+        do { try finish(command) } catch { failure = error; throw error }
     }
 
+    /// Advance every world by `steps` substeps of `dt` in one GPU submission.
+    ///
     /// Encoding callbacks may enqueue controls and observations/rewards on this
-    /// command. They must not submit it, wait on it, or call back into this owner.
-    /// State views must not escape the callbacks. beforeStep follows consumption
-    /// of any pending reset mask; a mask written there applies next substep.
-    /// afterStep sees fresh poses every afterStepInterval steps. afterReset runs
-    /// after consuming masks written by afterStep and refreshing reset poses.
-    /// A failed submitted batch is unusable until upload restores complete state.
+    /// command. They must not submit it, wait on it, or call back into this
+    /// owner, and state views must not escape them. A nonzero entry of
+    /// `resetMask` (UInt32 per world) resets that world to its template q/qd
+    /// and clears its history; consumed entries are zeroed on the GPU.
+    /// beforeStep follows consumption of any pending reset mask; a mask
+    /// written there applies next substep. afterStep sees fresh poses every
+    /// afterStepInterval steps. afterReset runs after consuming masks written
+    /// by afterStep and refreshing reset poses. Body poses are fresh when the
+    /// call returns.
+    ///
+    /// World failures follow `failurePolicy`. A command-level failure (Metal
+    /// error, rejected producer contacts) makes the solver unusable until
+    /// `upload`.
+    ///
+    /// With `waitUntilCompleted: false` the run is committed and the call
+    /// returns at once (pipelined submission). Until `synchronize()` (which
+    /// every other call performs first) the state buffers belong to the GPU:
+    /// the host must not read or write q, qd, poses or controls, since queued
+    /// runs read controls when they execute. Inputs that change per run must
+    /// be encoded into the run (a `beforeStep` blit from a caller buffer).
+    /// World failures are reported by the synchronization. At most
+    /// `maxCommandsInFlight` runs are queued; with an external producer each
+    /// run waits for the previous one.
     public func run(steps: Int, dt: Float, resetMask: MTLBuffer? = nil, afterStepInterval: Int = 1,
+        waitUntilCompleted: Bool = true,
         beforeStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterReset: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil) throws {
-        guard !running else { throw FPGSMetalRunError.invalidContactBuffers("recursive resident run") }
-        if let failure { throw failure }
+        let blocking = waitUntilCompleted || profileNextStep
+        try checkUsable("recursive resident run", synchronizing: blocking)
         try fpgsValidateTimeStep(dt)
         guard afterStepInterval > 0 else { throw FPGSMetalRunError.invalidContactBuffers("observation interval must be positive") }
         guard afterReset == nil || (resetMask != nil && afterStep != nil) else {
             throw FPGSMetalRunError.invalidContactBuffers("afterReset requires a reset mask and afterStep callback")
         }
         guard steps >= 0 else { throw FPGSInputError.stepCount(steps) }
+        if failurePolicy == .strict, failed.contains(true) { throw FPGSResidentError.failedWorlds(failedWorlds) }
         guard steps > 0 else { return }
         if let mask = resetMask {
             guard mask.device.registryID == device.registryID, mask.length >= model.worldCount*4 else {
                 throw FPGSMetalRunError.invalidContactBuffers("reset mask device or capacity mismatch")
             }
         }
+        if !blocking {
+            // Bounded depth; a producer accepts one unfinished command only.
+            let depth = producer == nil ? max(maxCommandsInFlight, 1) : 1
+            while inFlight.count >= depth {
+                let oldest = inFlight.removeFirst()
+                oldest.waitUntilCompleted()
+                do { try finish(oldest) } catch { failure = error; throw error }
+            }
+        }
         running = true
         defer { running = false }
         guard let command = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
-        try producer.reserveRigidEncoding(into: command)
+        try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldTime = solver.simulationTime
-        let state = deviceState
+        let state = self.state
         let sampler = profileNextStep ? try FPGSStageSampler(device: device) : nil
         profileNextStep = false
         var calibration = FPGSStageSampler.Calibration()
         sampler?.begin(&calibration)
         func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
             if let sampler, step == 0 { return try sampler.makeStageEncoder(command, label) }
-            guard let encoder = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-            return encoder
+            return try computeEncoder(command)
+        }
+        func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+            ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                            stamp: solver.stepCounter, consumeMask: true, into: encoder)
         }
         do {
             guard let clear = command.makeBlitCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-            for buffer in [solver.bRunDiagnostics, solver.bInvalidExternalContact, preparation.errors] {
-                clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0)
+            var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
+            if let preparation { diagnostics.append(preparation.errors) }
+            // Pipelined runs accumulate into the diagnostics the first of them cleared.
+            if !unsyncedRuns {
+                for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
             }
             clear.endEncoding()
+            var published = false
             for step in 0..<steps {
                 if let resetMask {
-                    guard let motion = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-                    preparation.encodeReset(mask:resetMask,initialQ:resetQ,initialQd:resetQd,
-                        initialControls:resetControls,into:motion)
-                    motion.endEncoding()
+                    let resets = try computeEncoder(command)
+                    encodeMaskReset(resetMask, into: resets)
+                    resets.endEncoding()
                 }
                 try beforeStep?(command, state, step)
-                let poses = try stageEncoder("FPGS publication", step)
-                publication.encode(into: poses)
-                poses.endEncoding()
-                let contacts = try producer.encodeRigidContacts(into: command)
-                var encoder = try stageEncoder("FPGS preparation", step)
+                var contacts: RigidContactMetalBatch?
+                if let producer {
+                    let poses = try stageEncoder("FPGS publication", step)
+                    publication.encode(into: poses)
+                    poses.endEncoding()
+                    contacts = try producer.encodeRigidContacts(into: command)
+                }
+                var encoder = try stageEncoder(contacts == nil ? "FPGS dynamics" : "FPGS preparation", step)
                 do {
-                    try preparation.encode(contacts, into: encoder)
-                    if sampler != nil, step == 0 {
-                        encoder.endEncoding()
-                        encoder = try stageEncoder("FPGS dynamics", step)
+                    if let contacts, let preparation {
+                        try preparation.encode(contacts, into: encoder)
+                        if sampler != nil, step == 0 {
+                            encoder.endEncoding()
+                            encoder = try stageEncoder("FPGS dynamics", step)
+                        }
                     }
                     let last = try solver.encodeStep(encoder,
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
-                        externalPairCount: solver.externalPairCapacity, externalRecords: contacts.storage.records,
-                        externalMaterials: contacts.storage.materials, externalPairCounts: contacts.storage.pairContactCounts,
-                        devicePairCount: preparation.totalPairs, devicePairDispatch: preparation.solveDispatch)
+                        externalPairCount: contacts == nil ? nil : solver.externalPairCapacity,
+                        externalRecords: contacts?.storage.records,
+                        externalMaterials: contacts?.storage.materials,
+                        externalPairCounts: contacts?.storage.pairContactCounts,
+                        devicePairCount: contacts == nil ? nil : preparation?.totalPairs,
+                        devicePairDispatch: contacts == nil ? nil : preparation?.solveDispatch)
                     last.endEncoding()
                 } catch {
                     // Without a stage callback encodeStep retains this encoder.
@@ -197,68 +743,113 @@ public final class FPGSResidentSolver {
                 solver.massFactorTimeStep = dt
                 solver.stepCounter += 1
                 solver.simulationTime += Double(dt)
+                published = false
                 if (step+1) % afterStepInterval == 0, afterStep != nil {
-                    guard let poses = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-                    publication.encode(into: poses)
+                    let poses = try computeEncoder(command)
+                    encodePoses(into: poses)
                     poses.endEncoding()
+                    published = true
                     try afterStep?(command, state, step)
                     if let afterReset, let resetMask {
-                        guard let resets = command.makeComputeCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
-                        preparation.encodeReset(mask:resetMask,initialQ:resetQ,initialQd:resetQd,
-                            initialControls:resetControls,into:resets)
-                        publication.encode(into:resets)
+                        let resets = try computeEncoder(command)
+                        encodeMaskReset(resetMask, into: resets)
+                        encodePoses(into: resets)
                         resets.endEncoding()
-                        try afterReset(command,state,step)
+                        try afterReset(command, state, step)
                     }
                 }
             }
+            if !published {
+                let poses = try computeEncoder(command)
+                encodePoses(into: poses)
+                poses.endEncoding()
+            }
         } catch {
-            try producer.cancelRigidEncoding(command)
+            try producer?.cancelRigidEncoding(command)
             solver.stepCounter = oldCounter
             solver.simulationTime = oldTime
             solver.massFactorTimeStep = oldFactorTimeStep
             throw error // unsubmitted command is discarded; state/history unchanged
         }
         command.commit()
+        if !blocking {
+            inFlight.append(command)
+            unsyncedRuns = true
+            return
+        }
         command.waitUntilCompleted()
         sampler?.end(&calibration)
         do {
-            try solver.finishResidentCommand(command)
+            try finish(command)
             if let sampler {
                 var stages: [String: Double] = [:]
                 var sum = 0.0
-                for (label, seconds) in try sampler.resolve(total: solver.lastGPUTime, calibration: calibration) {
+                for (label, seconds) in try sampler.resolve(total: lastGPUTime, calibration: calibration) {
                     stages[label, default: 0] += seconds * 1000; sum += seconds
                 }
-                stages["other"] = max(solver.lastGPUTime - sum, 0) * 1000
+                stages["other"] = max(lastGPUTime - sum, 0) * 1000
                 lastStageTimings = stages
-            }
-            let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
-            guard errorBits == 0 else {
-                throw FPGSMetalRunError.invalidContactBuffers("resident contact preparation failed (bits \(errorBits)); restore state")
             }
         } catch {
             failure = error
             throw error
         }
+        running = false  // the autoReset policy issues its own command
+        try completeRuns()
+    }
+
+    /// Read the per-world diagnostics of the completed run and apply the policy.
+    private func applyFailurePolicy() throws {
+        let status = solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        lastRunFailures = (0..<model.worldCount).compactMap { w in
+            let demanded = Int(status[w * 4]), emitted = Int(status[w * 4 + 1])
+            let nonFinite = status[w * 4 + 2] != 0
+            guard demanded > emitted || nonFinite else { return nil }
+            return FPGSResidentWorldFailure(world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite)
+        }
+        guard !lastRunFailures.isEmpty else { return }
+        let worlds = lastRunFailures.map(\.world)
+        switch failurePolicy {
+        case .strict:
+            for w in worlds { failed[w] = true }
+            if lastRunFailures.contains(where: \.rowCapacityExceeded) {
+                throw FPGSMetalRunError.rowCapacityExceeded((0..<model.worldCount).map { w in
+                    FPGSRowCapacityUsage(capacity: solver.capacity.maxRowsPerWorld,
+                        demanded: Int(status[w * 4]), emitted: Int(status[w * 4 + 1]))
+                })
+            }
+            throw FPGSMetalRunError.nonFiniteState(worlds: worlds)
+        case .isolate:
+            for w in worlds { failed[w] = true }
+        case .autoReset:
+            try reset(worlds: worlds)
+        }
     }
 
     public func download(into state: inout FPGSState) throws {
-        guard !running else { throw FPGSMetalRunError.invalidContactBuffers("host read during resident run") }
-        if let failure { throw failure }
+        try checkUsable("host read during resident run")
         try state.validateInput(for: model)
         solver.download(into: &state)
     }
 
-    /// Recovery/reinitialization boundary. Clears all warm/contact history; it
-    /// never imports a host adapter's identity table into the resident domain.
+    /// Recovery and reinitialization boundary: replaces q, qd and controls of
+    /// every world, makes q/qd every world's reset template, and clears all
+    /// history, failures and the step counter. Never imports a host adapter's
+    /// identity table into the resident domain.
     public func upload(_ state: FPGSState) throws {
-        guard !running else { throw FPGSMetalRunError.invalidContactBuffers("host upload during resident run") }
+        guard !running else { throw FPGSResidentError.reentrant("host upload during resident run") }
+        // Recovery: wait for queued runs and drop their outcome.
+        for command in inFlight { command.waitUntilCompleted() }
+        inFlight = []
+        unsyncedRuns = false
         try solver.uploadChecked(state, resetSolverHistory: true)
-        preparation.resetHistory()
-        for (source,target) in [(solver.bQ,resetQ),(solver.bQd,resetQd),(solver.bControls,resetControls)] {
-            target.contents().copyMemory(from:source.contents(),byteCount:source.length)
+        preparation?.resetHistory()
+        for (source, target) in [(solver.bQ, resetQ), (solver.bQd, resetQd)] {
+            target.contents().copyMemory(from: source.contents(), byteCount: source.length)
         }
         failure = nil
+        failed = Array(repeating: false, count: model.worldCount)
+        lastRunFailures = []
+        try clearAllHistory()
     }
 }
