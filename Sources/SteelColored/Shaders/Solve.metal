@@ -502,8 +502,6 @@ struct Solve {
     bool velocity_pass;
 
     Bodies bodies() const { return Bodies{scene_f}; }
-    void sync() const { threadgroup_barrier(mem_flags::mem_threadgroup); }
-    void sync_device() const { threadgroup_barrier(mem_flags::mem_device); }
 
     // A body's twist at the start of the step, kept for the rows that need it.
     Twist start_twist(int body) const {
@@ -897,9 +895,9 @@ struct Solve {
             const uint a = base + worker / 32u;
             bool touched = false;
             if (a < NA) { touched = solve_dense_rows(a, mode, worker % 32u, iteration, phase); }
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (worker % 32u == 0u && a < NA && touched) { update_link_twists(a); }
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
@@ -1059,7 +1057,7 @@ struct Solve {
                 agreement += dot(rows[o + 6u].xyz - rows[o + MO].xyz - e, e);
             }
             reduction[worker] = agreement;
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (worker == 0u) {
                 float total = 0;
                 for (uint i = 0; i < solve_threads; i++) { total += reduction[i]; }
@@ -1067,14 +1065,14 @@ struct Solve {
                 momentum = float2(k, k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f);
             }
         } else if (worker == 0u) { momentum = float2(0); }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const float beta = momentum.y;
         for (uint color = 0; color < NCOL && color < colors; color++) {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
                 const uint row = row_in_order(slot);
                 extrapolate_row(unit_of_row(row), row, beta, iteration == 0u);
             }
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (worker == 0u) {
             for (uint slot = color_start[NCOL]; slot < color_start[NCOL + 1u]; slot++) {
@@ -1082,9 +1080,9 @@ struct Solve {
                 extrapolate_row(unit_of_row(row), row, beta, iteration == 0u);
             }
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker < NA) { propagate_contact_impulses(worker); solve_joint_rows(worker, true, false); }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // One sweep in Steel's interleaved order: joint rows, dense rows, the contact colors one after
@@ -1092,12 +1090,12 @@ struct Solve {
     void sweep(uint worker, uint mode, uint color_count, uint iteration, uint phase) {
         const uint colors = phase == phase_joints ? 0u : color_count;
         if (worker < NA && phase != phase_contacts) { solve_joint_rows(worker, false, true); }
-        if (PATCH == 1u && mode == solve_rows) { sync(); sum_unit_loads(worker, shared_pair.x); sync_device(); }
-        sync();
+        if (PATCH == 1u && mode == solve_rows) { threadgroup_barrier(mem_flags::mem_threadgroup); sum_unit_loads(worker, shared_pair.x); threadgroup_barrier(mem_flags::mem_device); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         dense_phase(worker, solve_rows, iteration, phase);
         for (uint color = 0; color < NCOL && color < colors; color++) {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) { solve_slot(slot, mode, iteration); }
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         // Rows past the palette run serially on one thread, each next record loading while the
         // current row solves.
@@ -1112,14 +1110,14 @@ struct Solve {
                 left = next_left; right = next_right;
             }
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker < NA) {
             propagate_contact_impulses(worker);
             if (phase != phase_contacts) { solve_joint_rows(worker, true, false); }
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         limit_free_body_velocities(worker);
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Free-body velocity limits: a per-axis box on the linear and angular velocity, pushed back
@@ -1247,9 +1245,9 @@ struct Solve {
             rows[MAXC * ROWS + 2u * slot] = float4(float(row), float(unit), float(int(key & 0xffffu) - 1), float(int(key >> 16) - 1));
             rows[MAXC * ROWS + 2u * slot + 1u] = float4(float(first), float(first + atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed)), 0, 0);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker < NA) { update_link_twists(worker); }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // The velocity pass: positions integrate with the velocities reached by the position sweeps;
@@ -1286,7 +1284,7 @@ struct Solve {
             const float phi = art[o + 22u];
             art[o + 4u] = (phi > 0 && phi + params.dt * closing > 1e-6f) ? phi / params.dt : 0.0f;
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Store the impulses for the next substep's warm start. Rows sharing a key keep the largest
@@ -1311,7 +1309,7 @@ struct Solve {
                 h = (h + 1u) % WH;
             }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = worker; i < contact_rows + dense; i += solve_threads) {
             const uint key = warm_key(i, contact_rows);
             if (key == 0xffffffffu) { continue; }
@@ -1334,7 +1332,7 @@ struct Solve {
         if (PATCH == 1u) {
             // The friction anchors need the start poses afterwards.
             for (uint i = worker; i < NB * 2u; i += solve_threads) { poses[P_PREV + i] = poses[P_BODY + i]; }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint b = worker; b < NB; b += solve_threads) {
             if (table.kind(int(b)) != body_free) { continue; }
@@ -1357,7 +1355,7 @@ struct Solve {
             const uint d = links.link_dof(link);
             art[A_QD + d + 3u] *= k; art[A_QD + d + 4u] *= k; art[A_QD + d + 5u] *= k;
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker < NA) {
             const uint4 info = links.articulation(worker);
             for (uint k = 0; k < info.y; k++) {
@@ -1482,7 +1480,7 @@ struct Solve {
         store_warm_start(worker, contact_rows);
         integrate(worker);
         if (PATCH == 1u) {
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             advance_anchors(worker, contact_rows);
         }
         if (worker == 0u) { record_statistics(); }
