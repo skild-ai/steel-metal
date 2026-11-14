@@ -270,6 +270,8 @@ public final class FPGSMetalSolver {
         var groundRolling: Float = 0
         var freeRigidTorsional: Float = -1
         var freeRigidRolling: Float = -1
+        var contactSharedAnchor: UInt32 = 0
+        var contactFrictionSharedAnchor: UInt32 = 0
     }
 
     struct XFormGPU { var p: SIMD4<Float>; var q: SIMD4<Float> }
@@ -1113,6 +1115,8 @@ public final class FPGSMetalSolver {
         p.groundRolling = model.groundAngularFriction.y
         p.freeRigidTorsional = options.freeRigidTorsionalFriction ?? -1
         p.freeRigidRolling = options.freeRigidRollingFriction ?? -1
+        p.contactSharedAnchor = options.contactSharedAnchor ? 1 : 0
+        p.contactFrictionSharedAnchor = options.contactFrictionSharedAnchor ? 1 : 0
         p.contactRegularization = options.sanitizedContactRegularization
         p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin

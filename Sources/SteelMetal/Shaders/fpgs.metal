@@ -173,6 +173,8 @@ struct Params {
     // free_rigid_*_friction overrides (negative: none).
     float groundTorsional, groundRolling;
     float freeRigidTorsional, freeRigidRolling;
+    // Newton contact_shared_anchor / contact_friction_shared_anchor.
+    uint contactSharedAnchor, contactFrictionSharedAnchor;
 };
 
 // Transforms stored as float8: [px py pz pad qx qy qz qw]
@@ -2644,7 +2646,12 @@ kernel void fpgs_friction_patch_fill(
             int warmSlot = packedSlot & 0xff;
             int normalRow = count;
             uint gi = w * MAX_ROWS + count;
-            fpgs_contact_row(P, w, count, bodies, witness, nBA, bodyJoint, jointArticulation,
+            // Newton's shared anchors (k contact_row_points): the witness midpoint.
+            float3 midpoint = 0.5f * (witness[0] + witness[1]);
+            float3 normalPoints[2] = { P.contactSharedAnchor ? midpoint : witness[0],
+                                       P.contactSharedAnchor ? midpoint : witness[1] };
+            bool sharedFriction = P.contactSharedAnchor != 0 || P.contactFrictionSharedAnchor != 0;
+            fpgs_contact_row(P, w, count, bodies, normalPoints, nBA, bodyJoint, jointArticulation,
                 jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
                 bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
                 rowParent, bodyRowJ);
@@ -2674,7 +2681,8 @@ kernel void fpgs_friction_patch_fill(
             t0 = normalize(cross(refv, nBA));
             t1 = cross(nBA, t0);
             float3 dirs[2] = { t0, t1 };
-            float3 points[2] = { withPatches ? location : witness[0], withPatches ? location : witness[1] };
+            float3 points[2] = { withPatches ? location : sharedFriction ? midpoint : witness[0],
+                                 withPatches ? location : sharedFriction ? midpoint : witness[1] };
             float mu = sc.material.x * share;
             for (int k = 0; k < 2; k++) {
                 gi = w * MAX_ROWS + count;

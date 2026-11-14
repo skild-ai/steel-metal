@@ -1307,7 +1307,13 @@ extension FPGSCPUSolver {
                     let phi = simd_dot(n, contact.pointA - contact.pointB)
                     let slot = rows[w].count
                     normalMask |= 1 << Int32(slot - regionStart)
-                    contactRow(contact, direction: n, pointA: contact.pointA, pointB: contact.pointB) { r, i in
+                    // Newton's shared anchors (k contact_row_points): the witness midpoint.
+                    let midpoint = 0.5 * (contact.pointA + contact.pointB)
+                    let normalPoints = options.contactSharedAnchor
+                        ? (midpoint, midpoint) : (contact.pointA, contact.pointB)
+                    let pointFriction = options.contactSharedAnchor || options.contactFrictionSharedAnchor
+                        ? (midpoint, midpoint) : (contact.pointA, contact.pointB)
+                    contactRow(contact, direction: n, pointA: normalPoints.0, pointB: normalPoints.1) { r, i in
                         r.type[i] = .contact
                         r.phi[i] = phi
                         r.restitution[i] = contact.restitution
@@ -1321,8 +1327,8 @@ extension FPGSCPUSolver {
                     let (t0, t1) = tangentBasis(n)
                     for direction in [t0, t1] {
                         contactRow(contact, direction: direction,
-                                   pointA: anchor?.location ?? contact.pointA,
-                                   pointB: anchor?.location ?? contact.pointB) { r, i in
+                                   pointA: anchor?.location ?? pointFriction.0,
+                                   pointB: anchor?.location ?? pointFriction.1) { r, i in
                             r.type[i] = .friction
                             r.parent[i] = slot
                             let mu = contact.friction * (anchor?.share ?? 1)

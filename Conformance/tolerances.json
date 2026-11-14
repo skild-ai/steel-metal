@@ -112,6 +112,34 @@
     "joint_qd": 1e-05
    }
   },
+  "box_slide_shared": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 1e-05,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0005,
+    "joint_q": 1e-05,
+    "joint_qd": 0.0005
+   },
+   "reproduce": {
+    "body_pos": 1e-05,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0005,
+    "joint_q": 1e-05,
+    "joint_qd": 0.0005
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
   "box_spin": {
    "horizon": 240,
    "chaotic_after_horizon": false,

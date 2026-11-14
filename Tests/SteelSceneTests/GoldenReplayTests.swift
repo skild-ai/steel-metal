@@ -53,6 +53,8 @@ final class GoldenReplayTests: XCTestCase {
     func testBoxSlideMetal() throws { try run("box_slide", .metal) }
     func testBoxSlidePointCPU() throws { try run("box_slide_point", .cpu) }
     func testBoxSlidePointMetal() throws { try run("box_slide_point", .metal) }
+    func testBoxSlideSharedCPU() throws { try run("box_slide_shared", .cpu) }
+    func testBoxSlideSharedMetal() throws { try run("box_slide_shared", .metal) }
     func testBoxSpinCPU() throws { try run("box_spin", .cpu) }
     func testBoxSpinMetal() throws { try run("box_spin", .metal) }
     func testInclineCombineCPU() throws { try run("incline_combine", .cpu) }

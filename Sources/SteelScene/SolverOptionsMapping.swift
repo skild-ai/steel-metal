@@ -184,6 +184,8 @@ extension SceneCompiler {
             if let x = value.doubleValue, x.isFinite, x >= 0 { apply(&o, Float(x)) }
             else { try reject(key, "\(key) must be finite and non-negative [m], or null") }
         }
+        o.contactSharedAnchor = bool("contact_shared_anchor") ?? false
+        o.contactFrictionSharedAnchor = bool("contact_friction_shared_anchor") ?? false
         let frictionScale = number("contact_friction_scale") ?? 1
         if !(frictionScale.isFinite && frictionScale >= 0) {
             try reject("contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)")
@@ -208,6 +210,7 @@ extension SceneCompiler {
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
+            "contact_shared_anchor", "contact_friction_shared_anchor",
             "enable_joint_friction",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

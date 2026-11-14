@@ -622,6 +622,12 @@ public struct FPGSOptions: Sendable {
     /// Newton `free_rigid_torsional_friction` / `free_rigid_rolling_friction`
     /// [m]: replace every shape's coefficient on free-body contacts; nil keeps
     /// the shape data.
+    /// Newton `contact_shared_anchor`: every contact row acts at the midpoint
+    /// of the two witness points (patch friction rows keep their anchors).
+    public var contactSharedAnchor = false
+    /// Newton `contact_friction_shared_anchor`: point friction rows act at the
+    /// witness midpoint.
+    public var contactFrictionSharedAnchor = false
     public var freeRigidTorsionalFriction: Float? = nil
     public var freeRigidRollingFriction: Float? = nil
 

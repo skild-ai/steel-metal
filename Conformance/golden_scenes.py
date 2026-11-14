@@ -420,6 +420,14 @@ SCENES = {
             options={"friction_anchor_beta": 0.0},
         ),
         Spec(
+            "box_slide_shared",
+            "box_slide with point friction and contact_shared_anchor=True: every contact row acts at the "
+            "midpoint of its witness points.",
+            box_slide,
+            init=box_slide_init,
+            options={"friction_anchor_beta": 0.0, "contact_shared_anchor": True},
+        ),
+        Spec(
             "box_spin",
             "The 0.3 x 0.2 x 0.1 m box spinning at 4 rad/s about the vertical on the ground, mu 0.5: the "
             "two patch anchors' friction couple stops it.",
