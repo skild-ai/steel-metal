@@ -39,10 +39,13 @@ public struct ColoredStatistics: Equatable, Sendable {
     /// peak over a capacity means the step lost some; `ColoredSolver` stops the process when it sees one.
     public var peakDetectedContacts = 0, peakPairs = 0, peakBodyPairs = 0, peakColors = 0, peakDenseRows = 0
 
-    /// Each peak that is bounded by a capacity, with that capacity.
-    public func peaks(against capacity: ColoredScenePacker.Capacities) -> [(name: String, peak: Int, capacity: Int)] {
-        [("broad-phase pairs", peakPairs, capacity.pairs), ("detected contacts", peakDetectedContacts, capacity.contacts),
-         ("contact body pairs", peakBodyPairs, capacity.units), ("rows inside articulations", peakDenseRows, ColoredScenePacker.Capacity.denseRows)]
+    /// Each peak that is bounded by a capacity, with that capacity and the key of the scene's
+    /// `solver` block that sets it.
+    public func peaks(against capacity: ColoredScenePacker.Capacities) -> [(name: String, peak: Int, capacity: Int, sceneKey: String)] {
+        let keys = ColoredScenePacker.Capacities.sceneKeys
+        return [("broad-phase pairs", peakPairs, capacity.pairs, keys.pairs), ("detected contacts", peakDetectedContacts, capacity.contacts, keys.contacts),
+                ("contact body pairs", peakBodyPairs, capacity.units, keys.units),
+                ("rows inside articulations", peakDenseRows, capacity.articulationRows, keys.articulationRows)]
     }
 }
 
@@ -247,8 +250,8 @@ public final class ColoredSolver {
     /// gone on without the excess pairs, contacts or rows, and simulated something else than the scene.
     /// Every `step()` checks the frames before it; call this after the last one.
     public func requireCapacity() {
-        for (name, peak, capacity) in statistics.peaks(against: scene.capacity) where peak > capacity {
-            fatalError("steel colored, scene \(scene.name): \(peak) \(name) in a frame, capacity \(capacity) (ColoredScenePacker.Capacities)")
+        for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) where peak > capacity {
+            fatalError("steel colored, scene \(scene.name): \(peak) \(name) in a frame, capacity \(capacity). Set solver.\(key) in the scene's scene.json")
         }
     }
 

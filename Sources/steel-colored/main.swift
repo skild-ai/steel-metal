@@ -86,8 +86,8 @@ for folder in folders {
                      scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes, finite ? "" : "NOT FINITE"))
         solver.requireCapacity()
         if profiled > 0 {
-            for (name, peak, capacity) in statistics.peaks(against: scene.capacity) {
-                print(String(format: "    %7d of %7d  %@", peak, capacity, name))
+            for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) {
+                print(String(format: "    %7d of %7d  %@ (solver.%@)", peak, capacity, name, key))
             }
             var seconds: [ColoredStage: Double] = [:]
             for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }

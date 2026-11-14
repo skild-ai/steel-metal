@@ -85,15 +85,24 @@ block's spectrum, which prepare stores with the row.
 
 ## Limits
 
-- **Bodies.** Up to 65534. Per-body scratch (twists in the solve, color masks in the coloring) is
-  in threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory
-  past that. The refresh, prepare and solve stages each run in one threadgroup, so their time grows
-  with the scene: 480 dominoes take about 3 ms a frame and 1920 about 9 ms on an M5.
-- **Capacities.** Sized from the scene (`ColoredScenePacker.Capacities`): every pair of shapes for
-  the broad phase (exact up to 4 million pairs, 512 per shape past that), 32 detected contacts per
-  shape, 16 contact body pairs per body, 512 rows inside articulations. Nothing is dropped: a frame
-  that needs more than a capacity stops the process with the count and the capacity.
-  `steel-colored --profile N` prints each peak next to its capacity.
+- **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
+  threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
+  that. A 12000-body scene runs and repeats. The broad phase tests every pair of shapes and the
+  refresh, prepare and solve stages each run in one threadgroup, so time grows faster than the
+  scene: 480 dominoes take about 3 ms a frame, 1920 about 9 ms, 12000 about 54 ms on an M5.
+- **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
+
+  | Key | Holds | When not set |
+  |---|---|---|
+  | `max_pairs` | broad-phase pairs | every pair of shapes (exact) up to 4 million, then 512 per shape |
+  | `max_contacts` | detected contacts | 32 per shape, at least 8192 |
+  | `max_body_pairs` | body pairs in contact | 16 per body, at least 2048 |
+  | `max_articulation_rows` | contact and limit rows inside articulations | 512 |
+
+  Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
+  the capacity and the key to set. `steel-colored --profile N` prints each peak next to its capacity.
+- **Fixed limits.** 32 substeps per frame, 256 articulations, about 7800 joint dofs (the solve keeps
+  joint rates in threadgroup memory). The packer refuses a scene past one and says which.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
   on the serial backends; asking for `--backend colored` there is an error that says so.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,

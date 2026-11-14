@@ -7,7 +7,6 @@ import Foundation
 public enum ColoredScenePacker {
     /// Limits that do not depend on the scene.
     public enum Capacity {
-        public static let denseRows = 512
         /// Words of the per-body color mask; the palette is 32 colors per word.
         public static let colorWords = 2
         /// Batches after the exact colors, for the rows of bodies that carry more than the palette.
@@ -20,37 +19,50 @@ public enum ColoredScenePacker {
         public static let bodies = 65534
     }
 
-    /// Capacities of a scene's working buffers, sized from the scene so that a frame cannot need
-    /// more: `ColoredSolver` stops the process if one ever does.
+    /// Capacities of a scene's working buffers. A frame that needs more than one holds stops the
+    /// process (`ColoredSolver.requireCapacity`), so they are sized from the scene with room to
+    /// spare, and each can be set in the scene's `solver` block under the key in `sceneKeys`:
     ///
-    /// - Broad-phase pairs: every pair of shapes, so the bound is exact, up to 4 million; past that
-    ///   512 per shape.
-    /// - Detected contacts: 32 per shape. The scenes measured peak at 7 (480 dominoes).
-    /// - Contact body pairs: 16 per body. The scenes measured peak at 4 (a pile of 200 blocks).
+    /// - `max_pairs`, broad-phase pairs: every pair of shapes, so the bound is exact, up to
+    ///   4 million; past that 512 per shape.
+    /// - `max_contacts`, detected contacts: 32 per shape. The scenes measured peak at 7.
+    /// - `max_body_pairs`, body pairs in contact: 16 per body. The scenes measured peak at 4.
+    /// - `max_articulation_rows`, contact and limit rows inside articulations: 512.
     public struct Capacities: Equatable, Sendable {
-        public var pairs, contacts, units, unitHash, warmStartHash, anchorHash: Int
+        public var pairs, contacts, units, articulationRows: Int
+        public var unitHash: Int { 2 * units }
+        public var warmStartHash: Int { 2 * contacts }
+        public var anchorHash: Int { 2 * units }
 
-        public init(bodies: Int, shapes: Int) {
+        public static let sceneKeys = (pairs: "max_pairs", contacts: "max_contacts", units: "max_body_pairs", articulationRows: "max_articulation_rows")
+
+        /// The capacities for a scene of this size, with whatever its `solver` block sets.
+        init(bodies: Int, shapes: Int, solver options: SceneValue) throws {
             func powerOfTwo(atLeast count: Int, from floor: Int) -> Int {
                 var size = floor
                 while size < count { size *= 2 }
                 return size
             }
-            let everyPair = shapes * (shapes - 1) / 2
-            pairs = max(everyPair <= 4 << 20 ? everyPair : powerOfTwo(atLeast: 512 * shapes, from: 16384), 1)
-            contacts = powerOfTwo(atLeast: 32 * shapes, from: 8192)
-            units = powerOfTwo(atLeast: 16 * bodies, from: 2048)
-            unitHash = 2 * units
-            warmStartHash = 2 * contacts
-            anchorHash = 2 * units
+            func setting(_ key: String, or automatic: Int) throws -> Int {
+                guard let value = options[key].number else { return automatic }
+                guard value >= 1, value <= Double(1 << 26), value == value.rounded() else {
+                    throw ColoredSceneError.unsupported("solver.\(key) = \(value): a capacity is a whole number from 1 to \(1 << 26)")
+                }
+                return Int(value)
+            }
+            let everyPair = max(shapes * (shapes - 1) / 2, 1)
+            pairs = try setting(Self.sceneKeys.pairs, or: everyPair <= 4 << 20 ? everyPair : powerOfTwo(atLeast: 512 * shapes, from: 16384))
+            // The contact sort works in blocks of 1024, and the hash tables are twice a capacity.
+            contacts = powerOfTwo(atLeast: try setting(Self.sceneKeys.contacts, or: 32 * shapes), from: 8192)
+            units = powerOfTwo(atLeast: try setting(Self.sceneKeys.units, or: 16 * bodies), from: 2048)
+            articulationRows = try setting(Self.sceneKeys.articulationRows, or: 512)
         }
 
         /// The fixed capacities of the reference packer, which the packing is checked against.
-        static let reference = Capacities(pairs: 16384, contacts: 8192, units: 2048)
+        static let reference = Capacities(pairs: 16384, contacts: 8192, units: 2048, articulationRows: 512)
 
-        private init(pairs: Int, contacts: Int, units: Int) {
-            (self.pairs, self.contacts, self.units) = (pairs, contacts, units)
-            (unitHash, warmStartHash, anchorHash) = (2 * units, 2 * contacts, 2 * units)
+        private init(pairs: Int, contacts: Int, units: Int, articulationRows: Int) {
+            (self.pairs, self.contacts, self.units, self.articulationRows) = (pairs, contacts, units, articulationRows)
         }
     }
 
@@ -518,7 +530,7 @@ public enum ColoredScenePacker {
         let rowSize = momentumOffset + (momentum ? 2 : 0)
 
         let poseOffsets = [("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2), ("P_PREV", bodyCount * 2 + shapeCount * 4)]
-        let capacity = capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount)
+        let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount, solver: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
@@ -527,7 +539,7 @@ public enum ColoredScenePacker {
                               ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts), ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
                               ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts), ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
                               ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount), ("S_UFF", bodyCount + articulationCount),
-                              ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash), ("S_UWOFF", capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + Capacity.denseRows),
+                              ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash), ("S_UWOFF", capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + capacity.articulationRows),
                               // Batches (see Prepare.metal, "Colors and batches"): the rows each body carries,
                               // the bodies shared in some batch, the rows each body has per batch, and the
                               // shared bodies' accumulators.
@@ -543,7 +555,7 @@ public enum ColoredScenePacker {
                                ("A_LIM", 2 * dofCount), ("A_DRV", dofCount), ("A_JFL", dofCount), ("A_JF", dofCount), ("A_BF", bodyCount * 8), ("A_SLP", (bodyCount + articulationCount) * 4),
                                ("A_FRIC", dofCount), ("A_HINV", dofCount), ("A_LINK", max(linkCount, 1) * linkBlock), ("A_SNAP", bodyCount * 8 + dofCount), ("A_VLG", dofCount + bodyCount * 6),
                                ("A_AVL", articulationCount), ("A_LG", dofCount), ("A_RL", dofCount), ("A_RLN", articulationCount), ("A_ULOAD", anchorBeta > 0 ? maxUnits : 0),
-                               ("A_DENSE", Capacity.denseRows * denseRowSize)] {
+                               ("A_DENSE", capacity.articulationRows * denseRowSize)] {
             _ = reserve(name, max(floats, 1), in: &articulationOffsets)
         }
         let articulationFloats = cursor
@@ -560,7 +572,7 @@ public enum ColoredScenePacker {
             "NA": Double(articulationCount), "NAP": Double(max(articulationCount, 1)), "NL": Double(linkCount), "ND": Double(dofCount), "NDP": Double(max(dofCount, 1)),
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind, "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
-            "MAXDENSE": Double(Capacity.denseRows), "DHDR": Double(denseHeader), "DPS": Double(denseRowSize),
+            "MAXDENSE": Double(capacity.articulationRows), "DHDR": Double(denseHeader), "DPS": Double(denseRowSize),
             "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "UH": Double(capacity.unitHash), "WH": Double(capacity.warmStartHash),
             "ROWS": Double(rowSize), "PO": Double(patchOffset), "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
             "PATCH": anchorBeta > 0 ? 1 : 0, "F_ANCHOR_BETA": anchorBeta, "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
