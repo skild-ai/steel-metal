@@ -58,8 +58,14 @@ All scenes: Z up, gravity (0, 0, -9.81) m/s^2, `dt = 1/240` s (the browser's 60 
 | `floating_base_propagation` | Same with `articulated_contact_response="propagation"`, `solve_mode="colored"` | 3 / 1 | 4 | 141 KiB |
 | `multi_world` | 4 worlds of {free box dropped on the shared ground plane, 2-link chain}, all at the same place, different initial state per world | 12 / 4 | 16 | 518 KiB |
 | `reset_worlds` | 4 worlds of {box resting on the slab, 2-link chain}; after step 120, worlds 1 and 3 get their initial state back and `SolverSteel.reset(state, world_mask)` | 12 / 4 | 16 | 521 KiB |
+| `box_slide` | 0.3 x 0.2 x 0.1 m box thrown along the ground at (1.5, 0.6) m/s spinning 0.8 rad/s, mu 0.5: slides to rest | 1 / 1 | 4 | 106 KiB |
+| `box_slide_point` | `box_slide` with point friction (`friction_anchor_beta=0`) | 1 / 1 | 4 | 106 KiB |
+| `box_slide_shared` | `box_slide_point` with `contact_shared_anchor=True` | 1 / 1 | 4 | 106 KiB |
+| `box_spin` | the same box spinning at 4 rad/s about the vertical on the ground: stopped by the patch anchors' couple | 1 / 1 | 4 | 106 KiB |
+| `incline_combine` | 10 cm box (mu 0.2) on the 20 deg slab (mu 0.8), `friction_combine="min"`: slides | 1 / 1 | 4 | 107 KiB |
+| `bounce` | 0.1 m sphere, restitution 0.6 on a ground of restitution 0.6, dropped from 0.3 m moving at 0.5 m/s | 1 / 1 | 1 | 55 KiB |
 
-Total 1.8 MB. The contact arrays are most of each folder.
+Total 2.5 MB. The contact arrays are most of each folder.
 
 ### Solver options
 
@@ -246,6 +252,12 @@ the same rule applied to the 1-step window. The metrics are those of `check_gold
 | floating_base_propagation | 120 | 5e-5 | 2e-4 | 5e-3 | 2e-2 | 2e-4 | 2e-2 |
 | multi_world | 240 | 1e-4 | 5e-4 | 5e-3 | 5e-2 | 2e-4 | 5e-2 |
 | reset_worlds | 240 | 2e-5 | 1e-4 | 5e-3 | 1e-2 | 1e-4 | 1e-2 |
+| box_slide | 240 | 5e-6 | 5e-6 | 2e-4 | 2e-4 | 5e-6 | 2e-4 |
+| box_slide_point | 240 | 1e-5 | 5e-6 | 2e-4 | 5e-4 | 1e-5 | 5e-4 |
+| box_slide_shared | 240 | 1e-5 | 5e-6 | 2e-4 | 5e-4 | 1e-5 | 5e-4 |
+| box_spin | 240 | 1e-6 | 5e-6 | 1e-4 | 1e-3 | 2e-6 | 1e-3 |
+| incline_combine | 240 | 1e-4 | 5e-5 | 2e-2 | 5e-3 | 1e-4 | 2e-2 |
+| bounce | 240 | 5e-6 | 5e-5 | 1e-3 | 5e-4 | 2e-5 | 1e-3 |
 
 `one_step` is 1e-6 to 5e-6 for positions and 1e-5 to 5e-5 for velocities in every scene
 (`tolerances.json`).
@@ -295,10 +307,10 @@ therefore pins down the propagation response in serial order, not the colored or
 
 ### Supported on CPU but not in these goldens
 
-Contact warm start (needs `contact_matching` in the pipeline), restitution (every coefficient is 0
-here), `drive_mode="rows"`, joint velocity limits, passive springs and joint damping, BALL /
+Contact warm start (needs `contact_matching` in the pipeline), `restitution_combine` other than
+"average", `drive_mode="rows"`, joint velocity limits, passive springs and joint damping, BALL /
 PRISMATIC / D6 / DISTANCE joints, mimic joints and loop closures, bilateral pre-elimination,
 kinematic bodies, sleeping, contact regularization, velocity iterations, adhesion, shared anchors,
-point friction (`friction_anchor_beta=0`), `update_mass_matrix_interval > 1`, a time-varying control,
+`update_mass_matrix_interval > 1`, a time-varying control,
 spheres, cylinders and meshes, and global (world -1) articulations. Add a scene to `golden_scenes.py`
 to cover one.

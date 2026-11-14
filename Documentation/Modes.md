@@ -58,7 +58,7 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | `propagation_color_order="contact"` (greedy coloring in contact order, uncolored contacts last) | units grouped by dependency level, which reproduces the serial sweep exactly | equivalent, different batch order (see "Colored") |
 | `propagation_color_order="longest_first"`, `"rotating"` | no option | missing |
 | `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `FPGSCapacity.maxRowsPerWorld` (default 64); overflow throws `FPGSMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
-| Sleeping, contact torsion, compliance, non-`fixed_normal` friction modes with propagation (`ss:2927-2961`) | steel-metal has none of these Newton features in either response (sleeping exists for free bodies only and is orthogonal) | n/a |
+| Sleeping, contact torsion, compliance, non-`fixed_normal` friction modes with propagation (`ss:2927-2961`) | steel-metal has none of these Newton features in either response (sleeping exists for free bodies only and is orthogonal); friction patches, joint friction and free-rigid angular friction work with propagation (Documentation/Friction.md) | n/a |
 | `sweepResidualTolerance` (steel-metal-only early exit) | rejected with propagation at run (`FPGSMetalSolver.validateSolveSchedule`) | steel-metal extension, immediate only |
 
 ## Serial + immediate
@@ -102,9 +102,13 @@ selects Newton's equations for the differences diagnosed by the golden replays
 | `impactModel` | `.analyticTargets` | `.steelBias`: `beta*phi/dt` / `contactSpeculativeScale*phi/dt` (limits `phi/dt`), no impact targets, no forced terminal pass; restitution is Steel's rebound target `-e u_start` (Documentation/Friction.md) | D1 |
 | `jointLimitActivationGap` / `...SpeedScale` | `inf` / `0` (every finite limit, every step) | `0.05` / `2`, gated on `v_hat` (`kernels.py:8418`) | D1 (limits) |
 | `contactWarmStart` | `true` | `false` (Newton `contact_warmstart=False`) | |
+| `frictionModel`, `frictionAnchorBeta` | `.steelMetal` | `.newtonFixedNormal`, `0.2`: Steel's fixed_normal friction with persistent friction patches (Documentation/Friction.md) | D6 |
+| free-root damping and rotation update (with `integrator`) | implicit drag in the solve, exponential map | explicit `w *= max(1 - d dt, 0)` after the pose update, `normalize(r + 0.5 w r dt)` | D5 |
 | gains | `beta 0.1`, regularization `0.01`, speculative `1.5`, velocity-limit fraction `0.9`, patch wrenches on, depenetration cap 1 m/s | `0.2`, `0`, `1`, `0`, point rows, unbounded | |
 
-Golden replay with the preset (both backends): `chain`, `chain_limits_drive`, `incline_stick`,
+Golden replay with the preset (both backends), after ws/friction: every free-running golden passes
+except `floating_base_propagation` (Documentation/Conformance.md). The paragraph below is the state
+after ws/parity: `chain`, `chain_limits_drive`, `incline_stick`,
 `incline_slip` and `reset_worlds` pass (before: only `incline_slip`). Still out of tolerance:
 `box_drop` at its landing step (3.2e-6 m > 2e-6), `floating_base` in flight (5.1e-5 m > 5e-5 at step
 33, D5 suspected), `multi_world` at the box landings, `floating_base_propagation` (body_rot 2.05e-4 >
