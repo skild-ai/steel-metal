@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "SteelCore", targets: ["SteelCore"]),
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
+        .library(name: "SteelColored", targets: ["SteelColored"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
         // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
@@ -27,6 +28,9 @@ let package = Package(
     targets: [
         .target(name: "SteelCore"),
         .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
+        // The single-world latency step, in progress: its own kernels and data layout.
+        .target(name: "SteelColored", resources: [.copy("Shaders")]),
+        .testTarget(name: "SteelColoredTests", dependencies: ["SteelColored"], resources: [.copy("Fixtures")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
