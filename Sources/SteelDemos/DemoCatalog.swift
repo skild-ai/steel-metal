@@ -200,6 +200,9 @@ public enum DemoCatalog {
         DemoCatalogEntry(name: "android",
             summary: "A destructible brick android statue held by weak breakable mortar.",
             tags: ["rigid", "joints", "closures", "fracture"]),
+        DemoCatalogEntry(name: "armsweep",
+            summary: "A three-joint servo arm sweeps keyframed targets through a row of block towers.",
+            tags: ["robot", "articulation", "drives", "controller"]),
     ]
 
     /// Ported scenes that this repository cannot step, with the reason.

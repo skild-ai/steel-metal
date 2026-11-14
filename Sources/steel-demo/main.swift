@@ -29,6 +29,8 @@ run options:
   --submit <n>        frames per Metal command buffer when not recording (default 60)
   --record <dir>      write trajectory.json + trajectory.bin into <dir>
   --record-every <n>  record every n-th frame (default 1)
+  --no-controller     do not run the demo's default controller (the drives hold
+                      the targets authored in the scene)
   --json              print the result as JSON instead of text
 
 Timing covers stepping only: compilation, solver setup, state download and
@@ -173,6 +175,7 @@ case "run":
         case "--record": recordDirectory = URL(fileURLWithPath: value(flag))
         case "--record-every": config.recordEvery = int(flag)
         case "--json": json = true
+        case "--no-controller": config.usesDefaultController = false
         default: fail("unknown option \(flag)\n\n" + usage)
         }
         index += 1

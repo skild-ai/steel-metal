@@ -281,7 +281,8 @@ final class SteelSimulation {
         case STEEL_BUFFER_TARGET_POS: return (state.controls, 0, [worlds, dofsPerWorld], true)
         case STEEL_BUFFER_TARGET_VEL: return (state.controls, dofBlock, [worlds, dofsPerWorld], true)
         case STEEL_BUFFER_JOINT_TORQUE: return (state.controls, 2 * dofBlock, [worlds, dofsPerWorld], true)
-        case STEEL_BUFFER_BODY_POSE: return (state.bodyTransforms, 0, [worlds, linksPerWorld, 8], false)
+        case STEEL_BUFFER_BODY_POSITION: return (state.bodyPositions, 0, [worlds, linksPerWorld, 4], false)
+        case STEEL_BUFFER_BODY_ROTATION: return (state.bodyRotations, 0, [worlds, linksPerWorld, 4], false)
         default: throw SteelCError.invalid("unknown buffer id \(id)")
         }
     }

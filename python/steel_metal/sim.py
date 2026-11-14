@@ -121,8 +121,9 @@ class Sim:
     """`worlds` independent replicas of a Model, stepped together on Metal.
 
     State (outputs, the solver's own memory): ``joint_q`` [worlds,
-    coords_per_world], ``joint_qd`` [worlds, dofs_per_world], ``body_pose``
-    [worlds, links_per_world, 8]. Controls (inputs, caller-owned):
+    coords_per_world], ``joint_qd`` [worlds, dofs_per_world], and each link's
+    pose, ``body_position`` (x, y, z, 0) and ``body_rotation`` (quaternion x,
+    y, z, w), [worlds, links_per_world, 4]. Controls (inputs, caller-owned):
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
 
     Solver configuration (Newton's names, Documentation/Modes.md):
@@ -135,7 +136,7 @@ class Sim:
     (reset them at the end of the step).
     """
 
-    OUTPUTS = ("joint_q", "joint_qd", "body_pose")
+    OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
     INPUTS = native.INPUTS
 
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
@@ -171,6 +172,7 @@ class Sim:
         finally:
             native.lib.steel_model_destroy(model_handle)
         self._handle = handle
+        self.model = model  # what each world contains (the viewer draws its links)
         self.substeps = int(substeps)
         self.solve_mode, self.contact_response, self.preset, self.on_failure = (
             solve_mode, contact_response, preset, on_failure)
@@ -215,20 +217,15 @@ class Sim:
         return self._buffers["joint_qd"]
 
     @property
-    def body_pose(self) -> Buffer:
-        """Link frames in world space [worlds, links_per_world, 8]: position
-        xyz, 0, rotation xyzw (output; the forward kinematics of joint_q)."""
-        return self._buffers["body_pose"]
+    def body_position(self) -> Buffer:
+        """[worlds, links, 4]: each link's body origin in the world frame (w is 0);
+        the forward kinematics of joint_q (output)."""
+        return self._buffers["body_position"]
 
     @property
-    def body_positions(self) -> np.ndarray:
-        """Zero-copy numpy view [worlds, links_per_world, 3] of the link positions."""
-        return self.body_pose.numpy()[..., 0:3]
-
-    @property
-    def body_rotations(self) -> np.ndarray:
-        """Zero-copy numpy view [worlds, links_per_world, 4] of the link quaternions (x, y, z, w)."""
-        return self.body_pose.numpy()[..., 4:8]
+    def body_rotation(self) -> Buffer:
+        """[worlds, links, 4]: each link's orientation as a unit quaternion (x, y, z, w) (output)."""
+        return self._buffers["body_rotation"]
 
     @property
     def target_pos(self) -> Buffer:
@@ -358,7 +355,7 @@ class Sim:
         """Advance every world by `substeps` (default: the Sim's) solver
         substeps of dt with controls held constant, in one GPU submission.
         Keyword inputs are applied first (see ``set_inputs``). Blocks until
-        the GPU is done; then joint_q, joint_qd and body_pose hold the new
+        the GPU is done; then joint_q, joint_qd and the body poses hold the new
         state. A world failure is handled as ``on_failure`` says."""
         keep = self.set_inputs(**inputs)
         n = self.substeps if substeps is None else int(substeps)

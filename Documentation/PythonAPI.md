@@ -73,10 +73,16 @@ that Metal's shader cache makes it fast.
 | `target_pos` | `[worlds, dofs_per_world]` float32 | input: drive position targets |
 | `target_vel` | `[worlds, dofs_per_world]` float32 | input: drive velocity targets |
 | `joint_torque` | `[worlds, dofs_per_world]` float32 | input: joint forces and torques |
+| `body_position` | `[worlds, links_per_world, 4]` float32 | output: each link's body origin in the world frame (x, y, z, unused) |
+| `body_rotation` | `[worlds, links_per_world, 4]` float32 | output: each link's orientation, a unit quaternion (x, y, z, w) |
 | `worlds`, `coords_per_world`, `dofs_per_world`, `links_per_world`, `dt`, `substeps` | int / float | |
 | `time`, `substep_count` | float / int | since creation or the last `set_state` |
 
-All five buffers are `Buffer` objects. A `Buffer` exposes the same memory in three ways:
+All seven buffers are `Buffer` objects. The body poses are forward kinematics of `joint_q`,
+written on the GPU at the end of every step (and for the reset state by `reset`, `set_state` and
+creation); links are in model order. Their `float4` layout is what the renderer reads, which is how
+`steel_metal.viewer` draws a live `Sim` without copying (Documentation/Viewer.md). `sim.model` is
+the `Model` the sim was built from. A `Buffer` exposes the same memory in three ways:
 `numpy()` returns an ndarray view (read-only for outputs), `mlx()` returns an `mlx.core` array,
 and `__dlpack__` serves any DLPack consumer on the Metal device, or on the CPU when
 `dl_device=(1, 0)` is requested.
@@ -155,13 +161,13 @@ uses 1e-6). Bitwise equality is not promised, because inputs are re-applied at e
 
 ## Zero-copy ownership rules
 
-All five buffers are allocated by the sim. They are shared-storage MTLBuffers, so the CPU address
+All seven buffers are allocated by the sim. They are shared-storage MTLBuffers, so the CPU address
 and the Metal buffer are the same memory on Apple silicon, and they never move while the sim
 exists.
 
 1. **Lifetime.** A numpy view, MLX array or DLPack capsule keeps the sim's memory alive, even
    after `sim.close()` or `del sim`. A closed sim refuses new calls.
-2. **Outputs** (`joint_q`, `joint_qd`) are written only during `step`, `reset` and `set_state`,
+2. **Outputs** (`joint_q`, `joint_qd`, `body_position`, `body_rotation`) are written only during `step`, `reset` and `set_state`,
    and are stable between those calls. Views see new values in place: there is nothing to
    re-fetch after a step.
 3. **Inputs** (`target_pos`, `target_vel`, `joint_torque`) are yours. Write them any time you
@@ -303,9 +309,8 @@ class SteelVectorEnv:
 
 ## Deliberately left out
 
-- **Body poses, contact forces, rigid-body (maximal) state.** The solver computes body
-  transforms, but the vertical slice only exposes joint space. Body poses are the next buffer
-  to add, as `[worlds, links, 7]`.
+- **Contact forces, body velocities (maximal state).** Body poses are exposed
+  (`body_position`, `body_rotation`); body velocities and contact forces are not yet.
 - **Observations, rewards and terminations computed in the simulator.** Those belong to the
   experiment, in MLX. The core's GPU callbacks (`beforeStep` / `afterStep` / `afterReset`)
   could fuse them into the step later without changing this API.
@@ -314,9 +319,10 @@ class SteelVectorEnv:
   because a mask computed in MLX already costs one evaluation.
 - **Per-world parameters (domain randomization of masses, gains, gravity).** The model is
   immutable once a sim exists.
-- **Selecting a subset of worlds to step, CPU fallback, rendering, a scene loader, a gym
-  adapter, async stepping.** These are either out of scope (rendering, the adapter) or depend
-  on other workstreams (the scene loader).
+- **Selecting a subset of worlds to step, CPU fallback, a scene loader, a gym adapter, async
+  stepping.** These are either out of scope (the adapter) or depend on other workstreams (the
+  scene loader). Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
+  (Documentation/Viewer.md).
 - **Changing gains or solver options at runtime.** Create a new sim.
 
 ## C ABI
@@ -327,7 +333,7 @@ class SteelVectorEnv:
 steel_model_create / destroy / set_gravity / begin_articulation / add_link(steel_link_desc)
 steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, iterations, ...}, &sim) / destroy
 steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count
-steel_sim_get_buffer(sim, STEEL_BUFFER_*, &buffer)   // data, byte_length, mtl_buffer, byte_offset,
+steel_sim_get_buffer(sim, STEEL_BUFFER_*, &buffer)   // JOINT_Q ... BODY_ROTATION; data, byte_length, mtl_buffer, byte_offset,
                                                      // dtype, ndim, shape[4], strides[4], writable
 steel_sim_bind_device_input(sim, id, mtl_buffer, byte_offset, byte_length)   // one-shot GPU source
 steel_sim_step(sim, substeps)

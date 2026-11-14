@@ -12,6 +12,7 @@ import SteelCore
 /// | `velocities` | `[worlds, dofsPerWorld]` (qd) | the solver |
 /// | `controls` | three blocks of `[worlds, dofsPerWorld]`: drive position target, drive velocity target, joint force | the caller |
 /// | `bodyTransforms` | `[worlds, bodiesPerWorld, 8]`: position xyz, 0, rotation xyzw (body frame in world) | the solver |
+/// | `bodyPositions`, `bodyRotations` | `[worlds, bodiesPerWorld, 4]`: position xyz, 0; rotation xyzw (renderer layout) | the solver |
 /// | `resetCoordinates`, `resetVelocities` | as q and qd: the per-world reset templates | the solver |
 ///
 /// Ownership rules:
@@ -23,11 +24,13 @@ import SteelCore
 /// - Inside run callbacks, GPU work encoded into the run's command may read
 ///   the state and write `controls` (and a reset mask); the host must not
 ///   touch the memory until the call returns.
-/// - After every call that returns (and after init), `bodyTransforms` is the
-///   forward kinematics of `coordinates`. When a run throws, q and qd hold
+/// - After every call that returns (and after init), `bodyTransforms`,
+///   `bodyPositions` and `bodyRotations` are the forward kinematics of
+///   `coordinates`. When a run throws, q and qd hold
 ///   what the GPU produced (the failed state of a failed run).
 public struct FPGSResidentState {
     public let coordinates, velocities, controls, bodyTransforms: MTLBuffer
+    public let bodyPositions, bodyRotations: MTLBuffer
     public let resetCoordinates, resetVelocities: MTLBuffer
     public let coordinatesPerWorld, dofsPerWorld, bodiesPerWorld, worldCount: Int
 }
@@ -61,7 +64,11 @@ public final class FPGSResidentSolver {
     let solver: FPGSMetalSolver
     private let producer: RigidContactMetalProducer?
     private let preparation: FPGSDeviceContactPreparation?
+    /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: FPGSDeviceMotionPublication
+    /// Publishes the body poses; the same object as `publication` when built-in.
+    private let poses: FPGSDeviceMotionPublication
+    private let bodyPositions, bodyRotations: MTLBuffer
     private let ops: FPGSResidentWorldOps
     private let resetQ, resetQd: MTLBuffer
     private let quaternionStarts: MTLBuffer
@@ -154,6 +161,13 @@ public final class FPGSResidentSolver {
             buffer.label = "FPGS resident \(name)"
             return buffer
         }
+        bodyPositions = try zeros(model.bodyCount * 16, "body positions")
+        bodyRotations = try zeros(model.bodyCount * 16, "body rotations")
+        let unused = try zeros(model.bodyCount * 16, "unused velocities")
+        let ownPoses = try FPGSDeviceMotionPublication(solver: solver, bodyTargets: Array(0..<model.bodyCount),
+            worldOrigins: Array(repeating: .zero, count: model.worldCount),
+            positions: bodyPositions, rotations: bodyRotations, linear: unused, angular: unused)
+        poses = ownPoses
         if let producer {
             let target = try producer.prepareRigidMotionTarget()
             let bodyTargets = bodyTargets ?? []
@@ -165,12 +179,7 @@ public final class FPGSResidentSolver {
                 linear: target.linearVelocities, angular: target.angularVelocities)
             preparation = try FPGSDeviceContactPreparation(solver: solver)
         } else {
-            // Pose refresh only: no body is published to a producer.
-            let unused = try zeros(16, "unused motion target")
-            publication = try FPGSDeviceMotionPublication(solver: solver,
-                bodyTargets: Array(repeating: -1, count: model.bodyCount),
-                worldOrigins: Array(repeating: .zero, count: model.worldCount),
-                positions: unused, rotations: unused, linear: unused, angular: unused)
+            publication = ownPoses
             preparation = nil
         }
         resetQ = try zeros(solver.bQ.length, "reset coordinates")
@@ -191,7 +200,8 @@ public final class FPGSResidentSolver {
     /// The solver's state buffers (see `FPGSResidentState` for the ownership rules).
     public var state: FPGSResidentState {
         FPGSResidentState(coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls,
-            bodyTransforms: solver.bBodyQ, resetCoordinates: resetQ, resetVelocities: resetQd,
+            bodyTransforms: solver.bBodyQ, bodyPositions: bodyPositions, bodyRotations: bodyRotations,
+            resetCoordinates: resetQ, resetVelocities: resetQd,
             coordinatesPerWorld: model.coordCount / model.worldCount,
             dofsPerWorld: model.dofCount / model.worldCount,
             bodiesPerWorld: model.bodyCount / model.worldCount, worldCount: model.worldCount)
@@ -230,6 +240,12 @@ public final class FPGSResidentSolver {
                 message: command.error?.localizedDescription ?? "command did not complete")
         }
         lastGPUTime = max(command.gpuEndTime - command.gpuStartTime, 0)
+    }
+
+    /// Publish motion (to the producer, if any) and the body poses.
+    private func encodePoses(into encoder: MTLComputeCommandEncoder) {
+        publication.encode(into: encoder)
+        if poses !== publication { poses.encode(into: encoder) }
     }
 
     private func computeEncoder(_ command: MTLCommandBuffer) throws -> MTLComputeCommandEncoder {
@@ -295,7 +311,7 @@ public final class FPGSResidentSolver {
             let encoder = try computeEncoder(command)
             ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount, stamp: solver.stepCounter,
                             consumeMask: false, into: encoder)
-            publication.encode(into: encoder)
+            encodePoses(into: encoder)
             encoder.endEncoding()
         }
     }
@@ -315,7 +331,7 @@ public final class FPGSResidentSolver {
             let encoder = try computeEncoder(command)
             ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
                             stamp: solver.stepCounter, consumeMask: false, into: encoder)
-            publication.encode(into: encoder)
+            encodePoses(into: encoder)
             encoder.endEncoding()
         }
         afterWrite(restored: worlds)
@@ -423,7 +439,7 @@ public final class FPGSResidentSolver {
             if slot == .current {
                 ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount,
                                 stamp: solver.stepCounter, consumeMask: false, into: encoder)
-                publication.encode(into: encoder)
+                encodePoses(into: encoder)
             }
             encoder.endEncoding()
         }
@@ -458,7 +474,7 @@ public final class FPGSResidentSolver {
             let encoder = try computeEncoder(command)
             ops.encodeCopy(ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
                            sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
-            publication.encode(into: encoder)
+            encodePoses(into: encoder)
             encoder.endEncoding()
         }
         for w in targets { failed[w] = failed[source] }
@@ -519,7 +535,7 @@ public final class FPGSResidentSolver {
             ops.encodeCopy(ops.fromCompact(segments, snapshot.buffers),
                            buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
                            sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
-            publication.encode(into: encoder)
+            encodePoses(into: encoder)
             encoder.endEncoding()
         }
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
@@ -542,7 +558,7 @@ public final class FPGSResidentSolver {
         try producer?.reserveRigidEncoding(into: command)
         do {
             let poses = try computeEncoder(command)
-            publication.encode(into: poses)
+            encodePoses(into: poses)
             poses.endEncoding()
             try encode(command, state)
         } catch {
@@ -659,14 +675,14 @@ public final class FPGSResidentSolver {
                 published = false
                 if (step+1) % afterStepInterval == 0, afterStep != nil {
                     let poses = try computeEncoder(command)
-                    publication.encode(into: poses)
+                    encodePoses(into: poses)
                     poses.endEncoding()
                     published = true
                     try afterStep?(command, state, step)
                     if let afterReset, let resetMask {
                         let resets = try computeEncoder(command)
                         encodeMaskReset(resetMask, into: resets)
-                        publication.encode(into: resets)
+                        encodePoses(into: resets)
                         resets.endEncoding()
                         try afterReset(command, state, step)
                     }
@@ -674,7 +690,7 @@ public final class FPGSResidentSolver {
             }
             if !published {
                 let poses = try computeEncoder(command)
-                publication.encode(into: poses)
+                encodePoses(into: poses)
                 poses.endEncoding()
             }
         } catch {

@@ -21,10 +21,10 @@
  *   shared-storage MTLBuffer memory (no copies). Its CPU address and its
  *   MTLBuffer are stable for the sim's lifetime. Views are world-major and
  *   C-contiguous; byte_offset locates element 0 inside mtl_buffer.
- * - Outputs (JOINT_Q, JOINT_QD, BODY_POSE) are written only by steel_sim_step,
+ * - Outputs (JOINT_Q, JOINT_QD, BODY_POSITION, BODY_ROTATION) are written only by steel_sim_step,
  *   steel_sim_reset, steel_sim_set_state, steel_sim_write_state (current
  *   state), steel_sim_branch and steel_sim_restore, and are stable otherwise.
- *   BODY_POSE is always the forward kinematics of JOINT_Q. Do not write
+ *   The body poses are always the forward kinematics of JOINT_Q. Do not write
  *   outputs directly: the state functions validate, clear history and
  *   refresh poses.
  * - Inputs (TARGET_POS, TARGET_VEL, JOINT_TORQUE) are read by steel_sim_step on
@@ -35,7 +35,7 @@
  *
  * Version 2 (from 1): steel_sim_desc gained contact_response, options_preset
  * and failure_policy; steel_link_desc gained a collision shape, friction and
- * restitution; BODY_POSE was added; steel_sim_reset applies immediately;
+ * restitution; BODY_POSITION and BODY_ROTATION were added; steel_sim_reset applies immediately;
  * the colored solve mode requires the propagation contact response.
  */
 #ifndef STEEL_H
@@ -224,9 +224,14 @@ enum {
     STEEL_BUFFER_TARGET_POS = 2,   /* input  [worlds, dofs_per_world] drive position target */
     STEEL_BUFFER_TARGET_VEL = 3,   /* input  [worlds, dofs_per_world] drive velocity target */
     STEEL_BUFFER_JOINT_TORQUE = 4, /* input  [worlds, dofs_per_world] joint force/torque */
-    STEEL_BUFFER_BODY_POSE = 5,    /* output [worlds, links_per_world, 8]: position xyz, 0,
-                                      rotation xyzw of each link's body frame in world space */
-    STEEL_BUFFER_COUNT = 6
+    /* output [worlds, links_per_world, 4]: each link's body origin in the world
+       frame (x, y, z, 0), from forward kinematics of joint_q. Links are in
+       model order (articulation by articulation, parents first). */
+    STEEL_BUFFER_BODY_POSITION = 5,
+    /* output [worlds, links_per_world, 4]: each link's orientation, a unit
+       quaternion (x, y, z, w). Same layout as the renderer's pose buffers. */
+    STEEL_BUFFER_BODY_ROTATION = 6,
+    STEEL_BUFFER_COUNT = 7
 };
 
 typedef int32_t steel_dtype;

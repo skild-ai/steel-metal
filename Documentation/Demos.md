@@ -28,7 +28,9 @@ showcases it excluded were not ported.
 | `Demos10.swift` | `cargo`, `robotDrop` |
 | `DemosActuatorLoad.swift`, `DemosContactFriction.swift`, `DemosDamping.swift`, `DemosFourBar.swift`, `DemosRestitution.swift`, `DemosSpinFlight.swift` | `actuatorLoad`, `seamSlide`, `loadedSlide`, `stickSlip`, `patchFriction`, `dragPayload`, `fourBar`, `restitution`, `precisionFall`, `gyroFlight`, `spinFlight` |
 
-`Demos.all` lists the 36 ported catalogue names in their original order. `chain`,
+`Demos.all` lists the 36 ported catalogue names in their original order, then the demos added in
+steel-metal: `armsweep` (`DemosArmSweep.swift`), a keyframed servo arm that shows the control
+seam (Documentation/Control.md). `chain`,
 `springRatio`, `swirl`, `gearclock` and `androidCoaster` were never in the catalogue but are
 public builders, kept for tests; `springRatio` uses finite springs, which FPGS does not support.
 
@@ -46,7 +48,8 @@ public builders, kept for tests; `springRatio` uses finite springs, which FPGS d
 
 ## The catalogue
 
-`DemoCatalog.entries` lists the demos this repository can step (35 of the 36), each with a
+`DemoCatalog.entries` lists the demos this repository can step (35 of the 36 ported ones, plus
+`armsweep`), each with a
 name, a one-line summary, tags and `makeScene(scale:params:)`. `DemoCatalog.unavailable`
 names the one it cannot step:
 
@@ -93,6 +96,7 @@ swift run -c release steel-demo run <name> [options]
 | `--submit <n>` | Frames per Metal command buffer when not recording | 60 |
 | `--record <dir>`, `--record-every <n>` | Write a trajectory | off, 1 |
 | `--json` | Machine-readable result | |
+| `--no-controller` | Do not run the demo's default controller | the controller runs |
 
 Solver settings default to the FPGS preset of `avbd-metal`'s demo app: 4 substeps per scene
 frame, 6 position iterations, 1 velocity iteration, 1 impact-completion sweep and point
@@ -100,6 +104,14 @@ contacts (`patchWrenchContacts = false`); everything else is `FPGSOptions()`. Th
 own `settings.iterations` are AVBD settings and are not used by FPGS (the app ignored them
 too). Like the app, the runner grows the row capacity when a step overflows it; it restarts
 the run from the initial state, so the reported run is complete and exact.
+
+Demos meant to be actuated have a default controller (`DemoCatalogEntry.makeDefaultController`,
+see Documentation/Control.md): `actuatorload` holds its authored servo set-points and `armsweep`
+plays keyframes. The runner calls it once per frame, before the frame's substeps; a controlled run
+therefore submits one frame per Metal command buffer.
+
+The runner steps through `DemoSolver`, which wraps the CPU oracle or the Metal solver behind one
+interface (`advance`, `download`, `uploadControls`, `upload`); the viewer uses the same type.
 
 Backends and modes come from `FPGSGPUSolveMode.allCases`, so a new solve mode becomes a new
 `metal-<mode>` backend without changes here. A solver option that is not a solve mode (for

@@ -15,6 +15,8 @@ let package = Package(
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
+        // The control seam: controllers that read state and write drive targets once per control step.
+        .library(name: "SteelControl", targets: ["SteelControl"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -22,7 +24,7 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
-        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal"]),
+        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         // Compiles a loaded scene folder into the FPGS solver model (Documentation/SceneToModel.md).
         .target(name: "SteelScene", dependencies: ["SteelSceneIO", "SteelCore", "SteelMetal"]),
@@ -35,6 +37,9 @@ let package = Package(
         .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
         // Compiler tests and the Newton golden replays (goldens are read in place from Conformance/golden).
         .testTarget(name: "SteelSceneTests", dependencies: ["SteelScene", "SteelSceneIO", "SteelCore", "SteelMetal"]),
+        // Controllers (Documentation/Control.md): set-points, keyframes, baked-target playback, closures.
+        .target(name: "SteelControl", dependencies: ["SteelMetal", "SteelScene", "SteelSceneIO"]),
+        .testTarget(name: "SteelControlTests", dependencies: ["SteelControl", "SteelCore", "SteelMetal", "SteelScene", "SteelSceneIO"]),
     ],
     swiftLanguageVersions: [.v5]
 )
