@@ -154,8 +154,9 @@ struct CPUCollider {
 }
 
 extension PhysicsScene {
-    /// Validate the collision description of this scene: collider owners,
-    /// convex-asset references, and the unsupported torus/hull pair.
+    /// Validate the collision description of this scene: collider owners
+    /// and convex-asset references. The unsupported torus/hull pair depends
+    /// on the export worlds and is checked by `validateTorusHullPairs`.
     func validateCollisionGeometry() throws {
         for (index, collider) in colliders.enumerated() {
             guard bodies.indices.contains(collider.body) else {
@@ -170,6 +171,13 @@ extension PhysicsScene {
                 }
             }
         }
+    }
+
+    /// Reject a hull and a torus that can meet under `policy` (filters,
+    /// groups and export worlds): a torus has no support map. Producers run
+    /// this when the export worlds are configured, or before their first
+    /// detection, so batched worlds that replicate both shapes are accepted.
+    func validateTorusHullPairs(policy: CollisionPairPolicy) throws {
         let hulls = colliders.indices.filter {
             colliders[$0].collisionEnabled
                 && (colliders[$0].convexAssetID != nil || !colliders[$0].convexHullVertices.isEmpty)
@@ -179,7 +187,9 @@ extension PhysicsScene {
                 && colliders[$0].convexAssetID == nil && colliders[$0].convexHullVertices.isEmpty
         }
         for hull in hulls {
-            for torus in tori where canPotentiallyCollide(colliderA: hull, colliderB: torus) {
+            for torus in tori where canPotentiallyCollide(colliderA: hull, colliderB: torus)
+                && policy.pairAllowed(colliderA: hull, colliderB: torus,
+                                      bodyA: colliders[hull].body, bodyB: colliders[torus].body) {
                 throw CollisionSceneError.unsupportedTorusHull(colliderA: hull, colliderB: torus)
             }
         }

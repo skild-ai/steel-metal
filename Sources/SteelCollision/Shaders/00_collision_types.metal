@@ -97,7 +97,7 @@ struct CollisionParams {
     uint numExcludedShapePairs;
     uint worldCount;
     uint worldPairCapacity;    // per-world pair budget; 0 = unlimited
-    uint reserved;
+    uint worldFailureMode;     // 1: over-budget worlds are flagged per world, not in the header
 };
 
 // ----------------------------------------------------------------------------

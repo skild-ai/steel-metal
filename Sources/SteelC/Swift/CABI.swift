@@ -92,6 +92,9 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.dt = simulation.dt
         info.time = simulation.time
         info.substep_count = simulation.substepCount
+        info.shapes_per_world = UInt32(simulation.shapeLinks.count)
+        info.contact_pipeline = simulation.pipeline == nil ? steel_contacts(STEEL_CONTACTS_BUILT_IN)
+                                                            : steel_contacts(STEEL_CONTACTS_PIPELINE)
         out.pointee = info
     }
 }
@@ -269,4 +272,73 @@ public func steelSimStepAsync(_ sim: OpaquePointer?, _ substeps: UInt32) -> stee
 @_cdecl("steel_sim_synchronize")
 public func steelSimSynchronize(_ sim: OpaquePointer?) -> steel_status {
     steelCall { try unbox(sim, SteelSimulation.self).resident.synchronize() }
+}
+
+// MARK: - Shapes, names, layout, loading
+
+@_cdecl("steel_model_add_shape")
+public func steelModelAddShape(_ model: OpaquePointer?, _ link: Int32, _ desc: UnsafePointer<steel_shape_desc>?,
+                               _ outShape: UnsafeMutablePointer<Int32>?) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard let desc else { throw SteelCError.invalid("desc is null") }
+        let index = try builder.addShape(link: Int(link), desc.pointee)
+        outShape?.pointee = index
+    }
+}
+
+@_cdecl("steel_model_filter_shape_pair")
+public func steelModelFilterShapePair(_ model: OpaquePointer?, _ a: Int32, _ b: Int32) -> steel_status {
+    steelCall { try unbox(model, SteelModelBuilder.self).filterShapePair(Int(a), Int(b)) }
+}
+
+@_cdecl("steel_model_link_count")
+public func steelModelLinkCount(_ model: OpaquePointer?) -> UInt32 {
+    guard let builder = try? unbox(model, SteelModelBuilder.self) else { return 0 }
+    return UInt32(builder.linkCount)
+}
+
+@_cdecl("steel_model_shape_count")
+public func steelModelShapeCount(_ model: OpaquePointer?) -> UInt32 {
+    guard let builder = try? unbox(model, SteelModelBuilder.self) else { return 0 }
+    return UInt32(builder.shapes.count)
+}
+
+@_cdecl("steel_model_get_link_info")
+public func steelModelGetLinkInfo(_ model: OpaquePointer?, _ link: UInt32,
+                                  _ out: UnsafeMutablePointer<steel_link_info>?) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = try builder.linkInfo(Int(link))
+    }
+}
+
+@_cdecl("steel_sim_get_link_info")
+public func steelSimGetLinkInfo(_ sim: OpaquePointer?, _ link: UInt32,
+                                _ out: UnsafeMutablePointer<steel_link_info>?) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = try simulation.linkInfo(Int(link))
+    }
+}
+
+/// Asset import is not part of this build: the URDF/MJCF importers (a
+/// SteelAssets target producing SteelScene's native description, compiled by
+/// SceneCompiler) are wired here when they land.
+@_cdecl("steel_model_load")
+public func steelModelLoad(_ path: UnsafePointer<CChar>?, _ options: UnsafePointer<steel_load_options>?,
+                           _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
+    steelCall {
+        guard let path, let out else { throw SteelCError.invalid("path or out is null") }
+        out.pointee = nil
+        if let options, options.pointee.struct_size != UInt32(MemoryLayout<steel_load_options>.size) {
+            throw SteelCError.invalid("steel_load_options.struct_size is \(options.pointee.struct_size), expected \(MemoryLayout<steel_load_options>.size)")
+        }
+        let file = String(cString: path)
+        throw SteelCError(Int32(STEEL_ERROR_NOT_AVAILABLE),
+            "cannot load \(file): this build of libSteelC has no asset importer (URDF/MJCF import through "
+            + "SteelAssets and SceneCompiler is not wired yet); build the model with steel_model_add_link")
+    }
 }

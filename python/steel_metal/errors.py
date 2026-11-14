@@ -20,7 +20,9 @@ class UnsupportedModelError(SteelError):
 
 
 class CapacityError(SteelError):
-    """Constraint rows exceeded max_rows_per_world. The sim is failed until set_state."""
+    """A world exceeded max_rows_per_world (constraint rows) or, with the
+    collision pipeline, max_contact_pairs_per_world (contact pairs). Under
+    on_failure="raise" those worlds are failed until restored."""
 
     status = 3
 
@@ -43,8 +45,15 @@ class SimFailedError(SteelError):
     status = 6
 
 
+class NotAvailableError(SteelError):
+    """A component this build of the library does not include, such as an
+    asset importer for ``steel_metal.load``."""
+
+    status = 8
+
+
 _BY_STATUS = {cls.status: cls for cls in (InvalidArgumentError, UnsupportedModelError, CapacityError,
-                                          NonFiniteStateError, MetalError, SimFailedError)}
+                                          NonFiniteStateError, MetalError, SimFailedError, NotAvailableError)}
 
 
 def raise_for_status(status: int, message: str) -> None:

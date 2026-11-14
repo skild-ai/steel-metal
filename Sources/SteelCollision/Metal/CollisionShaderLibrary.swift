@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 
@@ -89,14 +90,60 @@ final class CollisionShaderLibrary {
         self.pipelines = pipelines
     }
 
+    static let bundleName = "steel-metal_SteelCollision.bundle"
+
+    /// The collision shader sources. SwiftPM's generated `Bundle.module`
+    /// terminates the process when the bundle is not next to the main
+    /// executable or at the build path (a relocated libSteelC.dylib), so the
+    /// search mirrors SteelMetal's `FPGSShaderResources`:
+    /// 1. `STEEL_METAL_RESOURCES`: a directory containing this bundle (or the
+    ///    bundle itself). If set, it must hold it.
+    /// 2. Next to the binary image that contains this code.
+    /// 3. The main bundle's resources.
+    /// 4. The source checkout (`Sources/SteelCollision/Shaders`).
     private static func sourceURLs() throws -> [URL] {
-        var urls = Bundle.module.urls(forResourcesWithExtension: "metal", subdirectory: "Shaders") ?? []
-        if urls.isEmpty {
-            urls = Bundle.module.urls(forResourcesWithExtension: "metal", subdirectory: nil) ?? []
+        let manager = FileManager.default
+        func shaders(in root: URL) -> [URL]? {
+            for directory in [root.appendingPathComponent("Shaders"), root.appendingPathComponent("Contents/Resources/Shaders"),
+                              root.appendingPathComponent("Contents/Resources"), root] {
+                let urls = ((try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
+                    .filter { $0.pathExtension == "metal" }
+                if urls.contains(where: { $0.lastPathComponent == "00_collision_types.metal" }) {
+                    return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                }
+            }
+            return nil
         }
-        guard !urls.isEmpty else {
-            throw RigidContactGPUProducer.ProducerError.shaderCompile("no .metal resources in the SteelCollision bundle")
+        if let value = ProcessInfo.processInfo.environment["STEEL_METAL_RESOURCES"], !value.isEmpty {
+            let root = URL(fileURLWithPath: value)
+            guard let found = shaders(in: root.appendingPathComponent(bundleName)) ?? shaders(in: root) else {
+                throw RigidContactGPUProducer.ProducerError.shaderCompile(
+                    "STEEL_METAL_RESOURCES=\(value) does not contain \(bundleName)")
+            }
+            return found
         }
-        return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var candidates: [URL] = []
+        if let image = imageDirectory() { candidates.append(image.appendingPathComponent(bundleName)) }
+        for root in [Bundle.main.resourceURL, Bundle.main.bundleURL].compactMap({ $0 }) {
+            candidates.append(root.appendingPathComponent(bundleName))
+        }
+        // Sources/SteelCollision/Metal/CollisionShaderLibrary.swift -> Sources/SteelCollision
+        candidates.append(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent())
+        for candidate in candidates {
+            if let found = shaders(in: candidate) { return found }
+        }
+        throw RigidContactGPUProducer.ProducerError.shaderCompile(
+            "collision shader sources not found; searched " + candidates.map(\.path).joined(separator: ", "))
+    }
+
+    /// Directory of the Mach-O image (dylib or executable) this code is linked into.
+    private static func imageDirectory() -> URL? {
+        var info = Dl_info()
+        let symbol = unsafeBitCast(collisionImageAnchor as @convention(c) () -> Void, to: UnsafeRawPointer.self)
+        guard dladdr(symbol, &info) != 0, let name = info.dli_fname else { return nil }
+        return URL(fileURLWithPath: String(cString: name)).resolvingSymlinksInPath().deletingLastPathComponent()
     }
 }
+
+/// A function whose address identifies the image that contains SteelCollision.
+private let collisionImageAnchor: @convention(c) () -> Void = {}

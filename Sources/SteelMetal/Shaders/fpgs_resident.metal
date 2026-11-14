@@ -137,3 +137,65 @@ kernel void resident_validate_rows(constant ValidateHeader& h [[buffer(0)]],
         atomic_fetch_min_explicit(error + 1, row, memory_order_relaxed);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Per-world contact failure isolation (external producer).
+//
+// Between the producer's query and the solver's contact preparation, a world
+// whose contacts are incomplete (flagged by the producer, or more accepted
+// pairs than the solver's per-world pair capacity) has its pairs dropped for
+// that substep and is reported as failed; the other worlds are untouched.
+// Acceptance mirrors the preparation exactly (contact_world_scatter /
+// prep_accepts), so a surviving world never exceeds the capacity there.
+// Pairs the preparation would reject as malformed are left for it to report.
+// ---------------------------------------------------------------------------
+
+struct ContactGuardParams {
+    uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, producerFailures, pad0, pad1;
+};
+
+// Diagnostic bits per world (diagnostics[w * 2]); word 1 is the peak demand.
+constant uint CONTACT_PRODUCER_FAILURE = 1;
+constant uint CONTACT_PAIR_CAPACITY = 2;
+
+kernel void resident_contact_count(constant ContactGuardParams& p [[buffer(0)]],
+    const device uint* header [[buffer(1)]], const device uint* contactCounts [[buffer(2)]],
+    const device int* worlds [[buffer(3)]], const device int2* shapes [[buffer(4)]],
+    const device int* bodyMap [[buffer(5)]], const device uint* responds [[buffer(6)]],
+    device atomic_uint* counts [[buffer(7)]], uint source [[thread_position_in_grid]]) {
+    if (source >= min(header[0], p.sourceCapacity) || contactCounts[source] == 0 || contactCounts[source] > 8) return;
+    int w = worlds[source];
+    if (w < 0 || uint(w) >= p.worlds) return;
+    int2 key = shapes[source];
+    if ((key.x >= 0 && uint(key.x) >= p.shapes) || (key.y >= 0 && uint(key.y) >= p.shapes)) return;
+    int a = key.x >= 0 ? bodyMap[key.x] : -1, b = key.y >= 0 ? bodyMap[key.y] : -1;
+    if (a == (-2147483647-1) || b == (-2147483647-1) || (a < 0 && b < 0)) return;
+    if (!((a >= 0 && responds[uint(w) * p.bodiesPerWorld + uint(a)])
+          || (b >= 0 && responds[uint(w) * p.bodiesPerWorld + uint(b)]))) return;
+    atomic_fetch_add_explicit(counts + w, 1u, memory_order_relaxed);
+}
+
+// One thread per world: decide this substep's failures, record them for the
+// run and zero the counters for the next substep.
+kernel void resident_contact_flag(constant ContactGuardParams& p [[buffer(0)]],
+    device uint* counts [[buffer(1)]], const device uint* producerFailures [[buffer(2)]],
+    device uint* stepFailed [[buffer(3)]], device uint* diagnostics [[buffer(4)]],
+    uint w [[thread_position_in_grid]]) {
+    if (w >= p.worlds) return;
+    uint demand = counts[w];
+    uint bits = (p.producerFailures != 0 && producerFailures[w] != 0 ? CONTACT_PRODUCER_FAILURE : 0u)
+        | (demand > p.capacity ? CONTACT_PAIR_CAPACITY : 0u);
+    stepFailed[w] = bits;
+    diagnostics[w * 2] |= bits;
+    diagnostics[w * 2 + 1] = max(diagnostics[w * 2 + 1], demand);
+    counts[w] = 0;
+}
+
+kernel void resident_contact_isolate(constant ContactGuardParams& p [[buffer(0)]],
+    const device uint* header [[buffer(1)]], device uint* contactCounts [[buffer(2)]],
+    const device int* worlds [[buffer(3)]], const device uint* stepFailed [[buffer(4)]],
+    uint source [[thread_position_in_grid]]) {
+    if (source >= min(header[0], p.sourceCapacity)) return;
+    int w = worlds[source];
+    if (w >= 0 && uint(w) < p.worlds && stepFailed[w] != 0) contactCounts[source] = 0;
+}

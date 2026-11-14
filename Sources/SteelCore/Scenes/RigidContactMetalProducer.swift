@@ -27,5 +27,23 @@ public protocol RigidContactMetalProducer: AnyObject {
     func reserveRigidEncoding(into command: MTLCommandBuffer) throws
     func cancelRigidEncoding(_ command: MTLCommandBuffer) throws
     func encodeRigidContacts(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch
+    /// The speculative look-ahead of the following queries, in seconds. A
+    /// consumer that queries before every solver step passes its substep.
+    /// Producers without a look-ahead ignore it (the default).
+    func setRigidContactTimeStep(_ dt: Float)
+    /// Per-world failure isolation. A producer that supports it switches to
+    /// it and returns a buffer of one UInt32 per world, rewritten by every
+    /// encoded query: nonzero means that world's contacts in this query are
+    /// incomplete (for example over a per-world pair budget), and such a
+    /// failure no longer sets a batch header bit. The consumer must then
+    /// drop that world's pairs and report the world as failed. Nil (the
+    /// default) means failures are reported in the batch header only, which
+    /// fails the whole batch. `worlds` is the consumer's world count.
+    func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer?
+}
+
+extension RigidContactMetalProducer {
+    public func setRigidContactTimeStep(_ dt: Float) {}
+    public func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer? { nil }
 }
 #endif

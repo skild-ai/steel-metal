@@ -80,6 +80,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     /// `RigidContactBatchFailure.worldCapacity` in the batch header (the
     /// solver then rejects the batch) and is reported by the host APIs.
     public var worldPairCapacity: Int?
+    /// When true, a world over `worldPairCapacity` is flagged in the
+    /// per-world failure buffer (`worldFailures`, one UInt32 per world)
+    /// instead of failing the whole batch: the consumer drops that world's
+    /// pairs and reports it (`FPGSResidentSolver` does). Host APIs still
+    /// throw `worldPairCapacity`. Enabled by
+    /// `rigidContactWorldFailures(worlds:)`.
+    public private(set) var isolatesWorldFailures = false
 
     // Body state (shared with the solver through prepareRigidMotionTarget).
     private let posLin, posAng, velLin, velAng: MTLBuffer
@@ -103,9 +110,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     // Narrow phase and export.
     private let counters, dispatchArgs, manifolds, poison: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
-    private var shapeIdentities, worldOrigins, worldPairDemand: MTLBuffer
+    private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
     private var encodedCommand: MTLCommandBuffer?
+    /// Torus/hull pairs are validated once the export worlds are known
+    /// (`configureRigidContactExport`), or before the first detection.
+    private var torusHullPairsChecked = false
     private var params = CollisionParamsGPU()
 
     // MARK: - Construction
@@ -267,6 +277,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")
         worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
         worldPairDemand = try buffer(layout.worldOrigins.count * 4, "worldPairDemand")
+        worldFailures = try buffer(layout.worldOrigins.count * 4, "worldFailures")
 
         params.collisionMargin = scene.settings.collisionMargin
         // Consumers need geometric support through small positive gaps; the
@@ -294,6 +305,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                                             worldOrigins origins: [F3]) throws {
         try synchronize()
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: origins, scene: scene)
+        var configured = policy
+        configured.worlds = layout.identities.map(\.world)
+        try scene.validateTorusHullPairs(policy: configured)
+        torusHullPairsChecked = true
         func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {
             let length = max(16, values.count * MemoryLayout<T>.stride)
             guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else {
@@ -309,6 +324,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")
         worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
         worldPairDemand = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldPairDemand")
+        worldFailures = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldFailures")
         self.layout = layout
         policy.worlds = layout.identities.map(\.world)
         try uploadBroadphase()
@@ -498,6 +514,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         return (0..<layout.worldOrigins.count).map { Int(values[$0]) }
     }
 
+    /// Worlds flagged in the per-world failure buffer by the last completed
+    /// detection (always empty unless `isolatesWorldFailures`).
+    public var lastFailedWorlds: [Int] {
+        let values = worldFailures.contents().assumingMemoryBound(to: UInt32.self)
+        return (0..<layout.worldOrigins.count).filter { values[$0] != 0 }
+    }
+
     /// Failure bits of the last completed detection's header.
     public var lastBatchFailure: RigidContactBatchFailure {
         RigidContactBatchFailure(rawValue: header.contents().assumingMemoryBound(to: UInt32.self)[2])
@@ -537,7 +560,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             let pair = (0..<pairCount).first { worlds[$0] == -2 } ?? -1
             throw ProducerError.crossWorldPair(pair)
         }
-        if failure.contains(.worldCapacity), let capacity = worldPairCapacity {
+        if failure.contains(.worldCapacity) || !lastFailedWorlds.isEmpty, let capacity = worldPairCapacity {
             let demand = lastWorldPairDemand
             let world = demand.firstIndex { $0 > capacity } ?? -1
             throw ProducerError.worldPairCapacity(world: world, demand: world >= 0 ? demand[world] : 0,
@@ -584,6 +607,24 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         encodedCommand = nil
     }
 
+    /// The speculative look-ahead follows the consumer's substep.
+    public func setRigidContactTimeStep(_ dt: Float) {
+        timeStep = dt
+    }
+
+    /// Switch to per-world failure isolation and return the per-world
+    /// failure buffer (cleared by every detection, written on the GPU).
+    /// `worlds` must equal the configured export worlds.
+    public func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer? {
+        try synchronize()
+        guard worlds == layout.worldOrigins.count else {
+            throw ProducerError.invalidEncoding(
+                "consumer has \(worlds) worlds; the contact export is configured for \(layout.worldOrigins.count)")
+        }
+        isolatesWorldFailures = true
+        return worldFailures
+    }
+
     public func encodeRigidContacts(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch {
         try reserveRigidEncoding(into: command)
         try encodeDetection(into: command)
@@ -602,18 +643,24 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     private static let pairThreadgroup = 64
 
     private func encodeDetection(into command: MTLCommandBuffer) throws {
+        if !torusHullPairsChecked {
+            try scene.validateTorusHullPairs(policy: policy)
+            torusHullPairsChecked = true
+        }
         var P = params
         P.dt = timeStep
         P.cellSize = cellSize
         P.numHashed = UInt32(numHashed)
         P.numGlobals = UInt32(numGlobals)
         P.worldPairCapacity = UInt32(worldPairCapacity ?? 0)
+        P.worldFailureMode = isolatesWorldFailures ? 1 : 0
 
         guard let clear = command.makeBlitCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
         clear.label = "collision clear"
         clear.fill(buffer: counters, range: 0..<counters.length, value: 0)
         clear.fill(buffer: cellCount, range: 0..<(gridHashSize * 4), value: 0)
         clear.fill(buffer: worldPairDemand, range: 0..<worldPairDemand.length, value: 0)
+        clear.fill(buffer: worldFailures, range: 0..<worldFailures.length, value: 0)
         clear.endEncoding()
 
         // Encoder boundaries follow avbd-metal: a new encoder at every stage,
@@ -723,8 +770,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 5)
             e.setBuffers([self.records, self.materials, self.pairContactCounts, self.pairShapes,
                           self.pairFeatures, self.shapeIdentities, self.worldOrigins, self.pairWorlds,
-                          self.header, self.worldPairDemand], offsets: Array(repeating: 0, count: 10),
-                         range: 6..<16)
+                          self.header, self.worldPairDemand, self.worldFailures],
+                         offsets: Array(repeating: 0, count: 11), range: 6..<17)
         }
         encoder.endEncoding()
     }

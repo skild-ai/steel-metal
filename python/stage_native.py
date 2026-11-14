@@ -1,5 +1,6 @@
 """Stage the native library into a self-contained folder: libSteelC.dylib plus
-steel-metal_SteelMetal.bundle (the Metal shader sources it compiles at run time).
+steel-metal_SteelMetal.bundle and steel-metal_SteelCollision.bundle (the Metal
+shader sources it compiles at run time).
 
 The library finds the bundle next to itself, so the folder can be copied
 anywhere: into this package (the default, as a wheel would ship it), or any
@@ -17,7 +18,8 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BUNDLE = "steel-metal_SteelMetal.bundle"
+BUNDLES = ("steel-metal_SteelMetal.bundle", "steel-metal_SteelCollision.bundle")
+BUNDLE = BUNDLES[0]  # the solver's shaders, which sm.shader_directory() reports
 LIBRARY = "libSteelC.dylib"
 
 
@@ -26,15 +28,16 @@ def stage(out: Path, config: str = "release", build: bool = False) -> Path:
     if build:
         subprocess.run(["swift", "build", "-c", config, "--product", "SteelC"], cwd=REPO, check=True)
     products = REPO / ".build" / config
-    library, bundle = products / LIBRARY, products / BUNDLE
-    for path in (library, bundle):
+    library = products / LIBRARY
+    for path in (library, *(products / name for name in BUNDLES)):
         if not path.exists():
             raise FileNotFoundError(f"{path} does not exist; build with `swift build -c {config} --product SteelC`")
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(library, out / LIBRARY)
-    if (out / BUNDLE).exists():
-        shutil.rmtree(out / BUNDLE)
-    shutil.copytree(bundle, out / BUNDLE)
+    for name in BUNDLES:
+        if (out / name).exists():
+            shutil.rmtree(out / name)
+        shutil.copytree(products / name, out / name)
     return out / LIBRARY
 
 

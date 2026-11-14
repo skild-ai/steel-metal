@@ -30,9 +30,8 @@ class WorldParameters:
 
 
 def model_dofs(model: Model) -> int:
-    """DOFs per world of a Model (free 6, ball 3, revolute and prismatic 1, fixed 0)."""
-    per_joint = {"free": 6, "ball": 3, "revolute": 1, "prismatic": 1, "fixed": 0}
-    return sum(per_joint[link.joint] for links in model.articulations for link in links)
+    """DOFs per world of a model (free 6, ball 3, revolute and prismatic 1, fixed 0)."""
+    return model.dof_count
 
 
 def randomize(model: Model, worlds: int, seed: int, *, mass_scale: Optional[tuple[float, float]] = None,
@@ -43,7 +42,7 @@ def randomize(model: Model, worlds: int, seed: int, *, mass_scale: Optional[tupl
     its (low, high) range; a range left None is not randomized. The same seed
     gives the same parameters."""
     rng = np.random.default_rng(seed)
-    links = sum(len(a) for a in model.articulations)
+    links = model.link_count
     dofs = model_dofs(model)
 
     def draw(bounds, width):

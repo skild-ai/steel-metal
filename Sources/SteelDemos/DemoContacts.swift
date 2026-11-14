@@ -54,15 +54,43 @@ public struct DemoContacts {
             throw DemoRunError.invalidConfiguration(
                 "prescribed rotating surfaces run with the contact producer in one world only")
         }
-        let (replicated, replicas) = authored.replicated(count: worlds, spacing: .zero)
+        var (replicated, replicas) = authored.replicated(count: worlds, spacing: .zero)
+        // Static geometry that no joint, spring or exclusion refers to is the
+        // same in every world: the first replica's copy is shared (world -1)
+        // and the others are disabled, so the broad phase tests one ground
+        // against every world instead of one ground per world.
+        var related = Set<Int>()
+        for joint in authored.joints { related.insert(joint.bodyA); related.insert(joint.bodyB) }
+        for spring in authored.springs { related.insert(spring.bodyA); related.insert(spring.bodyB) }
+        for pair in authored.collisionExclusions { related.insert(pair.bodyA); related.insert(pair.bodyB) }
+        let shared = authored.colliders.map { collider in
+            !authored.bodies[collider.body].isDynamic && !related.contains(collider.body)
+        }
+        for replica in replicas.dropFirst() {
+            for c in authored.colliders.indices where shared[c] {
+                replicated.colliders[replica.collider(c)].collisionEnabled = false
+            }
+        }
         scene = replicated
         bodyTargets = replicas.flatMap { replica in local.map { replica.body($0) } }
         identities = replicas.flatMap { replica in
             authored.colliders.indices.map {
-                RigidContactShapeIdentity(shape: Int32($0), world: Int32(replica.index))
+                RigidContactShapeIdentity(shape: Int32($0), world: shared[$0] ? -1 : Int32(replica.index))
             }
         }
         worldOrigins = Array(repeating: .zero, count: worlds)
+    }
+}
+
+extension DemoContacts {
+    /// SteelCollision's Metal producer for this scene, configured for the
+    /// solver's worlds.
+    func makeGPUProducer() throws -> RigidContactGPUProducer {
+        let producer = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: DemoContacts.producerPairsPerBody)
+        if let identities {
+            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
+        }
+        return producer
     }
 }
 
@@ -90,13 +118,8 @@ final class DemoContactFeed {
             cpu = producer
             gpu = nil
         case .metal:
-            let producer = try RigidContactGPUProducer(scene: contacts.scene,
-                                                       maxPairsPerBody: DemoContacts.producerPairsPerBody)
-            if let identities = contacts.identities {
-                try producer.configureRigidContactExport(shapes: identities, worldOrigins: contacts.worldOrigins)
-            }
             cpu = nil
-            gpu = producer
+            gpu = try contacts.makeGPUProducer()
         }
     }
 

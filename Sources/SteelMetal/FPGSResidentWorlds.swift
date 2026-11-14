@@ -19,6 +19,11 @@ public enum FPGSResidentError: Error, CustomStringConvertible, Equatable {
     case unsupported(String)
     /// The snapshot belongs to another solver.
     case foreignSnapshot
+    /// `strict` policy: these worlds' contacts were incomplete in a substep
+    /// (more pairs than `FPGSCapacity.maxContactPairsPerWorld`, or flagged
+    /// by the producer). Their pairs were dropped for that substep; they
+    /// must be restored before the next run. Other worlds were unaffected.
+    case contactsIncomplete([FPGSResidentWorldFailure])
 
     public var description: String {
         switch self {
@@ -29,6 +34,9 @@ public enum FPGSResidentError: Error, CustomStringConvertible, Equatable {
             return "worlds \(worlds) failed in an earlier run; reset, write, branch or restore them before stepping"
         case .unsupported(let what): return what
         case .foreignSnapshot: return "the snapshot was taken from another resident solver"
+        case .contactsIncomplete(let failures):
+            return "contacts incomplete: " + failures.map(\.description).joined(separator: "; ")
+                + "; raise the contact pair capacity, then restore these worlds"
         }
     }
 }
@@ -55,12 +63,34 @@ public struct FPGSResidentWorldFailure: Hashable, Sendable, CustomStringConverti
     /// Rows the world needed and rows it got (`demanded > emitted` when it overflowed).
     public let rowsDemanded, rowsEmitted: Int
     public let nonFinite: Bool
+    /// External producer: the peak contact pairs the world needed in one substep.
+    public let contactPairsDemanded: Int
+    /// More contact pairs than `FPGSCapacity.maxContactPairsPerWorld`.
+    public let contactPairCapacityExceeded: Bool
+    /// The producer flagged the world's contacts as incomplete (for example
+    /// over `RigidContactGPUProducer.worldPairCapacity`).
+    public let producerFailure: Bool
     public var rowCapacityExceeded: Bool { rowsDemanded > rowsEmitted }
+    /// The world's pairs were dropped in at least one substep.
+    public var contactsIncomplete: Bool { contactPairCapacityExceeded || producerFailure }
+
+    public init(world: Int, rowsDemanded: Int, rowsEmitted: Int, nonFinite: Bool, contactPairsDemanded: Int = 0,
+                contactPairCapacityExceeded: Bool = false, producerFailure: Bool = false) {
+        self.world = world
+        self.rowsDemanded = rowsDemanded
+        self.rowsEmitted = rowsEmitted
+        self.nonFinite = nonFinite
+        self.contactPairsDemanded = contactPairsDemanded
+        self.contactPairCapacityExceeded = contactPairCapacityExceeded
+        self.producerFailure = producerFailure
+    }
 
     public var description: String {
         var parts: [String] = []
         if rowCapacityExceeded { parts.append("row capacity \(rowsEmitted)/\(rowsDemanded)") }
         if nonFinite { parts.append("non-finite state") }
+        if contactPairCapacityExceeded { parts.append("contact pair capacity exceeded (\(contactPairsDemanded) pairs)") }
+        if producerFailure { parts.append("contacts flagged incomplete by the producer") }
         return "world \(world): " + parts.joined(separator: ", ")
     }
 }
@@ -136,9 +166,11 @@ final class FPGSResidentWorldOps {
     /// The history a reset clears.
     let history: [FPGSResidentSegment]
     /// Everything a world carries from step to step besides q/qd: history
-    /// plus derived buffers a step reads before it rewrites them. Nil when
-    /// copying worlds is unsupported (external contact producer).
-    let carried: [FPGSResidentSegment]?
+    /// plus derived buffers a step reads before it rewrites them. With an
+    /// external producer this includes the device contact preparation's
+    /// identity history (keys, features, occupancy, reservations and the
+    /// high-water mark); the producer itself is stateless across queries.
+    let carried: [FPGSResidentSegment]
     /// Local start of every quaternion in a world's coordinates.
     let quaternionStarts: [UInt32]
 
@@ -225,23 +257,32 @@ final class FPGSResidentWorldOps {
         }
         history = clearList.filter { $0.width > 0 }
 
-        if preparation == nil {
-            var broken = rearm
-            broken.kind = .field
-            var extra = [staged, broken,
-                         S(name: "patch support", buffer: solver.bPatchSupport, base: 0,
-                           stride: pairs * FPGSMetalSolver.slotsPerPair * 2,
-                           width: pairs * FPGSMetalSolver.slotsPerPair * 2),
-                         S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld)]
-            if let flow = solver.linkedFlow {
-                extra.append(S(name: "projected curvature", buffer: flow.previousProjection, base: 0,
-                               stride: rows, width: rows))
-            }
-            carried = ([warmPairs, warmClosures, anchors, colors, rowLambda, positionLambda] + linked + extra)
-                .filter { $0.width > 0 }
-        } else {
-            carried = nil
+        var broken = rearm
+        broken.kind = .field
+        var extra = [broken, S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld)]
+        if let flow = solver.linkedFlow {
+            extra.append(S(name: "projected curvature", buffer: flow.previousProjection, base: 0,
+                           stride: rows, width: rows))
         }
+        if let preparation {
+            // Pair slots are world-local (identity = world * pairs + slot):
+            // staged contacts and patch support are indexed by the compacted
+            // pair of the current step and rewritten before they are read.
+            extra += [S(name: "occupied pair slots", buffer: preparation.occupied, base: 0, stride: pairs, width: pairs),
+                      S(name: "pair keys", buffer: preparation.keys, base: 0, stride: pairs * 2, width: pairs * 2),
+                      S(name: "pair features", buffer: preparation.features, base: 0, stride: pairs * 8, width: pairs * 8),
+                      S(name: "reserved pair slots", buffer: preparation.reserved, base: 0, stride: pairs, width: pairs),
+                      // Word 1 of each world's (lookup epoch, high-water mark): the
+                      // epoch tags that world's own scratch table and stays.
+                      S(name: "pair high-water mark", buffer: preparation.historyState, base: 1, stride: 2, width: 1)]
+        } else {
+            extra += [staged,
+                      S(name: "patch support", buffer: solver.bPatchSupport, base: 0,
+                        stride: pairs * FPGSMetalSolver.slotsPerPair * 2,
+                        width: pairs * FPGSMetalSolver.slotsPerPair * 2)]
+        }
+        carried = ([warmPairs, warmClosures, anchors, colors, rowLambda, positionLambda] + linked + extra)
+            .filter { $0.width > 0 }
 
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {

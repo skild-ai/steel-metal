@@ -43,7 +43,51 @@ class Capsule:
     half_length: float
 
 
-Shape = Union[Sphere, Box, Capsule]
+@dataclass(frozen=True)
+class Torus:
+    """A torus about the shape's local z axis (collision pipeline only)."""
+
+    major_radius: float
+    minor_radius: float
+
+
+@dataclass(frozen=True)
+class ConvexHull:
+    """The convex hull of 4 to 256 points in the shape frame (collision pipeline only).
+
+    The points need not be centred or be the hull's vertices only: interior
+    points are dropped when the hull is cooked."""
+
+    vertices: tuple[Vec3, ...]
+
+    def __init__(self, vertices: Sequence[Sequence[float]]):
+        object.__setattr__(self, "vertices", tuple(tuple(float(c) for c in v) for v in vertices))
+
+
+Shape = Union[Sphere, Box, Capsule, Torus, ConvexHull]
+
+
+@dataclass(frozen=True)
+class Collider:
+    """A collision shape on a link, placed by ``pose`` in the link's body frame.
+
+    ``friction`` and ``restitution`` default to the link's. ``group``: 0
+    collides with every shape; shapes with nonzero groups collide only when
+    the groups are equal. Anything beyond one centred sphere, box or capsule
+    per link (several colliders, a pose, a torus, a hull, a group, filters)
+    runs on the collision pipeline (SteelCollision's Metal producer inside
+    the resident loop), which ``Sim(contacts="auto")`` selects by itself."""
+
+    shape: Shape
+    pose: Pose = Pose()
+    friction: Optional[float] = None
+    restitution: Optional[float] = None
+    group: int = 0
+
+
+# A shape of a model: (link name or model-wide link index, index into that
+# link's shapes, where ``Link.shape`` comes first, then ``Link.colliders``).
+ShapeRef = tuple[Union[str, int], int]
 
 
 @dataclass(frozen=True)
@@ -85,6 +129,14 @@ class Link:
     shape: Optional[Shape] = None
     friction: float = 0.8
     restitution: float = 0.0
+    name: str = ""  # body name, unique within the model when set
+    joint_name: str = ""  # name of the joint to the parent; controllers address joints by it
+    colliders: Sequence[Collider] = ()
+
+    def all_colliders(self) -> list[Collider]:
+        """This link's collision shapes: ``shape`` (centred) first, then ``colliders``."""
+        own = [] if self.shape is None else [Collider(self.shape)]
+        return own + list(self.colliders)
 
     def _desc(self) -> native.LinkDesc:
         if self.joint not in native.JOINT:
@@ -116,10 +168,15 @@ class Link:
         elif isinstance(self.shape, Capsule):
             d.shape_type = native.SHAPE["capsule"]
             d.shape_size[:] = [self.shape.radius, self.shape.half_length, 0.0]
-        elif self.shape is not None:
-            raise TypeError(f"shape must be a Sphere, Box, Capsule or None, not {type(self.shape).__name__}")
+        elif self.shape is not None and not isinstance(self.shape, (Torus, ConvexHull)):
+            raise TypeError(f"shape must be a Sphere, Box, Capsule, Torus, ConvexHull or None, "
+                            f"not {type(self.shape).__name__}")
+        if isinstance(self.shape, (Torus, ConvexHull)):
+            d.shape_type = native.SHAPE["none"]  # added as a collider by Model._build
         d.friction = self.friction
         d.restitution = self.restitution
+        d.name = self.name.encode() if self.name else None
+        d.joint_name = self.joint_name.encode() if self.joint_name else None
         return d
 
 
@@ -130,13 +187,73 @@ class Model:
     articulations: list[list[Link]] = field(default_factory=list)
     gravity: Vec3 = (0.0, 0.0, -9.81)
     ground: Optional[Ground] = None  # None: no ground plane
+    # Shape pairs that never collide (collision pipeline).
+    filters: list[tuple[ShapeRef, ShapeRef]] = field(default_factory=list)
 
     def add_articulation(self, links: Sequence[Link]) -> "Model":
         self.articulations.append(list(links))
         return self
 
+    @property
+    def links(self) -> list[Link]:
+        """Every link, model-wide index order (articulation by articulation)."""
+        return [link for links in self.articulations for link in links]
+
+    @property
+    def link_count(self) -> int:
+        """Links per world."""
+        return len(self.links)
+
+    @property
+    def dof_count(self) -> int:
+        """DOFs per world (free 6, ball 3, revolute and prismatic 1, fixed 0)."""
+        per_joint = {"free": 6, "ball": 3, "revolute": 1, "prismatic": 1, "fixed": 0}
+        return sum(per_joint.get(link.joint, 0) for link in self.links)
+
+    def link_index(self, name: Union[str, int]) -> int:
+        """Model-wide index of the link named ``name`` (an int is returned as is)."""
+        if isinstance(name, int):
+            return name
+        for index, link in enumerate(self.links):
+            if link.name == name:
+                return index
+        raise KeyError(f"no link named {name!r}")
+
+    def filter(self, a: ShapeRef, b: ShapeRef) -> "Model":
+        """Shapes ``a`` and ``b`` (``(link, shape index on that link)``) never collide."""
+        self.filters.append((a, b))
+        return self
+
+    def _shape_desc(self, link: Link, collider: Collider) -> tuple[native.ShapeDesc, list]:
+        d = native.ShapeDesc()
+        native.lib.steel_shape_desc_init(ctypes.byref(d))
+        shape, keep = collider.shape, []
+        if isinstance(shape, Sphere):
+            d.type, d.size[:] = native.SHAPE["sphere"], [shape.radius, 0.0, 0.0]
+        elif isinstance(shape, Box):
+            d.type, d.size[:] = native.SHAPE["box"], list(shape.half_extents)
+        elif isinstance(shape, Capsule):
+            d.type, d.size[:] = native.SHAPE["capsule"], [shape.radius, shape.half_length, 0.0]
+        elif isinstance(shape, Torus):
+            d.type, d.size[:] = native.SHAPE["torus"], [shape.major_radius, shape.minor_radius, 0.0]
+        elif isinstance(shape, ConvexHull):
+            flat = (ctypes.c_float * (3 * len(shape.vertices)))(*[c for v in shape.vertices for c in v])
+            keep.append(flat)
+            d.type, d.vertices, d.vertex_count = native.SHAPE["convex_hull"], flat, len(shape.vertices)
+        else:
+            raise TypeError(f"collider shape must be a Sphere, Box, Capsule, Torus or ConvexHull, "
+                            f"not {type(shape).__name__}")
+        d.pose.position[:] = list(collider.pose.position)
+        d.pose.rotation[:] = list(collider.pose.rotation)
+        d.friction = link.friction if collider.friction is None else collider.friction
+        d.restitution = link.restitution if collider.restitution is None else collider.restitution
+        if not 0 <= int(collider.group) < 2**32:
+            raise ValueError(f"collider group must be in [0, 2**32), not {collider.group}")
+        d.collision_group = int(collider.group)
+        return d, keep
+
     def _build(self) -> ctypes.c_void_p:
-        """Create a C model handle. The caller destroys it."""
+        """Create a C model handle. The caller releases it with ``_release``."""
         handle = ctypes.c_void_p()
         native.check(native.lib.steel_model_create(ctypes.byref(handle)))
         try:
@@ -149,10 +266,40 @@ class Model:
                 for link in links:
                     index = ctypes.c_int32()
                     native.check(native.lib.steel_model_add_link(handle, ctypes.byref(link._desc()), ctypes.byref(index)))
+            # Shapes: a link's own centred primitive was added with it; the
+            # rest go through steel_model_add_shape, in link order.
+            shape_of: dict[tuple[int, int], int] = {}
+            next_shape = 0
+            for index, link in enumerate(self.links):
+                if isinstance(link.shape, (Sphere, Box, Capsule)):
+                    shape_of[(index, 0)] = next_shape
+                    next_shape += 1
+            for index, link in enumerate(self.links):
+                own = isinstance(link.shape, (Sphere, Box, Capsule))
+                for k, collider in enumerate(link.all_colliders()):
+                    if own and k == 0:
+                        continue
+                    desc, keep = self._shape_desc(link, collider)
+                    out = ctypes.c_int32()
+                    native.check(native.lib.steel_model_add_shape(handle, index, ctypes.byref(desc), ctypes.byref(out)))
+                    shape_of[(index, k)] = out.value
+                    del keep
+            for a, b in self.filters:
+                pair = []
+                for ref in (a, b):
+                    link, k = self.link_index(ref[0]), int(ref[1])
+                    if (link, k) not in shape_of:
+                        raise ValueError(f"filter names shape {k} of link {ref[0]!r}, which has "
+                                         f"{len(self.links[link].all_colliders()) if 0 <= link < len(self.links) else 0} shapes")
+                    pair.append(shape_of[(link, k)])
+                native.check(native.lib.steel_model_filter_shape_pair(handle, pair[0], pair[1]))
         except BaseException:
             native.lib.steel_model_destroy(handle)
             raise
         return handle
+
+    def _release(self, handle: ctypes.c_void_p) -> None:
+        native.lib.steel_model_destroy(handle)
 
 
 def pendulum_chain(links: int = 3, length: float = 0.5, mass: float = 1.0, *, stiffness: float = 0.0,
@@ -214,3 +361,31 @@ def quadruped(*, stiffness: float = 80.0, damping: float = 2.0, height: float = 
                 inertia=(mass * rod, mass * rod, 1e-4), stiffness=stiffness, damping=damping,
                 limits=(-2.5, 2.5), shape=Capsule(0.025, 0.5 * segment - 0.025), friction=1.0))
     return Model(ground=ground).add_articulation(links)
+
+
+def pushing_arm(*, stiffness: float = 300.0, damping: float = 30.0, box_position: Vec3 = (0.55, 0.25),
+                ground: Ground = Ground(friction=0.6)) -> Model:
+    """A two-joint arm sweeping in the horizontal plane above a ground, and a
+    box on the ground within its reach: the worked example of name-based
+    control (Documentation/PythonAPI.md, "An arm pushing a box").
+
+    Joints (named): ``shoulder`` and ``elbow``, revolute about z and PD-driven,
+    then ``box``, the box's free joint. Links (named): ``upper_arm`` (0.4 m),
+    ``forearm`` (0.35 m, with a paddle at its tip) and ``box`` (0.16 m cube).
+    The arm's capsules are posed colliders, so the sim runs on the collision
+    pipeline. At q = 0 the arm points along +x."""
+    lie_along_x = Pose(rotation=(0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)))
+    upper = Link(joint="revolute", name="upper_arm", joint_name="shoulder", parent_anchor=Pose((0.0, 0.0, 0.08)),
+                 axis=(0.0, 0.0, 1.0), mass=1.0, inertia=(1e-3, 0.0135, 0.0135), com=(0.2, 0.0, 0.0),
+                 stiffness=stiffness, damping=damping, friction=0.5,
+                 colliders=[Collider(Capsule(0.03, 0.17), Pose((0.2, 0.0, 0.0), lie_along_x.rotation))])
+    fore = Link(joint="revolute", name="forearm", joint_name="elbow", parent=0, parent_anchor=Pose((0.4, 0.0, 0.0)),
+                axis=(0.0, 0.0, 1.0), mass=0.8, inertia=(1e-3, 0.009, 0.009), com=(0.18, 0.0, 0.0),
+                stiffness=stiffness, damping=damping, friction=0.5,
+                colliders=[Collider(Capsule(0.03, 0.12), Pose((0.15, 0.0, 0.0), lie_along_x.rotation)),
+                           Collider(Box((0.02, 0.08, 0.05)), Pose((0.33, 0.0, 0.0)))])
+    half = 0.08
+    box = Link(joint="free", name="box", joint_name="box",
+               parent_anchor=Pose((box_position[0], box_position[1], half)), mass=0.5,
+               inertia=(0.5 * (2 * half) ** 2 / 6,) * 3, shape=Box((half, half, half)), friction=0.6)
+    return Model(ground=ground).add_articulation([upper, fore]).add_articulation([box])

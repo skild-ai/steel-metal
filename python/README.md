@@ -73,7 +73,21 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
 - `tests/test_mpc.py`: random shooting over branched worlds swings a pendulum upright.
 - `tests/test_randomization.py`: per-world masses, frictions and gains; seeded and reproducible.
 - `tests/test_relocation.py`: a staged copy runs from a temporary directory with its own shaders.
-- `tests/test_viewer.py`: the viewer hook (skipped unless `libSteelViewerC.dylib` is built).
+- `tests/test_viewer.py`: the viewer hook (skipped unless `libSteelViewerC.dylib` is built),
+  including the collision shapes as visuals.
+- `tests/test_collision_pipeline.py`: the collision pipeline (automatic selection, built-in
+  rejection naming the shape, resting heights of boxes, tori and hulls, filters, groups, posed
+  colliders, per-world contact pair capacity, branch and snapshot replay, per-world friction).
+- `tests/test_names.py`: joint and link names, layout, named views and targets, `load` (a typed
+  `NotAvailableError` until the native importer is wired) and Python importers.
+- `tests/test_controllers.py`: `examples/push_box.py` (an arm pushes a box by keyframes) and the
+  scripted, numpy and MLX controllers of `examples/controllers.py` on the quadruped.
+
+## Examples
+
+- `examples/push_box.py [--view]`: a keyframed arm sweeps a box, addressed by joint name.
+- `examples/controllers.py [scripted|numpy|mlx] [--view]`: three external controllers on the
+  same `Sim` API.
 
 ## Benchmark
 

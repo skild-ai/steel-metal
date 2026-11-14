@@ -47,9 +47,14 @@ public struct FPGSResidentState {
 /// - **External producer** (`producer:bodyTargets:worldOrigins:`): a
 ///   `RigidContactMetalProducer` (a collision pipeline) receives body motion
 ///   before every substep and emits contacts on the GPU, which are prepared
-///   into device-owned, world-local pair identities. Branching and snapshots
-///   are unavailable with a producer, because the producer's own contact
-///   matching history is outside this solver.
+///   into device-owned, world-local pair identities. The producer must be
+///   stateless across queries (`RigidContactGPUProducer` is); the contact
+///   identity history lives in this solver and is carried by branching and
+///   snapshots. Its look-ahead is set to the run's substep, and a world
+///   whose contacts are incomplete in a substep (over
+///   `FPGSCapacity.maxContactPairsPerWorld`, or flagged by a producer that
+///   supports per-world failures) has its pairs dropped for that substep and
+///   fails alone, under `failurePolicy`.
 ///
 /// Per-world operations (`reset`, `resetHistory`, `writeState`, `branch`,
 /// `snapshot`/`restore`) each run as one GPU command, leave the other worlds
@@ -64,6 +69,8 @@ public final class FPGSResidentSolver {
     let solver: FPGSMetalSolver
     private let producer: RigidContactMetalProducer?
     private let preparation: FPGSDeviceContactPreparation?
+    /// Per-world contact failure isolation (producer only).
+    private let contactGuard: FPGSResidentContactGuard?
     /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: FPGSDeviceMotionPublication
     /// Publishes the body poses; the same object as `publication` when built-in.
@@ -79,6 +86,10 @@ public final class FPGSResidentSolver {
     private var failed: [Bool]
     /// Failures of the last run, in world order (with `autoReset`, the worlds that were reset).
     public private(set) var lastRunFailures: [FPGSResidentWorldFailure] = []
+    /// With a producer: the peak number of contact pairs each world needed in
+    /// one substep of the last run (compare `FPGSCapacity.maxContactPairsPerWorld`).
+    /// Empty with built-in contacts.
+    public private(set) var lastRunContactPairDemand: [Int] = []
     /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
     /// waited for, oldest first.
     private var inFlight: [MTLCommandBuffer] = []
@@ -189,9 +200,12 @@ public final class FPGSResidentSolver {
                 worldOrigins: worldOrigins ?? [], positions: target.positions, rotations: target.rotations,
                 linear: target.linearVelocities, angular: target.angularVelocities)
             preparation = try FPGSDeviceContactPreparation(solver: solver)
+            contactGuard = try FPGSResidentContactGuard(solver: solver,
+                producerFailures: try producer.rigidContactWorldFailures(worlds: model.worldCount))
         } else {
             publication = ownPoses
             preparation = nil
+            contactGuard = nil
         }
         resetQ = try zeros(solver.bQ.length, "reset coordinates")
         resetQd = try zeros(solver.bQd.length, "reset velocities")
@@ -496,11 +510,7 @@ public final class FPGSResidentSolver {
     // MARK: - Branching and snapshots
 
     private func carriedSegments(_ what: String) throws -> [FPGSResidentSegment] {
-        guard let carried = ops.carried else {
-            throw FPGSResidentError.unsupported("\(what) is not available with an external contact producer: "
-                + "its contact-matching history is outside the solver")
-        }
-        return ops.state + carried
+        ops.state + ops.carried
     }
 
     /// Copy the complete state of `source` (q, qd and all solver history) to
@@ -695,11 +705,18 @@ public final class FPGSResidentSolver {
             guard let clear = command.makeBlitCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
             var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
             if let preparation { diagnostics.append(preparation.errors) }
+            if let contactGuard {
+                diagnostics.append(contactGuard.diagnostics)
+                contactGuard.encodeClearCounts(into: clear)
+            }
             // Pipelined runs accumulate into the diagnostics the first of them cleared.
             if !unsyncedRuns {
                 for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
             }
             clear.endEncoding()
+            // Contacts are regenerated before every substep: they need to be
+            // anticipated one substep ahead.
+            producer?.setRigidContactTimeStep(dt)
             var published = false
             for step in 0..<steps {
                 if let resetMask {
@@ -718,6 +735,7 @@ public final class FPGSResidentSolver {
                 var encoder = try stageEncoder(contacts == nil ? "FPGS dynamics" : "FPGS preparation", step)
                 do {
                     if let contacts, let preparation {
+                        try contactGuard?.encode(contacts, into: encoder)
                         try preparation.encode(contacts, into: encoder)
                         if sampler != nil, step == 0 {
                             encoder.endEncoding()
@@ -801,11 +819,17 @@ public final class FPGSResidentSolver {
     /// Read the per-world diagnostics of the completed run and apply the policy.
     private func applyFailurePolicy() throws {
         let status = solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        let contacts = contactGuard?.read()
+        lastRunContactPairDemand = contacts?.map(\.demand) ?? []
         lastRunFailures = (0..<model.worldCount).compactMap { w in
             let demanded = Int(status[w * 4]), emitted = Int(status[w * 4 + 1])
             let nonFinite = status[w * 4 + 2] != 0
-            guard demanded > emitted || nonFinite else { return nil }
-            return FPGSResidentWorldFailure(world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite)
+            let contactBits = contacts?[w].bits ?? 0
+            guard demanded > emitted || nonFinite || contactBits != 0 else { return nil }
+            return FPGSResidentWorldFailure(world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite,
+                contactPairsDemanded: contacts?[w].demand ?? 0,
+                contactPairCapacityExceeded: contactBits & FPGSResidentContactGuard.pairCapacityBit != 0,
+                producerFailure: contactBits & FPGSResidentContactGuard.producerFailureBit != 0)
         }
         guard !lastRunFailures.isEmpty else { return }
         let worlds = lastRunFailures.map(\.world)
@@ -818,12 +842,36 @@ public final class FPGSResidentSolver {
                         demanded: Int(status[w * 4]), emitted: Int(status[w * 4 + 1]))
                 })
             }
+            let contactFailures = lastRunFailures.filter(\.contactsIncomplete)
+            if !contactFailures.isEmpty {
+                throw FPGSResidentError.contactsIncomplete(contactFailures)
+            }
             throw FPGSMetalRunError.nonFiniteState(worlds: worlds)
         case .isolate:
             for w in worlds { failed[w] = true }
         case .autoReset:
             try reset(worlds: worlds)
         }
+    }
+
+    /// Constraint rows each world demanded: in the last substep of the last
+    /// run, or the overflowing demand when a world exceeded its row capacity
+    /// during the run, whichever is larger.
+    public var lastRunRowDemand: [Int] {
+        let status = solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        return solver.rowCapacityUsage.enumerated().map { w, usage in max(usage.demanded, Int(status[w * 4])) }
+    }
+
+    /// Closures broken so far (all worlds).
+    public var brokenClosureCount: Int { solver.brokenClosureCount }
+
+    /// Replace the controls of every world (drive targets and applied
+    /// forces) from a host state; q, qd and history are untouched. The same
+    /// as writing `state.controls` directly between calls.
+    public func uploadControls(_ state: FPGSState) throws {
+        try checkUsable("control upload")
+        try state.validateInput(for: model)
+        solver.uploadControls(state)
     }
 
     public func download(into state: inout FPGSState) throws {
