@@ -6,6 +6,7 @@ extension FPGSModel {
     /// This is per response owner, independent of world size and other robots.
     var freeRotationFlows: [Bool] {
         (0..<articulationCount).map { art in
+            if kineticFlowsDisabled { return false }
             let j = Int(articulationJointStart[art])
             guard articulationJointStart[art+1] == j+1,
                   jointType[j] == FPGSJointType.free.rawValue, jointParent[j] < 0 else { return false }

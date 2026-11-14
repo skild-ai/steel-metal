@@ -28,7 +28,9 @@ public enum Demos {
          "wreckingball", "trebuchet", "rubegoldberg",
          "cargo", "robotdrop", "spinflight", "gyroflight", "precisionfall", "dragpayload", "actuatorload", "fourbar", "restitution",
          "slopefriction", "patchfriction", "stickslip", "seamslide", "loadedslide",
-         "android"]
+         "android",
+         // steel-metal additions.
+         "armsweep"]
     }
 
     /// Focused physical qualification fixtures stay in `all` for headless
@@ -117,6 +119,7 @@ public enum Demos {
         case "trebuchet": return trebuchet(castleScale: s)
         case "wreckingball": return wreckingball(floors: 2 + s)
         case "marblerun": return marblerun(marbles: 10 * s)
+        case "armsweep": return armSweep(scale: s)
         default: return nil
         }
     }

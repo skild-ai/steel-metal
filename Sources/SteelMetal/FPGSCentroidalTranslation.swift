@@ -6,6 +6,7 @@ extension FPGSModel {
   /// rotor inertia anchors an additional mass to the generalized coordinate.
   var centroidalTranslationFlows: [Bool] {
     (0..<articulationCount).map { art in
+      if kineticFlowsDisabled { return false }
       let j = Int(articulationJointStart[art])
       let d = Int(jointQdStart[j])
       return articulationJointStart[art + 1] > j + 1

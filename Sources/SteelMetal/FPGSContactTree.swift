@@ -272,7 +272,7 @@ extension FPGSCPUSolver {
         guard contactTreeLayoutSupported,
               options.iterationBudget.positionIterations>0,
               options.sanitizedContactRegularization==0,
-              options.patchWrenchContacts, options.frictionEnabled else { return [] }
+              usesPatchWrenches, options.frictionEnabled else { return [] }
         return FPGSContactTree(cpu:self,world:world,dt:dt).solve(unbiased:unbiased)
     }
 }

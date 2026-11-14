@@ -38,6 +38,15 @@ reset tests are where the missing history reset shows.
 
 ## Status
 
+**Update (ws/parity):** the compiler now starts from `FPGSOptions.newtonSteel` (semi-implicit Euler,
+no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
+maps `articulated_contact_response="propagation"`. With it `chain`, `chain_limits_drive`,
+`incline_stick`, `incline_slip` and `reset_worlds` pass on CPU and Metal; `box_drop`, `floating_base`,
+`multi_world` and `floating_base_propagation` remain expected failures with updated reasons, and the
+masked reset `resetHistory(worldMask:)` passes the bitwise test. See Documentation/Modes.md. The
+table below is the state before that change.
+
+
 Steel goldens of Newton `a7a32688` (Conformance/README.md); FPGS of this branch. "First" is the first
 step and metric that leaves tolerance, with the error and the tolerance. CPU and Metal agree to the
 digits shown unless both are given.

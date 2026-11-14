@@ -98,7 +98,9 @@ extension SceneCompiler {
     static func solverSettings(_ scene: SteelScene, dt: Double,
                                report: (SceneCompileIssue) throws -> Void) throws -> CompiledSolverSettings {
         let raw = scene.solver.raw
-        var o = FPGSOptions()
+        // Newton's integration and contact/limit treatment (semi-implicit Euler, no diagonal load,
+        // Steel's bias without impact targets, speed-aware limit gate); scene values override below.
+        var o = FPGSOptions.newtonSteel
         func number(_ key: String) -> Double? { raw[key]?.doubleValue }
         func bool(_ key: String) -> Bool? { raw[key]?.boolValue }
         func string(_ key: String) -> String? { raw[key]?.stringValue }
@@ -148,6 +150,11 @@ extension SceneCompiler {
         if driveMode != "augmented" && driveMode != "rows" {
             try reject("drive_mode", "unknown drive mode \"\(driveMode)\"")
         }
+        if driveMode == "rows" {
+            // Steel: drive rows act inside the solve, so every finite limit keeps its row.
+            o.jointLimitActivationGap = .infinity
+            o.jointLimitActivationSpeedScale = 0
+        }
 
         let mapped: Set<String> = [
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
@@ -193,8 +200,8 @@ extension SceneCompiler {
         case "immediate":
             break
         case "propagation":
-            try report(SceneCompileIssue(.solverOption, "solver.articulated_contact_response",
-                "\"propagation\" is not available in FPGSOptions on this branch (immediate response only)"))
+            // A solver construction parameter (CompiledScene.configuration), not an FPGSOptions field.
+            break
         default:
             try report(SceneCompileIssue(.solverOption, "solver.articulated_contact_response",
                 "unknown articulated contact response \"\(response)\""))

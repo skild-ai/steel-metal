@@ -28,7 +28,9 @@ showcases it excluded were not ported.
 | `Demos10.swift` | `cargo`, `robotDrop` |
 | `DemosActuatorLoad.swift`, `DemosContactFriction.swift`, `DemosDamping.swift`, `DemosFourBar.swift`, `DemosRestitution.swift`, `DemosSpinFlight.swift` | `actuatorLoad`, `seamSlide`, `loadedSlide`, `stickSlip`, `patchFriction`, `dragPayload`, `fourBar`, `restitution`, `precisionFall`, `gyroFlight`, `spinFlight` |
 
-`Demos.all` lists the 36 ported catalogue names in their original order. `chain`,
+`Demos.all` lists the 36 ported catalogue names in their original order, then the demos added in
+steel-metal: `armsweep` (`DemosArmSweep.swift`), a keyframed servo arm that shows the control
+seam (Documentation/Control.md). `chain`,
 `springRatio`, `swirl`, `gearclock` and `androidCoaster` were never in the catalogue but are
 public builders, kept for tests; `springRatio` uses finite springs, which FPGS does not support.
 
@@ -46,11 +48,12 @@ public builders, kept for tests; `springRatio` uses finite springs, which FPGS d
 
 ## The catalogue
 
-`DemoCatalog.entries` lists all 36 ported demos, each with a name, a one-line summary, tags and
-`makeScene(scale:params:)`. `DemoCatalog.unavailable` is empty: `treadmill`, whose paddle wheels
-are prescribed rotating surfaces (`PhysicsScene.spinners`), runs once contacts come from
-SteelCollision's producer, refreshed every substep (FPGS rejects it on built-in contacts with
-`FPGSInputError.kinematicContactsRequireExternalStream`).
+`DemoCatalog.entries` lists all 36 ported demos plus `armsweep`, each with a name, a one-line
+summary, tags and `makeScene(scale:params:)`. `DemoCatalog.unavailable` is empty: `treadmill`,
+whose paddle wheels are prescribed rotating surfaces (`PhysicsScene.spinners`), runs once contacts
+come from SteelCollision's producer, refreshed every substep (FPGS rejects it on built-in contacts
+with `FPGSInputError.kinematicContactsRequireExternalStream`).
+
 
 ### Contacts
 
@@ -68,9 +71,12 @@ demo did with avbd-metal's AVBD pipeline:
 | approximated | `chainmail` (torus rings), `car` (torus hubs and tires), `cargo` (each tote is a compound of 9 offset boxes) | producer |
 | external only | `treadmill` (moving surfaces) | producer |
 
-The producer path publishes poses, detects and solves once per substep, reading the state back
-on the host each substep (the resident loop without round trips is `FPGSResidentSolver`, which
-does not accept prescribed rotating surfaces). With `--contacts built-in` the three approximated
+The contact source is chosen in `DemoSetup` and applied by `DemoSolver`, so `steel-demo` and
+`steel-viewer demo` behave alike. The producer path publishes poses, detects and solves once per
+substep, reading the state back on the host each substep (the resident loop without round trips
+is `FPGSResidentSolver`, which does not accept prescribed rotating surfaces). The Metal
+producer's speculative look-ahead (`timeStep`) is the solver substep, since contacts are
+regenerated before every solver step. With `--contacts built-in` the three approximated
 demos run as before. What changed, 120 frames of 4 substeps, release build, 2026-11-13:
 
 | Demo | Built-in contacts | Producer contacts |
@@ -78,11 +84,11 @@ demos run as before. What changed, 120 frames of 4 substeps, release build, 2026
 | `chainmail` | rings pass through each other and fall to z = -12 at the 20 m/s speed cap | rings collide and stay up: lowest body at z = 2.4, peak speed 1.3 (CPU) to 7 m/s (Metal) |
 | `car` | wheels have no contacts; the car rests on its chassis, peak speed about 2 m/s | the tires touch the track: lowest body 0.03 (CPU) to 0.28 m (Metal) lower, peak speed 4 (CPU) to 7 m/s (Metal) |
 | `cargo` | only each tote's centred base collides; all totes end at the same height (top body z = 0.35) | totes stack on each other (top body z = 1.69) |
-| `treadmill` | not runnable | runs on CPU and both Metal modes with finite state and no solver error (peak speed 8 to 11 m/s) |
+| `treadmill` | not runnable | runs on CPU and both Metal modes with finite state and no solver error (peak speed 5 to 10 m/s) |
 
-Cost per solver step on the producer: `chainmail` 2.0 ms (CPU), 17.2 ms (Metal serial), 2.7 ms
-(Metal colored); `car` 0.1 / 1.9 / 3.3 ms; `cargo` 0.2 / 1.7 / 1.1 ms; `treadmill` 0.3 / 3.0 /
-4.7 ms. The Metal numbers include a host round trip per substep; the GPU was shared with other
+Cost per solver step on the producer: `chainmail` 1.7 ms (CPU), 16.7 ms (Metal serial), 2.5 ms
+(Metal colored); `car` 0.1 / 2.1 / 2.4 ms; `cargo` 0.2 / 1.8 / 1.1 ms; `treadmill` 0.2 / 2.9 /
+2.3 ms (Metal look-ahead = one substep). The Metal numbers include a host round trip per substep; the GPU was shared with other
 work. The timing table below predates the producer and shows the built-in path for the
 approximated demos.
 
@@ -108,6 +114,7 @@ swift run -c release steel-demo run <name> [options]
 | `--submit <n>` | Frames per Metal command buffer when not recording | 60 |
 | `--record <dir>`, `--record-every <n>` | Write a trajectory | off, 1 |
 | `--json` | Machine-readable result | |
+| `--no-controller` | Do not run the demo's default controller | the controller runs |
 
 Solver settings default to the FPGS preset of `avbd-metal`'s demo app: 4 substeps per scene
 frame, 6 position iterations, 1 velocity iteration, 1 impact-completion sweep and point
@@ -115,6 +122,14 @@ contacts (`patchWrenchContacts = false`); everything else is `FPGSOptions()`. Th
 own `settings.iterations` are AVBD settings and are not used by FPGS (the app ignored them
 too). Like the app, the runner grows the row capacity when a step overflows it; it restarts
 the run from the initial state, so the reported run is complete and exact.
+
+Demos meant to be actuated have a default controller (`DemoCatalogEntry.makeDefaultController`,
+see Documentation/Control.md): `actuatorload` holds its authored servo set-points and `armsweep`
+plays keyframes. The runner calls it once per frame, before the frame's substeps; a controlled run
+therefore submits one frame per Metal command buffer.
+
+The runner steps through `DemoSolver`, which wraps the CPU oracle or the Metal solver behind one
+interface (`advance`, `download`, `uploadControls`, `upload`); the viewer uses the same type.
 
 Backends and modes come from `FPGSGPUSolveMode.allCases`, so a new solve mode becomes a new
 `metal-<mode>` backend without changes here. A solver option that is not a solve mode (for

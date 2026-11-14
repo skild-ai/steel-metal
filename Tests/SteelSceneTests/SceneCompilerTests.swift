@@ -397,8 +397,6 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("contact_warmstart", true)
         try rejects("nesterov_momentum", true)
         try rejects("friction_combine", "max")
-        try rejects("articulated_contact_response", "propagation")
-        try rejects("contact_response", "propagation_colored")
         try rejects("enable_joint_friction", true, .jointFriction)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.

@@ -16,8 +16,9 @@
  * - Every buffer returned by steel_sim_get_buffer is a shared-storage MTLBuffer
  *   owned by the sim. Its CPU address and its MTLBuffer are stable for the sim's
  *   lifetime. Buffers are laid out world-major and C-contiguous: [worlds, n].
- * - Output buffers (JOINT_Q, JOINT_QD) are rewritten by steel_sim_step,
- *   steel_sim_reset and steel_sim_set_state, and are otherwise left alone.
+ * - Output buffers (JOINT_Q, JOINT_QD, BODY_POSITION, BODY_ROTATION) are
+ *   rewritten by steel_sim_step, steel_sim_reset and steel_sim_set_state, and
+ *   are otherwise left alone.
  * - Input buffers (TARGET_POS, TARGET_VEL, JOINT_TORQUE) are read by
  *   steel_sim_step on the GPU. The caller may write them at any time while no
  *   step is executing; the sim never writes them, except when copying a bound
@@ -154,7 +155,14 @@ enum {
     STEEL_BUFFER_TARGET_POS = 2,   /* input  [worlds, dofs_per_world] drive position target */
     STEEL_BUFFER_TARGET_VEL = 3,   /* input  [worlds, dofs_per_world] drive velocity target */
     STEEL_BUFFER_JOINT_TORQUE = 4, /* input  [worlds, dofs_per_world] joint force/torque */
-    STEEL_BUFFER_COUNT = 5
+    /* output [worlds, links_per_world, 4]: each link's body origin in the world
+       frame (x, y, z, unused), from forward kinematics of joint_q. Links are in
+       model order (articulation by articulation, parents first). */
+    STEEL_BUFFER_BODY_POSITION = 5,
+    /* output [worlds, links_per_world, 4]: each link's orientation, a unit
+       quaternion (x, y, z, w). Same layout as the renderer's pose buffers. */
+    STEEL_BUFFER_BODY_ROTATION = 6,
+    STEEL_BUFFER_COUNT = 7
 };
 
 typedef int32_t steel_dtype;

@@ -1,0 +1,89 @@
+import SwiftUI
+
+/// The window's content: the Metal view, the HUD (top left) and the playback controls (bottom).
+/// Keys: space plays and pauses, the right arrow steps one frame, R resets, C resets the camera.
+struct ViewerView: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        ZStack {
+            MetalView(stage: model.stage)
+            VStack(alignment: .leading) {
+                HUDView(status: model.status)
+                Spacer()
+                HStack {
+                    Spacer()
+                    ControlBar(model: model)
+                    Spacer()
+                }
+            }
+            .padding(12)
+        }
+        .frame(minWidth: 640, minHeight: 420)
+    }
+}
+
+private struct MetalView: NSViewRepresentable {
+    let stage: ViewerStage
+
+    func makeNSView(context: Context) -> OrbitMTKView { OrbitMTKView(stage: stage) }
+    func updateNSView(_ view: OrbitMTKView, context: Context) {}
+}
+
+private struct HUDView: View {
+    let status: PlayerStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(HUDText.lines(status), id: \.self) { Text($0) }
+            if let error = status.error {
+                Text(error).foregroundStyle(.red).lineLimit(3)
+            }
+            ForEach(status.notes.prefix(2), id: \.self) { note in
+                Text(note).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .font(.system(.caption, design: .monospaced))
+        .padding(8)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct ControlBar: View {
+    @ObservedObject var model: PlayerModel
+    private static let speeds: [Double] = [0.1, 0.25, 0.5, 1, 2, 4]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: model.togglePlaying) {
+                Image(systemName: model.status.isPlaying ? "pause.fill" : "play.fill").frame(width: 18)
+            }
+            .keyboardShortcut(.space, modifiers: [])
+            .help("Play or pause (space)")
+            Button(action: model.stepOnce) { Image(systemName: "forward.frame.fill") }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .help("Step one frame (right arrow)")
+            Button(action: model.reset) { Image(systemName: "arrow.counterclockwise") }
+                .keyboardShortcut("r", modifiers: [])
+                .help("Reset the simulation (R)")
+            Button(action: model.resetCamera) { Image(systemName: "camera.metering.center.weighted") }
+                .keyboardShortcut("c", modifiers: [])
+                .help("Reset the camera (C)")
+            if model.stage.player.supportsSpeed {
+                Picker("Speed", selection: Binding(get: { model.status.speed }, set: model.setSpeed)) {
+                    ForEach(Self.speeds, id: \.self) { Text(Self.label($0)).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 300)
+                .help("Simulation speed relative to real time")
+            }
+        }
+        .padding(8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    static func label(_ speed: Double) -> String {
+        speed < 1 ? "\(speed.formatted())x" : "\(Int(speed))x"
+    }
+}

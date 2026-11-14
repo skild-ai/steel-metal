@@ -16,6 +16,8 @@ let package = Package(
         .executable(name: "steel-demo", targets: ["steel-demo"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
+        // The control seam: controllers that read state and write drive targets once per control step.
+        .library(name: "SteelControl", targets: ["SteelControl"]),
     ],
     targets: [
         .target(name: "SteelCore"),
@@ -23,7 +25,7 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
-        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),
+        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         // Compiles a loaded scene folder into the FPGS solver model (Documentation/SceneToModel.md).
         .target(name: "SteelScene", dependencies: ["SteelSceneIO", "SteelCore", "SteelMetal"]),
@@ -41,6 +43,9 @@ let package = Package(
         .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
         .testTarget(name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"],
                     resources: [.copy("Fixtures")]),
+        // Controllers (Documentation/Control.md): set-points, keyframes, baked-target playback, closures.
+        .target(name: "SteelControl", dependencies: ["SteelMetal", "SteelScene", "SteelSceneIO"]),
+        .testTarget(name: "SteelControlTests", dependencies: ["SteelControl", "SteelCore", "SteelMetal", "SteelScene", "SteelSceneIO"]),
     ],
     swiftLanguageVersions: [.v5]
 )

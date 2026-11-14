@@ -167,6 +167,14 @@ public final class FPGSCPUSolver {
         /// At most eight contact points survive the shared manifold seam.
         let patchSupportCount: UnsafeMutablePointer<Int32>
         let patchSupport: UnsafeMutablePointer<SIMD2<Float>>
+        /// Body behind each response block (-1 none, -3 two bodies merged
+        /// into one block). Read by the propagation response only.
+        let slotBody: UnsafeMutablePointer<SIMD2<Int32>>
+        /// Propagation response: split response and diagonal of each
+        /// propagation row (equal to Y/diag when no joint is shared).
+        let Ysplit: UnsafeMutablePointer<Float>
+        let diagSplit: UnsafeMutablePointer<Float>
+        let isPropagation: UnsafeMutablePointer<Bool>
         let stride: Int
         private let maxRows: Int
 
@@ -198,6 +206,12 @@ public final class FPGSCPUSolver {
             patchSupportCount.initialize(repeating: 0, count: maxRows)
             patchSupport = .allocate(capacity: maxRows * 8)
             patchSupport.initialize(repeating: .zero, count: maxRows * 8)
+            slotBody = .allocate(capacity: maxRows)
+            slotBody.initialize(repeating: SIMD2(-1, -1), count: maxRows)
+            Ysplit = floats(maxRows * stride)
+            diagSplit = floats(maxRows)
+            isPropagation = .allocate(capacity: maxRows)
+            isPropagation.initialize(repeating: false, count: maxRows)
             type = .allocate(capacity: maxRows)
             type.initialize(repeating: .contact, count: maxRows)
             parent = .allocate(capacity: maxRows)
@@ -212,6 +226,8 @@ public final class FPGSCPUSolver {
             targetVelocity.deallocate()
             contactFlags.deallocate()
             patchSupportCount.deallocate(); patchSupport.deallocate()
+            slotBody.deallocate(); Ysplit.deallocate(); diagSplit.deallocate()
+            isPropagation.deallocate()
             type.deallocate(); parent.deallocate()
         }
 
@@ -323,9 +339,49 @@ public final class FPGSCPUSolver {
     var externalFeatureSlots: [FPGSContactFeatureSlots]
     let contactPairWarmCapacity: Int
 
+    /// How contacts of articulated bodies are solved (Newton
+    /// `articulated_contact_response`). The CPU oracle has one sweep order:
+    /// with propagation it is the serial order, which the colored Metal
+    /// schedule reproduces batch by batch.
+    public let articulatedContactResponse: FPGSArticulatedContactResponse
+    /// Per-body private velocity copies of the propagation sweep.
+    var propagationVelocity: [Float] = []
+    var propagationBodies: [[Int]] = []
+    let propagationDofJoint: [Int32]
+    let propagationDofParent: [Int32]
+
+    /// Patch-wrench rows are a steel-metal extension of the immediate
+    /// response; propagation rows are Newton's point rows.
+    var usesPatchWrenches: Bool {
+        options.patchWrenchContacts && articulatedContactResponse == .immediate
+    }
+
+    /// Newton-named configuration. The CPU oracle runs both solve modes in
+    /// the serial order (as Newton does on CPU).
+    public convenience init(model: FPGSModel, options: FPGSOptions = FPGSOptions(),
+                            configuration: FPGSSolverConfiguration,
+                            capacity: FPGSCapacity = FPGSCapacity(),
+                            contactStorage: FPGSContactStorage = .compatible) throws {
+        if configuration.articulatedContactResponse == .propagation,
+           let reason = model.propagationUnsupportedReason() {
+            throw FPGSConfigurationError.unsupported(reason)
+        }
+        self.init(model: model, options: options, capacity: capacity,
+                  contactStorage: contactStorage,
+                  articulatedContactResponse: configuration.articulatedContactResponse)
+    }
+
     public init(model: FPGSModel, options: FPGSOptions = FPGSOptions(),
                 capacity: FPGSCapacity = FPGSCapacity(),
-                contactStorage: FPGSContactStorage = .compatible) {
+                contactStorage: FPGSContactStorage = .compatible,
+                articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) {
+        let model = model.integrated(by: options.integrator)
+        precondition(articulatedContactResponse == .immediate
+                        || model.propagationUnsupportedReason() == nil,
+                     model.propagationUnsupportedReason() ?? "")
+        self.articulatedContactResponse = articulatedContactResponse
+        propagationDofJoint = articulatedContactResponse == .propagation ? model.dofJoint : []
+        propagationDofParent = articulatedContactResponse == .propagation ? model.dofParentLocal : []
         self.model = model
         contactTreeLayoutSupported = fpgsSupportsContactTreeLayout(model)
         let kineticArts = model.scalarKineticArticulations
@@ -419,6 +475,10 @@ public final class FPGSCPUSolver {
                                      count: externalPairIdentityLimit)
         rowIdentity = (0..<model.worldCount).map { _ in
             Array(repeating: -1, count: capacity.maxRowsPerWorld)
+        }
+        if articulatedContactResponse == .propagation {
+            propagationVelocity = Array(repeating: 0, count: model.bodyCount * blockDofs)
+            propagationBodies = Array(repeating: [], count: model.worldCount)
         }
     }
 
@@ -939,7 +999,7 @@ public final class FPGSCPUSolver {
         let normalizedFloor: Float = 1e-5
         for j in 0..<n {
             let invScaleJ = 1 / scale[j]
-            var pivot: Float = 1 + normalizedFloor
+            var pivot: Float = 1 + max(options.massMatrixRelativeLoad, 0)
             for k in 0..<j {
                 let r = Lout[j * n + k] * invScaleJ
                 pivot -= r * r

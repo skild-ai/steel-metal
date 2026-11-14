@@ -1,0 +1,117 @@
+import Metal
+import simd
+import SteelDemos
+import XCTest
+@testable import SteelViewer
+@testable import SteelViewerRender
+
+/// Command line, HUD text, camera gestures and the external player.
+final class ArgumentsTests: XCTestCase {
+    func testParsesDemoOptions() throws {
+        let parsed = try ViewerArguments.parse(["demo", "robotdrop", "--backend", "metal-colored", "--worlds", "16",
+                                                "--paused", "--no-controller", "--param", "slack=1.1"])
+        XCTAssertEqual(parsed.command, .demo("robotdrop"))
+        XCTAssertEqual(parsed.configuration.backend, .metal(.colored))
+        XCTAssertEqual(parsed.configuration.worlds, 16)
+        XCTAssertEqual(parsed.configuration.params, ["slack": 1.1])
+        XCTAssertTrue(parsed.paused)
+        XCTAssertFalse(parsed.configuration.usesDefaultController)
+        XCTAssertNil(parsed.headless)
+    }
+
+    func testParsesHeadlessOptions() throws {
+        let parsed = try ViewerArguments.parse(["scene", "/tmp/s", "--headless", "--frames", "30", "--output", "/tmp/a.png",
+                                                "--size", "640x480", "--backend", "cpu"])
+        XCTAssertEqual(parsed.command, .scene(URL(fileURLWithPath: "/tmp/s")))
+        XCTAssertEqual(parsed.headless, ViewerArguments.Headless(frames: 30, output: URL(fileURLWithPath: "/tmp/a.png"),
+                                                                 width: 640, height: 480))
+        XCTAssertEqual(parsed.configuration.backend, .cpu)
+    }
+
+    func testRejectsBadCommandLines() {
+        for arguments in [["demo"], ["demo", "x", "--worlds", "0"], ["demo", "x", "--backend", "gpu"],
+                          ["scene", "/tmp/s", "--worlds", "4"], ["demo", "x", "--headless"],
+                          ["demo", "x", "--frames", "3"], ["bogus"], ["demo", "x", "--size", "10x10"]] {
+            XCTAssertThrowsError(try ViewerArguments.parse(arguments), "\(arguments)") { error in
+                guard case .invalidArgument = error as? ViewerError else { return XCTFail("\(arguments): \(error)") }
+            }
+        }
+        XCTAssertEqual(try ViewerArguments.parse([]).command, .help)
+        XCTAssertEqual(try ViewerArguments.parse(["list"]).command, .list)
+        XCTAssertTrue(ViewerArguments.usage.contains("metal-serial"), "backends come from the solver's modes")
+    }
+}
+
+final class HUDAndCameraTests: XCTestCase {
+    func testHUDLines() {
+        let status = PlayerStatus(title: "pyramid", backend: "metal-serial", worlds: 4, time: 1.5, frame: 90,
+                                  millisecondsPerStep: 1.25, gpuMillisecondsPerStep: nil, realTimeFactor: 3.2,
+                                  isPlaying: false, speed: 1, error: nil, notes: [])
+        XCTAssertEqual(HUDText.lines(status), ["pyramid  ·  metal-serial  ·  4 worlds",
+                                               "t 1.50 s  ·  frame 90  ·  paused",
+                                               "1.25 ms/step  ·  3.2x real time"])
+    }
+
+    func testOrbitPanAndZoom() {
+        let start = VisualCamera(target: SIMD3(1, 2, 0.5), distance: 4)
+        XCTAssertEqual(simd_distance(VisualCamera(eye: start.eye, target: start.target).eye, start.eye), 0, accuracy: 1e-5)
+        var camera = OrbitCamera(start)
+        camera.rotate(dx: 100, dy: 0)
+        XCTAssertEqual(camera.orbit.azimuth, start.azimuth - 100 * OrbitCamera.orbitRate, accuracy: 1e-6)
+        camera.rotate(dx: 0, dy: 10_000)
+        XCTAssertEqual(camera.orbit.elevation, OrbitCamera.elevationLimit)
+        var pan = OrbitCamera(start)
+        pan.pan(dx: 50, dy: 0)
+        XCTAssertEqual(simd_distance(pan.orbit.target, start.target), 50 * 4 * OrbitCamera.panRate, accuracy: 1e-5)
+        XCTAssertEqual(pan.orbit.target.z, start.target.z, accuracy: 1e-6, "a horizontal drag pans sideways")
+        var zoom = OrbitCamera(start)
+        zoom.zoom(by: 0.5)
+        XCTAssertEqual(zoom.orbit.distance, 2)
+        zoom.zoom(by: .nan)
+        XCTAssertEqual(zoom.orbit.distance, 2)
+    }
+}
+
+@MainActor
+final class ExternalPlayerTests: XCTestCase {
+    func testStepsUntilTheLoopIsDone() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let probe = Fixtures.probe()
+        let session = try SimulationSession(content: probe, backend: .cpu)
+        let scene = try RenderScene(device: device, visuals: probe.visuals, worlds: 1, poses: session.bodyPoses())
+        var calls = 0
+        let player = ExternalPlayer(renderScene: scene, title: "loop", playing: true, time: { Double(calls) }) {
+            calls += 1
+            return calls < 3
+        }
+        player.advance(wallSeconds: 0.016)
+        player.advance(wallSeconds: 0.016)
+        XCTAssertFalse(player.isFinished)
+        player.advance(wallSeconds: 0.016)
+        XCTAssertTrue(player.isFinished)
+        player.advance(wallSeconds: 0.016)
+        XCTAssertEqual(calls, 3, "a finished loop is not called again")
+        XCTAssertEqual(player.status.time, 3)
+        XCTAssertFalse(player.status.isPlaying)
+    }
+
+    func testPausedLoopStepsOnRequestAndReportsErrors() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let probe = Fixtures.probe()
+        let session = try SimulationSession(content: probe, backend: .cpu)
+        let scene = try RenderScene(device: device, visuals: probe.visuals, worlds: 1, poses: session.bodyPoses())
+        struct Boom: Error {}
+        var calls = 0
+        let player = ExternalPlayer(renderScene: scene, title: "loop", playing: false, time: { 0 }) {
+            calls += 1
+            throw Boom()
+        }
+        player.advance(wallSeconds: 0.016)
+        XCTAssertEqual(calls, 0)
+        player.stepOnce()
+        player.advance(wallSeconds: 0.016)
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(player.isFinished)
+        XCTAssertNotNil(player.status.error)
+    }
+}

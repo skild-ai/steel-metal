@@ -137,13 +137,18 @@ private func transform(_ t: steel_transform) -> Transform {
 /// requires a producer; this one lets articulations without collision (the
 /// vertical slice) run until a real producer (analytic ground/primitive pairs,
 /// or the scene I/O collision pipeline) is available.
+///
+/// Its motion target receives every body's pose from the resident solver's
+/// publication pass (body i -> target i): float4 positions (xyz, w unused) and
+/// float4 (x, y, z, w) rotations, which the C ABI exposes as the
+/// BODY_POSITION / BODY_ROTATION output buffers.
 final class SteelNullContactProducer: RigidContactMetalProducer {
     let device: MTLDevice
-    private let target: RigidBodyMetalMotionTarget
+    let target: RigidBodyMetalMotionTarget
     private let batch: RigidContactMetalBatch
     private var reserved: MTLCommandBuffer?
 
-    init(device: MTLDevice) throws {
+    init(device: MTLDevice, bodyCount: Int) throws {
         func zeros(_ bytes: Int) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
                 throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot allocate \(bytes) bytes for the contact producer")
@@ -152,8 +157,14 @@ final class SteelNullContactProducer: RigidContactMetalProducer {
             return buffer
         }
         self.device = device
-        target = RigidBodyMetalMotionTarget(positions: try zeros(16), rotations: try zeros(16),
-            linearVelocities: try zeros(16), angularVelocities: try zeros(16), bodyCount: 0)
+        let bytes = max(bodyCount, 1) * 16
+        let rotations = try zeros(bytes)
+        let quaternions = rotations.contents().bindMemory(to: SIMD4<Float>.self, capacity: max(bodyCount, 1))
+        for body in 0..<max(bodyCount, 1) { quaternions[body] = SIMD4(0, 0, 0, 1) }
+        target = RigidBodyMetalMotionTarget(positions: try zeros(bytes), rotations: rotations,
+            linearVelocities: try zeros(bytes), angularVelocities: try zeros(bytes), bodyCount: bodyCount)
+        target.positions.label = "steel.body_position"
+        target.rotations.label = "steel.body_rotation"
         // Capacity one pair; the header says zero pairs were emitted.
         let storage = RigidContactMetalStorage(records: try zeros(8 * 64), materials: try zeros(8 * 8),
             pairContactCounts: try zeros(4), pairShapes: try zeros(8), pairFeatures: try zeros(32),
@@ -189,6 +200,7 @@ final class SteelNullContactProducer: RigidContactMetalProducer {
 /// observations after the last substep.
 final class SteelSimulation {
     static let inputIDs: [Int] = [Int(STEEL_BUFFER_TARGET_POS), Int(STEEL_BUFFER_TARGET_VEL), Int(STEEL_BUFFER_JOINT_TORQUE)]
+    static let poseIDs: [Int] = [Int(STEEL_BUFFER_BODY_POSITION), Int(STEEL_BUFFER_BODY_ROTATION)]
 
     let device: MTLDevice
     let worlds, coordsPerWorld, dofsPerWorld, linksPerWorld: Int
@@ -196,10 +208,14 @@ final class SteelSimulation {
     private let model: FPGSModel
     private let producer: SteelNullContactProducer
     private let resident: FPGSResidentSolver
+    /// Forward kinematics only, for the body poses of reset states.
+    private let kinematics: FPGSCPUSolver
     /// Indexed by steel_buffer_id.
     let buffers: [MTLBuffer]
     private let mask: MTLBuffer
     private var resetQ: [Float], resetQd: [Float]
+    /// Body poses of the reset state (positions, then rotations), float4 per body.
+    private var resetPoses: (positions: [SIMD4<Float>], rotations: [SIMD4<Float>]) = ([], [])
     private var resetPending = false
     private var bindings: [Int: (buffer: MTLBuffer, offset: Int)] = [:]
     private var failure: String?
@@ -232,15 +248,17 @@ final class SteelSimulation {
         options.velocityIterations = Int(desc.velocity_iterations)
         let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
                                     maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
-        let producer = try SteelNullContactProducer(device: device)
+        let producer = try SteelNullContactProducer(device: device, bodyCount: model.bodyCount)
         let initial = FPGSState(model: model)
         resident = try FPGSResidentSolver(model: model, initialState: initial, producer: producer,
-            bodyTargets: Array(repeating: -1, count: model.bodyCount),
+            bodyTargets: Array(0..<model.bodyCount),
             worldOrigins: Array(repeating: F3.zero, count: worlds),
             options: options, capacity: capacity, solveMode: mode)
         self.device = device
         self.model = model
         self.producer = producer
+        kinematics = FPGSCPUSolver(model: model, options: options, capacity: FPGSCapacity(maxRowsPerWorld: 64),
+                                   contactStorage: .externalOnly)
         self.worlds = worlds
         coordsPerWorld = model.coordCount / worlds
         dofsPerWorld = model.dofCount / worlds
@@ -257,7 +275,8 @@ final class SteelSimulation {
         }
         buffers = [try shared(model.coordCount, "joint_q"), try shared(model.dofCount, "joint_qd"),
                    try shared(model.dofCount, "target_pos"), try shared(model.dofCount, "target_vel"),
-                   try shared(model.dofCount, "joint_torque")]
+                   try shared(model.dofCount, "joint_torque"),
+                   producer.target.positions, producer.target.rotations]
         mask = try shared(worlds, "reset_mask")
         resetQ = initial.q
         resetQd = initial.qd
@@ -265,15 +284,34 @@ final class SteelSimulation {
         write(initial.qd, to: Int(STEEL_BUFFER_JOINT_QD))
         write(initial.targetPos, to: Int(STEEL_BUFFER_TARGET_POS))
         write(initial.targetVel, to: Int(STEEL_BUFFER_TARGET_VEL))
+        publishResetPoses(initial.q)
+    }
+
+    /// Shape of a buffer, world-major: [worlds, n], or [worlds, links, 4] for body poses.
+    func shape(_ id: Int) -> [Int] {
+        if Self.poseIDs.contains(id) { return [worlds, linksPerWorld, 4] }
+        return [worlds, id == Int(STEEL_BUFFER_JOINT_Q) ? coordsPerWorld : dofsPerWorld]
     }
 
     /// Element count of a buffer (all buffers are float32).
-    func elementCount(_ id: Int) -> Int {
-        id == Int(STEEL_BUFFER_JOINT_Q) ? worlds * coordsPerWorld : worlds * dofsPerWorld
-    }
+    func elementCount(_ id: Int) -> Int { shape(id).reduce(1, *) }
 
-    func width(_ id: Int) -> Int {
-        id == Int(STEEL_BUFFER_JOINT_Q) ? coordsPerWorld : dofsPerWorld
+    /// Writes the body poses of the reset state `q` into the pose buffers and keeps a copy for
+    /// masked resets. Forward kinematics on the CPU: `FPGSResidentSolver.readDeviceState` would
+    /// publish them on the GPU, but after a failed step it re-reports that step's stale
+    /// diagnostics, so it cannot serve set_state's recovery.
+    private func publishResetPoses(_ q: [Float]) {
+        var state = FPGSState(model: model)
+        state.q = q
+        let poses = kinematics.worldPoses(state)
+        resetPoses = (poses.map { SIMD4($0.position, 0) }, poses.map { $0.rotation.vector })
+        for (id, values) in [(Int(STEEL_BUFFER_BODY_POSITION), resetPoses.positions),
+                             (Int(STEEL_BUFFER_BODY_ROTATION), resetPoses.rotations)] {
+            values.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress, bytes.count > 0 else { return }
+                buffers[id].contents().copyMemory(from: base, byteCount: bytes.count)
+            }
+        }
     }
 
     private func write(_ values: [Float], to id: Int) {
@@ -367,12 +405,18 @@ final class SteelSimulation {
         let flags = mask.contents().assumingMemoryBound(to: UInt32.self)
         let q = buffers[Int(STEEL_BUFFER_JOINT_Q)].contents().assumingMemoryBound(to: Float.self)
         let qd = buffers[Int(STEEL_BUFFER_JOINT_QD)].contents().assumingMemoryBound(to: Float.self)
-        let (nq, nd) = (coordsPerWorld, dofsPerWorld)
+        let positions = buffers[Int(STEEL_BUFFER_BODY_POSITION)].contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let rotations = buffers[Int(STEEL_BUFFER_BODY_ROTATION)].contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let (nq, nd, nb) = (coordsPerWorld, dofsPerWorld, linksPerWorld)
         for world in 0..<worlds where selected(world) {
             flags[world] = 1
             resetPending = true
             for i in 0..<nq { q[world * nq + i] = resetQ[world * nq + i] }
             for i in 0..<nd { qd[world * nd + i] = resetQd[world * nd + i] }
+            for i in world * nb..<(world + 1) * nb {
+                positions[i] = resetPoses.positions[i]
+                rotations[i] = resetPoses.rotations[i]
+            }
         }
     }
 
@@ -396,5 +440,6 @@ final class SteelSimulation {
         failure = nil
         time = 0
         substepCount = 0
+        publishResetPoses(q)
     }
 }

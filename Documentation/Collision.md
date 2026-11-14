@@ -278,8 +278,10 @@ seams (host streams, `run(steps:dt:metalContacts:)`, `RigidContactMetalProducer`
    compacted record heap with a per-pair `(first, count)` index instead of `pairCapacity x 8`
    fixed slots, and `fpgs_contact_prepare.metal` to read records through that index.
 5. **Speculative time step**: the producer's look-ahead is `timeStep` (default the scene's frame
-   `dt`, avbd's choice). The resident solver substeps at its own `dt`; passing it would make the
-   speculative band match the step (`producer.timeStep = dt` before `run`).
+   `dt`, avbd's choice). The demo path (`DemoSolver`) sets it to the solver substep, because it
+   regenerates contacts before every step, so a contact need only be anticipated one step ahead.
+   `FPGSResidentSolver` cannot set it (it never sees the producer type); a caller sets
+   `producer.timeStep = dt` before `run`.
 
 ## 12. Missing versus Newton's collision pipeline
 
