@@ -31,8 +31,8 @@ from the host or the GPU, branching one world's complete state into many, snapsh
 bitwise, per-world failure handling, pipelined submission and per-world model parameters.
 Contacts come from the solver's built-in analytic narrow phase when the model fits it, and from
 SteelCollision's Metal producer inside the resident loop otherwise (see [Collision](#collision)).
-Loading URDF and MJCF files is a declared entry point (`sm.load`) whose native importer is not in
-this build yet (see [Loading robot descriptions](#loading-robot-descriptions)).
+URDF, MJCF and USDA files load with `sm.load` (see
+[Loading robot descriptions](#loading-robot-descriptions)).
 
 ## Usage in one screen
 
@@ -320,7 +320,9 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
 | `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
 | `MetalError` | Device, allocation, shader or command failure | |
-| `NotAvailableError` | A component this build does not include (the native asset importer of `sm.load`) | Nothing created |
+| `NotAvailableError` | A component this build does not include (an importer for the file's suffix in `sm.load`) | Nothing created |
+| `AssetError` (also a `ValueError`) | `sm.load`: an unreadable or malformed file, a missing mesh, an unknown joint type; `.element` names the file element | Nothing created |
+| `UnsupportedFeatureError` (an `UnsupportedModelError`) | `sm.load` (strict): a feature the solver cannot represent; `.element` names it | Nothing created |
 
 ### Determinism and seeds
 
@@ -533,29 +535,44 @@ heightfields, per-shape contact gaps, torsional or rolling friction, a hull touc
 ## Loading robot descriptions
 
 ```python
-model = sm.load("arm.urdf", fixed_base=True)   # or "robot.xml" (MJCF)
+model = sm.load("arm.urdf", fixed_base=True)   # or "robot.xml" (MJCF), "scene.usda" (USD text)
+for entry in model.import_report:              # what the importer did not carry, or changed
+    print(entry.kind, entry.element, entry.attribute, entry.reason)
+model.add_articulation([sm.Link(joint="free", name="box", mass=0.5, inertia=(1.6e-3,) * 3,
+                                shape=sm.Box((0.07,) * 3), parent_anchor=sm.Pose((0.45, -0.3, 0.07)))])
 sim = sm.Sim(model, worlds=64)
-sim.joint("elbow").target_pos[:] = 0.5
+sim.set_targets({"shoulder": 0.5, "elbow": 1.2})
 ```
 
-`sm.load(path, *, fixed_base=False, scale=1.0)` returns a model a `Sim` accepts, with link names,
-joint names, the dof layout and drive (actuator) data available through `sim.links`. Two routes:
+`sm.load(path, *, fixed_base=False, scale=1.0, lenient=False)` returns a model a `Sim` accepts,
+with link names, joint names and the dof layout (`sim.joint(name)`, `sim.dof_slice(name)`). Two
+routes:
 
-- A **Python importer** registered for the suffix: `sm.register_importer(".usd", fn)` where
+- A **Python importer** registered for the suffix wins: `sm.register_importer(".usd", fn)` where
   `fn(path, *, fixed_base, scale)` returns a `Model` built from `Link` and `Collider`. This is the
-  hook for USD: an importer that uses `pxr` (`usd-core`) walks the stage and builds links;
-  steel_metal does not depend on `usd-core`.
-- The **native importer** of libSteelC, `steel_model_load` (URDF and MJCF through the `SteelAssets`
-  importers producing SteelScene's native description, compiled by `SceneCompiler`). It returns
-  a `NativeModel` (a C model handle with `link_names`, `joint_names`, `link_count`, `dof_count`,
-  `shape_count`). **Not wired in this build**: `steel_model_load` returns
-  `STEEL_ERROR_NOT_AVAILABLE` and `load` raises `NotAvailableError` naming the missing importer.
-  The wiring left to do is in `Sources/SteelC/Swift/CABI.swift` (`steelModelLoad`): import the
-  file, compile it with `SceneCompiler`, and fill a `SteelModelBuilder` (links with names, drive
-  gains, limits; shapes; filters), which everything downstream already consumes.
+  hook for formats read in Python, for example USD with composition and binary layers through
+  `pxr` (`usd-core`, Documentation/Assets.md "USD"); steel_metal does not depend on it.
+- The **native importers** of libSteelC, `steel_model_load`: URDF (`.urdf`), MJCF (`.xml`,
+  `.mjcf`) and USD text (`.usda`) through the `SteelAssets` importers into SteelScene's
+  `SceneDescription`, which `SceneCompiler` compiles when a `Sim` is created. That is the same
+  path `steel-viewer urdf|mjcf|usd` takes, so there is one compile path for every way in. The
+  result is a `NativeModel` (`link_names`, `joint_names`, `link_count`, `dof_count`,
+  `shape_count`, `import_report`, `add_articulation`). Links are numbered in the solver's body
+  order; links added with `add_articulation` (new trees, for example objects to manipulate) join
+  the description and compile with it.
+
+`fixed_base` welds a URDF root link (otherwise it floats) or an MJCF model's first body (otherwise
+as authored); USD joints say how bodies attach. `scale` multiplies every length (masses kept).
+Errors are typed and carry `.element`: `AssetError` (unreadable or malformed file, missing mesh,
+unknown joint type; the element is the file element, for example `robot/joint[@name='elbow']`),
+`UnsupportedFeatureError` (a subclass of `UnsupportedModelError`: a feature the solver cannot
+represent, such as a mimic joint; the element is the description path, for example
+`joints[2] (j2).mimic`; `lenient=True` approximates instead and lists it in `import_report` with
+kind `"approximated"`), `NotAvailableError` (no importer for the suffix). Supported features per
+format and what each ignores: Documentation/Assets.md.
 
 Newton scene folders (`scene.json` + `scene.bin`) are not loaded by this package; their reader
-and compiler binding belong to the interop tooling.
+and adapter belong to the interop tooling.
 
 ## Controllers
 
@@ -650,7 +667,8 @@ steel_model_create / destroy / set_gravity / set_ground / begin_articulation / a
 steel_model_add_shape(model, link, steel_shape_desc{type, size, pose, friction, restitution,
                       collision_group, vertices}, &shape) / steel_model_filter_shape_pair(model, a, b)
 steel_model_link_count / shape_count / get_link_info(model, link, &steel_link_info)
-steel_model_load(path, steel_load_options{fixed_base, scale}, &model)   // STEEL_ERROR_NOT_AVAILABLE for now
+steel_model_load(path, steel_load_options{fixed_base, scale, lenient}, &model)   // URDF, MJCF, USDA
+steel_model_get_import_report(model, &text)          // kind \t element \t attribute \t reason per line
 steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, contact_response, options_preset,
                  failure_policy, contacts, iterations, ..., per-world parameter arrays}, &sim) / destroy
 steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count, shapes, pipeline
@@ -664,18 +682,23 @@ steel_sim_write_state(sim, STEEL_STATE_CURRENT | STEEL_STATE_RESET, worlds, coun
 steel_sim_branch(sim, source, targets, count)
 steel_sim_snapshot(sim, worlds, count, &snapshot) / steel_sim_restore / steel_snapshot_destroy
 steel_sim_get_world_status(sim, status, worlds)      // FAILED, LAST_CAPACITY, LAST_NON_FINITE, LAST_CONTACTS bits
-steel_version_string / steel_abi_version / steel_last_error_message / steel_shader_directory
+steel_version_string / steel_abi_version / steel_last_error_message / steel_last_error_element / steel_shader_directory
 ```
 
 Opaque handles are used throughout, and no Swift type crosses the boundary. Structs carry
 `struct_size`. Every fallible call returns a `steel_status` code. `steel_source` carries state
 rows from host floats or from an MTLBuffer read on the GPU. Only
 `Sources/SteelC/Swift/Core.swift` and `Collision.swift` (the pipeline) import the solver and
-collision modules; libSteelC does not depend on SteelSceneIO.
+collision modules, and `Import.swift`/`ImportEditing.swift` the importers and SteelScene's
+compiler; libSteelC does not depend on SteelSceneIO or SteelNewtonScene.
 
 ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `steel_sim_info`
 (`shapes_per_world`, `contact_pipeline`), and added the shape, layout and loading calls,
-`STEEL_ERROR_NOT_AVAILABLE` and `STEEL_WORLD_LAST_CONTACTS`.
+`STEEL_ERROR_NOT_AVAILABLE` and `STEEL_WORLD_LAST_CONTACTS`. ABI 4 wired `steel_model_load`
+(URDF, MJCF, USDA), added `steel_load_options.lenient` (version-3 callers' smaller struct is
+still accepted), `STEEL_ERROR_ASSET`, `STEEL_ERROR_UNSUPPORTED_FEATURE`,
+`steel_last_error_element` and `steel_model_get_import_report`; links and shapes added to a
+loaded model join its description.
 
 ## Distribution: finding the shaders
 

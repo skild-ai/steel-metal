@@ -140,3 +140,14 @@ public struct SceneDescription: Sendable {
         return starts
     }
 }
+
+extension SceneDescription {
+    /// Removes shape `index`, dropping its exclusions and renumbering the others.
+    public mutating func removeShape(at index: Int) {
+        shapes.remove(at: index)
+        excludedShapePairs = excludedShapePairs.compactMap { p in
+            guard p.a != index, p.b != index else { return nil }
+            return ShapePair(p.a > index ? p.a - 1 : p.a, p.b > index ? p.b - 1 : p.b)
+        }
+    }
+}

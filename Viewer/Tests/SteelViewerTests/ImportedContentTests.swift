@@ -23,7 +23,7 @@ final class ImportedContentTests: XCTestCase {
         // Two links have visuals (box, cylinder); the forearm is drawn by its capsule collider.
         let capsules = content.visuals.shapes.filter { if case .capsule = $0.geometry { return true } else { return false } }
         XCTAssertEqual(capsules.count, 1)
-        XCTAssertTrue(content.notes.contains { $0.contains("ignored") && $0.contains("friction") })
+        XCTAssertTrue(content.notes.contains { $0.contains("ignored") && $0.contains("transmission") })
         let session = try SimulationSession(content: content, backend: .metal(.serial))
         try session.step(frames: 10)
         XCTAssertTrue(session.state.q.allSatisfy(\.isFinite))

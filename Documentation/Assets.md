@@ -106,12 +106,13 @@ On the producer path:
 | cone | 24-sided pyramid | inscribed, same error on the base |
 | convex hull, mesh | hull vertices (the producer rebuilds the topology) | exact up to `maxHullVertices` (default 64, the CPU oracle's limit; Metal takes 256); larger hulls are reduced from inside to that many support points and reported as `hullSize` with the deviation |
 | plane (static, any pose) | a 200 x 200 x 2 m static box whose top face is the plane | exact within 100 m of the plane's origin |
-| friction, restitution per shape | per collider, combined by average | exact for Steel's default "average" |
+| friction, restitution per shape | per collider | exact |
 | gap per shape | one scene margin, twice the largest gap | mixed gaps are reported (`contactGap`); the contact ABI carries no per-shape margin (Collision.md §11 item 3) |
 | collision group | Newton's group rule per collider (`RigidCollisionFilter.newton`) | exact |
 | world | export identity per collider; worlds replicate world 0 | exact for replicated topologies |
 | excluded shape pairs | `excludedShapePairs` per collider, replicated per world | exact (Newton's parent/child filters arrive as exclusions) |
-| torsional / rolling friction | not in the contact ABI | rejected (`contactMaterial`) |
+| torsional / rolling friction | per solver body (`FPGSModel.bodyAngularFriction`); the static side of a contact counts as the ground's (Documentation/Friction.md) | exact for one value per body |
+| friction / restitution combine | the solver options' `frictionCombine` / `restitutionCombine` (average, min, multiply, max) | exact |
 
 ### Rejected features
 
@@ -127,7 +128,7 @@ mode applies the approximation in brackets and lists it in `CompiledScene.issues
 | `loopJoint` | closures other than ball/fixed (always); drives, limits, anisotropic armature/damping on closures |
 | `multiDofDrive`, `multiDofLimit` | drives or finite limits on ball/free dofs |
 | `mimic` | mimic joints |
-| `jointFriction` | nonzero joint Coulomb friction |
+| `jointFriction` | joint friction on a free or fixed joint, or non-finite / negative (always) |
 | `passiveSpring`, `passiveDamping` | spring with a nonzero rest coordinate, anisotropic ball material, spring or damping on free/fixed joints |
 | `driveEffortLimit` | a non-positive drive bound (always) |
 | `kinematicBody` | kinematic bodies (lenient: simulated as dynamic) |
@@ -137,7 +138,7 @@ mode applies the approximation in brackets and lists it in `CompiledScene.issues
 | `depenetrationCap` | per-body depenetration caps that differ |
 | `shapeType`, `multipleShapes`, `shapeOffset`, `plane`, `collisionFilter` | built-in contacts only: geometry the built-in narrow phase cannot hold (lenient: dropped or a static box); `.automatic` moves such scenes to the producer |
 | `contactGap` | different gaps (lenient: twice the largest) |
-| `contactMaterial` | torsional or rolling friction, restitution outside [0, 1] |
+| `contactMaterial` | non-finite or negative torsional/rolling friction; shapes of one body (or static shapes, on the producer path) with different torsional/rolling friction, which the solver holds per body (lenient: the larger); restitution outside [0, 1] |
 | `hullSize` | hulls above `maxHullVertices` (lenient: reduced from inside) |
 | `worlds` | worlds with different structure or filters, world-specific static geometry that differs (always) |
 | `solverOption` | (Newton adapter) a Steel option without an FPGS counterpart at a non-default value |
@@ -157,14 +158,14 @@ axes: nothing else converts.
 | `link`, `inertial` (`origin`, `mass`, `inertia`) | body; a link without `inertial` gets 1 g (reported) |
 | `joint` `revolute`, `continuous`, `prismatic`, `fixed`, `floating`, `planar` | revolute (continuous: no limits), prismatic, fixed, free (compiler: roots only), D6 2+1 (the compiler rejects it) |
 | `limit` lower/upper/velocity/effort | dof limits, velocity limit, drive bound and actuator control range |
-| `dynamics/@damping` | passive damping |
+| `dynamics/@damping`, `dynamics/@friction` | passive damping, Coulomb joint friction |
 | `mimic` | `Joint.mimic` (the compiler rejects it) |
 | `collision` / `visual` `box`, `sphere`, `cylinder`, `capsule` (common extension), `mesh` (OBJ, STL; `scale`; `package://` resolved against `Options.packages` or a folder of that name above the file) | shapes (meshes as convex hulls) / visuals (meshes as meshes) |
 | `material` color (inline or named at the top level) | visual color |
 | root link | welded to the world at `basePose`, or on a free joint (`base: .floating`) |
 | (none in URDF) | `Options.drive`: position drives (default stiffness 400, damping 40) targeting the initial position; parent/child links never collide; robot self-collisions off by default (one negative collision group), `selfCollisions: true` turns them on; a ground plane |
 
-Ignored and reported: `dynamics/@friction`, `transmission`, `gazebo` and any other top-level
+Ignored and reported: `transmission`, `gazebo` and any other top-level
 element, `calibration`, `safety_controller`, textures, unknown link elements.
 
 ## MJCF
@@ -185,16 +186,16 @@ cylinders and boxes between two points; `autolimits` (default true) turns a rang
 | `<worldbody>` tree, `<body>` | bodies; a body without joints is welded to its parent |
 | `<inertial>` mass, pos, quat, `diaginertia`, `fullinertia` | mass properties (rotated into the body frame) |
 | inertia from geoms when `<inertial>` is absent | density (default 1000) or `mass`; closed meshes by their volume, open ones by their hull |
-| `<joint>` hinge, slide, ball, free; `<freejoint>` | revolute, prismatic, ball, free; range, limited, damping, armature, stiffness, springref, ref |
+| `<joint>` hinge, slide, ball, free; `<freejoint>` | revolute, prismatic, ball, free; range, limited, damping, armature, stiffness, springref, ref, frictionloss (Coulomb joint friction) |
 | several joints in one body | a chain through massless frames (reported) |
-| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid (hull of 62 surface points), mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide), margin -> gap, rgba / material color; condim > 3 carries torsional/rolling friction (rejected by the compiler); contype = conaffinity = 0 -> drawn only |
+| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid (hull of 62 surface points), mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide, and torsional/rolling with condim > 3), margin -> gap, rgba / material color; contype = conaffinity = 0 -> drawn only |
 | `<actuator>` `position` (kp, kv, forcerange), `velocity` (kv), `motor` (gear, ctrlrange) on joints | position or velocity drives on the dof; motors are listed as force actuators |
 | `<equality>` `connect`, `weld` between bodies | ball / fixed loop closures at the reference configuration |
 | `<contact><exclude>` | shape-pair exclusions; parent and child bodies never collide (MuJoCo's default) |
 | base option | as authored, `fixed` (the first top-level body's free joint removed) or `floating` (one added) |
 
 Ignored and reported: `<sensor>`, `<tendon>`, `<keyframe>`, `<visual>`, `<size>`, `<statistic>`,
-`<extension>`; sites, cameras, lights; `frictionloss` (no joint friction in the solver), ball
+`<extension>`; sites, cameras, lights; ball
 joint cone limits, `solref`/`solimp`/`priority`/`solmix`, contype/conaffinity bitmasks other than
 0/0 and 1/1 (collide as the default), `general`, `muscle`, `cylinder`, `adhesion` actuators,
 tendon/site/body transmissions, `joint`/`tendon` equalities, inactive equalities, `relpose`,
@@ -406,10 +407,9 @@ swift run -c release arm-push-box
   where Metal succeeds. Per-shape gaps (Collision.md §11 item 3) would remove `contactGap` from 17
   scenes. Friction and restitution combine modes other than average are supported by the
   producer, but `SolverOptionsMapping` (friction owner) still rejects them.
-- **C/Python**: `SceneCompiler.compile(_ description:options:)` is the entry point; a scene folder
-  goes through `SceneCompiler.compile(_ scene: SteelScene, options:)` in `SteelNewtonScene`.
-  `CompiledScene.contacts` (`RigidContactBinding`) carries what the resident producer needs
-  (`scene`, `bodyTargets`, `identities`, `worldOrigins`, `filter`, `makeGPUProducer`), and
-  `model.contactBodyOfShape` is already set. A C description of bodies, joints and shapes mapping
-  onto `SceneDescription` (instead of links-only) would let Python build or import any scene, and
-  a Python USD importer on `usd-core` could fill it.
+- **C/Python** (done in the integration): `steel_model_load` imports URDF, MJCF and USDA into a
+  `SceneDescription` that each `steel_sim_create` compiles with `SceneCompiler` (the model handle
+  keeps the description, not a link list), so libSteelC, the viewer and Swift scripts share one
+  compile path; `sm.load` returns it with `import_report`. A C description covering everything
+  `SceneDescription` holds (loop closures, D6, per-shape gaps) would let Python build any scene;
+  a Python USD importer on `usd-core` could then fill it.

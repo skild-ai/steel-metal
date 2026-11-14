@@ -23,15 +23,21 @@ All commands run from the repository root.
 # 1. Build the C ABI library (.build/release/libSteelC.dylib)
 swift build -c release --product SteelC
 
-# 2. Create the virtual environment (python/.venv is git-ignored) with mlx, numpy and pytest
+# 2. Create the virtual environment (python/.venv is git-ignored) and install the package in
+#    editable mode with mlx, numpy and pytest: examples and scripts then run from any directory
+#    without PYTHONPATH (the package finds this checkout's .build/release/libSteelC.dylib)
 uv venv python/.venv
-uv pip install --python python/.venv/bin/python mlx numpy pytest
+uv pip install --python python/.venv/bin/python -e python mlx numpy pytest
 
 # 3. Run the tests
 cd python && .venv/bin/python -m pytest -q
 
 # Optional: the viewer hook (steel_metal.viewer), built from the Viewer package
 swift build -c release --package-path Viewer --product SteelViewerC
+
+# Examples
+python/.venv/bin/python python/examples/push_box_urdf.py     # a URDF arm pushing a box, by joint name
+python/.venv/bin/python python/examples/push_box.py
 
 # 4. Run the coupling benchmark
 .venv/bin/python bench.py
@@ -43,12 +49,15 @@ For a debug build, use `swift build --product SteelC`, then run the tests with
 Metal shaders (about 10 s). After that, Metal's shader cache makes sim creation fast, and a second
 sim of the same configuration in one process reuses the compiled libraries.
 
-To use the package from elsewhere, put `python/` on `PYTHONPATH`, or run
-`uv pip install -e python`. To make it independent of this checkout's `.build` directory, stage
+To use the package from another environment, run `uv pip install -e python` in it (step 2). To make it independent of this checkout's `.build` directory, stage
 the library with its shaders into the package (`python stage_native.py`, or `--out DIR` and
 `STEEL_METAL_LIB=DIR/libSteelC.dylib`): the library finds the shader bundle next to itself.
 
 ## What the tests cover
+
+- `tests/test_load.py`: URDF, MJCF (mesh feet) and USDA files load with names and dof layout,
+  step with contacts, scale and base options, typed errors naming the element, strict vs lenient
+  features, and links added to a loaded model.
 
 - `tests/test_sim.py`: stepping changes state; worlds are independent (bitwise); deterministic
   replay; substeps; masked reset restores only the masked worlds, and they replay the

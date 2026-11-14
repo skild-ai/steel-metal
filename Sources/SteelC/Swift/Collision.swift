@@ -19,6 +19,12 @@ struct SteelCollisionPipeline {
     /// whose top face is z = 0.
     static let groundHalfExtent: Float = 200
 
+    init(producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32]) {
+        self.producer = producer
+        self.bodyTargets = bodyTargets
+        self.contactBodyOfShape = contactBodyOfShape
+    }
+
     /// One scene holds every world: per world one body per link with its
     /// shapes (shape id = model-wide shape index, world = w), a link never
     /// colliding with its parent; the ground is shared by all worlds.

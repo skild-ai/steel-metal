@@ -14,7 +14,7 @@ import SteelScene
 /// Mapped: links (mass, inertia), joints `revolute`, `continuous`, `prismatic`, `fixed`,
 /// `floating` (a free joint, root only) and `planar` (a two-linear one-angular D6, which the
 /// compiler rejects), `limit` (lower/upper, velocity, effort as the drive bound and actuator
-/// range), `dynamics/@damping`, `mimic` (carried; the compiler rejects it), collision and visual
+/// range), `dynamics/@damping` and `@friction` (Coulomb joint friction), `mimic` (carried; the compiler rejects it), collision and visual
 /// `box`, `sphere`, `cylinder`, `capsule` (a common extension) and `mesh` (OBJ, STL; collision as
 /// the convex hull), material colors. URDF has no actuator gains: `Options.drive` gives the movable
 /// joints a position drive. Everything else is listed in the report.
@@ -245,9 +245,7 @@ struct URDFBuilder {
             }
             if let dyn = joint.child("dynamics") {
                 dof.passiveDamping = try reader.number(dyn, "damping", path: path + "/dynamics") ?? 0
-                if let f = try reader.number(dyn, "friction", path: path + "/dynamics"), f != 0 {
-                    report.ignore(path + "/dynamics", "friction", "the solver has no joint Coulomb friction")
-                }
+                dof.friction = try reader.number(dyn, "friction", path: path + "/dynamics") ?? 0
             }
             if let gains = options.drive {
                 dof.drive = SceneDescription.Drive(stiffness: gains.stiffness, damping: gains.damping, maxForce: effort)

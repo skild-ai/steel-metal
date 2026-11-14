@@ -55,9 +55,10 @@ def test_model_level_queries_match_the_sim():
 
 
 def test_load_without_an_importer_is_a_typed_error(tmp_path):
-    path = tmp_path / "arm.urdf"
-    path.write_text("<robot name='arm'/>")
-    with pytest.raises(sm.NotAvailableError, match="no asset importer"):
+    # URDF, MJCF and USDA have native importers (tests/test_load.py); other suffixes do not.
+    path = tmp_path / "arm.sdf"
+    path.write_text("<sdf/>")
+    with pytest.raises(sm.NotAvailableError, match="no importer"):
         sm.load(path)
 
 
@@ -69,5 +70,9 @@ def test_python_importers_are_a_hook(tmp_path):
         return sm.pushing_arm()
 
     sm.register_importer(".usda", fake_usd)
-    model = sm.load(tmp_path / "scene.usda", fixed_base=True, scale=0.5)
-    assert isinstance(model, sm.Model) and seen["fixed_base"] and seen["scale"] == 0.5
+    try:
+        model = sm.load(tmp_path / "scene.usda", fixed_base=True, scale=0.5)
+        assert isinstance(model, sm.Model) and seen["fixed_base"] and seen["scale"] == 0.5
+    finally:
+        # A registered importer wins over the native one for the rest of the session.
+        sm.assets._IMPORTERS.pop(".usda", None)

@@ -34,8 +34,8 @@ final class URDFImporterTests: XCTestCase {
         let forearm = d.bodies[2]
         XCTAssertNotEqual(forearm.inertia[2], 0)
         XCTAssertEqual(forearm.inertia[2], forearm.inertia[6], accuracy: 1e-15)
-        // Nothing dropped silently: the joint friction and the transmission are reported.
-        XCTAssertTrue(asset.report.ignored.contains { $0.attribute == "friction" && $0.element.contains("shoulder") })
+        // Joint friction is carried; nothing dropped silently: the transmission is reported.
+        XCTAssertEqual(d.joints[shoulder].dofs[0].friction, 0.2)
         XCTAssertTrue(asset.report.ignored.contains { $0.element.contains("transmission") })
         XCTAssertEqual(d.visuals.map(\.color.x), [0.2, 0.9])
 
@@ -56,6 +56,7 @@ final class URDFImporterTests: XCTestCase {
                     .init(name: "forearm", mass: 0.5, inertia: Self.rotated([0.004, 0.004, 0.0002], tilt), centerOfMass: SIMD3(0, 0, 0.15))]
         var shoulder = SceneDescription.Joint.revolute("shoulder", parent: 0, child: 1, parentFrame: .translation(0, 0, 0.1), axis: SIMD3(0, 1, 0))
         shoulder.dofs[0].lower = -2; shoulder.dofs[0].upper = 2; shoulder.dofs[0].velocityLimit = 5; shoulder.dofs[0].passiveDamping = 0.1
+        shoulder.dofs[0].friction = 0.2
         var elbow = SceneDescription.Joint.revolute("elbow", parent: 1, child: 2, parentFrame: .translation(0, 0, 0.4), axis: SIMD3(0, 1, 0))
         elbow.dofs[0].lower = -2.5; elbow.dofs[0].upper = 2.5; elbow.dofs[0].velocityLimit = 5
         d.joints = [.fixed("world_to_base", parent: nil, child: 0, parentFrame: .identity), shoulder, elbow]

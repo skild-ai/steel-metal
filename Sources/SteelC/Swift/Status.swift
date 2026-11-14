@@ -8,10 +8,13 @@ let steelVersion = "0.2.0"
 struct SteelCError: Error, CustomStringConvertible {
     let status: steel_status
     let description: String
+    /// The model element the error names (steel_last_error_element), if any.
+    var element: String?
 
-    init(_ status: Int32, _ message: String) {
+    init(_ status: Int32, _ message: String, element: String? = nil) {
         self.status = steel_status(status)
         description = message
+        self.element = element
     }
 
     static func invalid(_ message: String) -> SteelCError {
@@ -27,17 +30,19 @@ private final class MessageBox {
 }
 
 private let messageKey = "steel.last_error"
+private let elementKey = "steel.last_error_element"
 nonisolated(unsafe) private let emptyMessage: UnsafeMutablePointer<CChar> = strdup("")
 nonisolated(unsafe) private let versionString: UnsafeMutablePointer<CChar> = strdup(steelVersion)
 
-private func setLastError(_ message: String) {
+private func setLastError(_ message: String, element: String?) {
     Thread.current.threadDictionary[messageKey] = MessageBox(message)
+    Thread.current.threadDictionary[elementKey] = MessageBox(element ?? "")
 }
 
 /// Map any Swift error onto a status code and record its message for this thread.
 func steelStatus(for error: Error) -> steel_status {
     let status = (error as? SteelCError)?.status ?? steelClassify(error)
-    setLastError(String(describing: error))
+    setLastError(String(describing: error), element: (error as? SteelCError)?.element)
     return status
 }
 
@@ -69,3 +74,14 @@ public func steelLastErrorMessage() -> UnsafePointer<CChar> {
     }
     return UnsafePointer(emptyMessage)
 }
+
+@_cdecl("steel_last_error_element")
+public func steelLastErrorElement() -> UnsafePointer<CChar> {
+    if let box = Thread.current.threadDictionary[elementKey] as? MessageBox {
+        return UnsafePointer(box.pointer)
+    }
+    return UnsafePointer(emptyMessage)
+}
+
+/// The library's static empty string.
+func steelLastErrorElementEmpty() -> UnsafePointer<CChar> { UnsafePointer(emptyMessage) }

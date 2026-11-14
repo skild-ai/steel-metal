@@ -271,9 +271,7 @@ struct MJCFBuilder {
         let known: Set<String> = ["name", "type", "pos", "axis", "range", "limited", "damping", "armature", "stiffness",
                                   "springref", "ref", "class", "frictionloss"]
         for key in a.unknown(known) { report.ignore(path, key, "joint attribute not read") }
-        if let f = try a.number("frictionloss"), f != 0 {
-            report.ignore(path, "frictionloss", "the solver has no joint Coulomb friction")
-        }
+        let frictionLoss = try a.number("frictionloss") ?? 0
         let position = try a.vector("pos") ?? .zero
         let range = try a.numbers("range", count: 2)
         let limited = try a.bool("limited") ?? (compiler.autoLimits ? range != nil : false)
@@ -287,6 +285,7 @@ struct MJCFBuilder {
             if limited, let r = range { dof.lower = value(r[0]); dof.upper = value(r[1]) }
             dof.passiveDamping = try a.number("damping") ?? 0
             dof.armature = try a.number("armature") ?? 0
+            dof.friction = frictionLoss
             dof.passiveStiffness = try a.number("stiffness") ?? 0
             dof.springReference = value(try a.number("springref") ?? 0)
             let ref = try a.number("ref").map(value)
@@ -300,6 +299,7 @@ struct MJCFBuilder {
                 d.passiveDamping = damping
                 d.armature = armature
                 d.passiveStiffness = stiffness
+                d.friction = frictionLoss
                 return d
             }
             return JointSpec(name: name, kind: .ball, position: position, dofs: dofs, reference: nil)

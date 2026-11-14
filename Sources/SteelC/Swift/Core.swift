@@ -2,6 +2,7 @@
 // only these two imports change.
 import SteelCore
 import SteelMetal
+import SteelScene
 
 import CSteel
 import Foundation
@@ -121,10 +122,54 @@ final class SteelModelBuilder {
     private var linkNames: [String: Int] = [:]
     var gravity = SIMD3<Float>(0, 0, -9.81)
     var ground: (enabled: Bool, friction: Float, restitution: Float) = (false, 0.8, 0)
+    /// A model read from a file (steel_model_load): complete, compiled by SceneCompiler per sim.
+    private(set) var imported: SteelImportedModel?
 
-    func beginArticulation() { articulations.append([]) }
+    init() {}
+
+    /// The builder of a loaded model: its links are the one-world compilation's bodies.
+    init(imported model: SteelImportedModel) {
+        imported = model
+        links = model.linkRecords(names: names)
+        articulations = [links.map(\.desc)]
+    }
+
+    /// Starts an articulation of links added to a loaded model.
+    private var importedArticulationStarts = false
+
+    /// Shape-pair filters name the C API's shape numbering, which a loaded model does not have.
+    func checkEditable() throws {
+        guard imported == nil else {
+            throw SteelCError.invalid("shape-pair filters cannot be added to a model loaded from a file")
+        }
+    }
+
+    /// Refreshes the link records of a loaded model after an edit.
+    private func refreshImported() {
+        guard let imported else { return }
+        links = imported.linkRecords(names: names)
+        articulations = [links.map(\.desc)]
+    }
+
+    /// Model-wide link of every collision shape.
+    var shapeLinks: [Int] { imported?.shapeLinks ?? shapes.map(\.link) }
+
+    func beginArticulation() {
+        if imported != nil { importedArticulationStarts = true; return }
+        articulations.append([])
+    }
 
     func addLink(_ link: steel_link_desc) throws -> Int32 {
+        if let imported {
+            guard link.struct_size == UInt32(MemoryLayout<steel_link_desc>.size) else {
+                throw SteelCError.invalid("steel_link_desc.struct_size is \(link.struct_size), expected \(MemoryLayout<steel_link_desc>.size)")
+            }
+            let starts = importedArticulationStarts || imported.addedArticulation.isEmpty
+            importedArticulationStarts = false
+            let index = try imported.addLink(link, startsArticulation: starts)
+            refreshImported()
+            return index
+        }
         guard link.struct_size == UInt32(MemoryLayout<steel_link_desc>.size) else {
             throw SteelCError.invalid("steel_link_desc.struct_size is \(link.struct_size), expected \(MemoryLayout<steel_link_desc>.size)")
         }
@@ -251,6 +296,18 @@ final class SteelModelBuilder {
     }
 
     func addShape(link: Int, _ desc: steel_shape_desc) throws -> Int32 {
+        if let imported {
+            guard desc.struct_size == UInt32(MemoryLayout<steel_shape_desc>.size) else {
+                throw SteelCError.invalid("steel_shape_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_shape_desc>.size)")
+            }
+            var vertices: [F3] = []
+            if let pointer = desc.vertices {
+                vertices = (0..<Int(desc.vertex_count)).map { F3(pointer[$0 * 3], pointer[$0 * 3 + 1], pointer[$0 * 3 + 2]) }
+            }
+            let index = try imported.addShape(link: link, desc, vertices: vertices)
+            refreshImported()
+            return index
+        }
         guard desc.struct_size == UInt32(MemoryLayout<steel_shape_desc>.size) else {
             throw SteelCError.invalid("steel_shape_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_shape_desc>.size)")
         }
@@ -276,6 +333,7 @@ final class SteelModelBuilder {
     }
 
     func filterShapePair(_ a: Int, _ b: Int) throws {
+        try checkEditable()
         guard shapes.indices.contains(a), shapes.indices.contains(b), a != b else {
             throw SteelCError.invalid("shape pair (\(a), \(b)) must name two different shapes of the \(shapes.count) added")
         }
@@ -355,6 +413,10 @@ final class SteelModelBuilder {
         guard links.indices.contains(link) else {
             throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
         }
+        if let imported, coordStart == nil {
+            let m = imported.layout.model
+            return try linkInfo(link, coordStart: Int(m.jointQStart[link]), dofStart: Int(m.jointQdStart[link]))
+        }
         var coord = 0, dof = 0
         for record in links[..<link] {
             let type = FPGSJointType(rawValue: record.desc.joint_type)!
@@ -374,7 +436,7 @@ final class SteelModelBuilder {
         info.coord_count = UInt32(type.coordCount)
         info.dof_start = UInt32(dofStart ?? dof)
         info.dof_count = UInt32(type.dofCount)
-        info.shape_count = UInt32(shapes.filter { $0.link == link }.count)
+        info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
         info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
@@ -458,6 +520,50 @@ final class SteelSimulation {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
+        let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
+                                    maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
+        if let imported = builder.imported {
+            let contacts: SceneContactSource
+            switch desc.contacts {
+            case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
+            case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
+            case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
+            default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
+            }
+            // The preset replaces the file's solver options; the compiler then writes the contact
+            // margin and free-body damping, and the desc its iterations.
+            let compiled = try SteelImportedModel.compile(imported.description, worlds: worlds, contacts: contacts,
+                                                          lenient: imported.lenient, options: options)
+            var model = compiled.model
+            let linkFriction = try Self.applyWorldParameters(desc, to: &model)
+            options = compiled.options
+            options.iterations = Int(desc.iterations)
+            options.velocityIterations = Int(desc.velocity_iterations)
+            if let binding = compiled.contacts {
+                let pipeline = try SteelCollisionPipeline(binding: binding, model: model, linkFriction: linkFriction, device: device)
+                resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model),
+                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                    worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
+                    configuration: configuration, failurePolicy: policy)
+                self.pipeline = pipeline
+            } else {
+                resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
+                                                  capacity: capacity, configuration: configuration,
+                                                  failurePolicy: policy, device: device)
+                pipeline = nil
+            }
+            links = builder.links
+            shapeLinks = builder.shapeLinks
+            names = builder.names
+            self.device = device
+            self.model = model
+            self.worlds = worlds
+            coordsPerWorld = model.coordCount / worlds
+            dofsPerWorld = model.dofCount / worlds
+            linksPerWorld = model.bodyCount / worlds
+            dt = desc.dt
+            return
+        }
         let obstacle = builder.builtInObstacle
         let usePipeline: Bool
         switch desc.contacts {
@@ -475,8 +581,6 @@ final class SteelSimulation {
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
-        let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
-                                    maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
         if usePipeline {
             let pipeline = try SteelCollisionPipeline(builder: builder, worlds: worlds, dt: desc.dt,
                                                       linkFriction: linkFriction, device: device)

@@ -1,6 +1,7 @@
 // @_cdecl entry points declared in CSteel/include/steel.h. Handles are retained
 // Swift objects passed as opaque pointers; no Swift type crosses the boundary.
 import CSteel
+import SteelScene
 import Foundation
 import Metal
 
@@ -41,6 +42,7 @@ public func steelModelSetGravity(_ model: OpaquePointer?, _ gravity: UnsafePoint
         let g = SIMD3(gravity[0], gravity[1], gravity[2])
         guard g.x.isFinite, g.y.isFinite, g.z.isFinite else { throw SteelCError.invalid("gravity must be finite") }
         builder.gravity = g
+        try builder.imported?.edit { $0.gravity = SIMD3<Double>(g) }
     }
 }
 
@@ -253,6 +255,15 @@ public func steelModelSetGround(_ model: OpaquePointer?, _ enabled: Int32, _ fri
             throw SteelCError.invalid("ground restitution must be in [0, 1]")
         }
         builder.ground = (enabled != 0, friction, restitution)
+        // A loaded model's ground is a plane shape of its description (named "ground").
+        try builder.imported?.edit { d in
+            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) { d.removeShape(at: g) }
+            if enabled != 0 {
+                var ground = SceneDescription.Shape.ground(friction: Double(friction))
+                ground.material.restitution = Double(restitution)
+                d.shapes.append(ground)
+            }
+        }
     }
 }
 
@@ -301,7 +312,7 @@ public func steelModelLinkCount(_ model: OpaquePointer?) -> UInt32 {
 @_cdecl("steel_model_shape_count")
 public func steelModelShapeCount(_ model: OpaquePointer?) -> UInt32 {
     guard let builder = try? unbox(model, SteelModelBuilder.self) else { return 0 }
-    return UInt32(builder.shapes.count)
+    return UInt32(builder.shapeLinks.count)
 }
 
 @_cdecl("steel_model_get_link_info")
@@ -324,21 +335,38 @@ public func steelSimGetLinkInfo(_ sim: OpaquePointer?, _ link: UInt32,
     }
 }
 
-/// Asset import is not part of this build: the URDF/MJCF importers (a
-/// SteelAssets target producing SteelScene's native description, compiled by
-/// SceneCompiler) are wired here when they land.
+/// A robot or scene file through SteelAssets' importers (by extension) into a SceneDescription;
+/// sims compile it with SceneCompiler (Documentation/Assets.md).
 @_cdecl("steel_model_load")
 public func steelModelLoad(_ path: UnsafePointer<CChar>?, _ options: UnsafePointer<steel_load_options>?,
                            _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
     steelCall {
         guard let path, let out else { throw SteelCError.invalid("path or out is null") }
         out.pointee = nil
-        if let options, options.pointee.struct_size != UInt32(MemoryLayout<steel_load_options>.size) {
-            throw SteelCError.invalid("steel_load_options.struct_size is \(options.pointee.struct_size), expected \(MemoryLayout<steel_load_options>.size)")
+        var fixedBase = false, scale: Float = 1, lenient = false
+        if let options {
+            // Version 3 callers pass the struct without `lenient`.
+            let size = Int(options.pointee.struct_size)
+            let full = MemoryLayout<steel_load_options>.size
+            let v3 = MemoryLayout<steel_load_options>.offset(of: \steel_load_options.lenient) ?? full
+            guard size == full || size == v3 else {
+                throw SteelCError.invalid("steel_load_options.struct_size is \(size), expected \(full)")
+            }
+            fixedBase = options.pointee.fixed_base != 0
+            scale = options.pointee.scale
+            lenient = size == full && options.pointee.lenient != 0
         }
-        let file = String(cString: path)
-        throw SteelCError(Int32(STEEL_ERROR_NOT_AVAILABLE),
-            "cannot load \(file): this build of libSteelC has no asset importer (URDF/MJCF import through "
-            + "SteelAssets and SceneCompiler is not wired yet); build the model with steel_model_add_link")
+        let model = try SteelImportedModel.load(path: String(cString: path), fixedBase: fixedBase, scale: scale,
+                                                lenient: lenient)
+        out.pointee = box(SteelModelBuilder(imported: model))
+    }
+}
+
+@_cdecl("steel_model_get_import_report")
+public func steelModelGetImportReport(_ model: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = builder.imported.map { UnsafePointer($0.report) } ?? steelLastErrorElementEmpty()
     }
 }

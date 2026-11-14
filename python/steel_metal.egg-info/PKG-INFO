@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: steel-metal
+Version: 0.1.0
+Summary: Python front door to the Steel rigid-body solver on Metal (Apple silicon)
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.24
+Provides-Extra: mlx
+Requires-Dist: mlx>=0.32; extra == "mlx"
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"
+Requires-Dist: mlx>=0.32; extra == "test"
