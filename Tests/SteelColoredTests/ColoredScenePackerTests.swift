@@ -33,6 +33,10 @@ final class ColoredScenePackerTests: XCTestCase {
         for (key, value) in constants {
             guard let expected = (value as? NSNumber)?.doubleValue else { differences.append("constant \(key) is not a number in the reference"); continue }
             guard let actual = packed.constants[key] else { differences.append("constant \(key) is missing"); continue }
+            if ColoredScenePacker.additions.shiftedByEllipticBlock.contains(key), packed.constants["ANG_ART"] == 1 {
+                if actual != expected + 9 { differences.append("constant \(key) is \(actual), reference \(expected) + 9") }
+                continue
+            }
             if Float(actual) != Float(expected) { differences.append("constant \(key) is \(actual), reference \(expected)") }
         }
         for key in packed.constants.keys where constants[key] == nil && !ColoredScenePacker.additions.constants.contains(key) {

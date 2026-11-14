@@ -74,7 +74,9 @@ public enum ColoredScenePacker {
 
     /// What this packer lays out beyond the reference packing it is checked against: the tables
     /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH"], grownBuffers: [ColoredBuffer.schedule, .rows])
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH"], grownBuffers: [ColoredBuffer.schedule, .rows],
+                            // Row offsets after the elliptic block, which is longer here when the scene has one.
+                            shiftedByEllipticBlock: ["CO", "MO", "ROWS"])
 
     public static func pack(sceneFolder: URL) throws -> ColoredPackedScene {
         try pack(ColoredSceneFile(folder: sceneFolder))
@@ -475,7 +477,8 @@ public enum ColoredScenePacker {
         let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
         let ellipticOffset = torsionOffset + (torsion ? 5 : 0)
-        let complianceOffset = ellipticOffset + (angularArticulated ? 4 : 0)
+        // The elliptic block: its 5 x 5 response (4 records), then that response's spectrum (9).
+        let complianceOffset = ellipticOffset + (angularArticulated ? 13 : 0)
         let momentumOffset = complianceOffset + (compliance ? 1 : 0)
         let rowSize = momentumOffset + (momentum ? 2 : 0)
 

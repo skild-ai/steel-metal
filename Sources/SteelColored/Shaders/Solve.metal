@@ -273,6 +273,73 @@ static inline BallSolve solve_in_ball(const thread Matrix5& H, const thread Vect
     return r;
 }
 
+// The same minimizer from the block's spectrum (H = V diag(values) V', which prepare stores with
+// the row): in the eigenbasis y(alpha) = -e / (values + alpha), so each step of the search costs
+// five terms instead of a factorization and three solves. Directions H does not act on take no
+// part unless the right side pushes along them.
+struct Spectrum5 { float values[5]; float vectors[25]; };
+
+static inline BallSolve solve_in_ball(const thread Spectrum5& spectrum, const thread Vector5& c, float load, float start) {
+    BallSolve r = {};
+    float e[5], z[5] = {};
+    float cn = 0, largest = 0;
+    for (uint i = 0; i < 5u; i++) {
+        e[i] = 0;
+        for (uint k = 0; k < 5u; k++) { e[i] += spectrum.vectors[k * 5u + i] * c.v[k]; }
+        cn += e[i] * e[i];
+        largest = max(largest, spectrum.values[i]);
+    }
+    cn = sqrt(cn);
+    r.interior = !(cn > 0);
+    r.ok = true;
+    if (!(load > 0 && cn > 0)) { return r; }
+    r.ok = false;
+    float lo = 0, hi = cn / load, alpha = clamp(start, 0.0f, hi);
+    bool zero_tried = alpha == 0;
+    for (uint it = 0; it < 40u; it++) {
+        float next = -1.0f;
+        // Singular where a direction the right side pushes along has (nearly) no stiffness.
+        bool regular = true;
+        float nn = 0, wn = 0;
+        for (uint i = 0; i < 5u; i++) {
+            const float d = spectrum.values[i] + alpha;
+            if (d > 1e-6f * (largest + alpha)) {
+                z[i] = -e[i] / d;
+                nn += z[i] * z[i];
+                wn += z[i] * z[i] / d;
+            } else {
+                z[i] = 0;
+                regular = regular && e[i] == 0;
+            }
+        }
+        if (regular) {
+            const float n = sqrt(nn);
+            if (alpha == 0 && n <= load) { r.interior = true; r.ok = true; break; }
+            if (abs(n - load) <= 1e-5f * load) { r.ok = true; r.alpha = alpha; break; }
+            if (n < load) { hi = alpha; } else { lo = alpha; }
+            next = alpha + nn / wn * (n - load) / load;
+        } else {
+            lo = alpha;
+        }
+        if (hi - lo <= 1e-4f * hi) { break; }
+        if (next > lo && next < hi) { alpha = next; }
+        else if (lo > 0) { alpha = sqrt(lo * hi); }
+        else { alpha = zero_tried ? 1e-3f * hi : 0.0f; }
+        zero_tried = zero_tried || alpha == 0;
+    }
+    for (uint k = 0; k < 5u; k++) {
+        r.y.v[k] = 0;
+        for (uint i = 0; i < 5u; i++) { r.y.v[k] += spectrum.vectors[k * 5u + i] * z[i]; }
+    }
+    const float n = euclidean_norm(r.y);
+    if (n > load) { for (uint k = 0; k < 5u; k++) { r.y.v[k] *= load / n; } }
+    return r;
+}
+
+// Whether the block is solved from its spectrum: the elliptic cone without creep compliance, whose
+// matrix does not change between visits.
+constant bool spectral_block = PYRAMID == 0u && F_CREEP == 0.0f;
+
 // Minimize 0.5 y'Hy + c'y over |y| <= load. When dependent rows defeat the factorization, add a
 // proximal term 0.5 rho (y - centre / scale)' diag(H) (y - centre / scale), with rho raised tenfold
 // until the ball solve converges.
@@ -355,7 +422,7 @@ static inline Vector5 descend_on_pyramid(const thread Matrix5& H, const thread V
 // One visit of the block: H0 and g0 are the rows' response and current velocity residual, mu_in
 // the row coefficients, lambda the current impulses, load_in the normal impulse. Returns the new
 // impulses. `multiplier` carries the block's trust-region multiplier from one visit to the next.
-static inline Vector5 solve_angular_block(const thread Matrix5& H0, const thread Vector5& g0, const thread Vector5& mu_in, const thread Vector5& lambda, float load_in, thread float& multiplier) {
+static inline Vector5 solve_angular_block(const thread Matrix5& H0, const thread Spectrum5& spectrum, const thread Vector5& g0, const thread Vector5& mu_in, const thread Vector5& lambda, float load_in, thread float& multiplier) {
     const float load = max(load_in, 0.0f);
     // Without load the cone is a point: every impulse of the block is zero.
     if (!(load > 0)) { multiplier = 0; return Vector5{}; }
@@ -372,17 +439,28 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0, const thread
         H.m[k * 5u + k] += compliance.v[k]; gradient.v[k] += compliance.v[k] * lambda.v[k];
     }
     Vector5 y0 = {}, c = {}, y = {};
-    for (uint k = 0; k < 5u; k++) {
-        y0.v[k] = active.v[k] ? lambda.v[k] / mu.v[k] : 0.0f;
-        gradient.v[k] = active.v[k] ? gradient.v[k] * mu.v[k] : 0.0f;
-        for (uint l = 0; l < 5u; l++) { H.m[k * 5u + l] *= mu.v[k] * mu.v[l]; }
+    BallSolve region;
+    if (spectral_block) {
+        // In y = lambda / mu the right side is mu (g - H lambda), over the active rows.
+        for (uint k = 0; k < 5u; k++) {
+            float v = g0.v[k];
+            for (uint l = 0; l < 5u; l++) { v -= H0.m[k * 5u + l] * (active.v[l] ? lambda.v[l] : 0.0f); }
+            c.v[k] = active.v[k] ? v * mu.v[k] : 0.0f;
+        }
+        region = solve_in_ball(spectrum, c, load, multiplier);
+    } else {
+        for (uint k = 0; k < 5u; k++) {
+            y0.v[k] = active.v[k] ? lambda.v[k] / mu.v[k] : 0.0f;
+            gradient.v[k] = active.v[k] ? gradient.v[k] * mu.v[k] : 0.0f;
+            for (uint l = 0; l < 5u; l++) { H.m[k * 5u + l] *= mu.v[k] * mu.v[l]; }
+        }
+        for (uint k = 0; k < 5u; k++) {
+            float v = gradient.v[k];
+            for (uint l = 0; l < 5u; l++) { v -= H.m[k * 5u + l] * y0.v[l]; }
+            c.v[k] = active.v[k] ? v : 0.0f;
+        }
+        region = trust_region(H, c, active, load, lambda, mu_in, multiplier);
     }
-    for (uint k = 0; k < 5u; k++) {
-        float v = gradient.v[k];
-        for (uint l = 0; l < 5u; l++) { v -= H.m[k * 5u + l] * y0.v[l]; }
-        c.v[k] = active.v[k] ? v : 0.0f;
-    }
-    const BallSolve region = trust_region(H, c, active, load, lambda, mu_in, multiplier);
     y = region.y;
     multiplier = region.alpha;
     const bool sticks = region.interior && cone_norm(y) <= load;
@@ -819,7 +897,18 @@ struct Solve {
                 const Vector5 mu5 = {{r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y}};
                 const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
                 float multiplier = angular.w;
-                const Vector5 solved = solve_angular_block(H, g, mu5, old, pooled, multiplier);
+                Spectrum5 spectrum;
+                if (spectral_block && pooled > 0) {
+                    // Five eigenvalues, then the eigenvectors, in eight records after the response.
+                    float packed[32];
+                    for (uint q = 0; q < 8u; q++) {
+                        const float4 record = rows[o + EO + 4u + q];
+                        packed[q * 4u] = record.x; packed[q * 4u + 1u] = record.y; packed[q * 4u + 2u] = record.z; packed[q * 4u + 3u] = record.w;
+                    }
+                    for (uint k = 0; k < 5u; k++) { spectrum.values[k] = packed[k]; }
+                    for (uint k = 0; k < 25u; k++) { spectrum.vectors[k] = packed[5u + k]; }
+                }
+                const Vector5 solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, multiplier);
                 float d[5] = {};
                 for (uint k = 0; k < 5u; k++) { d[k] = solved.v[k] - old.v[k]; }
                 apply(ta, tb, o, response_tangent1, d[0]);

@@ -1103,7 +1103,67 @@ struct Prepare {
                 }
             }
             for (uint q = 0; q < 4u; q++) { rows[o + EO + q] = float4(H[q * 4u], H[q * 4u + 1u], H[q * 4u + 2u], H[q * 4u + 3u]); }
+            // The spectrum of the block the solve minimizes over, diag(mu) H diag(mu) with its dead
+            // rows replaced by identity rows: five eigenvalues, then the eigenvectors, row by row.
+            // With it a visit of the block costs a few vector products instead of factorizations.
+            const float mu[5] = {rows[o + 2u].w, rows[o + 2u].w, material.y, material.z, material.z};
+            float largest = 0;
+            uint diagonal[5] = {0u, 5u, 9u, 12u, 14u};
+            for (uint k = 0; k < 5u; k++) { largest = max(largest, H[diagonal[k]]); }
+            bool live[5];
+            for (uint k = 0; k < 5u; k++) { live[k] = mu[k] > 0 && H[diagonal[k]] > 1e-12f * largest; }
+            float A[25], V[25], values[5];
+            i = 0u;
+            for (uint x = 0; x < 5u; x++) {
+                for (uint y = x; y < 5u; y++) {
+                    const float h = (live[x] && live[y]) ? H[i] * mu[x] * mu[y] : (x == y ? 1.0f : 0.0f);
+                    A[x * 5u + y] = h; A[y * 5u + x] = h;
+                    i++;
+                }
+            }
+            symmetric_eigen5(A, V, values);
+            float packed[32] = {};
+            for (uint k = 0; k < 5u; k++) { packed[k] = values[k]; }
+            for (uint k = 0; k < 25u; k++) { packed[5u + k] = V[k]; }
+            for (uint q = 0; q < 8u; q++) { rows[o + EO + 4u + q] = float4(packed[q * 4u], packed[q * 4u + 1u], packed[q * 4u + 2u], packed[q * 4u + 3u]); }
+            rows[o + EO + 12u] = float4(0);
         }
+    }
+
+    // The eigenvalues and eigenvectors of a symmetric 5 x 5 matrix by cyclic Jacobi rotations:
+    // A = V diag(values) V', with the eigenvectors in V's columns. A is used up.
+    static void symmetric_eigen5(thread float* A, thread float* V, thread float* values) {
+        for (uint k = 0; k < 25u; k++) { V[k] = (k % 6u == 0u) ? 1.0f : 0.0f; }
+        for (uint sweep = 0; sweep < 8u; sweep++) {
+            float off = 0, on = 0;
+            for (uint p = 0; p < 5u; p++) {
+                on += A[p * 6u] * A[p * 6u];
+                for (uint q = p + 1u; q < 5u; q++) { off += A[p * 5u + q] * A[p * 5u + q]; }
+            }
+            if (off <= 1e-14f * on) { break; }
+            for (uint p = 0; p < 4u; p++) {
+                for (uint q = p + 1u; q < 5u; q++) {
+                    const float apq = A[p * 5u + q];
+                    if (abs(apq) <= 1e-20f) { continue; }
+                    const float theta = (A[q * 6u] - A[p * 6u]) / (2.0f * apq);
+                    const float t = (theta >= 0 ? 1.0f : -1.0f) / (abs(theta) + sqrt(theta * theta + 1.0f));
+                    const float c = rsqrt(t * t + 1.0f), sn = t * c;
+                    for (uint k = 0; k < 5u; k++) {
+                        const float akp = A[k * 5u + p], akq = A[k * 5u + q];
+                        A[k * 5u + p] = c * akp - sn * akq; A[k * 5u + q] = sn * akp + c * akq;
+                    }
+                    for (uint k = 0; k < 5u; k++) {
+                        const float apk = A[p * 5u + k], aqk = A[q * 5u + k];
+                        A[p * 5u + k] = c * apk - sn * aqk; A[q * 5u + k] = sn * apk + c * aqk;
+                    }
+                    for (uint k = 0; k < 5u; k++) {
+                        const float vkp = V[k * 5u + p], vkq = V[k * 5u + q];
+                        V[k * 5u + p] = c * vkp - sn * vkq; V[k * 5u + q] = sn * vkp + c * vkq;
+                    }
+                }
+            }
+        }
+        for (uint k = 0; k < 5u; k++) { values[k] = A[k * 6u]; }
     }
 
     // Lays the rows out by color. Each row takes its contact's color (S_PCOL); the rows go into
