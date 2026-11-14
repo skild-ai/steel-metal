@@ -20,23 +20,36 @@ let package = Package(
     products: [
         .library(name: "SteelViewer", targets: ["SteelViewer"]),
         .executable(name: "steel-viewer", targets: ["steel-viewer"]),
+        // C ABI for the Python viewer hook (python/steel_metal/viewer.py): libSteelViewerC.dylib.
+        .library(name: "SteelViewerC", type: .dynamic, targets: ["SteelViewerC"]),
     ],
     dependencies: [
         .package(name: "steel-metal", path: steelMetalPath),
         .package(name: "MetalSimRenderer", path: rendererPath),
     ],
     targets: [
+        // Drawing and the window, with no solver: visuals, the pose scene, players, camera, UI,
+        // headless capture. The Python hook links only this, next to Python's own libSteelC.
+        .target(name: "SteelViewerRender", dependencies: [
+            .product(name: "SteelCore", package: "steel-metal"),
+            .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
+        ]),
+        // Simulation sessions for demos and scene folders, and what steel-viewer needs on top.
         .target(name: "SteelViewer", dependencies: [
+            "SteelViewerRender",
             .product(name: "SteelCore", package: "steel-metal"),
             .product(name: "SteelMetal", package: "steel-metal"),
             .product(name: "SteelSceneIO", package: "steel-metal"),
             .product(name: "SteelScene", package: "steel-metal"),
             .product(name: "SteelControl", package: "steel-metal"),
             .product(name: "SteelDemos", package: "steel-metal"),
-            .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
         ]),
         .executableTarget(name: "steel-viewer", dependencies: ["SteelViewer"]),
-        .testTarget(name: "SteelViewerTests", dependencies: ["SteelViewer"]),
+        // CSteelViewer holds the public header (steel_viewer.h); SteelViewerC implements it.
+        .target(name: "CSteelViewer", path: "Sources/SteelViewerC/CSteelViewer"),
+        .target(name: "SteelViewerC", dependencies: ["CSteelViewer", "SteelViewerRender"],
+                path: "Sources/SteelViewerC/Swift"),
+        .testTarget(name: "SteelViewerTests", dependencies: ["SteelViewer", "SteelViewerRender"]),
     ],
     swiftLanguageVersions: [.v5]
 )

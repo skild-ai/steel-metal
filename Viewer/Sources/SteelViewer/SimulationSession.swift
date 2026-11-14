@@ -2,6 +2,7 @@ import SteelControl
 import SteelCore
 import SteelDemos
 import SteelMetal
+import SteelViewerRender
 
 /// A running simulation: content, a solver backend, the content's controller and a clock.
 ///

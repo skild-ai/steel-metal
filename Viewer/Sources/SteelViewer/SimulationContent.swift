@@ -1,6 +1,7 @@
 import SteelControl
 import SteelCore
 import SteelMetal
+import SteelViewerRender
 
 /// Everything a `SimulationSession` needs to simulate and draw one scene: the compiled model and
 /// its initial state, solver settings, timing, the controller and the visuals.

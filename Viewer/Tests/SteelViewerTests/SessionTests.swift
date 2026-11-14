@@ -4,6 +4,7 @@ import SteelDemos
 import SteelMetal
 import XCTest
 @testable import SteelViewer
+@testable import SteelViewerRender
 
 /// The simulation session, headless: stepping, reset, controllers, errors.
 final class SessionTests: XCTestCase {

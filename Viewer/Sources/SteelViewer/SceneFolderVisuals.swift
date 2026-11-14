@@ -1,7 +1,8 @@
-import simd
 import SteelCore
 import SteelScene
 import SteelSceneIO
+import SteelViewerRender
+import simd
 
 extension VisualScene {
     /// The visuals of a scene folder compiled with `SceneCompiler`.

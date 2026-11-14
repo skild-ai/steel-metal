@@ -3,6 +3,7 @@ import SteelCore
 import SteelDemos
 import SteelMetal
 @testable import SteelViewer
+@testable import SteelViewerRender
 
 /// Paths and small scenes shared by the viewer tests.
 enum Fixtures {

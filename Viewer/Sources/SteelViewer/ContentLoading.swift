@@ -3,6 +3,7 @@ import SteelControl
 import SteelDemos
 import SteelScene
 import SteelSceneIO
+import SteelViewerRender
 
 extension SimulationContent {
     /// A catalogued demo (`DemoCatalog`), compiled for `configuration`: backend tree budget,

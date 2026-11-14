@@ -1,6 +1,7 @@
 import Foundation
 import SteelDemos
 import SteelMetal
+import SteelViewerRender
 
 /// The `steel-viewer` command line.
 public struct ViewerArguments {

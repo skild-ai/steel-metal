@@ -3,6 +3,7 @@ import simd
 import SteelDemos
 import XCTest
 @testable import SteelViewer
+@testable import SteelViewerRender
 
 /// Offscreen rendering through the same stage as the window: images are not blank, they change
 /// as the simulation runs, and a body is drawn where the solver says it is.

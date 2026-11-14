@@ -5,6 +5,7 @@ import SteelScene
 import SteelSceneIO
 import XCTest
 @testable import SteelViewer
+@testable import SteelViewerRender
 
 /// Demo scenes and scene folders mapped to visuals and to the renderer's pose scene.
 final class VisualMappingTests: XCTestCase {

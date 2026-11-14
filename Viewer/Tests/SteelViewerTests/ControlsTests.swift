@@ -3,6 +3,7 @@ import simd
 import SteelDemos
 import XCTest
 @testable import SteelViewer
+@testable import SteelViewerRender
 
 /// Command line, HUD text, camera gestures and the external player.
 final class ArgumentsTests: XCTestCase {

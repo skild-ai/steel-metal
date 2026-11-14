@@ -1,6 +1,7 @@
-import simd
 import SteelCore
 import SteelMetal
+import SteelViewerRender
+import simd
 
 extension VisualScene {
     /// The visuals of a demo scene (`PhysicsScene`) compiled with `FPGSSceneCompiler`.
