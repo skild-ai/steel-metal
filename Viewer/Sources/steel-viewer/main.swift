@@ -21,7 +21,7 @@ func listDemos() {
 
 @MainActor
 func run(_ arguments: ViewerArguments) throws {
-    let content: SimulationContent
+    var content: SimulationContent
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
@@ -36,6 +36,11 @@ func run(_ arguments: ViewerArguments) throws {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
         content = try entry.loader(request)
+        content.reload = { choices in
+            var changed = request
+            changed.worlds = choices.worlds
+            return try entry.loader(changed)
+        }
     }
     for note in content.notes { print("note: \(note)") }
     let backend = arguments.configuration.backend
@@ -58,8 +63,13 @@ func run(_ arguments: ViewerArguments) throws {
                          ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
         }
     } else {
+        // GPU trace documents need Metal's capture layer, enabled before the first device exists.
+        if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
         let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused, concurrent: true)
-        ViewerWindow.run(stage: stage, title: "\(content.name) — steel-viewer")
+        if let failure = ViewerWindow.run(stage: stage, title: "\(content.name) — steel-viewer", options: arguments.window) {
+            throw ViewerError.rendering("GPU capture: \(failure)")
+        }
+        if let trace = arguments.window.gpuTrace { print("wrote \(trace.path)") }
     }
 }
 

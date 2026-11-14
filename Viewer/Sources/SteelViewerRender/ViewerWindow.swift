@@ -6,8 +6,10 @@ import SwiftUI
 @MainActor
 public enum ViewerWindow {
     /// Shows `stage` in a window titled `title` and returns when the window is closed (or the
-    /// application is asked to quit). Call it on the main thread.
-    public static func run(stage: ViewerStage, title: String) {
+    /// application is asked to quit). Call it on the main thread. `options` can close the window
+    /// after a fixed time and capture a GPU trace; a capture failure is returned.
+    @discardableResult
+    public static func run(stage: ViewerStage, title: String, options: WindowOptions = WindowOptions()) -> String? {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         if app.mainMenu == nil { app.mainMenu = makeMenu() }
@@ -22,6 +24,21 @@ public enum ViewerWindow {
         window.delegate = closer
         model.onFinished = { [weak window] in window?.close() }
         stage.onProfileComplete = { [weak window] in window?.close() }
+        if let seconds = options.quitAfter {
+            Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak window] _ in
+                MainActor.assumeIsolated { window?.close() }
+            }
+        }
+        var capture: GPUTraceCapture?
+        if let url = options.gpuTrace {
+            let made = GPUTraceCapture(device: stage.renderer.device, url: url, frames: options.captureFrames,
+                                       delay: options.captureDelay)
+            capture = made
+            stage.beforeFrame = { [weak window] in
+                // A capture alone closes the window when done; with --quit-after the timer does.
+                if made.frameWillDraw(), options.quitAfter == nil { window?.close() }
+            }
+        }
         window.center()
         window.makeKeyAndOrderFront(nil)
         app.activate(ignoringOtherApps: true)
@@ -32,6 +49,11 @@ public enum ViewerWindow {
             if let error = stage.player.status.error { print("profile: the simulation stopped: \(error)") }
         }
         withExtendedLifetime((closer, model)) {}
+        stage.beforeFrame = nil
+        guard let capture else { return nil }
+        if let failure = capture.failure { return failure }
+        if case .finished = capture.state { return nil }
+        return "the window closed before the GPU capture finished"
     }
 
     private static func makeMenu() -> NSMenu {

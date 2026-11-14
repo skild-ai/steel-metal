@@ -36,6 +36,16 @@ final class ArgumentsTests: XCTestCase {
                 guard case .invalidArgument = error as? ViewerError else { return XCTFail("\(arguments): \(error)") }
             }
         }
+        let window = try ViewerArguments.parse(["demo", "pyramid", "--quit-after", "8", "--capture-gputrace", "/tmp/f.gputrace",
+                                                 "--capture-frames", "2"]).window
+        XCTAssertEqual(window.quitAfter, 8)
+        XCTAssertEqual(window.gpuTrace?.path, "/tmp/f.gputrace")
+        XCTAssertEqual(window.captureFrames, 2)
+        for bad in [["demo", "pyramid", "--capture-gputrace", "/tmp/f.trace"],
+                    ["demo", "pyramid", "--quit-after", "0"],
+                    ["demo", "pyramid", "--headless", "--output", "/tmp/x.png", "--quit-after", "1"]] {
+            XCTAssertThrowsError(try ViewerArguments.parse(bad), "\(bad)")
+        }
         XCTAssertEqual(try ViewerArguments.parse([]).command, .help)
         XCTAssertEqual(try ViewerArguments.parse(["list"]).command, .list)
         XCTAssertTrue(ViewerArguments.usage.contains("metal-serial"), "backends come from the solver's modes")
