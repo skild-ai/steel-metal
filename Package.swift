@@ -23,12 +23,12 @@ let package = Package(
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
-        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal"]),
+        .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         // Compiles a loaded scene folder into the FPGS solver model (Documentation/SceneToModel.md).
         .target(name: "SteelScene", dependencies: ["SteelSceneIO", "SteelCore", "SteelMetal"]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
-        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
+        .testTarget(name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelCollision"]),
         .testTarget(name: "SteelDemosTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.

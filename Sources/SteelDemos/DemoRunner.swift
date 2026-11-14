@@ -59,6 +59,9 @@ public struct DemoRunConfiguration: Sendable {
     /// Constraint rows per world; nil = the compiler's recommendation. The
     /// runner grows it (and restarts) if a step overflows it.
     public var rowsPerWorld: Int?
+    /// Built-in narrow phase or SteelCollision's producers (the default
+    /// uses the producer wherever the built-in one is inexact).
+    public var contacts: DemoContactSource = .automatic
 
     public init() {}
 
@@ -91,6 +94,8 @@ public struct DemoRunResult: Sendable {
     public var demo: String
     public var configuration: DemoRunConfiguration
     public var contactSupport: DemoContactSupport
+    /// Whether contacts came from SteelCollision's producer.
+    public var usesContactProducer = false
     public var warnings: [String]
     public var bodiesPerWorld: Int
     public var dofsPerWorld: Int
@@ -195,7 +200,8 @@ public enum DemoRunner {
         guard config.frames >= 0 else { throw DemoRunError.invalidConfiguration("steps must be nonnegative") }
         guard config.substeps >= 1 else { throw DemoRunError.invalidConfiguration("substeps must be at least 1") }
         let support = DemoContactSupport.classify(scene)
-        if case .requiresExternalContacts(let why) = support {
+        let useProducer = config.contacts.usesProducer(support)
+        if case .requiresExternalContacts(let why) = support, !useProducer {
             throw DemoRunError.unavailable(name, why)
         }
         let frameDt = config.frameDt ?? scene.settings.dt
@@ -208,6 +214,7 @@ public enum DemoRunner {
             bodiesPerWorld: 0, dofsPerWorld: 0, frameDt: frameDt, framesCompleted: 0,
             compileSeconds: 0, setupSeconds: 0, stepSeconds: 0, gpuSeconds: nil,
             failure: nil, summary: nil)
+        result.usesContactProducer = useProducer
 
         let budget: FPGSSceneCompiler.TreeBudget = config.backend == .cpu ? .cpu : .metal
         let clock = ContinuousClock()
@@ -230,8 +237,12 @@ public enum DemoRunner {
         // Like avbd-metal's app, grow the row capacity when a step overflows
         // it, and restart from the initial state so the run stays exact.
         for _ in 0..<8 {
-            switch attempt(result, scene: scene, compiled: compiled, configuration: config,
-                           capacity: capacity, dt: dt, frameDt: frameDt, recorder: recorder) {
+            let outcome = useProducer
+                ? attemptWithProducer(result, scene: scene, compiled: compiled, configuration: config,
+                                      capacity: capacity, dt: dt, frameDt: frameDt, recorder: recorder)
+                : attempt(result, scene: scene, compiled: compiled, configuration: config,
+                          capacity: capacity, dt: dt, frameDt: frameDt, recorder: recorder)
+            switch outcome {
             case .done(let finished):
                 return finished
             case .overflow(let demanded):
@@ -244,7 +255,7 @@ public enum DemoRunner {
         return result
     }
 
-    private enum Attempt {
+    enum Attempt {
         case done(DemoRunResult)
         case overflow(demanded: Int)
     }
@@ -367,10 +378,10 @@ public enum DemoRunner {
                             brokenClosures: brokenClosures, recorder: recorder))
     }
 
-    private static func finish(_ partial: DemoRunResult, state: FPGSState,
-                               kinematics: FPGSCPUSolver, peakRows: Int, rowCapacity: Int,
-                               brokenClosures: Int,
-                               recorder: DemoTrajectoryRecorder?) -> DemoRunResult {
+    static func finish(_ partial: DemoRunResult, state: FPGSState,
+                       kinematics: FPGSCPUSolver, peakRows: Int, rowCapacity: Int,
+                       brokenClosures: Int,
+                       recorder: DemoTrajectoryRecorder?) -> DemoRunResult {
         var result = partial
         result.summary = summarize(state, kinematics: kinematics, peakRows: peakRows,
                                    rowCapacity: rowCapacity, brokenClosures: brokenClosures)
