@@ -254,7 +254,8 @@ final class SteelSimulation {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        let model = try builder.makeModel(worlds: worlds)
+        var model = try builder.makeModel(worlds: worlds)
+        try Self.applyWorldParameters(desc, to: &model)
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
@@ -269,6 +270,37 @@ final class SteelSimulation {
         dofsPerWorld = model.dofCount / worlds
         linksPerWorld = model.bodyCount / worlds
         dt = desc.dt
+    }
+
+    /// Per-world masses, frictions and drive gains (domain randomization).
+    /// Every replica starts from the same template, so world w owns bodies
+    /// [w * links, (w + 1) * links) and DOFs [w * dofs, (w + 1) * dofs).
+    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout FPGSModel) throws {
+        let bodies = model.bodyCount, dofs = model.dofCount
+        func values(_ pointer: UnsafePointer<Float>?, _ count: Int, _ name: String,
+                    _ valid: (Float) -> Bool) throws -> [Float]? {
+            guard let pointer else { return nil }
+            let array = Array(UnsafeBufferPointer(start: pointer, count: count))
+            if let index = array.firstIndex(where: { !$0.isFinite || !valid($0) }) {
+                throw SteelCError.invalid("\(name)[\(index)] = \(array[index]) is out of range")
+            }
+            return array
+        }
+        if let scale = try values(desc.link_mass_scale, bodies, "link_mass_scale", { $0 > 0 }) {
+            for body in 0..<bodies {
+                model.bodyMass[body] *= scale[body]
+                model.bodyInertia[body] *= scale[body]
+            }
+        }
+        if let friction = try values(desc.link_friction, bodies, "link_friction", { $0 >= 0 }) {
+            model.bodyFriction = friction
+        }
+        if let scale = try values(desc.drive_gain_scale, dofs, "drive_gain_scale", { $0 >= 0 }) {
+            for dof in 0..<dofs {
+                model.targetKe[dof] *= scale[dof]
+                model.targetKd[dof] *= scale[dof]
+            }
+        }
     }
 
     /// The MTLBuffer, byte offset, shape and direction of a buffer id.

@@ -13,6 +13,7 @@ from .errors import (CapacityError, InvalidArgumentError, MetalError, NonFiniteS
                      SteelError, UnsupportedModelError)
 from ._native import shader_directory
 from .model import Box, Capsule, Ground, Link, Model, Pose, Sphere, free_box, pendulum_chain, quadruped
+from .randomization import WorldParameters, randomize
 from .sim import Buffer, Sim, Snapshot
 
 __version__ = _lib.steel_version_string().decode()
@@ -20,5 +21,5 @@ __version__ = _lib.steel_version_string().decode()
 __all__ = [
     "Box", "Buffer", "CapacityError", "Capsule", "Ground", "InvalidArgumentError", "Link", "MetalError", "Model",
     "NonFiniteStateError", "Pose", "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError",
-    "UnsupportedModelError", "free_box", "pendulum_chain", "quadruped", "shader_directory", "__version__",
+    "UnsupportedModelError", "WorldParameters", "free_box", "pendulum_chain", "quadruped", "randomize", "shader_directory", "__version__",
 ]

@@ -60,6 +60,9 @@ class SimDesc(ctypes.Structure):
         ("contact_response", ctypes.c_int32),
         ("options_preset", ctypes.c_int32),
         ("failure_policy", ctypes.c_int32),
+        ("link_mass_scale", ctypes.POINTER(ctypes.c_float)),
+        ("link_friction", ctypes.POINTER(ctypes.c_float)),
+        ("drive_gain_scale", ctypes.POINTER(ctypes.c_float)),
     ]
 
 

@@ -10,6 +10,7 @@ import numpy as np
 from . import _dlpack, _native as native
 from .errors import InvalidArgumentError
 from .model import Model
+from .randomization import WorldParameters, model_dofs
 
 # A world selection: None (every world), a bool mask of length `worlds`, or a
 # sequence/array of world indices.
@@ -133,7 +134,8 @@ class Sim:
     when a world fails (row capacity or non-finite state): "raise" (the step
     raises; stepping raises SimFailedError until the failed worlds are
     restored), "isolate" (flag them in ``failed`` and keep going) or "reset"
-    (reset them at the end of the step).
+    (reset them at the end of the step). ``world_parameters`` sets per-world
+    masses, frictions and drive gains (domain randomization; see ``randomize``).
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -142,7 +144,8 @@ class Sim:
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0, solve_mode: str = "serial",
                  contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
-                 max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16):
+                 max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
+                 world_parameters: Optional[WorldParameters] = None):
         for name, value, table in (("solve_mode", solve_mode, native.SOLVE_MODE),
                                    ("contact_response", contact_response, native.CONTACT_RESPONSE),
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
@@ -165,6 +168,19 @@ class Sim:
         desc.velocity_iterations = int(velocity_iterations)
         desc.max_rows_per_world = int(max_rows_per_world)
         desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
+        keep = []  # parameter arrays stay alive until the sim is created
+        if world_parameters is not None:
+            links = sum(len(a) for a in model.articulations)
+            for name, width in (("link_mass_scale", links), ("link_friction", links),
+                                ("drive_gain_scale", model_dofs(model))):
+                values = getattr(world_parameters, name)
+                if values is None:
+                    continue
+                array = np.ascontiguousarray(np.asarray(values, dtype=np.float32))
+                if array.shape != (int(worlds), width):
+                    raise InvalidArgumentError(f"{name} has shape {array.shape}, expected ({int(worlds)}, {width})")
+                keep.append(array)
+                setattr(desc, name, array.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
@@ -174,6 +190,7 @@ class Sim:
         self._handle = handle
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
+        self.world_parameters = world_parameters
         self.substeps = int(substeps)
         self.solve_mode, self.contact_response, self.preset, self.on_failure = (
             solve_mode, contact_response, preset, on_failure)

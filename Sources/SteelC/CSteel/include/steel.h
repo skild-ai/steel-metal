@@ -193,11 +193,16 @@ typedef struct steel_sim_desc {
     steel_contact_response contact_response;
     steel_options_preset options_preset;
     steel_failure_policy failure_policy;
+    /* Per-world model parameters (domain randomization), each NULL for the
+       model's own values. Arrays are world-major. */
+    const float *link_mass_scale;   /* [worlds * links_per_world], > 0: scales mass and inertia */
+    const float *link_friction;     /* [worlds * links_per_world], >= 0: replaces the link's friction */
+    const float *drive_gain_scale;  /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial + immediate, default options, 12
    iterations, 0 velocity iterations, 64 rows, 16 contact pairs per world,
-   strict failures. */
+   strict failures, no per-world parameters. */
 void steel_sim_desc_init(steel_sim_desc *desc);
 
 /* Copies the model; the model handle may be destroyed afterwards. Compiles
