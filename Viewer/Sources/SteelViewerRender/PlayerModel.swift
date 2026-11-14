@@ -49,7 +49,9 @@ public final class PlayerModel: ObservableObject {
     public func resetCamera() { stage.resetCamera() }
 
     func refresh() {
-        let current = player.status
+        var current = player.status
+        current.framesPerSecond = stage.framesPerSecond
+        current.renderMilliseconds = stage.renderMilliseconds
         if current != status { status = current }
         if (player as? ExternalPlayer)?.isFinished == true { onFinished?() }
     }

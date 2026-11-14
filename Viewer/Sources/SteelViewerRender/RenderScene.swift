@@ -97,6 +97,7 @@ public final class RenderScene {
         }
         do {
             try scene.setPoses(packedPositions: packedPositions, packedRotations: packedRotations)
+            shownPoses = nil
         } catch {
             throw ViewerError.simulation("the solver produced an invalid body pose: \(error)")
         }
@@ -115,6 +116,28 @@ public final class RenderScene {
             throw ViewerError.rendering("cannot bind the pose buffers: \(error)")
         }
     }
+
+    /// Draws `poses` from now on, read in place (the pose scene snapshots them when it encodes a
+    /// frame, so the caller may hand the buffers back to a writer after the draw call).
+    public func show(_ poses: PoseBuffers) throws {
+        guard poses.worlds == worlds, poses.posesPerWorld == renderBodiesPerWorld else {
+            throw ViewerError.rendering("pose buffers do not match the scene's layout")
+        }
+        guard poses.isValid else { throw ViewerError.simulation("the solver produced an invalid body pose") }
+        if shownPoses !== poses {
+            do {
+                try scene.bindPoseBuffers(positions: poses.positions, rotations: poses.rotations)
+            } catch {
+                throw ViewerError.rendering("cannot bind the pose buffers: \(error)")
+            }
+            shownPoses = poses
+        } else {
+            scene.posesDidChange()
+        }
+    }
+
+    /// The pose buffers `show` bound last (nil after `update(poses:)`).
+    public private(set) var shownPoses: PoseBuffers?
 
     /// Records that bound pose buffers were rewritten.
     public func posesDidChange() { scene.posesDidChange() }

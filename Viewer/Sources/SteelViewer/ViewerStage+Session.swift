@@ -3,13 +3,18 @@ import SteelDemos
 import SteelViewerRender
 
 extension ViewerStage {
-    /// A stage that plays `content` on `backend` with a `SessionPlayer`, on the default Metal device.
-    public static func session(_ content: SimulationContent, backend: DemoBackend, playing: Bool) throws -> ViewerStage {
+    /// A stage that plays `content` on `backend`, on the default Metal device: with a
+    /// `SessionPlayer` stepping on the main thread (headless capture, tests), or, `concurrent`, with
+    /// a `ConcurrentSessionPlayer` stepping on a thread of its own (the window).
+    public static func session(_ content: SimulationContent, backend: DemoBackend, playing: Bool,
+                               concurrent: Bool = false) throws -> ViewerStage {
         guard let device = MTLCreateSystemDefaultDevice() else { throw ViewerError.rendering("no Metal device") }
         let session = try SimulationSession(content: content, backend: backend)
         let scene = try RenderScene(device: device, visuals: content.visuals, worlds: content.worlds,
                                     poses: session.bodyPoses())
-        return try ViewerStage(player: SessionPlayer(session: session, renderScene: scene, playing: playing),
-                               device: device)
+        let player: Player = concurrent
+            ? try ConcurrentSessionPlayer(session: session, renderScene: scene, playing: playing)
+            : SessionPlayer(session: session, renderScene: scene, playing: playing)
+        return try ViewerStage(player: player, device: device)
     }
 }

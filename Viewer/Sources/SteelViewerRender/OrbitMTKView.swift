@@ -13,12 +13,51 @@ final class OrbitMTKView: MTKView {
         self.stage = stage
         super.init(frame: .zero, device: stage.renderer.device)
         stage.renderer.configure(self)
+        autoResizeDrawable = false
+        updateFrameRate()
+        timing = FrameTimingDelegate(stage: stage)
+        delegate = timing
     }
+
+    /// The draw-timing delegate (the view holds its delegate weakly).
+    private var timing: FrameTimingDelegate?
 
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("OrbitMTKView is created in code") }
 
     override var acceptsFirstResponder: Bool { true }
+
+    /// Sizes the drawable to the view times the backing scale times the quality's resolution scale.
+    func updateDrawableSize() {
+        let scale = (window?.backingScaleFactor ?? 2) * stage.quality.resolutionScale
+        let size = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
+        if drawableSize != size { drawableSize = size }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateDrawableSize()
+    }
+
+    /// Draws at the screen's highest refresh rate (`STEEL_VIEWER_FPS` overrides it). Asking for less
+    /// than the panel's rate made each draw wait about half a frame for its drawable on the main
+    /// thread (measured 8 ms per frame at 60 on this Mac), time that input handling then lacks.
+    func updateFrameRate() {
+        let screen = window?.screen ?? NSScreen.main
+        preferredFramesPerSecond = ProcessInfo.processInfo.environment["STEEL_VIEWER_FPS"].flatMap(Int.init)
+            ?? screen?.maximumFramesPerSecond ?? 60
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateFrameRate()
+        updateDrawableSize()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+    }
 
     override func mouseDown(with event: NSEvent) {
         let panning = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)

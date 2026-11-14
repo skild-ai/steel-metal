@@ -45,10 +45,20 @@ func run(_ arguments: ViewerArguments) throws {
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
         print("\(content.name) on \(backend): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
-              + (status.millisecondsPerStep.map { String(format: ", %.3f ms/step", $0) } ?? ""))
+              + (status.millisecondsPerFrame.map { ms in
+                  String(format: ", %.3f ms/frame", ms)
+                      + (status.substeps.map { $0 > 1 ? String(format: " (%d substeps of %.3f ms)", $0, ms / Double($0)) : "" } ?? "")
+              } ?? ""))
         print(files.count == 1 ? "wrote \(files[0].path)" : "wrote \(files.count) images to \(headless.output.path)")
+        if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_BENCH"], let frames = Int(value), frames > 0 {
+            stage.quality = RenderQuality.fromEnvironment()
+            let ms = try RenderBenchmark.millisecondsPerFrame(stage: stage, width: headless.width, height: headless.height,
+                                                              frames: frames)
+            print(String(format: "render benchmark: %.3f ms/frame at %dx%d (%@)", ms, headless.width, headless.height,
+                         ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
+        }
     } else {
-        let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused)
+        let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused, concurrent: true)
         ViewerWindow.run(stage: stage, title: "\(content.name) — steel-viewer")
     }
 }

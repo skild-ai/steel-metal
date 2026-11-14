@@ -21,10 +21,16 @@ public enum ViewerWindow {
         let closer = WindowCloser()
         window.delegate = closer
         model.onFinished = { [weak window] in window?.close() }
+        stage.onProfileComplete = { [weak window] in window?.close() }
         window.center()
         window.makeKeyAndOrderFront(nil)
         app.activate(ignoringOtherApps: true)
         app.run()
+        stage.player.stop()
+        if let profile = FrameProfile.shared {
+            print(profile.report())
+            if let error = stage.player.status.error { print("profile: the simulation stopped: \(error)") }
+        }
         withExtendedLifetime((closer, model)) {}
     }
 

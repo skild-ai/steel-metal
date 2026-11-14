@@ -64,7 +64,6 @@ public final class ExternalPlayer: Player {
 
     public var status: PlayerStatus {
         PlayerStatus(title: title, backend: "external", worlds: worlds, time: time(), frame: frame,
-                     millisecondsPerStep: nil, gpuMillisecondsPerStep: nil, realTimeFactor: nil,
                      isPlaying: isPlaying && !isFinished, speed: speed, error: error, notes: [])
     }
 }

@@ -2,9 +2,11 @@ import simd
 import SteelCore
 import SteelViewerRender
 
-/// Plays a `SimulationSession` in real time (times `speed`): each drawn frame steps as many
-/// simulation frames as wall-clock time owes, at most `maximumFramesPerDraw`; when the solver is
-/// slower than that, the simulation falls behind real time instead of stalling the display.
+/// Plays a `SimulationSession` on the main thread, inside the draw callback: each drawn frame steps
+/// as many simulation frames as wall-clock time owes, at most `maximumFramesPerDraw`. Used for
+/// headless capture and tests, where frames are stepped explicitly and synchronously (and poses
+/// come from forward kinematics of the host state, as they always have); the window uses
+/// `ConcurrentSessionPlayer`, which steps on a thread of its own.
 @MainActor
 public final class SessionPlayer: Player {
     public let session: SimulationSession
@@ -44,7 +46,8 @@ public final class SessionPlayer: Player {
         guard frames > 0, error == nil else { return }
         do {
             try session.step(frames: frames)
-            try renderScene.update(poses: session.bodyPoses())
+            let poses = FrameProfile.measure(.kinematics) { session.bodyPoses() }
+            try FrameProfile.measure(.poses) { try renderScene.update(poses: poses) }
         } catch {
             self.error = "\(error)"
             isPlaying = false
@@ -101,14 +104,20 @@ public final class SessionPlayer: Player {
         requestedSteps = 0
     }
 
+    /// Changes the solver settings now (see `SimulationSession.apply(_:)`).
+    public func apply(_ settings: SimulationSettings) throws { try session.apply(settings) }
+
     public var status: PlayerStatus {
         let stats = session.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        return PlayerStatus(title: session.content.name, backend: session.backend.description,
-                            worlds: session.content.worlds, time: session.time, frame: session.frame,
-                            millisecondsPerStep: known(stats.millisecondsPerStep),
-                            gpuMillisecondsPerStep: stats.gpuMillisecondsPerStep.flatMap(known),
-                            realTimeFactor: known(stats.realTimeFactor), isPlaying: isPlaying, speed: speed,
-                            error: error ?? session.failure?.description, notes: session.content.notes)
+        var status = PlayerStatus(title: session.content.name, backend: session.currentBackend.description,
+                                  worlds: session.content.worlds, time: session.time, frame: session.frame,
+                                  isPlaying: isPlaying, speed: speed,
+                                  error: error ?? session.failure?.description, notes: session.content.notes)
+        status.substeps = session.settings.substeps
+        status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
+        status.gpuMillisecondsPerFrame = stats.gpuMillisecondsPerFrame.flatMap(known)
+        status.capacityFactor = known(stats.capacityFactor)
+        return status
     }
 }

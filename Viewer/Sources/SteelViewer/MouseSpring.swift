@@ -16,7 +16,7 @@ public enum DragPolicy: Equatable, Sendable {
 /// explicit-spring stability bounds for the grabbed body's own mass m and the substep dt:
 /// k = min(50 max(1, m), 0.2 m / dt^2), c = min(8 max(1, m), 0.5 m / dt), so light bodies do not
 /// launch when grabbed.
-public struct MouseSpring: Equatable {
+public struct MouseSpring: Equatable, Sendable {
     /// Solver body (global index, world-major).
     public var body: Int
     /// Grab point in the body frame.

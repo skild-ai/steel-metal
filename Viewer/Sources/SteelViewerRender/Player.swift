@@ -22,6 +22,8 @@ public protocol Player: AnyObject {
     func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>)
     /// Lets go.
     func release()
+    /// Stops background work (a simulation thread) when the viewer closes.
+    func stop()
 }
 
 extension Player {
@@ -29,6 +31,7 @@ extension Player {
     public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool { false }
     public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {}
     public func release() {}
+    public func stop() {}
 }
 
 /// What the heads-up display shows.
@@ -39,32 +42,44 @@ public struct PlayerStatus: Equatable {
     /// Simulated seconds.
     public var time: Double
     public var frame: Int
-    /// Wall-clock milliseconds per solver step (all worlds), smoothed; nil when unknown.
-    public var millisecondsPerStep: Double?
-    public var gpuMillisecondsPerStep: Double?
-    /// Simulated seconds per wall-clock second of stepping, smoothed; nil when unknown.
+    /// Solver substeps per frame.
+    public var substeps: Int?
+    /// Wall-clock milliseconds to step one frame (all its substeps, all worlds), smoothed.
+    public var millisecondsPerFrame: Double?
+    /// GPU milliseconds of one frame's solver work, smoothed (Metal only).
+    public var gpuMillisecondsPerFrame: Double?
+    /// Simulated seconds advanced per wall-clock second, measured while playing (1 = real time);
+    /// nil when not measured (paused, or an external loop).
     public var realTimeFactor: Double?
+    /// How much faster than real time stepping alone could run, from the solver time per frame.
+    public var capacityFactor: Double?
+    /// Frames drawn per second (set by the stage).
+    public var framesPerSecond: Double?
+    /// Milliseconds the renderer spends on a frame: CPU encoding plus GPU execution (set by the stage).
+    public var renderMilliseconds: Double?
     public var isPlaying: Bool
     public var speed: Double
     /// The error that stopped the simulation, if any.
     public var error: String?
-    /// Approximations made when loading, shown once.
+    /// Approximations made when loading (the HUD shows their count; the settings panel the text).
     public var notes: [String]
 
     public init(title: String, backend: String, worlds: Int, time: Double, frame: Int,
-                millisecondsPerStep: Double?, gpuMillisecondsPerStep: Double?, realTimeFactor: Double?,
                 isPlaying: Bool, speed: Double, error: String?, notes: [String]) {
         self.title = title
         self.backend = backend
         self.worlds = worlds
         self.time = time
         self.frame = frame
-        self.millisecondsPerStep = millisecondsPerStep
-        self.gpuMillisecondsPerStep = gpuMillisecondsPerStep
-        self.realTimeFactor = realTimeFactor
         self.isPlaying = isPlaying
         self.speed = speed
         self.error = error
         self.notes = notes
+    }
+
+    /// Playing, measured, and slower than the requested speed (by more than 5%).
+    public var isBehindRealTime: Bool {
+        guard isPlaying, let realTimeFactor else { return false }
+        return realTimeFactor < 0.95 * speed
     }
 }
