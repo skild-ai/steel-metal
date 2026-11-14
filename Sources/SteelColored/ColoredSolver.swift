@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import simd
 
 /// The parameter block of one substep, as the kernels declare it (`StepParams` in Common.metal).
 private struct StepParameters {
@@ -43,6 +44,17 @@ public final class ColoredSolver {
     /// Whether the GPU is held at its working clock between frames.
     public var keepsGPUWarm: Bool { keepWarm != nil }
     public private(set) var frame = 0
+    /// Substeps per frame, from 1 to `ColoredScenePacker.Capacity.substeps`. Starts at the scene's.
+    public var substeps: Int {
+        didSet { precondition((1...ColoredScenePacker.Capacity.substeps).contains(substeps), "substeps out of range") }
+    }
+    /// Solver iterations per substep. Starts at the scene's.
+    public var iterations: Int
+    /// Gravity. Starts at the scene's.
+    public var gravity: SIMD3<Float>
+    /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
+    /// compiles that iteration into its kernels.
+    public var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
     /// GPU seconds the last completed frame took.
     public private(set) var lastFrameGPUSeconds: Double = 0
 
@@ -68,6 +80,7 @@ public final class ColoredSolver {
     private var phase: Double = 0
     private var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
     private let completion = NSLock()
+    private let bodyTable: Int
     private let keepWarm: GPUKeepWarm?
 
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
@@ -76,6 +89,9 @@ public final class ColoredSolver {
         precondition(MemoryLayout<StepParameters>.stride == 112, "StepParameters must match StepParams in Common.metal")
         self.scene = scene
         self.device = device
+        substeps = scene.substeps
+        iterations = scene.iterations
+        gravity = scene.gravity
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
         self.queue = queue
         queue.label = "steel colored step"
@@ -94,8 +110,9 @@ public final class ColoredSolver {
             return Int(value)
         }
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
-        parameters = try makeBuffer(parameterStride * scene.substeps * (Self.framesInFlight + 1), "step parameters")
+        parameters = try makeBuffer(parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
 
+        bodyTable = try constant("SF_BODY")
         let shapes = try constant("NS"), contacts = try constant("MAXC")
         let shaders = ColoredShaders(constants: scene.constants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
@@ -145,10 +162,33 @@ public final class ColoredSolver {
     /// orientation (x, y, z, w) at `2 b + 1`.
     public var poses: MTLBuffer { buffers[.poses]! }
 
-    /// Pulls a point of a body toward a target with the mouse spring, until `releasePick`.
-    public func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
-        pick = (SIMD4(localPoint, Float(body)), SIMD4(target, 1))
+    /// Body b's frame in the world, from its centre-of-mass pose: position and orientation
+    /// (x, y, z, w). Reads the poses of the last completed frame.
+    public func bodyFrame(_ body: Int) -> (position: SIMD3<Float>, orientation: SIMD4<Float>) {
+        let pose = poses.contents().bindMemory(to: SIMD4<Float>.self, capacity: scene.bodyCount * 2)
+        let centre = pose[body * 2], q = pose[body * 2 + 1]
+        return (SIMD3(centre.x, centre.y, centre.z) - Self.rotate(q, centreOfMass(body)), q)
     }
+
+    /// A body's centre of mass in its own frame.
+    public func centreOfMass(_ body: Int) -> SIMD3<Float> {
+        let records = buffers[.sceneFloats]!.contents().bindMemory(to: SIMD4<Float>.self, capacity: bodyTable + scene.bodyCount * 8)
+        let record = records[bodyTable + body * 8 + 1]
+        return SIMD3(record.x, record.y, record.z)
+    }
+
+    private static func rotate(_ q: SIMD4<Float>, _ v: SIMD3<Float>) -> SIMD3<Float> {
+        let u = SIMD3(q.x, q.y, q.z)
+        return v + 2 * simd_cross(u, simd_cross(u, v) + q.w * v)
+    }
+
+    /// Pulls a point of a body, given in the body's frame, toward a target with the mouse spring,
+    /// until `releasePick`.
+    public func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
+        pick = (SIMD4(localPoint - centreOfMass(body), Float(body)), SIMD4(target, 1))
+    }
+    /// Moves the target of the current pick.
+    public func movePick(to target: SIMD3<Float>) { pick?.target = SIMD4(target, 1) }
     public func releasePick() { pick = nil }
 
     public var statistics: ColoredStatistics {
@@ -169,11 +209,11 @@ public final class ColoredSolver {
         commands.label = "steel frame \(frame)"
         encoder.label = "colored step"
         let block = frame % (Self.framesInFlight + 1)
-        for substep in 0..<scene.substeps {
-            let slot = block * scene.substeps + substep
+        for substep in 0..<substeps {
+            let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
-            encoder.pushDebugGroup("substep \(substep + 1) of \(scene.substeps)")
+            encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
             for dispatch in dispatches {
                 encoder.setComputePipelineState(dispatch.pipeline)
                 for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
@@ -210,15 +250,15 @@ public final class ColoredSolver {
 
     private func writeParameters(slot: Int, substep: Int) {
         var block = StepParameters()
-        block.dt = Float(1 / scene.framesPerSecond / Double(scene.substeps))
+        block.dt = Float(1 / scene.framesPerSecond / Double(substeps))
         block.substep = UInt32(substep)
         block.parity = UInt32(substepCount % 2)
-        block.iterations = UInt32(scene.iterations)
+        block.iterations = UInt32(iterations)
         block.phase = Float(phase)
         block.frameDt = Float(1 / scene.framesPerSecond)
         block.baumgarte = scene.settings.baumgarte
         block.maxDepenetration = scene.settings.maxDepenetration
-        block.gravity = SIMD4(scene.gravity, 0)
+        block.gravity = SIMD4(gravity, 0)
         block.warmStartScale = scene.settings.warmStartScale
         block.targetFrames = scene.settings.targetFrames
         block.drivenDofs = scene.settings.drivenDofs
