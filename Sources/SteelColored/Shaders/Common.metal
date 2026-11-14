@@ -55,6 +55,14 @@ static inline uint hash(uint x) {
     return x;
 }
 
+// The friction-anchor table follows the contact warm-start table in `warm`: keys at AK (two
+// generations of AH slots), then AVN words per slot at AV holding the pair key, the anchor index,
+// and the anchor, its displacement, its tangent impulse and the normal, all in body a's frame.
+constant uint AK = 10u * WH;
+constant uint AV = 10u * WH + 2u * AH;
+constant uint AVN = 14u;
+static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + k), 1u); }
+
 // The body table: eight float4 per body.
 //   0: inverse mass, kind (1 free, 2 articulation link, 3 immovable link), articulation, link
 //   1: centre of mass in the body frame, mass
