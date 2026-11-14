@@ -48,9 +48,10 @@ inline bool fpgs_prop_first_tangent(int i, int m, uint w,
     const device int* rowType, const device int* rowParent)
 {
     uint gi = w * MAX_ROWS + i;
-    return rowType[gi] == ROW_FRICTION && i + 1 < m
-        && rowType[gi + 1] == ROW_FRICTION && rowParent[gi] == rowParent[gi + 1]
-        && i == rowParent[gi] + 1;
+    int t = rowType[gi];
+    return (t == ROW_FRICTION || t == ROW_ROLLING) && i + 1 < m
+        && rowType[gi + 1] == t && rowParent[gi] == rowParent[gi + 1]
+        && (t == ROW_FRICTION ? i == rowParent[gi] + 1 : rowType[gi - 1] != ROW_ROLLING);
 }
 
 // One thread per world: classify rows, count the contact-bearing bodies that
@@ -98,7 +99,7 @@ kernel void fpgs_prop_prepare(
         uint gi = w * MAX_ROWS + i;
         slotBody[gi] = int2(PROP_DENSE);
         int t = rowType[gi];
-        if (t != ROW_CONTACT && t != ROW_FRICTION) continue;
+        if (t != ROW_CONTACT && t != ROW_FRICTION && t != ROW_ROLLING && t != ROW_SPIN) continue;
         const device float* Jb = bodyRowJ + gi * ROW_STRIDE;
         int b0 = as_type<int>(Jb[ROW_STRIDE - 2]);
         int b1 = as_type<int>(Jb[ROW_STRIDE - 1]);

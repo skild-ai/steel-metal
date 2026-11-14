@@ -140,6 +140,8 @@ private struct Builder {
         /// Static shapes: (world, shape, pose, friction, restitution, scene shape).
         var statics: [(world: Int, shape: FPGSShape, pose: Transform, friction: Float, restitution: Float, sceneShape: Int)] = []
         var grounds: [(world: Int, friction: Float, restitution: Float, sceneShape: Int)] = []
+        /// Free-rigid (torsional, rolling) friction [m] per scene shape, gated by condim 4 / 6.
+        var angular: [Int: SIMD2<Float>] = [:]
         var margin: Float = 0.004
         /// Scene shapes that take part in collision (group != 0, valid geometry).
         var active: Set<Int> = []
@@ -151,9 +153,6 @@ private struct Builder {
         let dt = scene.substepDuration
         var settings = try SceneCompiler.solverSettings(scene, dt: dt) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
-        }
-        if scene.solver.bool("enable_joint_friction") == true {
-            try report(.jointFriction, "solver.enable_joint_friction", "FPGS has no joint Coulomb or load-dependent friction")
         }
 
         // Worlds.
@@ -250,6 +249,7 @@ private struct Builder {
                     model.bodyShape[g] = body.shape
                     model.bodyFriction[g] = body.friction
                     model.bodyRestitution[g] = body.restitution
+                    model.bodyAngularFriction[g] = SIMD2(body.torsionalFriction, body.rollingFriction)
                     model.bodyGravityScale[g] = body.gravityScale
                     localBody += 1
                 }
@@ -396,14 +396,28 @@ private struct Builder {
         for (i, s) in scene.shapes.enumerated() {
             let loc = "shapes[\(i)]"
             if s.resolvedGroup == 0 { continue }   // collides with nothing
-            if s.resolvedCondim >= 4 {
-                try report(.contactMaterial, "\(loc).condim", "torsional/rolling friction (condim \(s.resolvedCondim)) is not in FPGS")
+            // Steel's free-rigid angular friction (steel:condim, MuJoCo's 3/4/6): torsional from 4,
+            // rolling from 6, used on contacts between free bodies or a free body and static geometry.
+            let condim = s.resolvedCondim
+            if ![3, 4, 6].contains(condim) {
+                try report(.contactMaterial, "\(loc).condim", "steel:condim must be 3, 4 or 6, got \(condim)")
             }
+            let torsional = condim >= 4 ? s.muTorsional ?? 0 : 0
+            let rolling = condim >= 6 ? s.muRolling ?? 0 : 0
+            if !(torsional.isFinite && torsional >= 0 && rolling.isFinite && rolling >= 0) {
+                try report(.contactMaterial, "\(loc).mu_torsional", "torsional/rolling coefficients must be finite and non-negative")
+            }
+            plan.angular[i] = SIMD2(Float(max(torsional, 0)), Float(max(rolling, 0)))
             if let r = s.torsionRadius, r > 0 {
                 try report(.contactMaterial, "\(loc).torsion_radius", "Steel's contact torsion patch radius is not in FPGS")
             }
-            let friction = Float(s.mu)
-            let restitution = settings.restitution ? Float(s.restitution ?? 0) : 0
+            // Steel scales every shape's coefficient by contact_friction_scale and clamps each
+            // restitution to [0, 1] (non-finite as 0) before combining (kernels.py
+            // mixed_contact_restitution).
+            let friction = Float(s.mu * settings.frictionScale)
+            let authoredRestitution = s.restitution ?? 0
+            let restitution = settings.restitution && authoredRestitution.isFinite
+                ? Float(min(max(authoredRestitution, 0), 1)) : 0
             let w = s.resolvedWorld
             if worldCount > 1 && s.body >= 0 && w != bodyWorld(s.body) {
                 throw fail(.worlds, "\(loc).world", "shape world \(w) differs from its body's world \(bodyWorld(s.body))")
@@ -575,6 +589,9 @@ private struct Builder {
                 friction: shape?.friction ?? 0.8,
                 restitution: shape?.restitution ?? 0,
                 gravityScale: bodies.hasGravity(b) ? 1 : 0))
+            let angular = shape.flatMap { plan.angular[$0.sceneShape] } ?? .zero
+            fbodies[fbodies.count - 1].torsionalFriction = angular.x
+            fbodies[fbodies.count - 1].rollingFriction = angular.y
             world.sceneBody.append(b)
             world.sceneJoint.append(j)
         }
@@ -642,6 +659,19 @@ private struct Builder {
         let scalar = type == .revolute || type == .prismatic
         for (k, sd) in range.enumerated() {
             let fd = ds + k
+            // Dry joint friction (Steel enable_joint_friction): rows on prismatic, revolute and ball
+            // DOFs (D6 compiles to these). Steel rejects friction on other joint types; its
+            // load-dependent term is not implemented here.
+            let friction = settings.jointFriction ? joints.friction[sd] : 0
+            if friction != 0 {
+                if !(friction.isFinite && friction > 0) || type == .free || type == .fixed {
+                    throw fail(.jointFriction, "\(loc).friction", "joint friction \(friction) on a \(type) dof; Steel accepts finite non-negative friction on prismatic, revolute, ball and D6 dofs")
+                }
+            }
+            if settings.jointFriction && joints.frictionLoadCoefficient(dof: sd) > 0 {
+                try report(.jointFriction, "\(loc).friction_load_coefficient", "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)")
+            }
+            model.jointFriction[fd] = Float(max(friction, 0))
             let ke = joints.ke[sd], kd = joints.kd[sd]
             let driven = ke > 0 || kd > 0
             let lower = joints.lower[sd], upper = joints.upper[sd]
@@ -805,6 +835,7 @@ private struct Builder {
             model.groundEnabled = true
             model.groundFriction = g.friction
             model.groundRestitution = g.restitution
+            model.groundAngularFriction = plan.angular[g.sceneShape] ?? .zero
         } else {
             model.groundEnabled = false
         }
@@ -827,6 +858,7 @@ private struct Builder {
             model.staticPoses.append(s.pose)
             model.staticFriction.append(s.friction)
             model.staticRestitution.append(s.restitution)
+            model.staticAngularFriction.append(plan.angular[s.sceneShape] ?? .zero)
         }
     }
 

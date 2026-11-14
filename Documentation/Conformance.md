@@ -38,6 +38,35 @@ reset tests are where the missing history reset shows.
 
 ## Status
 
+**Update (ws/friction):** the preset now also selects Newton's `fixed_normal` friction with persistent
+friction patches (D6 closed), Steel's rebound target for restitution, and Newton's free-root
+integration (explicit angular damping after the pose update and the first-order rotation update, D5
+closed); the built-in box-plane collision emits corners in Newton's order. Result on CPU and Metal
+serial: every free-running golden passes except `floating_base_propagation`; the one-step replays of
+`chain` / `chain_limits_drive` keep their expected failures. Documentation/Friction.md has the friction
+inventory and the new friction goldens (`box_slide`, `box_slide_point`, `box_slide_shared`,
+`box_spin`, `incline_combine`, `bounce`).
+
+| Golden | CPU | Metal serial | Max over horizon (CPU) |
+| --- | --- | --- | --- |
+| `box_drop` | pass | pass | body_pos 9.5e-8 m (was 3.2e-6 > 2e-6 at step 49) |
+| `multi_world` | pass | pass | body_pos 2.4e-6 m (was 2.6e-4 at step 41) |
+| `floating_base` | pass | pass | body_pos 1.7e-6 m (was 5.1e-5 > 5e-5 at step 33) |
+| `floating_base_propagation` | fail (expected) | fail (expected) | body_pos 5.8e-5 > 5e-5 at step 52, the first leg contact; flight matches to 1e-7 m |
+| others (`chain`, `chain_limits_drive`, `incline_*`, `reset_worlds`, friction goldens) | pass | pass | |
+
+How the remaining causes were isolated (experiments, not kept as tests): `box_drop` replayed against a
+Newton run with `friction_anchor_beta=0` passed at 7.7e-8 m before patches existed here, which located
+D6; with patches the landing still turned the box's yaw the other way until the box-plane corners
+were emitted in Newton's order (the two diagonal anchors' rows were swapped). `floating_base` matched
+to 1e-7 m per body in flight except for a 1e-4 rad/s per step drift of the angular velocity, the size
+of the free-root damping `d dt w`; moving the damping after integration (D5) closed it and
+`multi_world`'s spinning boxes with it. `floating_base_propagation` matches in flight; its error starts
+at the first leg contact (one capsule-end anchor on an articulated link) and is identical on CPU and
+Metal, while the same contacts under the immediate response match, and it is unchanged when both
+Newton and steel-metal use point friction (`friction_anchor_beta=0`: 5.9e-5 m at step 52): the
+difference is in the propagation sweep, not in the friction formulation, and is not yet isolated.
+
 **Update (ws/parity):** the compiler now starts from `FPGSOptions.newtonSteel` (semi-implicit Euler,
 no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
 maps `articulated_contact_response="propagation"`. With it `chain`, `chain_limits_drive`,
@@ -167,7 +196,7 @@ FPGS paths to `Sources/SteelMetal/`.
 - **To change**: make the load optional or much smaller (Newton runs float32 without it), or apply it
   only to articulations whose pivot actually collapses.
 
-### D5. Angular damping of free roots: explicit after the solve vs implicit in the solve
+### D5. Angular damping of free roots: explicit after the solve vs implicit in the solve (closed under the preset)
 
 - **Newton**: `w *= max(1 - d dt, 0)` on free-root bodies after integration (`kernels.py:953-955`,
   docstring `solver_steel.py:1791-1794`).
@@ -176,7 +205,7 @@ FPGS paths to `Sources/SteelMetal/`.
 - **Effect**: second order in `d dt = 2e-4`; not separable in the goldens (masked by D1/D2).
 - **To change**: nothing unless a golden with strong damping shows it.
 
-### D6. Contact friction formulation
+### D6. Contact friction formulation (closed under the preset, Documentation/Friction.md)
 
 - **Newton**: individual normal rows per contact, friction at up to two locations per contact region
   with persistent anchors (`friction_patches.py:4-27`, `friction_anchor_beta = 0.2`).

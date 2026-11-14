@@ -1,0 +1,471 @@
+import simd
+import SteelCore
+
+// Newton SolverSteel's persistent friction patches (`friction_patches.py`,
+// commit a7a32688), used by `FPGSFrictionModel.newtonFixedNormal` with a
+// positive `FPGSOptions.frictionAnchorBeta`.
+//
+// Normal contacts are never reduced. The contacts of one body pair whose
+// normals, contact planes and friction coefficients agree form a region; its
+// friction acts at up to two anchors along the footprint's principal extent,
+// which share the region's total normal impulse. An anchor carries its
+// tangential displacement across steps (following the pose increments of both
+// bodies) and its friction rows add `frictionAnchorBeta * displacement / dt`.
+// Anchors are released when their region is unloaded, or when it slides at the
+// Coulomb limit against the friction it carries.
+//
+// FPGS contacts arrive grouped by collider pair (one convex shape per body), so
+// a Newton body pair is one FPGS pair and every member of a region shares its
+// shapes: Newton's shape-adjacency flood reduces to "the seed and every later
+// unowned contact compatible with it". The Metal port is the "Newton friction
+// patches" section of Shaders/fpgs.metal; both follow this file line by line.
+
+/// Newton's tolerances (`friction_patches.py`). Lengths scale with the smaller
+/// body's bounding radius `r`.
+enum FPGSFrictionPatchTolerance {
+    /// `_compatible` and `_build`: normals agree within about six degrees.
+    static let normalCosine: Float = 0.995
+    /// `_compatible`: contact planes within `0.02 r` along the seed normal.
+    static let planeOffset: Float = 0.02
+    /// `_compatible`: contacts within `2 r` of the seed.
+    static let regionRadiusSquared: Float = 4
+    /// `_prepare`: lower bound of the body radius [m].
+    static let minimumRadius: Float = 1.0e-4
+    /// `_build`: two anchors when the farthest member is beyond `1e-8 r^2`.
+    static let twoAnchorSeparation: Float = 1.0e-8
+    /// `_build`: an isotropic footprint keeps its canonical farthest pair.
+    static let isotropicSpread: Float = 1.0e-6
+    /// `_SUPPORT_EDGE_FRACTION`: members within this fraction of the principal
+    /// extent of an end give that end's anchor its offset and height.
+    static let supportEdgeFraction: Float = 0.05
+    static let supportEdgeMinimum: Float = 1.0e-5
+    /// `_build` history gates: separation along the normal `0.1 r`, anchor
+    /// midpoint off the contact plane `0.05 r`, support witnesses within
+    /// `1e-5 r` of the envelope, carried slip within `0.1 r` (squared 0.01).
+    static let anchorNormalSeparation: Float = 0.1
+    static let anchorPlaneOffset: Float = 0.05
+    static let supportGapSlack: Float = 1.0e-5
+    static let carriedSlipSquared: Float = 0.01
+    /// `_build`: a span shorter than `1e-4 r` carries translation only.
+    static let partnerSpanSquared: Float = 1.0e-8
+    /// `_SLIP_SATURATION_TOLERANCE` and the opposing-slip speed of
+    /// `finish_patch_impulses` (`1e-5 r / dt` per unit of Coulomb radius).
+    static let slipSaturation: Float = 0.05
+    static let slipSpeed: Float = 1.0e-5
+}
+
+/// Newton's tangent basis (`friction.py` `contact_tangent_basis`). The patch
+/// footprint statistics use it so the principal axis, and therefore which
+/// member carries which anchor, matches Newton's.
+@inline(__always)
+func fpgsNewtonTangentBasis(_ n: F3) -> (F3, F3) {
+    var t0 = simd_cross(n, F3(1, 0, 0))
+    if simd_length_squared(t0) < 1.0e-12 { t0 = simd_cross(n, F3(0, 1, 0)) }
+    t0 = simd_normalize(t0)
+    return (t0, simd_normalize(simd_cross(n, t0)))
+}
+
+/// `_pose_motion`: the rigid pose increment's SE(3) logarithm evaluated at a
+/// world point (midpoint form). An unchanged pose has no motion.
+func fpgsPoseMotion(current: Transform, previous: Transform, at point: F3) -> F3 {
+    let x0 = previous.position, x1 = current.position
+    let r0 = previous.rotation, r1 = current.rotation
+    if x0 == x1 && r0.vector == r1.vector { return .zero }
+    var rotation = r1 * r0.inverse
+    if rotation.real < 0 { rotation = Quat(vector: -rotation.vector) }
+    let vector = rotation.imag
+    let sine = simd_length(vector)
+    var angular = 2 * vector
+    let translation = x1 - x0
+    var linear = translation
+    if sine > 1.0e-6 {
+        let halfAngle = atan2(sine, rotation.real)
+        let axis = vector / sine
+        angular = (2 * halfAngle) * axis
+        let scale = halfAngle * rotation.real / sine
+        linear = scale * translation + (1 - scale) * simd_dot(axis, translation) * axis
+    }
+    return linear + simd_cross(angular, point - 0.5 * (x0 + x1))
+}
+
+/// `_carried_displacement`: a stored spring displacement, parallel-transported
+/// from its old normal into the current tangent plane. Both vectors are world.
+func fpgsCarriedDisplacement(_ error: F3, oldNormal: F3, normal: F3) -> F3 {
+    var error = error
+    let cosine = simd_dot(oldNormal, normal)
+    if cosine > 0 {
+        let axis = simd_cross(oldNormal, normal)
+        let crossError = simd_cross(axis, error)
+        error += crossError + simd_cross(axis, crossError) / (1 + cosine)
+    }
+    return error
+}
+
+/// One friction region of a pair: its members (indices into the pair's
+/// contacts, in contact order, seed first) and its one or two anchors.
+struct FPGSFrictionRegion: Equatable {
+    var members: [Int]
+    var anchors: [(contact: Int, location: F3)]
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.members == b.members && a.anchors.count == b.anchors.count
+            && zip(a.anchors, b.anchors).allSatisfy { $0.contact == $1.contact && $0.location == $1.location }
+    }
+}
+
+/// `_build` without history: the regions of one pair and their anchor
+/// locations. `centers` are the witness midpoints, `normals` the frame normals
+/// (Newton's canonical body order), `mu` the combined coefficients, `radius`
+/// the pair's body radius.
+func fpgsFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Float) -> [FPGSFrictionRegion] {
+    typealias T = FPGSFrictionPatchTolerance
+    let count = centers.count
+    var owner = [Int](repeating: -1, count: count)
+    var regions: [FPGSFrictionRegion] = []
+    func compatible(_ seed: Int, _ c: Int) -> Bool {
+        let d = centers[c] - centers[seed]
+        return simd_dot(normals[seed], normals[c]) >= T.normalCosine && mu[seed] == mu[c]
+            && abs(simd_dot(d, normals[seed])) <= T.planeOffset * radius
+            && simd_length_squared(d) <= T.regionRadiusSquared * radius * radius
+    }
+    func precedes(_ p: F3, _ q: F3) -> Bool {
+        p.x < q.x || (p.x == q.x && (p.y < q.y || (p.y == q.y && p.z < q.z)))
+    }
+    for seed in 0..<count where owner[seed] < 0 {
+        owner[seed] = seed
+        var members = [seed]
+        var first = seed
+        for c in (seed + 1)..<max(count, seed + 1) where owner[c] < 0 && compatible(seed, c) {
+            owner[c] = seed
+            members.append(c)
+            if precedes(centers[c], centers[first]) { first = c }
+        }
+        var second = first
+        var separation: Float = 0
+        for c in members {
+            let distance = simd_length_squared(centers[c] - centers[first])
+            if distance > separation { separation = distance; second = c }
+        }
+        let anchorCount = separation > T.twoAnchorSeparation * radius * radius ? 2 : 1
+        var location0 = centers[first], location1 = centers[second]
+        if anchorCount == 2 {
+            let origin = location0
+            let normal = normals[seed]
+            let (t0, t1) = fpgsNewtonTangentBasis(normal)
+            // Double-precision moments: contact-order roundoff must not give an
+            // isotropic footprint a spurious principal axis.
+            var sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0
+            var sumCenter = SIMD3<Double>.zero
+            for c in members {
+                let offset = centers[c] - origin
+                let x = Double(simd_dot(offset, t0)), y = Double(simd_dot(offset, t1))
+                sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y
+                sumCenter += SIMD3<Double>(centers[c])
+            }
+            let n = Double(members.count)
+            let xx = Float(sxx - sx * sx / n), xy = Float(sxy - sx * sy / n), yy = Float(syy - sy * sy / n)
+            let spread = ((xx - yy) * (xx - yy) + 4 * xy * xy).squareRoot()
+            if spread > T.isotropicSpread * (xx + yy) {
+                let largest = 0.5 * (xx + yy + spread)
+                var axis2 = xx >= yy ? SIMD2<Float>(largest - yy, xy) : SIMD2<Float>(xy, largest - xx)
+                axis2 = simd_normalize(axis2)
+                let axis = axis2.x * t0 + axis2.y * t1
+                var low: Float = 1.0e30, high: Float = -1.0e30
+                for c in members {
+                    let projection = simd_dot(centers[c] - origin, axis)
+                    if projection < low { low = projection; first = c }
+                    if projection > high { high = projection; second = c }
+                }
+                let centroid = F3(sumCenter / n)
+                location0 = centroid + simd_dot(centers[first] - centroid, axis) * axis
+                location1 = centroid + simd_dot(centers[second] - centroid, axis) * axis
+                var across = simd_cross(normal, axis)
+                across = simd_normalize(across - axis * simd_dot(across, axis))
+                var sum0 = SIMD3<Double>.zero, sum1 = SIMD3<Double>.zero
+                var count0 = 0, count1 = 0
+                let tolerance = max(T.supportEdgeMinimum * radius, T.supportEdgeFraction * (high - low))
+                for c in members {
+                    let projection = simd_dot(centers[c] - origin, axis)
+                    if projection <= low + tolerance { sum0 += SIMD3<Double>(centers[c]); count0 += 1 }
+                    if projection >= high - tolerance { sum1 += SIMD3<Double>(centers[c]); count1 += 1 }
+                }
+                let end0 = F3(sum0 / Double(count0)), end1 = F3(sum1 / Double(count1))
+                location0 += simd_dot(end0 - centroid, across) * across
+                location1 += simd_dot(end1 - centroid, across) * across
+                location0 += simd_dot(end0 - centroid, normal) * normal
+                location1 += simd_dot(end1 - centroid, normal) * normal
+            }
+        }
+        var anchors = [(contact: first, location: location0)]
+        if anchorCount == 2 { anchors.append((contact: second, location: location1)) }
+        regions.append(FPGSFrictionRegion(members: members, anchors: anchors))
+    }
+    return regions
+}
+
+/// One anchor's carried state (`_PatchFrame` fields of a valid contact), stored
+/// at the contact's position in its pair. Vectors are in the frame body `a`'s
+/// local coordinates (world when `a` is static), points in their own body's.
+struct FPGSFrictionAnchorRecord {
+    var anchorA = F3.zero
+    var anchorB = F3.zero
+    var surfaceA = F3.zero
+    var surfaceB = F3.zero
+    var normal = F3.zero
+    var displacement = F3.zero
+    var mu: Float = 0
+    /// Region of the anchor: its seed's position in the pair.
+    var owner = -1
+    var valid = false
+    /// World-local index of the first friction row, -1 without rows.
+    var row = -1
+}
+
+/// The carried anchors of one collider pair and the poses of its frame bodies
+/// at the build that wrote them (Newton's `previous_q`).
+struct FPGSFrictionPatchHistory {
+    var records = [FPGSFrictionAnchorRecord](repeating: .init(), count: FPGSWarmLayout.contactsPerPair)
+    var poseA = Transform.identity
+    var poseB = Transform.identity
+    var step = Int.min
+    var world = -1
+    /// The pair's body radius `r`.
+    var radius: Float = 1
+}
+
+/// One anchor of the current step: where its friction rows act, the share of
+/// the region's load it carries, and its tangential displacement in the
+/// contact's own body order (A minus B), world.
+struct FPGSFrictionAnchorRows {
+    var location: F3
+    var share: Float
+    var displacement: F3
+}
+
+extension FPGSCPUSolver {
+    /// Newton's canonical body order of a pair (`_prepare`): body `a` has the
+    /// lower key, a static side the higher one. True when that swaps A and B.
+    @inline(__always)
+    func frictionFrameFlipped(bodyA: Int, bodyB: Int) -> Bool {
+        let keyA = bodyA >= 0 ? bodyA : Int.max, keyB = bodyB >= 0 ? bodyB : Int.max
+        return keyA > keyB
+    }
+
+    @inline(__always)
+    private func worldPoint(_ body: Int, _ p: F3) -> F3 { body >= 0 ? bodyQ[body].point(p) : p }
+    @inline(__always)
+    private func localPoint(_ body: Int, _ p: F3) -> F3 { body >= 0 ? bodyQ[body].inverse.point(p) : p }
+    @inline(__always)
+    private func worldVector(_ body: Int, _ v: F3) -> F3 { body >= 0 ? bodyQ[body].vector(v) : v }
+    @inline(__always)
+    private func localVector(_ body: Int, _ v: F3) -> F3 { body >= 0 ? bodyQ[body].inverse.vector(v) : v }
+
+    /// The pair's body radius `r` (`_prepare`): the smaller bounding radius of
+    /// its dynamic bodies.
+    func frictionPairRadius(bodyA: Int, bodyB: Int) -> Float {
+        var r: Float = 1.0e10
+        if bodyA >= 0 { r = min(r, bodyRadius[bodyA]) }
+        if bodyB >= 0 { r = min(r, bodyRadius[bodyB]) }
+        return max(r, FPGSFrictionPatchTolerance.minimumRadius)
+    }
+
+    /// `_build` for one pair: regions, anchors, and each anchor's carried
+    /// displacement matched against the previous step's anchors. Writes this
+    /// step's records into `frictionPatchHistory[pairId]`; the rows are
+    /// emitted by the caller (region by region) and `finishFrictionPatches`
+    /// releases anchors after the solve.
+    func buildFrictionPatches(_ group: ArraySlice<ContactPoint>, pairId: Int)
+        -> (regions: [FPGSFrictionRegion], anchors: [Int: FPGSFrictionAnchorRows]) {
+        typealias T = FPGSFrictionPatchTolerance
+        let contacts = Array(group)
+        let first = contacts[0]
+        let flipped = frictionFrameFlipped(bodyA: first.bodyA, bodyB: first.bodyB)
+        let a = flipped ? first.bodyB : first.bodyA
+        let b = flipped ? first.bodyA : first.bodyB
+        let r = frictionPairRadius(bodyA: a, bodyB: b)
+        // Frame normal from b to a; witnesses in frame order.
+        let normals = contacts.map { flipped ? $0.normal : -$0.normal }
+        let centers = contacts.map { 0.5 * ($0.pointA + $0.pointB) }
+        let witnessA = contacts.map { flipped ? $0.pointB : $0.pointA }
+        let witnessB = contacts.map { flipped ? $0.pointA : $0.pointB }
+        let regions = fpgsFrictionRegions(centers: centers, normals: normals,
+                                          mu: contacts.map(\.friction), radius: r)
+
+        var previous = frictionPatchHistory[pairId]
+        let hasPrevious = previous.step == stepCounter - 1
+        if !hasPrevious {
+            for k in previous.records.indices { previous.records[k].valid = false }
+        }
+        var used = [Bool](repeating: false, count: previous.records.count)
+        let supportGapLimit = max(options.contactMargin, 0)
+        func motion(at point: F3) -> F3 {
+            guard hasPrevious else { return .zero }
+            var m = F3.zero
+            if a >= 0 { m += fpgsPoseMotion(current: bodyQ[a], previous: previous.poseA, at: point) }
+            if b >= 0 { m -= fpgsPoseMotion(current: bodyQ[b], previous: previous.poseB, at: point) }
+            return m
+        }
+        func carried(_ p: Int, normal: F3) -> F3 {
+            fpgsCarriedDisplacement(worldVector(a, previous.records[p].displacement),
+                                    oldNormal: worldVector(a, previous.records[p].normal), normal: normal)
+        }
+        func supportGap(_ p: Int, normal: F3) -> Float {
+            simd_dot(worldPoint(a, previous.records[p].surfaceA) - worldPoint(b, previous.records[p].surfaceB), normal)
+        }
+
+        var current = FPGSFrictionPatchHistory()
+        current.poseA = a >= 0 ? bodyQ[a] : .identity
+        current.poseB = b >= 0 ? bodyQ[b] : .identity
+        current.step = stepCounter
+        current.world = first.world
+        current.radius = r
+        var anchors: [Int: FPGSFrictionAnchorRows] = [:]
+        for region in regions {
+            let share = 1 / Float(region.anchors.count)
+            for (c, location) in region.anchors {
+                let n = normals[c]
+                let surfaceA = localPoint(a, witnessA[c]), surfaceB = localPoint(b, witnessB[c])
+                let currentGap = simd_dot(witnessA[c] - witnessB[c], n)
+                let envelope = max(currentGap, supportGapLimit) + T.supportGapSlack * r
+                let pairMotion = motion(at: location)
+                var chosen = -1
+                var nearest: Float = 1.0e30
+                for p in previous.records.indices where previous.records[p].valid && !used[p]
+                    && previous.records[p].mu == contacts[c].friction {
+                    let oldNormal = worldVector(a, previous.records[p].normal)
+                    guard simd_dot(oldNormal, n) >= T.normalCosine else { continue }
+                    let pa = worldPoint(a, previous.records[p].anchorA)
+                    let pb = worldPoint(b, previous.records[p].anchorB)
+                    let delta = pa - pb
+                    let offset = 0.5 * (pa + pb) - location
+                    let distance = simd_length_squared(offset)
+                    guard distance < nearest, distance <= T.regionRadiusSquared * r * r,
+                          abs(simd_dot(delta, n)) <= T.anchorNormalSeparation * r,
+                          abs(simd_dot(offset, n)) <= T.anchorPlaneOffset * r,
+                          supportGap(p, normal: n) <= envelope else { continue }
+                    let error = carried(p, normal: n) + pairMotion
+                    let tangential = error - n * simd_dot(error, n)
+                    guard simd_length_squared(tangential) <= T.carriedSlipSquared * r * r else { continue }
+                    chosen = p
+                    nearest = distance
+                }
+                var error = F3.zero
+                if chosen >= 0 {
+                    used[chosen] = true
+                    error = carried(chosen, normal: n)
+                    let oldCenter = 0.5 * (worldPoint(a, previous.records[chosen].anchorA)
+                        + worldPoint(b, previous.records[chosen].anchorB))
+                    // Two carried samples describe a planar rigid displacement;
+                    // evaluate that field at the new anchor.
+                    for partner in previous.records.indices where partner != chosen
+                        && previous.records[partner].valid
+                        && previous.records[partner].owner == previous.records[chosen].owner {
+                        let otherNormal = worldVector(a, previous.records[partner].normal)
+                        if simd_dot(otherNormal, n) < T.normalCosine || supportGap(partner, normal: n) > envelope { break }
+                        let otherCenter = 0.5 * (worldPoint(a, previous.records[partner].anchorA)
+                            + worldPoint(b, previous.records[partner].anchorB))
+                        var span = otherCenter - oldCenter
+                        span -= n * simd_dot(span, n)
+                        let spanSquared = simd_length_squared(span)
+                        if spanSquared > T.partnerSpanSquared * r * r {
+                            let otherError = carried(partner, normal: n)
+                            let spin = simd_dot(otherError - error, simd_cross(n, span)) / spanSquared
+                            error = 0.5 * (error + otherError)
+                                + spin * simd_cross(n, location - 0.5 * (oldCenter + otherCenter))
+                        }
+                        break
+                    }
+                    error += pairMotion
+                    error -= n * simd_dot(error, n)
+                }
+                current.records[c] = FPGSFrictionAnchorRecord(
+                    anchorA: localPoint(a, location), anchorB: localPoint(b, location),
+                    surfaceA: surfaceA, surfaceB: surfaceB,
+                    normal: localVector(a, n), displacement: localVector(a, error),
+                    mu: contacts[c].friction, owner: region.members[0], valid: true, row: -1)
+                anchors[c] = FPGSFrictionAnchorRows(location: location, share: share,
+                                                    displacement: flipped ? -error : error)
+            }
+        }
+        frictionPatchHistory[pairId] = current
+        return (regions, anchors)
+    }
+
+    /// `finish_patch_impulses` after the solve, from the final generalized
+    /// velocity: an unloaded region releases its anchors; an anchor whose
+    /// friction is saturated and opposes the tangential motion at its location
+    /// releases too. Merely resting at the Coulomb limit keeps the history.
+    /// The motion is `J v` of the anchor's friction rows (this step's
+    /// Jacobians) where Newton evaluates the published body velocities at the
+    /// end-of-step pose (Documentation/Friction.md).
+    func finishFrictionPatches(velocity: [Float], dt: Float) {
+        typealias T = FPGSFrictionPatchTolerance
+        for pair in frictionPatchHistory.indices where frictionPatchHistory[pair].step == stepCounter {
+            let world = frictionPatchHistory[pair].world
+            let r = rows[world]
+            for k in frictionPatchHistory[pair].records.indices {
+                let record = frictionPatchHistory[pair].records[k]
+                guard record.valid, record.row >= 0 else { continue }
+                let first = record.row
+                let load = frictionNormalLoad(r, first)
+                if load <= 0 {
+                    frictionPatchHistory[pair].records[k].valid = false
+                    continue
+                }
+                let radius = max(r.mu[first] * load, 0)
+                let tangent = SIMD2(r.lambda[first], r.lambda[first + 1])
+                let slip = SIMD2(rowDotVelocity(world, first, velocity) - r.targetVelocity[first],
+                                 rowDotVelocity(world, first + 1, velocity) - r.targetVelocity[first + 1])
+                if radius > 0, simd_length(tangent) >= (1 - T.slipSaturation) * radius,
+                   simd_dot(slip, tangent) < -radius * (T.slipSpeed * frictionPatchHistory[pair].radius / dt) {
+                    frictionPatchHistory[pair].records[k].valid = false
+                }
+            }
+        }
+    }
+
+    /// Newton's free-rigid (torsional, rolling) coefficients of a contact [m]
+    /// (k `free_rigid_angular_friction_coefficients`, caf): the larger of its
+    /// two sides', or the options' overrides; zero unless each side is a free
+    /// rigid body or static geometry. A static side is the ground's or the
+    /// static shape's of the built-in pair; external streams carry none, so
+    /// their static side counts as the ground.
+    func freeRigidAngularFriction(_ contact: ContactPoint, pairId: Int) -> SIMD2<Float> {
+        guard isFreeRigidOrStatic(contact.bodyA), isFreeRigidOrStatic(contact.bodyB) else { return .zero }
+        func side(_ body: Int) -> SIMD2<Float> {
+            if body >= 0 { return model.bodyAngularFriction[body] }
+            if pairId < pairBodyB.count, Int(pairBodyA[pairId]) == max(contact.bodyA, contact.bodyB),
+               pairBodyB[pairId] <= -2 {
+                let k = Int(-2 - pairBodyB[pairId])
+                return k < model.staticAngularFriction.count ? model.staticAngularFriction[k] : .zero
+            }
+            return model.groundAngularFriction
+        }
+        var angular = simd_max(side(contact.bodyA), side(contact.bodyB))
+        if let torsional = options.freeRigidTorsionalFriction { angular.x = torsional }
+        if let rolling = options.freeRigidRollingFriction { angular.y = rolling }
+        return simd_max(angular, .zero)
+    }
+
+    /// A body on Newton's free-body route: a free-rooted articulation with no
+    /// other degree of freedom (Metal: `fpgs_free_rigid_or_static`).
+    func isFreeRigidOrStatic(_ body: Int) -> Bool {
+        guard body >= 0 else { return true }
+        let art = Int(model.jointArticulation[jointOfBody(body)])
+        return model.articulationRootIsFree[art] != 0 && model.articulationDofCount[art] == 6
+    }
+
+    /// Normal load of a friction row's Coulomb disk: its region's normal
+    /// impulses with patches (Newton `patch_normal_load`), else its own
+    /// contact's.
+    @inline(__always)
+    func frictionNormalLoad(_ r: Rows, _ friction: Int) -> Float {
+        let region = r.frictionLoad[friction]
+        guard region.y != 0 else { return max(r.lambda[r.parent[friction]], 0) }
+        var load: Float = 0
+        for k in 0..<Int32.bitWidth where region.y & (1 << Int32(k)) != 0 {
+            load += r.lambda[Int(region.x) + k]
+        }
+        return load
+    }
+}

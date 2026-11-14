@@ -74,6 +74,11 @@ public struct FPGSJoint: Sendable {
     public var limitUpper: Float
     /// Symmetric velocity limit magnitude; <= 0 or non-finite = unlimited.
     public var velocityLimit: Float
+    /// Dry joint friction per DOF [N or N m] (Newton `joint_friction` with
+    /// `enable_joint_friction`, MuJoCo `frictionloss`): one row per DOF of a
+    /// prismatic, revolute or ball joint whose impulse is bounded by
+    /// `friction * dt` around a zero-velocity target. Zero builds no row.
+    public var friction: Float = 0
 
     public init(type: FPGSJointType, parent: Int32, child: Int32,
                 parentAnchor: Transform = .identity,
@@ -119,6 +124,12 @@ public struct FPGSBody: Sendable {
     public var shape: FPGSShape
     public var friction: Float
     public var restitution: Float
+    /// Free-rigid torsional and rolling friction coefficients [m] of the body's
+    /// shape (Newton `shape_material_mu_torsional` / `_rolling`, gated by
+    /// `steel:condim` 4 / 6). Used by `FPGSFrictionModel.newtonFixedNormal` on
+    /// contacts between free bodies or a free body and static geometry.
+    public var torsionalFriction: Float = 0
+    public var rollingFriction: Float = 0
     /// Multiplier for this body's gravitational force only; inertia and
     /// response to contacts/actuation are unchanged.
     public var gravityScale: Float
@@ -463,7 +474,8 @@ public enum FPGSImpactModel: String, Sendable, CaseIterable, Hashable {
     case analyticTargets
     /// Newton's single biased pass: `beta*phi/dt` when penetrating,
     /// `contactSpeculativeScale*phi/dt` (limits `phi/dt`) when separated, no
-    /// impact targets, no forced terminal pass. Restitution is not applied.
+    /// impact targets, no forced terminal pass. Restitution is Newton's rebound
+    /// target `-e * u_start` (`fpgsSteelRebound`), which replaces the bias.
     case steelBias
 }
 
@@ -595,14 +607,38 @@ public struct FPGSOptions: Sendable {
     /// Seed contact and closure rows with the previous step's impulses
     /// (Newton `contact_warmstart`, default off there).
     public var contactWarmStart: Bool = true
+    /// Contact friction law. `.newtonFixedNormal` is Newton's
+    /// `friction_mode="fixed_normal"`; see `FPGSFrictionModel`.
+    public var frictionModel: FPGSFrictionModel = .steelMetal
+    /// Newton `friction_anchor_beta` under `.newtonFixedNormal`: position gain
+    /// of the persistent friction anchors (friction rows add
+    /// `frictionAnchorBeta * displacement / dt`); `0` selects point friction.
+    /// Newton's default (`None`) is 0.2.
+    public var frictionAnchorBeta: Float = 0.2
+    /// Newton `friction_combine` / `restitution_combine` for the built-in
+    /// collision (external contact streams arrive combined).
+    public var frictionCombine: FPGSMaterialCombine = .average
+    public var restitutionCombine: FPGSMaterialCombine = .average
+    /// Newton `free_rigid_torsional_friction` / `free_rigid_rolling_friction`
+    /// [m]: replace every shape's coefficient on free-body contacts; nil keeps
+    /// the shape data.
+    /// Newton `contact_shared_anchor`: every contact row acts at the midpoint
+    /// of the two witness points (patch friction rows keep their anchors).
+    public var contactSharedAnchor = false
+    /// Newton `contact_friction_shared_anchor`: point friction rows act at the
+    /// witness midpoint.
+    public var contactFrictionSharedAnchor = false
+    public var freeRigidTorsionalFriction: Float? = nil
+    public var freeRigidRollingFriction: Float? = nil
 
     /// Newton `SolverSteel` with its constructor defaults: semi-implicit Euler,
     /// no diagonal load, Steel's contact and limit bias without analytic impact
     /// targets or a forced terminal pass, the speed-aware limit gate, and
     /// Steel's default gains (`baumgarte=0.2`, `contact_regularization=0`,
     /// `contact_speculative_scale=1`, `velocity_limit_activation_fraction=0`)
-    /// with point friction rows. Steel's persistent friction patches and its
-    /// `contact_warmstart=False` are not reproduced (see Documentation/Modes.md).
+    /// with Steel's `fixed_normal` friction and persistent friction patches
+    /// (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
+    /// Documentation/Modes.md and Documentation/Friction.md).
     public static var newtonSteel: FPGSOptions {
         var options = FPGSOptions()
         options.integrator = .semiImplicitEuler
@@ -617,6 +653,8 @@ public struct FPGSOptions: Sendable {
         options.patchWrenchContacts = false
         options.maxDepenetrationVelocity = 1.0e6
         options.contactWarmStart = false
+        options.frictionModel = .newtonFixedNormal
+        options.frictionAnchorBeta = 0.2
         return options
     }
 
@@ -681,6 +719,8 @@ public struct FPGSModel: Sendable {
     public var targetKd: [Float]
     public var passiveStiffness: [Float]
     public var passiveDamping: [Float]
+    /// Dry joint friction per DOF (`FPGSJointDesc.friction`).
+    public var jointFriction: [Float]
     public var effortLimit: [Float]
     public var limitLower: [Float]
     public var limitUpper: [Float]
@@ -694,6 +734,8 @@ public struct FPGSModel: Sendable {
     public var bodyShape: [FPGSShape]
     public var bodyFriction: [Float]
     public var bodyRestitution: [Float]
+    /// Free-rigid angular friction per body: (torsional, rolling) [m].
+    public var bodyAngularFriction: [SIMD2<Float>] = []
     public var bodyWorld: [Int32]
 
     /// Scene collider index -> replica-local FPGS body index. Static
@@ -722,6 +764,9 @@ public struct FPGSModel: Sendable {
     public var groundEnabled: Bool = true
     public var groundFriction: Float = 0.8
     public var groundRestitution: Float = 0
+    /// Free-rigid (torsional, rolling) friction [m] of the ground and of each
+    /// static shape (empty: zero).
+    public var groundAngularFriction: SIMD2<Float> = .zero
 
     /// Static collision geometry beyond the ground plane (world-fixed,
     /// shared by every world): towers, anchors, elevated platforms.
@@ -729,6 +774,7 @@ public struct FPGSModel: Sendable {
     public var staticPoses: [Transform] = []
     public var staticFriction: [Float] = []
     public var staticRestitution: [Float] = []
+    public var staticAngularFriction: [SIMD2<Float>] = []
 
     /// Collision exclusions in replica-local body indices: jointed/springed
     /// pairs never collide (their joint holds them in near-contact
@@ -781,7 +827,7 @@ public struct FPGSModel: Sendable {
         jointQStart = [0]; jointQdStart = [0]; jointArticulation = []
         jointXp = []; jointXc = []; jointAxis = []
         armature = []; targetKe = []; targetKd = []; effortLimit = []
-        passiveStiffness = []; passiveDamping = []
+        passiveStiffness = []; passiveDamping = []; jointFriction = []
         limitLower = []; limitUpper = []; velocityLimit = []
         bodyMass = []; bodyGravityScale = []; bodyInertia = []; bodyCom = []; bodyShape = []
         bodyFriction = []; bodyRestitution = []; bodyWorld = []
@@ -844,6 +890,7 @@ public struct FPGSModel: Sendable {
                         targetKd.append(joint.targetKd)
                         passiveStiffness.append(joint.passiveStiffness)
                         passiveDamping.append(joint.passiveDamping)
+                        jointFriction.append(joint.type == .free ? 0 : joint.friction)
                         initialTargetPos.append(joint.targetPosition)
                         initialTargetVel.append(joint.targetVelocity)
                         effortLimit.append(joint.effortLimit)
@@ -875,6 +922,7 @@ public struct FPGSModel: Sendable {
                     bodyShape.append(body.shape)
                     bodyFriction.append(body.friction)
                     bodyRestitution.append(body.restitution)
+                    bodyAngularFriction.append(SIMD2(body.torsionalFriction, body.rollingFriction))
                     bodyWorld.append(Int32(world))
                 }
                 bodies += art.bodies.count

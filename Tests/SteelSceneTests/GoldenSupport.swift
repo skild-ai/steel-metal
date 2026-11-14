@@ -12,7 +12,10 @@ import XCTest
 /// The package root, from this file's path: Tests/SteelSceneTests/<file>.swift.
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
-let goldenRoot = packageRoot.appendingPathComponent("Conformance/golden")
+/// `STEEL_GOLDEN_ROOT` points the replays at another export (`export_golden.py --out DIR`), for
+/// experiments against Newton runs with changed options; the tolerances stay those of the goldens.
+let goldenRoot = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"].map { URL(fileURLWithPath: $0) }
+    ?? packageRoot.appendingPathComponent("Conformance/golden")
 
 struct GoldenMeta: Decodable {
     struct Event: Decodable {
@@ -95,6 +98,23 @@ struct Trajectory {
     var jointQd: [[Float]] = []
     var bodies: [[NewtonBodyState]] = []
     var rows: Int { jointQ.count }
+
+    /// With `STEEL_GOLDEN_DUMP=DIR`, writes `DIR/<name>.<backend>.bin`: per row the bodies'
+    /// px py pz qx qy qz qw vx vy vz wx wy wz as little-endian float32 (for diagnosis next to
+    /// `trajectory.bin`).
+    func dumpIfRequested(_ name: String, _ backend: Backend) {
+        guard let dir = ProcessInfo.processInfo.environment["STEEL_GOLDEN_DUMP"] else { return }
+        var values: [Float] = []
+        for row in bodies {
+            for b in row {
+                values += [b.position.x, b.position.y, b.position.z, b.rotation.imag.x, b.rotation.imag.y,
+                           b.rotation.imag.z, b.rotation.real, b.linearVelocity.x, b.linearVelocity.y,
+                           b.linearVelocity.z, b.angularVelocity.x, b.angularVelocity.y, b.angularVelocity.z]
+            }
+        }
+        let url = URL(fileURLWithPath: dir).appendingPathComponent("\(name).\(backend == .cpu ? "cpu" : "metal").bin")
+        try? values.withUnsafeBytes { Data($0) }.write(to: url)
+    }
 }
 
 /// The metrics of `check_golden.diff_series`.

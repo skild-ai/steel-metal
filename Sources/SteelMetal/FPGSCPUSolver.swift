@@ -75,6 +75,8 @@ public final class FPGSCPUSolver {
     static let contactImpact: UInt8 = 1 << 2
     static let contactStartedSliding: UInt8 = 1 << 3
     static let contactRetainedStiction: UInt8 = 1 << 4
+    /// A Steel rebound target replaced the bias (FPGSImpactModel.steelBias).
+    static let contactRebound: UInt8 = 1 << 5
 
     public let model: FPGSModel
     let contactTreeLayoutSupported: Bool
@@ -175,6 +177,11 @@ public final class FPGSCPUSolver {
         let Ysplit: UnsafeMutablePointer<Float>
         let diagSplit: UnsafeMutablePointer<Float>
         let isPropagation: UnsafeMutablePointer<Bool>
+        /// Friction rows of a Newton friction patch: their region's first row
+        /// and a mask of its normal rows, whose impulses form the Coulomb
+        /// disk's load (Newton `patch_normal_load`). A zero mask for every
+        /// other row (the disk uses the parent normal alone).
+        let frictionLoad: UnsafeMutablePointer<SIMD2<Int32>>
         let stride: Int
         private let maxRows: Int
 
@@ -212,6 +219,8 @@ public final class FPGSCPUSolver {
             diagSplit = floats(maxRows)
             isPropagation = .allocate(capacity: maxRows)
             isPropagation.initialize(repeating: false, count: maxRows)
+            frictionLoad = .allocate(capacity: maxRows)
+            frictionLoad.initialize(repeating: .zero, count: maxRows)
             type = .allocate(capacity: maxRows)
             type.initialize(repeating: .contact, count: maxRows)
             parent = .allocate(capacity: maxRows)
@@ -227,7 +236,7 @@ public final class FPGSCPUSolver {
             contactFlags.deallocate()
             patchSupportCount.deallocate(); patchSupport.deallocate()
             slotBody.deallocate(); Ysplit.deallocate(); diagSplit.deallocate()
-            isPropagation.deallocate()
+            isPropagation.deallocate(); frictionLoad.deallocate()
             type.deallocate(); parent.deallocate()
         }
 
@@ -268,6 +277,16 @@ public final class FPGSCPUSolver {
         case drive = 8
         /// Physical relative-angular inertia within a closure block, not a spring.
         case rotor = 9
+        /// Dry joint friction of one DOF (Newton `PGS_CONSTRAINT_TYPE_JOINT_FRICTION`):
+        /// zero-velocity target, impulse bounded by `friction * dt`.
+        case jointFriction = 10
+        /// Newton's free-rigid rolling pair (`PGS_CONSTRAINT_TYPE_CONTACT_ROLLING`):
+        /// relative angular velocity about the contact tangents, on the disk of
+        /// `mu_rolling * load`.
+        case rolling = 11
+        /// Newton's free-rigid spin row (`PGS_CONSTRAINT_TYPE_CONTACT_SPIN`): about
+        /// the normal, boxed by `mu_torsional * load`.
+        case spin = 12
     }
 
     var stepCounter = 0
@@ -322,6 +341,8 @@ public final class FPGSCPUSolver {
         var relativeRotation = Quat(real: 1, imag: .zero)
     }
     var patchFrictionAnchors: [PatchFrictionAnchor]
+    /// Newton friction patches: the carried anchors of every collider pair.
+    var frictionPatchHistory: [FPGSFrictionPatchHistory]
 
     struct ExternalPairKey: Hashable {
         let world: Int32
@@ -354,6 +375,7 @@ public final class FPGSCPUSolver {
     /// response; propagation rows are Newton's point rows.
     var usesPatchWrenches: Bool {
         options.patchWrenchContacts && articulatedContactResponse == .immediate
+            && options.frictionModel == .steelMetal
     }
 
     /// Newton-named configuration. The CPU oracle runs both solve modes in
@@ -468,6 +490,8 @@ public final class FPGSCPUSolver {
                               count: model.closureBodyA.count)
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
+        frictionPatchHistory = Array(
+            repeating: FPGSFrictionPatchHistory(), count: contactPairWarmCapacity)
         externalPairIdentityLimit = externalCapacity
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)
@@ -498,6 +522,8 @@ public final class FPGSCPUSolver {
         }
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
+        frictionPatchHistory = Array(
+            repeating: FPGSFrictionPatchHistory(), count: contactPairWarmCapacity)
         externalPairIdentity.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)
@@ -771,8 +797,10 @@ public final class FPGSCPUSolver {
             // constraints and coupled translation respond to its wrench.
             // One integration weight for all drag wrenches keeps the frozen
             // solve H+theta*C symmetric and passive, including mixed rates.
+            // Newton's integrator damps the free root after integration instead.
+            let rootRate = options.integrator == .semiImplicitEuler ? 0 : options.angularDamping
             let dampingTime = fpgsDragIntegrationTime(
-                rate: max(linearRate, model.authoredAngularDamping, options.angularDamping), dt: step)
+                rate: max(linearRate, model.authoredAngularDamping, rootRate), dt: step)
             let linearScale = 1 + dampingTime * linearRate
             let origin = articulationOrigin[art]
             let jStart = Int(model.articulationJointStart[art])
@@ -793,7 +821,7 @@ public final class FPGSCPUSolver {
                 let aCom = a.lin
                 let angularMomentum = rotation.act(principal * rotation.inverse.act(v.ang))
                 let rootDrag = model.jointParent[j] < 0 && model.jointType[j] == FPGSJointType.free.rawValue
-                    ? options.angularDamping : 0
+                    ? rootRate : 0
                 let angularRate = max(rootDrag, model.authoredAngularDamping, 0)
                 let angularScale = 1 + dampingTime * angularRate
                 let angularForce = rotation.act(principal * rotation.inverse.act(a.ang))

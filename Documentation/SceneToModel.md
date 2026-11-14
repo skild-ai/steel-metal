@@ -120,8 +120,8 @@ construction.
 | drive error convention | | conversion note | FPGS wraps the revolute position error to (-pi, pi]; Newton and sim.js do not. Equal for targets within pi of q. |
 | `lower`, `upper` | `limitLower`, `limitUpper` | conversion | Only when `solver.enable_joint_limits` is true (sim.js default false); values beyond +-1e5 -> `-/+ .infinity`. FPGS keeps limits on 1-dof joints only; ball/D6 limits are a gap. |
 | `vel_limit` | `velocityLimit` | conversion | Only when `solver.enable_joint_velocity_limits`; >= 1e5 -> `.infinity`. 1-dof joints only. |
-| `friction` | none | solver gap | No joint Coulomb friction. |
-| `friction_load_coefficient` | none | solver gap | |
+| `friction` | `FPGSJoint.friction` / `FPGSModel.jointFriction` | direct | With `solver.enable_joint_friction` (Documentation/Friction.md). |
+| `friction_load_coefficient` | none | solver gap | Load-dependent joint friction; rejected. |
 | `passive_damping` | `passiveDamping` | direct | Revolute, prismatic, ball (isotropic for ball). FPGSJoint's precondition forbids it on free/fixed joints. |
 | `spring_stiffness` | `passiveStiffness` | conversion / solver gap | FPGS springs rest at coordinate 0 (ball: identity). `spring_ref == 0` maps directly; a nonzero rest coordinate is a gap (or fold it into a constant generalized force, which is only exact for a linear spring: `tau = k * ref`, applied through the control path). |
 | `mimic_joint` / `mimics` | none | solver gap | No mimic constraint. |
@@ -150,13 +150,13 @@ FPGS has two contact paths:
 | `plane` with identity `xf`, body -1 | `FPGSModel.groundEnabled = true` | direct | The analytic ground is the z = 0 plane. |
 | `plane` elsewhere | `staticShapes` `.box` | conversion | A large, thin static box whose top face is the plane (robot scenes use z = -0.8 or -0.75; no exported plane is tilted). Exact for contact within the box's extent. |
 | `mu` | `bodyFriction`, `staticFriction`, `groundFriction` | direct | One value per body/static shape/ground in the built-in path. |
-| friction combine | built-in: average | direct for "average" | sim.js default is "average" too. "min", "multiply", "max": solver gap. |
+| friction combine | `FPGSOptions.frictionCombine` | direct | average, min, multiply, max. |
 | `restitution` | `bodyRestitution`, `staticRestitution`, `groundRestitution` | direct | Combine: average, like sim.js's default. With `solver.enable_restitution == false` write 0. |
-| `restitution_combine` other than average | none | solver gap | |
+| `restitution_combine` | `FPGSOptions.restitutionCombine` | direct | Coefficients clamped to [0, 1] first. |
 | `gap` (per shape) | `FPGSOptions.contactMargin` (global) | conversion / solver gap | One global margin; per-shape gaps are a gap. 17 scenes mix values (2.5e-5 to 0.001 in the robot scenes); the feature scenes use a single 0.01. |
 | `group`, `world` | `FPGSModel.collisionExcluded` / `collisionExcludedStatic` (built-in); `collisionGroup` on `SceneCollider` for a producer | conversion | Built-in: evaluate Newton's rule (`SceneShape.groupsCollide`, `worldsMeet`) for every pair and add body-pair exclusions; group 0 shapes can be dropped. Exact while each body has one shape. Newton worlds >= 0: FPGS worlds are replicas of one template, so a multi-world Newton model is a gap (exported scenes use world -1 only). |
 | `filters` | `collisionExcluded` (body pairs), `collisionExcludedStatic` | conversion | Shape pair -> body pair; exact while each body has one shape. |
-| `mu_torsional`, `mu_rolling`, `condim`, `torsion_radius` | none | solver gap | FPGS's patch torsion row is internal, not an authored coefficient. |
+| `mu_torsional`, `mu_rolling`, `condim` | `FPGSBody.torsionalFriction` / `rollingFriction`, static and ground equivalents | conversion | Gated by condim 4 / 6; free-body contacts only, as Steel. `torsion_radius` (articulated contact torsion): solver gap. |
 | `ke`, `kd` (contact stiffness) | none | solver gap | Compliant contact (`contact_compliance`) is not in FPGS. |
 | (none) | `FPGSOptions.contactSpeculativeScale` | format gap | Steel default 1; FPGS default 1.5: set 1 unless the scene's `contact_speculative_scale` says otherwise. |
 
@@ -178,11 +178,11 @@ FPGS has two contact paths:
 | `sleep_linear_threshold`, `sleep_angular_threshold` | `sleepLinearSpeed`, `sleepAngularSpeed` | direct | Defaults differ (0.05/0.15 vs 0.004/0.04). |
 | `sleep_quiet_time` (s) | `sleepSteps` | conversion | `ceil(time / dt)`. |
 | `enable_joint_limits`, `enable_joint_velocity_limits` | per-dof limit arrays | conversion | Gates applied at compile time (above). |
-| `enable_joint_friction` | none | solver gap | Joint friction itself is a gap. |
+| `enable_joint_friction` | `FPGSModel.jointFriction` | conversion | false -> zero joint friction. |
 | `enable_restitution` | material restitution | conversion | false -> zero restitution. |
 | `drive_mode` "rows" | finite `effortLimit` rows | conversion note | FPGS already solves finite-effort drives as rows and unbounded ones implicitly; there is no switch. |
-| `friction_mode` (non-default), `friction_anchor_beta`, `contact_warmstart(_decay)`, `nesterov_momentum`, `contact_compliance`, `enable_torsional_rolling_friction`, `free_rigid_*_friction`, `contact_response`, `row_schedule`, `propagation_color_order`, `body_pair_cell_size`, `contact_gap_gate`, `contact_friction_gap_max`, `contact_friction_scale`, `contact_(friction_)shared_anchor`, `contact_friction_position_iterations`, `joint_limit_activation_gap`, `velocity_drive_mode`, `fuse_joint_velocity_limits` | none | solver gap | Steel algorithm switches with no FPGS counterpart. The compiler should report each non-default value. (FPGS has its own friction anchors, patch wrenches and Colored/Serial scheduling, which are not these options.) |
-| `friction_combine`, `restitution_combine` | built-in average | direct for "average" only | |
+| `friction_mode` (non-default), `contact_warmstart(_decay)`, `nesterov_momentum`, `contact_compliance`, `enable_torsional_rolling_friction`, `contact_response`, `row_schedule`, `propagation_color_order`, `body_pair_cell_size`, `contact_gap_gate`, `contact_friction_gap_max`, `contact_friction_position_iterations`, `joint_limit_activation_gap`, `velocity_drive_mode`, `fuse_joint_velocity_limits` | none | solver gap | Steel algorithm switches with no FPGS counterpart. The compiler should report each non-default value. (FPGS has its own friction anchors, patch wrenches and Colored/Serial scheduling, which are not these options.) |
+| `friction_anchor_beta`, `contact_friction_scale`, `contact_(friction_)shared_anchor`, `free_rigid_*_friction` | `FPGSOptions.frictionAnchorBeta`, folded coefficients, `contactSharedAnchor`/`contactFrictionSharedAnchor`, `freeRigid*Friction` | direct | Documentation/Friction.md. |
 
 ## Targets and control
 
@@ -208,14 +208,14 @@ FPGS has two contact paths:
 | Mimic joints / mimic constraints | solver gap | linkages (and any Newton model with mimics) |
 | Revolute loop closures | solver gap (two-ball approximation possible) | linkages |
 | Kinematic bodies with prescribed twist | solver gap (pure spin of a static body converts) | kinematic |
-| Joint Coulomb friction, load-dependent friction | solver gap | load_friction, wrecking_ball (the scenes with `enable_joint_friction`) |
+| Load-dependent joint friction (joint Coulomb friction is supported) | solver gap | load_friction, wrecking_ball (the scenes with `enable_joint_friction`) |
 | Spring with nonzero rest coordinate | solver gap | none exported today |
 | Ball/D6 drives and limits | solver gap | d6, ragdoll |
 | Per-body angular damping (non-uniform), per-body speed caps | solver gap | body_limits, spin_roll, torsion, load_friction carry the arrays |
-| Torsional/rolling friction, condim, torsion radius | solver gap | cup_unpacking, drawer_fork, dumbbells, plate_rack, spin_roll, toaster, torsion |
+| Articulated contact torsion (torsion radius); free-rigid torsional/rolling friction is supported | solver gap | cup_unpacking, drawer_fork, dumbbells, plate_rack, spin_roll, toaster, torsion |
 | Compliant contact (shape ke/kd) | solver gap | compliance |
 | Per-shape contact gap | solver gap (one global margin) | 17 scenes mix gap values |
-| Friction/restitution combine other than average | solver gap | none exported today |
+| Friction/restitution combine other than average | supported | `incline_combine` golden |
 | Multi-world Newton models (`world` >= 0) | solver gap (FPGS replicates one template) | none exported today |
 | Steel algorithm options (friction modes, warm start, Nesterov, compliance, anchors...) | solver gap | 20 scenes set at least one |
 | DISTANCE, CABLE joints | solver gap (DISTANCE as free, like sim.js) | none exported today |
