@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
+        .executable(name: "steel-bench", targets: ["steel-bench"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
         // The control seam: controllers that read state and write drive targets once per control step.
@@ -31,6 +32,10 @@ let package = Package(
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
         .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision", "SteelScene"]),
         .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
+        // Per-step and per-frame timing of demos and Newton scene folders (Documentation/Performance.md).
+        .executableTarget(name: "steel-bench", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelScene",
+                                                              "SteelSceneIO", "SteelNewtonScene"],
+                          path: "Tools/SteelBench"),
         // The native scene description and its compiler to the FPGS model and the contact producer
         // (Documentation/Assets.md).
         .target(name: "SteelScene", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),

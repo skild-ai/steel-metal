@@ -106,6 +106,10 @@ public final class FPGSResidentSolver {
     /// Milliseconds per labeled stage of that substep; "other" is the
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
+    /// Profiling mode: time every compute dispatch of the next run (`FPGSDispatchProfiler`).
+    public var profileDispatchesNextRun = false
+    /// The dispatches of the last profiled run, in encoding order.
+    public private(set) var lastDispatchProfile: [FPGSDispatchTiming] = []
 
     /// The solver's step counter: substeps since construction or `upload`.
     public var stepCount: Int { solver.stepCounter }
@@ -658,7 +662,7 @@ public final class FPGSResidentSolver {
         beforeStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterReset: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil) throws {
-        let blocking = waitUntilCompleted || profileNextStep
+        let blocking = waitUntilCompleted || profileNextStep || profileDispatchesNextRun
         try checkUsable("recursive resident run", synchronizing: blocking)
         try fpgsValidateTimeStep(dt)
         guard afterStepInterval > 0 else { throw FPGSMetalRunError.invalidContactBuffers("observation interval must be positive") }
@@ -684,7 +688,10 @@ public final class FPGSResidentSolver {
         }
         running = true
         defer { running = false }
-        guard let command = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
+        guard let realCommand = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
+        let dispatchProfiler = profileDispatchesNextRun ? try FPGSDispatchProfiler(device: device) : nil
+        profileDispatchesNextRun = false
+        let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
         try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldTime = solver.simulationTime
@@ -799,6 +806,7 @@ public final class FPGSResidentSolver {
         sampler?.end(&calibration)
         do {
             try finish(command)
+            if let dispatchProfiler { lastDispatchProfile = try dispatchProfiler.resolve() }
             if let sampler {
                 var stages: [String: Double] = [:]
                 var sum = 0.0

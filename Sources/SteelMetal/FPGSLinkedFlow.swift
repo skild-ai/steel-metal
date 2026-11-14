@@ -104,15 +104,13 @@ final class FPGSLinkedFlow {
             var predicting=predicting
             constants.setConstantValue(&predicting,type:.bool,index:0)
             let function=try library.makeFunction(name:"fpgs_adaptive_flow",constantValues:constants)
-            let descriptor = MTLComputePipelineDescriptor()
-            descriptor.computeFunction = function
-            descriptor.maxTotalThreadsPerThreadgroup = 32
-            return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+            return try device.makeLabeledPipeline(function, variant: predicting ? "predict" : nil,
+                                                  maxTotalThreadsPerThreadgroup: 32)
         }
         let library = try FPGSShaderResources.library(device: device, source: source, options: options)
-        beginCorrectionPipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_begin_contact_correction")!)
-        warmAcceptancePipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_accept_warm_start")!)
-        curvatureTargetPipeline = try device.makeComputePipelineState(function: library.makeFunction(name:"fpgs_update_curvature_targets")!)
+        beginCorrectionPipeline = try device.makeLabeledPipeline(library.makeFunction(name:"fpgs_begin_contact_correction")!)
+        warmAcceptancePipeline = try device.makeLabeledPipeline(library.makeFunction(name:"fpgs_accept_warm_start")!)
+        curvatureTargetPipeline = try device.makeLabeledPipeline(library.makeFunction(name:"fpgs_update_curvature_targets")!)
         pipeline = try makePipeline(library,predicting:false)
         predictionPipeline = try makePipeline(library,predicting:true)
         options.preprocessorMacros!["FPGS_FLOW_SHARED"] = NSNumber(value: 1)

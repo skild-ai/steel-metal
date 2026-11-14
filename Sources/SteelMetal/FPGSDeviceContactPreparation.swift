@@ -40,7 +40,7 @@ final class FPGSDeviceContactPreparation {
             + "#define CLOSURE_WORDS \(FPGSMetalSolver.closureWords)\n"
         let library = try FPGSShaderResources.library(device: device, source: constants + FPGSShaderResources.source("fpgs_contact_prepare"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+            try device.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
         prefix = try pipeline("contact_world_prefix")
         compact = try pipeline("contact_world_compact")

@@ -535,8 +535,8 @@ public final class FPGSMetalSolver {
         let cooperativeScratchBytes = (rowBlockDofs * rowBlockDofs + 4 * rowBlockDofs) * 4
         if rowBlockDofs > 16 && cooperativeScratchBytes <= dev.maxThreadgroupMemoryLength {
             let cooperativeLibrary = try dynamicsLibrary(cooperative: true)
-            let candidate = try dev.makeComputePipelineState(
-                function: cooperativeLibrary.makeFunction(name: "fpgs_dynamics")!)
+            let candidate = try dev.makeLabeledPipeline(
+                cooperativeLibrary.makeFunction(name: "fpgs_dynamics")!, variant: "cooperative")
             // Shader validation can add scratch beyond the declared arrays.
             // Use the actual pipeline footprint; retain the scalar fallback.
             cooperativeDynamics = candidate.staticThreadgroupMemoryLength
@@ -545,7 +545,7 @@ public final class FPGSMetalSolver {
             cooperativeDynamics = nil
         }
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try dev.makeComputePipelineState(function: library.makeFunction(name: name)!)
+            try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
         contactTrees = useContactTrees ? try pipeline("fpgs_contact_trees") : nil
         deviceContactParams = try pipeline("fpgs_device_contact_params")
@@ -557,8 +557,8 @@ public final class FPGSMetalSolver {
             let constants = MTLFunctionConstantValues()
             var value = parallel
             constants.setConstantValue(&value, type: .bool, index: 2)
-            return try dev.makeComputePipelineState(function:
-                library.makeFunction(name: "fpgs_build_rows", constantValues: constants))
+            return try dev.makeLabeledPipeline(
+                library.makeFunction(name: "fpgs_build_rows", constantValues: constants), variant: parallel ? "parallel" : nil)
         }
         buildRows = try rowPipeline(false)
         let hasParallelClosureWork = model.closureBodyA.count > model.worldCount
@@ -587,8 +587,8 @@ public final class FPGSMetalSolver {
             let constants = MTLFunctionConstantValues()
             var value = batched
             constants.setConstantValue(&value, type: .bool, index: 3)
-            return try dev.makeComputePipelineState(function:
-                library.makeFunction(name: "fpgs_gs_solve_contact_units", constantValues: constants))
+            return try dev.makeLabeledPipeline(
+                library.makeFunction(name: "fpgs_gs_solve_contact_units", constantValues: constants), variant: batched ? "tail" : nil)
         }
         gsSolveContactUnits = try contactPipeline(batched: false)
         gsSolveContactTail = try contactPipeline(batched: true)
@@ -596,8 +596,8 @@ public final class FPGSMetalSolver {
             let constants = MTLFunctionConstantValues()
             var value = batched
             constants.setConstantValue(&value, type: .bool, index: 3)
-            return try dev.makeComputePipelineState(function:
-                library.makeFunction(name: "fpgs_gs_solve_contact_pairs", constantValues: constants))
+            return try dev.makeLabeledPipeline(
+                library.makeFunction(name: "fpgs_gs_solve_contact_pairs", constantValues: constants), variant: batched ? "tail" : nil)
         }
         gsSolveContactPairs = try pairPipeline(batched: false)
         gsSolveContactPairsTail = try pairPipeline(batched: true)
@@ -1978,9 +1978,12 @@ public final class FPGSMetalSolver {
             prepareContactSourceTransition(
                 usingExternal: externalPairCount != nil)
         }
-        guard let cmd = queue.makeCommandBuffer() else {
+        guard let realCommand = queue.makeCommandBuffer() else {
             throw FPGSMetalRunError.commandBufferUnavailable
         }
+        let dispatchProfiler = profileDispatchesNextRun ? try FPGSDispatchProfiler(device: device) : nil
+        profileDispatchesNextRun = false
+        let cmd = dispatchProfiler?.wrap(realCommand) ?? realCommand
         guard var enc = cmd.makeComputeCommandEncoder() else {
             throw FPGSMetalRunError.commandEncoderUnavailable
         }
@@ -2013,6 +2016,7 @@ public final class FPGSMetalSolver {
             lastRunUsedExternalContacts = externalPairCount != nil
         }
         lastGPUTime = max(cmd.gpuEndTime - cmd.gpuStartTime, 0)
+        if let dispatchProfiler { lastDispatchProfile = try dispatchProfiler.resolve() }
         if externalPairCount != nil {
             let invalid = bInvalidExternalContact.contents()
                 .assumingMemoryBound(to: UInt32.self).pointee
@@ -2152,6 +2156,10 @@ public final class FPGSMetalSolver {
 
     var stepCounter = 0
     var massFactorTimeStep: Float?
+    /// Profiling mode: time every compute dispatch of the next run (`FPGSDispatchProfiler`).
+    public var profileDispatchesNextRun = false
+    /// The dispatches of the last profiled run, in encoding order.
+    public internal(set) var lastDispatchProfile: [FPGSDispatchTiming] = []
 
     /// Forces a fresh factor on the next encoded step, preserving contact
     /// history. Full state uploads and history resets call this automatically.

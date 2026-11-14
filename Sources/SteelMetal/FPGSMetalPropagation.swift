@@ -22,7 +22,7 @@ final class FPGSMetalPropagation {
                 throw NSError(domain: "FPGS", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "missing propagation kernel \(name)"])
             }
-            return try device.makeComputePipelineState(function: function)
+            return try device.makeLabeledPipeline(function)
         }
         prepare = try pipeline("fpgs_prop_prepare")
         solveSerial = try pipeline("fpgs_prop_solve_serial")
