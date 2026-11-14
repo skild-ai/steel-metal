@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import SteelCore
 import SteelDemos
 import SteelMetal
@@ -25,6 +26,19 @@ usage: steel-bench <demo name | Newton scene folder> [options]
                      as the viewer does for a scene with baked targets
   --profile <n>      print the GPU time per dispatch, the median over n profiled frames
                      (instrumented: ranks kernels, does not measure the step)
+  --idle <ms>        sleep this long before every timed frame (the GPU clocks down when idle)
+  --pipelined        resident path: submit every frame without waiting (run(waitUntilCompleted:
+                     false)) and synchronize once per repeat; reports throughput per frame
+  --capture-gputrace <path>  capture exactly one frame step into a .gputrace document with an
+                     MTLCaptureScope on the solver's queue (needs METAL_CAPTURE_ENABLED=1);
+                     command buffers, encoders, pipelines and per-stage debug groups are
+                     labelled. Runs instead of the timing.
+  --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
+  --iterations <n>   override the position iterations of the scene
+  --legacy-schedule  the schedule before Documentation/Performance.md's changes where it is
+                     switchable: contacts every substep, one launch per color slot
+  --contacts-every-substep   collide before every substep (the historical cadence) instead of
+                     once per frame
   --json             one JSON line instead of text
 """
 
@@ -39,6 +53,8 @@ arguments.removeFirst()
 var backend = DemoBackend.metal(.serial)
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
+var idleMilliseconds = 0, pipelined = false
+var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false, latency = false
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
@@ -61,6 +77,13 @@ while !arguments.isEmpty {
     case "--warmup": warmup = int()
     case "--repeats": repeats = max(1, int())
     case "--worlds": worlds = max(1, int())
+    case "--capture-gputrace": capturePath = value()
+    case "--capture-step": captureStep = int()
+    case "--iterations": iterationOverride = max(1, int())
+    case "--contacts-every-substep": everySubstep = true
+    case "--legacy-schedule": everySubstep = true; SteelScheduleOverrides.fusedColoredSweeps = false
+    case "--idle": idleMilliseconds = int()
+    case "--pipelined": pipelined = true
     case "--cadence":
         switch value() {
         case "frame": perSubstep = false
@@ -136,6 +159,7 @@ var capacity = workload.capacity
 var hostState = workload.state
 var options = workload.options
 if noSleep { options.sleepEnabled = false }
+if let iterationOverride { options.iterations = iterationOverride }
 
 /// The solver a frame steps: `DemoSolver` (exactly what the viewer runs), or the resident loop and
 /// the Metal solver built the way `DemoSolver` builds them, which expose the profiling hooks.
@@ -151,10 +175,12 @@ func makeSolver() throws -> Stepper {
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
         let configuration = latency ? FPGSSolverConfiguration.latency : nil
-        return .resident(try FPGSResidentSolver(model: workload.model, initialState: hostState, producer: producer,
+        let resident = try FPGSResidentSolver(model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
             capacity: capacity, solveMode: mode,
-            articulatedContactResponse: configuration?.articulatedContactResponse ?? .immediate))
+            articulatedContactResponse: configuration?.articulatedContactResponse ?? .immediate)
+        if everySubstep { resident.contactCadence = .everySubstep }
+        return .resident(resident)
     }
     if workload.contacts == nil && !latency {
         let solver = try FPGSMetalSolver(model: workload.model, options: options, capacity: capacity, solveMode: mode)
@@ -216,11 +242,71 @@ func frame() throws -> (Double, Double) {
     throw DemoRunError.invalidConfiguration("row capacity kept overflowing")
 }
 
+if let capturePath {
+    let manager = MTLCaptureManager.shared()
+    guard manager.supportsDestination(.gpuTraceDocument) else {
+        fail("--capture-gputrace: GPU trace documents are unavailable; run with METAL_CAPTURE_ENABLED=1")
+    }
+    let queue: MTLCommandQueue
+    switch solver {
+    case .resident(let r): queue = r.commandQueue
+    case .metal(let m): queue = m.queue
+    case .demo: fail("--capture-gputrace: not available on the host contact feed")
+    }
+    let url = URL(fileURLWithPath: capturePath)
+    try? FileManager.default.removeItem(at: url)
+    let scope = manager.makeCaptureScope(commandQueue: queue)
+    scope.label = "\(workload.name) frame \(captureStep)"
+    let descriptor = MTLCaptureDescriptor()
+    descriptor.captureObject = scope
+    descriptor.destination = .gpuTraceDocument
+    descriptor.outputURL = url
+    do {
+        for _ in 0..<captureStep { _ = try frame() }
+        SteelGPUDebugLabels.enabled = true
+        try manager.startCapture(with: descriptor)
+        scope.begin()
+        let (wallSeconds, gpuSeconds) = try frame()
+        scope.end()
+        manager.stopCapture()
+        SteelGPUDebugLabels.enabled = false
+        print(String(format: "capture     frame %d of %@ -> %@ (wall %.3f ms, GPU %.3f ms under capture)",
+                     captureStep, workload.name, capturePath, wallSeconds * 1e3, gpuSeconds * 1e3))
+        var rows = 0, pairs = "n/a"
+        switch solver {
+        case .resident(let r):
+            rows = r.lastRunRowDemand.max() ?? 0
+            pairs = "\(r.lastRunContactPairDemand.max() ?? 0)"
+        case .metal(let m):
+            rows = m.rowCapacityUsage.map(\.demanded).max() ?? 0
+        case .demo: break
+        }
+        print("step stats  substeps \(workload.substeps), iterations \(options.iterations)+\(options.velocityIterations), "
+              + "bodies \(workload.model.bodyCount / workload.model.worldCount), dofs \(workload.model.dofCount / workload.model.worldCount), "
+              + "rows used \(rows) of \(capacity.maxRowsPerWorld), contact pairs \(pairs)")
+    } catch { fail("capture: \(error)") }
+    exit(0)
+}
+
 var wall: [Double] = [], gpu: [Double] = []
 do {
     for _ in 0..<warmup { _ = try frame() }
     for _ in 0..<repeats {
+        if pipelined {
+            guard case .resident(let r) = solver else { fail("--pipelined: resident path only") }
+            let clock = ContinuousClock()
+            let start = clock.now
+            for _ in 0..<frames {
+                try r.run(steps: workload.substeps, dt: workload.dt, waitUntilCompleted: false)
+            }
+            try r.synchronize()
+            let perFrame = seconds(clock.now - start) / Double(frames)
+            wall += Array(repeating: perFrame, count: frames)
+            gpu += Array(repeating: .nan, count: frames)
+            continue
+        }
         for _ in 0..<frames {
+            if idleMilliseconds > 0 { usleep(useconds_t(idleMilliseconds * 1000)) }
             let (w, g) = try frame()
             wall.append(w)
             gpu.append(g)
@@ -230,6 +316,17 @@ do {
     fail("step: \(error)")
 }
 
+/// FNV-1a over the bits of q and qd after the timed frames: equal hashes mean bitwise-equal
+/// trajectories for runs with the same frame counts.
+func stateHash() -> String {
+    try? download()
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+    for value in hostState.q + hostState.qd {
+        hash = (hash ^ UInt64(value.bitPattern)) &* 0x0000_0100_0000_01b3
+    }
+    return String(hash, radix: 16)
+}
+let finalHash = stateHash()
 let substeps = Double(workload.substeps)
 let path: String
 switch solver {
@@ -248,7 +345,7 @@ if json {
         "wall_ms_per_frame_p10": percentile(wall, 0.1) * 1e3, "wall_ms_per_frame_p90": percentile(wall, 0.9) * 1e3,
         "dofs_per_world": workload.model.dofCount / workload.model.worldCount,
         "bodies_per_world": workload.model.bodyCount / workload.model.worldCount,
-        "rows_per_world": capacity.maxRowsPerWorld,
+        "rows_per_world": capacity.maxRowsPerWorld, "state_hash": finalHash,
     ]
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
@@ -259,10 +356,11 @@ if json {
     print(String(format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
                  wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
+    print("state       hash \(finalHash) after \(warmup + repeats * frames) frames")
 }
 
 if profile {
-    var frames: [[FPGSDispatchTiming]] = []
+    var frames: [[SteelDispatchTiming]] = []
     do {
         for _ in 0..<profileFrames {
             switch solver {
@@ -306,3 +404,4 @@ if profile {
               + String(format: " %5d %10.3f %5.1f%%  ", calls[kernel] ?? 0, ms, 100 * ms / max(total, 1e-12)) + (shape[kernel] ?? ""))
     }
 }
+
