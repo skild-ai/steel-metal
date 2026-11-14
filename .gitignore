@@ -146,3 +146,6 @@ docs/
 /Research/
 # Benchmark evidence and generated reports stay local.
 /evidence/
+
+# The native library staged into the Python package (python/stage_native.py).
+/python/steel_metal/_lib/
