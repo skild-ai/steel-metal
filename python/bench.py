@@ -1,4 +1,4 @@
-"""World-steps per second for the vertical-slice model, and what the policy coupling costs.
+"""World-steps per second for N-link pendulum chains, and what the policy coupling costs.
 
 A "world-step" is one control step of one world: `--substeps` solver substeps
 of dt with the action held. Every mode runs the same PD controller

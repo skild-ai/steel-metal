@@ -2,15 +2,15 @@
 
 Python is the front door to steel-metal. Experiments are written in Python, and learning code
 uses Python MLX (`mlx.core`). The simulator core (Swift and Metal) does not depend on MLX. The two
-share memory: state, observation and action arrays are shared-storage Metal buffers that MLX and
-numpy read and write without copying.
+share memory: state, observation and action arrays are the solver's own shared-storage Metal
+buffers, which MLX and numpy read and write without copying.
 
 ```
-your experiment (Python, mlx.core, numpy)
-        |  steel_metal: Model, Sim, Buffer          python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h                           Sources/SteelC (Swift, @_cdecl)
+your experiment (Python, mlx.core, numpy, a planner, a viewer)
+        |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
+        |  C ABI: steel.h (ABI version 2)              Sources/SteelC (Swift, @_cdecl)
         v
-FPGSResidentSolver on Metal                         Sources/PhysicsFPGS (to be renamed SteelMetal)
+FPGSResidentSolver on Metal                            Sources/SteelMetal
 ```
 
 The package is pure Python. DLPack capsules are built with ctypes, so no compiled extension is
@@ -18,12 +18,16 @@ needed. Build and test commands are in [python/README.md](../python/README.md).
 
 ## Status
 
-The vertical slice runs: you build a model of revolute, prismatic, ball, fixed and free-root
-links through the C API, create a batched sim, step it on Metal, read joint positions and
-velocities, write drive targets and joint torques, reset a masked subset of worlds, and share all
-of these buffers with MLX and numpy without copying. Collision is not wired up yet (see
-[Limits](#limits-of-the-vertical-slice)), so the slice uses articulations that do not collide,
-such as `pendulum_chain`.
+You build a model of revolute, prismatic, ball, fixed and free-root links with collision shapes
+(sphere, box, capsule) and an optional ground plane, create a batched sim with a Newton solve
+configuration, and step it on Metal. Joint positions and velocities and the link poses are the
+solver's own memory, shared with numpy and MLX without copying; drive targets and joint torques
+are written the same way. Around the step there is everything an external controller needs,
+learned or not: immediate masked reset, per-world reset states, state writes of chosen worlds
+from the host or the GPU, branching one world's complete state into many, snapshots that replay
+bitwise, per-world failure handling, pipelined submission and per-world model parameters.
+Contacts come from the solver's built-in analytic narrow phase; scene loading and the general
+collision pipeline come from other workstreams (see [Collision](#collision)).
 
 ## Usage in one screen
 
@@ -31,15 +35,15 @@ such as `pendulum_chain`.
 import numpy as np, mlx.core as mx
 import steel_metal as sm
 
-model = sm.pendulum_chain(links=3)                 # or sm.Model().add_articulation([sm.Link(...), ...])
-sim = sm.Sim(model, worlds=4096, dt=1/240, substeps=4)
+model = sm.quadruped()                             # or sm.Model(ground=sm.Ground()).add_articulation([...])
+sim = sm.Sim(model, worlds=4096, dt=1/240, substeps=4, on_failure="reset")
 
-q, qd = sim.joint_q.mlx(), sim.joint_qd.mlx()      # [4096, 3] MLX arrays over the simulator's memory
+q, qd = sim.joint_q.mlx(), sim.joint_qd.mlx()      # MLX arrays over the solver's own memory
 for t in range(1000):
     action = policy(mx.concatenate([q, qd], axis=1))   # reads simulator memory directly
-    sim.step(joint_torque=action)                  # 4 substeps; the action goes in without a host copy
+    sim.step(target_pos=action)                    # 4 substeps; the action goes in without a host copy
     done = episode_done(q, qd)                     # [4096] bool
-    sim.reset(done)                                # q/qd of those worlds show the reset state on return
+    sim.reset(done)                                # those worlds are back at their reset state on return
 ```
 
 ## Model
@@ -47,86 +51,192 @@ for t in range(1000):
 | Name | Meaning |
 | --- | --- |
 | `Pose(position=(x,y,z), rotation=(x,y,z,w))` | A rigid transform. |
-| `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. |
-| `Model(articulations, gravity)` / `Model.add_articulation(links)` | What one world contains. A sim replicates it into every world. Links are listed parents first. |
-| `pendulum_chain(links, length, mass, stiffness=0, damping=0, axis)` | The vertical-slice model: an N-link chain that starts horizontal and swings under gravity. |
+| `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit, shape=None, friction=0.8, restitution=0.0)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. `shape` is its collision shape. |
+| `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes, centred on the link's body frame; a capsule runs along local z and `half_length` excludes the caps. A link never collides with its parent. |
+| `Ground(friction=0.8, restitution=0.0)` | The analytic plane z = 0 of every world. |
+| `Model(articulations, gravity, ground=None)` / `Model.add_articulation(links)` | What one world contains. A sim replicates it into every world. Links are listed parents first. |
+| `pendulum_chain(links, length, mass, stiffness=0, damping=0, axis)` | An N-link chain hanging from the origin; starts horizontal (q = 0) and swings under gravity. No collision. |
+| `free_box(half_extents=(0.1,)*3, mass=1, height=0.5, friction=0.8, ground=Ground())` | A box on a free joint above a ground plane. q: position, quaternion (7); qd: linear, angular (6). |
+| `quadruped(stiffness=80, damping=2, height=0.47, ground=Ground(friction=1))` | A box torso on a free joint with four PD-driven legs (hip and knee about y, capsule links) on a ground plane. 15 coordinates, 14 DOFs. |
 
-Every model is checked before it reaches the solver: topology, finiteness, quaternions, axes and
-limits. A bad model raises `InvalidArgumentError` and does not crash the process. The solver
-itself uses preconditions, so these checks are what keep the process alive. Loading a scene
-(Newton's `scene.json` + `scene.bin`) comes later as `Model.from_scene(path)`, in workstream E.
+Every model is checked before it reaches the solver: topology, finiteness, quaternions, axes,
+limits, shape sizes, friction and restitution. A bad model raises `InvalidArgumentError` and
+does not crash the process. Loading a Newton scene folder comes later as `Model.from_scene(path)`.
 
 ## Sim
 
 ```python
 sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_iterations=0,
-             solve_mode="serial", max_rows_per_world=64, max_contact_pairs_per_world=16)
+             solve_mode="serial", contact_response="immediate", preset="default",
+             on_failure="raise", max_rows_per_world=64, max_contact_pairs_per_world=16,
+             world_parameters=None)
 ```
 
-Creating a sim compiles Metal shaders. The first time on a machine this takes seconds; after
-that Metal's shader cache makes it fast.
+Creating a sim compiles Metal shaders. The first sim of a configuration on a machine takes
+seconds; Metal's shader cache makes later processes fast, and compiled libraries are cached per
+process, so a second sim of the same configuration takes about 20 ms.
 
 | Attribute | Shape / type | Direction |
 | --- | --- | --- |
 | `joint_q` | `[worlds, coords_per_world]` float32 | output: joint coordinates (a free root is 7 values, a ball joint 4) |
 | `joint_qd` | `[worlds, dofs_per_world]` float32 | output: joint velocities |
+| `body_position` | `[worlds, links_per_world, 4]` float32 | output: each link's body origin in the world frame (x, y, z, 0) |
+| `body_rotation` | `[worlds, links_per_world, 4]` float32 | output: each link's orientation, a unit quaternion (x, y, z, w) |
 | `target_pos` | `[worlds, dofs_per_world]` float32 | input: drive position targets |
 | `target_vel` | `[worlds, dofs_per_world]` float32 | input: drive velocity targets |
 | `joint_torque` | `[worlds, dofs_per_world]` float32 | input: joint forces and torques |
-| `body_position` | `[worlds, links_per_world, 4]` float32 | output: each link's body origin in the world frame (x, y, z, unused) |
-| `body_rotation` | `[worlds, links_per_world, 4]` float32 | output: each link's orientation, a unit quaternion (x, y, z, w) |
+| `failed`, `last_step_failures` | `[worlds]` bool | see [Failures](#failures) |
 | `worlds`, `coords_per_world`, `dofs_per_world`, `links_per_world`, `dt`, `substeps` | int / float | |
-| `time`, `substep_count` | float / int | since creation or the last `set_state` |
+| `time`, `substep_count` | float / int | since creation or the last full `set_state` |
+| `model`, `world_parameters` | | what the sim was built from |
 
-All seven buffers are `Buffer` objects. The body poses are forward kinematics of `joint_q`,
-written on the GPU at the end of every step (and for the reset state by `reset`, `set_state` and
-creation); links are in model order. Their `float4` layout is what the renderer reads, which is how
-`steel_metal.viewer` draws a live `Sim` without copying (Documentation/Viewer.md). `sim.model` is
-the `Model` the sim was built from. A `Buffer` exposes the same memory in three ways:
-`numpy()` returns an ndarray view (read-only for outputs), `mlx()` returns an `mlx.core` array,
-and `__dlpack__` serves any DLPack consumer on the Metal device, or on the CPU when
-`dl_device=(1, 0)` is requested.
+The seven buffers are `Buffer` objects over the solver's own memory: `joint_q`, `joint_qd` and
+the three inputs are the resident solver's state and control buffers (the inputs are the three
+blocks of its control buffer, at a byte offset), and the body poses are written by its pose
+publication. Nothing is copied per step. The body poses are the forward kinematics of `joint_q`
+after every call that changes state; links are in model order. Their float4 layout is what the
+renderer reads, which is how `steel_metal.viewer` draws a live `Sim` (Documentation/Viewer.md).
+A `Buffer` exposes its memory in three ways: `numpy()` returns an ndarray view (read-only for
+outputs), `mlx()` returns an `mlx.core` array, and `__dlpack__` serves any DLPack consumer on
+the Metal device, or on the CPU when `dl_device=(1, 0)` is requested.
 
 ### Stepping
 
-`sim.step(substeps=None, **inputs)` advances every world by `substeps` solver substeps of `dt`
-(the sim's default if you pass none). Inputs are held constant across those substeps, which is
-how decimation works. Everything runs as one GPU command buffer, and the call blocks until it
-completes. Keyword inputs (`target_pos=`, `target_vel=`, `joint_torque=`) are applied first, and
+`sim.step(substeps=None, *, wait=True, **inputs)` advances every world by `substeps` solver
+substeps of `dt` (the sim's default if you pass none). Inputs are held constant across those
+substeps, which is how decimation works. Everything runs as one GPU command buffer. Keyword
+inputs (`target_pos=`, `target_vel=`, `joint_torque=`) are applied first, and
 `sim.set_inputs(**inputs)` does the same thing without stepping:
 
 - A numpy-compatible value is copied into the input buffer with one host memcpy. Scalars and
   broadcastable shapes are accepted.
 - An MLX array (float32, shape `[worlds, dofs]`) is evaluated, and its MTLBuffer is *bound* to
-  the next step. That step copies it on the GPU, inside its own command buffer, into the input
-  buffer and from there into the solver. Nothing goes through the CPU. A non-contiguous array is
-  made contiguous first.
+  the next step. That step copies it on the GPU, inside its own command buffer, into the
+  solver's control buffer. Nothing goes through the CPU. A non-contiguous array is made
+  contiguous first.
 - Writing into `sim.joint_torque.numpy()` directly also works. Inputs persist until you change
   them.
 
-### Reset
+With `wait=True` (the default) the call blocks until the GPU is done. **Pipelined submission:**
+`wait=False` commits the step and returns at once; at most two steps are queued, a third waits
+for the oldest. `sim.synchronize()` waits and raises the queued steps' failures as `step` would;
+every other `Sim` call synchronizes first. Until then the GPU owns the sim's memory: do not read
+outputs (numpy or MLX views) or write inputs in place, because queued steps read the inputs when
+they execute. Pass per-step inputs as MLX arrays, which are copied inside each step; a numpy
+input synchronizes first. Open-loop rollouts with precomputed actions are where this pays:
+`bench.py` measures 1.3 to 1.6 times the throughput of blocking steps (see python/README.md).
 
-`sim.reset(mask=None)` takes a mask of length `worlds` (bool, 0/1, numpy or MLX), or `None` for
-every world. For the masked worlds it restores:
+### Reset and state control
 
-- `joint_q` and `joint_qd` to the *reset state*: the model's initial state (zero joint angles,
-  zero velocity, the root pose for free joints), or whatever the last `set_state` gave.
-- All solver history: warm-start impulses, contact and limit impulses, friction anchors, the
-  integrator's adaptive state, and broken closures.
+These follow Newton's reset contract (Conformance/RESET.md). None of them advances physics; all
+of them leave the other worlds bitwise untouched and refresh the body poses.
 
-When `reset` returns, `joint_q` and `joint_qd` already show the reset state. The solver applies
-the reset on the GPU at the start of the next step, before anything else runs, so nothing can
-observe the difference. Unmasked worlds are untouched. Controls are inputs you own, so reset
-leaves them alone; set them for the next step as usual. `time` and `substep_count` keep
-counting.
+| Call | What it does |
+| --- | --- |
+| `sim.reset(mask=None)` | Put the masked worlds (bool or 0/1, numpy or MLX, length `worlds`; None = all) back to their reset state *now*: q and qd from their reset templates, all solver history cleared, failures dropped. Controls are not touched; time keeps counting. |
+| `sim.reset_history(mask=None)` | Newton's `SolverSteel.reset(state, world_mask)`: clear the solver history of the masked worlds (warm starts, friction anchors, staged contacts, row impulses, closure fracture, integrator step control) and leave their state alone. |
+| `sim.set_state(joint_q, joint_qd=None, *, worlds=...)` | Write the state of chosen worlds: rows are `[len(worlds), n]` or broadcast to it; `joint_qd=None` means zero velocity. numpy values come from the host; MLX arrays are copied on the GPU. Rows are validated (finite, unit quaternions) before anything is written, and the written worlds' history and failures are cleared: Newton's write of joint_q/joint_qd, `eval_fk` and `reset(world_mask)` in one call. |
+| `sim.set_state(joint_q, joint_qd=None)` | Without `worlds`: a full re-initialization. Every world gets the state, which also becomes every world's reset template; all history, failures, time and substep_count are cleared. |
+| `sim.set_reset_state(joint_q, joint_qd=None, *, worlds=None)` | Set the reset templates of chosen worlds (per-world initial conditions, for example randomized). The live state is not touched. |
 
-`sim.set_state(joint_q, joint_qd=None)` replaces the state of every world and makes it the new
-reset state. It also clears all solver history, any pending reset, a failed status, `time` and
-`substep_count`. Use it for custom initial states, and to recover after an error.
+`worlds` is a sequence or array of indices, or a bool mask of length `worlds`. Indices must be in
+range and appear once. A rejected call raises `InvalidArgumentError` and changes nothing.
 
-This matches Newton's `reset(world_mask)` in what it restores: initial coordinates and
-velocities plus cleared solver history, for the masked worlds only. Workstream C pins the exact
-semantics down in conformance tests.
+### Branching and snapshots
+
+| Call | What it does |
+| --- | --- |
+| `sim.branch(source, targets)` | Copy the complete state of world `source` to `targets` on the GPU: q, qd and all solver history (warm-start impulses, friction anchors with their step stamps, staged contacts, colored-schedule colors, row impulses, closure fracture, kinetic integrator step control, mass factor). Under identical controls the targets then step bitwise as the source does, and the source's own trajectory is unchanged. A target equal to the source is ignored; controls and reset templates are not copied; a failed source makes its targets failed. |
+| `snap = sim.snapshot(worlds=None)` | Capture that complete state of chosen worlds into GPU memory (a `Snapshot`, freed with the object). |
+| `sim.restore(snap, worlds=None)` | Write it back: the snapshot's i-th world into `worlds[i]` (default: where it came from). A one-world snapshot may be restored into any number of worlds. Step stamps in the history are shifted by the steps taken since the capture, so a restored world replays bitwise what followed the snapshot. Time keeps counting. |
+
+Why history matters: restoring q and qd alone (`set_state`) clears the history, and the next
+steps differ (friction anchors and warm starts are gone). The tests check both: branched and
+restored worlds replay bitwise, a state-only copy does not. Bitwise replay holds in the serial
+solve mode on one machine and build (see [Determinism](#determinism-and-seeds)); with
+`massMatrixInterval > 1` (not exposed in Python) a restore whose step shift is not a multiple of
+the interval refreshes every world's mass factor.
+
+#### Sampling MPC with branched worlds
+
+The planner below is the complete test `python/tests/test_mpc.py`: random shooting swings a
+torque-limited pendulum (2.5 N m against a 4.9 N m gravity torque) from hanging to upright.
+World 0 is the real system; every MPC step branches it into the other worlds, rolls out random
+torque sequences, keeps the best, puts world 0 back with a one-world snapshot and applies the
+first action.
+
+```python
+import numpy as np
+import steel_metal as sm
+
+def swing_up(samples=256, horizon=40, iterations=240, max_torque=2.5, seed=0):
+    sim = sm.Sim(sm.pendulum_chain(1, length=1.0), worlds=samples, dt=1 / 120, substeps=2)
+    sim.set_state(np.full((samples, 1), np.pi / 2, np.float32))  # hanging down (q = 0 is horizontal)
+    q, qd = sim.joint_q.numpy(), sim.joint_qd.numpy()
+    upright, rng = -np.pi / 2, np.random.default_rng(seed)
+    plan = np.zeros(horizon, np.float32)  # the best sequence so far, shifted each step
+    trace = []
+    for _ in range(iterations):
+        real = sim.snapshot(worlds=[0])
+        sim.branch(0, np.arange(1, samples))  # every rollout starts from the real state
+        noise = rng.normal(0.0, 1.5, (samples, horizon)).astype(np.float32)
+        noise[0] = 0.0  # keep the previous plan as a candidate
+        actions = np.clip(plan + noise, -max_torque, max_torque)
+        cost = np.zeros(samples)
+        for h in range(horizon):
+            sim.step(joint_torque=actions[:, h:h + 1])
+            error = np.angle(np.exp(1j * (q[:, 0] - upright)))  # wrapped angle error
+            cost += error ** 2 + 0.01 * qd[:, 0] ** 2
+        best = actions[np.argmin(cost)]
+        sim.restore(real, worlds=[0])  # undo the rollout of world 0
+        sim.step(joint_torque=best[0])  # apply the first action (world 0 is what counts)
+        plan = np.append(best[1:], 0.0).astype(np.float32)
+        trace.append(float(np.angle(np.exp(1j * (q[0, 0] - upright)))))
+    return np.array(trace)
+```
+
+It runs 240 MPC steps of 256 rollouts of 40 steps (about 9,600 batched steps) in about 4 s on an
+Apple M5. With MLX the cost accumulation stays on the GPU, and when the action sequences are
+known up front (no feedback inside a rollout), `step(..., wait=False)` pipelines the rollout.
+
+### Failures
+
+A world *fails* when its constraint rows exceed `max_rows_per_world` or its state becomes
+non-finite. Worlds never share state, so a failed world cannot disturb another under any policy;
+the tests check that the others stay bitwise equal to a run without the failure. `on_failure`
+chooses what a step does:
+
+| `on_failure` | The step | Afterwards |
+| --- | --- | --- |
+| `"raise"` (default, strict) | raises `CapacityError` or `NonFiniteStateError`, naming the worlds; outputs show the failed state | `step` raises `SimFailedError` until every failed world is restored: `reset(sim.failed)`, `set_state(..., worlds=...)`, `branch`, `restore` or a full `set_state` |
+| `"isolate"` | succeeds | `sim.failed` flags the worlds; they keep stepping on their own state until you restore them |
+| `"reset"` | succeeds after resetting the failed worlds to their reset state | `sim.last_step_failures` reports them; `sim.failed` is clear |
+
+`sim.failed` is the bool mask of worlds that failed and have not been restored since;
+`sim.last_step_failures` is the mask of worlds that failed during the last step (including those
+`"reset"` already reset).
+
+### Solve configuration
+
+`solve_mode` and `contact_response` are Newton's `SolverSteel(solve_mode=...,
+articulated_contact_response=...)` (Documentation/Modes.md): `"serial"` (one SIMD group per
+world, for large batches) or `"colored"` (independent contacts in parallel, for few large
+worlds); `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"`
+(body-space rows propagated through the trees). Newton raises `ValueError` for colored without
+propagation; here that is `InvalidArgumentError` (a `ValueError`). `preset="newton"` selects
+`FPGSOptions.newtonSteel`, Newton's equations for the golden-replay differences
+(semi-implicit Euler, Steel bias, no warm start, ...); `iterations` and `velocity_iterations`
+apply on top of either preset.
+
+### Per-world model parameters
+
+`world_parameters=sm.WorldParameters(link_mass_scale=..., link_friction=..., drive_gain_scale=...)`
+sets per-world values when the sim is created: `[worlds, links_per_world]` mass scales (mass and
+inertia), `[worlds, links_per_world]` friction coefficients and `[worlds, dofs_per_world]` drive
+gain scales (stiffness and damping); None keeps the model's values. The simulator draws nothing:
+`sm.randomize(model, worlds, seed, mass_scale=(lo, hi), friction=(lo, hi), gain_scale=(lo, hi))`
+draws them uniformly from `numpy.random.default_rng(seed)`, and the same seed gives the same
+values. They are fixed for the sim's lifetime.
 
 ### Errors
 
@@ -134,59 +244,66 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 
 | Exception | When | State afterwards |
 | --- | --- | --- |
-| `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask length, non-finite `set_state`, closed sim | Unchanged |
-| `UnsupportedModelError` | A valid model beyond a Metal kernel limit (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
-| `CapacityError` | Constraint rows exceeded `max_rows_per_world`. The message names the worlds, as `emitted/demanded`. | The sim is failed |
-| `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state. The message names the worlds. | The sim is failed |
-| `SimFailedError` | You stepped a failed sim | Call `set_state` |
+| `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, Newton-invalid configuration, closed sim | Unchanged |
+| `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
+| `CapacityError` | Constraint rows exceeded `max_rows_per_world` (strict policy). The message names the worlds, as `emitted/demanded`. | Those worlds are failed |
+| `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
+| `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
 | `MetalError` | Device, allocation, shader or command failure | |
-
-After a `CapacityError` or `NonFiniteStateError`, the output buffers show the state the step
-produced, so you can inspect it.
 
 ### Determinism and seeds
 
 The simulator has no random number generator and takes no seed. Randomness belongs to the
-experiment: draw initial states and actions with `mx.random` or numpy under your own seed, and
-pass them in with `set_state` and the inputs. With the serial solve mode, the same inputs on the
-same machine and build give bitwise-identical trajectories. Each world depends only on its own
-inputs, so changing one world's actions leaves every other world bitwise unchanged. The tests
-check both properties.
+experiment: draw initial states, actions and model parameters with `mx.random` or numpy under
+your own seed, and pass them in with `set_state`, `set_reset_state`, the inputs and
+`world_parameters`. With the serial solve mode, the same inputs on the same machine and build
+give bitwise-identical trajectories, also after `reset`, `branch` and `restore`. Each world
+depends only on its own inputs, so changing one world's actions leaves every other world bitwise
+unchanged. Pipelined steps give the same results as blocking ones. The tests check all of this.
 
 What is not guaranteed: bitwise equality across GPU families or OS and driver versions, or
 between serial and colored mode. Colored mode reduces in parallel, and with
 `concurrentContactsPerBody > 1` it accumulates atomically, which is not reproducible.
 `step(substeps=4)` and four `step(substeps=1)` calls agree to within float rounding (the test
-uses 1e-6). Bitwise equality is not promised, because inputs are re-applied at each call.
+uses 1e-6).
 
 ## Zero-copy ownership rules
 
-All seven buffers are allocated by the sim. They are shared-storage MTLBuffers, so the CPU address
+All seven buffers are the solver's memory. They are shared-storage MTLBuffers, so the CPU address
 and the Metal buffer are the same memory on Apple silicon, and they never move while the sim
 exists.
 
-1. **Lifetime.** A numpy view, MLX array or DLPack capsule keeps the sim's memory alive, even
-   after `sim.close()` or `del sim`. A closed sim refuses new calls.
-2. **Outputs** (`joint_q`, `joint_qd`, `body_position`, `body_rotation`) are written only during `step`, `reset` and `set_state`,
-   and are stable between those calls. Views see new values in place: there is nothing to
-   re-fetch after a step.
-3. **Inputs** (`target_pos`, `target_vel`, `joint_torque`) are yours. Write them any time you
-   are not inside a sim call. The sim reads them at the start of `step`, and writes them only
-   when it copies a bound MLX input into them.
-4. **MLX evaluates lazily.** An MLX expression over a sim view reads the memory when it is
-   *evaluated*, not when it is written. Evaluate what you need (`mx.eval`) before the next
-   `step`, `reset` or `set_state`, and do not use `mx.async_eval` on expressions that read sim
-   views across those calls.
-5. **Views alias, copies snapshot.** In MLX, `q[:, 0]`, `reshape`, `astype(float32)`,
+1. **Lifetime.** A numpy view, MLX array, DLPack capsule or `Snapshot` keeps the sim's memory
+   alive, even after `sim.close()` or `del sim`. A closed sim refuses new calls.
+2. **Outputs** (`joint_q`, `joint_qd`, `body_position`, `body_rotation`) are written only by
+   `step`, `reset`, `set_state`, `branch` and `restore`, and are stable between those calls. Views
+   see new values in place: there is nothing to re-fetch after a step. Do not write them through
+   other means (numpy views are read-only): the state calls validate, clear history and refresh
+   the poses.
+3. **Inputs** (`target_pos`, `target_vel`, `joint_torque`) are yours. Write them any time no sim
+   call is running and no pipelined step is queued. The solver reads them on the GPU during
+   `step`, and the sim writes them only when it copies a bound MLX input into them. Resets and
+   state writes leave them alone.
+4. **Pipelined steps own the memory.** After `step(wait=False)` and until `synchronize()` (or any
+   other sim call), neither read outputs nor write inputs.
+5. **MLX evaluates lazily.** An MLX expression over a sim view reads the memory when it is
+   *evaluated*, not when it is written. Evaluate what you need (`mx.eval`) before the next call
+   that changes state, and do not use `mx.async_eval` on expressions that read sim views across
+   those calls.
+6. **Views alias, copies snapshot.** In MLX, `q[:, 0]`, `reshape`, `astype(float32)`,
    `mx.contiguous` and `mx.stop_gradient` return arrays that still point at the sim's memory, so
    they change at the next step. Arithmetic (`q * 1`) and `mx.array(q)` copy. Snapshot anything
    you store in a rollout buffer.
-6. **MLX never writes sim memory.** MLX arrays are immutable. `x[:] = ...` and `x += ...` build
+7. **MLX never writes sim memory.** MLX arrays are immutable. `x[:] = ...` and `x += ...` build
    new buffers, and MLX 0.32 does not donate an imported buffer to an op's output. Both are
    tested. `Buffer.mlx()` also keeps one reference cached, so donation could not happen even if
    MLX started allowing it. To write actions from MLX, pass the array to `step` / `set_inputs`.
-7. **One thread per sim.** No call on a sim is thread-safe. Different sims can run on different
+8. **One thread per sim.** No call on a sim is thread-safe. Different sims can run on different
    threads.
+
+The Swift side states the same rules on `FPGSResidentState`: between calls the host may read
+every buffer and write the controls; q, qd and the reset templates change only through the
+solver's state calls; inside run callbacks only GPU work in the run's command touches them.
 
 ### How the MLX coupling works
 
@@ -200,7 +317,8 @@ Verified against MLX 0.32.4:
   numpy are visible in MLX, and that the GPU's writes are visible too.
 - `mx.array(buffer)` copies.
 - MLX has no way to write into an existing buffer. So actions travel the other way: the sim reads
-  MLX's MTLBuffer from the array's own DLPack export and copies it on the GPU inside the step.
+  MLX's MTLBuffer from the array's own DLPack export and copies it on the GPU inside the step,
+  straight into the solver's control buffer.
   The cost is one GPU copy of `worlds * dofs * 4` bytes, in a command buffer that is being
   submitted anyway. The alternative would be one host memcpy from `np.array(action)`, after MLX
   has already synchronized.
@@ -223,6 +341,7 @@ At 3 floats per world, copying observations and actions costs nothing measurable
 synchronize the two command queues on the GPU with a shared event instead of `mx.eval`. That
 would let the policy and the physics pipeline without a CPU round trip. MLX does not expose its
 stream's command queue or events from Python, so it is left out.
+
 
 ## Usage sketches
 
@@ -275,7 +394,7 @@ class SteelVectorEnv:
     """Autoreset vector env over one Sim. Observations and actions are MLX arrays."""
 
     def __init__(self, model, num_envs, *, dt=1/240, decimation=4, horizon=500, seed=0):
-        self.sim = sm.Sim(model, worlds=num_envs, dt=dt, substeps=decimation)
+        self.sim = sm.Sim(model, worlds=num_envs, dt=dt, substeps=decimation, on_failure="reset")
         self.num_envs, self.horizon = num_envs, horizon
         self.q, self.qd = self.sim.joint_q.mlx(), self.sim.joint_qd.mlx()
         self.t = mx.zeros(num_envs, dtype=mx.int32)
@@ -284,20 +403,27 @@ class SteelVectorEnv:
     def _obs(self):
         return mx.concatenate([self.q, self.qd], axis=1)   # copy: safe to keep
 
+    def randomize_starts(self):
+        """Fresh per-world initial conditions for the next autoresets (GPU copy)."""
+        self.key, sub = mx.random.split(self.key)
+        self.sim.set_reset_state(mx.random.uniform(-0.1, 0.1, self.q.shape, key=sub))
+
     def reset(self, *, seed=None):
         if seed is not None:
             self.key = mx.random.key(seed)
         self.key, sub = mx.random.split(self.key)
         q0 = mx.random.uniform(-0.1, 0.1, self.q.shape, key=sub)
-        self.sim.set_state(np.array(q0))                  # new reset state for every world
+        self.sim.set_state(q0)                            # new state and reset state for every world
         self.t = mx.zeros(self.num_envs, dtype=mx.int32)
         return self._obs(), {}
 
     def step(self, action):
         self.sim.step(joint_torque=action)
         self.t = self.t + 1
+        # Worlds that failed this step (on_failure="reset") count as terminated.
         reward = -mx.sum(self.q * self.q, axis=1)
-        terminated = mx.abs(self.qd).max(axis=1) > 50.0
+        failed = mx.array(self.sim.last_step_failures)
+        terminated = (mx.abs(self.qd).max(axis=1) > 50.0) | failed
         truncated = self.t >= self.horizon
         done = terminated | truncated
         final_obs = self._obs()                          # before reset, for bootstrapping
@@ -307,73 +433,111 @@ class SteelVectorEnv:
         return self._obs(), reward, terminated, truncated, {"final_obs": final_obs}
 ```
 
+## Collision
+
+Contacts come from the solver's built-in analytic narrow phase, the generator
+`FPGSMetalSolver.run(steps:dt:)` uses: the ground plane, static shapes, and per-link spheres,
+boxes and capsules, all pairs within a world except a link and its parent, with friction and
+restitution from the link (and the ground). It runs inside the resident loop every substep, so
+the shapes of `Link` and `Model.ground` are all a Python model needs.
+
+The seam for a general collision pipeline stays: `FPGSResidentSolver` also takes a
+`RigidContactMetalProducer` (Sources/SteelCore/Scenes/RigidContactMetalProducer.swift), which
+receives the body motion before every substep and emits contacts on the GPU into device-owned,
+world-local pair identities. With a producer, reset and state writes work as above; branching and
+snapshots throw `unsupported`, because the producer may keep its own contact-matching history,
+which the solver cannot copy. The producer protocol would need a per-world copy hook for that.
+The C ABI and Python use the built-in narrow phase until a producer ships.
+
+## Design: a GPU-resident task hook (not built)
+
+A task (observation, reward, termination, auto-reset with a per-world RNG) can run entirely on
+the GPU inside the resident loop, with no task code in the core. The seam already exists in
+`FPGSResidentSolver.run`: `beforeStep`, `afterStep` and `afterReset` callbacks receive the run's
+command buffer and the `FPGSResidentState` buffers, and `run` takes a device `resetMask`
+(UInt32 per world) that the reset kernel consumes. A task is then a small object outside the
+core that owns its kernels and buffers:
+
+1. `beforeStep(step == 0)`: a kernel writes actions (policy output or scripted targets) into
+   `state.controls`.
+2. `afterStep` (every `afterStepInterval` substeps, poses fresh): a kernel reads q, qd and the
+   body poses, writes observations, rewards and terminations into task buffers, and writes the
+   reset mask for terminated worlds.
+3. The resident loop consumes the mask right after `afterStep`: the masked worlds are reset to
+   their templates with history cleared, poses refreshed.
+4. `afterReset`: a kernel draws new initial conditions for the reset worlds from a per-world
+   counter-based RNG (Philox keyed by seed and world, counter = episode index) and writes them,
+   so they take effect at the next substep. Writing the reset templates instead (as
+   `writeState(.reset, ...)` does) would make them the state of the next reset.
+
+Everything is one command buffer per `run`, so a whole rollout of many control steps needs no
+host round trip. The Python side would expose it as `Sim.attach_task(task)` where `task` is a
+compiled Metal library plus buffer descriptions, or as an MLX-compiled function once MLX can
+share a command queue. Nothing in the core depends on any task.
+
+## Design: an interactive point spring (not built)
+
+The viewer's mouse spring wants a force at a body point every substep. Specification for the
+resident loop: one record per world `{body, local point (float3), target (float3), stiffness,
+damping, enabled}` in a shared buffer, applied by a resident kernel in `beforeStep` of every
+substep that converts the spring force at the point into generalized forces (`J^T f` for the
+body's root path, from the current FK) and adds them to a resident-owned copy of the joint torque
+block, so the caller's controls stay untouched. It needs only the joint motion subspaces the
+pose publication already computes; it does not touch the solve kernels. Not built in this
+workstream: the per-articulation `J^T` walk is the open piece.
+
 ## Deliberately left out
 
-- **Contact forces, body velocities (maximal state).** Body poses are exposed
-  (`body_position`, `body_rotation`); body velocities and contact forces are not yet.
-- **Observations, rewards and terminations computed in the simulator.** Those belong to the
-  experiment, in MLX. The core's GPU callbacks (`beforeStep` / `afterStep` / `afterReset`)
-  could fuse them into the step later without changing this API.
-- **Simulator-side automatic reset.** The core supports a mask written on the GPU in `afterStep`
-  and applied immediately. The Python API keeps reset explicit (`reset(done)` after `step`),
-  because a mask computed in MLX already costs one evaluation.
-- **Per-world parameters (domain randomization of masses, gains, gravity).** The model is
-  immutable once a sim exists.
-- **Selecting a subset of worlds to step, CPU fallback, a scene loader, a gym adapter, async
-  stepping.** These are either out of scope (the adapter) or depend on other workstreams (the
-  scene loader). Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
+- **Contact forces, body velocities (maximal state).** Body poses are exposed; body velocities
+  and contact forces are not yet.
+- **Simulator-side observation, reward and termination.** Those belong to the experiment, in
+  MLX; see the task hook design above for the GPU-resident form.
+- **Selecting a subset of worlds to step, CPU fallback, a scene loader, a gym adapter.** These
+  are either out of scope (the adapter) or depend on other workstreams (the scene loader).
+  Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
   (Documentation/Viewer.md).
-- **Changing gains or solver options at runtime.** Create a new sim.
+- **Changing gains or solver options at runtime.** Create a new sim (`world_parameters` covers
+  per-world masses, frictions and gains at creation).
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 2) is the full contract. In short:
 
 ```c
-steel_model_create / destroy / set_gravity / begin_articulation / add_link(steel_link_desc)
-steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, iterations, ...}, &sim) / destroy
+steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc)
+steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, contact_response, options_preset,
+                 failure_policy, iterations, ..., per-world parameter arrays}, &sim) / destroy
 steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count
-steel_sim_get_buffer(sim, STEEL_BUFFER_*, &buffer)   // JOINT_Q ... BODY_ROTATION; data, byte_length, mtl_buffer, byte_offset,
-                                                     // dtype, ndim, shape[4], strides[4], writable
+steel_sim_get_buffer(sim, STEEL_BUFFER_*, &buffer)   // JOINT_Q ... BODY_ROTATION: the solver's memory
 steel_sim_bind_device_input(sim, id, mtl_buffer, byte_offset, byte_length)   // one-shot GPU source
-steel_sim_step(sim, substeps)
-steel_sim_reset(sim, uint8 mask[worlds] or NULL, count)
-steel_sim_set_state(sim, q, q_count, qd, qd_count)
-steel_version_string / steel_abi_version / steel_last_error_message (thread-local)
+steel_sim_step(sim, substeps) / steel_sim_step_async / steel_sim_synchronize
+steel_sim_reset(sim, mask, count) / steel_sim_reset_history(sim, mask, count)
+steel_sim_set_state(sim, q, q_count, qd, qd_count)                    // full re-initialization
+steel_sim_write_state(sim, STEEL_STATE_CURRENT | STEEL_STATE_RESET, worlds, count, &q, &qd)
+steel_sim_branch(sim, source, targets, count)
+steel_sim_snapshot(sim, worlds, count, &snapshot) / steel_sim_restore / steel_snapshot_destroy
+steel_sim_get_world_status(sim, status, worlds)      // FAILED, LAST_CAPACITY, LAST_NON_FINITE bits
+steel_version_string / steel_abi_version / steel_last_error_message / steel_shader_directory
 ```
 
 Opaque handles are used throughout, and no Swift type crosses the boundary. Structs carry
-`struct_size`, so the ABI can grow without breaking callers. Every fallible call returns a
-`steel_status` code. Only `Sources/SteelC/Swift/Core.swift` imports the solver modules.
+`struct_size`. Every fallible call returns a `steel_status` code. `steel_source` carries state
+rows from host floats or from an MTLBuffer read on the GPU. Only
+`Sources/SteelC/Swift/Core.swift` imports the solver modules.
 
-## Limits of the vertical slice
+## Distribution: finding the shaders
 
-These come from what the core exposes today (`FPGSResidentSolver`). They are the core changes
-this API needs next:
+The solver compiles its Metal shader sources at run time. `libSteelC.dylib` finds them in
+`steel-metal_SteelMetal.bundle` next to itself, wherever it is copied, so a folder holding both
+is self-contained. The search order, reported by `sm.shader_directory()`:
 
-1. **No collision on the resident path.** `FPGSResidentSolver` requires a
-   `RigidContactMetalProducer`, and no producer exists in this repository: the AVBD pipeline that
-   provided one was not imported. For now the C layer passes a producer that never emits a
-   contact. That covers articulations without collision, but a box on a ground plane does not
-   work yet. Needed: a resident producer for the solver's analytic primitives, or the
-   scene-format collision pipeline.
-2. **State buffers are reachable only inside run callbacks.** `FPGSResidentState` is documented
-   as not escaping its callbacks. So the C layer owns separate observation and control buffers,
-   and copies them on the GPU inside each step: controls into the solver before the first
-   substep, `q`/`qd` out after the last. That costs two small blits per step. Needed: public,
-   persistent access to the resident `q`, `qd` and `controls` buffers, with the same
-   between-runs host-access rule. Then the sim's own state would be the shared buffer.
-3. **No reset without a step.** The resident reset kernel runs only at the start of `run`.
-   `reset()` therefore queues the mask for the next step, and publishes the reset state to the
-   observation buffers from the host copy of the reset state it holds. Needed:
-   `FPGSResidentSolver.reset(mask:)`, which would encode the reset kernel and pose publication
-   without advancing physics.
-4. **Reset state is set for all worlds at once.** `upload(_:)` is the only way to set the reset
-   snapshots, and it replaces every world's state and history. Needed: per-world reset-state
-   writes, for initial states randomized per world without disturbing running worlds.
-5. **One bad world fails the whole sim.** After a non-finite or capacity error, the resident
-   solver refuses to run until `upload`. Needed: a recovery path that resets only the failing
-   worlds.
-6. **Shader location.** `Bundle.module` resolves the shader bundle next to the main executable,
-   or at the absolute build path compiled into the library. A relocated `libSteelC.dylib`, such
-   as one inside a wheel, needs the shaders embedded or passed in explicitly.
+1. `STEEL_METAL_RESOURCES`: the bundle, or a directory containing it. If set, it must be valid.
+2. The bundle next to the binary that contains the solver (the dylib).
+3. The main bundle (an app that embeds it).
+4. The source checkout the library was built from.
+
+Nothing found is a `MetalError` that lists the searched paths. `python/stage_native.py` copies
+the dylib and the bundle into a folder (by default `steel_metal/_lib`, as a wheel would ship
+them); the package loads `$STEEL_METAL_LIB`, then that staged copy, then the SwiftPM build.
+`tests/test_relocation.py` stages into a temporary directory and checks that a sim there compiles
+from the staged bundle.
