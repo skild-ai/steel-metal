@@ -1,4 +1,5 @@
 import Metal
+import MetalSimRenderer
 import simd
 import SteelDemos
 import XCTest
@@ -116,23 +117,62 @@ final class HUDAndCameraTests: XCTestCase {
         XCTAssertEqual(lines[5], "row capacity grew 1x")
     }
 
-    func testOrbitPanAndZoom() {
+    /// OrbitControls' rates: a drag across the view's height turns a full circle, dragging down
+    /// looks from higher up, the camera stays above the floor, and a wheel turn of 100 pixels
+    /// dollies by 5%.
+    func testOrbitAndDollyAsOrbitControls() {
         let start = VisualCamera(target: SIMD3(1, 2, 0.5), distance: 4)
         XCTAssertEqual(simd_distance(VisualCamera(eye: start.eye, target: start.target).eye, start.eye), 0, accuracy: 1e-5)
         var camera = OrbitCamera(start)
-        camera.rotate(dx: 100, dy: 0)
-        XCTAssertEqual(camera.orbit.azimuth, start.azimuth - 100 * OrbitCamera.orbitRate, accuracy: 1e-6)
-        camera.rotate(dx: 0, dy: 10_000)
-        XCTAssertEqual(camera.orbit.elevation, OrbitCamera.elevationLimit)
-        var pan = OrbitCamera(start)
-        pan.pan(dx: 50, dy: 0)
-        XCTAssertEqual(simd_distance(pan.orbit.target, start.target), 50 * 4 * OrbitCamera.panRate, accuracy: 1e-5)
-        XCTAssertEqual(pan.orbit.target.z, start.target.z, accuracy: 1e-6, "a horizontal drag pans sideways")
-        var zoom = OrbitCamera(start)
-        zoom.zoom(by: 0.5)
-        XCTAssertEqual(zoom.orbit.distance, 2)
-        zoom.zoom(by: .nan)
-        XCTAssertEqual(zoom.orbit.distance, 2)
+        camera.rotate(dx: 200, dy: 0, viewHeight: 800)
+        XCTAssertEqual(camera.orbit.azimuth, start.azimuth - .pi / 2, accuracy: 1e-5, "a quarter height turns a quarter")
+        camera.rotate(dx: 0, dy: 40, viewHeight: 800)
+        XCTAssertEqual(camera.orbit.elevation, start.elevation + .pi / 10, accuracy: 1e-5, "dragging down looks from higher up")
+        camera.rotate(dx: 0, dy: 10_000, viewHeight: 800)
+        XCTAssertEqual(camera.orbit.elevation, OrbitCamera.maximumElevation)
+        camera.rotate(dx: 0, dy: -10_000, viewHeight: 800)
+        XCTAssertEqual(camera.orbit.elevation, OrbitCamera.minimumElevation, "never below the floor")
+
+        var dolly = OrbitCamera(start)
+        dolly.dolly(wheelPixels: -100)
+        XCTAssertEqual(dolly.orbit.distance, 4 * 0.95, accuracy: 1e-5, "scrolling up dollies in")
+        dolly.dolly(wheelPixels: 200)
+        XCTAssertEqual(dolly.orbit.distance, 4 / 0.95, accuracy: 1e-5)
+        dolly.dolly(wheelPixels: .nan)
+        XCTAssertEqual(dolly.orbit.distance, 4 / 0.95, accuracy: 1e-5)
+    }
+
+    /// Panning keeps the point under the pointer at the target's depth under the pointer.
+    @MainActor
+    func testPanFollowsThePointer() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try GPUSimRenderer(device: device, scene: nil)
+        let start = VisualCamera(target: SIMD3(1, 2, 0.5), distance: 4, fieldOfView: 40)
+        let size = CGSize(width: 1000, height: 600)
+        var camera = OrbitCamera(start)
+        camera.pan(dx: 120, dy: -45, viewHeight: Float(size.height))
+        camera.apply(to: renderer)
+        let marks = try XCTUnwrap(PullMarks(PullLine(grab: start.target, target: start.target), renderer: renderer, size: size))
+        XCTAssertEqual(marks.target.x, 500 + 120, accuracy: 0.01)
+        XCTAssertEqual(marks.target.y, 300 - 45, accuracy: 0.01)
+        XCTAssertEqual(OrbitCamera(renderer: renderer), camera, "the renderer keeps the orbit and its lens")
+    }
+
+    func testGesturesMapAsOrbitControls() {
+        XCTAssertEqual(CameraGesture(button: .left, swapsRotateAndPan: false), .rotate)
+        XCTAssertEqual(CameraGesture(button: .left, swapsRotateAndPan: true), .pan)
+        XCTAssertEqual(CameraGesture(button: .right, swapsRotateAndPan: false), .pan)
+        XCTAssertEqual(CameraGesture(button: .right, swapsRotateAndPan: true), .rotate)
+        XCTAssertEqual(CameraGesture(button: .middle, swapsRotateAndPan: false), .dolly)
+        XCTAssertNil(CameraGesture(button: .other, swapsRotateAndPan: false))
+
+        let trackpad = WheelDelta(scrollingDeltaY: 3, isPrecise: true)
+        XCTAssertEqual(trackpad.pixels, -3, "scrolling up is a negative deltaY")
+        XCTAssertEqual(trackpad.dollyPixels, -3)
+        XCTAssertEqual(WheelDelta(scrollingDeltaY: -1, isPrecise: false).pixels, 16, "a wheel line is 16 pixels")
+        let pinch = WheelDelta(magnification: 0.1)
+        XCTAssertEqual(pinch.pixels, -100 * log(1.1), accuracy: 1e-4, "spreading the fingers zooms in")
+        XCTAssertEqual(pinch.dollyPixels, -1000 * log(1.1), accuracy: 1e-3, "OrbitControls multiplies a pinch by 10")
     }
 }
 

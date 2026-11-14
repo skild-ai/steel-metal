@@ -48,10 +48,32 @@ solver cannot represent exactly is approximated and printed as a note, after the
 of what it ignored or converted (Documentation/Assets.md). Scenes whose geometry needs it take
 their contacts from SteelCollision's producer, fresh every substep.
 
-Window: left drag on a body pulls it with the mouse spring (below), left drag elsewhere orbits,
-right or shift drag pans, scroll or pinch zooms. Space plays and
-pauses, the right arrow steps one frame, R resets the simulation, C resets the camera, S shows the
-settings panel, and a segmented control sets the speed (0.1x to 4x real time).
+Window: the mouse works as in the WebGPU viewer. A left press on a body the mouse spring may pull
+grabs it, whatever the modifiers, and dragging pulls it (below); the pointer is an open hand over
+such a body and a closed hand while pulling. Otherwise the camera follows three.js's
+`OrbitControls` as the WebGPU viewer sets it up (`OrbitCamera`): left drag orbits (a drag across
+the view's height turns a full circle; the camera stays at least 0.03 rad above the floor), right
+drag pans (the point under the pointer follows it), middle drag dollies, and shift, control or
+command swaps orbit and pan. Scrolling dollies by 5% per 100 pixels (`WheelEvent.deltaY`: trackpad
+points, or 16 per wheel line); a pinch dollies as Chrome's control-wheel does (-100 ln(1 + m)
+pixels, times 10). The HUD says "Drag an object to pull it; scroll while dragging to change depth."
+whenever some body can be pulled. Space plays and pauses, the right arrow steps one frame, R resets
+the simulation, C resets the camera, S shows the settings panel, and a segmented control sets the
+speed (0.1x to 4x real time).
+
+Scene folders are seen through the WebGPU viewer's 40 degree lens, from the scene's camera or,
+when it has none, from the WebGPU viewer's `DEFAULT_CAMERA` (eye (1.25, -1.6, 1.25), target
+(0.1, 0.05, 0.15)); other content keeps the renderer's 50 degree lens and, without a camera of
+its own, a view fitted to its bounds. The scene's first upward-facing static plane is drawn as the
+renderer's ground: the same 1 m checker (sRGB 237, 237, 240 and 158, 168, 184) the WebGPU viewer
+draws on every plane. The renderer's ground lies at z = 0, so a floor at another height (most
+tabletop scenes put it at -0.75 or -0.8 m) is shown by drawing everything, camera included,
+lowered by that height (`RenderScene.floorOffset`); the simulation, picking and the spring keep the
+scene's own frame. Visual meshes with a texture (`visuals[].mesh.texture`, with UVs) show it, as
+the WebGPU viewer's `bodyMaterial` does: the image (sRGB, mipmapped, repeating) times the visual's
+color, roughness 0.45. The renderer takes its textures when it is made (`SceneTextures`, the
+material library), so rebuilds from the settings panel reuse the stage's; an image that cannot be
+loaded, or UVs that do not match the mesh, fail the load.
 
 The HUD shows the work per frame, never an interval that includes waiting for the display:
 
@@ -155,7 +177,8 @@ Viewer/
   convex-hull colliders are drawn as their analytic shape. From a `SceneDescription` (imported
   files and scene folders alike): its visuals (meshes, shapes, colors), and for bodies without
   visuals their visible collision shapes in their colors; bodies with neither as their inertia box;
-  a z = 0 plane as the ground, other planes as 2.4 m tiles; the description's camera as the view.
+  the first upward-facing static plane as the ground at its height, other planes as 2.4 m tiles;
+  textured visuals with their images; the description's camera as the view.
   Visuals are moved into the solver's principal-axis body frames, so the renderer gets solver poses
   as is.
 - **`RenderScene`** builds the `GPUSimPoseScene`: primitives and meshes per body, world-fixed meshes
@@ -241,9 +264,16 @@ off by default and can be switched on in the settings panel. The view draws at M
 ## Mouse spring
 
 Dragging a body pulls the grabbed point towards the pointer, which moves in the plane through the
-grab point facing the camera. Picking casts the pointer's ray against the body-attached shapes of
-every world (boxes and spheres exactly, capsules as swept spheres, tori and meshes by their
-bounding spheres). The spring is `SteelCPUSolver.applyPointSpring`: a damped point spring at the
+grab point facing the camera (`PointerPull`, after the WebGPU viewer's `DragPull`); scrolling or
+pinching while pulling moves that plane towards the camera or away from it by 0.5 mm per wheel
+pixel, and the camera does not move until the button is released. Picking casts the pointer's ray
+against the body-attached shapes of every world, on the poses on screen: boxes, spheres, capsules
+and meshes (triangle by triangle) exactly, tori by sphere tracing. Bodies that may not be pulled,
+and world-fixed geometry, neither count nor hide a pullable body behind them, as in the WebGPU
+viewer. While a body is held the view draws the WebGPU viewer's drag marks over the scene: a
+one-pixel amber (#ffd54f) line from the grab point, where the body is drawn, to the target, and a
+dot of 6 mm radius at the target. Headless captures (`HeadlessCapture.image()`, and every PNG it
+writes) carry the same marks. The spring is `SteelCPUSolver.applyPointSpring`: a damped point spring at the
 grab point mapped to joint-space forces (J^T f), re-evaluated before every solver substep while a
 body is held, from the host state. Its gains are avbd-metal's explicit-spring stability bounds for
 the grabbed body's mass m and the substep dt: k = min(50 max(1, m), 0.2 m / dt^2),
@@ -316,15 +346,18 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 `swift test --package-path Viewer` (headless; needs a Metal device; the scene-folder tests are in
 `SteelViewerNewtonTests`): sessions step, reset, run
 controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
-shapes, anchors and grid; picking and the mouse spring (holds against gravity and lets go on
-every backend; drag policies); headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
+shapes, anchors and grid; picking (meshes and tori exactly, unpullable bodies skipped), the pull
+(drag plane facing the camera, wheel depth) and the mouse spring (holds against gravity and lets go
+on every backend; drag policies); on the colored backend, a pull through the pointer moves the body
+and the captured image carries the drag line and dot; scene folders open with the WebGPU camera; headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
 folder are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
 worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
-camera gestures and the external player; the concurrent player (a single step is exactly one frame,
+camera gestures as OrbitControls makes them (rates, limits, button and modifier mapping, wheel and
+pinch deltas, panning that follows the pointer) and the external player; the concurrent player (a single step is exactly one frame,
 a paused scene does not drift, reset, playing follows the wall clock, settings apply between frames
 and bad ones are refused, solver-published poses match forward kinematics on every backend); a
-visible collision shape of a body with visuals is drawn. The window itself is not unit tested. Python:
+visible collision shape of a body with visuals is drawn. The window itself (event delivery, cursors, the marks view over the Metal view) is not unit tested. Python:
 `tests/test_viewer.py` renders a live `Sim` headless and checks callback stops and errors.
 
 ## Requests to other components

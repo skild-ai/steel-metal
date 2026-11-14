@@ -54,19 +54,16 @@ public final class PoseBuffers: @unchecked Sendable {
 
     /// The simulated bodies' poses, world-major (for picking).
     public func poses() -> [Transform] {
-        let p = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let r = rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        var out: [Transform] = []
-        out.reserveCapacity(worlds * bodiesPerWorld)
-        for world in 0..<worlds {
-            for body in 0..<bodiesPerWorld {
-                let i = world * posesPerWorld + body
-                let q = r[i]
-                out.append(Transform(position: SIMD3(p[i].x, p[i].y, p[i].z),
-                                     rotation: Quat(real: q.w, imag: SIMD3(q.x, q.y, q.z))))
-            }
-        }
-        return out
+        (0..<worlds * bodiesPerWorld).map(pose)
+    }
+
+    /// Simulated body `body`'s pose (world-major index, as in `poses()`).
+    public func pose(_ body: Int) -> Transform {
+        precondition((0..<worlds * bodiesPerWorld).contains(body), "body \(body) is not simulated")
+        let i = body / bodiesPerWorld * posesPerWorld + body % bodiesPerWorld
+        let p = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)[i]
+        let q = rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)[i]
+        return Transform(position: SIMD3(p.x, p.y, p.z), rotation: Quat(real: q.w, imag: SIMD3(q.x, q.y, q.z)))
     }
 
     /// Whether every simulated pose is finite with a nonzero rotation.

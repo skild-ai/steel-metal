@@ -1,5 +1,7 @@
+import ImageIO
 import MetalSimRenderer
 import simd
+import SteelCore
 import SteelDemos
 import XCTest
 @testable import SteelViewer
@@ -82,5 +84,66 @@ final class HeadlessRenderTests: XCTestCase {
         XCTAssertGreaterThan(count, 30, "the red probe is visible")
         let centroid = sum / max(count, 1)
         XCTAssertLessThan(simd_distance(centroid, expected), 2.5, "drawn at \(centroid), projected at \(expected)")
+    }
+
+    /// A cube whose eight corners carry texture coordinates (all inside one solid-coloured image).
+    private static func cube(_ half: Float) -> VisualGeometry {
+        let corners = (0..<8).map { SIMD3<Float>($0 & 1 == 0 ? -half : half, $0 & 2 == 0 ? -half : half, $0 & 4 == 0 ? -half : half) }
+        let faces: [SIMD3<UInt32>] = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+                                      [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]].map { SIMD3($0[0], $0[1], $0[2]) }
+        return .mesh(vertices: corners, triangles: faces, flat: true)
+    }
+
+    /// A mesh carrying a texture is drawn with the image (times its white color), and texture
+    /// coordinates that do not match the mesh are an error, not an untextured mesh.
+    func testTexturedMeshesShowTheirImage() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("steel-viewer-texture-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appendingPathComponent("green.png")
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 0.1, green: 0.8, blue: 0.1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        var probe = Fixtures.probe(start: F3(0, 0, 0.6))
+        let coordinates = (0..<8).map { SIMD2<Float>(Float($0 & 1), Float($0 >> 1 & 1)) }
+        probe.visuals.shapes = [VisualShape(attachment: .body(0), geometry: Self.cube(0.25), color: .one,
+                                            texture: VisualTexture(image: image, coordinates: coordinates))]
+        let capture = try capture(probe, backend: .cpu)
+        XCTAssertEqual(capture.stage.textures.images, [image])
+        let centre = capture.stage.renderer.projectionMatrix(aspect: Float(Self.width) / Float(Self.height))
+            * capture.stage.renderer.viewMatrix * SIMD4(0, 0, 0.6, 1)
+        let pixel = try capture.render().rgba(x: Int((centre.x / centre.w + 1) / 2 * Float(Self.width)),
+                                              y: Int((1 - centre.y / centre.w) / 2 * Float(Self.height)))
+        XCTAssertGreaterThan(Int(pixel.y), Int(pixel.x) + 60, "green, not the mesh's white: \(pixel)")
+        XCTAssertGreaterThan(Int(pixel.y), Int(pixel.z) + 60, "green, not the mesh's white: \(pixel)")
+
+        probe.visuals.shapes[0].texture?.coordinates.removeLast()
+        XCTAssertThrowsError(try ViewerStage.session(probe, backend: .cpu, playing: false))
+    }
+
+    /// A floor above or below z = 0 is drawn by lowering everything, camera included, onto the
+    /// renderer's ground; the drag marks follow.
+    func testALoweredFloorMovesTheWholeView() throws {
+        var probe = Fixtures.probe(start: F3(0, 0, -0.5))
+        probe.visuals.showsGround = true
+        probe.visuals.groundHeight = -0.75
+        let stage = try ViewerStage.session(probe, backend: .cpu, playing: false)
+        let scene = stage.player.renderScene
+        XCTAssertEqual(scene.floorOffset, SIMD3(0, 0, 0.75))
+        XCTAssertEqual(scene.worldOffsets, [SIMD3(0, 0, 0.75)])
+        XCTAssertEqual(scene.camera.target, SIMD3(0, 0, 0.6 + 0.75))
+        // The probe (simulation z = -0.5) is drawn at z = 0.25, where a ray through it grabs it.
+        let eye = SIMD3<Float>(0, -5, 0.25), forward = SIMD3<Float>(0, 1, 0)
+        XCTAssertTrue(stage.player.grab(PointerRay(origin: eye, direction: forward, eye: eye, forward: forward)))
+        let line = try XCTUnwrap(stage.player.pullLine)
+        XCTAssertLessThan(simd_distance(line.grab, SIMD3(0, -0.1, 0.25)), 1e-5)
+        let session = try XCTUnwrap(stage.player as? SessionPlayer).session
+        XCTAssertLessThan(simd_distance(session.spring?.target ?? .zero, SIMD3(0, -0.1, -0.5)), 1e-5, "the spring works in the simulation frame")
     }
 }

@@ -8,18 +8,21 @@ extension VisualScene {
     ///
     /// Drawn: the description's visuals (meshes and shapes, with their colors), and every collision
     /// shape marked visible, in its color. A body with neither is drawn
-    /// as its inertia box. A static plane at z = 0 facing up becomes the renderer's ground plane;
-    /// other planes are drawn as 2.4 m tiles (larger ones would dominate the camera framing).
+    /// as its inertia box. The first static plane facing straight up becomes the renderer's
+    /// checkered ground at its height (as the WebGPU viewer draws every plane as a 1000 m checker
+    /// floor); other planes are drawn as 2.4 m tiles (larger ones would dominate the camera
+    /// framing). Visuals named in `textures` carry those images.
     /// Visuals are moved into the solver's (principal-axis) body frames, so the renderer gets
     /// solver poses as is. Bodies of worlds other than the first
     /// are not described: the renderer instances world 0.
     ///
     /// With `collisionOnly`, the visuals are left out and every collision shape is drawn, visible
     /// or not, in its color: what the solver collides.
-    public init(description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false) {
+    public init(description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false,
+                textures: [String: VisualTexture] = [:]) {
         let bodiesPerWorld = compiled.sceneBodyOfSteelBody.count / max(compiled.worldCount, 1)
         let model = compiled.model
-        self.init(description: d, bodiesPerWorld: bodiesPerWorld, collisionOnly: collisionOnly, frame: { body in
+        self.init(description: d, bodiesPerWorld: bodiesPerWorld, collisionOnly: collisionOnly, textures: textures, frame: { body in
             let steel = compiled.steelBodyOfSceneBody[body]
             guard steel >= 0, steel < bodiesPerWorld else { return nil }
             return (steel, Transform(position: .zero, rotation: compiled.principalRotation[steel].inverse))
@@ -35,8 +38,9 @@ extension VisualScene {
     /// The visuals of a scene description whose bodies are drawn as they are described: body `b`
     /// of the description is pose `b`, in the description's own body frame. This is what the
     /// colored backend publishes, since it runs the described bodies directly.
-    public init(description d: SceneDescription, collisionOnly: Bool = false) {
-        self.init(description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, frame: { ($0, .identity) }, undrawn: { drawn in
+    public init(description d: SceneDescription, collisionOnly: Bool = false, textures: [String: VisualTexture] = [:]) {
+        self.init(description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, textures: textures,
+                  frame: { ($0, .identity) }, undrawn: { drawn in
             d.bodies.indices.filter { !drawn.contains($0) && d.bodies[$0].mass > 0 }.map { body in
                 let inertia = d.bodies[body].inertia
                 return VisualShape(attachment: .body(body),
@@ -48,14 +52,15 @@ extension VisualScene {
     }
 
     /// - Parameters:
+    ///   - textures: images by visual name.
     ///   - frame: for a description body, the pose index it is drawn with and the transform from
     ///     the description's body frame to that pose's frame; nil for a body that is not drawn.
     ///   - undrawn: shapes for the bodies left with nothing to draw, given the description bodies
     ///     that have something.
-    private init(description d: SceneDescription, bodiesPerWorld: Int, collisionOnly: Bool,
+    private init(description d: SceneDescription, bodiesPerWorld: Int, collisionOnly: Bool, textures: [String: VisualTexture],
                  frame: (Int) -> (index: Int, toPose: Transform)?, undrawn: (Set<Int?>) -> [VisualShape]) {
         var shapes: [VisualShape] = []
-        var showsGround = false
+        var ground: Float?
 
         // Where something in the frame `pose` of description body `body` (nil: world) goes.
         func place(_ body: Int?, _ pose: ScenePose) -> (VisualShape.Attachment, Transform)? {
@@ -73,14 +78,14 @@ extension VisualScene {
             case .shape(let g): geometry = Self.geometry(g)
             }
             shapes.append(VisualShape(attachment: attachment, geometry: geometry, transform: transform,
-                                      color: SIMD3<Float>(visual.color)))
+                                      color: SIMD3<Float>(visual.color), texture: textures[visual.name]))
             bodiesWithVisuals.insert(visual.body)
         }
 
         var drawnBodies = bodiesWithVisuals
         for (index, shape) in d.shapes.enumerated() {
-            if shape.geometry == .plane, shape.body == nil, Self.isGroundPlane(shape.pose) {
-                showsGround = true
+            if ground == nil, shape.geometry == .plane, shape.body == nil, Self.facesUp(shape.pose) {
+                ground = Float(shape.pose.position.z)
                 continue
             }
             // Importers decide visibility: a shape marked visible is drawn even when its body has
@@ -99,7 +104,8 @@ extension VisualScene {
 
         shapes.append(contentsOf: undrawn(drawnBodies))
         let camera = d.camera.map { VisualCamera(eye: SIMD3<Float>($0.eye), target: SIMD3<Float>($0.target)) }
-        self.init(bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: showsGround)
+        self.init(bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: ground != nil,
+                  groundHeight: ground ?? 0)
     }
 
     /// The renderer's form of a description geometry: primitives analytically, cylinders and cones
@@ -124,8 +130,8 @@ extension VisualScene {
         }
     }
 
-    /// A plane through the origin whose normal is +z: what the renderer's ground plane draws.
-    static func isGroundPlane(_ pose: ScenePose) -> Bool {
-        abs(pose.position.z) < 1e-6 && pose.rotation.act(SIMD3<Double>(0, 0, 1)).z > 1 - 1e-5
+    /// A plane whose normal is +z: a floor the renderer's ground plane can draw at its height.
+    static func facesUp(_ pose: ScenePose) -> Bool {
+        pose.rotation.act(SIMD3<Double>(0, 0, 1)).z > 1 - 1e-5
     }
 }

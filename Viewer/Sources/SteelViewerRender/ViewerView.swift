@@ -61,6 +61,9 @@ private struct HUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(HUDText.lines(status), id: \.self) { Text($0) }
+            if status.canPull {
+                Text(HUDText.pullHint).foregroundStyle(.secondary)
+            }
             if let error = status.error {
                 Text(error).foregroundStyle(.red).lineLimit(3)
             }

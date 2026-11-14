@@ -50,9 +50,11 @@ extension SimulationContent {
     /// approximated and listed in `notes`, with any `extraNotes` (an importer's report) first.
     /// `worlds > 1` replicates a single-world description. `controller` builds the controller from
     /// the compiled scene (dof names resolve through `CompiledScene.dof(ofJoint:)`); it runs every
-    /// `controlSubsteps` substeps (default: once per frame).
+    /// `controlSubsteps` substeps (default: once per frame). Visuals named in `textures` carry
+    /// those images.
     public static func description(_ d: SceneDescription, name: String? = nil, worlds: Int = 1,
                                    extraNotes: [String] = [], draggable: DragPolicy = .all,
+                                   textures: [String: VisualTexture] = [:],
                                    controlSubsteps: Int? = nil,
                                    controller: ((CompiledScene) throws -> Controller?)? = nil) throws -> SimulationContent {
         do {
@@ -68,7 +70,7 @@ extension SimulationContent {
                 options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
                 controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
-                controller: control, visuals: VisualScene(description: replicated, compiled: compiled),
+                controller: control, visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts.map(DemoContacts.init(binding:)))
             content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
             return content

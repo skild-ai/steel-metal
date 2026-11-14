@@ -2,12 +2,27 @@ import AppKit
 import MetalKit
 
 /// The Metal view of the window: the renderer draws into it, and pointer input moves the camera or
-/// drags bodies. Left drag on a body pulls it with the mouse spring (when the player has one), left
-/// drag elsewhere orbits, right drag (or shift/option + left drag) pans, scrolling and pinching zoom.
+/// pulls bodies, as in the WebGPU viewer. A left press on a body the mouse spring may pull grabs it
+/// (whatever the modifiers) and dragging pulls it; scrolling or pinching while pulling moves the
+/// drag plane nearer or farther, and the camera stays put until the button is released. Otherwise
+/// the camera follows `CameraGesture` (left rotates, right pans, middle dollies; shift, control or
+/// command swaps rotate and pan) and scrolling or pinching dollies. The pointer is an open hand
+/// over a pullable body and a closed hand while pulling. The drag marks are drawn over the scene.
 @MainActor
 final class OrbitMTKView: MTKView {
     private let stage: ViewerStage
-    private var dragging = false
+    private let marksView = PullMarksView()
+
+    private enum Interaction {
+        case pulling
+        /// A camera gesture by `button`, with the pointer's last position (top-left origin).
+        case camera(CameraGesture, button: Int, last: CGPoint)
+    }
+    private var interaction: Interaction?
+
+    private var cursor = NSCursor.arrow {
+        didSet { if cursor != oldValue { cursor.set() } }
+    }
 
     init(stage: ViewerStage) {
         self.stage = stage
@@ -17,6 +32,11 @@ final class OrbitMTKView: MTKView {
         timing = FrameTimingDelegate(stage: stage)
         delegate = timing
         stage.resolutionDidChange = { [weak self] in self?.updateDrawableSize() }
+        marksView.frame = bounds
+        marksView.autoresizingMask = [.width, .height]
+        addSubview(marksView)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self))
     }
 
     /// The draw-timing delegate (the view holds its delegate weakly).
@@ -26,6 +46,8 @@ final class OrbitMTKView: MTKView {
     required init(coder: NSCoder) { fatalError("OrbitMTKView is created in code") }
 
     override var acceptsFirstResponder: Bool { true }
+    /// The first click into an inactive window already grabs or turns, as in a browser.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Sizes the drawable to the view times the backing scale times the quality's resolution scale.
     func updateDrawableSize() {
@@ -49,54 +71,114 @@ final class OrbitMTKView: MTKView {
         updateDrawableSize()
     }
 
-    override func mouseDown(with event: NSEvent) {
-        let panning = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)
-        guard !panning else { return }
-        let ray = self.ray(event)
-        dragging = stage.player.grab(rayOrigin: ray.origin, rayDirection: ray.dir)
+    /// Places the drag marks for the frame just drawn (the delegate calls this after each draw).
+    func showPullMarks() {
+        marksView.marks = stage.pullMarks(in: bounds.size)
     }
 
-    override func mouseUp(with event: NSEvent) {
-        if dragging { stage.player.release() }
-        dragging = false
-    }
+    // MARK: Pointer
 
-    /// The world ray under the pointer.
-    private func ray(_ event: NSEvent) -> (origin: SIMD3<Float>, dir: SIMD3<Float>) {
+    /// The pointer's position, top-left origin, in points.
+    private func location(_ event: NSEvent) -> CGPoint {
         let point = convert(event.locationInWindow, from: nil)
-        let topLeft = CGPoint(x: point.x, y: bounds.height - point.y)
-        return stage.renderer.ray(at: topLeft, in: bounds.size)
+        return CGPoint(x: point.x, y: bounds.height - point.y)
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        if dragging {
-            let ray = self.ray(event)
-            stage.player.drag(rayOrigin: ray.origin, rayDirection: ray.dir)
+    private func ray(_ event: NSEvent) -> PointerRay {
+        stage.renderer.pointerRay(at: location(event), in: bounds.size)
+    }
+
+    override func cursorUpdate(with event: NSEvent) { cursor.set() }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard interaction == nil else { return }
+        cursor = stage.player.canPull(at: ray(event)) ? .openHand : .arrow
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard interaction == nil else { return }
+        if stage.player.grab(ray(event)) {
+            interaction = .pulling
+            cursor = .closedHand
             return
         }
-        let dx = Float(event.deltaX), dy = Float(event.deltaY)
-        if event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option) {
-            moveCamera { $0.pan(dx: dx, dy: dy) }
-        } else {
-            moveCamera { $0.rotate(dx: dx, dy: dy) }
+        begin(.left, event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard interaction == nil else { return }
+        begin(.right, event)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard interaction == nil else { return }
+        begin(event.buttonNumber == 2 ? .middle : .other, event)
+    }
+
+    private func begin(_ button: CameraGesture.Button, _ event: NSEvent) {
+        let swaps = !event.modifierFlags.intersection([.shift, .control, .command]).isEmpty
+        guard let gesture = CameraGesture(button: button, swapsRotateAndPan: swaps) else { return }
+        interaction = .camera(gesture, button: event.buttonNumber, last: location(event))
+    }
+
+    override func mouseDragged(with event: NSEvent) { move(event) }
+    override func rightMouseDragged(with event: NSEvent) { move(event) }
+    override func otherMouseDragged(with event: NSEvent) { move(event) }
+
+    private func move(_ event: NSEvent) {
+        switch interaction {
+        case .pulling:
+            stage.player.drag(ray(event))
+        case .camera(let gesture, let button, let last):
+            let now = location(event)
+            interaction = .camera(gesture, button: button, last: now)
+            let dx = Float(now.x - last.x), dy = Float(now.y - last.y), height = Float(bounds.height)
+            moveCamera { camera in
+                switch gesture {
+                case .rotate: camera.rotate(dx: dx, dy: dy, viewHeight: height)
+                case .pan: camera.pan(dx: dx, dy: dy, viewHeight: height)
+                case .dolly: camera.dolly(wheelPixels: dy)
+                }
+            }
+        case nil:
+            break
         }
     }
 
-    override func rightMouseDragged(with event: NSEvent) {
-        moveCamera { $0.pan(dx: Float(event.deltaX), dy: Float(event.deltaY)) }
-    }
+    override func mouseUp(with event: NSEvent) { end(event) }
+    override func rightMouseUp(with event: NSEvent) { end(event) }
+    override func otherMouseUp(with event: NSEvent) { end(event) }
 
-    override func otherMouseDragged(with event: NSEvent) {
-        moveCamera { $0.pan(dx: Float(event.deltaX), dy: Float(event.deltaY)) }
+    /// Ends the interaction its button started: a pull lets go, a camera gesture stops.
+    private func end(_ event: NSEvent) {
+        switch interaction {
+        case .pulling where event.buttonNumber == 0:
+            stage.player.release()
+        case .camera(_, let button, _) where button == event.buttonNumber:
+            break
+        default:
+            return
+        }
+        interaction = nil
+        cursor = stage.player.canPull(at: ray(event)) ? .openHand : .arrow
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let scale: Float = event.hasPreciseScrollingDeltas ? 0.01 : 0.1
-        moveCamera { $0.zoom(by: exp(-Float(event.scrollingDeltaY) * scale)) }
+        wheel(WheelDelta(scrollingDeltaY: Float(event.scrollingDeltaY), isPrecise: event.hasPreciseScrollingDeltas), event)
     }
 
     override func magnify(with event: NSEvent) {
-        moveCamera { $0.zoom(by: 1 / max(1 + Float(event.magnification), 0.1)) }
+        wheel(WheelDelta(magnification: Float(event.magnification)), event)
+    }
+
+    /// While pulling, the wheel moves the drag plane by its raw delta, as the WebGPU viewer's
+    /// DragPull takes it; otherwise it dollies the camera.
+    private func wheel(_ delta: WheelDelta, _ event: NSEvent) {
+        if case .pulling = interaction {
+            stage.player.changePullDepth(wheelPixels: delta.pixels, eye: ray(event).eye)
+        } else {
+            moveCamera { $0.dolly(wheelPixels: delta.dollyPixels) }
+        }
     }
 
     private func moveCamera(_ change: (inout OrbitCamera) -> Void) {

@@ -28,10 +28,15 @@ public enum NewtonSceneFolderLoader {
                 notes.append("the scene's demo controller (`control`) is not supported and does not run")
             }
             let plays = request.runsController && !scene.targets.isEmpty
-            return try SimulationContent.description(
+            let images = try textures(of: scene, folder: request.url.standardizedFileURL)
+            var content = try SimulationContent.description(
                 description, name: name, worlds: request.worlds, extraNotes: notes,
-                draggable: dragPolicy(scene.rendering.document.mouseDrag), controlSubsteps: 1,
+                draggable: dragPolicy(scene.rendering.document.mouseDrag), textures: images, controlSubsteps: 1,
                 controller: plays ? { try BakedTargetPlayback(scene: scene, compiled: $0) } : nil)
+            try requireEvery(images, drawnIn: content.visuals)
+            content.visuals.camera = camera(authored: content.visuals.camera)
+            content.collisionVisuals?.camera = content.visuals.camera
+            return content
         } catch let error as ViewerError {
             throw error
         } catch {
@@ -55,14 +60,52 @@ public enum NewtonSceneFolderLoader {
             if let control = scene.document.control, control != .null, control["type"]?.stringValue != "fader" {
                 notes.append("the scene's demo controller (`control`) is not one the colored backend knows and does not run")
             }
-            return ColoredSceneContent(name: name, folder: request.url.standardizedFileURL,
-                                       visuals: VisualScene(description: description),
-                                       collisionVisuals: VisualScene(description: description, collisionOnly: true),
-                                       notes: notes, playsBakedTargets: request.runsController)
+            let images = try textures(of: scene, folder: request.url.standardizedFileURL)
+            var visuals = VisualScene(description: description, textures: images)
+            try requireEvery(images, drawnIn: visuals)
+            var collisionVisuals = VisualScene(description: description, collisionOnly: true)
+            visuals.camera = camera(authored: visuals.camera)
+            collisionVisuals.camera = visuals.camera
+            return ColoredSceneContent(name: name, folder: request.url.standardizedFileURL, visuals: visuals,
+                                       collisionVisuals: collisionVisuals, notes: notes,
+                                       playsBakedTargets: request.runsController)
         } catch let error as ViewerError {
             throw error
         } catch {
             throw ViewerError.load("\(request.url.path): \(error)")
+        }
+    }
+
+    /// The WebGPU viewer's view of a scene folder: the scene's camera, or else its `DEFAULT_CAMERA`
+    /// (eye (1.25, -1.6, 1.25) looking at (0.1, 0.05, 0.15)), through its 40 degree lens.
+    static func camera(authored: VisualCamera?) -> VisualCamera {
+        var camera = authored ?? VisualCamera(eye: SIMD3(1.25, -1.6, 1.25), target: SIMD3(0.1, 0.05, 0.15))
+        camera.fieldOfView = 40
+        return camera
+    }
+
+    /// The images on the folder's visual meshes (`visuals[i].mesh.texture`, a path relative to the
+    /// folder, with one UV pair per vertex), keyed by the name the Newton adapter gives visual
+    /// `i` of the description, `visual<i>`.
+    static func textures(of scene: SteelScene, folder: URL) throws -> [String: VisualTexture] {
+        var textures: [String: VisualTexture] = [:]
+        for index in scene.rendering.document.visuals.indices {
+            guard let mesh = try scene.rendering.mesh(ofVisual: index), let path = mesh.texture else { continue }
+            let vertices = mesh.positions.count / 3
+            guard let uvs = mesh.uvs, uvs.count == 2 * vertices else {
+                throw ViewerError.load("visuals[\(index)]: the texture \(path) needs one UV pair for each of the mesh's \(vertices) vertices")
+            }
+            textures["visual\(index)"] = VisualTexture(image: folder.appendingPathComponent(path).standardizedFileURL,
+                                                       coordinates: (0..<vertices).map { SIMD2(uvs[2 * $0], uvs[2 * $0 + 1]) })
+        }
+        return textures
+    }
+
+    /// Fails when a textured visual did not reach the drawn shapes (the adapter named it otherwise).
+    static func requireEvery(_ textures: [String: VisualTexture], drawnIn visuals: VisualScene) throws {
+        let drawn = visuals.shapes.filter { $0.texture != nil }.count
+        guard drawn == textures.count else {
+            throw ViewerError.load("\(textures.count) visuals carry textures, but \(drawn) of the drawn shapes do")
         }
     }
 

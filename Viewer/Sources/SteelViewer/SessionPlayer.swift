@@ -27,10 +27,17 @@ public final class SessionPlayer: Player {
     private var owed = 0.0
     private var requestedSteps = 0
 
+    /// The body poses drawn last (world-major); picking and the drag marks use them.
+    private var shownPoses: [Transform]
+    /// Whether the session lets the mouse spring pull any body.
+    private let canPullAny: Bool
+
     public init(session: any PlayableSession, renderScene: RenderScene, playing: Bool) {
         self.session = session
         self.renderScene = renderScene
         isPlaying = playing
+        shownPoses = session.bodyPoses()
+        canPullAny = (0..<session.worlds * session.bodiesPerWorld).contains(where: session.canGrab(body:))
     }
 
     public func advance(wallSeconds: Double) {
@@ -46,8 +53,8 @@ public final class SessionPlayer: Player {
         guard frames > 0, error == nil else { return }
         do {
             try session.step(frames: frames)
-            let poses = FrameProfile.measure(.kinematics) { session.bodyPoses() }
-            try FrameProfile.measure(.poses) { try renderScene.update(poses: poses) }
+            shownPoses = FrameProfile.measure(.kinematics) { session.bodyPoses() }
+            try FrameProfile.measure(.poses) { try renderScene.update(poses: shownPoses) }
         } catch {
             self.error = "\(error)"
             isPlaying = false
@@ -56,45 +63,50 @@ public final class SessionPlayer: Player {
 
     public func stepOnce() { requestedSteps += 1 }
 
-    /// The plane the grabbed point moves in: through the grab point, facing the camera.
-    private var grabPlane: (point: SIMD3<Float>, normal: SIMD3<Float>, offset: SIMD3<Float>)?
+    // MARK: Mouse spring: picking uses the poses on screen.
 
-    public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool {
-        let poses = session.bodyPoses()
-        let offsets = renderScene.worlds > 1 ? renderScene.scene.worldOffsets : [.zero]
-        guard let hit = renderScene.visuals.pick(origin: rayOrigin, direction: rayDirection, poses: poses, offsets: offsets)
-        else { return false }
-        let body = hit.world * session.bodiesPerWorld + hit.body
-        guard session.canGrab(body: body) else { return false }
+    /// The body held by the pointer.
+    private var pull: PointerPull?
+
+    public func canPull(at ray: PointerRay) -> Bool {
+        renderScene.pull(ray, poses: shownPoses, draggable: session.canGrab(body:)) != nil
+    }
+
+    public func grab(_ ray: PointerRay) -> Bool {
+        guard let found = renderScene.pull(ray, poses: shownPoses, draggable: session.canGrab(body:)) else { return false }
         do {
-            try session.grab(MouseSpring(body: body, localAnchor: poses[body].inverse.point(hit.point), target: hit.point))
+            try session.grab(MouseSpring(found))
         } catch {
+            self.error = "\(error)"
             return false
         }
-        grabPlane = (hit.point, -simd_normalize(rayDirection), offsets[hit.world])
+        pull = found
         return true
     }
 
-    public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {
-        guard let plane = grabPlane else { return }
-        let origin = rayOrigin - plane.offset
-        let denominator = simd_dot(rayDirection, plane.normal)
-        guard abs(denominator) > 1e-6 else { return }
-        let t = simd_dot(plane.point - origin, plane.normal) / denominator
-        guard t > 0 else { return }
-        session.drag(to: origin + t * rayDirection)
+    public func drag(_ ray: PointerRay) {
+        pull?.follow(ray)
+        if let pull { session.drag(to: pull.target) }
+    }
+
+    public func changePullDepth(wheelPixels: Float, eye: SIMD3<Float>) {
+        pull?.changeDepth(wheelPixels: wheelPixels, eye: eye)
+        if let pull { session.drag(to: pull.target) }
     }
 
     public func release() {
         session.release()
-        grabPlane = nil
+        pull = nil
     }
 
+    public var pullLine: PullLine? { pull.map { $0.line(pose: shownPoses[$0.body]) } }
+
     public func reset() {
-        grabPlane = nil
+        pull = nil
         do {
             try session.reset()
-            try renderScene.update(poses: session.bodyPoses())
+            shownPoses = session.bodyPoses()
+            try renderScene.update(poses: shownPoses)
             error = nil
         } catch {
             self.error = "\(error)"
@@ -118,6 +130,7 @@ public final class SessionPlayer: Player {
         status.solverPath = session.solverPath
         status.notices = session.notices
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
+        status.canPull = canPullAny
         return status
     }
 }

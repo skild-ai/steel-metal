@@ -17,15 +17,27 @@ public final class RenderScene {
     public let renderBodiesPerWorld: Int
     /// Per-world index of the anchor body, if world-fixed meshes need one.
     public let anchorBody: Int?
-    /// Default camera, framing every world.
+    /// Default camera, framing every world (in the display frame).
     public let camera: VisualCamera
+    /// Where each world is drawn relative to the simulation frame: its place in the grid of
+    /// batched worlds, lowered by the floor's height so the floor meets the renderer's ground.
+    public let worldOffsets: [SIMD3<Float>]
+    /// What lowers the floor to the renderer's ground at z = 0: (0, 0, -groundHeight) when the
+    /// ground is shown, else zero. The camera and every world are drawn moved by it.
+    public let floorOffset: SIMD3<Float>
+    /// The images the meshes use; the renderer drawing this scene must have been made with them.
+    public let textures: SceneTextures
     private var packedPositions: [SIMD4<Float>]
     private var packedRotations: [SIMD4<Float>]
 
     /// - Parameters:
     ///   - poses: initial solver body poses of every world (world-major), for framing and spacing.
     ///   - spacing: grid spacing of batched worlds; nil derives it from world 0's extent.
-    public init(device: MTLDevice, visuals: VisualScene, worlds: Int, poses: [Transform], spacing: Float? = nil) throws {
+    ///   - textures: the images of a renderer already drawing another scene, to draw this one
+    ///     in the same renderer; nil loads `visuals.textureImages`. Every image the shapes use
+    ///     must be among them.
+    public init(device: MTLDevice, visuals: VisualScene, worlds: Int, poses: [Transform], spacing: Float? = nil,
+                textures: SceneTextures? = nil) throws {
         precondition(worlds >= 1)
         let needsAnchor = visuals.shapes.contains {
             if case .mesh = $0.geometry, $0.attachment == .world { return true }
@@ -36,6 +48,8 @@ public final class RenderScene {
         anchorBody = anchor
         self.visuals = visuals
         self.worlds = worlds
+        let textures = try textures ?? SceneTextures(device: device, images: visuals.textureImages)
+        self.textures = textures
 
         var primitives: [GPUSimPoseScene.Primitive] = []
         var meshes: [GPUSimPoseScene.Mesh] = []
@@ -52,12 +66,21 @@ public final class RenderScene {
             case .capsule(let length, let radius): primitive = .capsule(length: length, radius: radius)
             case .torus(let major, let minor): primitive = .torus(majorRadius: major, minorRadius: minor)
             case .mesh(let vertices, let triangles, let flat):
+                var materialID: UInt32 = 0
+                if let texture = shape.texture {
+                    guard texture.coordinates.count == vertices.count else {
+                        throw ViewerError.rendering("\(texture.image.lastPathComponent): \(texture.coordinates.count) texture coordinates for a mesh of \(vertices.count) vertices")
+                    }
+                    materialID = try textures.materialID(of: texture.image)
+                }
+                let (mesh, coordinates) = Self.triangleMesh(vertices, triangles, flat: flat, coordinates: shape.texture?.coordinates)
                 meshes.append(GPUSimPoseScene.Mesh(
-                    body: body ?? anchor ?? 0, mesh: Self.triangleMesh(vertices, triangles, flat: flat),
+                    body: body ?? anchor ?? 0, mesh: mesh,
                     localPosition: shape.transform.position, localRotation: shape.transform.rotation,
-                    color: shape.color))
+                    color: shape.color, textureCoordinates: coordinates, materialID: materialID))
                 continue
             }
+            if shape.texture != nil { throw ViewerError.rendering("only meshes carry textures") }
             primitives.append(GPUSimPoseScene.Primitive(
                 body: body, shape: primitive, localPosition: shape.transform.position,
                 localRotation: shape.transform.rotation, color: shape.color))
@@ -67,8 +90,13 @@ public final class RenderScene {
         let bounds = visuals.bounds(poses: worldZero)
             ?? (SIMD3<Float>(repeating: -1), SIMD3<Float>(repeating: 1))
         let extent = bounds.upper - bounds.lower
-        let offsets = WorldGrid.offsets(worlds: worlds, spacing: spacing ?? WorldGrid.spacing(extent: SIMD2(extent.x, extent.y)))
-        camera = Self.framing(visuals.camera, bounds: bounds, offsets: offsets)
+        let floor = SIMD3<Float>(0, 0, visuals.showsGround ? -visuals.groundHeight : 0)
+        floorOffset = floor
+        let grid = WorldGrid.offsets(worlds: worlds, spacing: spacing ?? WorldGrid.spacing(extent: SIMD2(extent.x, extent.y)))
+        worldOffsets = grid.map { $0 + floor }
+        var camera = Self.framing(visuals.camera, bounds: bounds, offsets: grid)
+        camera.target += floor
+        self.camera = camera
 
         do {
             scene = try GPUSimPoseScene(device: device, bodiesPerWorld: renderBodiesPerWorld, primitives: primitives,
@@ -76,7 +104,7 @@ public final class RenderScene {
         } catch {
             throw ViewerError.rendering("cannot build the pose scene: \(error)")
         }
-        if worlds > 1 { scene.worldOffsets = offsets }
+        scene.worldOffsets = worldOffsets
         packedPositions = Array(repeating: SIMD4(0, 0, 0, 0), count: worlds * renderBodiesPerWorld)
         packedRotations = Array(repeating: SIMD4(0, 0, 0, 1), count: worlds * renderBodiesPerWorld)
         try update(poses: poses)
@@ -156,12 +184,16 @@ public final class RenderScene {
         return camera
     }
 
-    static func triangleMesh(_ vertices: [SIMD3<Float>], _ triangles: [SIMD3<UInt32>], flat: Bool) -> GPUSimTriangleMesh {
+    /// The renderer's mesh, and the texture coordinates per renderer vertex; none without
+    /// `coordinates`.
+    static func triangleMesh(_ vertices: [SIMD3<Float>], _ triangles: [SIMD3<UInt32>], flat: Bool,
+                             coordinates: [SIMD2<Float>]?) -> (GPUSimTriangleMesh, [SIMD2<Float>]) {
+        let uvs = coordinates ?? []
         guard flat else {
-            return GPUSimTriangleMesh(vertices: vertices, triangles: triangles.map { (Int($0.x), Int($0.y), Int($0.z)) })
+            return (GPUSimTriangleMesh(vertices: vertices, triangles: triangles.map { (Int($0.x), Int($0.y), Int($0.z)) }), uvs)
         }
         // One vertex per corner, with the face normal: hard edges everywhere.
-        var corners: [SIMD3<Float>] = [], normals: [SIMD3<Float>] = []
+        var corners: [SIMD3<Float>] = [], normals: [SIMD3<Float>] = [], cornerCoordinates: [SIMD2<Float>] = []
         corners.reserveCapacity(triangles.count * 3)
         normals.reserveCapacity(triangles.count * 3)
         for t in triangles {
@@ -170,8 +202,10 @@ public final class RenderScene {
             let normal = simd_length_squared(n) > 1e-20 ? simd_normalize(n) : SIMD3(0, 0, 1)
             corners += [a, b, c]
             normals += [normal, normal, normal]
+            if !uvs.isEmpty { cornerCoordinates += [uvs[Int(t.x)], uvs[Int(t.y)], uvs[Int(t.z)]] }
         }
-        return GPUSimTriangleMesh(vertices: corners, normals: normals,
-                                  triangles: (0..<triangles.count).map { (3 * $0, 3 * $0 + 1, 3 * $0 + 2) })
+        return (GPUSimTriangleMesh(vertices: corners, normals: normals,
+                                   triangles: (0..<triangles.count).map { (3 * $0, 3 * $0 + 1, 3 * $0 + 2) }),
+                cornerCoordinates)
     }
 }

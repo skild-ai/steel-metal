@@ -15,9 +15,9 @@ public final class ConcurrentSessionPlayer: Player {
     public let renderScene: RenderScene
     /// The content being played (immutable; the session itself belongs to the runner's thread).
     public let content: ViewerContent
-    private let bodiesPerWorld: Int
     /// Per body, whether the mouse spring may pull it (fixed for the session's lifetime).
     private let draggable: [Bool]
+    private let canPullAny: Bool
     public let supportsSpeed = true
     private let runner: SimulationRunner
     private let ring: PoseRing
@@ -25,15 +25,15 @@ public final class ConcurrentSessionPlayer: Player {
     private var playing: Bool
     private var requestedSpeed = 1.0
     private var drawError: String?
-    /// The plane the grabbed point moves in: through the grab point, facing the camera.
-    private var grabPlane: (point: SIMD3<Float>, normal: SIMD3<Float>, offset: SIMD3<Float>)?
+    /// The body held by the pointer.
+    private var pull: PointerPull?
 
     /// Takes ownership of `session`: from here on only the runner's thread touches it.
     public init(session: any PlayableSession, content: ViewerContent, renderScene: RenderScene, playing: Bool) throws {
         self.renderScene = renderScene
         self.content = content
-        bodiesPerWorld = session.bodiesPerWorld
         draggable = (0..<session.bodiesPerWorld * session.worlds).map { session.canGrab(body: $0) }
+        canPullAny = draggable.contains(true)
         ring = try PoseRing(scene: renderScene)
         runner = SimulationRunner(session: session, ring: ring, playing: playing)
         self.playing = playing
@@ -78,7 +78,7 @@ public final class ConcurrentSessionPlayer: Player {
     public func stepOnce() { runner.send(.step(frames: 1)) }
 
     public func reset() {
-        grabPlane = nil
+        pull = nil
         drawError = nil
         runner.send(.reset)
     }
@@ -102,53 +102,62 @@ public final class ConcurrentSessionPlayer: Player {
         status.notices = snapshot.notices
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
         status.realTimeFactor = snapshot.isPlaying ? snapshot.realTimeFactor : nil
+        status.canPull = canPullAny
         return status
     }
 
     // MARK: Mouse spring: picking uses the poses on screen.
 
-    public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool {
-        guard let shown = ring.current else { return false }
-        let poses = shown.poses()
-        let offsets = renderScene.worlds > 1 ? renderScene.scene.worldOffsets : [.zero]
-        guard let hit = renderScene.visuals.pick(origin: rayOrigin, direction: rayDirection, poses: poses, offsets: offsets)
-        else { return false }
-        let body = hit.world * bodiesPerWorld + hit.body
-        guard draggable.indices.contains(body), draggable[body] else { return false }
-        runner.send(.grab(MouseSpring(body: body, localAnchor: poses[body].inverse.point(hit.point), target: hit.point)))
-        grabPlane = (hit.point, -simd_normalize(rayDirection), offsets[hit.world])
+    /// The pull `ray` would start on the poses on screen; nil before the first poses are shown.
+    private func pull(at ray: PointerRay) -> PointerPull? {
+        guard let shown = ring.current else { return nil }
+        return renderScene.pull(ray, poses: shown.poses()) { draggable.indices.contains($0) && draggable[$0] }
+    }
+
+    public func canPull(at ray: PointerRay) -> Bool { pull(at: ray) != nil }
+
+    public func grab(_ ray: PointerRay) -> Bool {
+        guard let found = pull(at: ray) else { return false }
+        runner.send(.grab(MouseSpring(found)))
+        pull = found
         return true
     }
 
-    public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {
-        guard let plane = grabPlane else { return }
-        let origin = rayOrigin - plane.offset
-        let denominator = simd_dot(rayDirection, plane.normal)
-        guard abs(denominator) > 1e-6 else { return }
-        let t = simd_dot(plane.point - origin, plane.normal) / denominator
-        guard t > 0 else { return }
-        runner.send(.drag(origin + t * rayDirection))
+    public func drag(_ ray: PointerRay) {
+        pull?.follow(ray)
+        if let pull { runner.send(.drag(pull.target)) }
+    }
+
+    public func changePullDepth(wheelPixels: Float, eye: SIMD3<Float>) {
+        pull?.changeDepth(wheelPixels: wheelPixels, eye: eye)
+        if let pull { runner.send(.drag(pull.target)) }
     }
 
     public func release() {
         runner.send(.release)
-        grabPlane = nil
+        pull = nil
+    }
+
+    public var pullLine: PullLine? {
+        guard let pull, let shown = ring.current else { return nil }
+        return pull.line(pose: shown.pose(pull.body))
     }
 }
 
 extension ConcurrentSessionPlayer {
-    /// A player for `content` with a fresh session and render scene and `settings` applied; throws
-    /// when the settings do not fit the content (nothing is substituted).
+    /// A player for `content` with a fresh session and render scene and `settings` applied, its
+    /// meshes showing `textures` (those of the renderer that will draw it); throws when the
+    /// settings do not fit the content (nothing is substituted).
     public static func make(_ content: ViewerContent, settings: SimulationSettings, playing: Bool, speed: Double,
-                            device: MTLDevice) throws -> ConcurrentSessionPlayer {
+                            textures: SceneTextures) throws -> ConcurrentSessionPlayer {
         let session = try content.makeSession(backend: settings.backend)
         do {
             try session.apply(settings)
         } catch {
             throw ViewerError.invalidArgument("the current solver settings do not fit the rebuilt scene: \(error)")
         }
-        let scene = try RenderScene(device: device, visuals: content.visuals, worlds: content.worlds,
-                                    poses: session.bodyPoses())
+        let scene = try RenderScene(device: textures.device, visuals: content.visuals, worlds: content.worlds,
+                                    poses: session.bodyPoses(), textures: textures)
         let player = try ConcurrentSessionPlayer(session: session, content: content, renderScene: scene, playing: playing)
         player.speed = speed
         return player

@@ -12,12 +12,16 @@ public final class ViewerStage: GPUSimRendererSource {
     public private(set) var rendererError: String?
     private var lastDraw: ContinuousClock.Instant?
 
-    /// Creates a Fast (raster) renderer for the player's scene and points the camera at the scene's
-    /// default view.
+    /// The images every scene this stage draws may use (the renderer's material library).
+    public let textures: SceneTextures
+
+    /// Creates a Fast (raster) renderer for the player's scene, with its textures, and points the
+    /// camera at the scene's default view.
     public init(player: Player, device: MTLDevice) throws {
         self.player = player
+        textures = player.renderScene.textures
         do {
-            renderer = try GPUSimRenderer(device: device, scene: nil)
+            renderer = try GPUSimRenderer(device: device, scene: nil, materials: textures.library)
         } catch {
             throw ViewerError.rendering("cannot create the renderer: \(error)")
         }
@@ -75,8 +79,12 @@ public final class ViewerStage: GPUSimRendererSource {
     public func rendererDidFail(_ message: String) { rendererError = message }
 
     /// Plays something else from the next frame on (content rebuilt with other choices); the old
-    /// player is stopped. The camera stays.
-    public func replace(player new: Player) {
+    /// player is stopped. The camera stays. The new scene must have been built with this stage's
+    /// `textures`, since the renderer keeps its material library.
+    public func replace(player new: Player) throws {
+        guard new.renderScene.textures === textures else {
+            throw ViewerError.rendering("the new scene was built with other textures than the renderer holds")
+        }
         player.stop()
         player = new
         quality.apply(to: &rendererOptions, sceneHasGround: new.renderScene.visuals.showsGround)

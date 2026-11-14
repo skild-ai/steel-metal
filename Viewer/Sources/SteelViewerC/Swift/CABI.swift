@@ -57,6 +57,6 @@ public func steelViewerRenderPNG(_ viewer: OpaquePointer?, _ path: UnsafePointer
         if let error = player.error {
             throw ViewerCError(status: steel_viewer_status(STEEL_VIEWER_ERROR_CALLBACK), description: error)
         }
-        try capture.render().writePNG(to: URL(fileURLWithPath: String(cString: path)))
+        try capture.writePNG(to: URL(fileURLWithPath: String(cString: path)))
     }
 }

@@ -1,5 +1,6 @@
 import SteelCore
 import SteelMetal
+import SteelViewerRender
 
 /// Which bodies the mouse spring may pull (the scene format's `mouse_drag`).
 public enum DragPolicy: Equatable, Sendable {
@@ -28,6 +29,11 @@ public struct MouseSpring: Equatable, Sendable {
         self.body = body
         self.localAnchor = localAnchor
         self.target = target
+    }
+
+    /// The spring that pulls `pull`'s grab point towards its target.
+    public init(_ pull: PointerPull) {
+        self.init(body: pull.body, localAnchor: pull.localAnchor, target: pull.target)
     }
 
     /// Stiffness (N/m) and damping (N s/m) for a body of `mass` stepped with `dt`.

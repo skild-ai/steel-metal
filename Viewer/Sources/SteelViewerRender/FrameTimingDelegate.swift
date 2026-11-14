@@ -25,5 +25,6 @@ final class FrameTimingDelegate: NSObject, MTKViewDelegate {
         let total = FrameProfile.seconds(ContinuousClock.now - begin)
         // The player's callback runs inside the draw call; the renderer's own share is the rest.
         stage.didDraw(rendererSeconds: max(total - stage.lastAdvanceSeconds, 0))
+        (view as? OrbitMTKView)?.showPullMarks()
     }
 }

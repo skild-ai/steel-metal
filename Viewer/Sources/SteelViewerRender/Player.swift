@@ -16,21 +16,31 @@ public protocol Player: AnyObject {
     func reset()
     var status: PlayerStatus { get }
 
-    /// Mouse spring: grabs the body under a display-frame ray; false when there is none to grab.
-    func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool
-    /// Moves the grabbed point's target to where the ray meets the grab plane.
-    func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>)
+    // Mouse spring (see `PointerPull`); picking uses the poses on screen.
+    /// Whether `ray` hits a body that may be pulled (the pointer then shows an open hand).
+    func canPull(at ray: PointerRay) -> Bool
+    /// Grabs the pullable body `ray` hits first; false when it hits none.
+    func grab(_ ray: PointerRay) -> Bool
+    /// Moves the target to where `ray` meets the drag plane.
+    func drag(_ ray: PointerRay)
+    /// Moves the drag plane towards the camera or away from it by a wheel turn of `wheelPixels`.
+    func changePullDepth(wheelPixels: Float, eye: SIMD3<Float>)
     /// Lets go.
     func release()
+    /// The grab point on the body as drawn, and the target, while a body is held.
+    var pullLine: PullLine? { get }
     /// Stops background work (a simulation thread) when the viewer closes.
     func stop()
 }
 
 extension Player {
-    /// Players without a mouse spring grab nothing.
-    public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool { false }
-    public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {}
+    /// Players without a mouse spring pull nothing.
+    public func canPull(at ray: PointerRay) -> Bool { false }
+    public func grab(_ ray: PointerRay) -> Bool { false }
+    public func drag(_ ray: PointerRay) {}
+    public func changePullDepth(wheelPixels: Float, eye: SIMD3<Float>) {}
     public func release() {}
+    public var pullLine: PullLine? { nil }
     public func stop() {}
 }
 
@@ -63,6 +73,8 @@ public struct PlayerStatus: Equatable {
     public var renderPath: String?
     /// What the simulation did on its own that changes what runs (for example row-capacity regrowth).
     public var notices: [String] = []
+    /// Whether the mouse spring may pull any body (the HUD then says how).
+    public var canPull = false
 
     public init(title: String, backend: String, worlds: Int, time: Double, frame: Int,
                 isPlaying: Bool, speed: Double, error: String?, notes: [String]) {

@@ -1,4 +1,5 @@
 import Foundation
+import MetalSimRenderer
 import simd
 import SteelDemos
 import SteelViewer
@@ -95,5 +96,90 @@ final class ColoredSessionTests: XCTestCase {
         for _ in 0..<40 { try capture.step() }
         let later = try capture.render()
         XCTAssertGreaterThan(zip(first.pixels, later.pixels).filter { abs(Int($0) - Int($1)) > 8 }.count, 200)
+    }
+
+    /// Scene folders are seen as the WebGPU viewer sees them: through its 40 degree lens, from the
+    /// scene's camera or else from its DEFAULT_CAMERA (never fitted to the bounds).
+    @MainActor
+    func testSceneFoldersOpenWithTheWebGPUCamera() throws {
+        let authored = try content(NewtonFixtures.sceneIO("kinematic")).visuals.camera
+        XCTAssertEqual(authored?.fieldOfView, 40)
+        XCTAssertLessThan(simd_distance(authored?.eye ?? .zero, SIMD3(0.6, -1.2, 0.8)), 1e-5)
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("no-camera-\(UUID().uuidString)")
+        try FileManager.default.copyItem(at: NewtonFixtures.sceneIO("kinematic"), to: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("scene.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var info = try XCTUnwrap(json["info"] as? [String: Any])
+        info["camera"] = nil
+        json["info"] = info
+        try JSONSerialization.data(withJSONObject: json).write(to: file)
+
+        let loaded = try content(folder)
+        let camera = try XCTUnwrap(loaded.visuals.camera)
+        XCTAssertLessThan(simd_distance(camera.eye, SIMD3(1.25, -1.6, 1.25)), 1e-5)
+        XCTAssertLessThan(simd_distance(camera.target, SIMD3(0.1, 0.05, 0.15)), 1e-6)
+        XCTAssertEqual(camera.fieldOfView, 40)
+        let stage = try ViewerStage.session(loaded, backend: .colored, playing: false)
+        XCTAssertEqual(OrbitCamera(renderer: stage.renderer).orbit, camera, "the window opens on it")
+    }
+
+    /// A pull through the pointer on the colored backend: the grab starts where the pointer hits a
+    /// free body, the body follows, and the captured image carries the amber drag line and dot.
+    @MainActor
+    func testPullingDrawsTheDragMarks() throws {
+        let width = 640, height = 400
+        let size = CGSize(width: width, height: height)
+        let stage = try ViewerStage.session(try content(NewtonFixtures.sceneIO("kinematic")), backend: .colored, playing: false)
+        let capture = HeadlessCapture(stage: stage, width: width, height: height)
+        let player = stage.player
+        XCTAssertTrue(player.status.canPull)
+        func ray(_ x: Int, _ y: Int) -> PointerRay { stage.renderer.pointerRay(at: CGPoint(x: x, y: y), in: size) }
+        let grabbed = try XCTUnwrap(stride(from: 20, to: height, by: 10).lazy.flatMap { y in
+            stride(from: 20, to: width, by: 10).lazy.map { x in (x, y) }
+        }.first { player.canPull(at: ray($0.0, $0.1)) }, "no pullable body on screen")
+        XCTAssertTrue(player.grab(ray(grabbed.0, grabbed.1)))
+        let start = try XCTUnwrap(player.pullLine)
+        player.drag(ray(grabbed.0 + 120, grabbed.1 - 60))
+        let line = try XCTUnwrap(player.pullLine)
+        XCTAssertLessThan(simd_distance(line.grab, start.grab), 1e-6, "the body has not moved yet")
+        for _ in 0..<5 { try capture.step() }
+        let moved = try XCTUnwrap(player.pullLine)
+        XCTAssertGreaterThan(simd_distance(moved.grab, start.grab), 0.005, "the spring pulls the body")
+
+        let marks = try XCTUnwrap(stage.pullMarks(in: size))
+        XCTAssertEqual(marks.target.x, CGFloat(grabbed.0 + 120), accuracy: 0.5, "the target is under the pointer")
+        XCTAssertEqual(marks.target.y, CGFloat(grabbed.1 - 60), accuracy: 0.5)
+        XCTAssertGreaterThan(marks.dotRadius, 1)
+        let plain = try capture.render()
+        let image = try capture.image()
+        if let directory = ProcessInfo.processInfo.environment["STEEL_VIEWER_TEST_IMAGES"] {
+            try capture.writePNG(to: URL(fileURLWithPath: directory).appendingPathComponent("colored_pull.png"))
+        }
+        let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
+        func rgb(_ x: Int, _ y: Int) -> SIMD3<Int> {
+            let i = y * image.bytesPerRow + x * 4
+            return SIMD3(Int(pixels[i + 2]), Int(pixels[i + 1]), Int(pixels[i]))
+        }
+        let amber = SIMD3(0xff, 0xd5, 0x4f)
+        let dot = rgb(Int(marks.target.x), Int(marks.target.y)) &- amber
+        XCTAssertTrue(dot.x.magnitude < 4 && dot.y.magnitude < 4 && dot.z.magnitude < 4, "the dot at the target")
+        // The line is one antialiased pixel wide: along it, some pixel of each 3 x 3 patch is
+        // pulled towards amber from what the renderer drew there.
+        func tinted(_ x: Int, _ y: Int) -> Bool {
+            let drawn = rgb(x, y), scene = plain.rgba(x: x, y: y)
+            let before = SIMD3(Int(scene.x), Int(scene.y), Int(scene.z))
+            let towards = (amber &- before), moved = (drawn &- before)
+            return (towards &* moved).wrappedSum() > 0 && moved.x.magnitude + moved.y.magnitude + moved.z.magnitude > 30
+        }
+        let samples = (15..<95).map { CGFloat($0) / 100 }
+        let onLine = samples.filter { s in
+            let x = marks.grab.x + (marks.target.x - marks.grab.x) * s, y = marks.grab.y + (marks.target.y - marks.grab.y) * s
+            return (-1...1).contains { dx in (-1...1).contains { dy in tinted(Int(x) + dx, Int(y) + dy) } }
+        }
+        XCTAssertGreaterThan(onLine.count, samples.count * 9 / 10, "the line from the grab point to the target")
+        player.release()
+        XCTAssertNil(stage.pullMarks(in: size))
     }
 }

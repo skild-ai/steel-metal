@@ -31,6 +31,9 @@ public enum HUDText {
         return lines
     }
 
+    /// Shown below the lines while the mouse spring can pull a body (the WebGPU viewer's words).
+    public static let pullHint = "Drag an object to pull it; scroll while dragging to change depth."
+
     /// `1x`, `0.25x`.
     public static func speedLabel(_ speed: Double) -> String {
         speed < 1 ? "\(speed.formatted())x" : "\(Int(speed.rounded()))x"
