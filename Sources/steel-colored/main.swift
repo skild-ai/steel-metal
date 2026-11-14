@@ -1,0 +1,71 @@
+import Foundation
+import Metal
+import SteelColored
+
+// Runs scene folders on the colored backend and reports the simulation's GPU time per frame.
+//
+//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--poses FILE]
+//
+// --pace HZ submits one frame per display interval, as a viewer does, instead of back to back.
+// --poses FILE writes the final body poses (8 floats per body) of the last scene.
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("steel-colored: \(message)\n".utf8))
+    exit(1)
+}
+
+var folders: [String] = [], frames = 240, warmup = 120
+var pace: Double?, posesPath: String?
+var arguments = Array(CommandLine.arguments.dropFirst())
+while !arguments.isEmpty {
+    let argument = arguments.removeFirst()
+    func value() -> String {
+        guard !arguments.isEmpty else { fail("\(argument) needs a value") }
+        return arguments.removeFirst()
+    }
+    switch argument {
+    case "--frames":
+        guard let count = Int(value()) else { fail("--frames needs a whole number") }
+        frames = count
+    case "--warmup":
+        guard let count = Int(value()) else { fail("--warmup needs a whole number") }
+        warmup = count
+    case "--pace":
+        guard let rate = Double(value()) else { fail("--pace needs a rate in hertz") }
+        pace = rate
+    case "--poses": posesPath = value()
+    default:
+        if argument.hasPrefix("--") { fail("unknown option \(argument)") }
+        folders.append(argument)
+    }
+}
+guard !folders.isEmpty else { fail("usage: steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--poses FILE]") }
+guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
+
+print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
+for folder in folders {
+    do {
+        let scene = try ColoredScenePacker.pack(sceneFolder: URL(fileURLWithPath: folder))
+        let solver = try ColoredSolver(scene: scene, device: device)
+        var times: [Double] = []
+        for index in 0..<(warmup + frames) {
+            if let pace { Thread.sleep(forTimeInterval: 1 / pace) }
+            let commands = try solver.step()
+            commands.waitUntilCompleted()
+            if let error = commands.error { fail("\(scene.name): frame \(index) failed: \(error.localizedDescription)") }
+            if index >= warmup { times.append((commands.gpuEndTime - commands.gpuStartTime) * 1000) }
+        }
+        times.sort()
+        let floats = solver.poses.contents().bindMemory(to: Float.self, capacity: scene.bodyCount * 8)
+        let finite = (0..<scene.bodyCount * 8).allSatisfy { floats[$0].isFinite }
+        let statistics = solver.statistics
+        let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
+        print(String(format: "%@ %6.2f ms  (worst %6.2f)  %4d bodies  %5d contacts  %2d colors  %@", name, times[times.count / 2], times[times.count - 1],
+                     scene.bodyCount, statistics.contacts, statistics.colors, finite ? "" : "NOT FINITE"))
+        if let posesPath, folder == folders.last {
+            try Data(bytes: solver.poses.contents(), count: scene.bodyCount * 32).write(to: URL(fileURLWithPath: posesPath))
+        }
+    } catch {
+        print("\(URL(fileURLWithPath: folder).lastPathComponent): \(error)")
+    }
+}
