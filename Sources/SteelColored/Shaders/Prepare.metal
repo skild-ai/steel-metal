@@ -17,8 +17,6 @@ constant float3 reduction_bins[20] = {
     float3(0.75091367f, -0.57010306f, 0.33333340f), float3(0.57095545f, -0.75026579f, -0.33333334f),
     float3(0.64404840f, -0.17218051f, -0.74535597f), float3(0.86918063f, 0.36525872f, -0.33333332f)};
 
-// A twist or a wrench at a body's centre of mass.
-struct Twist { float3 linear, angular; };
 // A contact's reduction key: (smaller group, larger group, direction bin and cell), its position in
 // the bin's plane, signed gap and a 31-bit identity of the position.
 struct ReductionKey { uint3 group; float2 position; float gap; uint identity; };

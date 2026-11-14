@@ -47,6 +47,9 @@ static inline Spatial shift_force(Spatial f, float3 r) { return Spatial{f.angula
 static inline float3x3 skew(float3 r) { return float3x3(float3(0, r.z, -r.y), float3(-r.z, 0, r.x), float3(r.y, -r.x, 0)); }
 static inline float3x3 outer(float3 x, float3 y) { return float3x3(x * y.x, x * y.y, x * y.z); }
 
+// A twist or a wrench at a body's centre of mass.
+struct Twist { float3 linear, angular; };
+
 struct Matrix6 { float m[36]; };
 
 // Inverse of the leading n x n block of a symmetric positive definite JM x JM matrix

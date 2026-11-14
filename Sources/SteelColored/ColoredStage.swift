@@ -4,9 +4,8 @@ import Metal
 /// A stage of the colored (single-world latency) step, in dispatch order.
 ///
 /// A substep is these stages run once each; a frame encodes all of its substeps into one compute
-/// pass. Only the stages listed here are written so far: `prepare` (contact reduction, coloring and
-/// row construction) and `solve` (warm start, sweeps and integration in one kernel) are still to
-/// come, so the backend cannot step a scene yet.
+/// pass. `prepare` reduces and colors the contacts and builds the rows; `solve` runs the warm
+/// start, every sweep and the integration in one kernel.
 public enum ColoredStage: String, CaseIterable, Sendable {
     case shapePoses
     case broadPhase
@@ -14,14 +13,19 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case narrowPhase
     case contactSortBlocks
     case contactSortMerge
+    case prepare
+    case solve
 
-    /// The shader file that defines the stage, in the module's `Shaders` folder.
-    public var sourceFile: String {
+    /// The shader files that define the stage, in the module's `Shaders` folder, in include order
+    /// after the shared header.
+    public var sourceFiles: [String] {
         switch self {
-        case .shapePoses: return "Shapes.metal"
-        case .broadPhase, .narrowPhaseArguments: return "BroadPhase.metal"
-        case .narrowPhase: return "NarrowPhase.metal"
-        case .contactSortBlocks, .contactSortMerge: return "ContactSort.metal"
+        case .shapePoses: return ["Shapes.metal"]
+        case .broadPhase, .narrowPhaseArguments: return ["BroadPhase.metal"]
+        case .narrowPhase: return ["NarrowPhase.metal"]
+        case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
+        case .prepare: return ["Articulation.metal", "Prepare.metal"]
+        case .solve: return ["Articulation.metal", "Solve.metal"]
         }
     }
 
@@ -34,6 +38,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .narrowPhase: return "narrow_phase"
         case .contactSortBlocks: return "contact_sort_blocks"
         case .contactSortMerge: return "contact_sort_merge"
+        case .prepare: return "prepare"
+        case .solve: return "solve"
         }
     }
 }
@@ -64,9 +70,9 @@ public struct ColoredShaders {
         self.constants = constants
     }
 
-    /// The source of a stage: the shared header followed by the stage's file.
+    /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
-        try ["Common.metal", stage.sourceFile].map(Self.read).joined(separator: "\n")
+        try (["Common.metal"] + stage.sourceFiles).map(Self.read).joined(separator: "\n")
     }
 
     public func function(_ stage: ColoredStage, device: MTLDevice) throws -> MTLFunction {
