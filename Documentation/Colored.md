@@ -29,12 +29,28 @@ read-backs.
 | contact reduction | `reduce_detected` | at a detection |
 | contact refresh | `contact_refresh` | every substep |
 | prepare | `prepare` | every substep |
-| solve | `solve` | every substep |
+| solve | `solve`, and `solve_wide` from 3000 bodies | every substep |
 
 The detection stages are encoded for a frame's first substep only. The narrow phase needs one
 threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
 as many as the last finished detection found, with a quarter to spare, and each threadgroup strides
 over the pairs, so every pair is examined whatever that number is.
+
+## The solve on large scenes
+
+Up to 3000 bodies one threadgroup solves a substep in one dispatch, with a barrier between the
+colors of a sweep. From 3000 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or `wide_solve`
+in the scene's `solver` block) the host sequences the solve: the rows of each exact color of a
+sweep are a dispatch over as many threadgroups as there are rows, the unit loads are summed in
+another, and between two sweeps one threadgroup does the rest (the batches, joint and
+articulation rows, propagation). The host does not know how many colors a substep has or how
+many rows each holds while it encodes, so it sizes those dispatches from the last finished frame;
+every size solves every row, and the one threadgroup sweeps any color that got no dispatch.
+The rows and their order within a sweep are the same in both forms.
+
+On an M5 the one-threadgroup solve is faster at 1920 awake bodies (7.7 ms against 9.3) and the
+sequenced one at 4320 (13.8 ms against 17.0). At that size a color's dispatch is bound by the
+memory its rows read, 368 bytes each.
 
 ## Broad phase
 
@@ -98,9 +114,9 @@ block's spectrum, which prepare stores with the row.
 
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
-  that. A 12000-body scene runs and repeats. The refresh, prepare and solve stages each run in one
-  threadgroup, so their time grows with the scene: 480 dominoes take about 3 ms a frame, 1920
-  about 6 ms, 12000 about 38 ms on an M5.
+  that. Prepare and the contact refresh each run in one threadgroup, and so does the solve below
+  3000 bodies, so time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about
+  7 ms, and 10080 awake ones 59 ms on an M5 (4 substeps of 13 sweeps over 44000 contacts).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |
@@ -112,8 +128,9 @@ block's spectrum, which prepare stores with the row.
 
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
   the capacity and the key to set. `steel-colored --profile N` prints each peak next to its capacity.
-- **Fixed limits.** 32 substeps per frame, 256 articulations, about 7800 joint dofs (the solve keeps
-  joint rates in threadgroup memory). The packer refuses a scene past one and says which.
+- **Fixed limits.** 32 substeps per frame, 256 articulations, and below 3000 bodies about 7800
+  joint dofs (the one-threadgroup solve keeps joint rates in threadgroup memory). The packer refuses
+  a scene past one and says which.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
   on the serial backends; asking for `--backend colored` there is an error that says so.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,

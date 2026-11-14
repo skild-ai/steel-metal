@@ -76,6 +76,28 @@ static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + 
 #else
 #define BODY_SCRATCH threadgroup
 #endif
+// What a solve keeps for its whole length, apart from the per-body scratch: in device memory when
+// the host sequences the solve over several dispatches (WIDE, Solve.metal).
+#if WIDE
+#define SOLVE_SCRATCH device
+#else
+#define SOLVE_SCRATCH threadgroup
+#endif
+
+// One step of a solve the host sequences (Solve.metal), on scenes too large for one threadgroup.
+// A sweep is a word: sweep_valid, whether it solves rows or applies the warm start, whether it
+// belongs to the velocity pass, whether a momentum step precedes it, its phase and its iteration.
+struct SolveStep {
+    uint previous;    // the sweep to finish; 0 at the start of the solve
+    uint next;        // the sweep to start, or whose color is solved; 0 at the end of the solve
+    uint dispatched;  // the exact colors of a sweep whose rows the host dispatches
+    uint color;       // solve_wide: the color, or wide_unit_loads
+    uint groups;      // solve_wide: the threadgroups dispatched
+};
+constant uint wide_unit_loads = 0xffffffffu;
+enum SweepBits : uint { sweep_valid = 1, sweep_rows = 2, sweep_velocity = 4, sweep_momentum = 8, sweep_phase_shift = 4, sweep_iteration_shift = 8 };
+static inline uint sweep_mode(uint sweep) { return (sweep & sweep_rows) != 0u ? 1u : 0u; }
+static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift) & 3u; }
 
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 

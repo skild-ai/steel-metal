@@ -15,6 +15,8 @@ public enum ColoredScenePacker {
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
         public static let articulations = 256
+        /// Bodies from which the host sequences the solve over many threadgroups.
+        public static let wideSolveBodies = 3000
         /// Body indices travel in 16 bits of a pair key, with one value for the world.
         public static let bodies = 65534
     }
@@ -144,7 +146,7 @@ public enum ColoredScenePacker {
 
     /// What this packer lays out beyond the reference packing it is checked against: the tables
     /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule, .rows],
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "WIDE", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule, .rows],
                             // Row offsets after the elliptic block, which is longer here when the scene has one.
                             shiftedByEllipticBlock: ["CO", "MO", "ROWS"],
                             // The reference dispatches its narrow phase indirectly; nothing here does.
@@ -672,9 +674,14 @@ public enum ColoredScenePacker {
         let prepareBytes = 1024 * 4 + (palette + 2) * 4 + 32 * 4 + max(bodyCount, 1) * 4 + max(linkCount, 1) * 4 + 64
         let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 32 * 4 + 64
         let scratchOnDevice = max(solveBytes, prepareBytes, refreshBytes) > Capacity.threadgroupBytes
-        constants["BIG"] = scratchOnDevice ? 1 : 0
-        // The joint rates stay in threadgroup memory either way.
-        guard max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes else {
+        // Past a few thousand bodies one threadgroup is too few threads for the solve, and the host
+        // sequences it over many (Solve.metal, WIDE). `wide_solve` in the scene's solver block
+        // chooses for the scene.
+        let wide = options["wide_solve"].isAbsent ? bodyCount >= Capacity.wideSolveBodies : options["wide_solve"].isOn
+        constants["BIG"] = scratchOnDevice || wide ? 1 : 0
+        constants["WIDE"] = wide ? 1 : 0
+        // Otherwise the joint rates stay in threadgroup memory.
+        guard wide || max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes else {
             throw ColoredSceneError.unsupported("\(dofCount) joint dofs: the colored solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)")
         }
         guard bodyCount <= Capacity.bodies else {

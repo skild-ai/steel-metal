@@ -22,7 +22,11 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// Keeps the frame's contact candidates and writes the ones in reach each substep.
     case contactRefresh
     case prepare
+    /// The whole solve of a substep. On a scene of thousands of bodies, what runs between two
+    /// sweeps: `ColoredSolver` sequences it with `solveWide`.
     case solve
+    /// The rows of one exact color, or the unit loads, on a scene of thousands of bodies.
+    case solveWide
 
     /// The shader files that define the stage, in the module's `Shaders` folder, in include order
     /// after the shared header.
@@ -35,7 +39,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactRefresh: return ["ContactRefresh.metal"]
         case .contactReduce: return ["Articulation.metal", "Prepare.metal"]
         case .prepare: return ["Articulation.metal", "Prepare.metal"]
-        case .solve: return ["Articulation.metal", "Solve.metal"]
+        case .solve, .solveWide: return ["Articulation.metal", "Solve.metal"]
         }
     }
 
@@ -44,8 +48,13 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
-        case .contactRefresh, .prepare, .solve: return false
+        case .contactRefresh, .prepare, .solve, .solveWide: return false
         }
+    }
+
+    /// The stages a scene with these constants is stepped with.
+    public static func stages(constants: [String: Double]) -> [ColoredStage] {
+        allCases.filter { $0 != .solveWide || constants["WIDE"] == 1 }
     }
 
     /// The kernel's name in the compiled library.
@@ -63,6 +72,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactReduce: return "reduce_detected"
         case .prepare: return "prepare"
         case .solve: return "solve"
+        case .solveWide: return "solve_wide"
         }
     }
 }

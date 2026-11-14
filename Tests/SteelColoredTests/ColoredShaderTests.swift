@@ -13,10 +13,16 @@ final class ColoredShaderTests: XCTestCase {
     func testEveryStageCompilesToAPipelineForScenesWithAndWithoutArticulations() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("kinematic"), ColoredFixtures.golden("box_drop")] {
-            let shaders = ColoredShaders(constants: try ColoredScenePacker.pack(sceneFolder: folder).constants)
-            for stage in ColoredStage.allCases {
-                let function = try shaders.function(stage, device: device)
-                XCTAssertNoThrow(try device.makeComputePipelineState(function: function), "\(folder.lastPathComponent): \(stage.rawValue)")
+            // As a small scene, as one too large for threadgroup memory, and as one of thousands of bodies.
+            var constants = try ColoredScenePacker.pack(sceneFolder: folder).constants
+            for (big, wide) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)] {
+                constants["BIG"] = big
+                constants["WIDE"] = wide
+                let shaders = ColoredShaders(constants: constants)
+                for stage in ColoredStage.stages(constants: constants) {
+                    let function = try shaders.function(stage, device: device)
+                    XCTAssertNoThrow(try device.makeComputePipelineState(function: function), "\(folder.lastPathComponent), BIG \(big), WIDE \(wide): \(stage.rawValue)")
+                }
             }
         }
     }

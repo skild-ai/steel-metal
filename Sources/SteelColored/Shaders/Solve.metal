@@ -1,10 +1,19 @@
-// The solve, in one threadgroup and one dispatch: warm start, every sweep over the row
-// colors with propagation through the articulations after each, the velocity pass, integration,
-// and the tables the next substep warm-starts from.
+// The solve: warm start, every sweep over the row colors with propagation through the
+// articulations after each, the velocity pass, integration, and the tables the next substep
+// warm-starts from.
 //
-// Body twists and the impulses accumulated on link bodies live in threadgroup memory for the whole
-// solve while the scene fits there (Common.metal, BODY_SCRATCH), so a row touches device memory
-// only for its own record.
+// Up to a few thousand bodies one threadgroup solves a substep in one dispatch, `solve`, with a
+// barrier between the colors of a sweep. Body twists and the impulses accumulated on link bodies
+// are in threadgroup memory while the scene fits there (Common.metal, BODY_SCRATCH), so a row
+// touches device memory only for its own record.
+//
+// Past that (WIDE) one threadgroup is too few threads, and the host sequences the solve
+// (SolveStep): the rows of each exact color are a dispatch of their own, `solve_wide`, over as
+// many threadgroups as there are rows, and between two sweeps one threadgroup runs `solve` for
+// what is not a row of an exact color: the colors the host did not dispatch, the batches, joint
+// and articulation rows, propagation, and the opening and closing of the solve. The solve's
+// state is then all in device memory. The rows solved and their order within a sweep are the
+// same either way.
 
 static inline float3x3 inverse(float3x3 m) {
     const float3 a = m[0], b = m[1], c = m[2];
@@ -604,11 +613,11 @@ struct Solve {
     // Shared by the threadgroup for the whole solve.
     BODY_SCRATCH float4* body_twist;      // (linear, angular) per body
     BODY_SCRATCH float4* link_impulse;    // accumulated (force, torque) per link body
-    threadgroup float* joint_rate;        // joint velocities being solved
+    SOLVE_SCRATCH float* joint_rate;      // joint velocities being solved
     threadgroup uint2& shared_pair;
     threadgroup uint* color_start;
     threadgroup float* reduction;         // one per thread
-    threadgroup float2& momentum;         // (k, beta)
+    SOLVE_SCRATCH float2* momentum;       // (k, beta), one record
     threadgroup uint& shared_bodies;      // bodies the coloring made shared
     threadgroup uint& exact_colors;       // colors before the batches
     // The velocity pass solves rows without position bias or regularization.
@@ -654,8 +663,9 @@ struct Solve {
     // never run concurrently and plain updates suffice.
     float unit_load(uint unit) const { return links.art[A_ULOAD + unit]; }
     void add_unit_load(uint unit, float delta) { links.art[A_ULOAD + unit] += delta; }
-    void sum_unit_loads(uint worker, uint units) {
-        for (uint unit = worker; unit < units; unit += solve_threads) {
+    // Every `stride`-th unit from `first`: the unit's load is the sum of its members' normal impulses.
+    void sum_unit_loads(uint first, uint stride, uint units) {
+        for (uint unit = first; unit < units; unit += stride) {
             const uint first = atomic_load_explicit(&schedule[S_USTART + unit], memory_order_relaxed);
             const uint size = atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed);
             float sum = 0;
@@ -1325,12 +1335,12 @@ struct Solve {
             if (worker == 0u) {
                 float total = 0;
                 for (uint i = 0; i < solve_threads; i++) { total += reduction[i]; }
-                const float k = (total < 0 || iteration == FSTART) ? 0.0f : momentum.x + 1.0f;
-                momentum = float2(k, k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f);
+                const float k = (total < 0 || iteration == FSTART) ? 0.0f : momentum[0].x + 1.0f;
+                momentum[0] = float2(k, k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f);
             }
-        } else if (worker == 0u) { momentum = float2(0); }
+        } else if (worker == 0u) { momentum[0] = float2(0); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float beta = momentum.y;
+        const float beta = momentum[0].y;
         const uint first_batch = exact_colors;
         for (uint color = 0; color < NCOL && color < colors; color++) {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
@@ -1346,30 +1356,46 @@ struct Solve {
 
     // One sweep in Steel's interleaved order: joint rows, dense rows, the contact colors one after
     // another with a barrier between them, then propagation and velocity limits.
-    void sweep(uint worker, uint mode, uint color_count, uint iteration, uint phase) {
-        const uint colors = phase == phase_joints ? 0u : color_count;
-        const uint first_batch = exact_colors;
+    void start_sweep(uint worker, uint mode, uint iteration, uint phase) {
         if (worker < NA && phase != phase_contacts) { solve_joint_rows(worker, false, true); }
-        if (PATCH == 1u && mode == solve_rows) { threadgroup_barrier(mem_flags::mem_threadgroup); sum_unit_loads(worker, shared_pair.x); threadgroup_barrier(mem_flags::mem_device); }
+        // A solve the host sequences sums the unit loads in a dispatch of their own (solve_wide).
+        if (PATCH == 1u && mode == solve_rows && WIDE == 0u) { threadgroup_barrier(mem_flags::mem_threadgroup); sum_unit_loads(worker, solve_threads, shared_pair.x); threadgroup_barrier(mem_flags::mem_device); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         dense_phase(worker, solve_rows, iteration, phase);
-        for (uint color = 0; color < NCOL && color < colors; color++) {
+    }
+    // The colors from `first` on, one after another with a barrier between them.
+    void sweep_colors(uint worker, uint mode, uint first, uint color_count, uint iteration, uint phase) {
+        const uint colors = phase == phase_joints ? 0u : color_count;
+        const uint first_batch = exact_colors;
+        for (uint color = first; color < NCOL && color < colors; color++) {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) { solve_row(slot_at(slot), mode, iteration); }
+            // Twists are in device memory on a scene too large for threadgroup memory.
+            if (BIG == 1u) { threadgroup_barrier(mem_flags::mem_device); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (color >= first_batch) { fold_shared(worker); }
         }
+    }
+    void finish_sweep(uint worker, uint phase) {
         if (worker < NA) {
             propagate_contact_impulses(worker);
             if (phase != phase_contacts) { solve_joint_rows(worker, true, false); }
         }
+        if (BIG == 1u) { threadgroup_barrier(mem_flags::mem_device); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         limit_free_body_velocities(worker);
+        if (BIG == 1u) { threadgroup_barrier(mem_flags::mem_device); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    void sweep(uint worker, uint mode, uint color_count, uint iteration, uint phase) {
+        start_sweep(worker, mode, iteration, phase);
+        sweep_colors(worker, mode, 0u, color_count, iteration, phase);
+        finish_sweep(worker, phase);
     }
 
     // Free-body velocity limits: a per-axis box on the linear and angular velocity, pushed back
     // through the body's response, with no state.
     void limit_free_body_velocities(uint worker) {
+        if (VLIM_FREE == 0u) { return; }
         const Bodies table = bodies();
         for (uint b = worker; b < NB; b += solve_threads) {
             if (table.kind(int(b)) != body_free || (table.flags(int(b)) & 1u) != 0u) { continue; }
@@ -1441,17 +1467,23 @@ struct Solve {
     // Load the solve's state into threadgroup memory: free velocities of the joints and the free
     // bodies (gravity, applied wrenches, gyroscopic torque, the mouse spring), cleared joint-row
     // impulses, and the slot table, which gives a sweep one load per row.
-    void begin(uint worker) {
-        device float* art = links.art;
-        const Bodies table = bodies();
+    // What prepare decided, for the threadgroup: units and colors, the shared bodies, the first
+    // batch, and where each color's rows start.
+    void load_schedule(uint worker) {
         if (worker == 0u) {
             shared_pair = uint2(atomic_load_explicit(&schedule[S_META], memory_order_relaxed), min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL)));
             shared_bodies = atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed);
             // Without shared bodies no color is a batch.
             exact_colors = shared_bodies == 0u ? uint(NCOL) : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = worker; i < NCOL + 2u; i += solve_threads) { color_start[i] = atomic_load_explicit(&schedule[S_CSTART + i], memory_order_relaxed); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    void begin(uint worker) {
+        device float* art = links.art;
+        const Bodies table = bodies();
+        load_schedule(worker);
         for (uint i = worker; i < ND; i += solve_threads) { joint_rate[i] = art[A_QDH + i]; }
         for (uint d = worker; d < ND; d += solve_threads) { build_joint_response(d); }
         if (SLEEP == 1u) {
@@ -1778,6 +1810,12 @@ struct Solve {
             for (uint it = 0; it < VELITERS; it++) { sweep(worker, solve_rows, colors, params.iterations + it, phase_all); }
             velocity_pass = false;
         }
+        finish(worker, units);
+    }
+
+    // After the last sweep: the warm-start tables, integration, and what the next substep and
+    // the host read.
+    void finish(uint worker, uint units) {
         const uint contact_rows = atomic_load_explicit(&schedule[S_USTART + units], memory_order_relaxed);
         store_warm_start(worker, contact_rows);
         integrate(worker);
@@ -1789,7 +1827,114 @@ struct Solve {
         threadgroup_barrier(mem_flags::mem_device);
         request_detection(worker);
     }
+
+    // One step of a solve the host sequences: finish the sweep before it, start the one after.
+    void run_between(uint worker, SolveStep step) {
+        if (step.previous == 0u) {
+            begin(worker);
+            dense_phase(worker, apply_warm_start, 0u, phase_all);
+        } else {
+            load_schedule(worker);
+        }
+        const uint units = shared_pair.x, colors = shared_pair.y;
+        const bool was_velocity = (step.previous & sweep_velocity) != 0u, velocity = (step.next & sweep_velocity) != 0u;
+        if (step.previous != 0u) {
+            velocity_pass = was_velocity;
+            sweep_colors(worker, sweep_mode(step.previous), min(step.dispatched, exact_colors), colors, step.previous >> sweep_iteration_shift, sweep_phase(step.previous));
+            finish_sweep(worker, sweep_phase(step.previous));
+        }
+        if (step.next == 0u) {
+            finish(worker, units);
+            return;
+        }
+        if (velocity && !was_velocity) { enter_velocity_pass(worker, units); }
+        velocity_pass = velocity;
+        if (NEST == 1u && (step.next & sweep_momentum) != 0u) { momentum_step(worker, colors, step.next >> sweep_iteration_shift); }
+        start_sweep(worker, sweep_mode(step.next), step.next >> sweep_iteration_shift, sweep_phase(step.next));
+        threadgroup_barrier(mem_flags::mem_device);
+    }
 };
+
+#if WIDE
+
+// One threadgroup of solve_threads threads, between the sweeps of a solve the host sequences.
+kernel void solve(const device float4* scene_f [[buffer(0)]],
+                  const device uint* scene_u [[buffer(1)]],
+                  device float4* poses [[buffer(2)]],
+                  device float4* twists [[buffer(3)]],
+                  device atomic_uint* counters [[buffer(4)]],
+                  device float2* momentum [[buffer(5)]],
+                  device float4* motion [[buffer(6)]],
+                  device atomic_uint* schedule [[buffer(7)]],
+                  device float4* rows [[buffer(8)]],
+                  device atomic_uint* warm [[buffer(9)]],
+                  device float* art [[buffer(10)]],
+                  device atomic_uint* stats [[buffer(11)]],
+                  device float* joint_response [[buffer(12)]],
+                  device float* joint_rate [[buffer(13)]],
+                  device float4* body_scratch [[buffer(14)]],
+                  constant StepParams& params [[buffer(15)]],
+                  constant SolveStep& step [[buffer(16)]],
+                  uint worker [[thread_index_in_threadgroup]]) {
+    threadgroup uint2 shared_pair;
+    threadgroup uint color_start[NCOL + 2u];
+    threadgroup float reduction[solve_threads];
+    threadgroup uint shared_bodies;
+    threadgroup uint exact_colors;
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
+                Articulations{scene_f, scene_u, art, params}, params,
+                body_scratch, body_scratch + NBP2, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors, false};
+    stage.run_between(worker, step);
+}
+
+// The work of a sweep that needs no order, over step.groups threadgroups: each thread takes every
+// (step.groups * solve_threads)-th item, so all of it is done whatever number of threadgroups
+// the host chose. Either the rows of one exact color, which share no body, or (step.color is
+// wide_unit_loads) the load of every contact unit, summed before the sweep's rows read it.
+kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
+                        const device uint* scene_u [[buffer(1)]],
+                        device float4* poses [[buffer(2)]],
+                        device float4* twists [[buffer(3)]],
+                        device atomic_uint* counters [[buffer(4)]],
+                        device float2* momentum [[buffer(5)]],
+                        device float4* motion [[buffer(6)]],
+                        device atomic_uint* schedule [[buffer(7)]],
+                        device float4* rows [[buffer(8)]],
+                        device atomic_uint* warm [[buffer(9)]],
+                        device float* art [[buffer(10)]],
+                        device atomic_uint* stats [[buffer(11)]],
+                        device float* joint_response [[buffer(12)]],
+                        device float* joint_rate [[buffer(13)]],
+                        device float4* body_scratch [[buffer(14)]],
+                        constant StepParams& params [[buffer(15)]],
+                        constant SolveStep& step [[buffer(16)]],
+                        uint3 group [[threadgroup_position_in_grid]],
+                        uint worker [[thread_index_in_threadgroup]]) {
+    threadgroup uint2 shared_pair;
+    threadgroup uint color_start[NCOL + 2u];
+    threadgroup float reduction[solve_threads];
+    threadgroup uint shared_bodies;
+    threadgroup uint exact_colors;
+    Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
+                Articulations{scene_f, scene_u, art, params}, params,
+                body_scratch, body_scratch + NBP2, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors,
+                (step.next & sweep_velocity) != 0u};
+    const uint stride = step.groups * solve_threads, first = group.x * solve_threads + worker;
+    if (step.color == wide_unit_loads) {
+        stage.sum_unit_loads(first, stride, atomic_load_explicit(&schedule[S_META], memory_order_relaxed));
+        return;
+    }
+    // The batches, and any color past those prepare used, are not rows of an exact color.
+    const uint colors = min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL));
+    const uint first_batch = atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed) == 0u ? uint(NCOL) : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
+    if (step.color >= min(first_batch, colors)) { return; }
+    const uint end = atomic_load_explicit(&schedule[S_CSTART + step.color + 1u], memory_order_relaxed);
+    for (uint slot = atomic_load_explicit(&schedule[S_CSTART + step.color], memory_order_relaxed) + first; slot < end; slot += stride) {
+        stage.solve_row(stage.slot_at(slot), sweep_mode(step.next), step.next >> sweep_iteration_shift);
+    }
+}
+
+#else
 
 // One threadgroup of solve_threads threads.
 kernel void solve(const device float4* scene_f [[buffer(0)]],
@@ -1823,6 +1968,8 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup uint exact_colors;
     Solve stage{scene_f, scene_u, poses, twists, counters, schedule, rows, warm, stats, joint_response, motion,
                 Articulations{scene_f, scene_u, art, params}, params,
-                body_twist, link_impulse, joint_rate, shared_pair, color_start, reduction, momentum, shared_bodies, exact_colors, false};
+                body_twist, link_impulse, joint_rate, shared_pair, color_start, reduction, &momentum, shared_bodies, exact_colors, false};
     stage.run(worker);
 }
+
+#endif
