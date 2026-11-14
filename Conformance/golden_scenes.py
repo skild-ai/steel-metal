@@ -240,6 +240,66 @@ def floating_base_init(model, q, qd):
     set_revolute(model, q, qd, 2, angle=-0.6)
 
 
+# Friction scenes (Documentation/Friction.md): sliding to rest, spin, combine modes, restitution.
+
+
+def add_resting_box(b, half=(0.1, 0.1, 0.1), mu=0.5, restitution=0.0, density=1000.0):
+    body = b.add_body(xform=tf((0.0, 0.0, half[2])), label="box")
+    b.add_shape_box(body, hx=half[0], hy=half[1], hz=half[2], cfg=cfg(mu=mu, density=density, restitution=restitution))
+    return body
+
+
+def box_slide():
+    b = builder()
+    b.add_ground_plane(cfg=cfg(mu=0.5))
+    add_resting_box(b, half=(0.15, 0.1, 0.05))
+    return b
+
+
+def box_slide_init(model, q, qd):
+    """Thrown along the ground: slides at mu g = 4.9 m/s^2 and stops after about 0.33 s."""
+    set_free(model, q, qd, 0, lin=(1.5, 0.6, 0.0), ang=(0.0, 0.0, 0.8))
+
+
+def box_spin():
+    b = builder()
+    b.add_ground_plane(cfg=cfg(mu=0.5))
+    add_resting_box(b, half=(0.15, 0.1, 0.05))
+    return b
+
+
+def box_spin_init(model, q, qd):
+    """Spinning in place about the vertical: the friction anchors' couple stops it."""
+    set_free(model, q, qd, 0, ang=(0.0, 0.0, 4.0))
+
+
+def incline_combine():
+    """A box with mu 0.2 on a slab with mu 0.8: 'min' combines to 0.2 < tan 20 deg and it slides
+    (the default 'average', 0.5, would stick)."""
+    b = builder()
+    rot = quat_axis_angle((0, 1, 0), INCLINE_ANGLE)
+    R = np.array(wp.quat_to_matrix(rot)).reshape(3, 3)
+    center = np.array((0.0, 0.0, 0.5))
+    b.add_shape_box(-1, xform=tf(center, rot), hx=1.0, hy=0.4, hz=0.05, cfg=cfg(mu=0.8), label="incline")
+    p = center + R @ np.array((-0.6, 0.0, 0.0)) + R[:, 2] * (0.05 + 0.05 + 0.001)
+    body = b.add_body(xform=tf(p, rot), label="box")
+    b.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg(mu=0.2, density=500.0))
+    return b
+
+
+def bounce():
+    """A sphere with restitution 0.6 dropped with a sideways speed onto a ground of restitution 0.6."""
+    b = builder()
+    b.add_ground_plane(cfg=cfg(mu=0.5, restitution=0.6))
+    body = b.add_body(xform=tf((0.0, 0.0, 0.4)), label="ball")
+    b.add_shape_sphere(body, radius=0.1, cfg=cfg(mu=0.5, density=500.0, restitution=0.6))
+    return b
+
+
+def bounce_init(model, q, qd):
+    set_free(model, q, qd, 0, lin=(0.5, 0.0, 0.0))
+
+
 WORLDS = 4
 
 
@@ -344,6 +404,40 @@ SCENES = {
             multi_world,
             init=multi_world_init,
             checks=["world_independence"],
+        ),
+        Spec(
+            "box_slide",
+            "A 0.3 x 0.2 x 0.1 m box thrown along the ground (1.5, 0.6) m/s with spin 0.8 rad/s, mu 0.5: "
+            "it slides to rest (friction patches release while sliding and re-anchor at rest).",
+            box_slide,
+            init=box_slide_init,
+        ),
+        Spec(
+            "box_slide_point",
+            "box_slide with point friction (friction_anchor_beta=0): friction rows at every contact.",
+            box_slide,
+            init=box_slide_init,
+            options={"friction_anchor_beta": 0.0},
+        ),
+        Spec(
+            "box_spin",
+            "The 0.3 x 0.2 x 0.1 m box spinning at 4 rad/s about the vertical on the ground, mu 0.5: the "
+            "two patch anchors' friction couple stops it.",
+            box_spin,
+            init=box_spin_init,
+        ),
+        Spec(
+            "incline_combine",
+            "A 10 cm box with mu 0.2 on a 20 deg slab with mu 0.8, friction_combine='min': slides at mu 0.2.",
+            incline_combine,
+            options={"friction_combine": "min"},
+        ),
+        Spec(
+            "bounce",
+            "A 0.1 m sphere with restitution 0.6 dropped from 0.3 m onto a ground with restitution 0.6, "
+            "moving sideways at 0.5 m/s: it bounces (rebound -e u_start) and rolls.",
+            bounce,
+            init=bounce_init,
         ),
         Spec(
             "reset_worlds",

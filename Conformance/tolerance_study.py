@@ -109,7 +109,8 @@ def main(argv):
     names = argv or list(gs.SCENES)
     study_path = HERE / "tolerance_study.json"
     tol_path = HERE / "tolerances.json"
-    all_study = json.loads(study_path.read_text()) if study_path.exists() else {}
+    # The file holds {"meta": ..., "scenes": {...}}; merge into its scenes.
+    all_study = json.loads(study_path.read_text()).get("scenes", {}) if study_path.exists() else {}
     tolerances = json.loads(tol_path.read_text()) if tol_path.exists() else {}
     tolerances.setdefault("scenes", {})
     for name in names:

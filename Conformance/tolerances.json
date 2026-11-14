@@ -1,5 +1,33 @@
 {
  "scenes": {
+  "bounce": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 5e-06,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.001,
+    "body_ang_vel": 0.0005,
+    "joint_q": 2e-05,
+    "joint_qd": 0.001
+   },
+   "reproduce": {
+    "body_pos": 5e-06,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.001,
+    "body_ang_vel": 0.0005,
+    "joint_q": 2e-05,
+    "joint_qd": 0.001
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
   "box_drop": {
    "horizon": 240,
    "chaotic_after_horizon": false,
@@ -18,6 +46,90 @@
     "body_ang_vel": 0.002,
     "joint_q": 2e-06,
     "joint_qd": 0.002
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "box_slide": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 5e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0002,
+    "joint_q": 5e-06,
+    "joint_qd": 0.0002
+   },
+   "reproduce": {
+    "body_pos": 5e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0002,
+    "joint_q": 5e-06,
+    "joint_qd": 0.0002
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "box_slide_point": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 1e-05,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0005,
+    "joint_q": 1e-05,
+    "joint_qd": 0.0005
+   },
+   "reproduce": {
+    "body_pos": 1e-05,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0002,
+    "body_ang_vel": 0.0005,
+    "joint_q": 1e-05,
+    "joint_qd": 0.0005
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "box_spin": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 1e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0001,
+    "body_ang_vel": 0.001,
+    "joint_q": 2e-06,
+    "joint_qd": 0.001
+   },
+   "reproduce": {
+    "body_pos": 1e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0001,
+    "body_ang_vel": 0.001,
+    "joint_q": 2e-06,
+    "joint_qd": 0.001
    },
    "one_step": {
     "body_pos": 1e-06,
@@ -129,6 +241,34 @@
     "body_lin_vel": 0.005,
     "body_ang_vel": 0.02,
     "joint_q": 0.0002,
+    "joint_qd": 0.02
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
+  "incline_combine": {
+   "horizon": 240,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 0.0001,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.02,
+    "body_ang_vel": 0.005,
+    "joint_q": 0.0001,
+    "joint_qd": 0.02
+   },
+   "reproduce": {
+    "body_pos": 0.0001,
+    "body_rot": 5e-05,
+    "body_lin_vel": 0.02,
+    "body_ang_vel": 0.005,
+    "joint_q": 0.0001,
     "joint_qd": 0.02
    },
    "one_step": {
