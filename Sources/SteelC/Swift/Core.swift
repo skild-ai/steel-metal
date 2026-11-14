@@ -307,7 +307,7 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(_ substeps: Int) throws {
+    func step(_ substeps: Int, wait: Bool = true) throws {
         let bound = bindings
         bindings = [:]
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
@@ -320,7 +320,7 @@ final class SteelSimulation {
                 substepCount += UInt64(substeps)
             }
         }
-        try resident.run(steps: substeps, dt: dt, afterStepInterval: substeps,
+        try resident.run(steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
             beforeStep: { command, _, index in
                 guard index == 0, !views.isEmpty, bytes > 0 else { return }
                 guard let blit = command.makeBlitCommandEncoder() else {
@@ -400,7 +400,8 @@ final class SteelSimulation {
         substepCount = 0
     }
 
-    func worldStatus() -> [UInt8] {
+    func worldStatus() throws -> [UInt8] {
+        try resident.synchronize()
         var status = [UInt8](repeating: 0, count: worlds)
         for w in resident.failedWorlds { status[w] |= UInt8(STEEL_WORLD_FAILED) }
         for failure in resident.lastRunFailures {

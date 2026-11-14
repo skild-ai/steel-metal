@@ -12,6 +12,9 @@ Modes:
              set_inputs(joint_torque=action) binds MLX's MTLBuffer (GPU copy in the step)
   mlx-copy   the naive coupling: copy observations into new MLX arrays, PD in MLX,
              mx.eval, copy the action back through numpy into joint_torque
+  open-loop  no coupling: constant torque, one blocking sim.step() per step
+  pipelined  no coupling: sim.step(wait=False) per step, one synchronize() per
+             round (its wait is counted in the step time); compare to open-loop
 
 Usage: python bench.py [--worlds 64 256 1024 4096 16384] [--links 3] [--steps 100] [--rounds 7]
 """
@@ -44,6 +47,8 @@ def make_step(sim, mode):
             action = -2.0 * q_mx - 0.5 * qd_mx  # reads simulator memory in place
             mx.eval(action)
             keep = sim.set_inputs(joint_torque=action)  # bind, no host copy
+        elif mode in ("open-loop", "pipelined"):
+            pass
         elif mode == "mlx-copy":
             q, qd = mx.array(q_np), mx.array(qd_np)  # host -> new MLX buffers
             action = -2.0 * q - 0.5 * qd
@@ -52,7 +57,7 @@ def make_step(sim, mode):
         else:
             raise ValueError(mode)
         t1 = clock()
-        sim.step()
+        sim.step(wait=mode != "pipelined")
         t2 = clock()
         del keep
         return t1 - t0, t2 - t1
@@ -63,11 +68,15 @@ def make_step(sim, mode):
 def timed(sim, one, steps):
     """Mean (coupling, step) seconds per step over `steps` steps from the reset state."""
     sim.set_state(np.zeros((sim.worlds, sim.coords_per_world), np.float32))
+    sim.joint_torque.numpy()[:] = 0.1
     coupling = stepping = 0.0
     for _ in range(steps):
         c, s = one()
         coupling += c
         stepping += s
+    start = time.perf_counter()
+    sim.synchronize()
+    stepping += time.perf_counter() - start
     if not np.all(np.isfinite(sim.joint_q.numpy())):
         raise RuntimeError("non-finite state")
     return coupling / steps, stepping / steps
@@ -80,7 +89,7 @@ def main():
     parser.add_argument("--substeps", type=int, default=4)
     parser.add_argument("--steps", type=int, default=100, help="timed steps per round")
     parser.add_argument("--rounds", type=int, default=7, help="interleaved rounds; the median is reported")
-    parser.add_argument("--modes", nargs="+", default=["numpy", "mlx", "mlx-copy"])
+    parser.add_argument("--modes", nargs="+", default=["numpy", "mlx", "mlx-copy", "open-loop", "pipelined"])
     args = parser.parse_args()
 
     import mlx.core as mx

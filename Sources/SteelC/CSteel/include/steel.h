@@ -31,7 +31,11 @@
  *   the GPU. The caller may write them at any time while no call is executing;
  *   the sim never writes them, except when copying a bound device input into
  *   them (steel_sim_bind_device_input). Resets and state writes leave them alone.
- * - No GPU work is in flight when a steel_* call returns.
+ * - No GPU work is in flight when a steel_* call returns, except after
+ *   steel_sim_step_async: then the GPU owns every buffer of the sim until
+ *   steel_sim_synchronize, which every other steel_sim_* call except
+ *   steel_sim_get_buffer, steel_sim_get_info and steel_sim_bind_device_input
+ *   performs first.
  *
  * Version 2 (from 1): steel_sim_desc gained contact_response, options_preset
  * and failure_policy; steel_link_desc gained a collision shape, friction and
@@ -269,6 +273,20 @@ steel_status steel_sim_bind_device_input(steel_sim *sim, steel_buffer_id id, voi
    failures follow the failure policy; outputs show the state the step
    produced, failed worlds included. */
 steel_status steel_sim_step(steel_sim *sim, uint32_t substeps);
+
+/* steel_sim_step without waiting: the step is committed to the GPU and the
+   call returns at once (pipelined submission; at most two steps are queued,
+   a third waits for the oldest). Until steel_sim_synchronize the caller must
+   not read outputs or write inputs: queued steps read the inputs when they
+   execute. Per-step inputs therefore go through steel_sim_bind_device_input,
+   whose copy is part of the step. Time and substep count advance at once;
+   world failures are reported by the synchronization. */
+steel_status steel_sim_step_async(steel_sim *sim, uint32_t substeps);
+
+/* Wait for queued steps and report their outcome as steel_sim_step would
+   (CAPACITY / NON_FINITE under the strict policy). Returns at once with
+   STEEL_OK when nothing is queued. */
+steel_status steel_sim_synchronize(steel_sim *sim);
 
 /* Restore the masked worlds (mask; NULL = every world) to their reset state
    now, without advancing physics: joint_q and joint_qd from their reset

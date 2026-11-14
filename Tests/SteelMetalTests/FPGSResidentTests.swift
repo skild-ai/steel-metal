@@ -224,3 +224,33 @@ final class FPGSResidentTests: XCTestCase {
         XCTAssertEqual(world(after, 1), world(after, 2))
     }
 }
+
+extension FPGSResidentTests {
+    func testPipelinedRunsMatchBlockingRunsBitwise() throws {
+        let blocking = try makeSolver(worlds: 3)
+        let pipelined = try makeSolver(worlds: 3)
+        pipelined.maxCommandsInFlight = 3
+        for _ in 0..<10 { try blocking.run(steps: 2, dt: 1.0 / 240.0) }
+        for _ in 0..<10 { try pipelined.run(steps: 2, dt: 1.0 / 240.0, waitUntilCompleted: false) }
+        XCTAssertTrue(pipelined.hasPendingWork)
+        try pipelined.synchronize()
+        XCTAssertFalse(pipelined.hasPendingWork)
+        let a = blocking.state, b = pipelined.state
+        XCTAssertEqual(rows(a.coordinates, a.coordinatesPerWorld, 3), rows(b.coordinates, b.coordinatesPerWorld, 3))
+        XCTAssertEqual(rows(a.velocities, a.dofsPerWorld, 3), rows(b.velocities, b.dofsPerWorld, 3))
+    }
+
+    func testPipelinedFailureIsReportedAtSynchronization() throws {
+        let sim = try makeSolver(worlds: 2)
+        nanControl(sim, world: 0)
+        try sim.run(steps: 1, dt: 1.0 / 240.0, waitUntilCompleted: false)
+        try sim.run(steps: 1, dt: 1.0 / 240.0, waitUntilCompleted: false)
+        XCTAssertThrowsError(try sim.synchronize()) {
+            guard case FPGSMetalRunError.nonFiniteState(let worlds) = $0 else { return XCTFail("\($0)") }
+            XCTAssertEqual(worlds, [0])
+        }
+        clearControls(sim)
+        try sim.reset(worlds: [0])
+        try sim.run(steps: 1, dt: 1.0 / 240.0)
+    }
+}

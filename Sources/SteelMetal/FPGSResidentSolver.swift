@@ -79,6 +79,17 @@ public final class FPGSResidentSolver {
     private var failed: [Bool]
     /// Failures of the last run, in world order (with `autoReset`, the worlds that were reset).
     public private(set) var lastRunFailures: [FPGSResidentWorldFailure] = []
+    /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
+    /// waited for, oldest first.
+    private var inFlight: [MTLCommandBuffer] = []
+    /// Non-blocking runs whose diagnostics have not been read: they share one
+    /// diagnostics buffer, cleared by the first of them.
+    private var unsyncedRuns = false
+    /// Most non-blocking runs queued on the GPU at once; a further submission
+    /// first waits for the oldest. At least 1.
+    public var maxCommandsInFlight = 2
+    /// True while non-blocking runs are submitted but not synchronized.
+    public var hasPendingWork: Bool { unsyncedRuns }
     /// Sample GPU stage intervals of the first substep of the next run.
     public var profileNextStep = false
     /// Milliseconds per labeled stage of that substep; "other" is the
@@ -215,9 +226,45 @@ public final class FPGSResidentSolver {
 
     // MARK: - Commands
 
-    private func checkUsable(_ what: String) throws {
+    /// Refuse reentrant calls and a failed domain; by default also wait for
+    /// pending non-blocking runs, so every other call sees completed state.
+    private func checkUsable(_ what: String, synchronizing: Bool = true) throws {
         guard !running else { throw FPGSResidentError.reentrant(what) }
         if let failure { throw failure }
+        if synchronizing { try synchronize() }
+    }
+
+    /// Wait for every non-blocking run, then report their outcome as a
+    /// blocking run would: command failures, then world failures under
+    /// `failurePolicy` (strict throws here). A no-op without pending runs.
+    public func synchronize() throws {
+        guard !running else { throw FPGSResidentError.reentrant("synchronize inside a run") }
+        let pending = inFlight
+        inFlight = []
+        for command in pending { command.waitUntilCompleted() }
+        if let failure { throw failure }
+        do { for command in pending { try finish(command) } } catch { failure = error; throw error }
+        guard unsyncedRuns else { return }
+        unsyncedRuns = false
+        try completeRuns()
+    }
+
+    /// Producer checks and the failure policy for the runs since the
+    /// diagnostics were last cleared.
+    private func completeRuns() throws {
+        if let preparation {
+            let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
+            guard errorBits == 0 else {
+                failure = FPGSMetalRunError.invalidContactBuffers("resident contact preparation failed (bits \(errorBits)); restore state")
+                throw failure!
+            }
+            let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
+            guard invalid == 0 else {
+                failure = FPGSMetalRunError.invalidDeviceContacts(invalid)
+                throw failure!
+            }
+        }
+        try applyFailurePolicy()
     }
 
     /// One synchronous command outside a run: reserve the producer, encode,
@@ -586,11 +633,23 @@ public final class FPGSResidentSolver {
     /// World failures follow `failurePolicy`. A command-level failure (Metal
     /// error, rejected producer contacts) makes the solver unusable until
     /// `upload`.
+    ///
+    /// With `waitUntilCompleted: false` the run is committed and the call
+    /// returns at once (pipelined submission). Until `synchronize()` (which
+    /// every other call performs first) the state buffers belong to the GPU:
+    /// the host must not read or write q, qd, poses or controls, since queued
+    /// runs read controls when they execute. Inputs that change per run must
+    /// be encoded into the run (a `beforeStep` blit from a caller buffer).
+    /// World failures are reported by the synchronization. At most
+    /// `maxCommandsInFlight` runs are queued; with an external producer each
+    /// run waits for the previous one.
     public func run(steps: Int, dt: Float, resetMask: MTLBuffer? = nil, afterStepInterval: Int = 1,
+        waitUntilCompleted: Bool = true,
         beforeStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterStep: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil,
         afterReset: ((MTLCommandBuffer, FPGSResidentState, Int) throws -> Void)? = nil) throws {
-        try checkUsable("recursive resident run")
+        let blocking = waitUntilCompleted || profileNextStep
+        try checkUsable("recursive resident run", synchronizing: blocking)
         try fpgsValidateTimeStep(dt)
         guard afterStepInterval > 0 else { throw FPGSMetalRunError.invalidContactBuffers("observation interval must be positive") }
         guard afterReset == nil || (resetMask != nil && afterStep != nil) else {
@@ -602,6 +661,15 @@ public final class FPGSResidentSolver {
         if let mask = resetMask {
             guard mask.device.registryID == device.registryID, mask.length >= model.worldCount*4 else {
                 throw FPGSMetalRunError.invalidContactBuffers("reset mask device or capacity mismatch")
+            }
+        }
+        if !blocking {
+            // Bounded depth; a producer accepts one unfinished command only.
+            let depth = producer == nil ? max(maxCommandsInFlight, 1) : 1
+            while inFlight.count >= depth {
+                let oldest = inFlight.removeFirst()
+                oldest.waitUntilCompleted()
+                do { try finish(oldest) } catch { failure = error; throw error }
             }
         }
         running = true
@@ -627,7 +695,10 @@ public final class FPGSResidentSolver {
             guard let clear = command.makeBlitCommandEncoder() else { throw FPGSMetalRunError.commandEncoderUnavailable }
             var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
             if let preparation { diagnostics.append(preparation.errors) }
-            for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+            // Pipelined runs accumulate into the diagnostics the first of them cleared.
+            if !unsyncedRuns {
+                for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+            }
             clear.endEncoding()
             var published = false
             for step in 0..<steps {
@@ -701,6 +772,11 @@ public final class FPGSResidentSolver {
             throw error // unsubmitted command is discarded; state/history unchanged
         }
         command.commit()
+        if !blocking {
+            inFlight.append(command)
+            unsyncedRuns = true
+            return
+        }
         command.waitUntilCompleted()
         sampler?.end(&calibration)
         do {
@@ -714,20 +790,12 @@ public final class FPGSResidentSolver {
                 stages["other"] = max(lastGPUTime - sum, 0) * 1000
                 lastStageTimings = stages
             }
-            if let preparation {
-                let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
-                guard errorBits == 0 else {
-                    throw FPGSMetalRunError.invalidContactBuffers("resident contact preparation failed (bits \(errorBits)); restore state")
-                }
-                let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
-                guard invalid == 0 else { throw FPGSMetalRunError.invalidDeviceContacts(invalid) }
-            }
         } catch {
             failure = error
             throw error
         }
         running = false  // the autoReset policy issues its own command
-        try applyFailurePolicy()
+        try completeRuns()
     }
 
     /// Read the per-world diagnostics of the completed run and apply the policy.
@@ -770,6 +838,10 @@ public final class FPGSResidentSolver {
     /// identity table into the resident domain.
     public func upload(_ state: FPGSState) throws {
         guard !running else { throw FPGSResidentError.reentrant("host upload during resident run") }
+        // Recovery: wait for queued runs and drop their outcome.
+        for command in inFlight { command.waitUntilCompleted() }
+        inFlight = []
+        unsyncedRuns = false
         try solver.uploadChecked(state, resetSolverHistory: true)
         preparation?.resetHistory()
         for (source, target) in [(solver.bQ, resetQ), (solver.bQd, resetQd)] {

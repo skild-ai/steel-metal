@@ -236,7 +236,7 @@ public func steelSimGetWorldStatus(_ sim: OpaquePointer?, _ out: UnsafeMutablePo
         guard count == UInt64(simulation.worlds) else {
             throw SteelCError.invalid("status has \(count) entries, expected \(simulation.worlds)")
         }
-        for (index, value) in simulation.worldStatus().enumerated() { out[index] = value }
+        for (index, value) in try simulation.worldStatus().enumerated() { out[index] = value }
     }
 }
 
@@ -259,4 +259,14 @@ public func steelShaderDirectoryC(_ out: UnsafeMutablePointer<UnsafePointer<CCha
         guard let out else { throw SteelCError.invalid("out is null") }
         out.pointee = try steelShaderDirectory()
     }
+}
+
+@_cdecl("steel_sim_step_async")
+public func steelSimStepAsync(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_status {
+    steelCall { try unbox(sim, SteelSimulation.self).step(Int(substeps), wait: false) }
+}
+
+@_cdecl("steel_sim_synchronize")
+public func steelSimSynchronize(_ sim: OpaquePointer?) -> steel_status {
+    steelCall { try unbox(sim, SteelSimulation.self).resident.synchronize() }
 }

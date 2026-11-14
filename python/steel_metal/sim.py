@@ -172,6 +172,7 @@ class Sim:
         finally:
             native.lib.steel_model_destroy(model_handle)
         self._handle = handle
+        self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
         self.substeps = int(substeps)
         self.solve_mode, self.contact_response, self.preset, self.on_failure = (
@@ -342,6 +343,8 @@ class Sim:
                                                                    offset, buffer.nbytes))
                 keep.append(value)
             else:
+                # Queued steps read the input buffers when they execute.
+                self.synchronize()
                 # A host write replaces any MLX array bound earlier for this input.
                 native.check(native.lib.steel_sim_bind_device_input(self._handle, native.BUFFER[name], None, 0, 0))
                 array = np.asarray(value, dtype=np.float32)
@@ -351,18 +354,39 @@ class Sim:
                     raise InvalidArgumentError(f"{name}: {error}") from None
         return keep
 
-    def step(self, substeps: Optional[int] = None, **inputs) -> None:
+    def step(self, substeps: Optional[int] = None, *, wait: bool = True, **inputs) -> None:
         """Advance every world by `substeps` (default: the Sim's) solver
         substeps of dt with controls held constant, in one GPU submission.
         Keyword inputs are applied first (see ``set_inputs``). Blocks until
         the GPU is done; then joint_q, joint_qd and the body poses hold the new
-        state. A world failure is handled as ``on_failure`` says."""
+        state. A world failure is handled as ``on_failure`` says.
+
+        ``wait=False`` submits the step and returns at once (pipelined
+        submission, at most two steps queued). Until ``synchronize()`` the GPU
+        owns the sim's memory: do not read outputs (numpy or MLX views) or
+        write inputs in place. Pass per-step inputs as MLX arrays, which are
+        copied inside the step; a numpy input synchronizes first. Every other
+        Sim call synchronizes first, and failures surface there."""
         keep = self.set_inputs(**inputs)
         n = self.substeps if substeps is None else int(substeps)
         if n < 1:
             raise InvalidArgumentError("substeps must be at least 1")
-        native.check(native.lib.steel_sim_step(self._handle, n))
+        if wait:
+            native.check(native.lib.steel_sim_step(self._handle, n))
+            self._pending.clear()
+        else:
+            native.check(native.lib.steel_sim_step_async(self._handle, n))
+            self._pending.extend(keep)
         del keep
+
+    def synchronize(self) -> None:
+        """Wait for steps submitted with ``wait=False`` and raise their
+        failures as ``step`` would. Returns at once when nothing is queued."""
+        self._check_open()
+        try:
+            native.check(native.lib.steel_sim_synchronize(self._handle))
+        finally:
+            self._pending.clear()
 
     # -- reset and state --------------------------------------------------
     def reset(self, mask=None) -> None:

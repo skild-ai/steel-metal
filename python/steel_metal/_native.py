@@ -170,6 +170,8 @@ def _load() -> ctypes.CDLL:
         "steel_sim_restore": ([vp, vp, P(ctypes.c_uint32), ctypes.c_uint64], st),
         "steel_snapshot_world_count": ([vp], ctypes.c_uint64),
         "steel_snapshot_destroy": ([vp], None),
+        "steel_sim_step_async": ([vp, ctypes.c_uint32], st),
+        "steel_sim_synchronize": ([vp], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
     }
     for name, (argtypes, restype) in sigs.items():
