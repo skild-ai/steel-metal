@@ -15,6 +15,20 @@ public protocol Player: AnyObject {
     func stepOnce()
     func reset()
     var status: PlayerStatus { get }
+
+    /// Mouse spring: grabs the body under a display-frame ray; false when there is none to grab.
+    func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool
+    /// Moves the grabbed point's target to where the ray meets the grab plane.
+    func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>)
+    /// Lets go.
+    func release()
+}
+
+extension Player {
+    /// Players without a mouse spring grab nothing.
+    public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool { false }
+    public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {}
+    public func release() {}
 }
 
 /// What the heads-up display shows.

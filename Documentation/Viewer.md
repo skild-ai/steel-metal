@@ -35,7 +35,8 @@ Scene folders keep their own timing, solver settings and world count (`SceneComp
 replicate a scene, so `--worlds` is a demo option). They are compiled leniently: what FPGS cannot
 represent exactly is approximated and printed as a note (Documentation/SceneToModel.md).
 
-Window: left drag orbits, right or shift drag pans, scroll or pinch zooms. Space plays and
+Window: left drag on a body pulls it with the mouse spring (below), left drag elsewhere orbits,
+right or shift drag pans, scroll or pinch zooms. Space plays and
 pauses, the right arrow steps one frame, R resets the simulation, C resets the camera, and a
 segmented control sets the speed (0.1x to 4x real time). The HUD shows the scene, backend and
 worlds, simulated time and frame, wall-clock ms per solver step, GPU ms per step on Metal, and the
@@ -89,6 +90,26 @@ path is not possible for demos and scene folders today (see the requests below).
 The Python hook is zero-copy: the C ABI now publishes body poses into shared `float4` buffers on
 the GPU (`STEEL_BUFFER_BODY_POSITION` / `BODY_ROTATION`), and the viewer binds them
 (`bindPoseBuffers`) and only marks them changed after each step.
+
+## Mouse spring
+
+Dragging a body pulls the grabbed point towards the pointer, which moves in the plane through the
+grab point facing the camera. Picking casts the pointer's ray against the body-attached shapes of
+every world (boxes and spheres exactly, capsules as swept spheres, tori and meshes by their
+bounding spheres). The spring is `FPGSCPUSolver.applyPointSpring`: a damped point spring at the
+grab point mapped to joint-space forces (J^T f), re-evaluated before every solver substep while a
+body is held, from the host state. Its gains are avbd-metal's explicit-spring stability bounds for
+the grabbed body's mass m and the substep dt: k = min(50 max(1, m), 0.2 m / dt^2),
+c = min(8 max(1, m), 0.5 m / dt). The forces are added to `appliedTau` on top of the
+controller's and removed again before the next substep.
+
+It works on every backend: on Metal the session downloads the state each substep while dragging,
+computes the forces on the CPU and uploads them with `uploadControls`, which is what avbd-metal's
+app did. That costs one command buffer per substep while a body is held. steel-webgpu instead
+applies the pull as an impulse sized by the grab point's effective mass inside the solve; a GPU
+version needs the solver change listed below. Which bodies may be dragged follows the scene
+format's `mouse_drag` (`false`: none; absent or `true`: free bodies and articulations without
+drives; `"all"`: everything); demos allow every dynamic body. The Python hook has no mouse spring.
 
 ## The Python hook
 
@@ -144,7 +165,8 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 
 `swift test --package-path Viewer` (headless; needs a Metal device): sessions step, reset, run
 controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
-shapes, anchors and grid; headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
+shapes, anchors and grid; picking and the mouse spring (holds against gravity and lets go on
+every backend; drag policies); headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
 folder are not blank and change between frame 0 and a later frame; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
 camera gestures and the external player. The window itself is not unit tested. Python:
@@ -163,8 +185,12 @@ For the solver (`SteelMetal`):
    observation-only command throws the old error. The C layer works around it (reset-state poses
    come from CPU forward kinematics). Clearing the diagnostics at the start of `readDeviceState`
    would fix it.
-3. A GPU path for the mouse spring (see below) and the planner capabilities in
-   Documentation/Control.md.
+3. A GPU mouse spring: an optional per-world point-spring record (body, local anchor, target,
+   stiffness, damping, or steel-webgpu's effective-mass impulse) that `FPGSMetalSolver.run` applies
+   at every substep inside its command buffer. The viewer's CPU path then would not need a
+   command buffer per substep while dragging.
+4. The planner capabilities in Documentation/Control.md (per-world state writes, copying a world
+   with its solver history, snapshot and restore).
 
 For the renderer (`MetalSimRenderer`): world-fixed meshes (`Mesh.body == nil`), so the viewer
 would not need an anchor body; and a public `rendererWillDrawFrame`-style hook that does not

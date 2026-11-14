@@ -24,8 +24,13 @@ public final class SimulationSession {
     /// The error that stopped the session; `reset()` clears it.
     public private(set) var failure: ViewerError?
 
+    /// The mouse spring, while a body is grabbed; it acts from the next substep on.
+    public private(set) var spring: MouseSpring?
+
     private var solver: DemoSolver
     private var controlStep = 0
+    /// The joint-space forces the spring added at the last substep, removed before the next.
+    private var springForces: [Float] = []
     /// Forward kinematics only (no contact storage), for body poses.
     private let kinematics: FPGSCPUSolver
 
@@ -59,9 +64,29 @@ public final class SimulationSession {
         for _ in 0..<frames { try stepFrame() }
     }
 
+    /// Grabs solver body `body` (global index) at `localAnchor`, pulling towards `target`.
+    /// Throws when the content's drag policy does not allow that body.
+    public func grab(_ spring: MouseSpring) throws {
+        guard content.model.isDraggable(spring.body, policy: content.draggable) else {
+            throw ViewerError.invalidArgument("body \(spring.body) cannot be dragged (\(content.draggable))")
+        }
+        self.spring = spring
+    }
+
+    /// Moves the grabbed point's target.
+    public func drag(to target: F3) { spring?.target = target }
+
+    /// Lets go; the spring's force is removed at the next substep.
+    public func release() { spring = nil }
+
+    /// Whether the drag policy lets the mouse spring pull solver body `body` (global index).
+    public func canGrab(body: Int) -> Bool { content.model.isDraggable(body, policy: content.draggable) }
+
     /// Back to the initial state with cleared solver history; the controller is prepared again.
     public func reset() throws {
         state = content.initialState
+        spring = nil
+        springForces = []
         do {
             try content.controller?.prepare(for: layout)
             try solver.upload(state)
@@ -86,25 +111,49 @@ public final class SimulationSession {
         var gpuSeconds: Double?
         var done = 0
         while done < content.substeps {
-            let count = content.controlSubsteps
-            if let controller = content.controller {
+            // The spring is re-evaluated every substep; the controller keeps its own period.
+            let count = spring != nil ? 1 : content.controlSubsteps - done % content.controlSubsteps
+            var controlsChanged = removeSpringForces()
+            if let controller = content.controller, done % content.controlSubsteps == 0 {
                 controller.control(ControlTime(time: state.time, step: controlStep,
-                                               period: Double(count) * Double(content.solverDt)),
+                                               period: Double(content.controlSubsteps) * Double(content.solverDt)),
                                    state: &state, layout: layout)
-                solver.uploadControls(state)
                 controlStep += 1
+                controlsChanged = true
             }
+            controlsChanged = applySpringForces() || controlsChanged
+            if controlsChanged { solver.uploadControls(state) }
             try advance(substeps: count)
             if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
             done += count
-            // The controller reads the state its next step starts from.
-            if content.controller != nil || done == content.substeps { solver.download(into: &state) }
+            // The controller and the spring read the state their next step starts from.
+            let needsState = spring != nil || (content.controller != nil && done % content.controlSubsteps == 0)
+            if needsState || done == content.substeps { solver.download(into: &state) }
         }
         frame += 1
         let wall = clock.now - start
         statistics.record(wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
                           solverSteps: content.substeps, simulatedSeconds: Double(content.frameDt),
                           gpuSeconds: gpuSeconds)
+    }
+
+    /// Takes the spring's last forces out of the applied forces; true when there were any.
+    private func removeSpringForces() -> Bool {
+        guard !springForces.isEmpty else { return false }
+        for (dof, force) in springForces.enumerated() { state.appliedTau[dof] -= force }
+        springForces = []
+        return true
+    }
+
+    /// Adds the spring's forces for the current state; true when a body is grabbed.
+    private func applySpringForces() -> Bool {
+        guard let spring else { return false }
+        let before = state.appliedTau
+        let gains = MouseSpring.gains(mass: content.model.bodyMass[spring.body], dt: content.solverDt)
+        kinematics.applyPointSpring(body: spring.body, localAnchor: spring.localAnchor, worldTarget: spring.target,
+                                    stiffness: gains.stiffness, damping: gains.damping, state: &state)
+        springForces = zip(state.appliedTau, before).map { $0 - $1 }
+        return true
     }
 
     private func advance(substeps: Int) throws {

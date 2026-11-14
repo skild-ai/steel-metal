@@ -22,12 +22,14 @@ public struct SimulationContent {
     public var controlSubsteps: Int
     public var controller: Controller?
     public var visuals: VisualScene
+    /// Which bodies the mouse spring may pull.
+    public var draggable: DragPolicy
     /// What was approximated or left out when the scene was loaded, for the user to see.
     public var notes: [String]
 
     public init(name: String, model: FPGSModel, initialState: FPGSState, options: FPGSOptions,
                 capacity: FPGSCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
-                controller: Controller?, visuals: VisualScene, notes: [String]) {
+                controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String]) {
         self.name = name
         self.model = model
         self.initialState = initialState
@@ -38,6 +40,7 @@ public struct SimulationContent {
         self.controlSubsteps = controlSubsteps
         self.controller = controller
         self.visuals = visuals
+        self.draggable = draggable
         self.notes = notes
     }
 

@@ -1,3 +1,5 @@
+import simd
+import SteelCore
 import SteelViewerRender
 
 /// Plays a `SimulationSession` in real time (times `speed`): each drawn frame steps as many
@@ -51,7 +53,42 @@ public final class SessionPlayer: Player {
 
     public func stepOnce() { requestedSteps += 1 }
 
+    /// The plane the grabbed point moves in: through the grab point, facing the camera.
+    private var grabPlane: (point: SIMD3<Float>, normal: SIMD3<Float>, offset: SIMD3<Float>)?
+
+    public func grab(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) -> Bool {
+        let poses = session.bodyPoses()
+        let offsets = renderScene.worlds > 1 ? renderScene.scene.worldOffsets : [.zero]
+        guard let hit = renderScene.visuals.pick(origin: rayOrigin, direction: rayDirection, poses: poses, offsets: offsets)
+        else { return false }
+        let body = hit.world * session.bodiesPerWorld + hit.body
+        guard session.canGrab(body: body) else { return false }
+        do {
+            try session.grab(MouseSpring(body: body, localAnchor: poses[body].inverse.point(hit.point), target: hit.point))
+        } catch {
+            return false
+        }
+        grabPlane = (hit.point, -simd_normalize(rayDirection), offsets[hit.world])
+        return true
+    }
+
+    public func drag(rayOrigin: SIMD3<Float>, rayDirection: SIMD3<Float>) {
+        guard let plane = grabPlane else { return }
+        let origin = rayOrigin - plane.offset
+        let denominator = simd_dot(rayDirection, plane.normal)
+        guard abs(denominator) > 1e-6 else { return }
+        let t = simd_dot(plane.point - origin, plane.normal) / denominator
+        guard t > 0 else { return }
+        session.drag(to: origin + t * rayDirection)
+    }
+
+    public func release() {
+        session.release()
+        grabPlane = nil
+    }
+
     public func reset() {
+        grabPlane = nil
         do {
             try session.reset()
             try renderScene.update(poses: session.bodyPoses())

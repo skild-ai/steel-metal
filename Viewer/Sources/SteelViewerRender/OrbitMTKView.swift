@@ -1,11 +1,13 @@
 import AppKit
 import MetalKit
 
-/// The Metal view of the window: the renderer draws into it, and pointer input moves the camera.
-/// Left drag orbits, right drag (or shift/option + left drag) pans, scrolling and pinching zoom.
+/// The Metal view of the window: the renderer draws into it, and pointer input moves the camera or
+/// drags bodies. Left drag on a body pulls it with the mouse spring (when the player has one), left
+/// drag elsewhere orbits, right drag (or shift/option + left drag) pans, scrolling and pinching zoom.
 @MainActor
 final class OrbitMTKView: MTKView {
     private let stage: ViewerStage
+    private var dragging = false
 
     init(stage: ViewerStage) {
         self.stage = stage
@@ -18,7 +20,31 @@ final class OrbitMTKView: MTKView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func mouseDown(with event: NSEvent) {
+        let panning = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)
+        guard !panning else { return }
+        let ray = self.ray(event)
+        dragging = stage.player.grab(rayOrigin: ray.origin, rayDirection: ray.dir)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragging { stage.player.release() }
+        dragging = false
+    }
+
+    /// The world ray under the pointer.
+    private func ray(_ event: NSEvent) -> (origin: SIMD3<Float>, dir: SIMD3<Float>) {
+        let point = convert(event.locationInWindow, from: nil)
+        let topLeft = CGPoint(x: point.x, y: bounds.height - point.y)
+        return stage.renderer.ray(at: topLeft, in: bounds.size)
+    }
+
     override func mouseDragged(with event: NSEvent) {
+        if dragging {
+            let ray = self.ray(event)
+            stage.player.drag(rayOrigin: ray.origin, rayDirection: ray.dir)
+            return
+        }
         let dx = Float(event.deltaX), dy = Float(event.deltaY)
         if event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option) {
             moveCamera { $0.pan(dx: dx, dy: dy) }

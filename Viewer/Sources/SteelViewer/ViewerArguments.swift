@@ -59,8 +59,9 @@ public struct ViewerArguments {
                               every frame (frame_0000.png is the initial state)
           --size <w>x<h>      image size (default 1280x720)
 
-        In the window: drag to orbit, right-drag or shift-drag to pan, scroll or pinch
-        to zoom; space plays and pauses, right arrow steps, R resets, C resets the camera.
+        In the window: drag a body to pull it, drag elsewhere to orbit, right-drag or
+        shift-drag to pan, scroll or pinch to zoom; space plays and pauses, right arrow
+        steps, R resets, C resets the camera.
         """
     }
 

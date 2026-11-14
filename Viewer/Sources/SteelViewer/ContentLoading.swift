@@ -54,11 +54,21 @@ extension SimulationContent {
                 initialState: compiled.initialState, options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
                 controlSubsteps: controller == nil ? compiled.substeps : 1, controller: controller,
-                visuals: try VisualScene(scene: scene, compiled: compiled), notes: notes)
+                visuals: try VisualScene(scene: scene, compiled: compiled),
+                draggable: dragPolicy(scene.rendering.document.mouseDrag), notes: notes)
         } catch let error as ViewerError {
             throw error
         } catch {
             throw ViewerError.load("\(url.path): \(error)")
+        }
+    }
+
+    /// `mouse_drag`: absent means free bodies and undriven articulations, as in sim.js.
+    static func dragPolicy(_ mouseDrag: SceneMouseDrag?) -> DragPolicy {
+        switch mouseDrag ?? .undriven {
+        case .none: return .none
+        case .undriven: return .undriven
+        case .all: return .all
         }
     }
 }
