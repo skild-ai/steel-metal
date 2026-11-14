@@ -2,7 +2,8 @@ import Foundation
 import MetalSimRenderer
 
 /// Renders a player's simulation offscreen, one simulation frame per image: for CI, tests and
-/// screenshots. The same renderer and stage as the window, without a window.
+/// screenshots. The same renderer and stage as the window, without a window, drawn with the
+/// renderer's reference quality (`RenderQuality.reference`) unless `STEEL_VIEWER_RENDER` says otherwise.
 @MainActor
 public final class HeadlessCapture {
     public let stage: ViewerStage
@@ -12,6 +13,7 @@ public final class HeadlessCapture {
         precondition(width > 0 && height > 0)
         self.stage = stage
         stage.player.isPlaying = false
+        stage.quality = RenderQuality.fromEnvironment(base: .reference)
         headless = GPUSimHeadlessRenderer(renderer: stage.renderer, width: width, height: height)
     }
 

@@ -23,10 +23,20 @@ public struct RenderQuality: Equatable, Sendable {
 
     public init() {}
 
+    /// The renderer's own defaults (GTAO and contact shadows on): what headless capture draws, so
+    /// its images stay as they were before the window's Fast defaults.
+    public static var reference: RenderQuality {
+        var quality = RenderQuality()
+        quality.ambientOcclusion = true
+        quality.contactShadows = true
+        return quality
+    }
+
     /// The quality given by `STEEL_VIEWER_RENDER` (`ao=1,contact=1,aa=0,scale=1,ground=0`), on top of
     /// the defaults; for measurements.
-    public static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> RenderQuality {
-        var quality = RenderQuality()
+    public static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment,
+                                       base: RenderQuality = RenderQuality()) -> RenderQuality {
+        var quality = base
         guard let value = environment["STEEL_VIEWER_RENDER"] else { return quality }
         for item in value.split(separator: ",") {
             let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
