@@ -35,6 +35,10 @@ extension CompileBuilder {
     /// Features only the built-in narrow phase lacks: under `.automatic` any of them switches the
     /// scene to the producer.
     static let builtInOnlyFeatures: Set<SceneFeature> = [.shapeType, .multipleShapes, .shapeOffset, .plane, .collisionFilter]
+    /// Most shaped bodies the built-in all-pairs narrow phase takes under `.automatic`
+    /// (dominoes, 480 boxes: 115k pairs and 6.9M rows per world built in, against a few
+    /// thousand candidate pairs from the producer's broad phase; Documentation/Performance.md).
+    static let builtInMaxShapedBodies = 64
 
     /// Resolves `options.contacts`: `.automatic` dry-runs the built-in shape plan and picks the
     /// producer when that plan would approximate or reject the scene's geometry.
@@ -47,6 +51,10 @@ extension CompileBuilder {
             let plan = try planShapes(frames: frames)
             try checkBuiltInGround(plan)
             let found = deferred ?? []
+            // The built-in narrow phase has no broad phase: it visits every body pair and sizes
+            // rows for all of them (O(bodies^2)); larger scenes take the producer's broad phase.
+            let shapedBodies = plan.active.filter { d.shapes[$0].body != nil }.count
+            if shapedBodies > Self.builtInMaxShapedBodies { return .producer }
             return found.contains { Self.builtInOnlyFeatures.contains($0.feature) } ? .producer : .builtIn
         }
     }

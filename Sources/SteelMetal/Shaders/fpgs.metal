@@ -6604,7 +6604,8 @@ kernel void fpgs_warm_seed(
 // row order, which keeps the float sums those of a serial walk. One thread
 // owns one coordinate of the world at a time and keeps it in a register;
 // each SIMD group reads 32 rows' metadata at once and broadcasts it, so the
-// walk costs no device read-modify-write chain per row.
+// walk costs no device read-modify-write chain per row. The explicit fma is
+// the contraction the serial walk compiled to: results are bitwise equal.
 kernel void fpgs_warm_apply_generalized_prefix(
     constant Params& P              [[buffer(0)]],
     const device int* rowBlockMeta  [[buffer(1)]],
@@ -6644,9 +6645,9 @@ kernel void fpgs_warm_apply_generalized_prefix(
                 if (lambda == 0 || !owns) continue;
                 const device float* Y = rowY + (w * MAX_ROWS + uint(base + j)) * ROW_STRIDE;
                 const int d0 = coordinate - meta.x;
-                if (d0 >= 0 && d0 < meta.y) v += Y[d0] * lambda;
+                if (d0 >= 0 && d0 < meta.y) v = fma(Y[d0], lambda, v);
                 const int d1 = coordinate - meta.z;
-                if (d1 >= 0 && d1 < meta.w) v += Y[BLOCK_DOFS + d1] * lambda;
+                if (d1 >= 0 && d1 < meta.w) v = fma(Y[BLOCK_DOFS + d1], lambda, v);
             }
         }
         if (owns) velocity[coordinate] = v;

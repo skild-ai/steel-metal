@@ -54,6 +54,10 @@ inline bool fpgs_prop_first_tangent(int i, int m, uint w,
         && (t == ROW_FRICTION ? i == rowParent[gi] + 1 : rowType[gi - 1] != ROW_ROLLING);
 }
 
+// Per-world stride of the rows-by-articulation table: nD + 1 starts (a world
+// has at most nD articulations with coordinates), then two entries per row.
+inline int fpgs_prop_rows_by_art_stride(int nD) { return nD + 1 + 2 * MAX_ROWS; }
+
 // One thread per world: classify rows, count the contact-bearing bodies that
 // share each joint, factor the touched trees and form the split responses.
 kernel void fpgs_prop_prepare(
@@ -87,6 +91,7 @@ kernel void fpgs_prop_prepare(
     device float* tree                 [[buffer(27)]],
     const device int* artDofStart      [[buffer(28)]],
     const device int* artDofCount      [[buffer(29)]],
+    device int* rowsByArticulation     [[buffer(30)]],
     uint w [[thread_position_in_grid]])
 {
     if (w >= P.worldCount) return;
@@ -244,6 +249,35 @@ kernel void fpgs_prop_prepare(
     levels[levelCount + 1] = unitCount;
     worldMeta[w] = int4(bodies, unitCount, levelCount, 0);
 
+    // The rows touching each articulation's block, in row order (slot 0
+    // before slot 1): the ordered applies walk only these instead of every
+    // row of the world for every coordinate.
+    {
+        const int nD = int(P.dofCount / P.worldCount), dofBase = int(w) * nD;
+        device int* starts = rowsByArticulation + w * fpgs_prop_rows_by_art_stride(nD);
+        device int* entries = starts + nD + 1;
+        const int firstArt = jointArticulation[dofJoint[dofBase]];
+        for (int k = 0; k <= nD; k++) starts[k] = 0;
+        for (int i = 0; i < m; i++) {
+            uint gi = w * MAX_ROWS + i;
+            for (int slot = 0; slot < 2; slot++) {
+                if (rowBlockMeta[gi * 8 + slot * 2 + 1] <= 0) continue;
+                starts[jointArticulation[dofJoint[rowBlockMeta[gi * 8 + slot * 2]]] - firstArt + 1] += 1;
+            }
+        }
+        for (int k = 0; k < nD; k++) starts[k + 1] += starts[k];
+        for (int i = 0; i < m; i++) {
+            uint gi = w * MAX_ROWS + i;
+            for (int slot = 0; slot < 2; slot++) {
+                if (rowBlockMeta[gi * 8 + slot * 2 + 1] <= 0) continue;
+                int art = jointArticulation[dofJoint[rowBlockMeta[gi * 8 + slot * 2]]] - firstArt;
+                entries[starts[art]++] = (i << 1) | slot;
+            }
+        }
+        for (int k = nD; k > 0; k--) starts[k] = starts[k - 1];
+        starts[0] = 0;
+    }
+
     // Leave the shared scratch clean for the next world/step.
     for (int b = 0; b < bodies; b++) {
         int body = list[b].x;
@@ -256,22 +290,29 @@ kernel void fpgs_prop_prepare(
 
 // Apply `scale(i) * Y_i` of the selected rows to the world velocity, one
 // thread per coordinate, rows in order (the CPU oracle's summation order).
+// A coordinate visits only the rows touching its articulation
+// (rowsByArticulation, built in row order by the prepare kernel), so a world
+// of free bodies costs O(rows) instead of O(rows x coordinates).
 template<typename Select>
-inline void fpgs_prop_apply_rows(int m, uint w, int dofBase, int nD, uint tid, uint threads,
-    const device int* rowBlockMeta, const device float* rowY, device float* v, Select select)
+inline void fpgs_prop_apply_rows(uint w, int dofBase, int nD, uint tid, uint threads,
+    const device int* rowBlockMeta, const device float* rowY, device float* v,
+    const device int* rowsByArticulation, const device int* dofArticulation, Select select)
 {
+    const device int* starts = rowsByArticulation + w * fpgs_prop_rows_by_art_stride(nD);
+    const device int* entries = starts + nD + 1;
+    const int firstArt = dofArticulation[dofBase];
     for (int d = int(tid); d < nD; d += int(threads)) {
+        const int art = dofArticulation[dofBase + d] - firstArt;
         float value = v[d];
-        for (int i = 0; i < m; i++) {
+        for (int e = starts[art]; e < starts[art + 1]; e++) {
+            const int i = entries[e] >> 1, slot = entries[e] & 1;
             float scale = select(i);
             if (scale == 0) continue;
             uint gi = w * MAX_ROWS + i;
-            for (int slot = 0; slot < 2; slot++) {
-                int start = rowBlockMeta[gi * 8 + slot * 2] - dofBase;
-                int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
-                if (d >= start && d < start + width)
-                    value += rowY[gi * ROW_STRIDE + slot * BLOCK_DOFS + d - start] * scale;
-            }
+            int start = rowBlockMeta[gi * 8 + slot * 2] - dofBase;
+            int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
+            if (d >= start && d < start + width)
+                value += rowY[gi * ROW_STRIDE + slot * BLOCK_DOFS + d - start] * scale;
         }
         v[d] = value;
     }
@@ -306,6 +347,7 @@ inline void fpgs_prop_solve_world(
     const device float* rowK01Split, device float* lambdaStart,
     device float* bodyVelocity, const device int4* bodyList,
     const device int4* worldMeta, const device int* units, const device int* levelStart,
+    const device int* rowsByArticulation, const device int* dofArticulation,
     uint w, uint tid, uint threads, uint lane, uint simd)
 {
     if (w >= P.worldCount) return;
@@ -332,7 +374,8 @@ inline void fpgs_prop_solve_world(
     if (P.velocityPass == 0 && P.positionPhase == 0) {
         // Realize seeded impulses with the exact response.
         FPGSPropWarm warm{rowLambda, base};
-        fpgs_prop_apply_rows(m, w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v, warm);
+        fpgs_prop_apply_rows(w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v,
+                             rowsByArticulation, dofArticulation, warm);
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -394,7 +437,8 @@ inline void fpgs_prop_solve_world(
         threadgroup_barrier(mem_flags::mem_device);
         // Tree propagation: the sweep's impulse change with the exact response.
         FPGSPropDelta delta{rowLambda, lambdaStart, slotBody, base};
-        fpgs_prop_apply_rows(m, w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v, delta);
+        fpgs_prop_apply_rows(w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v,
+                             rowsByArticulation, dofArticulation, delta);
         threadgroup_barrier(mem_flags::mem_device);
         if (lead) {
             for (int i = 0; i < m; i++) {
@@ -436,6 +480,8 @@ inline void fpgs_prop_solve_world(
     const device int4* worldMeta        [[buffer(24)]], \
     const device int* units             [[buffer(25)]], \
     const device int* levelStart        [[buffer(26)]], \
+    const device int* rowsByArticulation [[buffer(27)]], \
+    const device int* dofArticulation   [[buffer(28)]], \
     uint w [[threadgroup_position_in_grid]], \
     uint tid [[thread_position_in_threadgroup]], \
     uint threads [[threads_per_threadgroup]], \
@@ -446,7 +492,7 @@ inline void fpgs_prop_solve_world(
     P, rowBlockMeta, rowCount, rowJ, rowY, rowDiag, rowRhs, rowType, rowParent, rowMu, \
     rowLambda, vOut, patchSupport, rowContactFlags, rowStaticMu, patchAnchors, slotBody, \
     rowYSplit, rowDiagSplit, flagsSplit, rowK01Split, lambdaStart, bodyVelocity, bodyList, \
-    worldMeta, units, levelStart, w, tid, threads, lane, simd
+    worldMeta, units, levelStart, rowsByArticulation, dofArticulation, w, tid, threads, lane, simd
 
 // Throughput: one SIMD group per world, propagation units in row order.
 kernel void fpgs_prop_solve_serial(FPGS_PROP_SOLVE_ARGS) {

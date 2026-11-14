@@ -15,6 +15,7 @@ usage: steel-bench <demo name | Newton scene folder> [options]
   --backend <b>      metal-serial (default), metal-colored (the viewer's two Metal backends: serial or
                      the historical colored schedule, immediate response) or latency (colored with
                      propagation, Newton's colored mode)
+  --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
   --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
                      contact feed, since the resident loop does not sleep)
   --frames <n>       timed frames per repeat (default 120)
@@ -54,6 +55,7 @@ var backend = DemoBackend.metal(.serial)
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
+var contactSource = SceneContactSource.automatic
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false, latency = false
 while !arguments.isEmpty {
@@ -73,6 +75,13 @@ while !arguments.isEmpty {
         guard let b = DemoBackend(name: name), case .metal = b else { fail("--backend: metal-serial, metal-colored or latency") }
         backend = b
     case "--no-sleep": noSleep = true
+    case "--contacts":
+        switch value() {
+        case "automatic": contactSource = .automatic
+        case "producer": contactSource = .producer
+        case "builtin", "built-in": contactSource = .builtIn
+        default: fail("--contacts: automatic, producer or builtin")
+        }
     case "--frames": frames = max(1, int())
     case "--warmup": warmup = int()
     case "--repeats": repeats = max(1, int())
@@ -116,7 +125,7 @@ func load() throws -> Workload {
         let scene = try SteelScene.load(from: url)
         let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
         let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
-        let compiled = try SceneCompiler.compile(replicated, options: SceneCompileOptions(lenient: true))
+        let compiled = try SceneCompiler.compile(replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource))
         return Workload(name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
                         options: compiled.options, capacity: compiled.capacity,
                         contacts: compiled.contacts.map(DemoContacts.init(binding:)),
@@ -184,6 +193,7 @@ func makeSolver() throws -> Stepper {
     }
     if workload.contacts == nil && !latency {
         let solver = try FPGSMetalSolver(model: workload.model, options: options, capacity: capacity, solveMode: mode)
+        if everySubstep { solver.contactCadence = .everySubstep }
         try solver.uploadChecked(hostState, resetSolverHistory: true)
         return .metal(solver)
     }
@@ -351,6 +361,12 @@ if json {
     print(String(decoding: data, as: UTF8.self))
 } else {
     print("scene       \(workload.name)  backend \(backend)  worlds \(worlds)  path \(path)")
+    let cadence: String
+    if case .resident(let r) = solver { cadence = "\(r.contactCadence)" }
+    else if case .metal(let m) = solver { cadence = "\(m.contactCadence)" } else { cadence = "every substep (host feed)" }
+    print("contacts    \(workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
+          + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
+          + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
     print("schedule    \(workload.substeps) substeps of \(workload.dt) s, iterations \(workload.iterations), "
           + "cadence \(perSubstep ? "one advance per substep" : "one advance per frame"), rows/world \(capacity.maxRowsPerWorld)")
     print(String(format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
