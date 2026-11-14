@@ -17,7 +17,7 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     case multiDofLimit
     /// Mimic joints and mimic constraints.
     case mimic
-    /// Coulomb or load-dependent joint friction with `enable_joint_friction`.
+    /// Invalid joint friction, or Steel's load-dependent joint friction (not implemented).
     case jointFriction
     /// Passive spring with a nonzero rest coordinate (`spring_ref`), or on a FREE/FIXED joint.
     case passiveSpring

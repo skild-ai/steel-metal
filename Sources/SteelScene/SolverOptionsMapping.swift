@@ -92,6 +92,8 @@ public struct CompiledSolverSettings: Sendable {
     public var driveMode: String
     /// `contact_friction_scale`: factor on every shape's friction coefficient.
     public var frictionScale: Double = 1
+    /// Dry joint friction is compiled (`enable_joint_friction`).
+    public var jointFriction: Bool = false
 }
 
 extension SceneCompiler {
@@ -199,7 +201,7 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
-            "enable_joint_friction",   // reported as SceneFeature.jointFriction by the compiler
+            "enable_joint_friction",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {
@@ -223,7 +225,8 @@ extension SceneCompiler {
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,
-            driveMode: driveMode, frictionScale: frictionScale)
+            driveMode: driveMode, frictionScale: frictionScale,
+            jointFriction: bool("enable_joint_friction") ?? false)
     }
 
     /// Newton's `articulated_contact_response`. This branch's FPGS solves articulated contacts with

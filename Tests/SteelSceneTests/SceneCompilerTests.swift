@@ -399,7 +399,6 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("friction_combine", "harmonic")
         try rejects("friction_anchor_beta", -1.0)
         try rejects("contact_friction_scale", -0.5)
-        try rejects("enable_joint_friction", true, .jointFriction)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         _ = try compile("box_drop") { json in
@@ -427,6 +426,22 @@ final class SceneCompilerTests: XCTestCase {
         // box_drop's shapes have mu 0.5; the scale halves both.
         XCTAssertEqual(c.model.bodyFriction[0], 0.25, accuracy: 1e-7)
         XCTAssertEqual(c.model.groundFriction, 0.25, accuracy: 1e-7)
+        // enable_joint_friction compiles each dof's friction; free roots and load-dependent friction reject.
+        let chain = try compile("chain") { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
+        }
+        XCTAssertEqual(chain.model.jointFriction, [0.5, 0.25, 0, 1])
+        let ignored = try compile("chain") { json in Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] } }
+        XCTAssertEqual(ignored.model.jointFriction, [0, 0, 0, 0], "friction needs enable_joint_friction")
+        try assertRejects("chain", .jointFriction) { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0]; $0["friction_load_coefficient"] = [0.1, 0.0, 0.0, 0.0] }
+        }
+        try assertRejects("chain", .jointFriction) { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [-0.5, 0.25, 0.0, 1.0] }
+        }
         let restituting = try compile("box_drop") { json in
             Self.editShape(&json, 1) { $0["restitution"] = 1.5 }
         }

@@ -152,9 +152,6 @@ private struct Builder {
         var settings = try SceneCompiler.solverSettings(scene, dt: dt) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
-        if scene.solver.bool("enable_joint_friction") == true {
-            try report(.jointFriction, "solver.enable_joint_friction", "FPGS has no joint Coulomb or load-dependent friction")
-        }
 
         // Worlds.
         let worldCount = ext.worlds?.count ?? 1
@@ -647,6 +644,19 @@ private struct Builder {
         let scalar = type == .revolute || type == .prismatic
         for (k, sd) in range.enumerated() {
             let fd = ds + k
+            // Dry joint friction (Steel enable_joint_friction): rows on prismatic, revolute and ball
+            // DOFs (D6 compiles to these). Steel rejects friction on other joint types; its
+            // load-dependent term is not implemented here.
+            let friction = settings.jointFriction ? joints.friction[sd] : 0
+            if friction != 0 {
+                if !(friction.isFinite && friction > 0) || type == .free || type == .fixed {
+                    throw fail(.jointFriction, "\(loc).friction", "joint friction \(friction) on a \(type) dof; Steel accepts finite non-negative friction on prismatic, revolute, ball and D6 dofs")
+                }
+            }
+            if settings.jointFriction && joints.frictionLoadCoefficient(dof: sd) > 0 {
+                try report(.jointFriction, "\(loc).friction_load_coefficient", "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)")
+            }
+            model.jointFriction[fd] = Float(max(friction, 0))
             let ke = joints.ke[sd], kd = joints.kd[sd]
             let driven = ke > 0 || kd > 0
             let lower = joints.lower[sd], upper = joints.upper[sd]
