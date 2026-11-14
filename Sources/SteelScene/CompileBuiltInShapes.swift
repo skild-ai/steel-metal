@@ -1,0 +1,227 @@
+import simd
+import SteelCore
+import SteelMetal
+
+/// The scene's shapes on FPGS's built-in narrow phase: one analytic shape per body at the body
+/// origin, static shapes at their poses, the z = 0 ground.
+struct ShapePlan {
+    struct BodyShape {
+        var shape: FPGSShape
+        var friction: Float
+        var restitution: Float
+        var sceneShape: Int
+    }
+    struct Static {
+        var world: Int
+        var shape: FPGSShape
+        var pose: Transform
+        var friction: Float
+        var restitution: Float
+        var sceneShape: Int
+    }
+    struct Ground {
+        var world: Int
+        var friction: Float
+        var restitution: Float
+        var sceneShape: Int
+    }
+
+    /// Dynamic body shape per description body.
+    var bodyShape: [Int: BodyShape] = [:]
+    var statics: [Static] = []
+    var grounds: [Ground] = []
+    var margin: Float = 0.004
+    /// Shapes that take part in collision.
+    var active: Set<Int> = []
+}
+
+extension CompileBuilder {
+    /// Checks shared by both contact paths: materials the contact ABI has no place for.
+    mutating func checkMaterial(_ i: Int) throws {
+        let s = d.shapes[i]
+        if s.material.torsionalFriction != 0 || s.material.rollingFriction != 0 {
+            try report(.contactMaterial, "shapes[\(i)] (\(s.name)).material", "torsional/rolling friction is not in the contact ABI")
+        }
+    }
+
+    mutating func planShapes(frames: [BodyFrame]) throws -> ShapePlan {
+        var plan = ShapePlan()
+        var gaps: Set<Double> = []
+        for (i, s) in d.shapes.enumerated() {
+            let loc = "shapes[\(i)] (\(s.name))"
+            if s.collisionGroup == 0 { continue }   // collides with nothing
+            try checkMaterial(i)
+            let friction = Float(s.material.friction)
+            let restitution = Float(s.material.restitution)
+            let w = shapeWorld(s)
+            var shape: FPGSShape
+            switch s.geometry {
+            case .plane:
+                guard s.body == nil else { try report(.plane, loc, "a plane on a dynamic body"); continue }
+                let level = simd_length(s.pose.position) <= 1e-9 && abs(abs(s.pose.rotation.real) - 1) <= 1e-12
+                if level {
+                    plan.grounds.append(.init(world: w, friction: friction, restitution: restitution, sceneShape: i))
+                } else {
+                    try report(.plane, loc, "plane not at z = 0 with +Z normal; the built-in ground is the z = 0 plane (lenient: a 200 m x 200 m x 2 m static box under it)")
+                    let below = Transform(position: F3(0, 0, -1), rotation: Quat(real: 1, imag: .zero))
+                    plan.statics.append(.init(world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
+                                              friction: friction, restitution: restitution, sceneShape: i))
+                }
+                gaps.insert(s.gap)
+                plan.active.insert(i)
+                continue
+            case .sphere(let r): shape = .sphere(radius: Float(r))
+            case let .capsule(r, h): shape = .capsule(radius: Float(r), halfLength: Float(h))
+            case .box(let h): shape = .box(SIMD3<Float>(h))
+            case .cylinder, .cone, .convexHull:
+                try report(.shapeType, "\(loc).geometry", "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only")
+                continue
+            }
+            gaps.insert(s.gap)
+            guard let body = s.body else {
+                plan.statics.append(.init(world: w, shape: shape, pose: s.pose.transform, friction: friction,
+                                          restitution: restitution, sceneShape: i))
+                plan.active.insert(i)
+                continue
+            }
+            // A body's shape sits on the body origin, axis-aligned with the FPGS body frame.
+            let local = frames[body].toPrincipal(s.pose)
+            guard simd_length(local.position) <= 1e-6, let aligned = align(shape, local.rotation) else {
+                try report(.shapeOffset, "\(loc).pose", "shape is offset or rotated relative to body \(body)'s (principal) frame; the built-in narrow phase centres one shape on the body origin")
+                continue
+            }
+            if let existing = plan.bodyShape[body] {
+                try report(.multipleShapes, loc, "body \(body) already has shape \(existing.sceneShape); the built-in narrow phase holds one shape per body (lenient: extra shapes dropped)")
+                continue
+            }
+            plan.bodyShape[body] = .init(shape: aligned, friction: friction, restitution: restitution, sceneShape: i)
+            plan.active.insert(i)
+        }
+        if gaps.count > 1 {
+            try report(.contactGap, "shapes[].gap", "shapes use different contact gaps \(gaps.sorted()); the solver has one margin (lenient: twice the largest)")
+        }
+        // A pair's gap is the sum of the two shapes' gaps.
+        if let g = gaps.max() { plan.margin = Float(2 * g) }
+        return plan
+    }
+
+    /// Expresses a shape whose frame is rotated by `r` relative to the body frame as an axis-aligned
+    /// shape of the body frame, when the rotation is a symmetry-preserving axis permutation.
+    func align(_ shape: FPGSShape, _ r: Quat) -> FPGSShape? {
+        let m = simd_float3x3(r)
+        let tol: Float = 1e-5
+        switch shape {
+        case .none, .sphere: return shape
+        case .capsule:
+            return abs(abs(m.columns.2.z) - 1) <= tol ? shape : nil
+        case .box(let half):
+            var out = F3.zero
+            for c in 0..<3 {
+                let col = m[c]
+                guard let axis = (0..<3).first(where: { abs(abs(col[$0]) - 1) <= tol }) else { return nil }
+                out[axis] = half[c]
+            }
+            return out.min() > 0 ? .box(out) : nil
+        }
+    }
+
+    /// Group, world and shape-pair rules evaluated per pair -> body-pair / body-static exclusions.
+    mutating func collisionFilters(_ world: inout World, world w: Int, plan: ShapePlan) throws {
+        let filtered = Set(d.excludedShapePairs)
+        let localOf = Dictionary(uniqueKeysWithValues: world.sceneBody.enumerated().map { ($0.element, $0.offset) })
+        let shapes = plan.active.filter { i in
+            let sw = shapeWorld(d.shapes[i])
+            return d.worldCount == 1 || sw < 0 || sw == w
+        }.sorted()
+        let staticIndex = staticIndices(plan)
+        func collides(_ i: Int, _ j: Int) -> Bool {
+            let a = d.shapes[i], b = d.shapes[j]
+            let wa = shapeWorld(a), wb = shapeWorld(b)
+            return SceneDescription.Shape.groupsCollide(a.collisionGroup, b.collisionGroup)
+                && (wa < 0 || wb < 0 || wa == wb)
+                && !filtered.contains(SceneDescription.ShapePair(i, j))
+        }
+        let isGround = Set(plan.grounds.map(\.sceneShape))
+        for (x, i) in shapes.enumerated() {
+            for j in shapes[(x + 1)...] {
+                let a = d.shapes[i], b = d.shapes[j]
+                if a.body == nil && b.body == nil { continue }
+                if a.body == b.body { continue }
+                if collides(i, j) { continue }
+                let (dyn, other) = a.body != nil ? (i, j) : (j, i)
+                guard let dynBody = d.shapes[dyn].body, let la = localOf[dynBody] else { continue }
+                if let otherBody = d.shapes[other].body {
+                    guard let lb = localOf[otherBody] else { continue }
+                    world.exclusions.insert(UInt64(UInt32(min(la, lb))) << 32 | UInt64(UInt32(max(la, lb))))
+                } else if isGround.contains(other) {
+                    try report(.collisionFilter, "shapes[\(dyn)]", "shape does not collide with the ground plane shapes[\(other)]; the built-in ground collides with every body")
+                } else if let k = staticIndex[other] {
+                    world.staticExclusions.insert(UInt64(UInt32(la)) << 32 | UInt64(UInt32(k)))
+                }
+            }
+        }
+    }
+
+    /// Static shape -> index in the compiled (deduplicated) static list (world copies map to the
+    /// shared one).
+    func staticIndices(_ plan: ShapePlan) -> [Int: Int] {
+        var out: [Int: Int] = [:]
+        var shared: [ShapePlan.Static] = []
+        for s in plan.statics where d.worldCount == 1 || s.world <= 0 {
+            out[s.sceneShape] = shared.count
+            shared.append(s)
+        }
+        for s in plan.statics where d.worldCount > 1 && s.world > 0 {
+            out[s.sceneShape] = shared.firstIndex { $0.shape == s.shape && $0.pose == s.pose
+                && $0.friction == s.friction && $0.restitution == s.restitution }
+        }
+        return out
+    }
+
+    mutating func applyStatics(_ plan: ShapePlan, model: inout FPGSModel) throws {
+        let worldCount = d.worldCount
+        if let g = plan.grounds.first {
+            for other in plan.grounds.dropFirst() where other.friction != g.friction || other.restitution != g.restitution {
+                try report(.plane, "shapes[\(other.sceneShape)]", "several ground planes with different materials; the built-in ground is one")
+            }
+            if worldCount > 1 {
+                let worlds = Set(plan.grounds.map(\.world))
+                if !worlds.contains(-1) && worlds != Set(0..<worldCount) {
+                    throw fail(.worlds, "shapes[\(g.sceneShape)]", "a ground plane present in some worlds only")
+                }
+            } else if plan.grounds.count > 1 {
+                try report(.plane, "shapes[\(plan.grounds[1].sceneShape)]", "several ground planes; the built-in ground is one")
+            }
+            model.groundEnabled = true
+            model.groundFriction = g.friction
+            model.groundRestitution = g.restitution
+        } else {
+            model.groundEnabled = false
+        }
+        let index = staticIndices(plan)
+        for s in plan.statics where worldCount > 1 && s.world > 0 && index[s.sceneShape] == nil {
+            throw fail(.worlds, "shapes[\(s.sceneShape)]", "world \(s.world) has static geometry that world 0 does not have; static shapes are shared by every world")
+        }
+        if worldCount > 1 {
+            let base = Set(plan.statics.filter { $0.world == 0 }.compactMap { index[$0.sceneShape] })
+            for w in 1..<worldCount where Set(plan.statics.filter { $0.world == w }.compactMap { index[$0.sceneShape] }) != base {
+                throw fail(.worlds, "shapes", "world \(w)'s static geometry differs from world 0's; static shapes are shared by every world")
+            }
+        }
+        for s in plan.statics where worldCount == 1 || s.world <= 0 {
+            model.staticShapes.append(s.shape)
+            model.staticPoses.append(s.pose)
+            model.staticFriction.append(s.friction)
+            model.staticRestitution.append(s.restitution)
+        }
+    }
+
+    static func capacity(model: FPGSModel, closuresPerWorld: Int) -> FPGSCapacity {
+        let perWorld = model.bodyCount / model.worldCount
+        let shaped = (0..<perWorld).filter { model.bodyShape[$0] != .none }.count
+        let partners = model.staticShapes.count + (model.groundEnabled ? 1 : 0) + max(shaped - 1, 0)
+        let pairs = max(shaped * partners, 1)
+        let rows = pairs * FPGSWarmLayoutRows.perPair + 2 * model.maxWorldDofs + 6 * closuresPerWorld
+        return FPGSCapacity(maxRowsPerWorld: max(64, rows), maxContactPairsPerWorld: max(pairs, 1))
+    }
+}

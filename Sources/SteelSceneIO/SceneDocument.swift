@@ -51,9 +51,12 @@ public struct SceneDocument: Codable, Sendable {
     public var jointTypeNames: [String: Int]?
     /// Newton's geometry type names to codes at export time; checked against `SceneGeoType`.
     public var geoTypeNames: [String: Int]?
+    /// Newton's world of every body and joint, written by the conformance exporter
+    /// (Conformance/scene_export.py) for multi-world models. Absent: one world, everything in it.
+    public var worlds: SceneWorlds?
 
     enum CodingKeys: String, CodingKey {
-        case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, targets
+        case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, targets, worlds
         case targetFrames = "target_frames"
         case driven
         case targetsHeld = "targets_held"
@@ -61,6 +64,26 @@ public struct SceneDocument: Codable, Sendable {
         case demo, control, solver, info
         case jointTypeNames = "joint_type_names"
         case geoTypeNames = "geo_type_names"
+    }
+}
+
+/// Newton's world layout (`model.world_count`, `body_world`, `joint_world`, `articulation_world`),
+/// as the conformance exporter writes it. World -1 is global (shared by every world).
+public struct SceneWorlds: Codable, Equatable, Sendable {
+    /// Number of Newton worlds.
+    public var count: Int
+    /// World of every body.
+    public var body: [Int]
+    /// World of every joint.
+    public var joint: [Int]
+    /// World of every articulation, by Newton articulation id. Optional in the exporter.
+    public var articulation: [Int]?
+
+    public init(count: Int, body: [Int], joint: [Int], articulation: [Int]? = nil) {
+        self.count = count
+        self.body = body
+        self.joint = joint
+        self.articulation = articulation
     }
 }
 
@@ -89,9 +112,13 @@ public struct SceneBodies: Codable, Sendable {
     public var maxLinearVelocity: [Double?]?
     public var maxAngularVelocity: [Double?]?
     public var maxDepenetrationVelocity: [Double?]?
+    /// Per-body linear damping, 1/s (Newton `body_linear_damping`; conformance exporter only).
+    /// Absent: 0.
+    public var linearDamping: [Double]?
 
     enum CodingKeys: String, CodingKey {
         case count, mass, inertia, com, q, twist, label, kinematic
+        case linearDamping = "linear_damping"
         case noGravity = "no_gravity"
         case angularDamping = "angular_damping"
         case maxLinearVelocity = "max_linear_velocity"
@@ -173,6 +200,9 @@ public struct SceneJoints: Codable, Sendable {
     /// Newton's `articulation_start`: CSR over joints, articulation count + 1 entries.
     public var articulationStart: [Int]?
     public var label: [String]?
+    /// Initial joint velocities per dof (Newton `joint_qd`; conformance exporter only). Absent: the
+    /// browser exporter writes none, and free roots take their body's `twist`.
+    public var qd: [Double]?
 
     enum CodingKeys: String, CodingKey {
         case count, type, parent, child
@@ -196,7 +226,7 @@ public struct SceneJoints: Codable, Sendable {
         case targetMode = "target_mode"
         case damping
         case articulationStart = "articulation_start"
-        case label
+        case label, qd
     }
 
     /// Bounds beyond this magnitude mean "unlimited" (sim.js's threshold).
@@ -318,9 +348,11 @@ public struct SceneShape: Codable, Sendable {
     public var kd: Double?
     /// Steel's minimum torsional patch radius, m. Absent: 0.
     public var torsionRadius: Double?
+    /// Box half extents, m (conformance exporter only). Absent: recovered from the hull bounds.
+    public var box: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, prim, mu, gap, restitution
+        case sid, body, xf, type, plane, hull, prim, mu, gap, restitution, box
         case muTorsional = "mu_torsional"
         case muRolling = "mu_rolling"
         case group, world, condim, ke, kd

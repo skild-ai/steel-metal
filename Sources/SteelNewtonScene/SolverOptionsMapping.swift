@@ -1,5 +1,6 @@
 import Foundation
 import SteelMetal
+import SteelScene
 import SteelSceneIO
 
 /// Newton `SolverSteel` constructor defaults, by option name, as `solver_options_effective` reports

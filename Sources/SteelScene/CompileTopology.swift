@@ -1,0 +1,267 @@
+import simd
+import SteelCore
+import SteelMetal
+
+/// Trees and loop closures derived from the joints.
+struct SceneTopology {
+    /// One entry per tree: its joints, parents before children (description order where possible),
+    /// the root (world-parented) joint first. Trees in the order of their root joints.
+    var trees: [[Int]]
+    /// Loop-closure joints, in description order.
+    var loops: [Int]
+}
+
+extension CompileBuilder {
+    /// Every body is the child of exactly one tree joint; trees hang from the world.
+    func deriveTopology() throws -> SceneTopology {
+        var jointOfChild: [Int: Int] = [:]
+        var loops: [Int] = []
+        for (j, joint) in d.joints.enumerated() {
+            if joint.isLoopClosure {
+                guard joint.kind == .ball || joint.kind == .fixed else {
+                    throw fail(.loopJoint, "joints[\(j)] (\(joint.name))", "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+                }
+                loops.append(j)
+                continue
+            }
+            if let other = jointOfChild[joint.child] {
+                throw fail(.articulationTopology, "joints[\(j)] (\(joint.name))",
+                           "body \(joint.child) is already the child of joints[\(other)]; close loops with isLoopClosure")
+            }
+            jointOfChild[joint.child] = j
+        }
+        if let orphan = d.bodies.indices.first(where: { jointOfChild[$0] == nil }) {
+            throw fail(.articulationTopology, "bodies[\(orphan)] (\(d.bodies[orphan].name))",
+                       "body is the child of no joint; attach it with a free joint (floating) or a fixed one")
+        }
+        // Root joint of every tree joint, with cycle detection.
+        var rootOf: [Int: Int] = [:]
+        func root(_ j: Int) throws -> Int {
+            var chain: [Int] = []
+            var current = j
+            while true {
+                if let r = rootOf[current] { chain.forEach { rootOf[$0] = r }; return r }
+                chain.append(current)
+                guard let parent = d.joints[current].parent else {
+                    chain.forEach { rootOf[$0] = current }
+                    return current
+                }
+                guard let next = jointOfChild[parent] else { return current }   // unreachable: every body has a joint
+                if chain.contains(next) {
+                    throw fail(.articulationTopology, "joints[\(j)] (\(d.joints[j].name))", "the joints form a cycle without a world-rooted joint")
+                }
+                current = next
+            }
+        }
+        var members: [Int: [Int]] = [:]
+        for j in d.joints.indices where !d.joints[j].isLoopClosure {
+            members[try root(j), default: []].append(j)
+        }
+        var trees: [[Int]] = []
+        for rootJoint in members.keys.sorted() {
+            // Stable topological order: description order, a joint once its parent body is placed.
+            var pending = members[rootJoint] ?? []
+            var placed = Set<Int>()
+            var ordered: [Int] = []
+            while !pending.isEmpty {
+                let ready = pending.filter { j in d.joints[j].parent.map { placed.contains($0) } ?? true }
+                guard !ready.isEmpty else {
+                    throw fail(.articulationTopology, "joints[\(pending[0])]", "joint order cannot be resolved")
+                }
+                for j in ready { ordered.append(j); placed.insert(d.joints[j].child) }
+                pending.removeAll { ready.contains($0) }
+            }
+            let w = bodyWorld(d.joints[rootJoint].child)
+            if let other = ordered.first(where: { bodyWorld(d.joints[$0].child) != w }) {
+                throw fail(.worlds, "joints[\(other)]", "a tree spans several worlds")
+            }
+            trees.append(ordered)
+        }
+        return SceneTopology(trees: trees, loops: loops)
+    }
+
+    // MARK: articulations
+
+    mutating func addArticulation(_ tree: [Int], to world: inout World, frames: [BodyFrame], plan: ShapePlan) throws {
+        var local: [Int: Int32] = [:]
+        var fjoints: [FPGSJoint] = []
+        var fbodies: [FPGSBody] = []
+        var signature: [Int32] = []
+        for (k, j) in tree.enumerated() {
+            let joint = d.joints[j]
+            let loc = "joints[\(j)] (\(joint.name))"
+            let parentLocal: Int32
+            if let parent = joint.parent {
+                guard let p = local[parent] else {
+                    throw fail(.articulationTopology, loc, "parent body \(parent) is not an earlier body of the same tree")
+                }
+                parentLocal = p
+            } else {
+                guard k == 0 else { throw fail(.articulationTopology, loc, "a second world-rooted joint in one tree") }
+                parentLocal = -1
+            }
+            let type = try jointType(j, isRoot: k == 0)
+            if type == .free && !joint.parentFrame.isIdentity {
+                throw fail(.freeJoint, "\(loc).parentFrame", "free root with a non-identity parent frame; the solver keeps the world pose in q")
+            }
+            local[joint.child] = Int32(k)
+            let scalar = type == .revolute || type == .prismatic
+            let parentAnchor = joint.parent.map { frames[$0].toPrincipal(joint.parentFrame) } ?? joint.parentFrame.transform
+            let childAnchor = frames[joint.child].toPrincipal(joint.childFrame)
+            let axis: F3 = scalar ? SIMD3<Float>(joint.dofs[0].axis) : F3(0, 0, 1)
+            let passive = try passiveMaterial(j, type: type)
+            fjoints.append(FPGSJoint(
+                type: type, parent: parentLocal, child: Int32(k),
+                parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
+                armature: Float(joint.dofs.first?.armature ?? 0),
+                passiveStiffness: passive.stiffness, passiveDamping: passive.damping))
+            signature += [type.rawValue, parentLocal]
+
+            let b = joint.child
+            let body = d.bodies[b]
+            let axes = frames[b].axes
+            let shape = plan.bodyShape[b]
+            fbodies.append(FPGSBody(
+                mass: Float(body.mass),
+                inertia: F3(Float(axes.moments.x), Float(axes.moments.y), Float(axes.moments.z)),
+                com: frames[b].toPrincipal(point: body.centerOfMass),
+                shape: shape?.shape ?? .none,
+                friction: shape?.friction ?? 0.8,
+                restitution: shape?.restitution ?? 0,
+                gravityScale: body.affectedByGravity ? 1 : 0))
+            world.sceneBody.append(b)
+            world.sceneJoint.append(j)
+        }
+        world.articulations.append(FPGSArticulation(bodies: fbodies, joints: fjoints))
+        world.signature.append(signature)
+    }
+
+    /// Description joint kind -> FPGS joint type.
+    mutating func jointType(_ j: Int, isRoot: Bool) throws -> FPGSJointType {
+        let joint = d.joints[j]
+        let loc = "joints[\(j)] (\(joint.name)).kind"
+        let type: FPGSJointType
+        switch joint.kind {
+        case .prismatic: type = .prismatic
+        case .revolute: type = .revolute
+        case .ball: type = .ball
+        case .fixed: type = .fixed
+        case .free: type = .free
+        case .distance:
+            try report(.jointType, loc, "distance joint: the solver has no distance limits (lenient: free)")
+            type = .free
+        case let .d6(linear, angular):
+            switch (linear, angular) {
+            case (0, 0): type = .fixed
+            case (1, 0): type = .prismatic
+            case (0, 1): type = .revolute
+            default:
+                throw fail(.jointType, loc, "D6 joint with \(linear) linear and \(angular) angular dofs has no solver equivalent (only single-dof D6 joints compile)")
+            }
+        case .cable:
+            throw fail(.jointType, loc, "cable joints have no solver equivalent")
+        }
+        if type == .free && !isRoot {
+            throw fail(.freeJoint, loc, "free joint below the root of its tree; free joints are supported at roots only")
+        }
+        return type
+    }
+
+    mutating func passiveMaterial(_ j: Int, type: FPGSJointType) throws -> (stiffness: Float, damping: Float) {
+        let dofs = d.joints[j].dofs
+        guard !dofs.isEmpty else { return (0, 0) }
+        let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
+        let loc = "joints[\(j)] (\(d.joints[j].name))"
+        if type == .free || type == .fixed {
+            if k.contains(where: { $0 != 0 }) { try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint") }
+            if c.contains(where: { $0 != 0 }) { try report(.passiveDamping, "\(loc).passiveDamping", "passive damping on a \(type) joint") }
+            return (0, 0)
+        }
+        if zip(k, ref).contains(where: { $0 != 0 && $1 != 0 }) {
+            try report(.passiveSpring, "\(loc).springReference", "spring with a nonzero rest coordinate; the solver's springs rest at q = 0")
+        }
+        if Set(k).count > 1 || Set(c).count > 1 {
+            try report(.passiveSpring, loc, "anisotropic passive spring/damping on a ball joint; the solver's ball material is isotropic")
+        }
+        return (Float(k[0]), Float(c[0]))
+    }
+
+    /// Drive gains, targets, force bounds and limits of one joint's dofs.
+    mutating func writeDofs(of j: Int, type: FPGSJointType, dofStart ds: Int, model: inout FPGSModel) throws {
+        let joint = d.joints[j]
+        let loc = "joints[\(j)] (\(joint.name))"
+        let scalar = type == .revolute || type == .prismatic
+        let q = joint.position ?? joint.kind.neutralCoordinates
+        for (k, dof) in joint.dofs.enumerated() {
+            let fd = ds + k
+            if !scalar {
+                if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
+                    try report(.multiDofDrive, "\(loc).dofs[\(k)].drive", "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")
+                }
+                if dof.isLimited && type != .fixed {
+                    try report(.multiDofLimit, "\(loc).dofs[\(k)]", "finite limit on a \(type) dof; the solver limits single-dof joints only")
+                }
+                model.targetKe[fd] = 0; model.targetKd[fd] = 0
+                model.effortLimit[fd] = .infinity
+                continue
+            }
+            let drive = dof.drive
+            model.targetKe[fd] = Float(max(drive?.stiffness ?? 0, 0))
+            model.targetKd[fd] = Float(max(drive?.damping ?? 0, 0))
+            model.initialTargetPos[fd] = Float(drive?.targetPosition ?? (q.indices.contains(k) ? q[k] : 0))
+            model.initialTargetVel[fd] = Float(drive?.targetVelocity ?? 0)
+            if let bound = drive?.maxForce {
+                guard bound > 0 else {
+                    throw fail(.driveEffortLimit, "\(loc).dofs[\(k)].drive.maxForce", "must be positive, found \(bound)")
+                }
+                model.effortLimit[fd] = Float(bound)
+            } else {
+                model.effortLimit[fd] = .infinity
+            }
+            model.limitLower[fd] = dof.lower.isFinite ? Float(dof.lower) : -.infinity
+            model.limitUpper[fd] = dof.upper.isFinite ? Float(dof.upper) : .infinity
+            model.velocityLimit[fd] = dof.velocityLimit.map { $0 > 0 && $0.isFinite ? Float($0) : .infinity } ?? .infinity
+        }
+    }
+
+    // MARK: loop closures
+
+    mutating func addLoopJoint(_ j: Int, to world: inout World, frames: [BodyFrame]) throws {
+        let joint = d.joints[j]
+        let loc = "joints[\(j)] (\(joint.name))"
+        guard joint.kind == .ball || joint.kind == .fixed else {
+            throw fail(.loopJoint, loc, "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+        }
+        for (k, dof) in joint.dofs.enumerated() {
+            if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
+                try report(.loopJoint, "\(loc).dofs[\(k)].drive", "drive on a loop closure")
+            }
+            if dof.isLimited { try report(.loopJoint, "\(loc).dofs[\(k)]", "limit on a loop closure") }
+        }
+        let armature = joint.dofs.map(\.armature), damping = joint.dofs.map(\.passiveDamping)
+        if Set(armature).count > 1 || Set(damping).count > 1 {
+            try report(.loopJoint, loc, "anisotropic armature/damping on a ball loop closure")
+        }
+        guard let bLocal = world.sceneBody.firstIndex(of: joint.child) else {
+            throw fail(.loopJoint, loc, "child body \(joint.child) is not in the closure's world")
+        }
+        var aLocal: Int32 = -1
+        var xp = joint.parentFrame.transform
+        if let parent = joint.parent {
+            guard let a = world.sceneBody.firstIndex(of: parent) else {
+                throw fail(.loopJoint, loc, "parent body \(parent) is not in the closure's world")
+            }
+            aLocal = Int32(a)
+            xp = frames[parent].toPrincipal(joint.parentFrame)
+        }
+        let xc = frames[joint.child].toPrincipal(joint.childFrame)
+        let lock = joint.kind == .fixed
+        world.closures.append(FPGSLoopClosure(
+            bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position, lockRotation: lock,
+            armature: lock ? 0 : Float(armature.first ?? 0),
+            passiveDamping: lock ? 0 : Float(damping.first ?? 0),
+            // The weld holds the joint frames together: R_A X_p.q == R_B X_c.q.
+            restRotation: (xp.rotation * xc.rotation.inverse).normalized))
+        world.closureSignature.append([aLocal, Int32(bLocal), lock ? 1 : 0])
+    }
+}

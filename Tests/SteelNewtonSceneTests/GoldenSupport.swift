@@ -1,5 +1,7 @@
 import Foundation
+import SteelNewtonScene
 import simd
+import SteelNewtonScene
 import SteelCore
 import SteelMetal
 import SteelScene

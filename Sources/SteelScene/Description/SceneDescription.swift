@@ -1,0 +1,142 @@
+import simd
+import SteelMetal
+
+/// A rigid multibody scene in this repository's own terms: bodies, joints with their degrees of
+/// freedom, drives and limits, collision shapes with local poses and materials, filters, visuals,
+/// worlds and solver settings. `SceneCompiler` turns it into the solver model and, when needed,
+/// the collision producer's inputs. The importers (`SteelAssets`: URDF, MJCF, USD) build one; so
+/// can a script, field by field.
+///
+/// Conventions: SI units, +Z up, quaternions as `simd_quatd` (real part separate). A body's frame
+/// is its origin frame (not its centre of mass); joints follow
+/// `X_world_child = X_world_parent * parentFrame * J(q) * childFrame^-1`, where `J(q)` moves along
+/// or about the dof axes, given in the joint frame. See Documentation/Assets.md.
+///
+/// Everything is addressed by index; names (`Body.name`, `Joint.name`, `Shape.name`) are for
+/// people and controllers (`joint(named:)`, `CompiledScene.dof(ofJoint:)`).
+public struct SceneDescription: Sendable {
+    public var name: String
+    /// World gravity, m/s^2.
+    public var gravity = SIMD3<Double>(0, 0, -9.81)
+    public var timing = Timing()
+    public var solver = Solver()
+    /// Number of independent worlds. Every body names its world (`Body.world`); all worlds must have
+    /// the same structure (they may differ in values). `replicated(worlds:)` builds them from one.
+    public var worldCount = 1
+    public var bodies: [Body] = []
+    public var joints: [Joint] = []
+    public var shapes: [Shape] = []
+    /// Shape pairs (indices into `shapes`) that never collide.
+    public var excludedShapePairs: [ShapePair] = []
+    public var visuals: [Visual] = []
+    /// What actuates which dof, as the source model described it (informational: the drives that
+    /// act are on `Joint.dofs`).
+    public var actuators: [Actuator] = []
+    /// A suggested initial view.
+    public var camera: Camera?
+
+    public init(name: String) { self.name = name }
+
+    /// Frame length and solver substeps: the solver step is `frameDuration / substeps`.
+    public struct Timing: Sendable, Equatable {
+        public var frameDuration = 1.0 / 60
+        public var substeps = 4
+        public init(frameDuration: Double = 1.0 / 60, substeps: Int = 4) {
+            self.frameDuration = frameDuration
+            self.substeps = substeps
+        }
+        public var stepDuration: Double { frameDuration / Double(substeps) }
+    }
+
+    /// Solver settings. The compiler writes `contactMargin` (from the shapes' gaps) and, when free
+    /// bodies set it, `angularDamping`; everything else is passed through.
+    public struct Solver: Sendable {
+        public var options: FPGSOptions
+        public var solveMode: FPGSSolveMode
+        public var articulatedContactResponse: FPGSArticulatedContactResponse
+
+        public init(options: FPGSOptions = Solver.defaultOptions, solveMode: FPGSSolveMode = .serial,
+                    articulatedContactResponse: FPGSArticulatedContactResponse = .immediate) {
+            self.options = options
+            self.solveMode = solveMode
+            self.articulatedContactResponse = articulatedContactResponse
+        }
+
+        /// FPGS's own defaults with 8 position iterations and an unbounded depenetration speed.
+        public static var defaultOptions: FPGSOptions {
+            var options = FPGSOptions()
+            options.iterations = 8
+            options.maxDepenetrationVelocity = 1.0e6
+            return options
+        }
+    }
+
+    public struct Camera: Sendable, Equatable {
+        public var eye: SIMD3<Double>
+        public var target: SIMD3<Double>
+        public init(eye: SIMD3<Double>, target: SIMD3<Double>) {
+            self.eye = eye
+            self.target = target
+        }
+    }
+
+    /// Two shape indices.
+    public struct ShapePair: Sendable, Hashable {
+        public var a: Int
+        public var b: Int
+        public init(_ a: Int, _ b: Int) {
+            self.a = min(a, b)
+            self.b = max(a, b)
+        }
+    }
+
+    /// An actuator of the source model: which joint dof it moves and how.
+    public struct Actuator: Sendable, Equatable {
+        public enum Kind: String, Sendable {
+            /// A position servo (drive stiffness, and damping when given).
+            case position
+            /// A velocity servo (drive damping).
+            case velocity
+            /// A force or torque input (`ControlCommands.setJointForce`), scaled by `gear`.
+            case force
+        }
+        public var name: String
+        public var joint: Int
+        /// Dof within the joint.
+        public var dof: Int
+        public var kind: Kind
+        public var gear: Double
+        /// Allowed command range, when the source gives one.
+        public var controlRange: ClosedRange<Double>?
+        public init(name: String, joint: Int, dof: Int = 0, kind: Kind, gear: Double = 1,
+                    controlRange: ClosedRange<Double>? = nil) {
+            self.name = name
+            self.joint = joint
+            self.dof = dof
+            self.kind = kind
+            self.gear = gear
+            self.controlRange = controlRange
+        }
+    }
+
+    // MARK: Lookups
+
+    public func body(named name: String) -> Int? { bodies.firstIndex { $0.name == name } }
+    public func joint(named name: String) -> Int? { joints.firstIndex { $0.name == name } }
+    public func shape(named name: String) -> Int? { shapes.firstIndex { $0.name == name } }
+
+    /// Start of each joint's coordinates in the description's coordinate layout (joints in order,
+    /// `Joint.Kind.coordinateCount` each), plus the total at the end.
+    public var coordinateStarts: [Int] {
+        var starts = [0]
+        for j in joints { starts.append(starts[starts.count - 1] + j.kind.coordinateCount) }
+        return starts
+    }
+
+    /// Start of each joint's dofs in the description's dof layout, plus the total at the end.
+    public var dofStarts: [Int] {
+        var starts = [0]
+        for j in joints { starts.append(starts[starts.count - 1] + j.dofs.count) }
+        return starts
+    }
+}

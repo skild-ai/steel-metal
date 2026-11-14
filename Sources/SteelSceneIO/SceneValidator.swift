@@ -37,6 +37,23 @@ struct SceneValidator {
         try validateJoints()
         try validateShapes()
         try validateConstraintsAndTargets()
+        try validateWorlds()
+    }
+
+    /// The conformance exporter's world layout: one entry per body and joint, each -1 or a world.
+    private func validateWorlds() throws {
+        guard let w = document.worlds else { return }
+        guard w.count >= 1 else { throw fail("worlds.count", "must be at least 1, found \(w.count)") }
+        try length(w.body, document.bodies.count, "worlds.body", "one per body")
+        try length(w.joint, document.joints.count, "worlds.joint", "one per joint")
+        for (name, array) in [("body", w.body), ("joint", w.joint), ("articulation", w.articulation ?? [])] {
+            if let (i, bad) = array.enumerated().first(where: { $0.element < -1 || $0.element >= w.count }) {
+                throw fail("worlds.\(name)[\(i)]", "world \(bad) is out of range (-1..<\(w.count))")
+            }
+        }
+        for (i, s) in document.shapes.enumerated() where s.resolvedWorld < -1 || s.resolvedWorld >= w.count {
+            throw fail("shapes[\(i)].world", "world \(s.resolvedWorld) is out of range (-1..<\(w.count))")
+        }
     }
 
     /// The reader assumes Newton's current codes; a file written with different codes is rejected
@@ -66,6 +83,7 @@ struct SceneValidator {
         try optionalLength(b.maxLinearVelocity, n, "bodies.max_linear_velocity", "one per body")
         try optionalLength(b.maxAngularVelocity, n, "bodies.max_angular_velocity", "one per body")
         try optionalLength(b.maxDepenetrationVelocity, n, "bodies.max_depenetration_velocity", "one per body")
+        try optionalLength(b.linearDamping, n, "bodies.linear_damping", "one per body")
         for i in 0..<n where !(b.mass[i] >= 0 && b.mass[i].isFinite) {
             throw fail("bodies.mass[\(i)]", "must be finite and non-negative, found \(b.mass[i])")
         }
@@ -138,6 +156,7 @@ struct SceneValidator {
             try optionalLength(array, nd, "joints.\(name)", "one per dof")
         }
         try optionalLength(j.targetMode, nd, "joints.target_mode", "one per dof")
+        try optionalLength(j.qd, nd, "joints.qd", "one per dof")
         if let modes = j.targetMode, let (i, bad) = modes.enumerated().first(where: { SceneTargetMode(rawValue: $0.element) == nil }) {
             throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad) (0-3)")
         }
@@ -176,6 +195,9 @@ struct SceneValidator {
                 }
             }
             guard s.mu >= 0 else { throw fail(field + ".mu", "must not be negative, found \(s.mu)") }
+            if let box = s.box, !(box.x > 0 && box.y > 0 && box.z > 0) {
+                throw fail(field + ".box", "half extents must be positive, found (\(box.x), \(box.y), \(box.z))")
+            }
         }
     }
 
