@@ -963,24 +963,8 @@ public final class FPGSMetalSolver {
         }
     }
 
-    private static func propagationSource(_ bundle: Bundle) throws -> String {
-        guard let url = bundle.url(forResource: "fpgs_propagation", withExtension: "metal",
-                                   subdirectory: "Shaders") else {
-            throw NSError(domain: "FPGS", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "missing fpgs_propagation.metal resource"])
-        }
-        return "\n" + (try String(contentsOf: url, encoding: .utf8))
-    }
-
-    /// Resolve shipped resources before SwiftPM's absolute build-directory
-    /// fallback so a packaged app can run independently of its checkout.
-    private static var shaderResourceBundle: Bundle {
-        for root in [Bundle.main.resourceURL, Bundle.main.bundleURL].compactMap({ $0 }) {
-            if let bundle = Bundle(url: root.appendingPathComponent("steel-metal_SteelMetal.bundle")) {
-                return bundle
-            }
-        }
-        return Bundle.module
+    private static func propagationSource() throws -> String {
+        "\n" + (try FPGSShaderResources.source("fpgs_propagation"))
     }
 
     static func makeLibrary(device: MTLDevice, maxRows: Int = 64,
@@ -996,15 +980,9 @@ public final class FPGSMetalSolver {
                             cooperativeDynamics: Bool = false,
                             hasPassiveMaterial: Bool = false,
                             hasPropagation: Bool = false) throws -> MTLLibrary {
-        let bundle = shaderResourceBundle
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
         // and must never be concatenated into the release library.
-        guard let url = bundle.url(forResource: "fpgs", withExtension: "metal",
-                                   subdirectory: "Shaders") else {
-            throw NSError(domain: "FPGS", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "missing production fpgs.metal resource"])
-        }
         let source = "#define FPGS_COOPERATIVE_DYNAMICS \(cooperativeDynamics ? 1 : 0)\n"
             + "#define FPGS_HAS_PASSIVE_MATERIAL \(hasPassiveMaterial ? 1 : 0)\n"
             + "#define FPGS_MAX_ROWS \(maxRows)\n"
@@ -1025,8 +1003,8 @@ public final class FPGSMetalSolver {
             + (hasCentroidalTranslation ? "1\n" : "0\n")
             + "#define FPGS_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define FPGS_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
-            + (try String(contentsOf: url, encoding: .utf8))
-            + (hasPropagation ? try propagationSource(bundle) : "")
+            + (try FPGSShaderResources.source("fpgs"))
+            + (hasPropagation ? try propagationSource() : "")
         let options = MTLCompileOptions()
         if #available(macOS 15.0, *) {
             options.mathMode = .fast

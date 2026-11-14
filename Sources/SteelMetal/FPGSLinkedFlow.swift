@@ -90,10 +90,7 @@ final class FPGSLinkedFlow {
         }.max()!
         var source = ""
         for name in ["fpgs", "fpgs_linked_dynamics", "fpgs_linked_flow"] {
-            guard let url = Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Shaders") else {
-                throw NSError(domain: "FPGS", code: 2, userInfo: [NSLocalizedDescriptionKey: "missing \(name).metal resource"])
-            }
-            source += try String(contentsOf: url, encoding: .utf8) + "\n"
+            source += try FPGSShaderResources.source(name) + "\n"
         }
         let options = MTLCompileOptions()
         options.preprocessorMacros = [
