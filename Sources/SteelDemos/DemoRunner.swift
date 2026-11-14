@@ -201,32 +201,19 @@ public enum DemoRunner {
                            configuration config: DemoRunConfiguration,
                            recorder: DemoTrajectoryRecorder? = nil,
                            makeController: ((FPGSCompiledScene) throws -> Controller?)? = nil) throws -> DemoRunResult {
-        guard config.worlds >= 1 else { throw DemoRunError.invalidConfiguration("worlds must be at least 1") }
-        guard config.frames >= 0 else { throw DemoRunError.invalidConfiguration("steps must be nonnegative") }
-        guard config.substeps >= 1 else { throw DemoRunError.invalidConfiguration("substeps must be at least 1") }
-        let support = DemoContactSupport.classify(scene)
-        if case .requiresExternalContacts(let why) = support {
-            throw DemoRunError.unavailable(name, why)
-        }
-        let frameDt = config.frameDt ?? scene.settings.dt
-        guard frameDt.isFinite, frameDt > 0 else {
-            throw DemoRunError.invalidConfiguration("dt must be finite and positive")
-        }
-        let dt = frameDt / Float(config.substeps)
+        let setup = try DemoSetup(scene: scene, name: name, configuration: config)
+        let frameDt = setup.frameDt
         var result = DemoRunResult(
-            demo: name, configuration: config, contactSupport: support, warnings: [],
+            demo: name, configuration: config, contactSupport: setup.contactSupport, warnings: [],
             bodiesPerWorld: 0, dofsPerWorld: 0, frameDt: frameDt, framesCompleted: 0,
             compileSeconds: 0, setupSeconds: 0, stepSeconds: 0, gpuSeconds: nil,
             failure: nil, summary: nil)
 
-        let budget: FPGSSceneCompiler.TreeBudget = config.backend == .cpu ? .cpu : .metal
         let clock = ContinuousClock()
         let compileStart = clock.now
         let compiled: FPGSCompiledScene
         do {
-            compiled = try FPGSSceneCompiler.compile(
-                from: scene, worlds: config.worlds,
-                gravity: F3(0, 0, scene.settings.gravity), budget: budget)
+            compiled = try setup.compile()
         } catch {
             result.failure = .compile("\(error)")
             return result
@@ -242,19 +229,17 @@ public enum DemoRunner {
         result.warnings = compiled.support.warnings.map(\.message)
         result.bodiesPerWorld = compiled.bodyMap.sceneBodyOfFPGSBody.count
         result.dofsPerWorld = compiled.model.dofCount / max(compiled.model.worldCount, 1)
-        let rows = config.rowsPerWorld ?? compiled.recommendedRowsPerWorld
-        var capacity = FPGSCapacity(maxRowsPerWorld: max(1, rows))
+        var capacity = setup.initialCapacity(for: compiled)
         // Like avbd-metal's app, grow the row capacity when a step overflows
         // it, and restart from the initial state so the run stays exact.
         for _ in 0..<8 {
             switch attempt(result, scene: scene, compiled: compiled, configuration: config,
-                           capacity: capacity, dt: dt, frameDt: frameDt, recorder: recorder,
+                           capacity: capacity, dt: setup.solverDt, frameDt: frameDt, recorder: recorder,
                            controller: controller) {
             case .done(let finished):
                 return finished
             case .overflow(let demanded):
-                let current = capacity.maxRowsPerWorld
-                capacity = FPGSCapacity(maxRowsPerWorld: max(demanded, current + current / 2))
+                capacity = DemoSetup.grown(capacity, demanded: demanded)
                 result.rowCapacityRegrowths += 1
             }
         }

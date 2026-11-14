@@ -1,0 +1,148 @@
+import Foundation
+import SteelDemos
+import SteelMetal
+
+/// The `steel-viewer` command line.
+public struct ViewerArguments {
+    public enum Command: Equatable {
+        case help
+        case list
+        case demo(String)
+        case scene(URL)
+    }
+
+    /// Offscreen rendering instead of a window.
+    public struct Headless: Equatable {
+        public var frames = 120
+        /// A `.png` file (the last frame) or a directory (every frame).
+        public var output: URL
+        public var width = 1280
+        public var height = 720
+    }
+
+    public var command: Command
+    /// Backend, worlds, scale, timing, iterations, tunables and the default controller. Scene
+    /// folders use only the backend (their timing and solver settings are the scene's).
+    public var configuration = DemoRunConfiguration()
+    public var paused = false
+    public var headless: Headless?
+
+    public static var usage: String {
+        let backends = DemoBackend.all.map(\.description).joined(separator: ", ")
+        let modes = FPGSGPUSolveMode.allCases.map(\.rawValue).joined(separator: ", ")
+        return """
+        usage:
+          steel-viewer list
+          steel-viewer demo <name> [options]
+          steel-viewer scene <folder> [options]
+
+        options:
+          --backend <b>       \(backends) (default metal-serial);
+                              a bare GPU mode name also selects Metal
+          --mode <m>          GPU solve mode (\(modes)), implies Metal
+          --paused            open paused (space plays, right arrow steps one frame)
+          --no-controller     do not run the default controller (demos) or the baked
+                              target playback (scene folders)
+        demo options:
+          --worlds <n>        batched copies of the demo, drawn on a grid (default 1)
+          --scale <n>         size picker: 1 (original), 2, 4, 8, 16 (default 1)
+          --dt <s>            frame length in seconds (default: the demo's)
+          --substeps <n>      solver steps per frame (default 4)
+          --iterations <n>    position iterations (default 6)
+          --velocity-iterations <n>   velocity iterations (default 1)
+          --param key=value   demo tunable (repeatable)
+        headless rendering (no window):
+          --headless          render offscreen instead of opening a window
+          --frames <n>        frames to simulate (default 120)
+          --output <path>     a .png file for the last frame, or a directory for
+                              every frame (frame_0000.png is the initial state)
+          --size <w>x<h>      image size (default 1280x720)
+
+        In the window: drag to orbit, right-drag or shift-drag to pan, scroll or pinch
+        to zoom; space plays and pauses, right arrow steps, R resets, C resets the camera.
+        """
+    }
+
+    /// Parses the arguments after the program name. Throws `ViewerError.invalidArgument`.
+    public static func parse(_ arguments: [String]) throws -> ViewerArguments {
+        var rest = arguments[...]
+        func fail(_ message: String) -> ViewerError { .invalidArgument(message) }
+        guard let command = rest.popFirst() else { return ViewerArguments(command: .help) }
+        var parsed: ViewerArguments
+        switch command {
+        case "help", "--help", "-h": return ViewerArguments(command: .help)
+        case "list": parsed = ViewerArguments(command: .list)
+        case "demo", "scene":
+            guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("\(command) needs a \(command == "demo" ? "demo name" : "folder")") }
+            parsed = ViewerArguments(command: command == "demo" ? .demo(target) : .scene(URL(fileURLWithPath: target)))
+        default: throw fail("unknown command \(command)")
+        }
+        var headless = false
+        var frames: Int?, output: URL?, size: (Int, Int)?
+        var demoOnly: [String] = []
+        func value(_ flag: String) throws -> String {
+            guard let next = rest.popFirst() else { throw fail("\(flag) needs a value") }
+            return next
+        }
+        func integer(_ flag: String, minimum: Int) throws -> Int {
+            let text = try value(flag)
+            guard let number = Int(text), number >= minimum else { throw fail("\(flag) expects an integer >= \(minimum), got \(text)") }
+            return number
+        }
+        while let flag = rest.popFirst() {
+            switch flag {
+            case "--backend":
+                let text = try value(flag)
+                guard let backend = DemoBackend(name: text) else { throw fail("unknown backend \(text)") }
+                parsed.configuration.backend = backend
+            case "--mode":
+                let text = try value(flag)
+                guard let mode = FPGSGPUSolveMode(rawValue: text) else { throw fail("unknown mode \(text)") }
+                parsed.configuration.backend = .metal(mode)
+            case "--paused": parsed.paused = true
+            case "--no-controller": parsed.configuration.usesDefaultController = false
+            case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1); demoOnly.append(flag)
+            case "--scale": parsed.configuration.scale = try integer(flag, minimum: 1); demoOnly.append(flag)
+            case "--substeps": parsed.configuration.substeps = try integer(flag, minimum: 1); demoOnly.append(flag)
+            case "--iterations": parsed.configuration.iterations = try integer(flag, minimum: 1); demoOnly.append(flag)
+            case "--velocity-iterations":
+                parsed.configuration.velocityIterations = try integer(flag, minimum: 0); demoOnly.append(flag)
+            case "--dt":
+                let text = try value(flag)
+                guard let dt = Float(text), dt.isFinite, dt > 0 else { throw fail("--dt expects positive seconds, got \(text)") }
+                parsed.configuration.frameDt = dt
+                demoOnly.append(flag)
+            case "--param":
+                let text = try value(flag)
+                let parts = text.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2, let number = Float(parts[1]) else { throw fail("--param expects key=value, got \(text)") }
+                parsed.configuration.params[String(parts[0])] = number
+                demoOnly.append(flag)
+            case "--headless": headless = true
+            case "--frames": frames = try integer(flag, minimum: 0)
+            case "--output": output = URL(fileURLWithPath: try value(flag))
+            case "--size":
+                let text = try value(flag)
+                let parts = text.lowercased().split(separator: "x").compactMap { Int($0) }
+                guard parts.count == 2, parts.allSatisfy({ $0 >= 16 && $0 <= 8192 }) else {
+                    throw fail("--size expects <width>x<height>, got \(text)")
+                }
+                size = (parts[0], parts[1])
+            default: throw fail("unknown option \(flag)")
+            }
+        }
+        if case .scene = parsed.command, let flag = demoOnly.first {
+            throw fail("\(flag) applies to demos; a scene folder uses its own settings and worlds")
+        }
+        if headless {
+            guard let output else { throw fail("--headless needs --output <file.png or directory>") }
+            var options = Headless(output: output)
+            if let frames { options.frames = frames }
+            if let size { (options.width, options.height) = size }
+            parsed.headless = options
+        } else if frames != nil || output != nil || size != nil {
+            throw fail("--frames, --output and --size need --headless")
+        }
+        return parsed
+    }
+}
