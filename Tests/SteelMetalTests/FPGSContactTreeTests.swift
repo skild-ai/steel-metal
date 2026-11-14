@@ -28,6 +28,8 @@ final class FPGSContactTreeTests: XCTestCase {
             let capacity=FPGSCapacity(maxRowsPerWorld:count*32)
             for mode in [FPGSGPUSolveMode.serial,.colored] {
                 let gpu=try FPGSMetalSolver(model:model,options:options,capacity:capacity,solveMode:mode)
+                // Row capacity is sized for one substep's speculative margin.
+                gpu.contactCadence = .everySubstep
                 XCTAssertNotNil(gpu.contactTrees)
                 var state=FPGSState(model:model)
                 gpu.upload(state);try gpu.run(steps:24,dt:dt);gpu.download(into:&state)

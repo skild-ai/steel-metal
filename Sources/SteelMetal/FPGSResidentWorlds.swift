@@ -182,7 +182,7 @@ final class FPGSResidentWorldOps {
             guard let function = library.makeFunction(name: name) else {
                 throw FPGSMetalRunError.invalidContactBuffers("missing resident kernel \(name)")
             }
-            return try device.makeComputePipelineState(function: function)
+            return try device.makeLabeledPipeline(function)
         }
         clear = try pipeline("resident_clear_worlds")
         consume = try pipeline("resident_consume_mask")

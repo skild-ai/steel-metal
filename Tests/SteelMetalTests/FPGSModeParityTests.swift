@@ -159,6 +159,8 @@ final class FPGSModeParityTests: XCTestCase {
     func stepMetal(_ model: FPGSModel, _ configuration: FPGSSolverConfiguration,
                    _ initial: FPGSState, steps: Int, options: FPGSOptions = options) throws -> FPGSState {
         let gpu = try FPGSMetalSolver(model: model, options: options, configuration: configuration)
+        // The CPU oracle detects contacts every substep; compare at that cadence.
+        gpu.contactCadence = .everySubstep
         gpu.upload(initial)
         try gpu.run(steps: steps, dt: 1.0 / 240)
         var state = initial

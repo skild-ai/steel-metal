@@ -35,7 +35,7 @@ final class FPGSResidentContactGuard {
             guard let function = library.makeFunction(name: name) else {
                 throw FPGSMetalRunError.invalidContactBuffers("missing resident kernel \(name)")
             }
-            return try device.makeComputePipelineState(function: function)
+            return try device.makeLabeledPipeline(function)
         }
         count = try pipeline("resident_contact_count")
         flag = try pipeline("resident_contact_flag")

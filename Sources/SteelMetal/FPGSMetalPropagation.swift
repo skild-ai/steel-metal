@@ -12,6 +12,8 @@ final class FPGSMetalPropagation {
     let slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart: MTLBuffer
     let bodyVelocity, bodyList, worldMeta, units, levelStart: MTLBuffer
     let jointShare, bodyMark, artMark, tree: MTLBuffer
+    /// Per world: the rows touching each articulation, in row order (prepare kernel).
+    let rowsByArticulation: MTLBuffer
     /// Threads per world of the colored sweep.
     let coloredThreads: Int
 
@@ -22,7 +24,7 @@ final class FPGSMetalPropagation {
                 throw NSError(domain: "FPGS", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "missing propagation kernel \(name)"])
             }
-            return try device.makeComputePipelineState(function: function)
+            return try device.makeLabeledPipeline(function)
         }
         prepare = try pipeline("fpgs_prop_prepare")
         solveSerial = try pipeline("fpgs_prop_solve_serial")
@@ -61,6 +63,9 @@ final class FPGSMetalPropagation {
         bodyMark = try buffer("body marks", bytes: model.bodyCount * 4)
         artMark = try buffer("articulation marks", bytes: model.articulationCount * 4)
         tree = try buffer("tree factors", bytes: factorFloats * 4)
+        let worldDofs = model.dofCount / max(model.worldCount, 1)
+        rowsByArticulation = try buffer("rows by articulation",
+            bytes: model.worldCount * (worldDofs + 1 + 2 * maxRows) * 4)
     }
 
     /// Classify the step's rows and form the split responses. Runs once per
@@ -75,7 +80,7 @@ final class FPGSMetalPropagation {
             M("bodyJoint"), M("jointArticulation"), M("jointAncestor"), M("artLStart"), gpu.bL,
             dofJoint, dofParent, gpu.bRowJ, gpu.bRowY, gpu.bRowDiag,
             slotBody, ySplit, diagSplit, k01Split, bodyList, worldMeta, units, levelStart,
-            jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount")]
+            jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount"), rowsByArticulation]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         gpu.dispatch(enc, prepare, threads: gpu.model.worldCount)
     }
@@ -91,7 +96,7 @@ final class FPGSMetalPropagation {
             gpu.bRowType, gpu.bRowParent, gpu.bRowMu, gpu.bRowLambda, gpu.bVOut,
             gpu.bPatchSupport, gpu.bRowSolveAux, gpu.bRowRest, gpu.bPatchFrictionAnchor,
             slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart, bodyVelocity,
-            bodyList, worldMeta, units, levelStart]
+            bodyList, worldMeta, units, levelStart, rowsByArticulation, gpu.bModel["dofArticulation"]!]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         enc.dispatchThreadgroups(
             MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),

@@ -111,6 +111,10 @@ final class FPGSResidentProducerTests: XCTestCase {
     func testBranchCopiesContactHistoryBitwiseWithProducer() throws {
         let setup = try Setup(Self.pile(), worlds: 3)
         let (resident, _) = try setup.resident()
+        // Detection every 10 substeps from each run's start: every run below
+        // is a multiple of 10, so the split runs detect at the same absolute
+        // substeps as the uninterrupted reference.
+        resident.contactCadence = .perRun(maxSubsteps: 10)
         let model = setup.compiled.model
         let nq = model.coordCount / 3, nd = model.dofCount / 3
         // World 2 diverges: its own state and history.
@@ -134,6 +138,7 @@ final class FPGSResidentProducerTests: XCTestCase {
         }
         // And equal to an uninterrupted single run of world 0's history.
         let (reference, _) = try setup.resident()
+        reference.contactCadence = .perRun(maxSubsteps: 10)
         try reference.run(steps: 130, dt: Self.dt)
         let uninterrupted = try state(reference, setup.compiled)
         XCTAssertEqual(world(after.q, 0, nq), world(uninterrupted.q, 0, nq))
@@ -143,8 +148,14 @@ final class FPGSResidentProducerTests: XCTestCase {
         let setup = try Setup(Self.pile(spheres: 1), worlds: 1)
         let (resident, producer) = try setup.resident()
         XCTAssertEqual(producer.timeStep, setup.scene.settings.dt)
+        // Detection before every substep anticipates one substep.
+        resident.contactCadence = .everySubstep
         try resident.run(steps: 2, dt: 1.0 / 480.0)
         XCTAssertEqual(producer.timeStep, 1.0 / 480.0)
+        // The default detects once per run and anticipates the whole run.
+        resident.contactCadence = .perRun()
+        try resident.run(steps: 2, dt: 1.0 / 480.0)
+        XCTAssertEqual(producer.timeStep, 2.0 / 480.0)
     }
 
     /// World 1 starts with its bodies settled on the ground (one pair each);

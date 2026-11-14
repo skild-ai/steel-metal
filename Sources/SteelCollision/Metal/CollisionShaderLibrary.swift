@@ -85,7 +85,7 @@ final class CollisionShaderLibrary {
             guard let function = library.makeFunction(name: name) else {
                 throw RigidContactGPUProducer.ProducerError.kernelMissing(name)
             }
-            pipelines[name] = try device.makeComputePipelineState(function: function)
+            pipelines[name] = try device.makeLabeledPipeline(function)
         }
         self.pipelines = pipelines
     }
