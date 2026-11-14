@@ -1,8 +1,8 @@
 import Foundation
 import SteelControl
 import SteelDemos
+import SteelAssets
 import SteelScene
-import SteelSceneIO
 import SteelViewerRender
 
 extension SimulationContent {
@@ -38,41 +38,42 @@ extension SimulationContent {
         }
     }
 
-    /// A scene folder (`scene.json` + `scene.bin`), compiled leniently: features FPGS cannot
-    /// represent exactly are approximated and listed in `notes` (Documentation/SceneToModel.md).
-    /// Timing and solver settings are the scene's. Baked targets play back once per substep, as in
-    /// sim.js, unless `playsTargets` is off. The folder's own world count is used (`SceneCompiler`
-    /// does not replicate a scene).
-    public static func sceneFolder(at url: URL, playsTargets: Bool = true) throws -> SimulationContent {
+    /// A scene description, compiled leniently: what the solver cannot represent exactly is
+    /// approximated and listed in `notes`, with any `extraNotes` (an importer's report) first.
+    /// `worlds > 1` replicates a single-world description. `controller` builds the controller from
+    /// the compiled scene (dof names resolve through `CompiledScene.dof(ofJoint:)`); it runs every
+    /// `controlSubsteps` substeps (default: once per frame).
+    public static func description(_ d: SceneDescription, name: String? = nil, worlds: Int = 1,
+                                   extraNotes: [String] = [], draggable: DragPolicy = .all,
+                                   controlSubsteps: Int? = nil,
+                                   controller: ((CompiledScene) throws -> Controller?)? = nil) throws -> SimulationContent {
         do {
-            let scene = try SteelScene.load(from: url)
-            let compiled = try SceneCompiler.compile(scene, options: SceneCompileOptions(lenient: true))
-            let controller = scene.targets.isEmpty || !playsTargets
-                ? nil : try BakedTargetPlayback(scene: scene, compiled: compiled)
-            var notes = compiled.issues.map(\.description)
-            if let control = scene.document.control, control != .null {
-                notes.append("the scene's demo controller (`control`) is not supported and does not run")
+            let replicated = worlds > 1 ? try d.replicated(worlds: worlds) : d
+            let compiled = try SceneCompiler.compile(replicated, options: SceneCompileOptions(lenient: true))
+            let control = try controller?(compiled)
+            var notes = extraNotes + compiled.issues.map(\.description)
+            if compiled.contactSource == .producer {
+                notes.insert("contacts from SteelCollision's producer, fresh every substep", at: 0)
             }
             return SimulationContent(
-                name: url.standardizedFileURL.lastPathComponent, model: compiled.model,
-                initialState: compiled.initialState, options: compiled.options, capacity: compiled.capacity,
+                name: name ?? d.name, model: compiled.model, initialState: compiled.initialState,
+                options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
-                controlSubsteps: controller == nil ? compiled.substeps : 1, controller: controller,
-                visuals: try VisualScene(scene: scene, compiled: compiled),
-                draggable: dragPolicy(scene.rendering.document.mouseDrag), notes: notes)
+                controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
+                controller: control, visuals: VisualScene(description: replicated, compiled: compiled),
+                draggable: draggable, notes: notes, contacts: compiled.contacts.map(DemoContacts.init(binding:)))
         } catch let error as ViewerError {
             throw error
         } catch {
-            throw ViewerError.load("\(url.path): \(error)")
+            throw ViewerError.load("\(name ?? d.name): \(error)")
         }
     }
 
-    /// `mouse_drag`: absent means free bodies and undriven articulations, as in sim.js.
-    static func dragPolicy(_ mouseDrag: SceneMouseDrag?) -> DragPolicy {
-        switch mouseDrag ?? .undriven {
-        case .none: return .none
-        case .undriven: return .undriven
-        case .all: return .all
-        }
+    /// An imported asset (`SteelAssets`): its description, with the import report in the notes.
+    public static func asset(_ asset: ImportedAsset, name: String, worlds: Int = 1,
+                             controller: ((CompiledScene) throws -> Controller?)? = nil) throws -> SimulationContent {
+        let report = asset.report.ignored.map { "ignored: \($0)" } + asset.report.conversions.map { "converted: \($0)" }
+        return try description(asset.scene, name: name, worlds: worlds, extraNotes: report, controller: controller)
     }
+
 }

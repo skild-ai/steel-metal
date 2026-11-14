@@ -20,9 +20,9 @@ final class ArgumentsTests: XCTestCase {
     }
 
     func testParsesHeadlessOptions() throws {
-        let parsed = try ViewerArguments.parse(["scene", "/tmp/s", "--headless", "--frames", "30", "--output", "/tmp/a.png",
+        let parsed = try ViewerArguments.parse(["urdf", "/tmp/s", "--headless", "--frames", "30", "--output", "/tmp/a.png",
                                                 "--size", "640x480", "--backend", "cpu"])
-        XCTAssertEqual(parsed.command, .scene(URL(fileURLWithPath: "/tmp/s")))
+        XCTAssertEqual(parsed.command, .load("urdf", URL(fileURLWithPath: "/tmp/s")))
         XCTAssertEqual(parsed.headless, ViewerArguments.Headless(frames: 30, output: URL(fileURLWithPath: "/tmp/a.png"),
                                                                  width: 640, height: 480))
         XCTAssertEqual(parsed.configuration.backend, .cpu)
@@ -30,7 +30,7 @@ final class ArgumentsTests: XCTestCase {
 
     func testRejectsBadCommandLines() {
         for arguments in [["demo"], ["demo", "x", "--worlds", "0"], ["demo", "x", "--backend", "gpu"],
-                          ["scene", "/tmp/s", "--worlds", "4"], ["demo", "x", "--headless"],
+                          ["urdf", "/tmp/s", "--scale", "2"], ["demo", "x", "--fixed"], ["demo", "x", "--headless"],
                           ["demo", "x", "--frames", "3"], ["bogus"], ["demo", "x", "--size", "10x10"]] {
             XCTAssertThrowsError(try ViewerArguments.parse(arguments), "\(arguments)") { error in
                 guard case .invalidArgument = error as? ViewerError else { return XCTFail("\(arguments): \(error)") }

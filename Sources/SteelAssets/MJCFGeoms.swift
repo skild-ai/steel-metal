@@ -109,8 +109,10 @@ extension MJCFBuilder {
             report.ignore(path, key, "MuJoCo contact softness/priority has no counterpart")
         }
         guard let shape = try geomShape(a) else { return }
+        // The geom's own material wins over an rgba inherited from a default class (MuJoCo).
         var color = SIMD3<Double>(0.5, 0.5, 0.5)
-        if let rgba = try a.numbers("rgba", count: 4) { color = SIMD3(rgba[0], rgba[1], rgba[2]) }
+        if g.attributes["rgba"] == nil, let m = a.string("material"), let c = materials[m] { color = c }
+        else if let rgba = try a.numbers("rgba", count: 4) { color = SIMD3(rgba[0], rgba[1], rgba[2]) }
         else if let m = a.string("material"), let c = materials[m] { color = c }
         let contype = try a.number("contype") ?? 1, conaffinity = try a.number("conaffinity") ?? 1
         let name = a.string("name") ?? "geom\(scene.shapes.count)"

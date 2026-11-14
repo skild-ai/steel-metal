@@ -1,6 +1,7 @@
 import Foundation
 import SteelDemos
 import SteelViewer
+import SteelViewerNewton
 
 // steel-viewer: run steel-metal demos and scene folders with rendering. See Documentation/Viewer.md.
 
@@ -30,8 +31,11 @@ func run(_ arguments: ViewerArguments) throws {
         return
     case .demo(let name):
         content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
-    case .scene(let folder):
-        content = try SimulationContent.sceneFolder(at: folder, playsTargets: arguments.configuration.usesDefaultController)
+    case .load(let command, _):
+        guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
+            throw ViewerError.invalidArgument("unknown command \(command)")
+        }
+        content = try entry.loader(request)
     }
     for note in content.notes { print("note: \(note)") }
     let backend = arguments.configuration.backend
@@ -48,6 +52,9 @@ func run(_ arguments: ViewerArguments) throws {
         ViewerWindow.run(stage: stage, title: "\(content.name) — steel-viewer")
     }
 }
+
+// Optional front ends register their loaders here (remove a line to drop one).
+NewtonSceneFolderLoader.register()
 
 do {
     let arguments = try ViewerArguments.parse(Array(CommandLine.arguments.dropFirst()))
