@@ -345,7 +345,6 @@ contact-force readback through the ABI.
 - `CapturedNarrowPhaseTests`, `ConvexNarrowPhaseTests`: avbd-metal's captured regressions and its
   CPU convex narrow-phase tests.
 
-Restored solver tests that use the producers are listed in `Tests/Quarantine/README.md`.
 `SteelMetalTests.FPGSResidentProducerTests` covers the resident path: snapshot/restore replay
 (serial and colored), branch and one-world restore into other worlds, per-world isolation of the
 solver's pair capacity and of the producer's `worldPairCapacity` under all three policies,

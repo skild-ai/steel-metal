@@ -143,7 +143,7 @@ FPGS has two contact paths:
   offset), `staticShapes` with world poses, and an analytic ground plane at z = 0.
 - **External contact stream** (`RigidContactStream`, `contactBodyOfShape`): any contact producer
   emitting Newton-convention contacts. No producer for convex hulls exists in this repository yet
-  (the AVBD pipeline that had one was not imported; PLAN.md "Later").
+  (the AVBD pipeline that had one was not imported; see Collision.md).
 
 | Scene | Solver | Kind | Notes |
 | --- | --- | --- | --- |

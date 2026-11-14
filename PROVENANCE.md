@@ -5,7 +5,7 @@ Imported on 2026-11-13 from the private repository `LuckyIYI/avbd-metal`, branch
 
 - `Sources/SimCore`, `Sources/PhysicsFPGS`
 - `Tests/SimCoreTests`, `Tests/PhysicsFPGSTests`
-- `Documentation/FPGS.md`, `Documentation/RigidSleeping.md`
+- `Documentation/FPGS.md`
 - `THIRD_PARTY_NOTICES.md`, `.gitignore`
 
 History was not carried over. Files derived from Newton keep their SPDX headers.

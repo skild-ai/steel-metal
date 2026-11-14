@@ -1,9 +1,17 @@
 # steel-metal
 
 The Steel rigid-body solver on Metal, for reinforcement-learning training and simulation
-engineering on Apple silicon. Simulation only.
+engineering on Apple silicon.
 
-Status: just imported. See [PLAN.md](PLAN.md) for what is here, where it came from and what is next.
+- **Solver:** reduced-coordinate articulations and projected Gauss-Seidel, with a CPU reference
+  and Metal kernels. Serial sweeps for batch throughput, colored sweeps for single-world latency.
+- **Collision:** primitives, tori, convex hulls and compound bodies, batched over worlds.
+- **Assets:** a native scene description, with URDF, MJCF and USDA importers.
+- **Python:** `steel_metal`, with zero-copy numpy and MLX views, per-world reset, branching and
+  snapshots ([Documentation/PythonAPI.md](Documentation/PythonAPI.md)).
+- **Viewer:** the nested `Viewer/` package, on the separate `metal-sim-renderer` repository.
+
+The root package is simulation only: nothing in it imports the renderer.
 
 ## Run a demo
 
@@ -51,6 +59,3 @@ were calibrated on optimised floating point. The fast tier is the default; `FPGS
 long-horizon gauntlets, stack stress, jitter and throughput tests, and throughput tests also
 check GPU load first (`FPGS_PERF_MAX_GPU_LOAD`, default 20%). A few other tests are opt-in
 through their own environment variables and report a skip message naming them.
-
-Tests that need the demo scenes or the AVBD contact producers from `avbd-metal` are set aside in
-[Tests/Quarantine](Tests/Quarantine/README.md), which is not part of any target.

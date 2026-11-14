@@ -292,5 +292,4 @@ closures; this was not investigated further.
   serial schedule's on-chip velocity array (`FPGSMetalModelError.worldDofs`) is accepted on
   serial and must then run colored. Also: catalogue consistency, backend names, batched worlds
   stay identical, and a trajectory round trip. `STEEL_DEMO_SMOKE_FRAMES` raises the frame count.
-- Restored solver tests that only needed demo scenes now run in `SteelMetalTests`; see
-  [Tests/Quarantine/README.md](../Tests/Quarantine/README.md).
+- Solver tests that use demo scenes run in `SteelMetalTests`.
