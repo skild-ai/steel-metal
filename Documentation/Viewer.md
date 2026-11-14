@@ -165,9 +165,18 @@ GPU (`STEEL_BUFFER_BODY_POSITION` / `BODY_ROTATION`), and the viewer binds them
 ### Rendering budget
 
 Fast rendering (the default) stays under 3 ms per frame, CPU encoding plus GPU, at the window's
-default size (2560x1600 backing pixels) on an M5. Measured per pass with Metal System Trace on
-`robotdrop`: Main PBR pass 1.7 ms, edge antialiasing 0.6 ms, shadow map 0.2 ms, pose instances
-0.02 ms, CPU encoding 0.1 to 0.3 ms. GTAO (about 5.6 ms: its depth, back faces, AO, spatial and
+default size (2560x1600 backing pixels) on an M5. Measured per pass with Metal System Trace on the
+live window (GPU ms per frame, the solver running concurrently):
+
+| Scene | Pose instances | Shadow map | Main PBR pass | Edge AA | Frame | Before (old defaults) |
+| --- | --- | --- | --- | --- | --- | --- |
+| box_turn | 0.00 | 0.67 | 1.69 | 0.58 | 2.8 | 5.3 |
+| hand_stairs | 0.00 | 0.14 | 2.25 | 0.49 | 2.8 | 8.4 |
+| toaster | 0.00 | 0.44 | 0.75 | 0.28 | 1.4 | 2.8 |
+| jenga | 0.00 | 0.44 | 1.31 | 0.79 | 2.4 | |
+| robotdrop | 0.01 | 0.08 | 1.13 | 0.32 | 1.5 | 5.5 |
+
+CPU encoding is 0.1 to 0.3 ms per frame. GTAO (about 5.6 ms: its depth, back faces, AO, spatial and
 visibility passes) and contact shadows (0.75 ms plus the 0.13 ms surface prepass either needs) are
 off by default and can be switched on in the settings panel. The view asks for at least 120
 frames per second and lets the display's vsync set the pace: asking for exactly a 60 Hz panel's 60

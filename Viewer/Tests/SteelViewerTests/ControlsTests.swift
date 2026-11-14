@@ -28,7 +28,7 @@ final class ArgumentsTests: XCTestCase {
         XCTAssertEqual(parsed.configuration.backend, .cpu)
     }
 
-    func testRejectsBadCommandLines() {
+    func testRejectsBadCommandLines() throws {
         for arguments in [["demo"], ["demo", "x", "--worlds", "0"], ["demo", "x", "--backend", "gpu"],
                           ["urdf", "/tmp/s", "--scale", "2"], ["demo", "x", "--fixed"], ["demo", "x", "--headless"],
                           ["demo", "x", "--frames", "3"], ["bogus"], ["demo", "x", "--size", "10x10"]] {
