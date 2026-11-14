@@ -63,8 +63,9 @@ to 1e-7 m per body in flight except for a 1e-4 rad/s per step drift of the angul
 of the free-root damping `d dt w`; moving the damping after integration (D5) closed it and
 `multi_world`'s spinning boxes with it. `floating_base_propagation` matches in flight; its error starts
 at the first leg contact (one capsule-end anchor on an articulated link) and is identical on CPU and
-Metal, while the same contacts under the immediate response match: the difference is in the
-propagation sweep and is not yet isolated.
+Metal, while the same contacts under the immediate response match, and it is unchanged when both
+Newton and steel-metal use point friction (`friction_anchor_beta=0`: 5.9e-5 m at step 52): the
+difference is in the propagation sweep, not in the friction formulation, and is not yet isolated.
 
 **Update (ws/parity):** the compiler now starts from `FPGSOptions.newtonSteel` (semi-implicit Euler,
 no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
