@@ -14,6 +14,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case narrowPhase
     case contactSortBlocks
     case contactSortMerge
+    /// Marks the detected contacts that the body-pair reduction keeps.
+    case contactReduce
     /// Keeps the frame's contact candidates and writes the ones in reach each substep.
     case contactRefresh
     case prepare
@@ -28,6 +30,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .narrowPhase: return ["NarrowPhase.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh: return ["ContactRefresh.metal"]
+        case .contactReduce: return ["Articulation.metal", "Prepare.metal"]
         case .prepare: return ["Articulation.metal", "Prepare.metal"]
         case .solve: return ["Articulation.metal", "Solve.metal"]
         }
@@ -37,7 +40,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// in later ones only when the solve asks for it.
     public var detectsContacts: Bool {
         switch self {
-        case .shapePoses, .broadPhase, .narrowPhaseArguments, .narrowPhase, .contactSortBlocks, .contactSortMerge: return true
+        case .shapePoses, .broadPhase, .narrowPhaseArguments, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
         case .contactRefresh, .prepare, .solve: return false
         }
     }
@@ -52,6 +55,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactSortBlocks: return "contact_sort_blocks"
         case .contactSortMerge: return "contact_sort_merge"
         case .contactRefresh: return "contact_refresh"
+        case .contactReduce: return "reduce_detected"
         case .prepare: return "prepare"
         case .solve: return "solve"
         }

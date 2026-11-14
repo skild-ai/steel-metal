@@ -517,7 +517,8 @@ struct Solve {
     // inverse joint-space inertia per dof, NDA entries each, rebuilt at the start of the solve.
     device float* joint_response;
     // For contact detection: every body's twist after the last substep (two records per body),
-    // then every body's twist when contacts were last detected.
+    // every body's twist when contacts were last detected, and where that twist would have carried
+    // each body's centre by now.
     device float4* motion;
     // Indirect dispatch arguments of the detection stages, and of the narrow phase.
     device uint* detection_arguments;
@@ -1610,34 +1611,44 @@ struct Solve {
     // Counters the host reads: peaks of contacts, colors, units and pairs, the last step's values,
     // sleeping nodes and dense rows. Then reset the pair and contact counts for the next substep.
     // After the substep: publish every body's twist for the detection stages, and decide whether
-    // they run in the next substep. They always do in a frame's first substep. In a later one they
-    // do when a body's twist has changed since the last detection by enough to carry it, in the
-    // rest of the frame, further than its slack (detection_slack) from where that detection
-    // assumed; gravity's share of the change is allowed for in the candidates.
+    // they run in the next substep. They always do in a frame's first substep: contacts are
+    // detected once per frame, from each body's motion at that moment.
+    //
+    // With a detection slack set, they also run in a later substep when a body has left the path
+    // the last detection assumed for it by more than that fraction of its bounding radius: its
+    // centre is that far from where its velocity then would have carried it, or its spin has
+    // changed by enough to turn it that far in the rest of the frame. A contact the candidates
+    // missed is then found while the bodies overlap by about that much at most. Without a slack
+    // such a contact is found at the next frame.
     void request_detection(uint worker) {
         const Bodies table = bodies();
         const float remaining = params.frame_dt * float(params.substeps - params.substep - 1u) / float(params.substeps);
-        const float fall = length(params.gravity.xyz) * params.frame_dt;
         bool outran = false;
         for (uint b = worker; b < NB; b += solve_threads) {
             const float4 v = body_twist[b * 2u], w = body_twist[b * 2u + 1u];
             motion[b * 2u] = v; motion[b * 2u + 1u] = w;
-            const float radius = table.radius(int(b));
-            const float strayed = max(length(v.xyz - motion[2u * NB + b * 2u].xyz) - fall, 0.0f) + length(w.xyz - motion[2u * NB + b * 2u + 1u].xyz) * radius;
-            outran = outran || strayed * remaining > detection_slack * radius;
+            const float3 assumed = motion[4u * NB + b].xyz + motion[2u * NB + b * 2u].xyz * params.dt;
+            motion[4u * NB + b] = float4(assumed, 0);
+            const float slack = params.detection_slack * table.radius(int(b));
+            const float turned = length(w.xyz - motion[2u * NB + b * 2u + 1u].xyz) * table.radius(int(b)) * remaining;
+            outran = outran || (params.detection_slack > 0 && (distance(poses[P_BODY + b * 2u].xyz, assumed) > slack || turned > slack));
         }
         if (outran) { store(&counters[3], 1u); }
         threadgroup_barrier(mem_flags::mem_device);
         const bool detect = params.substep + 1u == params.substeps || load(&counters[3]) != 0u;
         if (detect) {
-            for (uint b = worker; b < NB; b += solve_threads) { motion[2u * NB + b * 2u] = body_twist[b * 2u]; motion[2u * NB + b * 2u + 1u] = body_twist[b * 2u + 1u]; }
+            for (uint b = worker; b < NB; b += solve_threads) {
+                motion[2u * NB + b * 2u] = body_twist[b * 2u]; motion[2u * NB + b * 2u + 1u] = body_twist[b * 2u + 1u];
+                motion[4u * NB + b] = poses[P_BODY + b * 2u];
+            }
         }
         if (worker != 0u) { return; }
         store(&counters[3], detect ? 1u : 0u);
         // Threadgroup counts of shape poses, broad phase, narrow-phase arguments, contact sort
-        // blocks and merge; all zero when detection is skipped, and the narrow phase's with them.
-        const uint3 groups[5] = {uint3((NS + 63u) / 64u, 1u, 1u), uint3((NS + 15u) / 16u, (NS + 15u) / 16u, 1u), uint3(1u), uint3(MAXC / CSB, 1u, 1u), uint3(8u, 1u, 1u)};
-        for (uint stage = 0; stage < 5u; stage++) {
+        // blocks and merge, and contact reduction; all zero when detection is skipped, and the
+        // narrow phase's with them.
+        const uint3 groups[6] = {uint3((NS + 63u) / 64u, 1u, 1u), uint3((NS + 15u) / 16u, (NS + 15u) / 16u, 1u), uint3(1u), uint3(MAXC / CSB, 1u, 1u), uint3(8u, 1u, 1u), uint3(1u)};
+        for (uint stage = 0; stage < 6u; stage++) {
             for (uint k = 0; k < 3u; k++) { detection_arguments[stage * 4u + k] = detect ? groups[stage][k] : 0u; }
         }
         if (!detect) { narrow_arguments[0] = 0u; narrow_arguments[1] = 0u; narrow_arguments[2] = 0u; }

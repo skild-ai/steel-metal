@@ -452,7 +452,9 @@ public enum ColoredScenePacker {
             return index
         }
         let frictionMode = try named("friction_mode", "fixed_normal", among: frictionModes)
-        let longestFirst = try named("propagation_color_order", "contact", among: ["contact", "longest_first"]) == 1
+        // Contacts are colored in contact order, once per detection; the other order Steel offers
+        // (longest first, by row count) needs the rows, which change every substep.
+        let longestFirst = try named("propagation_color_order", "contact", among: ["contact"]) == 1
         for (key, standard) in [("enable_bilateral_preelimination", 0.0), ("propagation_same_articulation_rows", 0.0), ("update_mass_matrix_interval", 1.0)] {
             if !options[key].isAbsent && options[key].number != standard { throw ColoredSceneError.unsupported("solver.\(key) = \(options[key].raw ?? "nil")") }
         }

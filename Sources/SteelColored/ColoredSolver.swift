@@ -20,7 +20,7 @@ private struct StepParameters {
     var drivenDofs: UInt32 = 0
     var integralCount: UInt32 = 0
     var regularization: Float = 0
-    var pad1: Float = 0
+    var detectionSlack: Float = 0
     var pad2: Float = 0
     /// The grabbed point in its body's frame, with the body index in w.
     var pickLocal = SIMD4<Float>()
@@ -52,6 +52,13 @@ public final class ColoredSolver {
     public var iterations: Int
     /// Gravity. Starts at the scene's.
     public var gravity: SIMD3<Float>
+    /// Contacts are detected once per frame, from each body's motion at that moment. With a slack,
+    /// they are detected again within the frame when a body leaves the path that motion gave it
+    /// by more than this fraction of its bounding radius, so a contact the candidates missed is
+    /// found while the bodies overlap by about that much at most; on scenes full of bouncing or
+    /// pouring bodies that is most substeps. Nil: once per frame only, and such a contact is found
+    /// at the next frame.
+    public var detectionSlack: Float?
     /// Whether the scene's baked joint targets drive its joints. Turn off to leave the targets
     /// where they are.
     public var playsBakedTargets = true
@@ -75,7 +82,8 @@ public final class ColoredSolver {
     private let jointResponse: MTLBuffer
     /// The contact candidates (ContactRefresh.metal): a header, then eight records each.
     private let candidates: MTLBuffer
-    /// Every body's twist after the last substep, then every body's twist at the last detection
+    /// Every body's twist after the last substep, every body's twist at the last detection, and
+    /// the path that twist gives each body's centre
     /// (`request_detection` in Solve.metal).
     private let motion: MTLBuffer
     /// Indirect arguments of the detection stages, which the solve fills each substep.
@@ -121,8 +129,8 @@ public final class ColoredSolver {
         }
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
         candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
-        motion = try makeBuffer(max(4 * (try constant("NB")), 1) * 16, "body motion")
-        detectionArguments = try makeBuffer(5 * 16, "detection arguments")
+        motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
+        detectionArguments = try makeBuffer(Self.detectionOrder.count * 16, "detection arguments")
         parameters = try makeBuffer(parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
 
         bodyTable = try constant("SF_BODY")
@@ -136,7 +144,9 @@ public final class ColoredSolver {
             (.narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil, size(32)),
             (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], nil, size(512)),
             (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], nil, size(256)),
-            (.contactRefresh, [(2, .poses), (4, .counters), (6, .contacts)], size(1), size(1024)),
+            (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations)],
+             nil, size(try constant("PWG"))),
+            (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule)], size(1), size(1024)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations)],
              size(1), size(try constant("PWG"))),
             (.solve, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
@@ -181,8 +191,8 @@ public final class ColoredSolver {
         buffers[.counters]!.contents().storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
         let shapes = Int(scene.constants["NS"] ?? 0), contacts = Int(scene.constants["MAXC"] ?? 0), block = Int(scene.constants["CSB"] ?? 1)
         let groups: [[UInt32]] = [[UInt32((shapes + 63) / 64), 1, 1], [UInt32((shapes + 15) / 16), UInt32((shapes + 15) / 16), 1], [1, 1, 1],
-                                  [UInt32(contacts / block), 1, 1], [8, 1, 1]]
-        let arguments = detectionArguments.contents().bindMemory(to: UInt32.self, capacity: 20)
+                                  [UInt32(contacts / block), 1, 1], [8, 1, 1], [1, 1, 1]]
+        let arguments = detectionArguments.contents().bindMemory(to: UInt32.self, capacity: groups.count * 4)
         for (stage, counts) in groups.enumerated() { for (k, count) in counts.enumerated() { arguments[stage * 4 + k] = count } }
         frame = 0; substepCount = 0; phase = 0; pick = nil
     }
@@ -291,7 +301,7 @@ public final class ColoredSolver {
     }
 
     /// The stages whose threadgroup counts the solve writes to `detectionArguments`, in its order.
-    private static let detectionOrder: [ColoredStage] = [.shapePoses, .broadPhase, .narrowPhaseArguments, .contactSortBlocks, .contactSortMerge]
+    private static let detectionOrder: [ColoredStage] = [.shapePoses, .broadPhase, .narrowPhaseArguments, .contactSortBlocks, .contactSortMerge, .contactReduce]
 
     private func encode(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
@@ -329,6 +339,7 @@ public final class ColoredSolver {
         block.drivenDofs = playsBakedTargets ? scene.settings.drivenDofs : 0
         block.integralCount = scene.settings.integralCount
         block.regularization = scene.settings.regularization
+        block.detectionSlack = detectionSlack ?? 0
         if let pick { block.pickLocal = pick.local; block.pickTarget = pick.target }
         (parameters.contents() + slot * parameterStride).storeBytes(of: block, as: StepParameters.self)
     }

@@ -4,10 +4,12 @@ import SteelColored
 
 // Runs scene folders on the colored backend and reports the simulation's GPU time per frame.
 //
-//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--profile N] [--poses FILE]
+//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--detection-slack X] [--profile N] [--poses FILE]
 //
 // --pace HZ submits one frame per display interval, as a viewer does, instead of back to back.
 // --no-keep-warm lets the GPU clock down between paced frames, to measure what that costs.
+// --detection-slack X detects contacts again within a frame when a body strays X bounding radii
+//   from its assumed path (default: once per frame only).
 // --profile N then steps N more frames one dispatch at a time and prints each stage's share.
 // --poses FILE writes the final body poses (8 floats per body) of the last scene.
 
@@ -18,6 +20,7 @@ func fail(_ message: String) -> Never {
 
 var folders: [String] = [], frames = 240, warmup = 120
 var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0
+var detectionSlack: Float?
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
     let argument = arguments.removeFirst()
@@ -37,6 +40,9 @@ while !arguments.isEmpty {
         pace = rate
     case "--poses": posesPath = value()
     case "--no-keep-warm": keepWarm = false
+    case "--detection-slack":
+        guard let slack = Float(value()), slack > 0 else { fail("--detection-slack needs a positive number") }
+        detectionSlack = slack
     case "--profile":
         guard let count = Int(value()) else { fail("--profile needs a whole number") }
         profiled = count
@@ -48,11 +54,12 @@ while !arguments.isEmpty {
 guard !folders.isEmpty else { fail("usage: steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--poses FILE]") }
 guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
 
-print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
+print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
 for folder in folders {
     do {
         let scene = try ColoredScenePacker.pack(sceneFolder: URL(fileURLWithPath: folder))
         let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
+        solver.detectionSlack = detectionSlack
         var times: [Double] = []
         for index in 0..<(warmup + frames) {
             if let pace { Thread.sleep(forTimeInterval: 1 / pace) }
@@ -66,8 +73,8 @@ for folder in folders {
         let finite = (0..<scene.bodyCount * 8).allSatisfy { floats[$0].isFinite }
         let statistics = solver.statistics
         let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
-        print(String(format: "%@ %6.2f ms  (worst %6.2f)  %4d bodies  %5d contacts  %2d colors  %@", name, times[times.count / 2], times[times.count - 1],
-                     scene.bodyCount, statistics.contacts, statistics.colors, finite ? "" : "NOT FINITE"))
+        print(String(format: "%@ %6.2f ms  (worst %6.2f)  %4d bodies  %5d contacts  %2d colors  %3d asleep  %@", name, times[times.count / 2], times[times.count - 1],
+                     scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes, finite ? "" : "NOT FINITE"))
         if profiled > 0 {
             var seconds: [ColoredStage: Double] = [:]
             for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }
