@@ -8,7 +8,7 @@ buffers, which MLX and numpy read and write without copying.
 ```
 your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h (ABI version 3)              Sources/SteelC (Swift, @_cdecl)
+        |  C ABI: steel.h (ABI version 5)              Sources/SteelC (Swift, @_cdecl)
         v
 SteelResidentSolver on Metal                            Sources/SteelMetal
   + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
@@ -77,7 +77,7 @@ does not crash the process.
 
 ```python
 sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_iterations=0,
-             solve_mode="serial", contact_response="immediate", preset="default",
+             contact_response="immediate", preset="default",
              on_failure="raise", max_rows_per_world=64, max_contact_pairs_per_world=16,
              world_parameters=None, contacts="auto")
 ```
@@ -214,14 +214,14 @@ range and appear once. A rejected call raises `InvalidArgumentError` and changes
 
 | Call | What it does |
 | --- | --- |
-| `sim.branch(source, targets)` | Copy the complete state of world `source` to `targets` on the GPU: q, qd and all solver history (warm-start impulses, friction anchors with their step stamps, staged contacts, colored-schedule colors, row impulses, closure fracture, kinetic integrator step control, mass factor). Under identical controls the targets then step bitwise as the source does, and the source's own trajectory is unchanged. A target equal to the source is ignored; controls and reset templates are not copied; a failed source makes its targets failed. |
+| `sim.branch(source, targets)` | Copy the complete state of world `source` to `targets` on the GPU: q, qd and all solver history (warm-start impulses, friction anchors with their step stamps, staged contacts, row impulses, closure fracture, kinetic integrator step control, mass factor). Under identical controls the targets then step bitwise as the source does, and the source's own trajectory is unchanged. A target equal to the source is ignored; controls and reset templates are not copied; a failed source makes its targets failed. |
 | `snap = sim.snapshot(worlds=None)` | Capture that complete state of chosen worlds into GPU memory (a `Snapshot`, freed with the object). |
 | `sim.restore(snap, worlds=None)` | Write it back: the snapshot's i-th world into `worlds[i]` (default: where it came from). A one-world snapshot may be restored into any number of worlds. Step stamps in the history are shifted by the steps taken since the capture, so a restored world replays bitwise what followed the snapshot. Time keeps counting. |
 
 Why history matters: restoring q and qd alone (`set_state`) clears the history, and the next
 steps differ (friction anchors and warm starts are gone). The tests check both: branched and
-restored worlds replay bitwise, a state-only copy does not. Bitwise replay holds in the serial
-solve mode on one machine and build (see [Determinism](#determinism-and-seeds)); with
+restored worlds replay bitwise, a state-only copy does not. Bitwise replay holds on one machine
+and build (see [Determinism](#determinism-and-seeds)); with
 `massMatrixInterval > 1` (not exposed in Python) a restore whose step shift is not a multiple of
 the interval refreshes every world's mass factor.
 
@@ -288,12 +288,10 @@ incomplete.
 
 ### Solve configuration
 
-`solve_mode` and `contact_response` are Newton's `SolverSteel(solve_mode=...,
-articulated_contact_response=...)` (Documentation/Modes.md): `"serial"` (one SIMD group per
-world, for large batches) or `"colored"` (independent contacts in parallel, for few large
-worlds); `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"`
-(body-space rows propagated through the trees). Newton raises `ValueError` for colored without
-propagation; here that is `InvalidArgumentError` (a `ValueError`). `preset="newton"` selects
+Every sim runs Newton's `solve_mode="serial"` (one SIMD group per world, for large batches;
+Documentation/Modes.md). `contact_response` is Newton's `articulated_contact_response`:
+`"immediate"` (dense rows over the articulation's coordinates) or `"propagation"` (body-space rows
+propagated through the trees). `preset="newton"` selects
 `SteelOptions.newtonSteel`, Newton's equations for the golden-replay differences
 (semi-implicit Euler, Steel bias, no warm start, ...); `iterations` and `velocity_iterations`
 apply on top of either preset.
@@ -314,7 +312,7 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 
 | Exception | When | State afterwards |
 | --- | --- | --- |
-| `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, Newton-invalid configuration, closed sim | Unchanged |
+| `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, unknown configuration value, closed sim | Unchanged |
 | `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
 | `CapacityError` | Constraint rows exceeded `max_rows_per_world`, or contact pairs exceeded `max_contact_pairs_per_world` (strict policy). The message names the worlds and the demand. | Those worlds are failed |
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
@@ -329,14 +327,12 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 The simulator has no random number generator and takes no seed. Randomness belongs to the
 experiment: draw initial states, actions and model parameters with `mx.random` or numpy under
 your own seed, and pass them in with `set_state`, `set_reset_state`, the inputs and
-`world_parameters`. With the serial solve mode, the same inputs on the same machine and build
-give bitwise-identical trajectories, also after `reset`, `branch` and `restore`. Each world
+`world_parameters`. The same inputs on the same machine and build give bitwise-identical
+trajectories, also after `reset`, `branch` and `restore`. Each world
 depends only on its own inputs, so changing one world's actions leaves every other world bitwise
 unchanged. Pipelined steps give the same results as blocking ones. The tests check all of this.
 
-What is not guaranteed: bitwise equality across GPU families or OS and driver versions, or
-between serial and colored mode. Colored mode reduces in parallel, and with
-`concurrentContactsPerBody > 1` it accumulates atomically, which is not reproducible.
+What is not guaranteed: bitwise equality across GPU families or OS and driver versions.
 `step(substeps=4)` and four `step(substeps=1)` calls agree to within float rounding (the test
 uses 1e-6).
 
@@ -660,7 +656,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` (ABI version 3) is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 5) is the full contract. In short:
 
 ```c
 steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc{..., name, joint_name})
@@ -669,7 +665,7 @@ steel_model_add_shape(model, link, steel_shape_desc{type, size, pose, friction, 
 steel_model_link_count / shape_count / get_link_info(model, link, &steel_link_info)
 steel_model_load(path, steel_load_options{fixed_base, scale, lenient}, &model)   // URDF, MJCF, USDA
 steel_model_get_import_report(model, &text)          // kind \t element \t attribute \t reason per line
-steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, contact_response, options_preset,
+steel_sim_create(model, steel_sim_desc{worlds, dt, contact_response, options_preset,
                  failure_policy, contacts, iterations, ..., per-world parameter arrays}, &sim) / destroy
 steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count, shapes, pipeline
 steel_sim_get_link_info(sim, link, &info)            // names, joint type, parent, coord/dof ranges, drive, limits
@@ -698,7 +694,8 @@ ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `stee
 (URDF, MJCF, USDA), added `steel_load_options.lenient` (version-3 callers' smaller struct is
 still accepted), `STEEL_ERROR_ASSET`, `STEEL_ERROR_UNSUPPORTED_FEATURE`,
 `steel_last_error_element` and `steel_model_get_import_report`; links and shapes added to a
-loaded model join its description.
+loaded model join its description. ABI 5 removed `steel_sim_desc.solve_mode` and
+`STEEL_SOLVE_SERIAL`/`STEEL_SOLVE_COLORED`: every sim runs the serial sweep.
 
 ## Distribution: finding the shaders
 

@@ -4,7 +4,8 @@ The Steel rigid-body solver on Metal, for reinforcement-learning training and si
 engineering on Apple silicon.
 
 - **Solver:** reduced-coordinate articulations and projected Gauss-Seidel, with a CPU reference
-  and Metal kernels. Serial sweeps for batch throughput, colored sweeps for single-world latency.
+  and Metal kernels. Serial sweeps (one SIMD group per world) for batch throughput; the
+  single-world latency path is a separate backend in progress ([Documentation/Modes.md](Documentation/Modes.md)).
 - **Collision:** primitives, tori, convex hulls and compound bodies, batched over worlds.
 - **Assets:** a native scene description, with URDF, MJCF and USDA importers.
 - **Python:** `steel_metal`, with zero-copy numpy and MLX views, per-world reset, branching and
@@ -22,7 +23,7 @@ swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTe
 swift run -c release --package-path Viewer steel-viewer mjcf Tests/SteelAssetsTests/Fixtures/hopper.xml
 swift run -c release --package-path Viewer arm-push-box     # a URDF arm scripted by joint name
 swift run -c release --package-path Viewer steel-viewer scene Conformance/golden/floating_base
-swift run -c release --package-path Viewer steel-viewer demo armsweep --worlds 16 --backend metal-serial
+swift run -c release --package-path Viewer steel-viewer demo armsweep --worlds 16 --backend metal
 swift run -c release --package-path Viewer steel-viewer demo pyramid --headless --frames 90 --output pyramid.png
 ```
 

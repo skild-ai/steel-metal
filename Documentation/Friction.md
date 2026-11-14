@@ -75,8 +75,8 @@ are rejected; `contact_regularization`, `cfm`, `relaxation`, `contact_speculativ
    friction is within 5 % of its Coulomb radius while the motion at the anchor opposes it.
 
 The CPU oracle and the Metal kernels follow `fp` statement by statement; `SteelNewtonFrictionTests`
-checks the region and anchor geometry directly and the CPU oracle against `.throughput`,
-`.serialPropagation` and `.latency` on tumbling, landing boxes.
+checks the region and anchor geometry directly and the CPU oracle against Metal with the
+immediate and the propagation response on tumbling, landing boxes.
 
 Differences that remain (equivalent):
 
@@ -94,8 +94,6 @@ Differences that remain (equivalent):
   fallbacks.
 - **Capacity.** A pair is emitted whole or not at all when a world's row capacity runs out; Newton
   drops rows per contact and flags `constraint_overflow`.
-- **Legacy colored schedule.** `SteelMetalSolver(solveMode: .colored)` with the immediate response
-  (not a Newton mode) rejects Newton's friction; `.latency` (colored + propagation) supports it.
 
 ## Goldens
 

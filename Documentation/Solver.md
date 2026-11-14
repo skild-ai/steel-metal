@@ -7,25 +7,19 @@ Steel solves rigid bodies and articulation trees on CPU or Metal. Use
 
 ## GPU execution
 
-- **Serial** prioritizes throughput across independent worlds. Narrow
-  articulated batches automatically pack independent worlds into SIMD lanes;
-  wider worlds use cooperative work within each world.
-- **Colored** prioritizes interaction latency within a world. Independent
-  contact groups run in parallel; contacts sharing a responding articulation
-  run in separate waves. Greedy coloring can change their relative sweep order.
-  Switching modes changes scheduling, not physical parameters or iteration budgets.
-
-Both Metal schedules update the original generalized velocity blocks directly.
-Colored independent rigid bodies retain one SIMD group per contact unit without
-converting responses or velocities through a separate world-space COM state.
-Their warm-start responses accumulate in row order. This avoids coordinate
-round trips and duplicate response/velocity buffers; no tuning flags are needed.
+The Metal solve is serial (Newton's `solve_mode="serial"`): one SIMD group per
+world walks the world's rows in order, prioritizing throughput across
+independent worlds. Narrow articulated batches automatically pack independent
+worlds into SIMD lanes, one lane per world. Rows update the original
+generalized velocity blocks directly. The latency path (contacts of one world
+solved concurrently) is the separate SteelColored backend, not yet available
+(Documentation/Modes.md).
 
 Use the resident state/control/contact interfaces to avoid per-step host
 round trips. External contact streams use the shared collision producer and
 retain contact identities for warm starting. See the
 [shader scheduling notes](../Sources/SteelMetal/Shaders/README.md) for storage
-and pair-group invariants.
+invariants.
 
 Finite-effort implicit drives warm-start their saved position-pass impulses,
 clamped to the current timestep's effort bounds. Their compiled row prefix is
@@ -127,9 +121,8 @@ Selection is per articulation. Loop-coupled trees, non-root free joints and
 unsupported floating-root armatures retain the existing integration. Models
 without eligible trees allocate no adaptive workspace. Both angular motion
 and internal radial slider travel participate in the cheap-motion check.
-Serial batches use private scratch; colored execution cooperates within a
-SIMD group using shared scratch when it fits, otherwise the same GPU equations
-use private scratch. No public tuning flag is required. Exhausting the bounded
+Each articulation's flow uses private per-thread scratch. No public tuning flag
+is required. Exhausting the bounded
 integration budget reports a failed step instead of silently clamping speed.
 The CPU reference retains its existing integrator.
 
@@ -255,8 +248,7 @@ Integration changes must pass release kernels both with and without Metal
 shader validation; instrumentation can change optimizer behavior.
 
 The same scene gate includes `grasp-120-12`, `grasp-120-16`, `grasp-240-12` and
-`grasp-240-16`: ten-second holds plus lift, placement and release in both GPU
-modes. Select cases with `Tools/run_steel_scene_gate.py --case ... --output ...`.
+`grasp-240-16`: ten-second holds plus lift, placement and release on Metal. Select cases with `Tools/run_steel_scene_gate.py --case ... --output ...`.
 It verifies the full horizon and unchanged slip, penetration, tracking and
 effort gates. `--max-load` sets the per-case GPU utilization threshold.
 
@@ -269,7 +261,7 @@ Two opt-in benchmarks compare the actual GPU paths with AVBD:
 
 - `SteelBackendLatencyTests.testMatchedFrameLatency` measures completed demo
   frames without rendering. Set `STEEL_BACKEND_LATENCY_OUTPUT` to a JSON path,
-  `STEEL_BACKEND_LATENCY_BACKEND=avbd|colored|serial`, and select
+  `STEEL_BACKEND_LATENCY_BACKEND=avbd|serial`, and select
   `STEEL_BACKEND_LATENCY_SCENE` / `STEEL_BACKEND_LATENCY_SCALE`. Defaults are
   RobotDrop, scale 2, 180 frames, four substeps and three configured passes.
   AVBD gets three iterations; Steel gets two position and one velocity pass.

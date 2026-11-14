@@ -304,7 +304,7 @@ enable_joint_limits: true}` and adds the scene's own. Options seen in the 42 sce
 | `friction_anchor_beta` | 0, 0.2 | 0.2 (forced 0 by coupled friction modes, compliance, torsional rolling) |
 | `contact_warmstart` | true | false |
 | `enable_sleeping` | true | false |
-| `contact_response` | "immediate", "propagation_colored" | not read by sim.js |
+| `contact_response` | "immediate", "propagation_colored" | not read by sim.js; steel-metal rejects "propagation_colored" (Newton's colored mode) |
 | `friction_mode` | "bisection_desaxce" | "fixed_normal" |
 | `drive_mode` | "rows" | implicit drives |
 | `nesterov_momentum` | true | false |

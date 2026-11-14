@@ -304,6 +304,8 @@ From `solvers/steel/cpu_fallback.py:32-56` (`reject_cpu_unsupported_features`) a
 Also not covered: **the CUDA colored sweep**. On CPU `solve_mode="colored"` runs the serial propagation
 sweep (Newton warns: "its row order and results differ from CUDA"). `floating_base_propagation`
 therefore pins down the propagation response in serial order, not the colored order of a GPU.
+steel-metal does not run `solve_mode="colored"` and rejects this golden's scene
+(Documentation/Conformance.md).
 
 ### Supported on CPU but not in these goldens
 

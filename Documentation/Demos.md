@@ -88,11 +88,10 @@ demos run as before. What changed, 120 frames of 4 substeps, release build, 2026
 | `chainmail` | rings pass through each other and fall to z = -12 at the 20 m/s speed cap | rings collide and stay up: lowest body at z = 2.4, peak speed 1.3 (CPU) to 7 m/s (Metal) |
 | `car` | wheels have no contacts; the car rests on its chassis, peak speed about 2 m/s | the tires touch the track: lowest body 0.03 (CPU) to 0.28 m (Metal) lower, peak speed 4 (CPU) to 7 m/s (Metal) |
 | `cargo` | only each tote's centred base collides; all totes end at the same height (top body z = 0.35) | totes stack on each other (top body z = 1.69) |
-| `treadmill` | not runnable | runs on CPU and both Metal modes with finite state and no solver error (peak speed 5 to 10 m/s) |
+| `treadmill` | not runnable | runs on CPU and Metal with finite state and no solver error (peak speed 5 to 10 m/s) |
 
-Cost per solver step on the producer: `chainmail` 1.7 ms (CPU), 16.7 ms (Metal serial), 2.5 ms
-(Metal colored); `car` 0.1 / 2.1 / 2.4 ms; `cargo` 0.2 / 1.8 / 1.1 ms; `treadmill` 0.2 / 2.9 /
-2.3 ms (Metal look-ahead = one substep). The Metal numbers include a host round trip per substep; the GPU was shared with other
+Cost per solver step on the producer: `chainmail` 1.7 ms (CPU), 16.7 ms (Metal); `car` 0.1 /
+2.1 ms; `cargo` 0.2 / 1.8 ms; `treadmill` 0.2 / 2.9 ms (Metal look-ahead = one substep). The Metal numbers include a host round trip per substep; the GPU was shared with other
 work.
 
 Host round trip (before) against the resident loop (after), wall-clock ms per solver step
@@ -102,18 +101,15 @@ shared with other agents' jobs, so differences under about 20% are noise; 60 fra
 
 | Demo | Backend | Worlds | Before | After | World-steps/s after |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `chainmail` | metal-serial | 1 | 28.9 | 28.1 | 36 |
-| `chainmail` | metal-colored | 1 | 6.1 | 5.7 | 177 |
-| `cargo` | metal-serial | 1 | 3.5 | 2.9 | 341 |
-| `cargo` | metal-colored | 1 | 1.9 | 2.1 | 467 |
-| `car` | metal-serial | 1 | 3.9 | 3.2 | 310 |
-| `car` | metal-colored | 1 | 3.3 | 3.9 | 257 |
-| `chainmail` | metal-serial | 64 | 42.7 | 36.6 | 1,750 |
-| `cargo` | metal-serial | 64 | 4.2 | 3.6 | 17,600 |
-| `car` | metal-serial | 64 | 18.9 | 5.9 | 10,900 |
-| `cargo` | metal-serial | 1,024 | 56.7 | 13.4 | 76,700 |
-| `car` | metal-serial | 1,024 | 1,478 | 28.0 | 36,600 |
-| `chainmail` | metal-serial | 1,024 | 1,419 | 479 | 2,140 |
+| `chainmail` | metal | 1 | 28.9 | 28.1 | 36 |
+| `cargo` | metal | 1 | 3.5 | 2.9 | 341 |
+| `car` | metal | 1 | 3.9 | 3.2 | 310 |
+| `chainmail` | metal | 64 | 42.7 | 36.6 | 1,750 |
+| `cargo` | metal | 64 | 4.2 | 3.6 | 17,600 |
+| `car` | metal | 64 | 18.9 | 5.9 | 10,900 |
+| `cargo` | metal | 1,024 | 56.7 | 13.4 | 76,700 |
+| `car` | metal | 1,024 | 1,478 | 28.0 | 36,600 |
+| `chainmail` | metal | 1,024 | 1,419 | 479 | 2,140 |
 
 At one world the step is GPU-bound (chainmail's 155 rings in one SIMD group per world on the
 serial path), so removing the round trip changes little; the gain grows with the worlds, where the
@@ -130,8 +126,7 @@ swift run -c release steel-demo run <name> [options]
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--backend <b>` | `cpu` (`SteelCPUSolver`, the oracle) or `metal-<mode>` for each `SteelGPUSolveMode` (`metal-serial`: one SIMD group per world, the throughput path; `metal-colored`: colored contact groups, the latency path). A bare mode name also works | `metal-serial` |
-| `--mode <m>` | GPU solve mode; implies Metal | |
+| `--backend <b>` | `cpu` (`SteelCPUSolver`, the oracle) or `metal` (`SteelMetalSolver`: one SIMD group per world) | `metal` |
 | `--worlds <n>` | Batched copies of the scene in one model (`SteelSceneCompiler.compile(worlds:)`) | 1 |
 | `--steps <n>` | Scene frames to simulate | 120 |
 | `--dt <s>` | Frame length | the scene's `settings.dt` |
@@ -160,10 +155,8 @@ therefore submits one frame per Metal command buffer.
 The runner steps through `DemoSolver`, which wraps the CPU oracle or the Metal solver behind one
 interface (`advance`, `download`, `uploadControls`, `upload`); the viewer uses the same type.
 
-Backends and modes come from `SteelGPUSolveMode.allCases`, so a new solve mode becomes a new
-`metal-<mode>` backend without changes here. A solver option that is not a solve mode (for
-example an articulated-contact response choice) would need one new flag that sets the
-corresponding `SteelOptions` field in `DemoRunConfiguration.options()`.
+A further solver option (for example an articulated-contact response choice) needs one new flag
+that sets the corresponding solver parameter in `DemoRunConfiguration`.
 
 Output: the schedule, ms per frame, ms per solver step, world-steps per second (solver steps
 times worlds per wall-clock second), real-time factor and, on Metal, GPU time per step; a state
@@ -174,19 +167,9 @@ construction, state download and trajectory writing are excluded. On Metal, step
 `--submit` frames per command buffer (one command buffer per recorded frame when recording),
 so the numbers include one commit and wait per submission.
 
-Example:
-
-```text
-$ swift run -c release steel-demo run pyramid --backend metal-colored
-demo        pyramid (scale 1)
-backend     metal-colored  worlds 1  bodies/world 36  dofs/world 216
-schedule    120/120 frames x 4 substeps, frame dt 0.01667 s, iterations 6+1
-setup       compile 0.1 ms, solver 38.8 ms
-timing      6.558 ms/frame (4 × 1.640 ms), GPU 6.008 ms/frame, 610 world-steps/s, could run at 2.54x real time
-state       t=2.000 s, 36 bodies, finite true, z [0.475, 7.124], mean (-0.499, 0.001, 2.691)
-            max |v| 0.027 m/s, max |w| 0.008 rad/s, broken closures 0, peak rows 834/2160
-errors      none
-```
+Example: `swift run -c release steel-demo run pyramid --backend metal` prints the lines `demo`,
+`backend` (worlds, bodies and DOFs per world), `schedule`, `setup` (compile and solver
+construction time), `timing`, `state` and `errors`.
 
 ## Trajectory files
 
@@ -221,75 +204,71 @@ radius, `y` = minor radius.
 
 Every catalogued demo was run with `swift run -c release steel-demo run <name> --backend <b>
 --steps 120` (scale 1, one world, defaults above: 120 frames of 4 substeps) on the CPU oracle and
-in both Metal modes, on an Apple-silicon Mac on 2026-11-13. Times are wall-clock ms per solver
+on Metal, on an Apple-silicon Mac on 2026-11-13. Times are wall-clock ms per solver
 step. Other processes were using the GPU at the same time, so treat the numbers as indicative.
-All 105 runs finished without solver errors and with finite state, with two exceptions:
+All runs finished without solver errors and with finite state, with two exceptions:
 
-- `gaudifunicular` on `metal-serial`: 9564 DOFs in one world exceed the serial schedule's
-  on-chip velocity budget (8144 floats); `SteelMetalSolver` reports
-  `SteelMetalModelError.worldDofs` and asks for colored solving. It runs colored.
+- `gaudifunicular` on Metal: 9564 DOFs in one world exceed the on-chip velocity budget (8144
+  floats); `SteelMetalSolver` reports `SteelMetalModelError.worldDofs`. It runs on the CPU.
 - `boxofboxes` overflowed the compiler's recommended row capacity (2700 rows; the dense lattice
-  demands about 2900-3000) on all three backends. The runner now grows the capacity and restarts,
+  demands about 2900-3000) on both backends. The runner now grows the capacity and restarts,
   as the app did; the numbers below are from that rerun (4050 rows).
 
-| Demo | Bodies | Contacts | CPU | Metal serial | Metal colored |
-| --- | ---: | --- | ---: | ---: | ---: |
-| `gaudifunicular` | 3092 | built-in | 235.026 | Metal model limit | 314.637 |
-| `boxofboxes` | 45 | built-in | 2.445 | 17.969 | 4.198 |
-| `stack` | 10 | built-in | 0.117 | 0.943 | 0.963 |
-| `ratiostack` | 4 | built-in | 0.041 | 0.393 | 0.645 |
-| `wall` | 48 | built-in | 1.009 | 6.398 | 1.681 |
-| `pyramid` | 36 | built-in | 1.193 | 4.505 | 1.698 |
-| `pendulum` | 21 | built-in | 0.080 | 0.859 | 0.896 |
-| `boxpile` | 200 | built-in | 2.169 | 7.962 | 2.564 |
-| `cardhouse` | 26 | built-in | 0.278 | 1.747 | 1.165 |
-| `fracture` | 81 | built-in | 1.533 | 9.076 | 2.770 |
-| `bridge` | 264 | built-in | 6.187 | 11.520 | 6.845 |
-| `tensegrity` | 37 | built-in | 0.277 | 3.318 | 1.715 |
-| `chainmail` | 155 | approximated | 0.112 | 0.148 | 0.367 |
-| `jenga` | 54 | built-in | 1.704 | 12.072 | 2.341 |
-| `dominoes` | 81 | built-in | 1.115 | 7.552 | 1.577 |
-| `car` | 25 | approximated | 0.296 | 1.174 | 1.642 |
-| `marblerun` | 18 | built-in | 0.557 | 1.283 | 1.098 |
-| `wreckingball` | 129 | built-in | 1.846 | 10.478 | 9.288 |
-| `trebuchet` | 957 | built-in | 44.880 | 146.991 | 50.233 |
-| `rubegoldberg` | 13 | built-in | 0.133 | 0.937 | 0.619 |
-| `cargo` | 8 | approximated | 0.074 | 0.693 | 0.647 |
-| `robotdrop` | 18 | built-in | 0.110 | 2.101 | 1.662 |
-| `spinflight` | 3 | built-in | 0.006 | 0.119 | 0.294 |
-| `gyroflight` | 3 | built-in | 0.004 | 0.093 | 0.288 |
-| `precisionfall` | 2 | built-in | 0.002 | 0.084 | 0.266 |
-| `dragpayload` | 2 | built-in | 0.003 | 0.192 | 0.448 |
-| `actuatorload` | 3 | built-in | 0.003 | 0.095 | 0.279 |
-| `fourbar` | 3 | built-in | 0.004 | 0.124 | 0.349 |
-| `restitution` | 6 | built-in | 0.013 | 0.199 | 0.421 |
-| `slopefriction` | 8 | built-in | 0.082 | 0.669 | 0.515 |
-| `patchfriction` | 3 | built-in | 0.029 | 0.310 | 0.467 |
-| `stickslip` | 3 | built-in | 0.026 | 0.305 | 0.451 |
-| `seamslide` | 2 | built-in | 0.085 | 0.544 | 1.203 |
-| `loadedslide` | 10 | built-in | 0.146 | 1.148 | 1.097 |
-| `android` | 92 | built-in | 1.194 | 7.957 | 2.736 |
+| Demo | Bodies | Contacts | CPU | Metal |
+| --- | ---: | --- | ---: | ---: |
+| `gaudifunicular` | 3092 | built-in | 235.026 | Metal model limit |
+| `boxofboxes` | 45 | built-in | 2.445 | 17.969 |
+| `stack` | 10 | built-in | 0.117 | 0.943 |
+| `ratiostack` | 4 | built-in | 0.041 | 0.393 |
+| `wall` | 48 | built-in | 1.009 | 6.398 |
+| `pyramid` | 36 | built-in | 1.193 | 4.505 |
+| `pendulum` | 21 | built-in | 0.080 | 0.859 |
+| `boxpile` | 200 | built-in | 2.169 | 7.962 |
+| `cardhouse` | 26 | built-in | 0.278 | 1.747 |
+| `fracture` | 81 | built-in | 1.533 | 9.076 |
+| `bridge` | 264 | built-in | 6.187 | 11.520 |
+| `tensegrity` | 37 | built-in | 0.277 | 3.318 |
+| `chainmail` | 155 | approximated | 0.112 | 0.148 |
+| `jenga` | 54 | built-in | 1.704 | 12.072 |
+| `dominoes` | 81 | built-in | 1.115 | 7.552 |
+| `car` | 25 | approximated | 0.296 | 1.174 |
+| `marblerun` | 18 | built-in | 0.557 | 1.283 |
+| `wreckingball` | 129 | built-in | 1.846 | 10.478 |
+| `trebuchet` | 957 | built-in | 44.880 | 146.991 |
+| `rubegoldberg` | 13 | built-in | 0.133 | 0.937 |
+| `cargo` | 8 | approximated | 0.074 | 0.693 |
+| `robotdrop` | 18 | built-in | 0.110 | 2.101 |
+| `spinflight` | 3 | built-in | 0.006 | 0.119 |
+| `gyroflight` | 3 | built-in | 0.004 | 0.093 |
+| `precisionfall` | 2 | built-in | 0.002 | 0.084 |
+| `dragpayload` | 2 | built-in | 0.003 | 0.192 |
+| `actuatorload` | 3 | built-in | 0.003 | 0.095 |
+| `fourbar` | 3 | built-in | 0.004 | 0.124 |
+| `restitution` | 6 | built-in | 0.013 | 0.199 |
+| `slopefriction` | 8 | built-in | 0.082 | 0.669 |
+| `patchfriction` | 3 | built-in | 0.029 | 0.310 |
+| `stickslip` | 3 | built-in | 0.026 | 0.305 |
+| `seamslide` | 2 | built-in | 0.085 | 0.544 |
+| `loadedslide` | 10 | built-in | 0.146 | 1.148 |
+| `android` | 92 | built-in | 1.194 | 7.957 |
 
-Batched worlds show the other side. `robotdrop --worlds 256 --steps 60`: serial 4.06 ms/step,
-63,031 world-steps/s; colored 5.33 ms/step, 48,005 world-steps/s. With one world the same demo
-takes 2.15 ms/step serial and 1.85 ms/step colored, and `pyramid` 4.94 ms/step serial and
-1.54 ms/step colored.
+Batched worlds show what the schedule is for. `robotdrop --worlds 256 --steps 60`: 4.06 ms/step,
+63,031 world-steps/s; with one world 2.15 ms/step.
 
-A single world is the latency case; the serial schedule is built for many batched worlds (one
-SIMD group per world), which `--worlds` exercises. Observations from the state summaries, not
+The Metal schedule is built for many batched worlds (one SIMD group per world), which `--worlds`
+exercises. Observations from the state summaries, not
 regressions of this port: `chainmail` rings fall through the floor (tori have no built-in
 contacts); `car`'s torus wheels do not touch the track either; the `wall`'s overhanging end bricks
 and the `cardhouse` fall, as they do physically or at this iteration budget; `trebuchet` breaks
-86 (serial) and 91 (colored) castle closures on Metal but none on the CPU within two seconds. The
+86 castle closures on Metal but none on the CPU within two seconds. The
 CPU compiles with the larger `TreeBudget.cpu`, so the two backends get different trees and
 closures; this was not investigated further.
 
 ## Tests
 
 - `Tests/SteelDemosTests` (`swift test --filter SteelDemosTests`): every catalogued demo compiles
-  for both tree budgets and runs two frames of two substeps on the CPU oracle and on Metal in
-  every `SteelGPUSolveMode` without solver errors or non-finite state; a scene too wide for the
-  serial schedule's on-chip velocity array (`SteelMetalModelError.worldDofs`) is accepted on
-  serial and must then run colored. Also: catalogue consistency, backend names, batched worlds
+  for both tree budgets and runs two frames of two substeps on the CPU oracle and on Metal
+  without solver errors or non-finite state; a scene too wide for the on-chip velocity array
+  (`SteelMetalModelError.worldDofs`) is reported and skipped on Metal. Also: catalogue consistency, backend names, batched worlds
   stay identical, and a trajectory round trip. `STEEL_DEMO_SMOKE_FRAMES` raises the frame count.
 - Solver tests that use demo scenes run in `SteelMetalTests`.

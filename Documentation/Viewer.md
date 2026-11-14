@@ -32,7 +32,7 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 
 | Option | Meaning |
 | --- | --- |
-| `--backend <b>`, `--mode <m>` | `cpu` or `metal-<mode>` for every `SteelGPUSolveMode` (generated from the enum, like `steel-demo`); default `metal-serial` |
+| `--backend <b>` | `cpu` or `metal` (as in `steel-demo`); default `metal` |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
 | `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `SteelSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
@@ -55,8 +55,8 @@ settings panel, and a segmented control sets the speed (0.1x to 4x real time).
 The HUD shows the work per frame, never an interval that includes waiting for the display:
 
 ```
-box_turn  ·  metal-serial
-solver: metal-serial, immediate response, producer contacts in the resident loop
+box_turn  ·  metal
+solver: metal, immediate response, producer contacts in the resident loop
 t 2.00 s  ·  frame 120
 sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time
 render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows
@@ -89,15 +89,12 @@ between two frames (`SimulationSession.apply`); it is testable without a window.
 | Setting | Effect |
 | --- | --- |
 | Substeps per frame (multiples of the control period), iterations, velocity iterations | from the next frame |
-| Backend (CPU, Metal serial, Metal colored), articulated contact response (immediate, propagation), options preset (as loaded, Newton `SolverSteel`), gravity scale | rebuild the solver from the current state: positions and velocities kept, warm starts cleared |
+| Backend (CPU, Metal), articulated contact response (immediate, propagation), options preset (as loaded, Newton `SolverSteel`), gravity scale | rebuild the solver from the current state: positions and velocities kept, warm starts cleared |
 | Worlds, demo contact source (automatic, built-in, producer), collision shapes instead of visuals | rebuild the scene: the simulation starts over |
 | Resolution (50, 75, 100% of the backing pixels), edge antialiasing (off: 4x MSAA), ground, GTAO, contact shadows | the next drawn frame |
 
-Newton's rule is kept in the panel: choosing colored switches the response to propagation, and
-choosing immediate switches a colored solve to serial. `--backend metal-colored` from the command
-line still starts the historical colored schedule of dense (immediate) rows, which the panel
-labels as such. Refused changes (for example propagation with loop closures) are shown in red and
-leave the previous settings in effect.
+Refused changes (for example propagation with loop closures) are shown in red and leave the
+previous settings in effect.
 
 ## Structure
 

@@ -40,7 +40,7 @@ let content = try SimulationContent.asset(asset, name: "arm-push-box") { compile
                                        JointKeyframe(time: 2, positions: [0.3, 1.0, 1.5]),
                                        JointKeyframe(time: 4, positions: [-1.0, 1.0, 1.5])])
 }
-let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: true)
+let stage = try ViewerStage.session(content, backend: .metal, playing: true)
 ViewerWindow.run(stage: stage, title: "arm-push-box")
 ```
 
@@ -66,7 +66,7 @@ with producer contacts, for scripts and tests that do not want the viewer.
 | `excludedShapePairs` | shape pairs that never collide |
 | `visuals` | drawn-only meshes (`TriangleMesh`) or shapes on a body or the world, with a color |
 | `actuators` | the source model's actuators (informational) |
-| `worldCount`, `timing`, `solver`, `gravity`, `camera` | worlds; frame duration and substeps; `SteelOptions`, solve mode and articulated contact response; a suggested view |
+| `worldCount`, `timing`, `solver`, `gravity`, `camera` | worlds; frame duration and substeps; `SteelOptions` and articulated contact response; a suggested view |
 
 Kinematics are Newton's, which is also the convention of URDF and MJCF once frames are placed:
 `X_world_child = X_world_parent * parentFrame * J(q) * childFrame^-1`, `J(q)` a translation along

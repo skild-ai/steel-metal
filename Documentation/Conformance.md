@@ -42,7 +42,8 @@ reset tests are where the missing history reset shows.
 friction patches (D6 closed), Steel's rebound target for restitution, and Newton's free-root
 integration (explicit angular damping after the pose update and the first-order rotation update, D5
 closed); the built-in box-plane collision emits corners in Newton's order. Result on CPU and Metal
-serial: every free-running golden passes except `floating_base_propagation`; the one-step replays of
+serial: every free-running golden passes; `floating_base_propagation` is an unsupported-configuration
+check (below); the one-step replays of
 `chain` / `chain_limits_drive` keep their expected failures. Documentation/Friction.md has the friction
 inventory and the new friction goldens (`box_slide`, `box_slide_point`, `box_slide_shared`,
 `box_spin`, `incline_combine`, `bounce`).
@@ -52,7 +53,7 @@ inventory and the new friction goldens (`box_slide`, `box_slide_point`, `box_sli
 | `box_drop` | pass | pass | body_pos 9.5e-8 m (was 3.2e-6 > 2e-6 at step 49) |
 | `multi_world` | pass | pass | body_pos 2.4e-6 m (was 2.6e-4 at step 41) |
 | `floating_base` | pass | pass | body_pos 1.7e-6 m (was 5.1e-5 > 5e-5 at step 33) |
-| `floating_base_propagation` | fail (expected) | fail (expected) | body_pos 5.8e-5 > 5e-5 at step 52, the first leg contact; flight matches to 1e-7 m |
+| `floating_base_propagation` | unsupported | unsupported | asks for `solve_mode="colored"`, which steel-metal does not run: the compiler rejects it (below) |
 | others (`chain`, `chain_limits_drive`, `incline_*`, `reset_worlds`, friction goldens) | pass | pass | |
 
 How the remaining causes were isolated (experiments, not kept as tests): `box_drop` replayed against a
@@ -61,11 +62,11 @@ D6; with patches the landing still turned the box's yaw the other way until the 
 were emitted in Newton's order (the two diagonal anchors' rows were swapped). `floating_base` matched
 to 1e-7 m per body in flight except for a 1e-4 rad/s per step drift of the angular velocity, the size
 of the free-root damping `d dt w`; moving the damping after integration (D5) closed it and
-`multi_world`'s spinning boxes with it. `floating_base_propagation` matches in flight; its error starts
-at the first leg contact (one capsule-end anchor on an articulated link) and is identical on CPU and
-Metal, while the same contacts under the immediate response match, and it is unchanged when both
-Newton and steel-metal use point friction (`friction_anchor_beta=0`: 5.9e-5 m at step 52): the
-difference is in the propagation sweep, not in the friction formulation, and is not yet isolated.
+`multi_world`'s spinning boxes with it. Before the colored schedule was removed,
+`floating_base_propagation` (replayed then on the serial propagation sweep) matched in flight; its
+error started at the first leg contact (5.8e-5 m > 5e-5 at step 52, identical on CPU and Metal, also
+with point friction), while the same contacts under the immediate response matched: the difference is
+in the propagation sweep and was not isolated.
 
 **Update (ws/parity):** the compiler now starts from `SteelOptions.newtonSteel` (semi-implicit Euler,
 no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
@@ -215,15 +216,16 @@ Steel paths to `Sources/SteelMetal/`.
   1e-6; the incline boxes match to 1.6e-6 m). A golden with a box tipping on an edge or a sliding
   patch under torque would be needed to tell them apart.
 
-### Missing option: articulated contact response "propagation"
+### Unsupported configuration: `floating_base_propagation`
 
 `floating_base_propagation` uses `articulated_contact_response="propagation"` with
-`solve_mode="colored"` (which Newton's CPU path runs as the serial propagation sweep). Steel on this
-branch has the immediate response only, so the compiler rejects the scene with
-`SceneFeature.solverOption` at `solver.articulated_contact_response`. When SteelOptions gains the
-propagation response, map it in `SceneCompiler.applyArticulatedContactResponse`
-(`Sources/SteelScene/SolverOptionsMapping.swift`); `testFloatingBasePropagation` then replays the
-golden on CPU and on Metal serial without further change, and its expected failure becomes unmet.
+`solve_mode="colored"` (which Newton's CPU path runs as the serial propagation sweep). steel-metal
+runs the serial sweep only; the colored latency path is the separate SteelColored backend, not yet
+available (Documentation/Modes.md). The scene compiler therefore rejects the scene with
+`SceneCompileError.unsupported` (`SceneFeature.solverOption` at `solver.solve_mode`) instead of
+replaying it on the serial sweep: `GoldenReplayTests.testFloatingBasePropagationIsUnsupported` checks
+that, and the CPU and Metal replays of this golden were removed. Serial + propagation has no Newton
+golden as a result; a golden recorded with `solve_mode="serial"` would replace this check.
 
 ## Reset
 
@@ -295,4 +297,4 @@ body or joint in a multi-world scene (`worlds`). `SceneCompilerTests` pins the b
   stream; collision and solve differences are separated by the experiments above, not by a
   contact-for-contact replay.
 - D5 and D6 are argued from the sources, not isolated by a measurement.
-- Colored Metal mode is not replayed (the goldens are Newton's serial order).
+- Newton's colored mode is not replayed: steel-metal does not run it.
