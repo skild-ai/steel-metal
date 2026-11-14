@@ -84,7 +84,7 @@ final class SceneFolderTests: XCTestCase {
         // synthetic_driven: mesh visuals on both bodies and a world hull, a camera in info.
         let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("synthetic_driven"))
         let visuals = content.visuals
-        XCTAssertEqual(visuals.shapes.count, 3, "two body meshes and the world hull; colliders of drawn bodies are not")
+        XCTAssertEqual(visuals.shapes.count, 4, "two body meshes, the world hull, and the one collider the scene marks visible")
         XCTAssertEqual(visuals.shapes.filter { $0.attachment == .world }.count, 1)
         let camera = try XCTUnwrap(visuals.camera)
         XCTAssertEqual(camera.eye.x, 1, accuracy: 1e-5)
@@ -100,7 +100,7 @@ final class SceneFolderTests: XCTestCase {
         let scene = try RenderScene(device: device, visuals: folder.visuals, worlds: 1, poses: session.bodyPoses())
         XCTAssertEqual(scene.anchorBody, folder.visuals.bodiesPerWorld, "the world hull hangs off an anchor body")
         XCTAssertEqual(scene.scene.meshCount, 3)
-        XCTAssertEqual(scene.scene.primitiveCount, 0)
+        XCTAssertEqual(scene.scene.primitiveCount, 1, "the collider the scene marks visible")
         XCTAssertEqual(scene.scene.bodiesPerWorld, folder.visuals.bodiesPerWorld + 1)
 
         let demo = try SimulationContent.demo(named: "pyramid", configuration: NewtonFixtures.configuration(worlds: 4))
