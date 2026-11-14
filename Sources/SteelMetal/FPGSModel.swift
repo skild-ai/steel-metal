@@ -124,6 +124,12 @@ public struct FPGSBody: Sendable {
     public var shape: FPGSShape
     public var friction: Float
     public var restitution: Float
+    /// Free-rigid torsional and rolling friction coefficients [m] of the body's
+    /// shape (Newton `shape_material_mu_torsional` / `_rolling`, gated by
+    /// `steel:condim` 4 / 6). Used by `FPGSFrictionModel.newtonFixedNormal` on
+    /// contacts between free bodies or a free body and static geometry.
+    public var torsionalFriction: Float = 0
+    public var rollingFriction: Float = 0
     /// Multiplier for this body's gravitational force only; inertia and
     /// response to contacts/actuation are unchanged.
     public var gravityScale: Float
@@ -613,6 +619,11 @@ public struct FPGSOptions: Sendable {
     /// collision (external contact streams arrive combined).
     public var frictionCombine: FPGSMaterialCombine = .average
     public var restitutionCombine: FPGSMaterialCombine = .average
+    /// Newton `free_rigid_torsional_friction` / `free_rigid_rolling_friction`
+    /// [m]: replace every shape's coefficient on free-body contacts; nil keeps
+    /// the shape data.
+    public var freeRigidTorsionalFriction: Float? = nil
+    public var freeRigidRollingFriction: Float? = nil
 
     /// Newton `SolverSteel` with its constructor defaults: semi-implicit Euler,
     /// no diagonal load, Steel's contact and limit bias without analytic impact
@@ -717,6 +728,8 @@ public struct FPGSModel: Sendable {
     public var bodyShape: [FPGSShape]
     public var bodyFriction: [Float]
     public var bodyRestitution: [Float]
+    /// Free-rigid angular friction per body: (torsional, rolling) [m].
+    public var bodyAngularFriction: [SIMD2<Float>] = []
     public var bodyWorld: [Int32]
 
     /// Scene collider index -> replica-local FPGS body index. Static
@@ -745,6 +758,9 @@ public struct FPGSModel: Sendable {
     public var groundEnabled: Bool = true
     public var groundFriction: Float = 0.8
     public var groundRestitution: Float = 0
+    /// Free-rigid (torsional, rolling) friction [m] of the ground and of each
+    /// static shape (empty: zero).
+    public var groundAngularFriction: SIMD2<Float> = .zero
 
     /// Static collision geometry beyond the ground plane (world-fixed,
     /// shared by every world): towers, anchors, elevated platforms.
@@ -752,6 +768,7 @@ public struct FPGSModel: Sendable {
     public var staticPoses: [Transform] = []
     public var staticFriction: [Float] = []
     public var staticRestitution: [Float] = []
+    public var staticAngularFriction: [SIMD2<Float>] = []
 
     /// Collision exclusions in replica-local body indices: jointed/springed
     /// pairs never collide (their joint holds them in near-contact
@@ -899,6 +916,7 @@ public struct FPGSModel: Sendable {
                     bodyShape.append(body.shape)
                     bodyFriction.append(body.friction)
                     bodyRestitution.append(body.restitution)
+                    bodyAngularFriction.append(SIMD2(body.torsionalFriction, body.rollingFriction))
                     bodyWorld.append(Int32(world))
                 }
                 bodies += art.bodies.count

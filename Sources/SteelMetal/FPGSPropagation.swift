@@ -36,7 +36,7 @@ extension FPGSCPUSolver {
             var bodies: [Int] = []
             for i in 0..<r.count {
                 r.isPropagation[i] = false
-                guard r.type[i] == .contact || r.type[i] == .friction else { continue }
+                guard [.contact, .friction, .rolling, .spin].contains(r.type[i]) else { continue }
                 var hasResponse = false, valid = true
                 for slot in 0..<2 where r.blockWidth[i][slot] > 0 {
                     let body = r.slotBody[i][slot]

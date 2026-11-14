@@ -351,7 +351,8 @@ final class SceneCompilerTests: XCTestCase {
         try assertRejects("box_drop", .shapeType) { json in Self.editShape(&json, 1) { $0["type"] = 6 } }
         try assertRejects("box_drop", .contactGap) { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
         try assertRejects("box_drop", .plane) { json in Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] } }
-        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 6 } }
+        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 5 } }
+        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 } }
         try assertRejects("box_drop", .collisionFilter) { json in json["filters"] = [[0, 1]] }
         try assertRejects("box_drop", .shapeOffset) { json in
             Self.editShape(&json, 1) { $0["xf"] = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
@@ -442,6 +443,16 @@ final class SceneCompilerTests: XCTestCase {
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
             Self.edit(&json, "joints") { $0["friction"] = [-0.5, 0.25, 0.0, 1.0] }
         }
+        // steel:condim gates the free-rigid coefficients: 4 torsional, 6 also rolling.
+        let angular = try compile("box_drop") { json in
+            Self.editShape(&json, 1) { $0["condim"] = 6; $0["mu_torsional"] = 0.01; $0["mu_rolling"] = 0.002 }
+            Self.editShape(&json, 0) { $0["condim"] = 4; $0["mu_torsional"] = 0.02; $0["mu_rolling"] = 0.5 }
+            Self.edit(&json, "solver") { $0["free_rigid_rolling_friction"] = 0.003 }
+        }
+        XCTAssertEqual(angular.model.bodyAngularFriction[0], SIMD2(0.01, 0.002))
+        XCTAssertEqual(angular.model.groundAngularFriction, SIMD2(0.02, 0))
+        XCTAssertEqual(angular.options.freeRigidRollingFriction, 0.003)
+        XCTAssertNil(angular.options.freeRigidTorsionalFriction)
         let restituting = try compile("box_drop") { json in
             Self.editShape(&json, 1) { $0["restitution"] = 1.5 }
         }

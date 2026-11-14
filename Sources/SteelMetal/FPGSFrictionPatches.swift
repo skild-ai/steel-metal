@@ -424,6 +424,37 @@ extension FPGSCPUSolver {
         }
     }
 
+    /// Newton's free-rigid (torsional, rolling) coefficients of a contact [m]
+    /// (k `free_rigid_angular_friction_coefficients`, caf): the larger of its
+    /// two sides', or the options' overrides; zero unless each side is a free
+    /// rigid body or static geometry. A static side is the ground's or the
+    /// static shape's of the built-in pair; external streams carry none, so
+    /// their static side counts as the ground.
+    func freeRigidAngularFriction(_ contact: ContactPoint, pairId: Int) -> SIMD2<Float> {
+        guard isFreeRigidOrStatic(contact.bodyA), isFreeRigidOrStatic(contact.bodyB) else { return .zero }
+        func side(_ body: Int) -> SIMD2<Float> {
+            if body >= 0 { return model.bodyAngularFriction[body] }
+            if pairId < pairBodyB.count, Int(pairBodyA[pairId]) == max(contact.bodyA, contact.bodyB),
+               pairBodyB[pairId] <= -2 {
+                let k = Int(-2 - pairBodyB[pairId])
+                return k < model.staticAngularFriction.count ? model.staticAngularFriction[k] : .zero
+            }
+            return model.groundAngularFriction
+        }
+        var angular = simd_max(side(contact.bodyA), side(contact.bodyB))
+        if let torsional = options.freeRigidTorsionalFriction { angular.x = torsional }
+        if let rolling = options.freeRigidRollingFriction { angular.y = rolling }
+        return simd_max(angular, .zero)
+    }
+
+    /// A body on Newton's free-body route: a free-rooted articulation with no
+    /// other degree of freedom (Metal: `fpgs_free_rigid_or_static`).
+    func isFreeRigidOrStatic(_ body: Int) -> Bool {
+        guard body >= 0 else { return true }
+        let art = Int(model.jointArticulation[jointOfBody(body)])
+        return model.articulationRootIsFree[art] != 0 && model.articulationDofCount[art] == 6
+    }
+
     /// Normal load of a friction row's Coulomb disk: its region's normal
     /// impulses with patches (Newton `patch_normal_load`), else its own
     /// contact's.

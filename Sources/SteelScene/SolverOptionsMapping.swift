@@ -178,6 +178,12 @@ extension SceneCompiler {
         }
         o.frictionCombine = try combine("friction_combine")
         o.restitutionCombine = try combine("restitution_combine")
+        for (key, apply) in [("free_rigid_torsional_friction", { (o: inout FPGSOptions, v: Float) in o.freeRigidTorsionalFriction = v }),
+                             ("free_rigid_rolling_friction", { (o: inout FPGSOptions, v: Float) in o.freeRigidRollingFriction = v })] {
+            guard let value = raw[key], !value.isNull else { continue }
+            if let x = value.doubleValue, x.isFinite, x >= 0 { apply(&o, Float(x)) }
+            else { try reject(key, "\(key) must be finite and non-negative [m], or null") }
+        }
         let frictionScale = number("contact_friction_scale") ?? 1
         if !(frictionScale.isFinite && frictionScale >= 0) {
             try reject("contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)")
@@ -201,6 +207,7 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
+            "free_rigid_torsional_friction", "free_rigid_rolling_friction",
             "enable_joint_friction",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

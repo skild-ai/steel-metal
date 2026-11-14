@@ -72,6 +72,9 @@ constant constexpr int ROW_PATCH_TIPPING = 7;
 constant constexpr int ROW_DRIVE = 8;
 constant constexpr int ROW_ROTOR = 9;
 constant constexpr int ROW_JOINT_FRICTION = 10;
+// Newton's free-rigid rolling pair and spin row (FPGSCPUSolver.RowType).
+constant constexpr int ROW_ROLLING = 11;
+constant constexpr int ROW_SPIN = 12;
 // Row of the per-DOF parameter table (FPGSMetalSolver dofParams) holding the
 // dry joint friction.
 constant constexpr int DOF_JOINT_FRICTION = 9;
@@ -166,6 +169,10 @@ struct Params {
     // FPGSIntegrator.semiImplicitEuler: Newton's first-order rotation update
     // and explicit free-root damping after integration (no root drag in the solve).
     uint newtonIntegrator;
+    // Free-rigid (torsional, rolling) friction of the ground [m] and Newton's
+    // free_rigid_*_friction overrides (negative: none).
+    float groundTorsional, groundRolling;
+    float freeRigidTorsional, freeRigidRolling;
 };
 
 // Transforms stored as float8: [px py pz pad qx qy qz qw]
@@ -2072,8 +2079,11 @@ inline void fpgs_contact_row(constant Params& P, uint w, int count,
     const device float4* artOrigin, const device float* jointS,
     const device float4* bodyComWorld, device int* rowBlockMeta, device float* rowJ,
     device float* rowPhi, device float* rowMu, device float* rowRest,
-    device float* rowTargetVel, device int* rowParent, device float* bodyRowJ)
+    device float* rowTargetVel, device int* rowParent, device float* bodyRowJ,
+    bool angular = false)
 {
+    // angular: a pure angular row about `direction` (Newton's free-rigid
+    // rolling and spin rows), J = [0, axis] on A and [0, -axis] on B.
     const float signs[2] = { 1.0f, -1.0f };
     int artA = bodies[0] >= 0 ? jointArticulation[bodyJoint[bodies[0]]] : -1;
     int artB = bodies[1] >= 0 ? jointArticulation[bodyJoint[bodies[1]]] : -1;
@@ -2099,8 +2109,9 @@ inline void fpgs_contact_row(constant Params& P, uint w, int count,
     for (int sd = 0; sd < 2; sd++) {
         int body = bodies[sd];
         if (body < 0) continue;
-        float3 linear = signs[sd] * direction;
-        float3 angularPart = cross(points[sd] - bodyComWorld[body].xyz, linear);
+        float3 linear = angular ? float3(0) : signs[sd] * direction;
+        float3 angularPart = angular ? signs[sd] * direction
+            : cross(points[sd] - bodyComWorld[body].xyz, linear);
         int bodyOffset = sd * BLOCK_DOFS;
         if (P.colored) {
             Jbody[bodyOffset + 0] = linear.x;
@@ -2125,7 +2136,7 @@ inline void fpgs_contact_row(constant Params& P, uint w, int count,
                 const device float* S = jointS + d * 6;
                 float3 sl = float3(S[0], S[1], S[2]);
                 float3 sa2 = float3(S[3], S[4], S[5]);
-                float3 vv = sl + cross(sa2, rel);
+                float3 vv = angular ? sa2 : sl + cross(sa2, rel);
                 Jb[d - artBase] += signs[sd] * dot(direction, vv);
             }
             jj = jointAncestor[jj];
@@ -2385,6 +2396,36 @@ inline FrictionPairContacts fpgs_friction_pair_contacts(const device StagedPair&
     return p;
 }
 
+// A body on Newton's free-body route (FPGSCPUSolver.isFreeRigidOrStatic).
+inline bool fpgs_free_rigid_or_static(int body, const device int* bodyJoint,
+    const device int* jointArticulation, const device int* jointAncestor,
+    const device int* jointQdStart, const device int* artDofCount) {
+    if (body < 0) return true;
+    int joint = bodyJoint[body];
+    int art = jointArticulation[joint];
+    while (jointAncestor[joint] >= 0) joint = jointAncestor[joint];
+    return artDofCount[art] == 6 && jointQdStart[joint + 1] - jointQdStart[joint] == 6;
+}
+
+// Newton's free-rigid (torsional, rolling) coefficients of a pair [m]
+// (FPGSCPUSolver.freeRigidAngularFriction): the larger side's, or the
+// overrides; zero off the free-body route. rawB: -1 ground, <= -2 static.
+inline float2 fpgs_free_rigid_angular(constant Params& P, int bodyA, int rawB,
+    const device float2* bodyAngular, const device float2* staticAngular,
+    const device int* bodyJoint, const device int* jointArticulation,
+    const device int* jointAncestor, const device int* jointQdStart, const device int* artDofCount) {
+    int bodyB = rawB >= 0 ? rawB : -1;
+    if (!fpgs_free_rigid_or_static(bodyA, bodyJoint, jointArticulation, jointAncestor, jointQdStart, artDofCount)
+        || !fpgs_free_rigid_or_static(bodyB, bodyJoint, jointArticulation, jointAncestor, jointQdStart, artDofCount))
+        return float2(0);
+    float2 sideB = rawB >= 0 ? bodyAngular[rawB]
+        : rawB <= -2 ? staticAngular[-2 - rawB] : float2(P.groundTorsional, P.groundRolling);
+    float2 angular = max(bodyAngular[bodyA], sideB);
+    if (P.freeRigidTorsional >= 0) angular.x = P.freeRigidTorsional;
+    if (P.freeRigidRolling >= 0) angular.y = P.freeRigidRolling;
+    return max(angular, float2(0));
+}
+
 // Plan of a pair's rows under Newton's friction: regions with patches,
 // otherwise one region per contact with its witness points as the anchor.
 inline void fpgs_newton_friction_plan(constant Params& P, thread const FrictionPairContacts& p,
@@ -2540,6 +2581,8 @@ kernel void fpgs_friction_patch_fill(
     device float* bodyRowJ             [[buffer(26)]],
     const device float* bodyRadius     [[buffer(27)]],
     device FrictionPatchPair* patches  [[buffer(28)]],
+    const device float2* bodyAngular   [[buffer(29)]],
+    const device float2* staticAngular [[buffer(30)]],
     uint pair [[thread_position_in_grid]])
 {
     if (pair >= P.pairCount) return;
@@ -2551,6 +2594,8 @@ kernel void fpgs_friction_patch_fill(
     FrictionRegions regions;
     fpgs_newton_friction_plan(P, p, regions);
     bool withPatches = P.newtonFriction == 2;
+    float2 angular = fpgs_free_rigid_angular(P, bodies[0], pairBodyB[pair], bodyAngular, staticAngular,
+        bodyJoint, jointArticulation, jointAncestor, jointQdStart, artDofCount);
     int persistent = pairIdentity[pair];
     device FrictionPatchPair& history = patches[persistent];
 
@@ -2652,11 +2697,34 @@ kernel void fpgs_friction_patch_fill(
                 rowRest[gi] = mu;
                 count++;
             }
+            // Free-rigid rolling pair and spin row on the region's first anchor
+            // in contact order (Newton _first_patch_anchor), whole coefficients.
+            int firstAnchor = regions.anchorContact[2 * region];
+            if (regions.anchors[region] == 2) firstAnchor = min(firstAnchor, regions.anchorContact[2 * region + 1]);
+            if (c != firstAnchor) continue;
+            float3 axes[3] = { t0, t1, nBA };
+            for (int k = 0; k < 3; k++) {
+                float coefficient = k < 2 ? angular.y : angular.x;
+                if (!(coefficient > 0)) continue;
+                gi = w * MAX_ROWS + count;
+                fpgs_contact_row(P, w, count, bodies, points, axes[k], bodyJoint, jointArticulation,
+                    jointQdStart, jointAncestor, artDofStart, artDofCount, artOrigin, jointS,
+                    bodyComWorld, rowBlockMeta, rowJ, rowPhi, rowMu, rowRest, rowTargetVel,
+                    rowParent, bodyRowJ, true);
+                rowType[gi] = k < 2 ? ROW_ROLLING : ROW_SPIN;
+                rowParent[gi] = normalRow;
+                rowMu[gi] = coefficient;
+                rowRest[gi] = coefficient;
+                count++;
+            }
         }
         if (withPatches) {
             int packedLoad = (regionStart << FP_LOAD_SHIFT) | int(normalMask);
-            for (int row = regionStart; row < count; row++)
-                if (rowType[w * MAX_ROWS + row] == ROW_FRICTION) rowBlockMeta[(w * MAX_ROWS + row) * 8 + 5] = packedLoad;
+            for (int row = regionStart; row < count; row++) {
+                int type = rowType[w * MAX_ROWS + row];
+                if (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)
+                    rowBlockMeta[(w * MAX_ROWS + row) * 8 + 5] = packedLoad;
+            }
         }
     }
 }
@@ -2725,17 +2793,25 @@ kernel void fpgs_pair_count(
     const device float* vStart        [[buffer(12)]],
     const device float* vHat          [[buffer(13)]],
     const device float* bodyRadius    [[buffer(14)]],
+    const device float2* bodyAngular  [[buffer(15)]],
+    const device float2* staticAngular[[buffer(16)]],
+    const device int* artDofCount     [[buffer(17)]],
     uint pair [[thread_position_in_grid]])
 {
     if (pair >= P.pairCount) return;
     if (P.newtonFriction != 0) {
-        // Every normal row, two friction rows per anchor.
+        // Every normal row, two friction rows per anchor, and the free-rigid
+        // angular rows on each region's first anchor.
         FrictionPairContacts p = fpgs_friction_pair_contacts(staged[pair], pairBodyA[pair],
             pairBodyB[pair], bodyRadius);
         FrictionRegions regions;
         fpgs_newton_friction_plan(P, p, regions);
+        float2 angular = fpgs_free_rigid_angular(P, pairBodyA[pair], pairBodyB[pair], bodyAngular,
+            staticAngular, bodyJoint, jointArticulation, jointAncestor, jointQdStart, artDofCount);
+        int angularRows = (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0);
         int rows = p.count;
-        for (int region = 0; region < regions.count; region++) rows += 2 * regions.anchors[region];
+        for (int region = 0; region < regions.count; region++)
+            rows += 2 * regions.anchors[region] + (regions.anchors[region] > 0 ? angularRows : 0);
         pairWrench[pair] = 0;
         pairRowCount[pair] = rows;
         return;
@@ -3721,8 +3797,8 @@ kernel void fpgs_response(
     device float* Y = rowY + gi * ROW_STRIDE;
 
     float diag = P.cfm;
-    bool firstTangent = rowType[gi] == ROW_FRICTION
-        && int(i)+1 < rowCount[w] && rowType[gi+1] == ROW_FRICTION;
+    bool firstTangent = (rowType[gi] == ROW_FRICTION || rowType[gi] == ROW_ROLLING)
+        && int(i)+1 < rowCount[w] && rowType[gi+1] == rowType[gi];
     float tangentCross = 0;
     bool classifySlip=rowType[gi]==ROW_FRICTION && int(i)>=2
         && rowType[gi-1]==ROW_FRICTION && rowRest[gi]>rowMuOut[gi]+1e-6f
@@ -4379,7 +4455,7 @@ inline float fpgs_surface_target(int warmId, int axis, float rhs,
 // response updates before one barrier. This covers points and patches.
 template<int Lanes = 32, typename Velocity>
 inline void fpgs_solve_tangents(
-    int first, uint w, int dofBase, uint lane,
+    int first, int parent, uint w, int dofBase, uint lane,
     constant Params& P,
     const device int* rowBlockMeta,
     const device float* rowJ,
@@ -4397,7 +4473,7 @@ inline void fpgs_solve_tangents(
     int g1 = g0 + 1;
     float dynamicMu = max(rowMu[g0], 0.0f);
     float staticMu = max(rowStaticMu[g0], dynamicMu);
-    int pointWarm=rowBlockMeta[(g0-1)*8+4];
+    int pointWarm=rowBlockMeta[(int(w)*MAX_ROWS+parent)*8+4];
     bool materialAnchor=pointWarm>=0 && (patchAnchors[pointWarm/WARM_ROWS_PER_PAIR].meta.w&ANCHOR_POINT_POSITION)!=0u;
     bool hasStaticBand = staticMu > dynamicMu + 1e-6f || materialAnchor;
     float old[2];
@@ -4458,7 +4534,6 @@ inline void fpgs_solve_tangents(
         }
     }
 
-    int parent = first - 1;
     int normalGlobal = int(w) * MAX_ROWS + parent;
     int warmId = rowBlockMeta[normalGlobal * 8 + 4];
     int anchorIndex = warmId >= 0
@@ -4817,10 +4892,13 @@ inline int fpgs_solve_row(
             return i+2;
         }
     }
-    if (t == ROW_FRICTION && i + 1 < unitEnd) {
+    if ((t == ROW_FRICTION || t == ROW_ROLLING) && i + 1 < unitEnd) {
         int parent = rowParent[gi];
         int offset = i - parent;
         uint sibling = gi + 1;
+        // A sliding pair follows its normal; a rolling pair (Newton's
+        // free-rigid angular rows) is solved on its disk the same way.
+        bool pairStart = t == ROW_FRICTION ? offset == 1 : rowType[gi - 1] != ROW_ROLLING;
         uint patchMoment=w*MAX_ROWS+parent+3;
         if(offset==1 && parent+5<unitEnd && rowParent[w*MAX_ROWS+parent+5]==parent
             && (rowType[patchMoment]==ROW_PATCH_MOMENT || rowType[patchMoment]==ROW_PATCH_TIPPING)) {
@@ -4828,8 +4906,8 @@ inline int fpgs_solve_row(
                 rowRhs,rowContactFlags,rowType,rowMu,rowStaticMu,rowLambda,patchAnchors,patchSupport,v);
             return i+2;
         }
-        if (offset == 1
-            && rowType[sibling] == ROW_FRICTION
+        if (pairStart
+            && rowType[sibling] == t
             && rowParent[sibling] == parent
             && rowDiag[gi] > 0
             && rowDiag[sibling] > 0
@@ -4841,7 +4919,7 @@ inline int fpgs_solve_row(
             int warmId = rowBlockMeta[parentGlobal * 8 + 4];
             if (warmId >= 0) {
                 fpgs_solve_tangents<Lanes>(
-                    i, w, dofBase, lane, P,
+                    i, parent, w, dofBase, lane, P,
                     rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                     rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v, recordPointHistory);
                 return i + 2;
@@ -4892,6 +4970,11 @@ inline int fpgs_solve_row(
     if (t == ROW_DRIVE || t == ROW_JOINT_FRICTION) {
         // Box: the drive's effort or the joint friction bound.
         neu = clamp(neu, -rowStaticMu[gi], rowStaticMu[gi]);
+        deltaImpulse = neu - old;
+    } else if (t == ROW_SPIN || t == ROW_ROLLING) {
+        // The spin box (and a rolling row whose pair has no response).
+        float radius = max(rowMu[gi] * fpgs_friction_load(P, w, rowParent[gi], rowBlockMeta[gi * 8 + 5], rowLambda), 0.0f);
+        neu = clamp(neu, -radius, radius);
         deltaImpulse = neu - old;
     } else if (t == ROW_PATCH_MOMENT || t == ROW_PATCH_TIPPING) {
         // The tipping pair was consumed above; only spin reaches here.
@@ -5154,7 +5237,7 @@ kernel void fpgs_gs_solve(
 
 inline bool fpgs_is_contact_child(int type) {
     return type == ROW_FRICTION || type == ROW_PATCH_MOMENT
-        || type == ROW_PATCH_TIPPING;
+        || type == ROW_PATCH_TIPPING || type == ROW_ROLLING || type == ROW_SPIN;
 }
 
 inline int fpgs_unit_end(

@@ -1292,7 +1292,13 @@ extension FPGSCPUSolver {
             }
             let w = contacts[0].world
             for region in regions {
-                guard reserveRows(world: w, count: region.members.count + 2 * region.anchors.count) else { continue }
+                let firstAnchor = region.anchors.map(\.contact).min()
+                let angularRows = firstAnchor.map { c -> Int in
+                    let angular = freeRigidAngularFriction(contacts[c], pairId: pairId)
+                    return (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0)
+                } ?? 0
+                guard reserveRows(world: w, count: region.members.count + 2 * region.anchors.count + angularRows)
+                else { continue }
                 let regionStart = rows[w].count
                 var normalMask: Int32 = 0
                 for c in region.members {
@@ -1327,9 +1333,36 @@ extension FPGSCPUSolver {
                     }
                     if anchor != nil { frictionPatchHistory[pairId].records[c].row = slot + 1 }
                     seedContactRows(contact, slot: slot, rowsInContact: [0, 1, 2])
+                    // Free-rigid rolling pair and spin row on the region's first
+                    // anchor in contact order (Newton _first_patch_anchor),
+                    // with the region's whole coefficients.
+                    if c == region.anchors.map(\.contact).min() {
+                        let angular = freeRigidAngularFriction(contact, pairId: pairId)
+                        func angularRow(_ axis: F3, _ type: RowType, _ mu: Float) {
+                            appendRow(world: w, reserved: true) { r, i in
+                                self.accumulateAngularBlock(&r, row: i, slot: 0, body: contact.bodyA,
+                                                            sign: 1, direction: axis)
+                                let sameArt = contact.bodyA >= 0 && contact.bodyB >= 0
+                                    && self.model.jointArticulation[self.jointOfBody(contact.bodyA)]
+                                        == self.model.jointArticulation[self.jointOfBody(contact.bodyB)]
+                                self.accumulateAngularBlock(&r, row: i, slot: (sameArt || contact.bodyA < 0) ? 0 : 1,
+                                                            body: contact.bodyB, sign: -1, direction: axis)
+                                r.type[i] = type
+                                r.parent[i] = slot
+                                r.mu[i] = mu
+                                r.restitution[i] = mu
+                            }
+                        }
+                        if angular.y > 0 {
+                            angularRow(t0, .rolling, angular.y)
+                            angularRow(t1, .rolling, angular.y)
+                        }
+                        if angular.x > 0 { angularRow(n, .spin, angular.x) }
+                    }
                 }
                 if patches != nil {
-                    for i in regionStart..<rows[w].count where rows[w].type[i] == .friction {
+                    for i in regionStart..<rows[w].count
+                    where [.friction, .rolling, .spin].contains(rows[w].type[i]) {
                         rows[w].frictionLoad[i] = SIMD2(Int32(regionStart), normalMask)
                     }
                 }
@@ -2132,7 +2165,7 @@ extension FPGSCPUSolver {
                     }
                 case .patchMoment, .patchTipping:
                     rhs += options.beta*phi/dt
-                case .velocityLimit, .drive, .rotor, .jointFriction:
+                case .velocityLimit, .drive, .rotor, .jointFriction, .rolling, .spin:
                     break
                 }
                 r.rhs[i] = rhs
@@ -2199,7 +2232,8 @@ extension FPGSCPUSolver {
                 case .friction:
                     // Keep surface motion, omit only positional anchor recovery.
                     break
-                case .velocityLimit, .bilateral, .patchMoment, .patchTipping, .drive, .rotor, .jointFriction:
+                case .velocityLimit, .bilateral, .patchMoment, .patchTipping, .drive, .rotor, .jointFriction,
+                     .rolling, .spin:
                     break
                 }
                 r.rhsUnbiased[i] = rhs
@@ -2321,12 +2355,14 @@ extension FPGSCPUSolver {
         // must not route the other tangent through a different material law.
         @inline(never)
         func tangentBlock(_ first: Int) -> Bool {
+            // A sliding pair follows its normal; a rolling pair (Newton's
+            // free-rigid angular rows) is solved on its disk the same way.
             guard first + 1 < m,
-                  r.type[first] == .friction,
-                  r.type[first + 1] == .friction else { return false }
+                  r.type[first] == .friction || r.type[first] == .rolling,
+                  r.type[first + 1] == r.type[first] else { return false }
             let parent = r.parent[first]
             let identity = rowIdentity[w][parent]
-            guard first == parent + 1,
+            guard first == parent + 1 || (r.type[first] == .rolling && r.type[first - 1] != .rolling),
                   r.parent[first + 1] == parent,
                   identity >= 0,
                   diagOf(first) > 0,
@@ -2660,6 +2696,11 @@ extension FPGSCPUSolver {
                 // All built bilateral rows are consumed by the block
                 // path above. Retain a scalar fallback for corrupted or
                 // future row layouts instead of silently skipping one.
+                deltaImpulse = new - old
+            case .rolling, .spin:
+                // The spin box (and a rolling row whose pair has no response).
+                let radius = max(r.mu[i] * frictionNormalLoad(r, i), 0)
+                new = min(max(new, -radius), radius)
                 deltaImpulse = new - old
             case .patchMoment, .patchTipping:
                 // Tipping was consumed above; only spin reaches here.

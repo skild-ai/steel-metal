@@ -280,6 +280,13 @@ public final class FPGSCPUSolver {
         /// Dry joint friction of one DOF (Newton `PGS_CONSTRAINT_TYPE_JOINT_FRICTION`):
         /// zero-velocity target, impulse bounded by `friction * dt`.
         case jointFriction = 10
+        /// Newton's free-rigid rolling pair (`PGS_CONSTRAINT_TYPE_CONTACT_ROLLING`):
+        /// relative angular velocity about the contact tangents, on the disk of
+        /// `mu_rolling * load`.
+        case rolling = 11
+        /// Newton's free-rigid spin row (`PGS_CONSTRAINT_TYPE_CONTACT_SPIN`): about
+        /// the normal, boxed by `mu_torsional * load`.
+        case spin = 12
     }
 
     var stepCounter = 0

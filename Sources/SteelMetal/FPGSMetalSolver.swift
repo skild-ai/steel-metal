@@ -266,6 +266,10 @@ public final class FPGSMetalSolver {
         var frictionCombine: UInt32 = 0
         var restitutionCombine: UInt32 = 0
         var newtonIntegrator: UInt32 = 0
+        var groundTorsional: Float = 0
+        var groundRolling: Float = 0
+        var freeRigidTorsional: Float = -1
+        var freeRigidRolling: Float = -1
     }
 
     struct XFormGPU { var p: SIMD4<Float>; var q: SIMD4<Float> }
@@ -677,6 +681,10 @@ public final class FPGSMetalSolver {
             }
         })
         bModel["bodyRestitution"] = makeBuf(model.bodyRestitution)
+        bModel["bodyAngularFriction"] = makeBuf(model.bodyAngularFriction)
+        bModel["staticAngularFriction"] = makeBuf((0..<max(model.staticShapes.count, 1)).map {
+            $0 < model.staticAngularFriction.count ? model.staticAngularFriction[$0] : SIMD2<Float>.zero
+        })
 
         func encodeShape(_ s: FPGSShape) -> (Int32, SIMD4<Float>) {
             switch s {
@@ -1101,6 +1109,10 @@ public final class FPGSMetalSolver {
         p.frictionCombine = UInt32(options.frictionCombine.rawValue)
         p.restitutionCombine = UInt32(options.restitutionCombine.rawValue)
         p.newtonIntegrator = options.integrator == .semiImplicitEuler ? 1 : 0
+        p.groundTorsional = model.groundAngularFriction.x
+        p.groundRolling = model.groundAngularFriction.y
+        p.freeRigidTorsional = options.freeRigidTorsionalFriction ?? -1
+        p.freeRigidRolling = options.freeRigidRollingFriction ?? -1
         p.contactRegularization = options.sanitizedContactRegularization
         p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin
@@ -2386,6 +2398,9 @@ public final class FPGSMetalSolver {
         enc.setBuffer(bQdWork, offset: 0, index: 12)
         enc.setBuffer(bVHat, offset: 0, index: 13)
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 14)
+        enc.setBuffer(M("bodyAngularFriction"), offset: 0, index: 15)
+        enc.setBuffer(M("staticAngularFriction"), offset: 0, index: 16)
+        enc.setBuffer(M("artDofCount"), offset: 0, index: 17)
         dispatchPairs(pairCountK)
 
         bindPositionParameters()
@@ -2421,7 +2436,8 @@ public final class FPGSMetalSolver {
                                     bBodyComWorld, bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
                                     bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
                                     pairContactSlot, bBodyQ, bBodyRowJ, M("bodyRadius"),
-                                    bFrictionPatches].enumerated() {
+                                    bFrictionPatches, M("bodyAngularFriction"),
+                                    M("staticAngularFriction")].enumerated() {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             dispatchPairs(frictionPatchFillK)
