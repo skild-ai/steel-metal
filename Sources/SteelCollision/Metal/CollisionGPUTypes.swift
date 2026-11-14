@@ -26,7 +26,9 @@ struct CollisionParamsGPU {
     var numExcludedShapePairs: UInt32 = 0
     var worldCount: UInt32 = 1
     var worldPairCapacity: UInt32 = 0
-    var reserved: UInt32 = 0
+    /// 1: a world over `worldPairCapacity` is flagged in the per-world failure
+    /// buffer instead of the batch header (failure isolation).
+    var worldFailureMode: UInt32 = 0
 }
 
 /// `BroadphaseItem` in 20_broadphase_grid.metal: a collider, or a
