@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -70,6 +71,35 @@ public enum FPGSShaderResources {
             throw FPGSShaderResourceError.unreadable(path: url.path)
         }
         return text
+    }
+
+    private static let libraryLock = NSLock()
+    nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
+
+    /// `device.makeLibrary(source:options:)` through a process-wide cache keyed
+    /// by device, source and compile options, so a second solver of the same
+    /// configuration does not compile again. Libraries are immutable and may
+    /// be shared by any number of solvers.
+    static func library(device: MTLDevice, source: String, options: MTLCompileOptions?) throws -> MTLLibrary {
+        var key = "\(device.registryID)"
+        if let options {
+            let macros = (options.preprocessorMacros ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+            key += "|\(options.fastMathEnabled)|\(options.languageVersion.rawValue)|" + macros.joined(separator: ",")
+            if #available(macOS 15.0, iOS 18.0, *) { key += "|\(options.mathMode.rawValue)" }
+        } else {
+            key += "|default"
+        }
+        key += "|" + source
+        libraryLock.lock()
+        if let cached = libraries[key] { libraryLock.unlock(); return cached }
+        libraryLock.unlock()
+        // Compile outside the lock; a concurrent duplicate compile is harmless.
+        let library = try device.makeLibrary(source: source, options: options)
+        libraryLock.lock()
+        defer { libraryLock.unlock() }
+        if let cached = libraries[key] { return cached }
+        libraries[key] = library
+        return library
     }
 
     private static func shaders(in root: URL) -> URL? {

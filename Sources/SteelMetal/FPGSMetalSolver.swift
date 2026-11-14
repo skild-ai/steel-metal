@@ -1011,7 +1011,7 @@ public final class FPGSMetalSolver {
         } else {
             options.fastMathEnabled = true
         }
-        return try device.makeLibrary(source: source, options: options)
+        return try FPGSShaderResources.library(device: device, source: source, options: options)
     }
 
     func params(dt: Float, velocityPass: Bool,

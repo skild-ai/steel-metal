@@ -145,7 +145,7 @@ final class FPGSResidentWorldOps {
     init(solver: FPGSMetalSolver, preparation: FPGSDeviceContactPreparation?,
          resetQ: MTLBuffer, resetQd: MTLBuffer) throws {
         let device = solver.device
-        let library = try device.makeLibrary(source: FPGSShaderResources.source("fpgs_resident"), options: nil)
+        let library = try FPGSShaderResources.library(device: device, source: FPGSShaderResources.source("fpgs_resident"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw FPGSMetalRunError.invalidContactBuffers("missing resident kernel \(name)")

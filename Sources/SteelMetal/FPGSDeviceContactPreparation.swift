@@ -35,7 +35,7 @@ final class FPGSDeviceContactPreparation {
             + "#define CONTACT_ROWS \(FPGSWarmLayout.rowsPerContact)\n"
             + "#define ANCHOR_WORDS \(FPGSMetalSolver.patchFrictionAnchorStride / 4)\n"
             + "#define CLOSURE_WORDS \(FPGSMetalSolver.closureWords)\n"
-        let library = try device.makeLibrary(source: constants + FPGSShaderResources.source("fpgs_contact_prepare"), options: nil)
+        let library = try FPGSShaderResources.library(device: device, source: constants + FPGSShaderResources.source("fpgs_contact_prepare"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
         }
