@@ -338,6 +338,13 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(lenient.issues.map(\.feature), [.jointType])
     }
 
+    /// Newton allows several world-rooted trees in one articulation (linkages); the compiler derives
+    /// the trees from the joints, so they compile as separate trees.
+    func testSeveralWorldRootedTreesInOneArticulation() throws {
+        let c = try compile("chain") { json in Self.setArray(&json, "joints", "parent", 2, -1) }
+        XCTAssertEqual(c.model.articulationCount, 2)
+    }
+
     func testFreeJointRules() throws {
         try assertRejects("floating_base", .freeJoint) { json in
             Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0])
@@ -377,7 +384,10 @@ final class SceneCompilerTests: XCTestCase {
         try assertRejects("chain", .mimic) { json in
             Self.edit(&json, "joints") { $0["mimic_joint"] = [-1, 0, -1, -1]; $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]] }
         }
-        try assertRejects("chain", .articulationTopology) { json in Self.setArray(&json, "joints", "parent", 2, -1) }
+        try assertRejects("chain", .articulationTopology) { json in
+            // Body 3 becomes the child of two tree joints.
+            Self.setArray(&json, "joints", "child", 2, 3)
+        }
         try assertRejects("chain", .loopJoint) { json in
             // A revolute joint outside every articulation: a loop closure FPGS cannot hold.
             Self.setArray(&json, "joints", "articulation", 3, -1)

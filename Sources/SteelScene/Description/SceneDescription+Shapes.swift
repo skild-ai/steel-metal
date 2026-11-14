@@ -58,8 +58,10 @@ extension SceneDescription {
         /// their gaps. The solver has one margin for the scene (mixed values are rejected).
         public var gap = 0.001
         /// Collision group: 0 collides with nothing; a positive group with itself and with negative
-        /// groups; a negative group with everything except the same negative group. Default -1.
-        public var collisionGroup = -1
+        /// groups; a negative group with everything except the same negative group. Default 1
+        /// (everything with the default collides); put the shapes of one robot in a shared negative
+        /// group to turn its self-collisions off.
+        public var collisionGroup = 1
         /// World of a static shape: nil is shared by every world. Body shapes are in their body's
         /// world.
         public var world: Int?

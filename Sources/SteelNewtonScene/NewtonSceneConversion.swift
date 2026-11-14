@@ -11,6 +11,10 @@ import SteelSceneIO
 /// dimension, torsion radius, Steel algorithm switches, a drive mode that clamps only the explicit
 /// part of a drive) are reported here with the compiler's `SceneFeature`s.
 ///
+/// Newton's articulation ids are not needed: the compiler derives the trees from the joints
+/// (articulation -1 marks a loop closure), so an articulation holding several world-rooted trees
+/// (linkages) compiles as those trees.
+///
 /// Indices are kept: description body, joint and shape `i` is the folder's body, joint and shape
 /// `i`, and the coordinate and dof layouts are Newton's, so `CompiledScene`'s maps read as Newton
 /// `joint_q` / `joint_qd` / `body_q`.
@@ -97,7 +101,6 @@ struct NewtonSceneConverter {
                          articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate)
         d.worldCount = try worldCount()
         d.bodies = convertBodies()
-        try checkArticulations()
         d.joints = try (0..<joints.count).map { try convertJoint($0, settings: settings) }
         for m in doc.mimics ?? [] where m.enabled {
             d.joints[m.follower].mimic = .init(leader: m.leader, offset: m.c0, scale: m.c1)
@@ -141,31 +144,6 @@ struct NewtonSceneConverter {
             body.maxAngularSpeed = element(bodies.maxAngularVelocity, b) ?? nil
             body.maxDepenetrationSpeed = element(bodies.maxDepenetrationVelocity, b) ?? nil
             return body
-        }
-    }
-
-    /// Newton's articulation grouping must be the tree structure the native compiler derives: one
-    /// world-rooted joint first, every parent an earlier body of the same articulation.
-    func checkArticulations() throws {
-        let (groups, _) = joints.articulationGroups()
-        for group in groups {
-            var placed = Set<Int>()
-            for (k, j) in group.enumerated() {
-                let parent = joints.parent[j]
-                if k == 0 {
-                    guard parent < 0 else {
-                        throw fail(.articulationTopology, "joints[\(j)]", "articulation root joint has parent body \(parent); FPGS roots every tree at the world")
-                    }
-                } else {
-                    guard parent >= 0 else {
-                        throw fail(.articulationTopology, "joints[\(j)]", "a second world-rooted joint inside articulation \(joints.articulation[j])")
-                    }
-                    guard placed.contains(parent) else {
-                        throw fail(.articulationTopology, "joints[\(j)]", "parent body \(parent) is not an earlier body of the same articulation")
-                    }
-                }
-                placed.insert(joints.child[j])
-            }
         }
     }
 

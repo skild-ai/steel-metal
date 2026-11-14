@@ -60,15 +60,19 @@ public enum ConvexHullBuilder {
         precondition(maxVertices >= 8, "a reduced hull keeps at least 8 vertices")
         guard hull.vertices.count > maxVertices else { return (hull, 0) }
         let points = hull.vertices.map { SIMD3<Double>($0) }
-        var best: [Int] = []
-        var directions = maxVertices
-        // More directions select more distinct support points; stop before exceeding the budget.
-        for _ in 0..<24 {
-            let chosen = supportPoints(points, directionCount: directions)
-            if chosen.count > maxVertices { break }
-            best = chosen
-            if chosen.count == maxVertices || chosen.count == points.count { break }
-            directions = directions + max(directions / 2, 1)
+        // The most directions whose distinct support points still fit the budget (binary search;
+        // the count of distinct supports grows with the number of directions).
+        var best = supportPoints(points, directionCount: 1)
+        var lo = 1, hi = 8 * maxVertices
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let chosen = supportPoints(points, directionCount: mid)
+            if chosen.count <= maxVertices {
+                if chosen.count > best.count { best = chosen }
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
         }
         if best.count < 4 { best = supportPoints(points, directionCount: 4) }
         let reduced = try Self.hull(of: best.map { points[$0] })
