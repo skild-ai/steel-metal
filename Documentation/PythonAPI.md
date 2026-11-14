@@ -124,7 +124,8 @@ every other `Sim` call synchronizes first. Until then the GPU owns the sim's mem
 outputs (numpy or MLX views) or write inputs in place, because queued steps read the inputs when
 they execute. Pass per-step inputs as MLX arrays, which are copied inside each step; a numpy
 input synchronizes first. Open-loop rollouts with precomputed actions are where this pays:
-`bench.py` measures 1.3 to 1.6 times the throughput of blocking steps (see python/README.md).
+`bench.py` (3-link chain, 4 substeps) measures 1.74x the throughput of blocking steps at 1,024
+worlds, 1.32x at 4,096 and 1.07x at 16,384, where the GPU work dominates (see python/README.md).
 
 ### Reset and state control
 

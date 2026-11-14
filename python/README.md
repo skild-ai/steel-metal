@@ -77,6 +77,20 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
 
 ## Benchmark
 
+Pipelined submission (`step(wait=False)`, ABI 2), same 3-link chain with constant controls, on a
+GPU shared with other jobs (so treat 5-10% differences as noise):
+
+| worlds | open-loop (blocking) ms | pipelined ms | speed-up |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 0.894 | 0.514 | 1.74x |
+| 4,096 | 1.656 | 1.252 | 1.32x |
+| 16,384 | 6.855 | 6.396 | 1.07x |
+
+With ABI 2 the C buffers are the solver's own memory, so a step no longer copies observations
+and controls; step times are unchanged within that noise (numpy mode, before -> after:
+1,024 0.885 -> 0.908 ms, 4,096 1.539 -> 1.558 ms, 16,384 5.615 -> 5.60 to 6.10 ms over two runs).
+The tables below are from before ABI 2.
+
 `bench.py` reports world-steps per second for N-link pendulum chains. Every mode runs the same
 PD controller, so the physics work is identical. Each step is split into *coupling*
 (observation to action to simulator input) and *step* (the GPU submission and the wait).
