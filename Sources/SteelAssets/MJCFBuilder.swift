@@ -68,6 +68,7 @@ struct MJCFBuilder {
         for e in root.children where !known.contains(e.name) {
             report.ignore("mujoco/\(e.name)", nil, "<\(e.name)> is not read (sensors, tendons, keyframes, visual and size settings have no counterpart)")
         }
+        scene.hideShapesUnderVisuals()
         return ImportedAsset(scene: scene, report: report)
     }
 

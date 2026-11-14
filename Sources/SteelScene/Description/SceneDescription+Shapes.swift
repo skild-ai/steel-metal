@@ -65,7 +65,9 @@ extension SceneDescription {
         /// World of a static shape: nil is shared by every world. Body shapes are in their body's
         /// world.
         public var world: Int?
-        /// Display color for viewers (RGB in [0, 1]) and whether to draw the shape.
+        /// Display color for viewers (RGB in [0, 1]) and whether to draw the shape. Viewers draw a
+        /// visible shape also when its body has visuals: importers hide collision geometry that a
+        /// visual already shows (URDF and MJCF collision under visuals, Newton without VISIBLE).
         public var color: SIMD3<Double>?
         public var visible = true
 
@@ -135,5 +137,16 @@ public struct TriangleMesh: Sendable, Equatable {
         // A mirroring scale flips the winding.
         if scale.x * scale.y * scale.z < 0 { out.triangles = triangles.map { SIMD3($0.x, $0.z, $0.y) } }
         return out
+    }
+}
+
+extension SceneDescription {
+    /// Marks the collision shapes of every body that has visuals as not visible, so viewers draw
+    /// such a body by its visuals alone (what the URDF, MJCF and USDA importers want).
+    public mutating func hideShapesUnderVisuals() {
+        let drawn = Set(visuals.compactMap(\.body))
+        for index in shapes.indices where shapes[index].body.map(drawn.contains) == true {
+            shapes[index].visible = false
+        }
     }
 }

@@ -136,6 +136,7 @@ struct URDFBuilder {
         for e in robot.children where !["link", "joint", "material"].contains(e.name) {
             report.ignore("robot/\(e.label)", nil, "<\(e.name)> has no counterpart (transmissions, Gazebo and plugin tags are not read)")
         }
+        scene.hideShapesUnderVisuals()
         return ImportedAsset(scene: scene, report: report)
     }
 
