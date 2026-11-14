@@ -36,7 +36,7 @@ static inline float3 to_world(const device float4* poses, int body, float3 p) {
 // Greedy first fit over the first `palette` colors: the lowest one neither body holds, which both
 // then hold. World geometry (a negative body) never conflicts. NCOL when the two hold every one of
 // them between them.
-static inline uint first_free_color(threadgroup uint* body_colors, int a, int b, uint palette) {
+static inline uint first_free_color(BODY_SCRATCH uint* body_colors, int a, int b, uint palette) {
     for (uint w = 0; w * 32u < palette; w++) {
         uint used = 0u;
         if (a >= 0) { used |= body_colors[uint(a) * NCOLW + w]; }
@@ -85,10 +85,18 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
                             device atomic_uint* schedule [[buffer(7)]],
                             device atomic_uint* stats [[buffer(11)]],
                             device float4* candidates [[buffer(12)]],
+                            device uint* color_scratch [[buffer(13)]],
+                            device atomic_uint* count_scratch [[buffer(14)]],
                             constant StepParams& params [[buffer(15)]],
                             uint worker [[thread_index_in_threadgroup]]) {
-    threadgroup uint body_colors[NBP * NCOLW];           // per body: the exact colors its contacts hold
+    // Per body: the exact colors its contacts hold, and how many contacts it carries.
+#if BIG
+    device uint* body_colors = color_scratch;
+    device atomic_uint* contacts_of_body = count_scratch;
+#else
+    threadgroup uint body_colors[NBP * NCOLW];
     threadgroup atomic_uint contacts_of_body[NBP];
+#endif
     threadgroup atomic_uint bodies_carrying[NCOL + 1u];  // bodies by the contacts they carry
     threadgroup uint block[refresh_threads];             // a block of contacts: their bodies, then their colors
     threadgroup uint palette;

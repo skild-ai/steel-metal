@@ -41,12 +41,11 @@ struct Prepare {
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup.
-    threadgroup uint* unit_key;                 // per walk slot: the two bodies, or all ones to skip
     threadgroup uint* scan_values;              // one per worker
     threadgroup atomic_uint* color_count;       // per color: rows, then the running fill position
     threadgroup uint* group_sums;               // prefix-sum scratch, one per SIMD group
-    threadgroup atomic_uint* link_touched;      // per body: a contact reaches this link
-    threadgroup atomic_uint* joint_sharing;     // per link: contact-bearing links below its joint
+    BODY_SCRATCH atomic_uint* link_touched;     // per body: a contact reaches this link
+    BODY_SCRATCH atomic_uint* joint_sharing;    // per link: contact-bearing links below its joint
     threadgroup uint& shared_word;
     threadgroup atomic_uint& islands_changed;
     threadgroup uint& unit_total;
@@ -719,7 +718,6 @@ struct Prepare {
         const Bodies table = bodies();
         const uint per_thread = (contact_count + PWG - 1u) / PWG;
         const uint first = min(worker * per_thread, contact_count), end = min(first + per_thread, contact_count);
-        // One prefix sum counts the unit heads (low half) and the dense contacts (high half).
         uint heads = 0u, dense = 0u;
         uint previous = (first > 0u && first < end) ? contact_pair(first - 1u) : 0xffffffffu;
         for (uint c = first; c < end; c++) {
@@ -741,11 +739,16 @@ struct Prepare {
             store(&schedule[S_CSLOT + c], contact_class);
             previous = pair;
         }
-        scan_values[worker] = heads | (dense << 16);
+        // Two prefix sums: the dense contacts before this chunk, then the unit heads.
+        scan_values[worker] = dense;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
-        uint unit = (scan_values[worker] & 0xffffu) - heads;
-        const Share share{first, end, (scan_values[worker] >> 16) - dense, scan_values[PWG - 1u] >> 16};
+        const Share share{first, end, scan_values[worker] - dense, scan_values[PWG - 1u]};
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scan_values[worker] = heads;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix_sum(worker);
+        uint unit = scan_values[worker] - heads;
         // A chunk that starts inside a run finds the run's first contact.
         uint run_start = first;
         if (first < end && load(&schedule[S_CSLOT + first]) == 0u) {
@@ -782,13 +785,13 @@ struct Prepare {
         scan_values[worker] = count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
-        uint unit = (scan_values[worker] & 0xffffu) - count;
+        uint unit = scan_values[worker] - count;
         for (uint k = 0; k < per_thread; k++) {
             const uint slot = worker * per_thread + k;
             const uint key = load(&schedule[S_HKEY + slot]);
             if (key == 0u) { continue; }
             if (unit < MAXU) {
-                unit_key[unit] = key;
+                store(&schedule[S_UKEY + unit], key);
                 store(&schedule[S_USIZE_TMP + unit], load(&schedule[S_HCNT + slot]));
             }
             store(&schedule[S_SLOT2U + slot], unit);
@@ -796,8 +799,8 @@ struct Prepare {
         }
         if (worker == PWG - 1u) {
             // The host reads the peak number of body pairs found: past MAXU the rest get no rows.
-            atomic_fetch_max_explicit(&stats[9], scan_values[worker] & 0xffffu, memory_order_relaxed);
-            unit_total = min(scan_values[worker] & 0xffffu, uint(MAXU));
+            atomic_fetch_max_explicit(&stats[9], scan_values[worker], memory_order_relaxed);
+            unit_total = min(scan_values[worker], uint(MAXU));
         }
     }
 
@@ -1192,7 +1195,7 @@ struct Prepare {
             store(&schedule[S_PCOL + row], color);
             atomic_fetch_add_explicit(&color_count[color], 1u, memory_order_relaxed);
             // (last color + 1, contact): the largest is the unit's last row in color order.
-            atomic_fetch_max_explicit(&schedule[S_UTP + unit], ((color + 1u) << 16) | c, memory_order_relaxed);
+            atomic_fetch_max_explicit(&schedule[S_UTP + unit], ((color + 1u) << 24) | c, memory_order_relaxed);
             if (color >= exact_colors) {
                 const uint pair = unit_pair(unit);
                 if ((pair & 0xffffu) != 0u) { fetch_add(&schedule[S_SHCNT + ((pair & 0xffffu) - 1u) * NBATCH + (color - exact_colors)], 1u); }
@@ -1202,8 +1205,8 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint unit = worker; unit < units; unit += PWG) {
             const uint packed = load(&schedule[S_UTP + unit]);
-            store(&schedule[S_UTC + unit], packed >> 16);
-            store(&schedule[S_UTP + unit], packed != 0u ? load(&schedule[S_ROWOF + (packed & 0xffffu)]) : 0xffffffffu);
+            store(&schedule[S_UTC + unit], packed >> 24);
+            store(&schedule[S_UTP + unit], packed != 0u ? load(&schedule[S_ROWOF + (packed & 0xffffffu)]) : 0xffffffffu);
         }
         if (worker == 0u) {
             // Color starts, and the running fill position of each color.
@@ -1398,7 +1401,6 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint units = unit_total;
         for (uint i = worker; i < units; i += PWG) {
-            store(&schedule[S_UKEY + i], unit_key[i]);
             store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1432,7 +1434,6 @@ struct Prepare {
         const uint units = unit_total;
         if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
         for (uint i = worker; i < units; i += PWG) {
-            store(&schedule[S_UKEY + i], unit_key[i]);
             store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1482,21 +1483,26 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* warm [[buffer(9)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
+                    device atomic_uint* body_scratch [[buffer(12)]],
                     constant StepParams& params [[buffer(15)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
-    threadgroup uint unit_key[MAXU];
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
     threadgroup atomic_uint link_touched[NBP];
     threadgroup atomic_uint joint_sharing[NLP];
+#endif
     threadgroup uint shared_word;
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
     Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
-                  unit_key, scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
     stage.run(thread_index);
 }
@@ -1513,21 +1519,26 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* warm [[buffer(9)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
+                    device atomic_uint* body_scratch [[buffer(12)]],
                     constant StepParams& params [[buffer(15)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
-    threadgroup uint unit_key[MAXU];
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
     threadgroup atomic_uint link_touched[NBP];
     threadgroup atomic_uint joint_sharing[NLP];
+#endif
     threadgroup uint shared_word;
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
     Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, warm, stats,
                   Articulations{scene_f, scene_u, art, params}, params,
-                  unit_key, scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
     stage.mark_reduced(thread_index);
 }

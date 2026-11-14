@@ -26,7 +26,7 @@ final class ColoredScenePackerTests: XCTestCase {
     }
 
     static func differences(scene: URL, reference: URL) throws -> [String] {
-        let packed = try ColoredScenePacker.pack(sceneFolder: scene)
+        let packed = try ColoredScenePacker.pack(ColoredSceneFile(folder: scene), capacities: .reference)
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: reference.appendingPathComponent("manifest.json"))) as? [String: Any])
         var differences: [String] = []
         let constants = try XCTUnwrap(manifest["constants"] as? [String: Any])

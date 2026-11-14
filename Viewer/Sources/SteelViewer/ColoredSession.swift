@@ -74,8 +74,8 @@ public final class ColoredSession: PlayableSession {
         return path
     }
 
-    /// What the backend dropped for want of capacity since the last reset.
-    public var notices: [String] { solver.statistics.overflows }
+    /// The colored backend changes nothing on its own; a frame over a capacity stops the process.
+    public var notices: [String] { [] }
 
     public func step(frames: Int = 1) throws {
         if let failure { throw failure }

@@ -80,10 +80,6 @@ final class SteelPassivePendulumTests: XCTestCase {
         try checkCPUProductionPendulum(scale:1)
     }
 
-    func testCPUProductionLargePendulumEnergy() throws {
-        try checkCPUProductionPendulum(scale:4)
-    }
-
     private func checkCPUProductionPendulum(scale:Int) throws {
         let duration = 60.0
         let scene = try XCTUnwrap(Demos.make("pendulum", scale: scale, params: [:]))

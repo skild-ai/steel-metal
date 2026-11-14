@@ -5,10 +5,11 @@
 //
 // `twists` here is every body's twist as the solve last published it, links included.
 //
-// Contacts are detected about once per frame, so a shape's box covers where the shape can be before
-// the next detection: it is swept along the body's velocity and grown by the shape's reach, the
-// distance its rotation can add. The narrow phase widens a pair's margin by both reaches and the
-// pair's relative travel.
+// Contacts are detected about once per frame, so a pair must be found when its shapes can meet
+// before the next detection. A shape's box is grown by the shape's reach, the distance its rotation
+// can add; the broad phase sweeps one box of a pair along the bodies' relative travel, and the
+// narrow phase widens the pair's margin by both reaches and that travel. Sweeping each box along
+// its own body's velocity instead would pair up everything that moves together: a poured stream.
 
 constant float shape_plane = 4.0f;
 
@@ -27,10 +28,8 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     float3 origin = float3(0);
     float4 orientation = float4(0, 0, 0, 1);
     float swing = 0;
-    float3 sweep = float3(0);
     if (body >= 0) {
         if (bodies.kind(body) != body_immovable) {
-            sweep = twists[uint(body) * 2u].xyz * params.frame_dt;
             swing = length(twists[uint(body) * 2u + 1u].xyz) * bodies.radius(body) * params.frame_dt;
         }
         const float3 centre = poses[P_BODY + uint(body) * 2u].xyz;
@@ -53,6 +52,6 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     const float3 centre = position + axes * hull_centre;
     const float3 extent = abs(axes[0]) * hull_half.x + abs(axes[1]) * hull_half.y + abs(axes[2]) * hull_half.z
         + float3(scene_f[record].w + swing);
-    poses[P_AABB + shape * 2u] = float4(centre - extent + min(sweep, float3(0)), 0);
-    poses[P_AABB + shape * 2u + 1u] = float4(centre + extent + max(sweep, float3(0)), 0);
+    poses[P_AABB + shape * 2u] = float4(centre - extent, 0);
+    poses[P_AABB + shape * 2u + 1u] = float4(centre + extent, 0);
 }

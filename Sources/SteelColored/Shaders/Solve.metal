@@ -3,7 +3,8 @@
 // and the tables the next substep warm-starts from.
 //
 // Body twists and the impulses accumulated on link bodies live in threadgroup memory for the whole
-// solve, so a row touches device memory only for its own record.
+// solve while the scene fits there (Common.metal, BODY_SCRATCH), so a row touches device memory
+// only for its own record.
 
 static inline float3x3 inverse(float3x3 m) {
     const float3 a = m[0], b = m[1], c = m[2];
@@ -601,8 +602,8 @@ struct Solve {
     Articulations links;
     constant StepParams& params;
     // Shared by the threadgroup for the whole solve.
-    threadgroup float4* body_twist;       // (linear, angular) per body
-    threadgroup float4* link_impulse;     // accumulated (force, torque) per link body
+    BODY_SCRATCH float4* body_twist;      // (linear, angular) per body
+    BODY_SCRATCH float4* link_impulse;    // accumulated (force, torque) per link body
     threadgroup float* joint_rate;        // joint velocities being solved
     threadgroup uint2& shared_pair;
     threadgroup uint* color_start;
@@ -697,7 +698,7 @@ struct Solve {
     // The slot table keeps three records per scheduled row; the unit index carries flags: whether
     // the row is in a batch, and whether the third record (the shares) has to be read. Units stay
     // below batch_flag.
-    enum : uint { batch_flag = 4096u, shares_a = 8192u, shares_b = 16384u, slot_stride = 3u };
+    enum : uint { batch_flag = 1u << 20, shares_a = 1u << 21, shares_b = 1u << 22, slot_stride = 3u };
     Slot slot_at(uint index) const {
         const uint o = MAXC * ROWS + slot_stride * index;
         const float4 left = rows[o], right = rows[o + 1u];
@@ -1801,10 +1802,16 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device atomic_uint* stats [[buffer(11)]],
                   device float* joint_response [[buffer(12)]],
                   device float4* motion [[buffer(6)]],
+                  device float4* body_scratch [[buffer(14)]],
                   constant StepParams& params [[buffer(15)]],
                   uint worker [[thread_index_in_threadgroup]]) {
+#if BIG
+    device float4* body_twist = body_scratch;
+    device float4* link_impulse = body_scratch + NBP2;
+#else
     threadgroup float4 body_twist[NBP2];
     threadgroup float4 link_impulse[NBP2];
+#endif
     threadgroup float joint_rate[NDP];
     threadgroup uint2 shared_pair;
     threadgroup uint color_start[NCOL + 2u];

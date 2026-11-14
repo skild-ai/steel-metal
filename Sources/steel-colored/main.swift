@@ -77,8 +77,11 @@ for folder in folders {
         print(String(format: "%@ %6.2f ms  (99%% %6.2f, worst %6.2f, %3d over 5)  %4d bodies  %5d contacts  %2d colors  %3d asleep  %@", name,
                      times[times.count / 2], times[min(times.count - 1, times.count * 99 / 100)], times[times.count - 1], over,
                      scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes, finite ? "" : "NOT FINITE"))
-        for overflow in statistics.overflows { print("    \(overflow)") }
+        solver.requireCapacity()
         if profiled > 0 {
+            for (name, peak, capacity) in statistics.peaks(against: scene.capacity) {
+                print(String(format: "    %7d of %7d  %@", peak, capacity, name))
+            }
             var seconds: [ColoredStage: Double] = [:]
             for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }
             let total = seconds.values.reduce(0, +)

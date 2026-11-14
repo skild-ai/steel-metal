@@ -35,21 +35,14 @@ public struct ColoredStatistics: Equatable, Sendable {
     /// Bodies asleep after the last substep.
     public var sleepingNodes = 0
     /// Peaks since the last reset. Detected contacts, broad-phase pairs and contact body pairs are
-    /// counted before they are clipped to their capacities (`ColoredScenePacker.Capacity`), so a
-    /// peak over a capacity means the excess was dropped.
+    /// counted before they are clipped to the scene's capacities (`ColoredPackedScene.capacity`), so a
+    /// peak over a capacity means the step lost some; `ColoredSolver` stops the process when it sees one.
     public var peakDetectedContacts = 0, peakPairs = 0, peakBodyPairs = 0, peakColors = 0, peakDenseRows = 0
 
-    /// What was dropped for want of capacity since the last reset, in words; empty when nothing was.
-    public var overflows: [String] {
-        var found: [String] = []
-        func check(_ peak: Int, _ capacity: Int, _ what: String) {
-            if peak > capacity { found.append("\(what) peaked at \(peak), over the capacity of \(capacity): the excess was dropped") }
-        }
-        check(peakDetectedContacts, ColoredScenePacker.Capacity.contacts, "detected contacts")
-        check(peakPairs, ColoredScenePacker.Capacity.pairs, "broad-phase pairs")
-        check(peakBodyPairs, ColoredScenePacker.Capacity.units, "contact body pairs")
-        check(peakDenseRows, ColoredScenePacker.Capacity.denseRows, "rows inside articulations")
-        return found
+    /// Each peak that is bounded by a capacity, with that capacity.
+    public func peaks(against capacity: ColoredScenePacker.Capacities) -> [(name: String, peak: Int, capacity: Int)] {
+        [("broad-phase pairs", peakPairs, capacity.pairs), ("detected contacts", peakDetectedContacts, capacity.contacts),
+         ("contact body pairs", peakBodyPairs, capacity.units), ("rows inside articulations", peakDenseRows, ColoredScenePacker.Capacity.denseRows)]
     }
 }
 
@@ -150,6 +143,12 @@ public final class ColoredSolver {
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
         candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
         motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
+        // Per-body scratch for scenes too large for threadgroup memory (Common.metal, BODY_SCRATCH).
+        let bodySlots = try constant("NBP"), linkSlots = try constant("NLP")
+        let solveScratch = try makeBuffer(2 * (try constant("NBP2")) * 16, "solve body scratch")
+        let prepareScratch = try makeBuffer((bodySlots + linkSlots) * 4, "prepare body scratch")
+        let colorScratch = try makeBuffer(bodySlots * (try constant("NCOLW")) * 4, "coloring masks")
+        let countScratch = try makeBuffer(bodySlots * 4, "coloring counts")
         parameters = try makeBuffer(parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
 
         bodyTable = try constant("SF_BODY")
@@ -161,7 +160,7 @@ public final class ColoredSolver {
             (.broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)], size((shapes + 15) / 16, (shapes + 15) / 16), size(16, 16)),
             (.narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil, size(32)),
             (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / (try constant("CSB"))), size(512)),
-            (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(8), size(256)),
+            (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / 1024), size(256)),
             (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
             (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(1024)),
@@ -183,10 +182,11 @@ public final class ColoredSolver {
             }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             if stage == .solve {
-                bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion)]
+                bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 14, buffer: solveScratch)]
             }
-            if stage == .shapePoses || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
-            if stage == .contactRefresh { bindings.append((index: 12, buffer: candidates)) }
+            if stage == .shapePoses || stage == .broadPhase || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
+            if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
+            if stage == .prepare || stage == .contactReduce { bindings.append((index: 12, buffer: prepareScratch)) }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
         }
         reset()
@@ -243,6 +243,15 @@ public final class ColoredSolver {
     public func movePick(to target: SIMD3<Float>) { pick?.target = SIMD4(target, 1) }
     public func releasePick() { pick = nil }
 
+    /// Stops the process if a finished frame needed more than a capacity holds: the step would have
+    /// gone on without the excess pairs, contacts or rows, and simulated something else than the scene.
+    /// Every `step()` checks the frames before it; call this after the last one.
+    public func requireCapacity() {
+        for (name, peak, capacity) in statistics.peaks(against: scene.capacity) where peak > capacity {
+            fatalError("steel colored, scene \(scene.name): \(peak) \(name) in a frame, capacity \(capacity) (ColoredScenePacker.Capacities)")
+        }
+    }
+
     public var statistics: ColoredStatistics {
         let words = buffers[.statistics]!.contents().bindMemory(to: UInt32.self, capacity: 16)
         return ColoredStatistics(contacts: Int(words[5]), colors: Int(words[6]), sleepingNodes: Int(words[8]),
@@ -261,6 +270,7 @@ public final class ColoredSolver {
         }
         commands.label = "steel frame \(frame)"
         encoder.label = "colored step"
+        requireCapacity()
         chooseNarrowGroups()
         let block = frame % (Self.framesInFlight + 1)
         for substep in 0..<substeps {
@@ -327,7 +337,7 @@ public final class ColoredSolver {
     private func chooseNarrowGroups() {
         let lastPairs = Int(buffers[.statistics]!.contents().load(fromByteOffset: 11 * 4, as: UInt32.self))
         let wanted = lastPairs == 0 ? 1024 : lastPairs + lastPairs / 4 + 32
-        narrowGroups = min(max(wanted, 64), ColoredScenePacker.Capacity.pairs)
+        narrowGroups = min(max(wanted, 64), scene.capacity.pairs)
     }
 
     private func encode(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {

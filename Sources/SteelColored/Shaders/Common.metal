@@ -68,6 +68,15 @@ static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + 
 //   1: centre of mass in the body frame, mass
 //   2-4: inertia rows, with w = bounding radius, angular damping, linear speed cap
 //   5-7: inverse inertia rows, with w = angular speed cap, depenetration cap, flags (bit 0 kinematic)
+// Per-body scratch (twists and link impulses in the solve, color masks and counters in the
+// coloring, the links contacts reach in prepare) lives in threadgroup memory while the scene fits
+// Metal's limit there, and in device memory when the packer sets BIG.
+#if BIG
+#define BODY_SCRATCH device
+#else
+#define BODY_SCRATCH threadgroup
+#endif
+
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 
 struct Bodies {

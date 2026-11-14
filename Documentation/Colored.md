@@ -40,8 +40,10 @@ over the pairs, so every pair is examined whatever that number is.
 
 Detection finds candidates: contacts within their shapes' gaps, or closing fast enough at the
 contact point to get there before the next detection (plus half a frame of free fall, for a pair
-that starts closing from rest). Shape boxes are swept along their bodies' velocities for the broad
-phase. The body-pair reduction then marks the candidates it keeps.
+that starts closing from rest). For the broad phase a shape's box is grown by what the body's
+rotation can add in a frame, and one box of each pair is swept along the two bodies' relative
+travel, so bodies that move together (a poured stream) do not pair up. The body-pair reduction then
+marks the candidates it keeps.
 
 The refresh stage stores each candidate with its two witness points, one in each body's frame. Every
 substep it moves the witnesses with the bodies, takes the gap along the detection's normal, and
@@ -83,11 +85,14 @@ block's spectrum, which prepare stores with the row.
 
 ## Limits
 
-- **Bodies.** The solve keeps body twists in threadgroup memory, which fits about 490 bodies. The
-  packer refuses a larger scene and says how many fit.
-- **Capacities.** 16384 broad-phase pairs, 8192 detected contacts, 2048 contact body pairs, 512 rows
-  inside articulations. What exceeds a capacity is dropped, and `ColoredStatistics.overflows`, the
-  viewer's notices and `steel-colored` say so.
+- **Bodies.** Up to 65534. Per-body scratch (twists in the solve, color masks in the coloring) is
+  in threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory
+  past that. The refresh, prepare and solve stages each run in one threadgroup, so their time grows
+  with the scene: 480 dominoes take about 3 ms a frame and 1920 about 9 ms on an M5.
+- **Capacities.** Sized per scene (`ColoredPackedScene.capacity`). Broad-phase pairs: 256 per
+  shape, at least 16384. Detected contacts 8192 and contact body pairs 2048 up to 512 bodies,
+  doubling with the body count past that. 512 rows inside articulations. What exceeds a capacity is
+  dropped, and `ColoredStatistics.overflows`, the viewer's notices and `steel-colored` say so.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
   on the serial backends; asking for `--backend colored` there is an error that says so.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,

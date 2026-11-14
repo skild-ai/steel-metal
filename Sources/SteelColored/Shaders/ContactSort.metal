@@ -9,8 +9,8 @@
 
 // At or below this many contacts, one block ranks them directly.
 constant uint small_count = 512u;
-// The merge runs 8 threadgroups of 256 threads; each thread takes every 2048th key.
-constant uint merge_threads = 2048u;
+// The merge runs MAXC / 1024 threadgroups of 256 threads; each thread takes every merge_threads-th key.
+constant uint merge_threads = MAXC / 4u;
 
 static inline uint4 sort_key(const device float4* raw, uint contact) {
     const float4 point = raw[contact * 5u];

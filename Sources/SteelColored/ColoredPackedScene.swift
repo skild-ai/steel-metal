@@ -78,9 +78,11 @@ public struct ColoredPackedScene: Sendable {
     /// articulations without drives (or of every articulation when the scene says so); never
     /// kinematic bodies, and none when the scene turns dragging off.
     public var draggableBodies: [Bool]
+    /// Capacities of the working buffers; what exceeds one is dropped and reported.
+    public var capacity: ColoredScenePacker.Capacities
 
     public init(name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,
-                gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool]) {
+                gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool], capacity: ColoredScenePacker.Capacities) {
         self.name = name
         self.constants = constants
         self.buffers = buffers
@@ -90,6 +92,7 @@ public struct ColoredPackedScene: Sendable {
         self.iterations = iterations
         self.settings = settings
         self.draggableBodies = draggableBodies
+        self.capacity = capacity
     }
 
     public var bodyCount: Int { Int(constants["NB"] ?? 0) }

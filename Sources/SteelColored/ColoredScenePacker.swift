@@ -5,14 +5,8 @@ import Foundation
 /// The layout is the one the kernels read: static scene tables (`sceneFloats`, `sceneWords`),
 /// poses, articulation state, and the working buffers sized by the fixed capacities below.
 public enum ColoredScenePacker {
-    /// Capacities of the working buffers.
+    /// Limits that do not depend on the scene.
     public enum Capacity {
-        public static let pairs = 16384
-        public static let contacts = 8192
-        public static let units = 2048
-        public static let unitHash = 4096
-        public static let warmStartHash = 16384
-        public static let anchorHash = 4096
         public static let denseRows = 512
         /// Words of the per-body color mask; the palette is 32 colors per word.
         public static let colorWords = 2
@@ -22,6 +16,42 @@ public enum ColoredScenePacker {
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
         public static let articulations = 256
+        /// Body indices travel in 16 bits of a pair key, with one value for the world.
+        public static let bodies = 65534
+    }
+
+    /// Capacities of a scene's working buffers, sized from the scene so that a frame cannot need
+    /// more: `ColoredSolver` stops the process if one ever does.
+    ///
+    /// - Broad-phase pairs: every pair of shapes, so the bound is exact, up to 4 million; past that
+    ///   512 per shape.
+    /// - Detected contacts: 32 per shape. The scenes measured peak at 7 (480 dominoes).
+    /// - Contact body pairs: 16 per body. The scenes measured peak at 4 (a pile of 200 blocks).
+    public struct Capacities: Equatable, Sendable {
+        public var pairs, contacts, units, unitHash, warmStartHash, anchorHash: Int
+
+        public init(bodies: Int, shapes: Int) {
+            func powerOfTwo(atLeast count: Int, from floor: Int) -> Int {
+                var size = floor
+                while size < count { size *= 2 }
+                return size
+            }
+            let everyPair = shapes * (shapes - 1) / 2
+            pairs = max(everyPair <= 4 << 20 ? everyPair : powerOfTwo(atLeast: 512 * shapes, from: 16384), 1)
+            contacts = powerOfTwo(atLeast: 32 * shapes, from: 8192)
+            units = powerOfTwo(atLeast: 16 * bodies, from: 2048)
+            unitHash = 2 * units
+            warmStartHash = 2 * contacts
+            anchorHash = 2 * units
+        }
+
+        /// The fixed capacities of the reference packer, which the packing is checked against.
+        static let reference = Capacities(pairs: 16384, contacts: 8192, units: 2048)
+
+        private init(pairs: Int, contacts: Int, units: Int) {
+            (self.pairs, self.contacts, self.units) = (pairs, contacts, units)
+            (unitHash, warmStartHash, anchorHash) = (2 * units, 2 * contacts, 2 * units)
+        }
     }
 
     private enum JointType {
@@ -76,7 +106,7 @@ public enum ColoredScenePacker {
 
     /// What this packer lays out beyond the reference packing it is checked against: the tables
     /// of the shared-body scheme, appended to the schedule, and a third slot-table record.
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH"], grownBuffers: [ColoredBuffer.schedule, .rows],
+    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG"], grownBuffers: [ColoredBuffer.schedule, .rows],
                             // Row offsets after the elliptic block, which is longer here when the scene has one.
                             shiftedByEllipticBlock: ["CO", "MO", "ROWS"],
                             // The reference dispatches its narrow phase indirectly; nothing here does.
@@ -86,7 +116,8 @@ public enum ColoredScenePacker {
         try pack(ColoredSceneFile(folder: sceneFolder))
     }
 
-    static func pack(_ file: ColoredSceneFile) throws -> ColoredPackedScene {
+    /// - Parameter capacities: the working buffers' capacities; from the scene when nil.
+    static func pack(_ file: ColoredSceneFile, capacities: Capacities? = nil) throws -> ColoredPackedScene {
         let scene = file.root
         let bodies = scene["bodies"], joints = scene["joints"], options = scene["solver"]
         let bodyCount = Int(bodies["count"].number(or: 0)), jointCount = Int(joints["count"].number(or: 0))
@@ -487,15 +518,16 @@ public enum ColoredScenePacker {
         let rowSize = momentumOffset + (momentum ? 2 : 0)
 
         let poseOffsets = [("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2), ("P_PREV", bodyCount * 2 + shapeCount * 4)]
-        let maxContacts = Capacity.contacts, maxUnits = Capacity.units, palette = Capacity.colorWords * 32
+        let capacity = capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount)
+        let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
-        for (name, words) in [("S_HKEY", Capacity.unitHash), ("S_HCNT", Capacity.unitHash), ("S_SLOT2U", Capacity.unitHash), ("S_CSLOT", maxContacts), ("S_CLOCAL", maxContacts),
+        for (name, words) in [("S_HKEY", capacity.unitHash), ("S_HCNT", capacity.unitHash), ("S_SLOT2U", capacity.unitHash), ("S_CSLOT", maxContacts), ("S_CLOCAL", maxContacts),
                               ("S_USIZE_TMP", maxUnits), ("S_UKEY", maxUnits), ("S_USIZE", maxUnits), ("S_USTART", maxUnits + 1), ("S_CSTART", palette + 2), ("S_META", 8),
                               ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts), ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
                               ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts), ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
                               ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount), ("S_UFF", bodyCount + articulationCount),
-                              ("S_RCON", maxContacts), ("S_WWIN", Capacity.warmStartHash), ("S_UWOFF", Capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + Capacity.denseRows),
+                              ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash), ("S_UWOFF", capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + Capacity.denseRows),
                               // Batches (see Prepare.metal, "Colors and batches"): the rows each body carries,
                               // the bodies shared in some batch, the rows each body has per batch, and the
                               // shared bodies' accumulators.
@@ -529,7 +561,7 @@ public enum ColoredScenePacker {
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind, "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
             "MAXDENSE": Double(Capacity.denseRows), "DHDR": Double(denseHeader), "DPS": Double(denseRowSize),
-            "MAXP": Double(Capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "UH": Double(Capacity.unitHash), "WH": Double(Capacity.warmStartHash),
+            "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "UH": Double(capacity.unitHash), "WH": Double(capacity.warmStartHash),
             "ROWS": Double(rowSize), "PO": Double(patchOffset), "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
             "PATCH": anchorBeta > 0 ? 1 : 0, "F_ANCHOR_BETA": anchorBeta, "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
             "SHARED": options["contact_shared_anchor"].isOn ? 1 : 0, "FSHARED": sharedFrictionAnchor ? 1 : 0,
@@ -546,7 +578,7 @@ public enum ColoredScenePacker {
             "FUSE_VLIM": !options["fuse_joint_velocity_limits"].isAbsent && !options["fuse_joint_velocity_limits"].isOn ? 0 : 1,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,
             "FSTART": frictionIterations < 0 ? 0 : Double(iterations) - min(frictionIterations, Double(iterations)),
-            "VELITERS": try option("velocity_iterations", 0), "AH": Double(Capacity.anchorHash),
+            "VELITERS": try option("velocity_iterations", 0), "AH": Double(capacity.anchorHash),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional, "F_FR_MUR": freeRolling,
             "JFL": dofs.contains { $0.loadCoefficient > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0, "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
             "PYRAMID": options["torsional_rolling_friction_cone"].string == "pyramidal" ? 1 : 0, "CO": Double(complianceOffset), "COMPL": compliance ? 1 : 0,
@@ -588,13 +620,20 @@ public enum ColoredScenePacker {
             }
         }
 
-        // The solve keeps every body's twist and link impulse, and every joint rate, in threadgroup
-        // memory, which Metal limits; that bounds the scene's size. Say so here, where the scene
-        // is known, instead of leaving it to a shader compile error.
-        let solveThreadgroupBytes = max(bodyCount, 1) * 2 * 16 * 2 + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
-        guard solveThreadgroupBytes <= Capacity.threadgroupBytes else {
-            let room = (Capacity.threadgroupBytes - (max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64)) / 64
-            throw ColoredSceneError.unsupported("\(bodyCount) bodies with \(dofCount) joint dofs: the colored solve holds body twists in threadgroup memory, which fits about \(room) bodies for this scene")
+        // Per-body scratch (twists and link impulses in the solve, the masks and counters of the
+        // coloring, the links a contact reaches) lives in threadgroup memory while it fits Metal's
+        // limit there, and in device memory otherwise; BIG tells the kernels which.
+        let solveBytes = max(bodyCount, 1) * 2 * 16 * 2 + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
+        let prepareBytes = 1024 * 4 + (palette + 2) * 4 + 32 * 4 + max(bodyCount, 1) * 4 + max(linkCount, 1) * 4 + 64
+        let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 1024 * 4 + 32 * 4 + 64
+        let scratchOnDevice = max(solveBytes, prepareBytes, refreshBytes) > Capacity.threadgroupBytes
+        constants["BIG"] = scratchOnDevice ? 1 : 0
+        // The joint rates stay in threadgroup memory either way.
+        guard max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes else {
+            throw ColoredSceneError.unsupported("\(dofCount) joint dofs: the colored solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)")
+        }
+        guard bodyCount <= Capacity.bodies else {
+            throw ColoredSceneError.unsupported("\(bodyCount) bodies (at most \(Capacity.bodies))")
         }
 
         func contents<Element>(_ size: Int, _ initial: [Element]? = nil) -> ColoredPackedScene.Contents {
@@ -610,7 +649,7 @@ public enum ColoredScenePacker {
             .poses: contents((bodyCount * 4 + shapeCount * 4) * 16, bodyPoses),
             .twists: contents(bodyCount * 2 * 16, twists),
             .counters: contents(64, [UInt32]?.none),
-            .pairs: contents(Capacity.pairs * 8, [UInt32]?.none),
+            .pairs: contents(capacity.pairs * 8, [UInt32]?.none),
             // Contact records, then the shapes' friction pair per contact.
             .contacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .rawContacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
@@ -618,7 +657,7 @@ public enum ColoredScenePacker {
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
-            .warmStart: contents((Capacity.warmStartHash * 10 + Capacity.anchorHash * 30) * 4, [UInt32]?.none),
+            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 30) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),
@@ -632,7 +671,7 @@ public enum ColoredScenePacker {
             targetFrames: UInt32(targetFrames), drivenDofs: UInt32(drivenDofs), integralCount: UInt32(scene["integral_count"].number(or: 0)),
             regularization: compliance ? 0 : Float(options["contact_regularization"].number(or: 0)))
         return ColoredPackedScene(name: file.name, constants: constants, buffers: buffers, framesPerSecond: scene["fps"].number(or: 60),
-                                  gravity: SIMD3(Float(gravity[0]), Float(gravity[1]), Float(gravity[2])), substeps: substeps, iterations: iterations, settings: settings, draggableBodies: draggableBodies)
+                                  gravity: SIMD3(Float(gravity[0]), Float(gravity[1]), Float(gravity[2])), substeps: substeps, iterations: iterations, settings: settings, draggableBodies: draggableBodies, capacity: capacity)
     }
 
     private enum BodyKind { static let free = 1, link = 2, immovable = 3 }
