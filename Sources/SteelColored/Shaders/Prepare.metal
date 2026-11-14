@@ -58,13 +58,11 @@ struct Prepare {
     Bodies bodies() const { return Bodies{scene_f}; }
     device float* art() const { return links.art; }
 
-    void sync() const { threadgroup_barrier(mem_flags::mem_threadgroup); }
-    void sync_device() const { threadgroup_barrier(mem_flags::mem_device); }
     // A value written by one worker, read by all after a barrier.
     uint publish(uint worker, uint value) {
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker == 0u) { shared_word = value; }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         return shared_word;
     }
 
@@ -88,14 +86,14 @@ struct Prepare {
     // units together, so its dependency chains are long and parallel rounds would cost more
     // barriers than they save.
     void color_in_order(uint worker, uint n) {
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker == 0u) {
             for (uint i = 0; i < n; i++) {
                 const uint key = unit_key[i];
                 if (key != 0xffffffffu) { unit_color[i] = first_free_color(int(key & 0xffffu) - 1, int(key >> 16) - 1); }
             }
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Inclusive prefix sum of scan_values over the threadgroup: one SIMD prefix sum per group, then
@@ -103,14 +101,14 @@ struct Prepare {
     void prefix_sum(uint worker) {
         const uint inclusive = simd_prefix_inclusive_sum(scan_values[worker]);
         if (worker % 32u == 31u) { group_sums[worker / 32u] = inclusive; }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker < 32u) {
             const uint total = worker < PWG / 32u ? group_sums[worker] : 0u;
             group_sums[worker] = simd_prefix_exclusive_sum(total);
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         scan_values[worker] = inclusive + group_sums[worker / 32u];
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Twist change of a body for a wrench at its centre of mass. Links use the tree response with
@@ -206,7 +204,7 @@ struct Prepare {
         const uint nodes = NB + NA;
         for (uint n = worker; n < nodes; n += PWG) { store(&schedule[S_UF + n], n); store(&schedule[S_UFF + n], 0u); }
         if (worker == 0u) { store(&schedule[S_META + 5u], 0u); }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint count = min(load(&counters[1]), uint(MAXC));
         for (uint c = worker; c < count; c += PWG) {
             const float4 ids = contacts[c * 5u + 2u];
@@ -217,7 +215,7 @@ struct Prepare {
         }
         while (true) {
             if (worker == 0u) { atomic_store_explicit(&islands_changed, 0u, memory_order_relaxed); }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint c = worker; c < count; c += PWG) {
                 const float4 ids = contacts[c * 5u + 2u];
                 const int na = links.node_of(int(ids.x)), nb = links.node_of(int(ids.y));
@@ -228,9 +226,9 @@ struct Prepare {
                     atomic_store_explicit(&islands_changed, 1u, memory_order_relaxed);
                 }
             }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint n = worker; n < nodes; n += PWG) { store(&schedule[S_UF + n], island_root(n)); }
-            sync_device();
+            threadgroup_barrier(mem_flags::mem_device);
             if (publish(worker, atomic_load_explicit(&islands_changed, memory_order_relaxed)) == 0u) { break; }
         }
         for (uint n = worker; n < nodes; n += PWG) {
@@ -256,7 +254,7 @@ struct Prepare {
             const uint flags = (fixed ? 1u : 0u) | ((moving || veto) ? 2u : 0u) | (load(&schedule[S_UFF + n]) & 1u);
             atomic_fetch_or_explicit(&schedule[S_UFF + load(&schedule[S_UF + n])], flags, memory_order_relaxed);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // Ages reset in vetoed or unsupported islands and otherwise grow to the quiet time.
         for (uint n = worker; n < nodes; n += PWG) {
             if (n < NB && table.kind(int(n)) != body_free) { continue; }
@@ -267,7 +265,7 @@ struct Prepare {
             art[A_SLP + n * 4u] = age;
             if (age < F_SLEEP_TIME) { atomic_fetch_or_explicit(&schedule[S_UFF + root], 4u, memory_order_relaxed); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint n = worker; n < nodes; n += PWG) {
             if (n < NB && table.kind(int(n)) != body_free) { continue; }
             const bool asleep = (load(&schedule[S_UFF + load(&schedule[S_UF + n])]) & 4u) == 0u;
@@ -574,7 +572,7 @@ struct Prepare {
             const uint start = min(load(&schedule[S_CSTART + NCOL]), uint(MAXC));
             overflow_range = uint2(start, min(load(&schedule[S_CSTART + NCOL + 1u]), uint(MAXC)) - start);
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint start = overflow_range.x, m = overflow_range.y;
         if (m < 2u) { return; }
         if (m > MAXU) {
@@ -586,7 +584,7 @@ struct Prepare {
                     if (row < row_total && load(&schedule[S_PCOL + row]) == NCOL && k < m) { store(&schedule[S_PORD + start + k], row); k++; }
                 }
             }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             return;
         }
         uint padded = 2u;
@@ -596,7 +594,7 @@ struct Prepare {
             if (i < m) { const uint row = load(&schedule[S_PORD + start + i]); v = (load(&schedule[S_RCON + row]) << 13) | row; }
             unit_key[i] = v;
         }
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint k = 2u; k <= padded; k <<= 1) {
             for (uint j = k >> 1; j > 0u; j >>= 1) {
                 for (uint t = worker; t < padded / 2u; t += PWG) {
@@ -604,11 +602,11 @@ struct Prepare {
                     const uint a = unit_key[i], b = unit_key[l];
                     if ((a > b) == ((i & k) == 0u)) { unit_key[i] = b; unit_key[l] = a; }
                 }
-                sync();
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         for (uint i = worker; i < m; i += PWG) { store(&schedule[S_PORD + start + i], unit_key[i] & 0x1fffu); }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Steel's contact regularization: loaded rows (phi <= 0) are softened by 1 / (1 + g);
@@ -766,7 +764,7 @@ struct Prepare {
             previous = pair;
         }
         scan_values[worker] = heads | (dense << 16);
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
         uint unit = (scan_values[worker] & 0xffffu) - heads;
         const Share share{first, end, (scan_values[worker] >> 16) - dense, scan_values[PWG - 1u] >> 16};
@@ -790,7 +788,7 @@ struct Prepare {
             if (a >= 0 && table.kind(a) == body_link) { atomic_store_explicit(&link_touched[uint(a)], 1u, memory_order_relaxed); }
             if (b >= 0 && table.kind(b) == body_link) { atomic_store_explicit(&link_touched[uint(b)], 1u, memory_order_relaxed); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         return share;
     }
 
@@ -804,7 +802,7 @@ struct Prepare {
             if (load(&schedule[S_HKEY + slot]) != 0u) { count++; size += load(&schedule[S_HCNT + slot]); }
         }
         scan_values[worker] = count | (size << 16);
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
         uint unit = (scan_values[worker] & 0xffffu) - count;
         uint walk = (scan_values[worker] >> 16) - size;
@@ -837,7 +835,7 @@ struct Prepare {
                 j = links.link_parent(uint(j));
             }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint link = worker; link < NL; link += PWG) {
             if (atomic_load_explicit(&link_touched[uint(links.link_body(link))], memory_order_relaxed) == 0u) { continue; }
             uint path[MAXPATH] = {};
@@ -854,7 +852,7 @@ struct Prepare {
                 art[A_HINV + d] = links.inverse_inertia_diagonal(link, d - links.link_dof(link));
             }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Unit starts from unit sizes: a prefix sum over the units, in chunks of one per worker.
@@ -863,7 +861,7 @@ struct Prepare {
         uint sum = 0u;
         for (uint k = 0; k < per_thread; k++) { const uint i = worker * per_thread + k; if (i < units) { sum += unit_size(i); } }
         scan_values[worker] = sum;
-        sync();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
         uint offset = scan_values[worker] - sum;
         for (uint k = 0; k < per_thread; k++) {
@@ -871,7 +869,7 @@ struct Prepare {
             if (i < units) { store(&schedule[S_USTART + i], offset); offset += unit_size(i); }
         }
         if (worker == 0u) { store(&schedule[S_USTART + units], scan_values[PWG - 1u]); }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // List each unit's contacts, then keep, in every reduction group, the contacts that win one of
@@ -884,7 +882,7 @@ struct Prepare {
             if (unit >= MAXU) { continue; }
             store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // Each listed contact's group key, then its group's leader: the group's first member in the unit.
         const uint listed = min(unit_start(units), uint(MAXC));
         for (uint p = worker; p < listed; p += PWG) {
@@ -892,7 +890,7 @@ struct Prepare {
             store(&schedule[S_RK0 + p], key.group.x); store(&schedule[S_RK1 + p], key.group.y); store(&schedule[S_RK2 + p], key.group.z);
         }
         for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint p = worker; p < listed; p += PWG) {
             const uint first = unit_start(unit_containing(p, units));
             const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]), k2 = load(&schedule[S_RK2 + p]);
@@ -903,7 +901,7 @@ struct Prepare {
             store(&schedule[S_LEAD + p], leader);
             for (uint q = 0; q < 26u; q++) { store(&schedule[S_SLOT + p * 26u + q], 0u); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // Slot winners by (score, identity): the best score first, then the identity among its ties.
         for (uint p = worker; p < listed; p += PWG) {
             const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
@@ -913,7 +911,7 @@ struct Prepare {
                 if (v.y != 0u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u], v.x, memory_order_relaxed); }
             }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint p = worker; p < listed; p += PWG) {
             const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
             const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
@@ -922,7 +920,7 @@ struct Prepare {
                 if (v.y != 0u && v.x == load(&schedule[slots + q * 2u])) { atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed); }
             }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint p = worker; p < listed; p += PWG) {
             const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
             const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
@@ -933,7 +931,7 @@ struct Prepare {
             }
             store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // Compact each unit's survivors in listing order.
         for (uint unit = worker; unit < units; unit += PWG) {
             const uint n = unit_size(unit), first = unit_start(unit);
@@ -944,7 +942,7 @@ struct Prepare {
             }
             store(&schedule[S_USIZE + unit], kept);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // The contact a row was built from.
@@ -1147,7 +1145,7 @@ struct Prepare {
             store(&schedule[S_UTC + unit], 0u);
             store(&schedule[S_UTP + unit], LONGEST_FIRST == 0u ? 0u : 0xffffffffu);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint row = worker; row < row_total; row += PWG) {
             const uint unit = unit_containing(row, units);
             const uint c = contact_of_row(row, unit);
@@ -1155,11 +1153,11 @@ struct Prepare {
             store(&schedule[S_RCON + row], c);
             if (c < contact_count) { store(&schedule[S_ROWOF + c], row); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         if (LONGEST_FIRST == 0u) {
             // First fit over the walk: units in slot order, each unit's points together.
             if (worker == 0u) { contact_total = min(walk_total, uint(MAXC)); }
-            sync();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint walked = contact_total;
             for (uint base = 0u; base < walked; base += MAXU) {
                 const uint n = min(uint(MAXU), walked - base);
@@ -1169,7 +1167,7 @@ struct Prepare {
                     unit_key[i] = row < row_total ? unit_pair(load(&schedule[S_RUNIT + min(row, MAXC - 1u)])) : 0xffffffffu;
                 }
                 color_in_order(worker, n);
-                sync();
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = worker; i < n; i += PWG) {
                     if (unit_key[i] == 0xffffffffu) { continue; }
                     const uint c = load(&schedule[S_WALK + base + i]);
@@ -1179,15 +1177,15 @@ struct Prepare {
                     atomic_fetch_add_explicit(&color_count[color], 1u, memory_order_relaxed);
                     atomic_fetch_max_explicit(&schedule[S_UTP + load(&schedule[S_RUNIT + row])], ((color + 1u) << 16) | c, memory_order_relaxed);
                 }
-                sync();
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint unit = worker; unit < units; unit += PWG) {
                 const uint packed = load(&schedule[S_UTP + unit]);
                 store(&schedule[S_UTC + unit], packed >> 16);
                 store(&schedule[S_UTP + unit], packed != 0u ? load(&schedule[S_ROWOF + (packed & 0xffffu)]) : 0xffffffffu);
             }
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (worker == 0u) {
             // The "longest first" order: by row count first, then by contact index.
@@ -1216,12 +1214,12 @@ struct Prepare {
             store(&schedule[S_CSTART + NCOL + 1u], start);
             store(&schedule[S_META + 1u], used);
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint row = worker; row < row_total; row += PWG) {
             const uint slot = atomic_fetch_add_explicit(&color_count[load(&schedule[S_PCOL + row])], 1u, memory_order_relaxed);
             if (slot < MAXC) { store(&schedule[S_PORD + slot], row); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         sort_overflow_color(worker, contact_count, row_total);
     }
 
@@ -1351,9 +1349,9 @@ struct Prepare {
     void run(uint worker) {
         clear_tables(worker);
         if (SLEEP == 1u) { sleep_islands(worker); }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         play_targets(worker);
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = worker; i < NLP; i += PWG) { atomic_store_explicit(&joint_sharing[i], 0u, memory_order_relaxed); }
         if (worker < NA) { prepare_articulation(worker); }
         if (VLIM_FREE == 1u) { gate_free_body_limits(worker); }
@@ -1374,7 +1372,7 @@ struct Prepare {
             store(&schedule[S_UKEY + i], unit_key[i]);
             store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         unit_starts_from_sizes(worker, units);
         reduce_contacts(worker, contact_count, units);
         unit_starts_from_sizes(worker, units);
@@ -1382,14 +1380,14 @@ struct Prepare {
         const uint row_total = min(unit_start(units), uint(MAXC));
         for (uint row = worker; row < row_total; row += PWG) { build_row(row, unit_containing(row, units)); }
         if (TORS == 1u) {
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint unit = worker; unit < units; unit += PWG) { build_torsion(unit); }
         }
         if (PATCH == 1u) {
-            sync_device(); sync();
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint unit = worker; unit < units; unit += PWG) { build_patch(unit); }
         }
-        sync_device(); sync();
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         color_rows(worker, contact_count, units, row_total);
 
         // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics),
