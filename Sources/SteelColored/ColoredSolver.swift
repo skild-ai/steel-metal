@@ -40,6 +40,8 @@ public struct ColoredStatistics: Equatable, Sendable {
 public final class ColoredSolver {
     public let scene: ColoredPackedScene
     public let device: MTLDevice
+    /// Whether the GPU is held at its working clock between frames.
+    public var keepsGPUWarm: Bool { keepWarm != nil }
     public private(set) var frame = 0
     /// GPU seconds the last completed frame took.
     public private(set) var lastFrameGPUSeconds: Double = 0
@@ -66,14 +68,18 @@ public final class ColoredSolver {
     private var phase: Double = 0
     private var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
     private let completion = NSLock()
+    private let keepWarm: GPUKeepWarm?
 
-    public init(scene: ColoredPackedScene, device: MTLDevice) throws {
+    /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
+    ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
+    public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true) throws {
         precondition(MemoryLayout<StepParameters>.stride == 112, "StepParameters must match StepParams in Common.metal")
         self.scene = scene
         self.device = device
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
         self.queue = queue
         queue.label = "steel colored step"
+        keepWarm = keepsGPUWarm ? try GPUKeepWarm(device: device) : nil
         func makeBuffer(_ length: Int, _ label: String) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else { throw ColoredSolverError.device("no memory for \(label) (\(length) bytes)") }
             buffer.label = label
@@ -186,8 +192,10 @@ public final class ColoredSolver {
             self.completion.lock()
             self.lastFrameGPUSeconds = finished.gpuEndTime - finished.gpuStartTime
             self.completion.unlock()
+            self.keepWarm?.frameFinished()
             self.inFlight.signal()
         }
+        keepWarm?.frameStarted()
         commands.commit()
         frame += 1
         phase += 1 / scene.framesPerSecond

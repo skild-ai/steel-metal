@@ -4,9 +4,10 @@ import SteelColored
 
 // Runs scene folders on the colored backend and reports the simulation's GPU time per frame.
 //
-//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--poses FILE]
+//   steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--poses FILE]
 //
 // --pace HZ submits one frame per display interval, as a viewer does, instead of back to back.
+// --no-keep-warm lets the GPU clock down between paced frames, to measure what that costs.
 // --poses FILE writes the final body poses (8 floats per body) of the last scene.
 
 func fail(_ message: String) -> Never {
@@ -15,7 +16,7 @@ func fail(_ message: String) -> Never {
 }
 
 var folders: [String] = [], frames = 240, warmup = 120
-var pace: Double?, posesPath: String?
+var pace: Double?, posesPath: String?, keepWarm = true
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
     let argument = arguments.removeFirst()
@@ -34,19 +35,20 @@ while !arguments.isEmpty {
         guard let rate = Double(value()) else { fail("--pace needs a rate in hertz") }
         pace = rate
     case "--poses": posesPath = value()
+    case "--no-keep-warm": keepWarm = false
     default:
         if argument.hasPrefix("--") { fail("unknown option \(argument)") }
         folders.append(argument)
     }
 }
-guard !folders.isEmpty else { fail("usage: steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--poses FILE]") }
+guard !folders.isEmpty else { fail("usage: steel-colored <scene folder>... [--frames N] [--warmup N] [--pace HZ] [--no-keep-warm] [--poses FILE]") }
 guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
 
-print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
+print("colored backend on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"); sim GPU time per frame, median of \(frames) frames after \(warmup)")
 for folder in folders {
     do {
         let scene = try ColoredScenePacker.pack(sceneFolder: URL(fileURLWithPath: folder))
-        let solver = try ColoredSolver(scene: scene, device: device)
+        let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
         var times: [Double] = []
         for index in 0..<(warmup + frames) {
             if let pace { Thread.sleep(forTimeInterval: 1 / pace) }
