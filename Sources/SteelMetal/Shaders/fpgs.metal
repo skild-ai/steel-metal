@@ -1163,6 +1163,72 @@ kernel void fpgs_external_contacts(
     }
 }
 
+// Contact reuse across substeps. After a detection, each active witness
+// keeps its offset from its body's origin in world axes, and the pair keeps
+// the tangential part of its witness separation. A substep that reuses the
+// contact set moves each witness with its body's translation (Box2D-style
+// substep anchors: the lever arm of a rolling or spinning body stays at the
+// contact instead of turning with the body frame), then restores the
+// detection-time tangential separation, so the witnesses slide along each
+// other instead of opening a tangential drift that position-pass friction
+// would read as slip. Only the normal separation (the gap) follows the
+// motion; rotation within the reuse interval enters through the row
+// velocities. The normal keeps its world direction and the slot its feature
+// tag, so rows and warm-start slots are unchanged.
+struct StagedLocal { float4 offsetA; float4 offsetB; float4 tangentSeparation; };
+
+kernel void fpgs_contacts_capture_local(
+    constant Params& P              [[buffer(0)]],
+    const device int* pairBodyA     [[buffer(1)]],
+    const device int* pairBodyB     [[buffer(2)]],
+    const device XForm* bodyQ       [[buffer(3)]],
+    const device StagedPair* staged [[buffer(4)]],
+    device StagedLocal* local       [[buffer(5)]],
+    uint pair [[thread_position_in_grid]])
+{
+    if (pair >= P.pairCount) return;
+    const int a = pairBodyA[pair], b = pairBodyB[pair];
+    for (int k = 0; k < SLOTS_PER_PAIR; k++) {
+        const StagedContact c = staged[pair].contacts[k];
+        if (c.normal.w == 0) continue;
+        const float3 n = c.normal.xyz, separation = c.pointB.xyz - c.pointA.xyz;
+        StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 0)};
+        if (a >= 0) l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
+        if (b >= 0) l.offsetB = float4(c.pointB.xyz - bodyQ[b].p.xyz, 0);
+        local[pair * SLOTS_PER_PAIR + k] = l;
+    }
+}
+
+kernel void fpgs_contacts_refresh(
+    constant Params& P              [[buffer(0)]],
+    const device int* pairBodyA     [[buffer(1)]],
+    const device int* pairBodyB     [[buffer(2)]],
+    const device XForm* bodyQ       [[buffer(3)]],
+    device StagedPair* staged       [[buffer(4)]],
+    const device StagedLocal* local [[buffer(5)]],
+    uint pair [[thread_position_in_grid]])
+{
+    if (pair >= P.pairCount) return;
+    const int a = pairBodyA[pair], b = pairBodyB[pair];
+    for (int k = 0; k < SLOTS_PER_PAIR; k++) {
+        device StagedContact& c = staged[pair].contacts[k];
+        if (c.normal.w == 0) continue;
+        const StagedLocal l = local[pair * SLOTS_PER_PAIR + k];
+        // Static sides keep their world witness (stored as is).
+        const float3 pointA = a >= 0 ? bodyQ[a].p.xyz + l.offsetA.xyz : l.offsetA.xyz;
+        const float3 pointB = b >= 0 ? bodyQ[b].p.xyz + l.offsetB.xyz : l.offsetB.xyz;
+        const float3 n = c.normal.xyz;
+        const float gap = dot(n, pointB - pointA);
+        if (a >= 0) {
+            c.pointA.xyz = pointA;
+            c.pointB.xyz = pointA + n * gap + l.tangentSeparation.xyz;
+        } else {
+            c.pointB.xyz = pointB;
+            c.pointA.xyz = pointB - n * gap - l.tangentSeparation.xyz;
+        }
+    }
+}
+
 // FPGSMaterialCombine (Newton combine_coefficient_pair).
 constant constexpr uint COMBINE_MIN = 1, COMBINE_MULTIPLY = 2, COMBINE_MAX = 3;
 inline float fpgs_combine(float a, float b, uint mode) {
@@ -6534,6 +6600,11 @@ kernel void fpgs_warm_seed(
 // Direct generalized warm starts use the same ordered response sum as serial
 // GS. Independent rigid worlds apply every row here without coordinate
 // conversions; linked host-colored worlds can split off their contact suffix.
+// The ordered warm start: every coordinate receives its rows' impulses in
+// row order, which keeps the float sums those of a serial walk. One thread
+// owns one coordinate of the world at a time and keeps it in a register;
+// each SIMD group reads 32 rows' metadata at once and broadcasts it, so the
+// walk costs no device read-modify-write chain per row.
 kernel void fpgs_warm_apply_generalized_prefix(
     constant Params& P              [[buffer(0)]],
     const device int* rowBlockMeta  [[buffer(1)]],
@@ -6544,26 +6615,41 @@ kernel void fpgs_warm_apply_generalized_prefix(
     const device int* rowCount      [[buffer(6)]],
     constant uint& prefixOnly      [[buffer(7)]],
     uint w [[threadgroup_position_in_grid]],
+    uint local [[thread_position_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
     if (w >= P.worldCount) return;
-    int end = prefixOnly != 0 ? colorMeta[w * 5 + 4] : rowCount[w];
-    for (int row = 0; row < end; row++) {
-        uint gi = w * MAX_ROWS + row;
-        float lambda = rowLambda[gi];
-        if (lambda == 0) continue;
-        const device float* Y = rowY + gi * ROW_STRIDE;
-        for (int slot = 0; slot < 2; slot++) {
-            int start = rowBlockMeta[gi * 8 + slot * 2];
-            int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
-            #pragma unroll
-            for (int offset = 0; offset < BLOCK_DOFS; offset += 32) {
-                int d = offset + int(lane);
-                if (d < width) {
-                    velocity[start + d] += Y[slot * BLOCK_DOFS + d] * lambda;
-                }
+    const int end = prefixOnly != 0 ? colorMeta[w * 5 + 4] : rowCount[w];
+    const int nD = int(P.dofCount / P.worldCount);
+    const int dofBase = int(w) * nD;
+    for (int first = 0; first < nD; first += int(threads)) {
+        const int coordinate = dofBase + first + int(local);
+        const bool owns = first + int(local) < nD;
+        float v = owns ? velocity[coordinate] : 0.0f;
+        for (int base = 0; base < end; base += 32) {
+            // Lane j loads row base + j; zero lambda marks an absent row.
+            const int mine = base + int(lane);
+            const uint mineGi = w * MAX_ROWS + uint(mine);
+            const float myLambda = mine < end ? rowLambda[mineGi] : 0.0f;
+            int4 myMeta = int4(0);
+            if (myLambda != 0) {
+                myMeta = int4(rowBlockMeta[mineGi * 8], rowBlockMeta[mineGi * 8 + 1],
+                              rowBlockMeta[mineGi * 8 + 2], rowBlockMeta[mineGi * 8 + 3]);
+            }
+            const int count = min(32, end - base);
+            for (int j = 0; j < count; j++) {
+                const float lambda = simd_shuffle(myLambda, ushort(j));
+                const int4 meta = simd_shuffle(myMeta, ushort(j));
+                if (lambda == 0 || !owns) continue;
+                const device float* Y = rowY + (w * MAX_ROWS + uint(base + j)) * ROW_STRIDE;
+                const int d0 = coordinate - meta.x;
+                if (d0 >= 0 && d0 < meta.y) v += Y[d0] * lambda;
+                const int d1 = coordinate - meta.z;
+                if (d1 >= 0 && d1 < meta.w) v += Y[BLOCK_DOFS + d1] * lambda;
             }
         }
+        if (owns) velocity[coordinate] = v;
     }
 }
 

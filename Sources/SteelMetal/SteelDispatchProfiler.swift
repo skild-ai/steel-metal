@@ -1,8 +1,8 @@
 import Foundation
 import Metal
 
-/// GPU time of one compute dispatch in a profiled command (`FPGSDispatchProfiler`).
-public struct FPGSDispatchTiming: Sendable {
+/// GPU time of one compute dispatch in a profiled command (`SteelDispatchProfiler`).
+public struct SteelDispatchTiming: Sendable {
     /// The pipeline's label (`makeLabeledPipeline`): the kernel name, with a variant in brackets.
     public var kernel: String
     /// The label of the encoder the caller opened (a stage such as "narrow phase"), if any.
@@ -23,7 +23,7 @@ public struct FPGSDispatchTiming: Sendable {
 /// dispatches, which they already are in a serial compute encoder, and add their own cost, so the
 /// times rank the kernels; they are not the uninstrumented step time. Blit encoders pass through
 /// untimed. Everything else forwards to the real objects through the Objective-C runtime.
-public final class FPGSDispatchProfiler {
+public final class SteelDispatchProfiler {
     private let device: MTLDevice
     private let counterSet: MTLCounterSet
     private var sampleBuffers: [MTLCounterSampleBuffer] = []
@@ -73,7 +73,7 @@ public final class FPGSDispatchProfiler {
 
     /// Per-dispatch GPU times; call after the wrapped command completed. Encoders that ended
     /// without a dispatch are dropped.
-    public func resolve() throws -> [FPGSDispatchTiming] {
+    public func resolve() throws -> [SteelDispatchTiming] {
         let sample = device.sampleTimestamps()
         calibrationEnd = (sample.cpu, sample.gpu)
         var stamps: [UInt64] = []
@@ -86,11 +86,11 @@ public final class FPGSDispatchProfiler {
         }
         let gpuTicks = Double(calibrationEnd.gpu1 &- calibration.gpu0)
         let secondsPerTick = gpuTicks > 0 ? Double(calibrationEnd.cpu1 &- calibration.cpu0) * 1e-9 / gpuTicks : 1e-9
-        var result: [FPGSDispatchTiming] = []
+        var result: [SteelDispatchTiming] = []
         for (index, entry) in pending.enumerated() where entry.kernel != "" {
             let start = stamps[index * 2], end = stamps[index * 2 + 1]
             let ticks = end >= start && start != UInt64.max && end != UInt64.max ? Double(end - start) : .nan
-            result.append(FPGSDispatchTiming(kernel: entry.kernel, encoder: entry.encoder, threadgroups: entry.groups,
+            result.append(SteelDispatchTiming(kernel: entry.kernel, encoder: entry.encoder, threadgroups: entry.groups,
                                              threadsPerThreadgroup: entry.threads, indirect: entry.indirect,
                                              seconds: ticks * secondsPerTick))
         }
@@ -101,9 +101,9 @@ public final class FPGSDispatchProfiler {
 /// Forwards everything to the real command buffer except compute encoder creation.
 private final class ProfilingCommandBuffer: NSObject {
     let base: MTLCommandBuffer
-    unowned let profiler: FPGSDispatchProfiler
+    unowned let profiler: SteelDispatchProfiler
 
-    init(base: MTLCommandBuffer, profiler: FPGSDispatchProfiler) {
+    init(base: MTLCommandBuffer, profiler: SteelDispatchProfiler) {
         self.base = base
         self.profiler = profiler
     }
@@ -126,7 +126,7 @@ private final class ProfilingCommandBuffer: NSObject {
 /// One logical compute encoder backed by a sequence of sampled real encoders, one per dispatch.
 private final class ProfilingComputeEncoder: NSObject {
     let command: MTLCommandBuffer
-    unowned let profiler: FPGSDispatchProfiler
+    unowned let profiler: SteelDispatchProfiler
     var current: MTLComputeCommandEncoder
     var slot: Int
     var userLabel = ""
@@ -135,7 +135,7 @@ private final class ProfilingComputeEncoder: NSObject {
     var bytes: [Int: [UInt8]] = [:]
     var threadgroupMemory: [Int: Int] = [:]
 
-    init?(command: MTLCommandBuffer, profiler: FPGSDispatchProfiler) {
+    init?(command: MTLCommandBuffer, profiler: SteelDispatchProfiler) {
         self.command = command
         self.profiler = profiler
         slot = profiler.pending.count
@@ -216,4 +216,7 @@ private final class ProfilingComputeEncoder: NSObject {
         dispatched(groups: nil, threads: group.width * group.height * group.depth, indirect: true)
     }
     @objc func endEncoding() { current.endEncoding() }
+    // Debug groups would straddle the per-dispatch encoders; the profile names stages by label.
+    @objc(pushDebugGroup:) func pushDebugGroup(_ name: String) {}
+    @objc func popDebugGroup() {}
 }

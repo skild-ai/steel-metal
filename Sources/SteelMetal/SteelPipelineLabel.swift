@@ -2,7 +2,7 @@ import Metal
 
 extension MTLDevice {
     /// A compute pipeline labelled with its function name (and `variant`), so per-dispatch
-    /// profiles (`FPGSDispatchProfiler`) can name the kernel. Same compiled code as
+    /// profiles (`SteelDispatchProfiler`) can name the kernel. Same compiled code as
     /// `makeComputePipelineState(function:)`.
     func makeLabeledPipeline(_ function: MTLFunction, variant: String? = nil,
                              maxTotalThreadsPerThreadgroup: Int = 0) throws -> MTLComputePipelineState {

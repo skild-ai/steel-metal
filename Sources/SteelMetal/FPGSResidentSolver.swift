@@ -2,6 +2,27 @@ import Foundation
 import Metal
 import SteelCore
 
+/// When the resident loop runs collision detection (external producer only).
+public enum SteelContactCadence: Equatable, Sendable {
+    /// Before every substep, anticipated one substep ahead (the historical cadence).
+    case everySubstep
+    /// Once at the start of each run and then every `maxSubsteps` substeps, anticipated over
+    /// that interval; the substeps in between reuse the contact set (Box2D-style substepping:
+    /// body-local witnesses re-evaluated at the current poses, fixed world normal).
+    case perRun(maxSubsteps: Int = SteelContactCadence.defaultMaxSubsteps)
+
+    /// Longest reuse of one contact set in `.perRun`.
+    public static let defaultMaxSubsteps = 4
+
+    /// Substeps between detections for a run of `steps`.
+    func interval(steps: Int) -> Int {
+        switch self {
+        case .everySubstep: return 1
+        case .perRun(let maxSubsteps): return max(1, min(steps, maxSubsteps))
+        }
+    }
+}
+
 /// The resident solver's own state memory. Every buffer is a shared-storage
 /// MTLBuffer owned by the solver; buffers and their CPU addresses never change
 /// for the solver's lifetime. Layout is world-major and contiguous.
@@ -101,15 +122,31 @@ public final class FPGSResidentSolver {
     public var maxCommandsInFlight = 2
     /// True while non-blocking runs are submitted but not synchronized.
     public var hasPendingWork: Bool { unsyncedRuns }
+    /// True when every submitted non-blocking run has finished on the GPU, so
+    /// `synchronize()` returns without waiting. A frame loop polls this instead
+    /// of blocking its thread.
+    public var pendingWorkCompleted: Bool {
+        inFlight.allSatisfy { $0.status == .completed || $0.status == .error }
+    }
+    /// When set, every run signals this event on the GPU after its last
+    /// command, with the value `stepCount` has after the run. A renderer on
+    /// another queue encodes `encodeWaitForEvent(event, value:)` with that value
+    /// and reads the published body poses (`state.bodyPositions`/`bodyRotations`)
+    /// without a CPU wait.
+    public var completionEvent: MTLSharedEvent?
     /// Sample GPU stage intervals of the first substep of the next run.
     public var profileNextStep = false
     /// Milliseconds per labeled stage of that substep; "other" is the
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
-    /// Profiling mode: time every compute dispatch of the next run (`FPGSDispatchProfiler`).
+    /// How often a run with an external producer regenerates contacts.
+    /// Default: once per run (one frame step), at most every
+    /// `SteelContactCadence.defaultMaxSubsteps` substeps.
+    public var contactCadence: SteelContactCadence = .perRun()
+    /// Profiling mode: time every compute dispatch of the next run (`SteelDispatchProfiler`).
     public var profileDispatchesNextRun = false
     /// The dispatches of the last profiled run, in encoding order.
-    public private(set) var lastDispatchProfile: [FPGSDispatchTiming] = []
+    public private(set) var lastDispatchProfile: [SteelDispatchTiming] = []
 
     /// The solver's step counter: substeps since construction or `upload`.
     public var stepCount: Int { solver.stepCounter }
@@ -225,6 +262,9 @@ public final class FPGSResidentSolver {
         failed = Array(repeating: false, count: model.worldCount)
         try clearAllHistory()
     }
+
+    /// The queue every command of this solver is committed to (for capture scopes).
+    public var commandQueue: MTLCommandQueue { solver.queue }
 
     /// The solver's state buffers (see `FPGSResidentState` for the ownership rules).
     public var state: FPGSResidentState {
@@ -689,9 +729,10 @@ public final class FPGSResidentSolver {
         running = true
         defer { running = false }
         guard let realCommand = solver.queue.makeCommandBuffer() else { throw FPGSMetalRunError.commandBufferUnavailable }
-        let dispatchProfiler = profileDispatchesNextRun ? try FPGSDispatchProfiler(device: device) : nil
+        let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
         profileDispatchesNextRun = false
         let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
+        if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
         try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldTime = solver.simulationTime
@@ -702,7 +743,9 @@ public final class FPGSResidentSolver {
         sampler?.begin(&calibration)
         func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
             if let sampler, step == 0 { return try sampler.makeStageEncoder(command, label) }
-            return try computeEncoder(command)
+            let encoder = try computeEncoder(command)
+            if SteelGPUDebugLabels.enabled { encoder.label = label }
+            return encoder
         }
         func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
             ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
@@ -721,10 +764,17 @@ public final class FPGSResidentSolver {
                 for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
             }
             clear.endEncoding()
-            // Contacts are regenerated before every substep: they need to be
-            // anticipated one substep ahead.
-            producer?.setRigidContactTimeStep(dt)
+            // Contacts are regenerated every `interval` substeps and must be
+            // anticipated over that whole interval. Substeps in between reuse
+            // them: the solver re-derives the witnesses from the body-local
+            // points at the current poses (the normal keeps its world
+            // direction) and keeps the prepared pair identities. A reset mask
+            // can move a world inside the run, so it collides every substep.
+            let interval = resetMask != nil || producer == nil ? 1 : contactCadence.interval(steps: steps)
+            if interval > 1 { try solver.prepareContactReuse() }
+            producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
+            var contacts: RigidContactMetalBatch?
             for step in 0..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
@@ -732,8 +782,10 @@ public final class FPGSResidentSolver {
                     resets.endEncoding()
                 }
                 try beforeStep?(command, state, step)
-                var contacts: RigidContactMetalBatch?
-                if let producer {
+                let collides = producer != nil && step % interval == 0
+                if SteelGPUDebugLabels.enabled { command.pushDebugGroup("substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")") }
+                defer { if SteelGPUDebugLabels.enabled { command.popDebugGroup() } }
+                if let producer, collides {
                     let poses = try stageEncoder("FPGS publication", step)
                     publication.encode(into: poses)
                     poses.endEncoding()
@@ -741,7 +793,7 @@ public final class FPGSResidentSolver {
                 }
                 var encoder = try stageEncoder(contacts == nil ? "FPGS dynamics" : "FPGS preparation", step)
                 do {
-                    if let contacts, let preparation {
+                    if collides, let contacts, let preparation {
                         try contactGuard?.encode(contacts, into: encoder)
                         try preparation.encode(contacts, into: encoder)
                         if sampler != nil, step == 0 {
@@ -752,6 +804,7 @@ public final class FPGSResidentSolver {
                     let last = try solver.encodeStep(encoder,
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
+                        contactInterval: interval, reusesContacts: !collides && contacts != nil,
                         externalPairCount: contacts == nil ? nil : solver.externalPairCapacity,
                         externalRecords: contacts?.storage.records,
                         externalMaterials: contacts?.storage.materials,
@@ -796,6 +849,7 @@ public final class FPGSResidentSolver {
             solver.massFactorTimeStep = oldFactorTimeStep
             throw error // unsubmitted command is discarded; state/history unchanged
         }
+        if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
         command.commit()
         if !blocking {
             inFlight.append(command)

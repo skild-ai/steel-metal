@@ -135,14 +135,17 @@ public final class FPGSMetalSolver {
     /// Device execution time of the most recently completed command buffer.
     public private(set) var lastGPUTime: TimeInterval = 0
 
-    let device: MTLDevice
-    let queue: MTLCommandQueue
+    public let device: MTLDevice
+    public let queue: MTLCommandQueue
     let deviceContactParams: MTLComputePipelineState
     var bDeviceContactParams: MTLBuffer?
     let publishMotion: MTLComputePipelineState
     let cooperativeDynamics: MTLComputePipelineState?
     let dynamics: MTLComputePipelineState
     let contacts: MTLComputePipelineState
+    /// Built-in contact reuse across substeps (`contactCadence`).
+    let contactsCaptureLocal: MTLComputePipelineState
+    let contactsRefresh: MTLComputePipelineState
     let externalContacts: MTLComputePipelineState
     let buildRows: MTLComputePipelineState
     let reserveClosureRows, fillClosureRows: MTLComputePipelineState?
@@ -196,6 +199,8 @@ public final class FPGSMetalSolver {
     // MAX_ROWS is injected per solver instance at library compile.
     static let maxDofs = 64
     static let slotsPerPair = 8
+    /// Witness offsets and tangential separation of a staged contact (StagedLocal).
+    static let stagedLocalStride = 48
     /// One bit per legal parallel wave. Higher-degree graphs remain correct
     /// through a final serial overflow bucket; this is execution capacity,
     /// not solver tuning.
@@ -208,6 +213,12 @@ public final class FPGSMetalSolver {
     static let maxColoredWaves = UInt64.bitWidth
     static let colorBucketCount = maxColoredWaves + 1
     static let colorOffsetStride = colorBucketCount + 1
+    /// Batches of at most this many worlds run each device-colored sweep as
+    /// one threadgroup that walks every color, instead of one indirect launch
+    /// per color slot (most of them empty for a single world).
+    static let fusedColoredSweepMaxWorlds = 1
+    /// Threads of that threadgroup (bounded by the pipeline's limit).
+    static let fusedColoredSweepThreads = 1024
     /// Five 16-byte vectors in the matching Metal structure.
     static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
@@ -336,6 +347,13 @@ public final class FPGSMetalSolver {
     var bColorRoots, bColorUnits, bColorDispatchArgs: MTLBuffer
     var bWarmStore: MTLBuffer
     var bStaged: MTLBuffer
+    /// Body-local witnesses of the staged built-in contacts, for substeps that
+    /// reuse them; allocated on the first run that does.
+    var bStagedLocal: MTLBuffer?
+    /// How often `run(steps:dt:)` runs the built-in narrow phase. Default: once
+    /// per run (one frame step), at most every `SteelContactCadence.defaultMaxSubsteps`
+    /// substeps; the substeps in between reuse the contact set.
+    public var contactCadence: SteelContactCadence = .perRun()
     var bKinematicShapeMotion: MTLBuffer?
     var simulationTime: Double = 0
     var bExternalRecords, bExternalMaterials, bExternalPairContactCount: MTLBuffer
@@ -552,6 +570,8 @@ public final class FPGSMetalSolver {
         publishMotion = try pipeline("fpgs_publish_motion")
         dynamics = try pipeline("fpgs_dynamics")
         contacts = try pipeline("fpgs_contacts")
+        contactsCaptureLocal = try pipeline("fpgs_contacts_capture_local")
+        contactsRefresh = try pipeline("fpgs_contacts_refresh")
         externalContacts = try pipeline("fpgs_external_contacts")
         func rowPipeline(_ parallel: Bool) throws -> MTLComputePipelineState {
             let constants = MTLFunctionConstantValues()
@@ -1981,20 +2001,29 @@ public final class FPGSMetalSolver {
         guard let realCommand = queue.makeCommandBuffer() else {
             throw FPGSMetalRunError.commandBufferUnavailable
         }
-        let dispatchProfiler = profileDispatchesNextRun ? try FPGSDispatchProfiler(device: device) : nil
+        let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
         profileDispatchesNextRun = false
         let cmd = dispatchProfiler?.wrap(realCommand) ?? realCommand
+        if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
         guard var enc = cmd.makeComputeCommandEncoder() else {
             throw FPGSMetalRunError.commandEncoderUnavailable
         }
-        for _ in 0..<steps {
+        // Built-in contacts are detected every `interval` substeps and reused in between.
+        let interval = externalPairCount == nil ? contactCadence.interval(steps: steps) : 1
+        if interval > 1 { try prepareContactReuse() }
+        for step in 0..<steps {
+            if SteelGPUDebugLabels.enabled {
+                enc.pushDebugGroup("substep \(step + 1)/\(steps)" + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+            }
             enc = try encodeStep(
                 enc, dt: dt,
                 refreshMass: needsMassRefresh(dt: dt),
+                contactInterval: interval, reusesContacts: step % interval != 0,
                 externalPairCount: externalPairCount,
                 externalRecords: externalRecords,
                 externalMaterials: externalMaterials,
                 externalPairCounts: externalPairCounts)
+            if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
             massFactorTimeStep = dt
             stepCounter += 1
             simulationTime += Double(dt)
@@ -2156,10 +2185,22 @@ public final class FPGSMetalSolver {
 
     var stepCounter = 0
     var massFactorTimeStep: Float?
-    /// Profiling mode: time every compute dispatch of the next run (`FPGSDispatchProfiler`).
+
+    /// Allocate the reuse anchors of the staged contacts (once).
+    func prepareContactReuse() throws {
+        guard bStagedLocal == nil else { return }
+        let pairs = max(warmPairCapacity, externalPairCapacity, 1)
+        let bytes = pairs * Self.slotsPerPair * Self.stagedLocalStride
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw FPGSMetalRunError.scratchAllocationFailed(name: "staged contact anchors", bytes: bytes)
+        }
+        buffer.label = "FPGS staged contact anchors (reuse across substeps)"
+        bStagedLocal = buffer
+    }
+    /// Profiling mode: time every compute dispatch of the next run (`SteelDispatchProfiler`).
     public var profileDispatchesNextRun = false
     /// The dispatches of the last profiled run, in encoding order.
-    public internal(set) var lastDispatchProfile: [FPGSDispatchTiming] = []
+    public internal(set) var lastDispatchProfile: [SteelDispatchTiming] = []
 
     /// Forces a fresh factor on the next encoded step, preserving contact
     /// history. Full state uploads and history resets call this automatically.
@@ -2177,6 +2218,8 @@ public final class FPGSMetalSolver {
                     stageEncoder: ((String) -> MTLComputeCommandEncoder?)? = nil,
                     dt: Float,
                     refreshMass: Bool = true,
+                    contactInterval: Int = 1,
+                    reusesContacts: Bool = false,
                     externalPairCount: Int? = nil,
                     externalRecords: MTLBuffer? = nil,
                     externalMaterials: MTLBuffer? = nil,
@@ -2185,7 +2228,12 @@ public final class FPGSMetalSolver {
                     devicePairDispatch: MTLBuffer? = nil) throws
         -> MTLComputeCommandEncoder {
         var enc = initialEncoder
+        // Debug groups name the stages in a GPU capture (SteelGPUDebugLabels).
+        let debugGroups = SteelGPUDebugLabels.enabled
+        if debugGroups { enc.pushDebugGroup("FPGS dynamics") }
         func splitStage(_ label: String) throws {
+            if debugGroups { enc.popDebugGroup() }
+            defer { if debugGroups { enc.pushDebugGroup(label) } }
             guard let stageEncoder else { return }
             enc.endEncoding()
             guard let next = stageEncoder(label) else {
@@ -2310,7 +2358,25 @@ public final class FPGSMetalSolver {
                 var count = UInt32(model.contactBodyOfShape.count)
                 enc.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 12)
             }
-            dispatchPairs(externalContacts)
+            if reusesContacts, let local = bStagedLocal {
+                // The staged contacts of the detection substep, re-anchored.
+                enc.setBuffer(pairBodyA, offset: 0, index: 1)
+                enc.setBuffer(pairBodyB, offset: 0, index: 2)
+                enc.setBuffer(bBodyQ, offset: 0, index: 3)
+                enc.setBuffer(bStaged, offset: 0, index: 4)
+                enc.setBuffer(local, offset: 0, index: 5)
+                dispatchPairs(contactsRefresh)
+            } else {
+                dispatchPairs(externalContacts)
+                if contactInterval > 1, let local = bStagedLocal {
+                    enc.setBuffer(pairBodyA, offset: 0, index: 1)
+                    enc.setBuffer(pairBodyB, offset: 0, index: 2)
+                    enc.setBuffer(bBodyQ, offset: 0, index: 3)
+                    enc.setBuffer(bStaged, offset: 0, index: 4)
+                    enc.setBuffer(local, offset: 0, index: 5)
+                    dispatchPairs(contactsCaptureLocal)
+                }
+            }
         } else {
             enc.setBuffer(pairBodyA, offset: 0, index: 1)
             enc.setBuffer(pairBodyB, offset: 0, index: 2)
@@ -2327,7 +2393,22 @@ public final class FPGSMetalSolver {
             enc.setBuffer(bBodySpeed, offset: 0, index: 13)
             enc.setBuffer(M("staticRestitution"), offset: 0, index: 14)
             enc.setBuffer(bWarmStore, offset: 0, index: 15)
-            dispatch(enc, contacts, threads: max(activePairCount, 1))
+            if reusesContacts, let local = bStagedLocal {
+                enc.setBuffer(bStaged, offset: 0, index: 4)
+                enc.setBuffer(local, offset: 0, index: 5)
+                dispatch(enc, contactsRefresh, threads: max(activePairCount, 1))
+            } else {
+                // The speculative margin anticipates the whole reuse interval.
+                var detection = p
+                detection.dt = dt * Float(contactInterval)
+                enc.setBytes(&detection, length: MemoryLayout<Params>.stride, index: 0)
+                dispatch(enc, contacts, threads: max(activePairCount, 1))
+                if contactInterval > 1, let local = bStagedLocal {
+                    enc.setBuffer(bStaged, offset: 0, index: 4)
+                    enc.setBuffer(local, offset: 0, index: 5)
+                    dispatch(enc, contactsCaptureLocal, threads: max(activePairCount, 1))
+                }
+            }
         }
         try splitStage("FPGS row assembly")
 
@@ -2648,7 +2729,14 @@ public final class FPGSMetalSolver {
             enc.setComputePipelineState(wavePipeline)
             let waveCount = hostColored
                 ? externalColoredWaveCount : Self.maxColoredWaves
-            let tailStart = hostColored && waveCount - externalColoredTailStart >= 2
+            // Device-colored small batches run the whole sweep in one
+            // threadgroup: one launch instead of one (mostly empty) indirect
+            // launch per color slot. Units of a color are independent, so
+            // each unit computes exactly what its own launch would.
+            let fusedSweep = !hostColored && model.worldCount <= Self.fusedColoredSweepMaxWorlds
+                && SteelScheduleOverrides.fusedColoredSweeps
+            let tailStart = fusedSweep ? 0
+                : hostColored && waveCount - externalColoredTailStart >= 2
                 ? externalColoredTailStart : waveCount
             for color in 0..<tailStart {
                 var value = UInt32(color)
@@ -2662,10 +2750,13 @@ public final class FPGSMetalSolver {
             if tailStart < waveCount {
                 var range = SIMD2<UInt32>(UInt32(tailStart), UInt32(waveCount))
                 enc.setBytes(&range, length: MemoryLayout.size(ofValue: range), index: colorBufferIndex)
-                enc.setComputePipelineState(usesPairUnits
-                    ? gsSolveContactPairsTail : gsSolveContactTail)
+                let tail = usesPairUnits ? gsSolveContactPairsTail : gsSolveContactTail
+                enc.setComputePipelineState(tail)
+                let width = fusedSweep
+                    ? min(Self.fusedColoredSweepThreads, tail.maxTotalThreadsPerThreadgroup) / 32 * 32
+                    : 256
                 enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
             }
             // An external graph using fewer than all colors cannot overflow.
             // Avoid encoding a zero-work dispatch on every sweep in that case.
@@ -2752,6 +2843,8 @@ public final class FPGSMetalSolver {
                     || closureScratchBytes > 0
                 if !rebindContacts { bindContactRows() }
                 for iteration in 0..<iterations {
+                    if debugGroups { enc.pushDebugGroup("sweep \(iteration + 1)/\(iterations)") }
+                    defer { if debugGroups { enc.popDebugGroup() } }
                     // Complete impacts with the same parallel schedule. Extra
                     // sweeps skip worlds without arrivals on the device.
                     if originalPass != 0 && iteration >= Int(pp.velocityIterations) {
@@ -2880,9 +2973,13 @@ public final class FPGSMetalSolver {
             let splitContacts = !coloredFreeRigidOnly && linkedFlow == nil && hostColored
             var prefixOnly: UInt32 = splitContacts ? 1 : 0
             enc.setBytes(&prefixOnly, length: 4, index: 7)
+            // One thread per world coordinate (up to the pipeline's limit).
+            let worldDofs = model.dofCount / max(model.worldCount, 1)
+            let warmThreads = min((worldDofs + 31) / 32 * 32,
+                                  warmApplyGeneralizedPrefix.maxTotalThreadsPerThreadgroup / 32 * 32)
             enc.dispatchThreadgroups(
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: max(warmThreads, 32), height: 1, depth: 1))
             if splitContacts {
                 enc.setComputePipelineState(warmApplyGeneralizedRows)
                 bindPositionParameters()
@@ -3064,6 +3161,7 @@ public final class FPGSMetalSolver {
             encodeIntegrate(positionVelocity: bVOut,
                             finalVelocity: bVOut)
         }
+        if debugGroups { enc.popDebugGroup() }
         return enc
     }
 }
