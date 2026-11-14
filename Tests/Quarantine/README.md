@@ -42,70 +42,80 @@ where nothing restored uses it.
 cover the rigid subset; the cable, cloth and soft-body scenes they used to visit (and skip, for
 the support catalogue) are not in this repository.
 
+## Restored with the contact producers
+
+`SteelCollision` (see [Documentation/Collision.md](../../Documentation/Collision.md)) provides
+`RigidContactCPUProducer` and a Metal producer. Every member whose only missing dependency was a
+contact producer moved back into `Tests/SteelMetalTests` with its body unchanged, the same way as
+above: whole files went back as they were, split-out members were appended at the end of their
+class. The edits are mechanical: `import PhysicsAVBD` became `import SteelCollision`,
+`import GPUSimDemos` became `import SteelDemos`, and the type name `GPUSolver`, which these tests
+used only as a contact producer (`init(scene:device:maxPairsPerBody:)`, `setDrivenBodyStates`,
+`synchronize`, `detectRigidContacts(capacity:)`, `detectRigidContactsMetal`,
+`configureRigidContactExport`, `RigidContactMetalProducer`), became `RigidContactGPUProducer`.
+No expectation changed. 35 tests plus 4 helpers in 15 files:
+
+| File | Restored |
+| --- | --- |
+| `FPGSClosureArmatureTests.swift` | `testLiveRotorSceneEnergyAudit` (opt-in), `testRestoredScenesProduceValidInitialContacts` |
+| `FPGSClosureTests.swift` | `testFractureWallImpactBreaksClosuresOnCPUAndMetal` |
+| `FPGSColorChurnTests.swift` | whole file (opt-in through `FPGS_COLOR_CHURN_OUTPUT`) |
+| `FPGSColoredProductionParityTests.swift` | whole file |
+| `FPGSCoplanarSeamTests.swift` | `testCornerAxisUsesSeparatingMotionAndPreservesRealWalls` (the file is split now) |
+| `FPGSDemoSceneTests.swift` | `testProductionRigidScenariosUseExternalContactSeam`, `testRobotDropSelfCollisionAndImpactStayStable`, `testCargoOpenTotesNestInTwoStacks`, `testCargoFPGSReleasesDraggedTopTote`, `testCargoStackStartsWithoutInterTotePenetration`, `stepScene(...)`, `testAllSupportedDemosOnCPU`, `testAllSupportedDemosOnGPU` (heavy tier) |
+| `FPGSDeviceContactPreparationTests.swift` | all five members (resident collision and solve in one command, subset reset, failure handling) |
+| `FPGSFrictionLawTests.swift` | `testNativeInclineDistinguishesRestFromIncomingSlip` |
+| `FPGSInteractionLatencyTests.swift` | whole file (heavy tier) |
+| `FPGSJengaJitter.swift` | `testProductionJengaBudgetSurface` (heavy tier) |
+| `FPGSKinematicRotationTests.swift` | `testRotatingGeometryReachesBothContactProducers`, `testTreadmillTransport` (opt-in) |
+| `FPGSPassivePendulumTests.swift` | all four members (`testTwentySecondEnergyAndContactBounds` opt-in) |
+| `FPGSReleaseReadinessTests.swift` | `testGiantPyramidUsesColoredMetalWithProductionContacts` (heavy tier) |
+| `FPGSSceneCompilerTests.swift` | all eight members |
+| `FPGSSceneDampingTests.swift` | `testDemoDampingQualification` (opt-in) |
+
 ## What is still missing
 
 | Dependency | What it is in `avbd-metal` | Used for here |
 | --- | --- | --- |
-| `GPUSolver` (`PhysicsAVBD`) | The AVBD GPU pipeline, used by these tests only as the Metal contact producer (`RigidContactMetalProducer`) that feeds FPGS | Production contact generation on Metal for convex, box, mesh and compound shapes |
-| `RigidContactCPUProducer` (`PhysicsAVBD`) | The AVBD CPU narrowphase that fills a `RigidContactStream` | Production contact generation on the CPU |
+| AVBD dynamics of `GPUSolver` (`PhysicsAVBD`) | The AVBD GPU solver itself: `submitStep`, its body state (`bodyStates`, `bodyPosition`, `setBodyStates`), `settings`, `pick`, profiling | AVBD-vs-FPGS comparisons, AVBD-integrated reference trajectories |
 | `PhysicsScene.makeCPUSolverChecked` (`PhysicsAVBD`) | The AVBD CPU solver | One AVBD-vs-FPGS damping comparison |
 | `Sources/GPUSimDemos/Assets/classic/stanford-armadillo.obj` | 4 MB demo mesh | Isosurface stuffing on a real asset |
 
-Every test still here needs one of these, directly or through a helper in the same file (for
-example `checkCPUProductionPendulum`, `stepScene`, `checkContactFailure`, `rig(...)` and
-`FPGSCrossBackendQualificationTests.run`).
+Every test still here needs one of these, directly or through a helper (`rig(...)`,
+`FPGSCrossBackendQualificationTests.run`). The contact producers are no longer missing.
 
 ## Whole files
 
-Every test in these files needs a missing dependency (directly or through a helper in the same file).
-
-| File | Tests | Needs | To bring back |
-| --- | --- | --- | --- |
-| `SteelMetalTests/FPGSBackendLatencyTests.swift` | 1 | `GPUSolver` | A Metal contact producer |
-| `SteelMetalTests/FPGSColorChurnTests.swift` | 1 | `GPUSolver` | A Metal contact producer |
-| `SteelMetalTests/FPGSColoredProductionParityTests.swift` | 1 | `GPUSolver` | A Metal contact producer |
-| `SteelMetalTests/FPGSCoplanarSeamTests.swift` | 2 | `GPUSolver` directly, and `FPGSCrossBackendQualificationTests.run` (quarantined, below) | A Metal contact producer |
-| `SteelMetalTests/FPGSInteractionLatencyTests.swift` | 1 | `GPUSolver` | A Metal contact producer |
-| `SteelMetalTests/FPGSWarmStartPathTests.swift` | 1 | `GPUSolver` (through `rig(...)`) | A Metal contact producer |
+| File | Tests | Needs |
+| --- | --- | --- |
+| `SteelMetalTests/FPGSBackendLatencyTests.swift` | 1 | AVBD stepping (`submitStep`, `bodyStates`, `setBodyStates`, profiling) for its AVBD rows |
+| `SteelMetalTests/FPGSWarmStartPathTests.swift` | 1 | `GPUSolver.settings.collisionMargin` through `rig(...)`; the producer takes its margin from the scene |
 
 ## Split files
 
 The independent tests stay in `Tests/SteelMetalTests/<file>` (or `Tests/SteelCoreTests/<file>`).
 The quarantined copy holds only the moved members, wrapped in `extension <TestClass> { ... }`
-with the original imports. Some of them call `private` helpers that stayed in the kept file, so
-to restore a member, move it back into the class in the kept file rather than compiling the
-extension on its own.
+with the original imports. To restore a member, move it back into the class in the kept file.
 
 | File | Moved members | Needs |
 | --- | --- | --- |
 | `SteelCoreTests/IsosurfaceStuffingTests.swift` | `armadillo()`, `testArmadilloProxyCage`, `testArmadilloPlushCage` | The Stanford armadillo OBJ (4 MB) |
-| `SteelMetalTests/FPGSClosureArmatureTests.swift` | `testLiveRotorSceneEnergyAudit`, `testRestoredScenesProduceValidInitialContacts` | `GPUSolver` |
-| `SteelMetalTests/FPGSClosureTests.swift` | `testFractureWallImpactBreaksClosuresOnCPUAndMetal` | `RigidContactCPUProducer` |
-| `SteelMetalTests/FPGSCrossBackendQualificationTests.swift` | `testPhysicalQualificationMatrix`, `run(...)` | `GPUSolver` (contacts for the qualification fixtures) |
-| `SteelMetalTests/FPGSDemoSceneTests.swift` | `testProductionRigidScenariosUseExternalContactSeam`, `testRobotDropSelfCollisionAndImpactStayStable`, `testCargoOpenTotesNestInTwoStacks`, `testCargoFPGSReleasesDraggedTopTote`, `testArticulatedCapsuleDragDoesNotCreateRunawaySpin`, `testCargoStackStartsWithoutInterTotePenetration`, `testSlopeFrictionTrajectoryAgainstAnalyticProjection`, `stepScene(...)`, `testAllSupportedDemosOnCPU`, `testAllSupportedDemosOnGPU` | `RigidContactCPUProducer`, `GPUSolver` |
-| `SteelMetalTests/FPGSDeviceContactPreparationTests.swift` | `testCollisionAndSolveShareOneCommand`, `testResidentSubsetResetPreservesOtherWorlds`, `testSubmittedContactFailureRequiresRecoveryAndDoesNotDisappear`, `testInvalidContactBufferCancelsEncodingWithoutChangingState`, `checkContactFailure(...)` | `GPUSolver` |
-| `SteelMetalTests/FPGSFrictionLawTests.swift` | `testNativeInclineDistinguishesRestFromIncomingSlip` | `RigidContactCPUProducer` |
-| `SteelMetalTests/FPGSJengaJitter.swift` | `testProductionJengaBudgetSurface` | `RigidContactCPUProducer` |
-| `SteelMetalTests/FPGSKinematicRotationTests.swift` | `testRotatingGeometryReachesBothContactProducers`, `testTreadmillTransport` | `GPUSolver`, `RigidContactCPUProducer` |
-| `SteelMetalTests/FPGSMetalTests.swift` | `testColoredLargePyramidSolveThroughput` | `GPUSolver` |
-| `SteelMetalTests/FPGSPassivePendulumTests.swift` | `testCPUProductionPendulumEnergy`, `testCPUProductionLargePendulumEnergy`, `checkCPUProductionPendulum(...)`, `testTwentySecondEnergyAndContactBounds` | `GPUSolver`, `RigidContactCPUProducer` |
-| `SteelMetalTests/FPGSReleaseReadinessTests.swift` | `testGiantPyramidUsesColoredMetalWithProductionContacts`, `testSpinFlightPreservesAuthoredSpinAndBallisticMotion` | `GPUSolver` |
-| `SteelMetalTests/FPGSSceneCompilerTests.swift` | `testCPUContactRefreshUsesPairMotionClearanceAndFilters`, `testExternalContactStreamCarriesStaticAndDynamicFriction`, `testColliderFrictionOverrideSurvivesContactExport`, `testStaticFrictionHoldsThenYieldsOnCPUAndMetal`, `testTorusUsesExternalContactsAndCorrectInertiaOnBothSolvers`, `testChainmailStartsOnFPGSCPUAndMetal`, `testDeviceContactStreamMatchesCPUStreamWithoutBulkCopy`, `testCompoundOffsetCollidersUseExternalCPUContactProducer` | `RigidContactCPUProducer`, `GPUSolver` |
-| `SteelMetalTests/FPGSSceneDampingTests.swift` | `testSharedBallDampingOnAVBD`, `testDemoDampingQualification` | `GPUSolver`, `makeCPUSolverChecked` (AVBD CPU solver) |
-
-`FPGSDemoSceneTests.swift` and `FPGSJengaJitter.swift` were whole-file entries; their
-demo-only members were restored, so the quarantined copies are now extensions like the others.
-The quarantined members still import `GPUSimDemos`; when restoring one, import `SteelDemos`
-instead.
+| `SteelMetalTests/FPGSCoplanarSeamTests.swift` | `testEquivalentFloorsPreserveSlidingDistance` | `FPGSCrossBackendQualificationTests.run` (below) |
+| `SteelMetalTests/FPGSCrossBackendQualificationTests.swift` | `testPhysicalQualificationMatrix`, `run(...)` | AVBD stepping (`submitStep`, `bodyStates`) as the reference backend |
+| `SteelMetalTests/FPGSDemoSceneTests.swift` | `testArticulatedCapsuleDragDoesNotCreateRunawaySpin`, `testSlopeFrictionTrajectoryAgainstAnalyticProjection` | `GPUSolver.pick`; AVBD stepping and body state |
+| `SteelMetalTests/FPGSMetalTests.swift` | `testColoredLargePyramidSolveThroughput` | AVBD stepping and `setBodyStates` |
+| `SteelMetalTests/FPGSReleaseReadinessTests.swift` | `testSpinFlightPreservesAuthoredSpinAndBallisticMotion` | AVBD stepping and body velocities |
+| `SteelMetalTests/FPGSSceneDampingTests.swift` | `testSharedBallDampingOnAVBD` | `makeCPUSolverChecked` and AVBD stepping |
 
 ## Paths back
 
 - **Demo scenes.** Done: the rigid scenes are in `SteelDemos`. Cable, cloth, soft-body and
   asset-backed scenes were not ported (see `Documentation/Demos.md`); no remaining test needs them.
-- **Contact producers.** Tests that need `GPUSolver` or `RigidContactCPUProducer` need a CPU and a
-  Metal producer of `RigidContactStream` / `RigidContactMetalProducer` for convex, compound and mesh
-  shapes. That is the "collision for general convex shapes and meshes" item in `PLAN.md`; the
-  analytic sphere, box and capsule contacts inside `SteelMetal` do not cover these scenes.
+- **Contact producers.** Done: `SteelCollision`. What remains needs the AVBD solver as a reference
+  backend; those comparisons could be rewritten against Newton goldens instead.
+- **`FPGSWarmStartPathTests`** sets the producer margin through AVBD's `settings`; it would come
+  back with a one-line change (set `scene.settings.collisionMargin` before building the producer),
+  which is an edit, so it stays here.
 - **`testSharedBallDampingOnAVBD`** compares against the AVBD solver itself and has no path back
   unless an AVBD reference is imported; it could be rewritten against Newton instead.
 - **Armadillo.** Needs the 4 MB OBJ (Stanford 3D Scanning Repository terms) or a smaller stand-in.
