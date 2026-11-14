@@ -83,6 +83,8 @@ final class DemoContactFeed {
         case .metal:
             cpu = nil
             gpu = try contacts.makeGPUProducer()
+        case .colored:
+            throw DemoBackendError.coloredNeedsSceneFolder
         }
     }
 

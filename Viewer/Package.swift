@@ -39,6 +39,7 @@ let package = Package(
             "SteelViewerRender",
             .product(name: "SteelCore", package: "steel-metal"),
             .product(name: "SteelMetal", package: "steel-metal"),
+            .product(name: "SteelColored", package: "steel-metal"),
             .product(name: "SteelScene", package: "steel-metal"),
             .product(name: "SteelAssets", package: "steel-metal"),
             .product(name: "SteelControl", package: "steel-metal"),

@@ -51,7 +51,7 @@ struct SettingsPanel: View {
             }
             Picker("Backend", selection: Binding(get: { model.settings.backend },
                                                  set: { backend in model.change { $0.backend = backend } })) {
-                ForEach(DemoBackend.all, id: \.self) { Text(Self.backendLabel($0)).tag($0) }
+                ForEach(DemoBackend.all.filter { model.content.runs(on: $0) }, id: \.self) { Text(Self.backendLabel($0)).tag($0) }
             }
             Picker("Contact response", selection: Binding(get: { model.settings.articulatedContactResponse },
                                                           set: { response in model.change { $0.articulatedContactResponse = response } })) {
@@ -83,7 +83,7 @@ struct SettingsPanel: View {
     private var scene: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Scene").font(.headline)
-            if model.content.reload != nil {
+            if model.content.canReload {
                 Stepper(value: Binding(get: { model.choices.worlds }, set: { worlds in
                     var choices = model.choices
                     choices.worlds = worlds
@@ -148,6 +148,7 @@ struct SettingsPanel: View {
         switch backend {
         case .cpu: return "CPU"
         case .metal: return "Metal"
+        case .colored: return "Colored"
         }
     }
 

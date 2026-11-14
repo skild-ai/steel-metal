@@ -24,7 +24,7 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var drawsCollision = false
     private var timer: Timer?
     /// The content as loaded or last reloaded (with its own visuals, not the collision shapes).
-    private var baseContent: SimulationContent
+    private var baseContent: ViewerContent
 
     public init(stage: ViewerStage, player: ConcurrentSessionPlayer) {
         self.stage = stage
@@ -41,7 +41,7 @@ public final class SettingsModel: ObservableObject {
     deinit { timer?.invalidate() }
 
     var player: ConcurrentSessionPlayer? { stage.player as? ConcurrentSessionPlayer }
-    public var content: SimulationContent { baseContent }
+    public var content: ViewerContent { baseContent }
 
     /// Applies a change to the settings (between two simulation frames).
     public func change(_ edit: (inout SimulationSettings) -> Void) {
@@ -68,9 +68,8 @@ public final class SettingsModel: ObservableObject {
         do {
             var content = baseContent
             if new != choices {
-                guard let reload = baseContent.reload else { return }
-                content = try reload(new)
-                content.reload = baseContent.reload
+                guard baseContent.canReload else { return }
+                content = try baseContent.reloaded(new)
             }
             var shown = content
             if collision, let shapes = content.collisionVisuals { shown.visuals = shapes }

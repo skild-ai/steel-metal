@@ -9,7 +9,7 @@ import SteelViewerRender
 /// `ConcurrentSessionPlayer`, which steps on a thread of its own.
 @MainActor
 public final class SessionPlayer: Player {
-    public let session: SimulationSession
+    public let session: any PlayableSession
     public let renderScene: RenderScene
     public var isPlaying: Bool
     public var speed: Double = 1 {
@@ -27,7 +27,7 @@ public final class SessionPlayer: Player {
     private var owed = 0.0
     private var requestedSteps = 0
 
-    public init(session: SimulationSession, renderScene: RenderScene, playing: Bool) {
+    public init(session: any PlayableSession, renderScene: RenderScene, playing: Bool) {
         self.session = session
         self.renderScene = renderScene
         isPlaying = playing
@@ -37,7 +37,7 @@ public final class SessionPlayer: Player {
         var frames = requestedSteps
         requestedSteps = 0
         if isPlaying, error == nil {
-            let frameDt = Double(session.content.frameDt)
+            let frameDt = Double(session.frameDt)
             owed += min(max(wallSeconds, 0), Self.maximumWallSeconds) * speed
             let due = Int(owed / frameDt)
             frames += min(due, Self.maximumFramesPerDraw)
@@ -110,10 +110,10 @@ public final class SessionPlayer: Player {
     public var status: PlayerStatus {
         let stats = session.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        var status = PlayerStatus(title: session.content.name, backend: session.currentBackend.description,
-                                  worlds: session.content.worlds, time: session.time, frame: session.frame,
+        var status = PlayerStatus(title: session.name, backend: session.settings.backend.description,
+                                  worlds: session.worlds, time: session.time, frame: session.frame,
                                   isPlaying: isPlaying, speed: speed,
-                                  error: error ?? session.failure?.description, notes: session.content.notes)
+                                  error: error ?? session.failure?.description, notes: session.notes)
         status.substeps = session.settings.substeps
         status.solverPath = session.solverPath
         status.notices = session.notices

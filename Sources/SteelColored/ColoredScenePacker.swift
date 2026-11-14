@@ -183,6 +183,14 @@ public enum ColoredScenePacker {
             try addMimic(follower: Int(mimic["follower"].number(or: 0)), leader: Int(mimic["leader"].number(or: 0)), offset: mimic["c0"].number(or: .nan), ratio: mimic["c1"].number(or: .nan))
         }
         let linkCount = links.count, dofCount = dofs.count, articulationCount = articulations.count
+        let isDriven = articulations.map { articulation in dofs[articulation.dofStart..<articulation.dofStart + articulation.dofCount].contains { $0.stiffness > 0 || $0.damping > 0 } }
+        let dragging = scene["mouse_drag"]
+        let draggingOff = (dragging.raw as? NSNumber)?.doubleValue == 0, pullsDriven = dragging.string == "all"
+        let draggableBodies = (0..<bodyCount).map { body -> Bool in
+            if draggingOff || isKinematic(body) { return false }
+            if bodyKind[body] == BodyKind.free { return true }
+            return links[bodyLink[body]].movable && (pullsDriven || !isDriven[bodyArticulation[body]])
+        }
 
         // Collision shapes and their hulls; shapes sharing vertex data share a hull.
         let shapes = scene["shapes"].elements.filter { $0["hull"].isOn || $0["plane"].isOn }
@@ -597,7 +605,7 @@ public enum ColoredScenePacker {
             targetFrames: UInt32(targetFrames), drivenDofs: UInt32(drivenDofs), integralCount: UInt32(scene["integral_count"].number(or: 0)),
             regularization: compliance ? 0 : Float(options["contact_regularization"].number(or: 0)))
         return ColoredPackedScene(name: file.name, constants: constants, buffers: buffers, framesPerSecond: scene["fps"].number(or: 60),
-                                  gravity: SIMD3(Float(gravity[0]), Float(gravity[1]), Float(gravity[2])), substeps: substeps, iterations: iterations, settings: settings)
+                                  gravity: SIMD3(Float(gravity[0]), Float(gravity[1]), Float(gravity[2])), substeps: substeps, iterations: iterations, settings: settings, draggableBodies: draggableBodies)
     }
 
     private enum BodyKind { static let free = 1, link = 2, immovable = 3 }

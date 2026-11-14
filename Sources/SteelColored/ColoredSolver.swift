@@ -52,6 +52,9 @@ public final class ColoredSolver {
     public var iterations: Int
     /// Gravity. Starts at the scene's.
     public var gravity: SIMD3<Float>
+    /// Whether the scene's baked joint targets drive its joints. Turn off to leave the targets
+    /// where they are.
+    public var playsBakedTargets = true
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     public var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
@@ -261,7 +264,7 @@ public final class ColoredSolver {
         block.gravity = SIMD4(gravity, 0)
         block.warmStartScale = scene.settings.warmStartScale
         block.targetFrames = scene.settings.targetFrames
-        block.drivenDofs = scene.settings.drivenDofs
+        block.drivenDofs = playsBakedTargets ? scene.settings.drivenDofs : 0
         block.integralCount = scene.settings.integralCount
         block.regularization = scene.settings.regularization
         if let pick { block.pickLocal = pick.local; block.pickTarget = pick.target }

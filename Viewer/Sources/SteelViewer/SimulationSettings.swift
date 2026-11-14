@@ -38,6 +38,17 @@ public struct SimulationSettings: Equatable, Sendable {
         gravityScale = 1
     }
 
+    public init(substeps: Int, iterations: Int, velocityIterations: Int, backend: DemoBackend,
+                articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1) {
+        self.substeps = substeps
+        self.iterations = iterations
+        self.velocityIterations = velocityIterations
+        self.backend = backend
+        self.articulatedContactResponse = articulatedContactResponse
+        self.preset = preset
+        self.gravityScale = gravityScale
+    }
+
     public static let iterationRange = 1...64
     public static let velocityIterationRange = 0...32
     public static let substepRange = 1...32

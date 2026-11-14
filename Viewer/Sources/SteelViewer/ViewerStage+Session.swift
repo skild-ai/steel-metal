@@ -8,12 +8,17 @@ extension ViewerStage {
     /// a `ConcurrentSessionPlayer` stepping on a thread of its own (the window).
     public static func session(_ content: SimulationContent, backend: DemoBackend, playing: Bool,
                                concurrent: Bool = false) throws -> ViewerStage {
+        try session(.model(content), backend: backend, playing: playing, concurrent: concurrent)
+    }
+
+    public static func session(_ content: ViewerContent, backend: DemoBackend, playing: Bool,
+                               concurrent: Bool = false) throws -> ViewerStage {
         guard let device = MTLCreateSystemDefaultDevice() else { throw ViewerError.rendering("no Metal device") }
-        let session = try SimulationSession(content: content, backend: backend)
+        let session = try content.makeSession(backend: backend)
         let scene = try RenderScene(device: device, visuals: content.visuals, worlds: content.worlds,
                                     poses: session.bodyPoses())
         let player: Player = concurrent
-            ? try ConcurrentSessionPlayer(session: session, renderScene: scene, playing: playing)
+            ? try ConcurrentSessionPlayer(session: session, content: content, renderScene: scene, playing: playing)
             : SessionPlayer(session: session, renderScene: scene, playing: playing)
         let stage = try ViewerStage(player: player, device: device)
         if let player = player as? ConcurrentSessionPlayer { stage.installSettingsPanel(player: player) }

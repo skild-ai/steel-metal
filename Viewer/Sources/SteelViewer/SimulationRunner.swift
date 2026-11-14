@@ -52,7 +52,7 @@ public final class SimulationRunner: @unchecked Sendable {
     /// Length of a real-time factor measurement window.
     static let measurementWindow = 0.5
 
-    private let session: SimulationSession
+    private let session: any PlayableSession
     private let ring: PoseRing
     private let posesFromSolver: Bool
     private let condition = NSCondition()
@@ -65,7 +65,7 @@ public final class SimulationRunner: @unchecked Sendable {
     /// - Parameters:
     ///   - posesFromSolver: publish poses from the solver (GPU publication on Metal) rather than
     ///     from forward kinematics of the host state.
-    public init(session: SimulationSession, ring: PoseRing, playing: Bool, posesFromSolver: Bool = true) {
+    public init(session: any PlayableSession, ring: PoseRing, playing: Bool, posesFromSolver: Bool = true) {
         self.session = session
         self.ring = ring
         self.posesFromSolver = posesFromSolver
@@ -125,7 +125,7 @@ public final class SimulationRunner: @unchecked Sendable {
         var failed = false
         publish()
         while true {
-            let frameDt = Double(session.content.frameDt)
+            let frameDt = Double(session.frameDt)
             // Wait for a command, or until the next frame is due while playing.
             let pending: [Command] = condition.withLock {
                 while !stopped && commands.isEmpty {

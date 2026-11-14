@@ -14,7 +14,10 @@ import SteelViewerRender
 public final class ConcurrentSessionPlayer: Player {
     public let renderScene: RenderScene
     /// The content being played (immutable; the session itself belongs to the runner's thread).
-    public let content: SimulationContent
+    public let content: ViewerContent
+    private let bodiesPerWorld: Int
+    /// Per body, whether the mouse spring may pull it (fixed for the session's lifetime).
+    private let draggable: [Bool]
     public let supportsSpeed = true
     private let runner: SimulationRunner
     private let ring: PoseRing
@@ -26,9 +29,11 @@ public final class ConcurrentSessionPlayer: Player {
     private var grabPlane: (point: SIMD3<Float>, normal: SIMD3<Float>, offset: SIMD3<Float>)?
 
     /// Takes ownership of `session`: from here on only the runner's thread touches it.
-    public init(session: SimulationSession, renderScene: RenderScene, playing: Bool) throws {
+    public init(session: any PlayableSession, content: ViewerContent, renderScene: RenderScene, playing: Bool) throws {
         self.renderScene = renderScene
-        content = session.content
+        self.content = content
+        bodiesPerWorld = session.bodiesPerWorld
+        draggable = (0..<session.bodiesPerWorld * session.worlds).map { session.canGrab(body: $0) }
         ring = try PoseRing(scene: renderScene)
         runner = SimulationRunner(session: session, ring: ring, playing: playing)
         self.playing = playing
@@ -108,9 +113,8 @@ public final class ConcurrentSessionPlayer: Player {
         let offsets = renderScene.worlds > 1 ? renderScene.scene.worldOffsets : [.zero]
         guard let hit = renderScene.visuals.pick(origin: rayOrigin, direction: rayDirection, poses: poses, offsets: offsets)
         else { return false }
-        let bodiesPerWorld = content.model.bodyCount / content.model.worldCount
         let body = hit.world * bodiesPerWorld + hit.body
-        guard content.model.isDraggable(body, policy: content.draggable) else { return false }
+        guard draggable.indices.contains(body), draggable[body] else { return false }
         runner.send(.grab(MouseSpring(body: body, localAnchor: poses[body].inverse.point(hit.point), target: hit.point)))
         grabPlane = (hit.point, -simd_normalize(rayDirection), offsets[hit.world])
         return true
@@ -135,9 +139,9 @@ public final class ConcurrentSessionPlayer: Player {
 extension ConcurrentSessionPlayer {
     /// A player for `content` with a fresh session and render scene and `settings` applied; throws
     /// when the settings do not fit the content (nothing is substituted).
-    public static func make(_ content: SimulationContent, settings: SimulationSettings, playing: Bool, speed: Double,
+    public static func make(_ content: ViewerContent, settings: SimulationSettings, playing: Bool, speed: Double,
                             device: MTLDevice) throws -> ConcurrentSessionPlayer {
-        let session = try SimulationSession(content: content, backend: settings.backend)
+        let session = try content.makeSession(backend: settings.backend)
         do {
             try session.apply(settings)
         } catch {
@@ -145,7 +149,7 @@ extension ConcurrentSessionPlayer {
         }
         let scene = try RenderScene(device: device, visuals: content.visuals, worlds: content.worlds,
                                     poses: session.bodyPoses())
-        let player = try ConcurrentSessionPlayer(session: session, renderScene: scene, playing: playing)
+        let player = try ConcurrentSessionPlayer(session: session, content: content, renderScene: scene, playing: playing)
         player.speed = speed
         return player
     }

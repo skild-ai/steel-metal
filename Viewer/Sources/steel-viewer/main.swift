@@ -21,7 +21,8 @@ func listDemos() {
 
 @MainActor
 func run(_ arguments: ViewerArguments) throws {
-    var content: SimulationContent
+    let content: ViewerContent
+    let backend = arguments.configuration.backend
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
@@ -30,20 +31,25 @@ func run(_ arguments: ViewerArguments) throws {
         listDemos()
         return
     case .demo(let name):
-        content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
+        guard backend != .colored else { throw ViewerError.invalidArgument("\(DemoBackendError.coloredNeedsSceneFolder)") }
+        content = .model(try SimulationContent.demo(named: name, configuration: arguments.configuration))
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        content = try entry.loader(request)
-        content.reload = { choices in
-            var changed = request
-            changed.worlds = choices.worlds
-            return try entry.loader(changed)
+        if backend == .colored {
+            content = try entry.content(request, backend: backend)
+        } else {
+            var loaded = try entry.loader(request)
+            loaded.reload = { choices in
+                var changed = request
+                changed.worlds = choices.worlds
+                return try entry.loader(changed)
+            }
+            content = .model(loaded)
         }
     }
     for note in content.notes { print("note: \(note)") }
-    let backend = arguments.configuration.backend
     if let headless = arguments.headless {
         let stage = try ViewerStage.session(content, backend: backend, playing: false)
         // Debug: STEEL_VIEWER_CAMERA=ex,ey,ez,tx,ty,tz looks from eye e at target t.

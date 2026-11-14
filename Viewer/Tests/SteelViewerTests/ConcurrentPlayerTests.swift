@@ -105,7 +105,7 @@ final class ConcurrentPlayerTests: XCTestCase {
 
     func testSolverPublishedPosesMatchKinematicsOnEveryBackend() throws {
         let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration(worlds: 2))
-        for backend in DemoBackend.all {
+        for backend in DemoBackend.forModels {
             let session = try SimulationSession(content: content, backend: backend)
             try session.step(frames: 5)
             let scene = try RenderScene(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), visuals: content.visuals,

@@ -42,7 +42,8 @@ final class DemoSmokeTests: XCTestCase {
     }
 
     func testBackendNamesRoundTrip() {
-        XCTAssertEqual(DemoBackend.all, [.cpu, .metal])
+        XCTAssertEqual(DemoBackend.all, [.cpu, .metal, .colored])
+        XCTAssertEqual(DemoBackend.forModels, [.cpu, .metal])
         for backend in DemoBackend.all {
             XCTAssertEqual(DemoBackend(name: backend.description), backend)
         }

@@ -5,7 +5,7 @@ import SteelDemos
 
 // steel-demo: run the ported demo scenes headless. See Documentation/Demos.md.
 
-let backendNames = DemoBackend.all.map(\.description).joined(separator: ", ")
+let backendNames = DemoBackend.forModels.map(\.description).joined(separator: ", ")
 
 let usage = """
 usage:

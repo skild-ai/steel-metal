@@ -82,6 +82,8 @@ public final class DemoSolver {
                                              articulatedContactResponse: articulatedContactResponse)
             try solver.uploadChecked(state, resetSolverHistory: true)
             metal = solver
+        case .colored:
+            throw DemoBackendError.coloredNeedsSceneFolder
         }
     }
 

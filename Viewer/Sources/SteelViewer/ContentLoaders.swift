@@ -1,4 +1,5 @@
 import Foundation
+import SteelDemos
 import SteelAssets
 import SteelScene
 
@@ -22,22 +23,35 @@ public struct ContentLoadRequest: Sendable {
 /// target does not depend on them.
 public enum ContentLoaders {
     public typealias Loader = (ContentLoadRequest) throws -> SimulationContent
+    /// Loads the same source for the colored backend, which packs it itself.
+    public typealias ColoredLoader = (ContentLoadRequest) throws -> ColoredSceneContent
 
     public struct Entry {
         public var command: String
         /// What the command opens, for the usage text.
         public var summary: String
         public var loader: Loader
+        /// Nil for formats the colored backend cannot run.
+        public var coloredLoader: ColoredLoader?
+
+        /// The command's content for `backend`.
+        public func content(_ request: ContentLoadRequest, backend: DemoBackend) throws -> ViewerContent {
+            guard backend == .colored else { return .model(try loader(request)) }
+            guard let coloredLoader else {
+                throw ViewerError.invalidArgument("the colored backend runs scene folders (steel-viewer scene <folder>); `\(command)` content is not one")
+            }
+            return .colored(try coloredLoader(request))
+        }
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var registered: [Entry] = builtIn
 
     /// Adds (or replaces) the loader for `command`.
-    public static func register(_ command: String, summary: String, loader: @escaping Loader) {
+    public static func register(_ command: String, summary: String, coloredLoader: ColoredLoader? = nil, loader: @escaping Loader) {
         lock.lock(); defer { lock.unlock() }
         registered.removeAll { $0.command == command }
-        registered.append(Entry(command: command, summary: summary, loader: loader))
+        registered.append(Entry(command: command, summary: summary, loader: loader, coloredLoader: coloredLoader))
     }
 
     public static var entries: [Entry] {

@@ -76,9 +76,13 @@ public struct ColoredPackedScene: Sendable {
     public var substeps: Int
     public var iterations: Int
     public var settings: ColoredStepSettings
+    /// Per body, whether the mouse spring may pull it: free bodies and the movable links of
+    /// articulations without drives (or of every articulation when the scene says so); never
+    /// kinematic bodies, and none when the scene turns dragging off.
+    public var draggableBodies: [Bool]
 
     public init(name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,
-                gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings) {
+                gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool]) {
         self.name = name
         self.constants = constants
         self.buffers = buffers
@@ -87,6 +91,7 @@ public struct ColoredPackedScene: Sendable {
         self.substeps = substeps
         self.iterations = iterations
         self.settings = settings
+        self.draggableBodies = draggableBodies
     }
 
     public var bodyCount: Int { Int(constants["NB"] ?? 0) }
