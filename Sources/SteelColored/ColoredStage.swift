@@ -3,8 +3,9 @@ import Metal
 
 /// A stage of the colored (single-world latency) step, in dispatch order.
 ///
-/// A substep is these stages run once each; a frame encodes all of its substeps into one compute
-/// pass. `prepare` reduces and colors the contacts and builds the rows; `solve` runs the warm
+/// A frame encodes all of its substeps into one compute pass. The detection stages dispatch
+/// indirectly: they run in a frame's first substep, and in a later one only when a body has outrun
+/// what the last detection allowed for; otherwise a substep starts at `contactRefresh`. `prepare` reduces and colors the contacts and builds the rows; `solve` runs the warm
 /// start, every sweep and the integration in one kernel.
 public enum ColoredStage: String, CaseIterable, Sendable {
     case shapePoses
@@ -13,6 +14,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case narrowPhase
     case contactSortBlocks
     case contactSortMerge
+    /// Keeps the frame's contact candidates and writes the ones in reach each substep.
+    case contactRefresh
     case prepare
     case solve
 
@@ -24,8 +27,18 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .broadPhase, .narrowPhaseArguments: return ["BroadPhase.metal"]
         case .narrowPhase: return ["NarrowPhase.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
+        case .contactRefresh: return ["ContactRefresh.metal"]
         case .prepare: return ["Articulation.metal", "Prepare.metal"]
         case .solve: return ["Articulation.metal", "Solve.metal"]
+        }
+    }
+
+    /// Whether the stage belongs to contact detection, which runs in a frame's first substep and
+    /// in later ones only when the solve asks for it.
+    public var detectsContacts: Bool {
+        switch self {
+        case .shapePoses, .broadPhase, .narrowPhaseArguments, .narrowPhase, .contactSortBlocks, .contactSortMerge: return true
+        case .contactRefresh, .prepare, .solve: return false
         }
     }
 
@@ -38,6 +51,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .narrowPhase: return "narrow_phase"
         case .contactSortBlocks: return "contact_sort_blocks"
         case .contactSortMerge: return "contact_sort_merge"
+        case .contactRefresh: return "contact_refresh"
         case .prepare: return "prepare"
         case .solve: return "solve"
         }

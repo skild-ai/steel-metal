@@ -20,7 +20,7 @@ struct StepParams {
     float beta;
     float max_depenetration;
     float4 gravity;
-    float pad0;
+    uint substeps;       // substeps in the frame
     float warm_scale;
     uint path_frames;
     uint driven;
@@ -68,6 +68,12 @@ static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + 
 //   1: centre of mass in the body frame, mass
 //   2-4: inertia rows, with w = bounding radius, angular damping, linear speed cap
 //   5-7: inverse inertia rows, with w = angular speed cap, depenetration cap, flags (bit 0 kinematic)
+// Contacts are detected about once per frame, from each body's motion at that moment. A body may
+// stray this fraction of its bounding radius from where that motion would take it before contacts
+// are detected again (Solve.metal): a contact the candidates missed is then found while the
+// bodies overlap by less than that.
+constant float detection_slack = 0.5f;
+
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 
 struct Bodies {

@@ -284,6 +284,8 @@ struct NarrowPhase {
     const device float4* scene_f;
     const device uint* scene_u;
     const device float4* poses;
+    const device float4* twists;
+    constant StepParams& params;
     const device uint2* pairs;
     device atomic_uint* counters;
     device float4* raw;
@@ -391,11 +393,24 @@ struct NarrowPhase {
         return best;
     }
 
+    // The velocity of the point of a body that is at world position p.
+    float3 point_velocity(int body, float3 p) const {
+        if (body < 0) { return float3(0); }
+        return twists[uint(body) * 2u].xyz + cross(twists[uint(body) * 2u + 1u].xyz, p - poses[P_BODY + uint(body) * 2u].xyz);
+    }
+
     // Append one contact of shapes a and b: point p, normal n from a to b, distance phi.
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
         const int ba = int(shape_field(sa, 0u).x);
         const int bb = int(shape_field(sb, 0u).x);
         const Bodies bodies{scene_f};
+        // A candidate (ContactRefresh.metal): within the shapes' gaps, or closing fast enough at
+        // the contact point to get there before the next detection. Half a frame of free fall
+        // covers a pair that starts closing from rest.
+        const float gap = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, F_GAP_GATE);
+        const float closing = dot(n, point_velocity(ba, p) - point_velocity(bb, p));
+        const float reach = max(closing, 0.0f) * params.frame_dt + 0.5f * length(params.gravity.xyz) * params.frame_dt * params.frame_dt;
+        if (phi > gap + reach) { return; }
         // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
         const float4 ma = shape_field(sa, 4u), mb = shape_field(sb, 4u);
         const float mu = combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
@@ -421,7 +436,7 @@ struct NarrowPhase {
         if (a > b) { a = bb; b = ba; normal = -n; shape_mu = shape_mu.yx; }
         const uint k = fetch_add(&counters[1], 1u);
         if (k >= MAXC) { return; }
-        raw[MAXC * 5u + k] = float4(shape_mu, 0, 0);
+        raw[MAXC * 5u + k] = float4(shape_mu, gap, 0);
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
         raw[k * 5u + 2u] = float4(float(a), float(b), float(key & 0xffffu), float(key >> 16));
@@ -969,8 +984,15 @@ struct NarrowPhase {
         const float4 qa = poses[P_SHAPE + sa * 2u + 1u];
         const float3 pb = poses[P_SHAPE + sb * 2u].xyz;
         const float4 qb = poses[P_SHAPE + sb * 2u + 1u];
-        // Newton's detection margin: the shapes' gaps.
-        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, F_GAP_GATE);
+        // The detection margin: the shapes' gaps, plus the most the pair can close before the next
+        // detection (each shape's reach, the bodies' relative travel, half a frame of free fall).
+        // This bounds which pairs are examined; `emit` then keeps the contacts that can close.
+        const int body_a = int(shape_field(sa, 0u).x), body_b = int(shape_field(sb, 0u).x);
+        const float3 va = body_a >= 0 ? twists[uint(body_a) * 2u].xyz : float3(0);
+        const float3 vb = body_b >= 0 ? twists[uint(body_b) * 2u].xyz : float3(0);
+        const float closing = poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
+            + (length(vb - va) + 0.5f * length(params.gravity.xyz) * params.frame_dt) * params.frame_dt;
+        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, F_GAP_GATE);
         const float4 rBA = multiply(conjugate(qa), qb);
         const float3 tBA = rotate_inverse(qa, pb - pa);
         const float4 rAB = conjugate(rBA);
@@ -1097,9 +1119,11 @@ struct NarrowPhase {
 kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          const device uint* scene_u [[buffer(1)]],
                          const device float4* poses [[buffer(2)]],
+                         const device float4* twists [[buffer(3)]],
                          device atomic_uint* counters [[buffer(4)]],
                          const device uint2* pairs [[buffer(5)]],
                          device float4* raw [[buffer(6)]],
+                         constant StepParams& params [[buffer(15)]],
                          uint3 pair [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]]) {
     threadgroup float lane_value[32];
@@ -1108,7 +1132,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup EdgeQuery shared_edge;
     threadgroup uint shared_flag;
     threadgroup SegmentQuery shared_segment;
-    NarrowPhase narrow{scene_f, scene_u, poses, pairs, counters, raw,
+    NarrowPhase narrow{scene_f, scene_u, poses, twists, params, pairs, counters, raw,
                        lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment, ManifoldJob{}};
     narrow.collide(pair.x, lane);
     if (narrow.job.pending) { narrow.run_manifold(); }

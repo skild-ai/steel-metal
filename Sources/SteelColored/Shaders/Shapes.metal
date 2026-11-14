@@ -1,14 +1,21 @@
 // Stage 1: world pose and bounding box of every shape, from the bodies' centre-of-mass poses.
 //
-// poses holds, as float4 pairs: body centre and orientation at P_BODY, shape position and
-// orientation at P_SHAPE, shape box minimum and maximum at P_AABB.
-// A shape record in scene_f is seven float4: (body, hull, -, margin), local position, local
-// orientation, (type, ...), then type parameters.
+// poses holds, as float4 pairs: body centre and orientation at P_BODY, shape position (with the
+// shape's reach in w) and orientation at P_SHAPE, shape box minimum and maximum at P_AABB.
+//
+// `twists` here is every body's twist as the solve last published it, links included.
+//
+// Contacts are detected about once per frame, so a shape's box covers where the shape can be before
+// the next detection: it is swept along the body's velocity and grown by the shape's reach, the
+// distance its rotation can add. The narrow phase widens a pair's margin by both reaches and the
+// pair's relative travel.
 
 constant float shape_plane = 4.0f;
 
 kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
                         device float4* poses [[buffer(2)]],
+                        const device float4* twists [[buffer(3)]],
+                        constant StepParams& params [[buffer(15)]],
                         uint3 cell [[thread_position_in_grid]]) {
     const uint shape = cell.x;
     if (shape >= NS) { return; }
@@ -19,14 +26,20 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
 
     float3 origin = float3(0);
     float4 orientation = float4(0, 0, 0, 1);
+    float swing = 0;
+    float3 sweep = float3(0);
     if (body >= 0) {
+        if (bodies.kind(body) != body_immovable) {
+            sweep = twists[uint(body) * 2u].xyz * params.frame_dt;
+            swing = length(twists[uint(body) * 2u + 1u].xyz) * bodies.radius(body) * params.frame_dt;
+        }
         const float3 centre = poses[P_BODY + uint(body) * 2u].xyz;
         orientation = poses[P_BODY + uint(body) * 2u + 1u];
         origin = centre - rotate(orientation, bodies.centre_local(body));
     }
     const float3 position = origin + rotate(orientation, scene_f[record + 1].xyz);
     const float4 rotation = normalize(multiply(orientation, scene_f[record + 2]));
-    poses[P_SHAPE + shape * 2u] = float4(position, 0);
+    poses[P_SHAPE + shape * 2u] = float4(position, swing);
     poses[P_SHAPE + shape * 2u + 1u] = rotation;
 
     if (scene_f[record + 3].x == shape_plane) {  // unbounded
@@ -39,7 +52,7 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     const float3x3 axes = rotation_matrix(rotation);
     const float3 centre = position + axes * hull_centre;
     const float3 extent = abs(axes[0]) * hull_half.x + abs(axes[1]) * hull_half.y + abs(axes[2]) * hull_half.z
-        + float3(scene_f[record].w);
-    poses[P_AABB + shape * 2u] = float4(centre - extent, 0);
-    poses[P_AABB + shape * 2u + 1u] = float4(centre + extent, 0);
+        + float3(scene_f[record].w + swing);
+    poses[P_AABB + shape * 2u] = float4(centre - extent + min(sweep, float3(0)), 0);
+    poses[P_AABB + shape * 2u + 1u] = float4(centre + extent + max(sweep, float3(0)), 0);
 }
