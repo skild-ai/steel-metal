@@ -17,6 +17,7 @@ final class OrbitMTKView: MTKView {
         updateFrameRate()
         timing = FrameTimingDelegate(stage: stage)
         delegate = timing
+        stage.resolutionDidChange = { [weak self] in self?.updateDrawableSize() }
     }
 
     /// The draw-timing delegate (the view holds its delegate weakly).
@@ -39,13 +40,15 @@ final class OrbitMTKView: MTKView {
         updateDrawableSize()
     }
 
-    /// Draws at the screen's highest refresh rate (`STEEL_VIEWER_FPS` overrides it). Asking for less
-    /// than the panel's rate made each draw wait about half a frame for its drawable on the main
-    /// thread (measured 8 ms per frame at 60 on this Mac), time that input handling then lacks.
+    /// Asks for at least 120 frames per second, or the screen's highest refresh rate if that is more
+    /// (`STEEL_VIEWER_FPS` overrides it); the display's vsync still sets the pace. Asking for exactly
+    /// the panel's 60 made each draw wait about half a frame (8 ms) for its drawable on the main
+    /// thread; asking for 120 on the same 60 Hz display still drew 60 frames per second, without
+    /// the wait.
     func updateFrameRate() {
         let screen = window?.screen ?? NSScreen.main
         preferredFramesPerSecond = ProcessInfo.processInfo.environment["STEEL_VIEWER_FPS"].flatMap(Int.init)
-            ?? screen?.maximumFramesPerSecond ?? 60
+            ?? max(screen?.maximumFramesPerSecond ?? 60, 120)
     }
 
     override func viewDidMoveToWindow() {

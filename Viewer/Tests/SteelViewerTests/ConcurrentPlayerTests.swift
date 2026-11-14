@@ -114,4 +114,24 @@ final class ConcurrentPlayerTests: XCTestCase {
             XCTAssertLessThan(maxDistance(poses.poses(), session.bodyPoses()), 1e-4, "\(backend)")
         }
     }
+
+    func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
+        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: false, concurrent: true)
+        XCTAssertNotNil(stage.settingsPanel, "the window's session has a settings panel")
+        let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
+        let model = SettingsModel(stage: stage, player: player)
+        model.change { $0.iterations = 4 }
+        var choices = model.choices
+        choices.worlds = 3
+        model.reload(choices: choices, drawsCollision: false)
+        XCTAssertNil(model.reloadError)
+        let reloaded = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
+        addTeardownBlock { await MainActor.run { reloaded.stop() } }
+        XCTAssertFalse(reloaded === player, "a new player for the rebuilt content")
+        XCTAssertEqual(reloaded.content.worlds, 3)
+        XCTAssertEqual(reloaded.renderScene.worlds, 3)
+        XCTAssertEqual(reloaded.snapshot.settings.iterations, 4, "solver settings carry over")
+        XCTAssertEqual(model.choices.worlds, 3)
+    }
 }

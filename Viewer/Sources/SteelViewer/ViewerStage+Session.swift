@@ -15,6 +15,8 @@ extension ViewerStage {
         let player: Player = concurrent
             ? try ConcurrentSessionPlayer(session: session, renderScene: scene, playing: playing)
             : SessionPlayer(session: session, renderScene: scene, playing: playing)
-        return try ViewerStage(player: player, device: device)
+        let stage = try ViewerStage(player: player, device: device)
+        if let player = player as? ConcurrentSessionPlayer { stage.installSettingsPanel(player: player) }
+        return stage
     }
 }

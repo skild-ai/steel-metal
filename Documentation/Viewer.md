@@ -39,6 +39,8 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 | `--fixed`, `--floating` | Files: weld the root to the world or put it on a free joint (URDF: fixed by default; MJCF: as authored) |
 | `--scale`, `--dt`, `--substeps`, `--iterations`, `--velocity-iterations`, `--param key=value` | Demos: as in `steel-demo` |
 | `--headless --frames <n> --output <path> [--size WxH]` | No window: simulate `n` frames, write the last one to `path.png`, or every frame (`frame_0000.png` is the initial state) to a directory |
+| `--quit-after <s>` | Close the window after `s` seconds (for `xctrace record --launch`) |
+| `--capture-gputrace <path.gputrace> [--capture-frames <n>]` | After 3 s, capture the next `n` drawn frames (default 1) of the window, renderer and simulation command buffers alike, into a GPU trace document for Xcode (see Diagnostics) |
 
 Loaded files keep their own timing and solver settings. They are compiled leniently: what the
 solver cannot represent exactly is approximated and printed as a note, after the importer's report
@@ -47,10 +49,44 @@ their contacts from SteelCollision's producer, fresh every substep.
 
 Window: left drag on a body pulls it with the mouse spring (below), left drag elsewhere orbits,
 right or shift drag pans, scroll or pinch zooms. Space plays and
-pauses, the right arrow steps one frame, R resets the simulation, C resets the camera, and a
-segmented control sets the speed (0.1x to 4x real time). The HUD shows the scene, backend and
-worlds, simulated time and frame, wall-clock ms per solver step, GPU ms per step on Metal, and the
-real-time factor of stepping alone (how much faster than real time the solver could run).
+pauses, the right arrow steps one frame, R resets the simulation, C resets the camera, S shows the
+settings panel, and a segmented control sets the speed (0.1x to 4x real time).
+
+The HUD is per frame (a frame is one drawn simulation step of `substeps` solver substeps):
+
+```
+chainmail  ·  metal-colored
+t 2.00 s  ·  frame 120
+sim 15.2 ms/frame (4 × 3.80 ms)  ·  GPU 13.9 ms  ·  could run at 1.1x
+0.62x real time, behind real time (1x requested)  ·  60 fps  ·  render 2.1 ms
+3 notes from loading (see Settings)
+```
+
+`sim` is the wall-clock time to step one frame, split into its substeps; `GPU` the solver's GPU
+time for that frame; `could run at` how much faster than real time stepping alone could go. The
+next line is what actually happens: the measured real-time factor (simulated seconds per
+wall-clock second over the last half second; "behind real time" when it is more than 5% below the
+requested speed), the frames the window draws per second, and the renderer's time per frame (CPU
+encoding plus GPU). Notes from loading (approximations, ignored elements) are counted here and
+listed in the settings panel.
+
+### Settings panel
+
+The panel (S, or the slider button) edits a `SimulationSettings` value that the session applies
+between two frames (`SimulationSession.apply`); it is testable without a window.
+
+| Setting | Effect |
+| --- | --- |
+| Substeps per frame (multiples of the control period), iterations, velocity iterations | from the next frame |
+| Backend (CPU, Metal serial, Metal colored), articulated contact response (immediate, propagation), options preset (as loaded, Newton `SolverSteel`), gravity scale | rebuild the solver from the current state: positions and velocities kept, warm starts cleared |
+| Worlds, demo contact source (automatic, built-in, producer), collision shapes instead of visuals | rebuild the scene: the simulation starts over |
+| Resolution (50, 75, 100% of the backing pixels), edge antialiasing (off: 4x MSAA), ground, GTAO, contact shadows | the next drawn frame |
+
+Newton's rule is kept in the panel: choosing colored switches the response to propagation, and
+choosing immediate switches a colored solve to serial. `--backend metal-colored` from the command
+line still starts the historical colored schedule of dense (immediate) rows, which the panel
+labels as such. Refused changes (for example propagation with loop closures) are shown in red and
+leave the previous settings in effect.
 
 ## Structure
 
@@ -86,23 +122,74 @@ Viewer/
 - **`RenderScene`** builds the `GPUSimPoseScene`: primitives and meshes per body, world-fixed meshes
   on one identity "anchor" body (the renderer attaches meshes to bodies only), batched worlds on a
   centred grid through `worldOffsets`, and a camera that frames every world.
-- **Players** advance the simulation between frames: `SessionPlayer` paces a session in real time
-  (at most 8 frames per draw; a slow solver falls behind instead of stalling the display),
-  `ExternalPlayer` calls an external step function once per frame (the Python hook).
-  `ViewerStage` is the renderer's `GPUSimRendererSource`: before every frame, window or headless,
-  it lets the player advance.
+- **Players** advance the simulation and keep the pose scene current: `ConcurrentSessionPlayer`
+  (the window) runs the session on a thread of its own, `SessionPlayer` (headless capture, tests)
+  steps it inside the draw callback, at most 8 frames per draw, and `ExternalPlayer` calls an
+  external step function once per frame (the Python hook). `ViewerStage` is the renderer's
+  `GPUSimRendererSource`: before every frame, window or headless, it lets the player advance.
+
+### Threading model
+
+In the window the simulation does not run on the main thread. A `SimulationRunner` owns the
+session on a dedicated thread: it steps one frame whenever wall-clock time times the speed owes
+one (when the solver is slower, it steps back to back, drops lag beyond 0.1 s and reports the
+real-time factor it achieves), runs the controller and the mouse spring there on the state they
+step from, and after each frame publishes the body poses into a free slot of a three-slot
+`PoseRing`. The main thread only draws: before each frame it takes the latest completed slot,
+binds it to the pose scene (which snapshots it when the frame is encoded, so neither side ever
+waits for the other), and sends commands (play, pause, single step, reset, speed, grab and drag,
+settings) that the runner carries out in order between frames; pause stops the clock, a single
+step advances exactly one frame, and reset returns to the initial state before anything else
+runs. Headless capture keeps the synchronous `SessionPlayer`, so its images are unchanged, and the
+Python hook keeps `ExternalPlayer` on the main thread.
 
 ### Where poses come from
 
-The session's poses are CPU arrays: after each frame the session downloads `q`/`qd` and runs
-forward kinematics on the CPU (`FPGSCPUSolver.worldPoses`), and `RenderScene` copies them into the
-pose scene (`setPoses(packedPositions:packedRotations:)`). `FPGSMetalSolver` keeps its body
-transforms in an internal, interleaved buffer and has no public pose publication, so a zero-copy
-path is not possible for demos and scene folders today (see the requests below).
+In the window, the session writes poses straight into the ring's shared buffers: the resident
+solver's own pose buffers (fresh after every run), `FPGSBodyPosePublisher` for the Metal solver
+(one small command after the frame), or forward kinematics on the CPU backend
+(`DemoSolver.publishPoses(into:)`). There is no state download for the poses and no CPU forward
+kinematics on Metal. The host still copies `q`/`qd` (about 0.01 ms) once per frame, because
+row-capacity regrowth restarts from the state before the failing frame; controllers and the mouse
+spring read the same host state. Headless capture and tests draw poses from forward kinematics of
+the host state, as before.
 
-The Python hook is zero-copy: the C ABI now publishes body poses into shared `float4` buffers on
-the GPU (`STEEL_BUFFER_BODY_POSITION` / `BODY_ROTATION`), and the viewer binds them
+The renderer's pose scene snapshots the bound buffers into a frame-owned ring when it encodes a
+frame (metal-sim-renderer), so frames pipeline: the draw call does not wait for the GPU, and the
+simulation may rewrite a slot as soon as the frame that showed it has been encoded.
+
+The Python hook is zero-copy: the C ABI publishes body poses into shared `float4` buffers on the
+GPU (`STEEL_BUFFER_BODY_POSITION` / `BODY_ROTATION`), and the viewer binds them
 (`bindPoseBuffers`) and only marks them changed after each step.
+
+### Rendering budget
+
+Fast rendering (the default) stays under 3 ms per frame, CPU encoding plus GPU, at the window's
+default size (2560x1600 backing pixels) on an M5. Measured per pass with Metal System Trace on
+`robotdrop`: Main PBR pass 1.7 ms, edge antialiasing 0.6 ms, shadow map 0.2 ms, pose instances
+0.02 ms, CPU encoding 0.1 to 0.3 ms. GTAO (about 5.6 ms: its depth, back faces, AO, spatial and
+visibility passes) and contact shadows (0.75 ms plus the 0.13 ms surface prepass either needs) are
+off by default and can be switched on in the settings panel. The view asks for at least 120
+frames per second and lets the display's vsync set the pace: asking for exactly a 60 Hz panel's 60
+made every draw wait about 8 ms on the main thread for its drawable.
+
+### Diagnostics
+
+- `STEEL_VIEWER_PROFILE=<seconds>`: the window measures itself for that long after a two-second
+  warm-up, closes, and prints per drawn frame the display interval (mean and percentiles), the
+  achieved real-time factor, solver stepping, pose transfer, the renderer's draw call, drawable
+  acquisition and the frame's GPU time.
+- `STEEL_VIEWER_RENDER=ao=1,contact=1,aa=0,scale=0.5,ground=0` overrides the render quality at
+  start; `STEEL_VIEWER_FPS` the frame rate.
+- Metal System Trace of the live window:
+  `xcrun xctrace record --template 'Metal System Trace' --launch -- steel-viewer demo robotdrop --quit-after 8`.
+  It shows every command buffer and encoder with its GPU interval; GPU performance counters are
+  not available on this machine (the template reports the counter profile as unsupported).
+- `--capture-gputrace frame.gputrace` writes one steady-state frame (renderer and simulation
+  command buffers on the device) for Xcode's GPU debugger: open the file in Xcode, choose
+  Performance for per-pass and per-shader cost. The renderer's command buffer is labelled
+  "GPU Sim render frame" and wraps its passes in a "Frame N: WxH" debug group; every pass is
+  labelled.
 
 ## Mouse spring
 
@@ -187,17 +274,23 @@ every backend; drag policies); headless renders of `pyramid`, `robotdrop` and th
 folder are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
 worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
-camera gestures and the external player. The window itself is not unit tested. Python:
+camera gestures and the external player; the concurrent player (a single step is exactly one frame,
+a paused scene does not drift, reset, playing follows the wall clock, settings apply between frames
+and bad ones are refused, solver-published poses match forward kinematics on every backend); a
+visible collision shape of a body with visuals is drawn. The window itself is not unit tested. Python:
 `tests/test_viewer.py` renders a live `Sim` headless and checks callback stops and errors.
 
 ## Requests to other components
 
 For the solver (`SteelMetal`):
 
-1. A public, persistent body-pose publication for `FPGSMetalSolver`: write each body's world
-   pose into caller-provided `float4` position and rotation buffers at the end of `run` (the
-   resident solver's `FPGSDeviceMotionPublication` already does exactly this; it is internal).
-   The viewer would then bind them and stop copying poses through the CPU.
+1. A frame-shaped run for `FPGSMetalSolver`, as the resident solver has: one non-blocking submit
+   per frame that also encodes the body-pose publication into caller buffers
+   (`FPGSBodyPosePublisher` today needs a command and a wait of its own after `run`), with
+   completion reported by a handler instead of a wait. The viewer's runner is built for that shape
+   (one call per frame, poses published to GPU buffers, a completion), and would then not wait on
+   the GPU twice per frame for the non-resident solver. Labels on the solver's command buffers
+   would make GPU traces readable (they show as "Command Buffer N").
 2. `FPGSResidentSolver.readDeviceState` re-reports the diagnostics of the last failed run, because
    it validates `bRunDiagnostics` without clearing them first; after a failure plus `upload`, an
    observation-only command throws the old error. The C layer works around it (reset-state poses
@@ -212,4 +305,5 @@ For the solver (`SteelMetal`):
 
 For the renderer (`MetalSimRenderer`): world-fixed meshes (`Mesh.body == nil`), so the viewer
 would not need an anchor body; and a public `rendererWillDrawFrame`-style hook that does not
-require adopting `GPUSimRendererSource` would be a convenience, not a need.
+require adopting `GPUSimRendererSource` would be a convenience, not a need. Frame pipelining (a
+pose snapshot ring instead of finishing every frame inside the draw call) is done.
