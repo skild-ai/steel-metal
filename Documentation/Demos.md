@@ -46,30 +46,45 @@ public builders, kept for tests; `springRatio` uses finite springs, which FPGS d
 
 ## The catalogue
 
-`DemoCatalog.entries` lists the demos this repository can step (35 of the 36), each with a
-name, a one-line summary, tags and `makeScene(scale:params:)`. `DemoCatalog.unavailable`
-names the one it cannot step:
-
-- `treadmill`: its paddle wheels are prescribed rotating surfaces (`PhysicsScene.spinners`).
-  FPGS accepts these only with an external contact stream refreshed every step
-  (`FPGSInputError.kinematicContactsRequireExternalStream`), and steel-metal has no contact
-  producer yet. The builder is ported (tests use the scene), but it cannot run.
+`DemoCatalog.entries` lists all 36 ported demos, each with a name, a one-line summary, tags and
+`makeScene(scale:params:)`. `DemoCatalog.unavailable` is empty: `treadmill`, whose paddle wheels
+are prescribed rotating surfaces (`PhysicsScene.spinners`), runs once contacts come from
+SteelCollision's producer, refreshed every substep (FPGS rejects it on built-in contacts with
+`FPGSInputError.kinematicContactsRequireExternalStream`).
 
 ### Contacts
 
-In `avbd-metal` every demo took its contacts from the AVBD collision pipeline. That pipeline
-is not here, so the demos run on FPGS's built-in narrow phase: analytic boxes, spheres and
-capsules, one shape per dynamic body at the body origin, static shapes at their own pose, and
-a ground plane. `DemoContactSupport.classify(_:)` reports which scenes this reproduces exactly:
+`DemoRunConfiguration.contacts` (`steel-demo run --contacts automatic|built-in|producer`) picks
+the contact source. FPGS's built-in narrow phase covers analytic boxes, spheres and capsules, one
+shape per dynamic body at the body origin, static shapes at their own pose, and a ground plane.
+`DemoContactSupport.classify(_:)` reports which scenes this reproduces exactly; with the default
+`automatic`, every other scene runs on SteelCollision's producers (`RigidContactCPUProducer` for
+the CPU backend, `RigidContactGPUProducer` for Metal, see `Documentation/Collision.md`), as every
+demo did with avbd-metal's AVBD pipeline:
 
-| Contacts | Demos |
-| --- | --- |
-| built-in (exact for the authored geometry) | all others |
-| approximated | `chainmail` (96 torus rings have no built-in contacts, so the rings pass through each other), `car` (torus hubs and tires have no contacts), `cargo` (each tote is a compound of 9 offset boxes; only the first, centred, collides) |
-| external only | `treadmill` (not runnable) |
+| Built-in coverage | Demos | With the producer |
+| --- | --- | --- |
+| exact | all others | built-in contacts (unchanged) |
+| approximated | `chainmail` (torus rings), `car` (torus hubs and tires), `cargo` (each tote is a compound of 9 offset boxes) | producer |
+| external only | `treadmill` (moving surfaces) | producer |
 
-The approximated demos run without solver errors, but their contact behaviour is not the
-authored one. `steel-demo list` marks them, and `steel-demo run` prints the reason.
+The producer path publishes poses, detects and solves once per substep, reading the state back
+on the host each substep (the resident loop without round trips is `FPGSResidentSolver`, which
+does not accept prescribed rotating surfaces). With `--contacts built-in` the three approximated
+demos run as before. What changed, 120 frames of 4 substeps, release build, 2026-11-13:
+
+| Demo | Built-in contacts | Producer contacts |
+| --- | --- | --- |
+| `chainmail` | rings pass through each other and fall to z = -12 at the 20 m/s speed cap | rings collide and stay up: lowest body at z = 2.4, peak speed 1.3 (CPU) to 7 m/s (Metal) |
+| `car` | wheels have no contacts; the car rests on its chassis, peak speed about 2 m/s | the tires touch the track: lowest body 0.03 (CPU) to 0.28 m (Metal) lower, peak speed 4 (CPU) to 7 m/s (Metal) |
+| `cargo` | only each tote's centred base collides; all totes end at the same height (top body z = 0.35) | totes stack on each other (top body z = 1.69) |
+| `treadmill` | not runnable | runs on CPU and both Metal modes with finite state and no solver error (peak speed 8 to 11 m/s) |
+
+Cost per solver step on the producer: `chainmail` 2.0 ms (CPU), 17.2 ms (Metal serial), 2.7 ms
+(Metal colored); `car` 0.1 / 1.9 / 3.3 ms; `cargo` 0.2 / 1.7 / 1.1 ms; `treadmill` 0.3 / 3.0 /
+4.7 ms. The Metal numbers include a host round trip per substep; the GPU was shared with other
+work. The timing table below predates the producer and shows the built-in path for the
+approximated demos.
 
 ## steel-demo
 
