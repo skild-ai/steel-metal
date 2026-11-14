@@ -59,4 +59,5 @@ void steel_load_options_init(steel_load_options *options) {
     memset(options, 0, sizeof *options);
     options->struct_size = (uint32_t)sizeof *options;
     options->scale = 1.0f;
+    options->lenient = 0;
 }

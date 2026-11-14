@@ -1,0 +1,107 @@
+import Metal
+import SteelCore
+
+/// A collision scene bound to a solver's body layout: everything a producer needs to serve a
+/// solver whose bodies are numbered differently from the collision scene (FPGS's tree order) and
+/// batched into several worlds.
+///
+/// It is built from a one-world template. Several worlds replicate the template in place (no
+/// spacing); the export identities give every copy the template's collider index as its solver
+/// shape and its own world, so the producers' world filter keeps the copies apart. Static
+/// colliders that nothing in the template refers to are shared by every world (one ground for all). The solver's
+/// `contactBodyOfShape` maps template collider indices to its replica-local bodies.
+///
+/// Both the demos (`SteelDemos.DemoContacts`) and compiled scene folders (`SteelScene`) use it, so
+/// there is one way to wire a producer to the solver.
+public struct RigidContactBinding {
+    /// The collision scene of every world.
+    public let scene: PhysicsScene
+    /// Collision-scene body of every solver body, all worlds, world-major.
+    public let bodyTargets: [Int]
+    /// Solver identity of every collider; nil for one world, where collider index and solver
+    /// shape agree.
+    public let identities: [RigidContactShapeIdentity]?
+    public let worldOrigins: [F3]
+    /// Group rule and shape-pair filters for the replicated scene.
+    public let filter: RigidCollisionFilter
+    /// Number of solver worlds.
+    public let worldCount: Int
+
+    /// - Parameters:
+    ///   - template: one world's collision scene.
+    ///   - bodyOfSolverBody: template body of every solver body of one world.
+    ///   - worlds: solver worlds; the template is replicated that many times.
+    ///   - filter: the template's filter; Newton groups and shape-pair filters are replicated with
+    ///     the colliders.
+    public init(template: PhysicsScene, bodyOfSolverBody local: [Int], worlds: Int,
+                filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
+        guard worlds >= 1 else { throw CollisionConfigurationError.invalidLayout("a binding needs at least one world") }
+        guard local.allSatisfy({ template.bodies.indices.contains($0) }) else {
+            throw CollisionConfigurationError.invalidLayout("a solver body maps to no body of the collision template")
+        }
+        if case .newton(let groups) = filter.groupRule, groups.count != template.colliders.count {
+            throw CollisionConfigurationError.invalidLayout(
+                "Newton groups need one entry per collider (\(groups.count) for \(template.colliders.count))")
+        }
+        worldCount = worlds
+        guard worlds > 1 else {
+            scene = template
+            bodyTargets = local
+            identities = nil
+            worldOrigins = [.zero]
+            self.filter = filter
+            return
+        }
+        var (replicated, replicas) = template.replicated(count: worlds, spacing: .zero)
+        // Static geometry that no joint, spring or exclusion refers to is the same in every world:
+        // the first replica's copy is shared (world -1) and the others are disabled, so the broad
+        // phase tests one ground against every world instead of one ground per world.
+        var related = Set<Int>()
+        for joint in template.joints { related.insert(joint.bodyA); related.insert(joint.bodyB) }
+        for spring in template.springs { related.insert(spring.bodyA); related.insert(spring.bodyB) }
+        for pair in template.collisionExclusions { related.insert(pair.bodyA); related.insert(pair.bodyB) }
+        let shared = template.colliders.map { collider in
+            !template.bodies[collider.body].isDynamic && !related.contains(collider.body)
+        }
+        for replica in replicas.dropFirst() {
+            for c in template.colliders.indices where shared[c] {
+                replicated.colliders[replica.collider(c)].collisionEnabled = false
+            }
+        }
+        scene = replicated
+        bodyTargets = replicas.flatMap { replica in local.map { replica.body($0) } }
+        identities = replicas.flatMap { replica in
+            template.colliders.indices.map {
+                RigidContactShapeIdentity(shape: Int32($0), world: shared[$0] ? -1 : Int32(replica.index))
+            }
+        }
+        worldOrigins = Array(repeating: .zero, count: worlds)
+        var replicatedFilter = filter
+        if case .newton(let groups) = filter.groupRule {
+            replicatedFilter.groupRule = .newton(groups: replicas.flatMap { _ in groups })
+        }
+        replicatedFilter.excludedShapePairs = replicas.flatMap { replica in
+            filter.excludedShapePairs.map { $0 &+ Int32(replica.colliderBase) }
+        }
+        self.filter = replicatedFilter
+    }
+
+    /// The CPU producer (the oracle), configured with the export identities.
+    public func makeCPUProducer() throws -> RigidContactCPUProducer {
+        let producer = try RigidContactCPUProducer(scene: scene, filter: filter)
+        if let identities {
+            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
+        }
+        return producer
+    }
+
+    /// The Metal producer, configured with the export identities.
+    public func makeGPUProducer(maxPairsPerBody: Int, device: MTLDevice? = nil) throws -> RigidContactGPUProducer {
+        let producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
+                                                   filter: filter)
+        if let identities {
+            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
+        }
+        return producer
+    }
+}

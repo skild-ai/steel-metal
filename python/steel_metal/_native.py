@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
@@ -68,6 +68,7 @@ class LoadOptions(ctypes.Structure):
         ("struct_size", ctypes.c_uint32),
         ("fixed_base", ctypes.c_int32),
         ("scale", ctypes.c_float),
+        ("lenient", ctypes.c_int32),
     ]
 
 
@@ -235,6 +236,8 @@ def _load() -> ctypes.CDLL:
         "steel_sim_get_link_info": ([vp, ctypes.c_uint32, P(LinkInfo)], st),
         "steel_load_options_init": ([P(LoadOptions)], None),
         "steel_model_load": ([ctypes.c_char_p, P(LoadOptions), P(vp)], st),
+        "steel_model_get_import_report": ([vp, P(ctypes.c_char_p)], st),
+        "steel_last_error_element": ([], ctypes.c_char_p),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
@@ -253,7 +256,8 @@ library_path = Path(lib._name)
 def check(status: int) -> None:
     """Raise the Python exception for a nonzero steel_status."""
     if status != 0:
-        raise_for_status(status, lib.steel_last_error_message().decode("utf-8", "replace"))
+        raise_for_status(status, lib.steel_last_error_message().decode("utf-8", "replace"),
+                         lib.steel_last_error_element().decode("utf-8", "replace"))
 
 
 def shader_directory() -> str:

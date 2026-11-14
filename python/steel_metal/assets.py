@@ -15,10 +15,14 @@ controller addresses joints by name (``sim.joint("elbow")``). Two routes:
 
       sm.register_importer(".usd", load_usd)
 
-* **The native importer** of libSteelC (``steel_model_load``: URDF and MJCF
-  through the SteelAssets importers and SceneCompiler). This build does not
-  include it: ``load`` raises ``NotAvailableError`` for a suffix with no Python
-  importer.
+* **The native importers** of libSteelC (``steel_model_load``): URDF
+  (``.urdf``), MJCF (``.xml``, ``.mjcf``) and USD text (``.usda``) through the
+  SteelAssets importers and SceneCompiler, the path the Swift viewer uses too
+  (Documentation/Assets.md). ``model.import_report`` lists every element the
+  importer did not carry or approximated; files the importers cannot read raise
+  ``AssetError`` and, unless ``lenient=True``, features the solver cannot
+  represent raise ``UnsupportedFeatureError``, both with ``.element`` naming the
+  element. Other suffixes raise ``NotAvailableError``.
 """
 
 from __future__ import annotations
@@ -26,10 +30,10 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
-from typing import Callable, Union
+from typing import Callable, NamedTuple, Union
 
 from . import _native as native
-from .model import Model
+from .model import Box, Capsule, Link, Model, Sphere
 
 Importer = Callable[..., Model]
 _IMPORTERS: dict[str, Importer] = {}
@@ -43,6 +47,17 @@ def register_importer(suffix: str, importer: Importer) -> None:
     _IMPORTERS[suffix.lower()] = importer
 
 
+class ImportReportEntry(NamedTuple):
+    """One line of an import report: ``kind`` is "ignored" (read but not
+    carried), "converted" (changed by the import) or "approximated" (lenient
+    compilation)."""
+
+    kind: str
+    element: str
+    attribute: str
+    reason: str
+
+
 class NativeModel:
     """A model held by libSteelC (from ``steel_model_load``). A ``Sim`` accepts it
     like a ``Model``; its names and layout come from the library."""
@@ -50,6 +65,37 @@ class NativeModel:
     def __init__(self, handle: ctypes.c_void_p, source: str = ""):
         self._handle = handle
         self.source = source
+        self._refresh()
+        report = ctypes.c_char_p()
+        native.check(native.lib.steel_model_get_import_report(handle, ctypes.byref(report)))
+        lines = (report.value or b"").decode("utf-8", "replace").splitlines()
+        self.import_report = [ImportReportEntry(*(line.split("\t") + ["", "", "", ""])[:4]) for line in lines if line]
+
+    def add_articulation(self, links) -> "NativeModel":
+        """Add a tree of ``Link``s (for example a free box next to a loaded arm).
+        Parents index links of this list; the first link's parent is -1. On a
+        loaded model the links join its description and compile with it."""
+        handle = self._handle
+        native.check(native.lib.steel_model_begin_articulation(handle))
+        first = self.link_count
+        helper = Model()
+        for link in links:
+            index = ctypes.c_int32()
+            native.check(native.lib.steel_model_add_link(handle, ctypes.byref(link._desc()), ctypes.byref(index)))
+            own = isinstance(link.shape, (Sphere, Box, Capsule))
+            for k, collider in enumerate(link.all_colliders()):
+                if own and k == 0:
+                    continue
+                desc, keep = helper._shape_desc(link, collider)
+                out = ctypes.c_int32()
+                native.check(native.lib.steel_model_add_shape(handle, first + index.value, ctypes.byref(desc),
+                                                              ctypes.byref(out)))
+                del keep
+        self._refresh()
+        return self
+
+    def _refresh(self) -> None:
+        handle = self._handle
         self.link_count = int(native.lib.steel_model_link_count(handle))
         self.shape_count = int(native.lib.steel_model_shape_count(handle))
         infos = []
@@ -77,10 +123,15 @@ class NativeModel:
         pass  # owned by this object
 
 
-def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: float = 1.0) -> Union[Model, NativeModel]:
-    """Load a robot description. A Python importer registered for the file's
-    suffix wins; otherwise libSteelC's native importer (URDF, MJCF) is asked,
-    which raises ``NotAvailableError`` in builds without it."""
+def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: float = 1.0,
+         lenient: bool = False) -> Union[Model, NativeModel]:
+    """Load a robot or scene description. A Python importer registered for the
+    file's suffix wins; otherwise libSteelC's native importers (URDF, MJCF, USDA).
+
+    ``fixed_base`` welds a URDF root link (else it floats) or an MJCF model's
+    first body (else as authored); ``scale`` multiplies every length;
+    ``lenient`` approximates unsupported features instead of raising
+    ``UnsupportedFeatureError`` (each approximation is in ``import_report``)."""
     path = Path(path)
     importer = _IMPORTERS.get(path.suffix.lower())
     if importer is not None:
@@ -89,6 +140,7 @@ def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: floa
     native.lib.steel_load_options_init(ctypes.byref(options))
     options.fixed_base = int(bool(fixed_base))
     options.scale = float(scale)
+    options.lenient = int(bool(lenient))
     handle = ctypes.c_void_p()
     native.check(native.lib.steel_model_load(os.fsencode(path), ctypes.byref(options), ctypes.byref(handle)))
     return NativeModel(handle, str(path))

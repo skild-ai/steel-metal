@@ -1,5 +1,12 @@
 # From a scene folder to the solver model
 
+> **Superseded in part.** This is the import-time analysis of how Newton's scene format maps onto
+> FPGS. The compiler now works on the native `SceneDescription` (Documentation/Assets.md); scene
+> folders reach it through the Newton adapter (`SteelNewtonScene`, Documentation/Conformance.md,
+> "The compiler"). Rows below marked "solver gap" for convex hulls, meshes, cylinders, several or
+> offset shapes per body and non-z = 0 planes are now handled by SteelCollision's producer; the
+> remaining gaps and their scene counts are the coverage table in Assets.md.
+
 This maps every concept of the scene format (Documentation/SceneFormat.md, read by `SteelSceneIO`)
 onto the solver in this repository, as it stands at import: `FPGSModel`, `FPGSArticulation`,
 `FPGSJoint`, `FPGSBody`, `FPGSLoopClosure`, `FPGSOptions`, `FPGSState` (Sources/PhysicsFPGS) and the

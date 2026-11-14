@@ -1,5 +1,7 @@
 import Foundation
+import SteelNewtonScene
 import simd
+import SteelNewtonScene
 import SteelCore
 import SteelMetal
 import SteelScene
@@ -12,18 +14,19 @@ final class SceneCompilerTests: XCTestCase {
     typealias JSON = [String: Any]
 
     /// A golden scene with `edit` applied to its scene.json.
-    func scene(_ name: String, _ edit: (inout JSON) -> Void = { _ in }) throws -> (SteelScene, SceneExtensions) {
+    func scene(_ name: String, _ edit: (inout JSON) -> Void = { _ in }) throws -> SteelScene {
         let folder = goldenRoot.appendingPathComponent(name)
         var json = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("scene.json"))) as! JSON
         edit(&json)
         let data = try JSONSerialization.data(withJSONObject: json)
         let bin = try Data(contentsOf: folder.appendingPathComponent("scene.bin"))
-        return (try SteelScene.load(json: data, bin: bin, folder: folder), try SceneExtensions.decode(data))
+        return try SteelScene.load(json: data, bin: bin, folder: folder)
     }
 
+    /// Compiles for the built-in narrow phase: these tests pin its mapping and rejections
+    /// (the producer path is covered by SceneProducerContactTests).
     func compile(_ name: String, lenient: Bool = false, _ edit: (inout JSON) -> Void = { _ in }) throws -> CompiledScene {
-        let (s, e) = try scene(name, edit)
-        return try SceneCompiler.compile(s, extensions: e, options: SceneCompileOptions(lenient: lenient))
+        try SceneCompiler.compile(try scene(name, edit), options: SceneCompileOptions(lenient: lenient, contacts: .builtIn))
     }
 
     func assertRejects(_ name: String, _ feature: SceneFeature, file: StaticString = #filePath, line: UInt = #line,
@@ -107,8 +110,8 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(o.contactMargin, 0.02, accuracy: 1e-9)  // two shape gaps of 0.01
         XCTAssertEqual(c.model.authoredAngularDamping, 0)
         XCTAssertEqual(c.dt, 1.0 / 240, accuracy: 1e-15)
-        XCTAssertEqual(c.settings.newtonSolveMode, "serial")
-        XCTAssertEqual(c.settings.articulatedContactResponse, "immediate")
+        XCTAssertEqual(c.solveMode, .serial)
+        XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
     func testMappedSolverOptions() throws {
@@ -272,7 +275,7 @@ final class SceneCompilerTests: XCTestCase {
         let states = kin.worldBodyStates(c.initialState)
         let rp = simd_float3x3(states[0].pose.rotation)
         let world = rp * simd_float3x3(diagonal: m.bodyInertia[0]) * rp.transpose
-        let s = try scene("box_drop").0
+        let s = try scene("box_drop")
         let q = s.bodies.q[0].rotation
         let rb = simd_float3x3(Quat(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w)))
         let authored = rb * simd_float3x3((0..<3).map { j in SIMD3<Float>((0..<3).map { i in Float(tensor[j][i]) }) }) * rb.transpose
@@ -335,6 +338,13 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(lenient.issues.map(\.feature), [.jointType])
     }
 
+    /// Newton allows several world-rooted trees in one articulation (linkages); the compiler derives
+    /// the trees from the joints, so they compile as separate trees.
+    func testSeveralWorldRootedTreesInOneArticulation() throws {
+        let c = try compile("chain") { json in Self.setArray(&json, "joints", "parent", 2, -1) }
+        XCTAssertEqual(c.model.articulationCount, 2)
+    }
+
     func testFreeJointRules() throws {
         try assertRejects("floating_base", .freeJoint) { json in
             Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0])
@@ -375,7 +385,10 @@ final class SceneCompilerTests: XCTestCase {
         try assertRejects("chain", .mimic) { json in
             Self.edit(&json, "joints") { $0["mimic_joint"] = [-1, 0, -1, -1]; $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]] }
         }
-        try assertRejects("chain", .articulationTopology) { json in Self.setArray(&json, "joints", "parent", 2, -1) }
+        try assertRejects("chain", .articulationTopology) { json in
+            // Body 3 becomes the child of two tree joints.
+            Self.setArray(&json, "joints", "child", 2, 3)
+        }
         try assertRejects("chain", .loopJoint) { json in
             // A revolute joint outside every articulation: a loop closure FPGS cannot hold.
             Self.setArray(&json, "joints", "articulation", 3, -1)

@@ -19,21 +19,31 @@ folder named `viewer` would collide with this package's name).
 ```bash
 steel-viewer list                       # the demo catalogue
 steel-viewer demo <name> [options]      # a demo from SteelDemos, with its default controller
-steel-viewer scene <folder> [options]   # a scene folder (scene.json + scene.bin)
+steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
+steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
+steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
+steel-viewer scene <folder> [options]   # a Newton scene folder (scene.json + scene.bin), optional interop
 ```
+
+File commands come from a loader registry (`ContentLoaders`): `urdf`, `mjcf` and `usd` are built
+into `SteelViewer`; `scene` lives in the `SteelViewerNewton` target, which the executable registers
+at start-up, so `SteelViewer` itself does not depend on the Newton interop
+(Documentation/Assets.md, "Newton scene folders").
 
 | Option | Meaning |
 | --- | --- |
 | `--backend <b>`, `--mode <m>` | `cpu` or `metal-<mode>` for every `FPGSGPUSolveMode` (generated from the enum, like `steel-demo`); default `metal-serial` |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
-| `--worlds <n>` | Demos: batched copies in one model, drawn on a grid (presentation offsets only) |
+| `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `FPGSSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
+| `--fixed`, `--floating` | Files: weld the root to the world or put it on a free joint (URDF: fixed by default; MJCF: as authored) |
 | `--scale`, `--dt`, `--substeps`, `--iterations`, `--velocity-iterations`, `--param key=value` | Demos: as in `steel-demo` |
 | `--headless --frames <n> --output <path> [--size WxH]` | No window: simulate `n` frames, write the last one to `path.png`, or every frame (`frame_0000.png` is the initial state) to a directory |
 
-Scene folders keep their own timing, solver settings and world count (`SceneCompiler` does not
-replicate a scene, so `--worlds` is a demo option). They are compiled leniently: what FPGS cannot
-represent exactly is approximated and printed as a note (Documentation/SceneToModel.md).
+Loaded files keep their own timing and solver settings. They are compiled leniently: what the
+solver cannot represent exactly is approximated and printed as a note, after the importer's report
+of what it ignored or converted (Documentation/Assets.md). Scenes whose geometry needs it take
+their contacts from SteelCollision's producer, fresh every substep.
 
 Window: left drag on a body pulls it with the mouse spring (below), left drag elsewhere orbits,
 right or shift drag pans, scroll or pinch zooms. Space plays and
@@ -49,9 +59,11 @@ Viewer/
   SteelViewerRender   drawing, no solver: VisualScene, RenderScene (-> GPUSimPoseScene), Player,
                       ExternalPlayer, ViewerStage (GPUSimRendererSource), OrbitCamera, the window
                       (AppKit + SwiftUI), HeadlessCapture
-  SteelViewer         SimulationSession, SimulationContent (demos, scene folders), the mapping of
-                      PhysicsScene and scene folders to VisualScene, SessionPlayer, ViewerArguments;
-                      re-exports SteelViewerRender
+  SteelViewer         SimulationSession, SimulationContent (demos, scene descriptions, imported
+                      assets), ContentLoaders, the mapping of PhysicsScene and SceneDescription to
+                      VisualScene, SessionPlayer, ViewerArguments; re-exports SteelViewerRender
+  SteelViewerNewton   `steel-viewer scene`: Newton scene folders through SteelNewtonScene
+  Examples/ArmPushBox `arm-push-box`: a URDF arm scripted by joint name pushing a box
   steel-viewer        the command line (thin)
   SteelViewerC        libSteelViewerC.dylib, the C ABI of the Python hook (steel_viewer.h)
 ```
@@ -65,11 +77,12 @@ Viewer/
 - **`VisualScene`** says what to draw, in solver body order and body frames, without the renderer.
   From a `PhysicsScene`: every rendered collider (static ones in the world), rigid meshes, a body's
   own shape when it has neither; the demos' ground slab becomes the renderer's ground plane;
-  convex-hull colliders are drawn as their analytic shape. From a scene folder: the `visuals`
-  (meshes, visual hulls, colors), and for bodies without visuals their visible collision shapes
-  (sphere and capsule analytically, the rest as flat-shaded hulls) in the shape colors; bodies with
-  neither as their inertia box; a z = 0 plane as the ground; `info.camera` as the view. Visuals
-  are moved into the solver's principal-axis body frames, so the renderer gets solver poses as is.
+  convex-hull colliders are drawn as their analytic shape. From a `SceneDescription` (imported
+  files and scene folders alike): its visuals (meshes, shapes, colors), and for bodies without
+  visuals their visible collision shapes in their colors; bodies with neither as their inertia box;
+  a z = 0 plane as the ground, other planes as 2.4 m tiles; the description's camera as the view.
+  Visuals are moved into the solver's principal-axis body frames, so the renderer gets solver poses
+  as is.
 - **`RenderScene`** builds the `GPUSimPoseScene`: primitives and meshes per body, world-fixed meshes
   on one identity "anchor" body (the renderer attaches meshes to bodies only), batched worlds on a
   centred grid through `worldOffsets`, and a camera that frames every world.
@@ -166,11 +179,13 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 
 ## Tests
 
-`swift test --package-path Viewer` (headless; needs a Metal device): sessions step, reset, run
+`swift test --package-path Viewer` (headless; needs a Metal device; the scene-folder tests are in
+`SteelViewerNewtonTests`): sessions step, reset, run
 controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
 shapes, anchors and grid; picking and the mouse spring (holds against gravity and lets go on
 every backend; drag policies); headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
-folder are not blank and change between frame 0 and a later frame; a red probe sphere's pixels are
+folder are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
+worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
 camera gestures and the external player. The window itself is not unit tested. Python:
 `tests/test_viewer.py` renders a live `Sim` headless and checks callback stops and errors.

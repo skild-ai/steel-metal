@@ -2,9 +2,11 @@
 
 
 class SteelError(RuntimeError):
-    """Base class for every error reported by the simulator."""
+    """Base class for every error reported by the simulator. ``element`` names the
+    model element the error is about, or is "" when there is none."""
 
     status = -1
+    element = ""
 
 
 class InvalidArgumentError(SteelError, ValueError):
@@ -52,9 +54,29 @@ class NotAvailableError(SteelError):
     status = 8
 
 
+class AssetError(SteelError, ValueError):
+    """An asset file (URDF, MJCF, USDA, or a mesh it references) is unreadable,
+    malformed or inconsistent. ``element`` names the file element, for example
+    ``robot/joint[@name='elbow']`` or ``arm.urdf:12``."""
+
+    status = 9
+
+
+class UnsupportedFeatureError(UnsupportedModelError):
+    """The model uses a feature the solver cannot represent (strict loading).
+    ``element`` is the description path, for example ``joints[3] (elbow).mimic``;
+    ``load(..., lenient=True)`` approximates instead and lists it in
+    ``import_report``."""
+
+    status = 10
+
+
 _BY_STATUS = {cls.status: cls for cls in (InvalidArgumentError, UnsupportedModelError, CapacityError,
-                                          NonFiniteStateError, MetalError, SimFailedError, NotAvailableError)}
+                                          NonFiniteStateError, MetalError, SimFailedError, NotAvailableError,
+                                          AssetError, UnsupportedFeatureError)}
 
 
-def raise_for_status(status: int, message: str) -> None:
-    raise _BY_STATUS.get(status, SteelError)(message or f"steel status {status}")
+def raise_for_status(status: int, message: str, element: str = "") -> None:
+    error = _BY_STATUS.get(status, SteelError)(message or f"steel status {status}")
+    error.element = element
+    raise error

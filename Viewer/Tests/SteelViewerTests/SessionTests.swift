@@ -59,21 +59,6 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(try SimulationContent.demo(named: "armsweep", configuration: config).controller)
     }
 
-    func testSceneFolderPlaysItsBakedTargetsPerSubstep() throws {
-        let content = try SimulationContent.sceneFolder(at: Fixtures.sceneIO("synthetic_driven"))
-        let playback = try XCTUnwrap(content.controller as? BakedTargetPlayback)
-        XCTAssertEqual(content.controlSubsteps, 1)
-        XCTAssertTrue(content.notes.contains { $0.contains("control") }, "the unsupported fader is reported")
-        let session = try SimulationSession(content: content, backend: .cpu)
-        try session.step()
-        // The last control step of frame 0 started one substep before the frame's end.
-        let dt = Double(content.solverDt)
-        let expected = playback.targets.sample(atFrame: (Double(content.frameDt) - dt / 2) * 60 - 0.5)
-        for (column, dof) in playback.dofs.enumerated() {
-            XCTAssertEqual(session.state.targetPos[dof], expected[column], accuracy: 1e-5)
-        }
-        XCTAssertNil(try SimulationContent.sceneFolder(at: Fixtures.sceneIO("synthetic_driven"), playsTargets: false).controller)
-    }
 
     func testLoadErrorsAreReported() {
         XCTAssertThrowsError(try SimulationContent.demo(named: "nonsense", configuration: Fixtures.configuration())) {
@@ -84,11 +69,6 @@ final class SessionTests: XCTestCase {
         builtIn.contacts = .builtIn
         XCTAssertThrowsError(try SimulationContent.demo(named: "treadmill", configuration: builtIn))
         XCTAssertNotNil(try SimulationContent.demo(named: "treadmill", configuration: Fixtures.configuration()).contacts)
-        XCTAssertThrowsError(try SimulationContent.sceneFolder(at: Fixtures.sceneIO("ragdoll"))) { error in
-            guard case .load(let message) = error as? ViewerError else { return XCTFail("\(error)") }
-            XCTAssertTrue(message.contains("D6"), message)
-        }
-        XCTAssertThrowsError(try SimulationContent.sceneFolder(at: Fixtures.repository.appendingPathComponent("missing")))
     }
 
     func testControllerThatCannotDriveTheModelIsRejected() throws {

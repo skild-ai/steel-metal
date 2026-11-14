@@ -32,7 +32,9 @@ Not taken: the AVBD solver, the renderer, demos, the RL and MLX code, policy bun
 metal-sim-renderer   (own repo)   Metal renderer, no solver dependency; fed by a pose scene
 steel-metal          (this repo)
   SteelCore, SteelMetal            solver: CPU oracle and Metal, serial and colored
-  SteelSceneIO, SteelScene         read exported scene folders, compile them to a solver model
+  SteelScene                       the native scene description and its compiler (model + contact producer)
+  SteelAssets                      URDF, MJCF and USDA importers to a scene description
+  SteelSceneIO, SteelNewtonScene   optional Newton interop: scene folders to a scene description
   SteelDemos, steel-demo           demo scenes and a headless runner
   SteelC, python/steel_metal       C ABI and the Python package (numpy and MLX, zero-copy)
   Viewer/            (nested package, depends on metal-sim-renderer)

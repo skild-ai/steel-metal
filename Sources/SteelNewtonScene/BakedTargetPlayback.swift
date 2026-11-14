@@ -1,4 +1,5 @@
 import SteelScene
+import SteelControl
 import SteelSceneIO
 
 /// Plays back a scene folder's baked drive targets (`SceneTargets`), as sim.js does.

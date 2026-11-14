@@ -36,8 +36,8 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     case speedCap
     /// Per-body depenetration caps that differ between bodies.
     case depenetrationCap
-    /// Collision geometry the built-in narrow phase has no primitive for (cylinder, cone, mesh,
-    /// convex mesh, ellipsoid, height field).
+    /// Collision geometry with no representation: on the built-in narrow phase anything but sphere,
+    /// box and capsule; on the contact producer shapes without a hull (ellipsoid, height field).
     case shapeType
     /// More than one collision shape on a dynamic body.
     case multipleShapes
@@ -58,6 +58,10 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     case worlds
     /// A Steel solver option without an FPGS counterpart (or with a non-default value).
     case solverOption
+    /// A convex hull with more vertices than SteelCollision's producers accept
+    /// (`ConvexAssetLimits.maximumVerticesPerHull`, 256); lenient: reduced from inside to that many
+    /// support points, with the deviation reported.
+    case hullSize
     /// A malformed scene (inconsistent arrays); the reader validates most of this already.
     case malformed
 }

@@ -52,6 +52,12 @@
  * (asset import, STEEL_ERROR_NOT_AVAILABLE in this build); STEEL_ERROR_NOT_AVAILABLE;
  * STEEL_WORLD_LAST_CONTACTS; contact pair overflow is a per-world failure
  * (STEEL_ERROR_CAPACITY under the strict policy).
+ *
+ * Version 4 (from 3): steel_model_load imports URDF (.urdf), MJCF (.xml, .mjcf)
+ * and USD text (.usda) through SteelAssets into SteelScene's description,
+ * compiled by SceneCompiler when a sim is created; steel_load_options gained
+ * `lenient`; STEEL_ERROR_ASSET and STEEL_ERROR_UNSUPPORTED_FEATURE;
+ * steel_last_error_element; steel_model_get_import_report.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -63,7 +69,7 @@
 extern "C" {
 #endif
 
-#define STEEL_ABI_VERSION 3u
+#define STEEL_ABI_VERSION 4u
 
 typedef int32_t steel_status;
 enum {
@@ -75,7 +81,9 @@ enum {
     STEEL_ERROR_METAL = 5,            /* device, allocation, shader or command failure */
     STEEL_ERROR_SIM_FAILED = 6,       /* failed worlds must be restored before stepping */
     STEEL_ERROR_INTERNAL = 7,
-    STEEL_ERROR_NOT_AVAILABLE = 8     /* a component this build does not include (e.g. an asset importer) */
+    STEEL_ERROR_NOT_AVAILABLE = 8,    /* a component this build does not include (e.g. an importer for a file type) */
+    STEEL_ERROR_ASSET = 9,            /* an asset file is unreadable, malformed or inconsistent */
+    STEEL_ERROR_UNSUPPORTED_FEATURE = 10 /* the model uses a feature the solver cannot represent */
 };
 
 /* Library version, e.g. "0.2.0". Static storage. */
@@ -84,6 +92,10 @@ const char *steel_version_string(void);
 uint32_t steel_abi_version(void);
 /* Message for the last failing call on this thread, or "" if none. */
 const char *steel_last_error_message(void);
+/* The model element the last error names (STEEL_ERROR_ASSET: a file element
+   such as "robot/joint[@name='elbow']" or "file.urdf:12"; STEEL_ERROR_UNSUPPORTED_FEATURE:
+   a description path such as "joints[3] (elbow).mimic"), or "" if none. */
+const char *steel_last_error_element(void);
 /* Directory holding the Metal shader sources this library compiles, searched
    in order: $STEEL_METAL_RESOURCES (must be valid if set),
    steel-metal_SteelMetal.bundle next to this library, the main bundle, the
@@ -206,15 +218,29 @@ uint32_t steel_model_shape_count(const steel_model *model);
 /* Asset import options. */
 typedef struct steel_load_options {
     uint32_t struct_size;
-    int32_t fixed_base;  /* nonzero: attach the root link to the world with a fixed joint */
-    float scale;         /* uniform length scale applied to the asset, > 0 */
+    int32_t fixed_base;  /* URDF: nonzero welds the root link to the world (else a free joint);
+                            MJCF: nonzero welds the first body (else as authored); USD: no effect */
+    float scale;         /* uniform length scale applied to the asset, > 0 (masses kept) */
+    int32_t lenient;     /* nonzero: approximate what the solver cannot represent exactly
+                            (listed in the import report) instead of failing */
 } steel_load_options;
-/* Defaults: floating base, scale 1. */
+/* Defaults: floating base, scale 1, strict. */
 void steel_load_options_init(steel_load_options *options);
-/* Load a robot description (URDF .urdf, MJCF .xml) into a new model with link,
-   joint and actuator names. This build has no asset importer: the call
-   returns STEEL_ERROR_NOT_AVAILABLE naming what is missing. */
+/* Load a robot or scene description into a new model, by extension: URDF
+   (.urdf), MJCF (.xml, .mjcf), USD text (.usda; the UsdPhysics subset, see
+   Documentation/Assets.md). Link, joint and actuator names are kept; links are
+   numbered in the solver's body order. The model is complete: adding links,
+   shapes or filters to it fails. Errors: STEEL_ERROR_ASSET (unreadable or
+   malformed file, missing mesh, unknown joint type; steel_last_error_element
+   names the element), STEEL_ERROR_UNSUPPORTED_FEATURE (strict mode: a feature
+   the solver cannot represent; the element is the description path),
+   STEEL_ERROR_NOT_AVAILABLE (no importer for the extension). */
 steel_status steel_model_load(const char *path, const steel_load_options *options, steel_model **out);
+/* What the import did not carry or approximated, one entry per line:
+   kind TAB element TAB attribute TAB reason, kind being "ignored",
+   "converted" or "approximated" (lenient compilation). "" for models not
+   loaded from a file. *out lives as long as the model. */
+steel_status steel_model_get_import_report(const steel_model *model, const char **out);
 
 /* ------------------------------------------------------------------ sim --- */
 

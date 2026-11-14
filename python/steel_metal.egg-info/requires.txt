@@ -1,0 +1,8 @@
+numpy>=1.24
+
+[mlx]
+mlx>=0.32
+
+[test]
+pytest>=8
+mlx>=0.32

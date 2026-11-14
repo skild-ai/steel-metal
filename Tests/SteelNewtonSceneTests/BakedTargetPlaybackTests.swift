@@ -1,5 +1,7 @@
 import Foundation
+import SteelNewtonScene
 import SteelScene
+import SteelNewtonScene
 @testable import SteelSceneIO
 import XCTest
 import SteelControl

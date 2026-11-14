@@ -1,0 +1,59 @@
+<!-- A small two-legged walker with mesh feet, hand-written for the importer tests. -->
+<mujoco model="biped">
+  <compiler angle="radian" meshdir="." autolimits="true"/>
+  <option timestep="0.004"/>
+  <default>
+    <joint damping="0.5" armature="0.01"/>
+    <geom friction="0.9 0.005 0.0001" rgba="0.6 0.6 0.7 1"/>
+    <default class="leg">
+      <geom type="capsule" size="0.03"/>
+      <joint type="hinge" axis="0 1 0" range="-1.2 1.2"/>
+    </default>
+    <position kp="80" kv="4"/>
+  </default>
+  <asset>
+    <mesh name="foot" file="foot.obj"/>
+    <mesh name="foot_stl" file="foot.stl"/>
+    <material name="red" rgba="0.8 0.2 0.2 1"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1" rgba="0.9 0.9 0.9 1"/>
+    <light pos="0 0 3"/>
+    <body name="torso" pos="0 0 0.62">
+      <freejoint name="root"/>
+      <geom type="box" size="0.1 0.08 0.05" material="red"/>
+      <body name="left_thigh" pos="0 0.06 -0.05" childclass="leg">
+        <joint name="left_hip"/>
+        <joint name="left_hip_roll" axis="1 0 0" range="-0.3 0.3"/>
+        <geom fromto="0 0 0 0 0 -0.25"/>
+        <body name="left_shin" pos="0 0 -0.25">
+          <joint name="left_knee" range="-2 0"/>
+          <geom fromto="0 0 0 0 0 -0.25"/>
+          <body name="left_foot" pos="0 0 -0.27">
+            <geom type="mesh" mesh="foot"/>
+          </body>
+        </body>
+      </body>
+      <body name="right_thigh" pos="0 -0.06 -0.05" childclass="leg">
+        <joint name="right_hip"/>
+        <geom fromto="0 0 0 0 0 -0.25"/>
+        <body name="right_shin" pos="0 0 -0.25">
+          <joint name="right_knee" range="-2 0"/>
+          <geom fromto="0 0 0 0 0 -0.25"/>
+          <body name="right_foot" pos="0 0 -0.27">
+            <geom type="mesh" mesh="foot_stl"/>
+            <site name="toe" pos="0.08 0 0"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="left_hip" joint="left_hip"/>
+    <position name="left_knee" joint="left_knee"/>
+    <position name="right_hip" joint="right_hip"/>
+    <position name="right_knee" joint="right_knee"/>
+    <motor name="left_roll" joint="left_hip_roll" gear="10" ctrlrange="-1 1"/>
+  </actuator>
+  <contact><exclude body1="left_thigh" body2="right_thigh"/></contact>
+</mujoco>

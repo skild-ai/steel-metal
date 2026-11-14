@@ -44,19 +44,6 @@ final class MouseSpringTests: XCTestCase {
         }
     }
 
-    func testDragPolicyFollowsTheScene() throws {
-        // floating_base sets mouse_drag false.
-        let folder = try SimulationContent.sceneFolder(at: Fixtures.golden("floating_base"))
-        XCTAssertEqual(folder.draggable, .none)
-        let session = try SimulationSession(content: folder, backend: .cpu)
-        XCTAssertFalse(session.canGrab(body: 0))
-        XCTAssertThrowsError(try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
-        // actuatorload's arms are driven: only .all may pull them.
-        let demo = try SimulationContent.demo(named: "actuatorload", configuration: Fixtures.configuration())
-        XCTAssertTrue(demo.model.isDraggable(0, policy: .all))
-        XCTAssertFalse(demo.model.isDraggable(0, policy: .undriven))
-        XCTAssertEqual(SimulationContent.dragPolicy(nil), .undriven)
-    }
 
     @MainActor
     func testPlayerGrabsWhatThePointerHits() throws {

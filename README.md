@@ -10,6 +10,9 @@ Status: just imported. See [PLAN.md](PLAN.md) for what is here, where it came fr
 ```bash
 swift run -c release --package-path Viewer steel-viewer demo robotdrop
 swift run -c release --package-path Viewer steel-viewer list
+swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf --worlds 4
+swift run -c release --package-path Viewer steel-viewer mjcf Tests/SteelAssetsTests/Fixtures/hopper.xml
+swift run -c release --package-path Viewer arm-push-box     # a URDF arm scripted by joint name
 swift run -c release --package-path Viewer steel-viewer scene Conformance/golden/floating_base
 swift run -c release --package-path Viewer steel-viewer demo armsweep --worlds 16 --backend metal-serial
 swift run -c release --package-path Viewer steel-viewer demo pyramid --headless --frames 90 --output pyramid.png
@@ -21,6 +24,10 @@ the renderer has a remote URL). Demos meant to be actuated run their default con
 ([Documentation/Control.md](Documentation/Control.md)); `swift run -c release steel-demo run <name>`
 runs the same demos headless without the renderer ([Documentation/Demos.md](Documentation/Demos.md)).
 From Python, `steel_metal.viewer` shows a live `Sim` while your loop steps it.
+
+Robots and scenes come in as a `SceneDescription` (SteelScene): written in Swift, or imported from
+URDF, MJCF or USDA (SteelAssets), or converted from a Newton scene folder (the optional
+SteelSceneIO + SteelNewtonScene interop). See [Documentation/Assets.md](Documentation/Assets.md).
 
 ## Build and test
 

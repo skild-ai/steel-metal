@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!-- A three-joint arm with a paddle, hand-written for the arm-push-box example. -->
+<robot name="paddle_arm">
+  <link name="base">
+    <inertial><origin xyz="0 0 0.05"/><mass value="3"/>
+      <inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.01"/></inertial>
+    <collision><origin xyz="0 0 0.05"/><geometry><cylinder radius="0.08" length="0.1"/></geometry></collision>
+    <visual><origin xyz="0 0 0.05"/><geometry><cylinder radius="0.08" length="0.1"/></geometry>
+      <material name="dark"><color rgba="0.25 0.25 0.3 1"/></material></visual>
+  </link>
+  <link name="turret">
+    <inertial><origin xyz="0 0 0.05"/><mass value="1"/>
+      <inertia ixx="0.002" ixy="0" ixz="0" iyy="0.002" iyz="0" izz="0.002"/></inertial>
+    <visual><origin xyz="0 0 0.05"/><geometry><box size="0.1 0.1 0.1"/></geometry>
+      <material name="grey"><color rgba="0.6 0.6 0.65 1"/></material></visual>
+  </link>
+  <link name="upper_arm">
+    <inertial><origin xyz="0 0 0.2"/><mass value="0.8"/>
+      <inertia ixx="0.011" ixy="0" ixz="0" iyy="0.011" iyz="0" izz="0.0004"/></inertial>
+    <collision><origin xyz="0 0 0.2"/><geometry><capsule radius="0.03" length="0.4"/></geometry></collision>
+    <visual><origin xyz="0 0 0.2"/><geometry><capsule radius="0.03" length="0.4"/></geometry>
+      <material name="orange"><color rgba="0.95 0.5 0.1 1"/></material></visual>
+  </link>
+  <link name="forearm">
+    <inertial><origin xyz="0 0 0.2"/><mass value="0.5"/>
+      <inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.0003"/></inertial>
+    <collision><origin xyz="0 0 0.15"/><geometry><capsule radius="0.025" length="0.3"/></geometry></collision>
+    <collision><origin xyz="0 0 0.33"/><geometry><box size="0.04 0.22 0.1"/></geometry></collision>
+    <visual><origin xyz="0 0 0.15"/><geometry><capsule radius="0.025" length="0.3"/></geometry>
+      <material name="orange"/></visual>
+    <visual><origin xyz="0 0 0.33"/><geometry><box size="0.04 0.22 0.1"/></geometry>
+      <material name="blue"><color rgba="0.2 0.4 0.9 1"/></material></visual>
+  </link>
+  <joint name="yaw" type="revolute">
+    <parent link="base"/><child link="turret"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="60" velocity="3"/>
+  </joint>
+  <joint name="shoulder" type="revolute">
+    <parent link="turret"/><child link="upper_arm"/><origin xyz="0 0 0.1"/><axis xyz="0 1 0"/>
+    <limit lower="-1.6" upper="1.6" effort="80" velocity="3"/>
+  </joint>
+  <joint name="elbow" type="revolute">
+    <parent link="upper_arm"/><child link="forearm"/><origin xyz="0 0 0.4"/><axis xyz="0 1 0"/>
+    <limit lower="-2.6" upper="2.6" effort="60" velocity="3"/>
+  </joint>
+</robot>

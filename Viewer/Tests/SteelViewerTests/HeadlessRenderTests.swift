@@ -46,9 +46,6 @@ final class HeadlessRenderTests: XCTestCase {
         try assertChanges(try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration()), frames: 30)
     }
 
-    func testSceneFolderRenders() throws {
-        try assertChanges(try SimulationContent.sceneFolder(at: Fixtures.golden("floating_base")), frames: 20)
-    }
 
     func testCaptureWritesFiles() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("steel-viewer-\(UUID().uuidString)")

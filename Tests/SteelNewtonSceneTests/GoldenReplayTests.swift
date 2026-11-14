@@ -1,5 +1,7 @@
 import Foundation
+import SteelNewtonScene
 import SteelCore
+import SteelNewtonScene
 import SteelMetal
 import SteelScene
 import SteelSceneIO

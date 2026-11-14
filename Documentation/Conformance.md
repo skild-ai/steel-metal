@@ -247,15 +247,20 @@ resident external-contact domain (`FPGSDeviceContactPreparation.encodeReset`, us
 
 ## The compiler
 
-`SceneCompiler.compile(scene, extensions:, options:)` returns a `CompiledScene`: the `FPGSModel`,
-the `FPGSOptions`, the initial `FPGSState`, `dt`, a row capacity, and the maps between the scene's
-Newton layout and FPGS's (`newtonJointQ`, `newtonJointQd`, `newtonBodyStates`, `write(newtonJointQ:)`).
-It compiles directly into `FPGSModel` (SceneToModel.md route 1).
+Scene folders compile in two stages since the native scene description
+(Documentation/Assets.md): `NewtonSceneConversion` (`Sources/SteelNewtonScene`) maps the folder
+onto a `SceneDescription` (Newton type codes, sentinels, solver options, the conformance
+exporter's `worlds`, `joints.qd`, `shapes[].box`, `bodies.linear_damping`, now decoded by
+`SteelSceneIO`), and `SceneCompiler.compile(_ description:)` compiles that. The extension
+`SceneCompiler.compile(_ scene: SteelScene, options:)` runs both and keeps the folder's indices and
+Newton's coordinate layout, so the replays read `newtonJointQ`, `newtonJointQd`,
+`newtonBodyStates` and `write(newtonJointQ:jointQd:into:)` unchanged. The golden replays, their
+tests and this folder are part of the separable Newton interop set listed in Assets.md.
 
 | Scene | FPGS | Notes |
 | --- | --- | --- |
 | joint types | PRISMATIC 0 -> 0, REVOLUTE 1 -> 1, BALL 2 -> 4, FIXED 3 -> 2, FREE 4 -> 3 (root only); D6 with one dof -> revolute/prismatic, with none -> fixed | |
-| articulations | one `FPGSArticulation` per Newton articulation, joints in file order, child == joint index | |
+| articulations | trees derived from the joints (articulation -1 marks a loop closure); several world-rooted trees in one Newton articulation compile as separate trees | |
 | loop joints (articulation -1) | BALL -> ball closure, FIXED -> weld closure (`restRotation = X_p.q X_c.q^-1`) | |
 | `joints.q`, `joints.qd` | `initialQ`, `initialQd` per world | without `joints.qd`: free-root twists |
 | inertia | principal moments; a tensor with off-diagonal terms rotates the body frame onto its principal axes and re-expresses `X_p`, `X_c`, `com` and shape frames; `CompiledScene.principalRotation` maps body poses back | diagonal tensors keep the frame exactly |
@@ -263,49 +268,22 @@ It compiles directly into `FPGSModel` (SceneToModel.md route 1).
 | velocity limits | `enable_joint_velocity_limits` gates; `<= 0` or `>= 1e6` (`JOINT_VELOCITY_LIMIT_UNSET`) unlimited | 1-dof joints |
 | drives | `ke`, `kd`, `target_q` (coordinate layout), `target_qd`; augmented: effort `<= 0` or `>= 1e5` -> unbounded implicit drive; `drive_mode="rows"`: finite effort -> bounded drive row | Steel ignores `target_mode` |
 | passive spring / damping | `passiveStiffness` (rest 0 only), `passiveDamping` | |
-| shapes | sphere, capsule, box (half extents from `shapes[].box` or the centered hull) on the body origin; static boxes/spheres/capsules; the identity plane -> analytic ground | group-0 shapes ignored |
+| shapes | built-in contacts when exact (sphere, capsule, box at the body origin, static shapes, the identity plane as the analytic ground); otherwise SteelCollision's producer: every shape a collider (hulls for cylinders, meshes and convex meshes, planes as static boxes), Newton groups, worlds and filters passed through (Assets.md, "Compiling") | group-0 shapes ignored |
 | contact gap | `contactMargin = 2 * gap` (Newton sums the two shapes' gaps) | |
-| collision filters | Newton's group, world and `filters` rules evaluated per shape pair -> body-pair / body-static exclusions | |
 | worlds | `worlds.count` replicas of world 0's topology; every per-joint, per-dof and per-body value written per world; identical world-specific static shapes shared | |
 | damping | free-root `angular_damping` -> `FPGSOptions.angularDamping`; `authoredAngularDamping = 0` | |
 | solver options | `iterations`, `velocity_iterations`, `baumgarte` (0.2), `contact_regularization` (0), `cfm`, `relaxation`, `restitution_velocity_threshold`, `contact_speculative_scale` (1), `velocity_limit_activation_fraction` (0), `update_mass_matrix_interval`, sleeping (0.05 m/s, 0.15 rad/s, `ceil(0.5 s / dt)` steps), depenetration cap unbounded (1e6 m/s) | each FPGS default that differs from Steel's is written explicitly |
 
 ### Rejected scene features
 
-Strict mode (default) throws `SceneCompileError.unsupported` naming a `SceneFeature` and the scene
-location. Lenient mode (`SceneCompileOptions(lenient: true)`) applies the approximation in brackets
-and lists each decision in `CompiledScene.issues`; features without an approximation throw in both
-modes (marked "always").
-
-| `SceneFeature` | Rejected |
-| --- | --- |
-| `jointType` | D6 with more than one dof (always), CABLE (always), DISTANCE (lenient: FREE, as sim.js) |
-| `freeJoint` | FREE below an articulation root, free root with non-identity `X_p` (always) |
-| `articulationTopology` | several world-rooted joints in one articulation, a parent in another articulation, a body that is the child of two joints or of none (always) |
-| `loopJoint` | loop joints other than BALL/FIXED (always); drives, limits or anisotropic armature/damping on loop joints |
-| `multiDofDrive`, `multiDofLimit` | drives or finite limits on BALL/FREE dofs |
-| `mimic` | mimic joints and enabled mimic constraints |
-| `jointFriction` | `enable_joint_friction` |
-| `passiveSpring`, `passiveDamping` | spring with a nonzero `spring_ref`, anisotropic ball material, spring or damping on FREE/FIXED joints |
-| `driveEffortLimit` | augmented drive with a finite effort below 1e5 (Steel clamps only the explicit part); non-positive effort with `drive_mode="rows"` |
-| `kinematicBody` | kinematic bodies |
-| `linearDamping` | nonzero linear damping on a free root (FPGS's linear drag acts on every body) |
-| `angularDamping` | free roots with different angular damping (lenient: the largest) |
-| `speedCap` | finite `max_linear_velocity` / `max_angular_velocity` |
-| `depenetrationCap` | per-body depenetration caps that differ (a uniform cap maps) |
-| `shapeType` | cylinder, cone, mesh, convex mesh, ellipsoid, height field (lenient: shape dropped) |
-| `multipleShapes` | a second collision shape on a body (lenient: dropped) |
-| `shapeOffset` | a body shape off the body origin or rotated against the (principal) body frame, beyond a box axis permutation or a capsule axis flip (lenient: dropped) |
-| `plane` | a plane not at z = 0 with +Z normal (lenient: a 200 x 200 x 2 m static box under it), a plane on a dynamic body, several ground planes with different materials |
-| `contactGap` | different `gap` values (lenient: twice the largest) |
-| `contactMaterial` | `condim >= 4`, a positive `torsion_radius` |
-| `collisionFilter` | a body excluded from the ground plane (FPGS's analytic ground collides with every body) |
-| `worlds` | global dynamic bodies or joints in a multi-world scene, worlds with different topology or filters, world-specific static geometry not shared by every world (always) |
-| `solverOption` | any Steel option without an FPGS counterpart at a non-default value (`friction_mode`, `contact_warmstart`, `nesterov_momentum`, `contact_compliance`, `friction_combine`/`restitution_combine` other than "average", `articulated_contact_response="propagation"`, `joint_limit_activation_gap`, ...), and unknown options. Non-physical options (capacities, determinism, scheduling of host work) are accepted with any value |
-| `malformed` | arrays inconsistent with the joint types (always) |
-
-The conformance exporter adds keys the scene reader does not decode (`worlds`, `joints.qd`,
-`shapes[].box`, `bodies.linear_damping`); `SceneExtensions` reads them from the same `scene.json`.
+The table of `SceneFeature`s, with what lenient mode does for each, is in Documentation/Assets.md
+("Rejected features"). On top of the compiler's, the adapter reports Newton-only features:
+non-default Steel options without an FPGS counterpart and unknown options (`solverOption`),
+`condim >= 4` and `torsion_radius` (`contactMaterial`), an augmented drive with a finite effort
+below 1e5 (`driveEffortLimit`), `enable_joint_friction` (`jointFriction`), a global (world -1)
+body or joint in a multi-world scene (`worlds`). `SceneCompilerTests` pins the built-in mapping
+(it compiles with `contacts: .builtIn`); the producer path is covered by
+`SteelSceneTests/SceneDescriptionCompileTests` and the 42-scene coverage.
 
 ## Not verified
 

@@ -1,0 +1,13 @@
+<!-- A simple pendulum: a 1 kg point-like bob on a 1 m massless rod, hand-written. -->
+<mujoco model="pendulum">
+  <compiler angle="degree"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <worldbody>
+    <body name="pole" pos="0 0 2">
+      <joint name="hinge" type="hinge" axis="0 1 0" damping="0" range="-170 170"/>
+      <inertial pos="0 0 -1" mass="1" diaginertia="1e-4 1e-4 1e-4"/>
+      <geom type="sphere" size="0.05" pos="0 0 -1" contype="0" conaffinity="0" rgba="0.8 0.2 0.2 1"/>
+    </body>
+  </worldbody>
+  <sensor><jointpos joint="hinge"/></sensor>
+</mujoco>

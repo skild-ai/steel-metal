@@ -23,74 +23,41 @@ public enum DemoContactSource: String, Hashable, Sendable, CaseIterable {
     }
 }
 
-/// The collision scene of a compiled demo and the FPGS-body to collision-body
-/// mapping, from which `DemoSolver` builds the producer of its backend.
-/// Several worlds replicate the scene in place; the producers' world filter
-/// keeps the copies apart.
+/// The collision scene of a compiled demo or scene folder bound to the solver's body layout
+/// (`RigidContactBinding`), from which `DemoSolver` builds the producer of its backend.
+/// Several worlds replicate the scene in place; the producers' world filter keeps the copies apart.
 public struct DemoContacts {
-    let scene: PhysicsScene
-    /// Collision-scene body of every FPGS body, all worlds, world-major.
-    let bodyTargets: [Int]
-    let identities: [RigidContactShapeIdentity]?
-    let worldOrigins: [F3]
+    public let binding: RigidContactBinding
 
     /// Pair capacity per collider of the Metal producer, as avbd-metal's demo
     /// app configured it for dense FPGS scenes.
     static let producerPairsPerBody = 48
 
+    /// Contacts for a solver whose model was compiled from another source, for example a scene
+    /// folder (`SteelScene.CompiledScene.contacts`).
+    public init(binding: RigidContactBinding) {
+        self.binding = binding
+    }
+
     /// - Parameters:
     ///   - scene: the authored single-world scene the model was compiled from.
     public init(scene authored: PhysicsScene, compiled: FPGSCompiledScene) throws {
-        let local = compiled.bodyMap.sceneBodyOfFPGSBody
         let worlds = compiled.model.worldCount
-        guard worlds > 1 else {
-            scene = authored
-            bodyTargets = local
-            identities = nil
-            worldOrigins = [.zero]
-            return
-        }
-        guard compiled.model.kinematicRotations.isEmpty else {
+        if worlds > 1, !compiled.model.kinematicRotations.isEmpty {
             throw DemoRunError.invalidConfiguration(
                 "prescribed rotating surfaces run with the contact producer in one world only")
         }
-        var (replicated, replicas) = authored.replicated(count: worlds, spacing: .zero)
-        // Static geometry that no joint, spring or exclusion refers to is the
-        // same in every world: the first replica's copy is shared (world -1)
-        // and the others are disabled, so the broad phase tests one ground
-        // against every world instead of one ground per world.
-        var related = Set<Int>()
-        for joint in authored.joints { related.insert(joint.bodyA); related.insert(joint.bodyB) }
-        for spring in authored.springs { related.insert(spring.bodyA); related.insert(spring.bodyB) }
-        for pair in authored.collisionExclusions { related.insert(pair.bodyA); related.insert(pair.bodyB) }
-        let shared = authored.colliders.map { collider in
-            !authored.bodies[collider.body].isDynamic && !related.contains(collider.body)
-        }
-        for replica in replicas.dropFirst() {
-            for c in authored.colliders.indices where shared[c] {
-                replicated.colliders[replica.collider(c)].collisionEnabled = false
-            }
-        }
-        scene = replicated
-        bodyTargets = replicas.flatMap { replica in local.map { replica.body($0) } }
-        identities = replicas.flatMap { replica in
-            authored.colliders.indices.map {
-                RigidContactShapeIdentity(shape: Int32($0), world: shared[$0] ? -1 : Int32(replica.index))
-            }
-        }
-        worldOrigins = Array(repeating: .zero, count: worlds)
+        binding = try RigidContactBinding(template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfFPGSBody,
+                                          worlds: worlds)
     }
-}
 
-extension DemoContacts {
-    /// SteelCollision's Metal producer for this scene, configured for the
-    /// solver's worlds.
+    /// Collision-scene body of every FPGS body, all worlds, world-major.
+    var bodyTargets: [Int] { binding.bodyTargets }
+    var worldOrigins: [F3] { binding.worldOrigins }
+
+    /// SteelCollision's Metal producer for this scene, configured for the solver's worlds.
     func makeGPUProducer() throws -> RigidContactGPUProducer {
-        let producer = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: DemoContacts.producerPairsPerBody)
-        if let identities {
-            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
-        }
-        return producer
+        try binding.makeGPUProducer(maxPairsPerBody: DemoContacts.producerPairsPerBody)
     }
 }
 
@@ -111,11 +78,7 @@ final class DemoContactFeed {
         contactCapacity = capacity.maxContactPairsPerWorld * collisionContactsPerPair * model.worldCount
         switch backend {
         case .cpu:
-            let producer = try RigidContactCPUProducer(scene: contacts.scene)
-            if let identities = contacts.identities {
-                try producer.configureRigidContactExport(shapes: identities, worldOrigins: contacts.worldOrigins)
-            }
-            cpu = producer
+            cpu = try contacts.binding.makeCPUProducer()
             gpu = nil
         case .metal:
             cpu = nil
@@ -124,7 +87,7 @@ final class DemoContactFeed {
     }
 
     private func poses(_ state: FPGSState) -> BodyPoseStream {
-        kinematics.bodyPoseStream(state, sceneBodyOfFPGSBody: contacts.bodyTargets)
+        kinematics.bodyPoseStream(state, sceneBodyOfFPGSBody: contacts.binding.bodyTargets)
     }
 
     /// Contacts at `state` for the CPU oracle.
