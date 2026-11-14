@@ -254,3 +254,24 @@ extension FPGSResidentTests {
         try sim.run(steps: 1, dt: 1.0 / 240.0)
     }
 }
+
+extension FPGSResidentTests {
+    func testBodyPosePublisherMatchesTheResidentPoses() throws {
+        let model = Self.contactModel(worlds: 2)
+        let state = Self.initialState(model)
+        let resident = try FPGSResidentSolver(model: model, initialState: state)
+        let solver = try FPGSMetalSolver(model: model)
+        try solver.uploadChecked(state)
+        let bytes = model.bodyCount * 16
+        let positions = solver.device.makeBuffer(length: bytes, options: .storageModeShared)!
+        let rotations = solver.device.makeBuffer(length: bytes, options: .storageModeShared)!
+        try FPGSBodyPosePublisher(solver: solver, positions: positions, rotations: rotations).publish()
+        let s = resident.state
+        XCTAssertEqual(memcmp(positions.contents(), s.bodyPositions.contents(), bytes), 0)
+        XCTAssertEqual(memcmp(rotations.contents(), s.bodyRotations.contents(), bytes), 0)
+        // A free root's pose is its coordinates.
+        let p = positions.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(p[0], state.q[0])
+        XCTAssertEqual(p[2], state.q[2])
+    }
+}
