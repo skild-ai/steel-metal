@@ -102,20 +102,27 @@ public func steelSimGetBuffer(_ sim: OpaquePointer?, _ id: steel_buffer_id,
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
-        guard id >= 0 && id < steel_buffer_id(STEEL_BUFFER_COUNT) else { throw SteelCError.invalid("unknown buffer id \(id)") }
-        let buffer = simulation.buffers[Int(id)]
-        var view = steel_buffer()
-        view.data = buffer.contents()
-        view.byte_length = UInt64(simulation.elementCount(Int(id)) * 4)
-        view.mtl_buffer = Unmanaged.passUnretained(buffer as AnyObject).toOpaque()
-        view.byte_offset = 0
-        view.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
-        view.ndim = 2
-        let width = Int64(simulation.width(Int(id)))
-        view.shape = (Int64(simulation.worlds), width, 0, 0)
-        view.strides = (width, 1, 0, 0)
-        view.writable = SteelSimulation.inputIDs.contains(Int(id)) ? 1 : 0
-        out.pointee = view
+        let view = try simulation.view(Int(id))
+        let count = view.shape.reduce(1, *)
+        var buffer = steel_buffer()
+        buffer.data = view.buffer.contents().advanced(by: view.offset)
+        buffer.byte_length = UInt64(count * 4)
+        buffer.mtl_buffer = Unmanaged.passUnretained(view.buffer as AnyObject).toOpaque()
+        buffer.byte_offset = UInt64(view.offset)
+        buffer.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
+        buffer.ndim = Int32(view.shape.count)
+        var shape = [Int64](repeating: 0, count: Int(STEEL_MAX_DIMS))
+        var strides = shape
+        var stride: Int64 = 1
+        for axis in view.shape.indices.reversed() {
+            shape[axis] = Int64(view.shape[axis])
+            strides[axis] = stride
+            stride *= Int64(view.shape[axis])
+        }
+        buffer.shape = (shape[0], shape[1], shape[2], shape[3])
+        buffer.strides = (strides[0], strides[1], strides[2], strides[3])
+        buffer.writable = view.writable ? 1 : 0
+        out.pointee = buffer
     }
 }
 
@@ -141,14 +148,15 @@ public func steelSimStep(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_sta
 public func steelSimReset(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        if let mask {
-            guard count == UInt64(simulation.worlds) else {
-                throw SteelCError.invalid("reset mask has \(count) entries, expected \(simulation.worlds)")
-            }
-            simulation.reset { mask[$0] != 0 }
-        } else {
-            simulation.reset { _ in true }
-        }
+        try simulation.resident.reset(worldMask: try simulation.mask(mask, count))
+    }
+}
+
+@_cdecl("steel_sim_reset_history")
+public func steelSimResetHistory(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        try simulation.resident.resetHistory(worldMask: try simulation.mask(mask, count))
     }
 }
 
@@ -162,5 +170,93 @@ public func steelSimSetState(_ sim: OpaquePointer?, _ q: UnsafePointer<Float>?, 
         let qdValues = qd.map { Array(UnsafeBufferPointer(start: $0, count: Int(qdCount))) }
             ?? Array(repeating: 0, count: simulation.worlds * simulation.dofsPerWorld)
         try simulation.setState(q: qValues, qd: qdValues)
+    }
+}
+
+@_cdecl("steel_sim_write_state")
+public func steelSimWriteState(_ sim: OpaquePointer?, _ slot: steel_state_slot, _ worlds: UnsafePointer<UInt32>?,
+                               _ worldCount: UInt64, _ q: UnsafePointer<steel_source>?,
+                               _ qd: UnsafePointer<steel_source>?) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let q else { throw SteelCError.invalid("q is null") }
+        try simulation.writeState(slot, worlds: worlds, count: worldCount, q: q.pointee, qd: qd?.pointee)
+    }
+}
+
+@_cdecl("steel_sim_branch")
+public func steelSimBranch(_ sim: OpaquePointer?, _ source: UInt32, _ targets: UnsafePointer<UInt32>?,
+                           _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        try simulation.resident.branch(from: Int(source), to: try simulation.indices(targets, count))
+    }
+}
+
+@_cdecl("steel_sim_snapshot")
+public func steelSimSnapshot(_ sim: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?, _ count: UInt64,
+                             _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = nil
+        let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
+        out.pointee = box(SteelSnapshot(try simulation.resident.snapshot(worlds: selected)))
+    }
+}
+
+@_cdecl("steel_sim_restore")
+public func steelSimRestore(_ sim: OpaquePointer?, _ snapshot: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?,
+                            _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        let held = try unbox(snapshot, SteelSnapshot.self)
+        let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
+        try simulation.resident.restore(held.snapshot, worlds: selected)
+    }
+}
+
+@_cdecl("steel_snapshot_world_count")
+public func steelSnapshotWorldCount(_ snapshot: OpaquePointer?) -> UInt64 {
+    guard let held = try? unbox(snapshot, SteelSnapshot.self) else { return 0 }
+    return UInt64(held.snapshot.worlds.count)
+}
+
+@_cdecl("steel_snapshot_destroy")
+public func steelSnapshotDestroy(_ snapshot: OpaquePointer?) {
+    release(snapshot, SteelSnapshot.self)
+}
+
+@_cdecl("steel_sim_get_world_status")
+public func steelSimGetWorldStatus(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?,
+                                   _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        guard count == UInt64(simulation.worlds) else {
+            throw SteelCError.invalid("status has \(count) entries, expected \(simulation.worlds)")
+        }
+        for (index, value) in simulation.worldStatus().enumerated() { out[index] = value }
+    }
+}
+
+@_cdecl("steel_model_set_ground")
+public func steelModelSetGround(_ model: OpaquePointer?, _ enabled: Int32, _ friction: Float,
+                                _ restitution: Float) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard friction.isFinite, friction >= 0 else { throw SteelCError.invalid("ground friction must be finite and nonnegative") }
+        guard restitution.isFinite, restitution >= 0, restitution <= 1 else {
+            throw SteelCError.invalid("ground restitution must be in [0, 1]")
+        }
+        builder.ground = (enabled != 0, friction, restitution)
+    }
+}
+
+@_cdecl("steel_shader_directory")
+public func steelShaderDirectoryC(_ out: UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = try steelShaderDirectory()
     }
 }

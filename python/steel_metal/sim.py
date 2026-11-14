@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from typing import Any
+from typing import Any, Optional, Sequence, Union
 
 import numpy as np
 
@@ -11,13 +11,18 @@ from . import _dlpack, _native as native
 from .errors import InvalidArgumentError
 from .model import Model
 
+# A world selection: None (every world), a bool mask of length `worlds`, or a
+# sequence/array of world indices.
+Worlds = Union[None, Sequence[int], Sequence[bool], np.ndarray, Any]
+
 
 def _is_mlx(value: Any) -> bool:
     return type(value).__module__.startswith("mlx")
 
 
 class Buffer:
-    """A [worlds, n] float32 array owned by a Sim, in shared Metal memory.
+    """A float32 array owned by a Sim, in shared Metal memory: the solver's
+    own state or control memory, not a copy.
 
     The memory and its address never change while the Sim is open; the
     contents change in place. Exports without copying:
@@ -38,10 +43,11 @@ class Buffer:
         self.nbytes = int(desc.byte_length)
         self.address = int(desc.data)  # CPU address of element 0
         self.mtl_buffer = int(desc.mtl_buffer)  # id<MTLBuffer>
-        self.byte_offset = int(desc.byte_offset)
-        storage = (ctypes.c_float * max(int(np.prod(self.shape)), 1)).from_address(self.address)
+        self.byte_offset = int(desc.byte_offset)  # of element 0 in mtl_buffer
+        count = int(np.prod(self.shape))
+        storage = (ctypes.c_float * max(count, 1)).from_address(self.address)
         storage._steel_owner = sim  # numpy views keep the Sim (and its memory) alive
-        view = np.ctypeslib.as_array(storage)[: int(np.prod(self.shape))].reshape(self.shape)
+        view = np.ctypeslib.as_array(storage)[:count].reshape(self.shape)
         view.flags.writeable = self.writable
         self._numpy = view
         self._mlx = None
@@ -91,36 +97,73 @@ class Buffer:
                                       read_only=not self.writable)
 
 
+class Snapshot:
+    """The complete state of some worlds of one Sim at one step: joint
+    coordinates, velocities and all solver history, held in GPU memory.
+    Restore it with ``Sim.restore``."""
+
+    def __init__(self, sim: "Sim", handle: ctypes.c_void_p):
+        self._sim = sim  # a snapshot keeps its Sim alive
+        self._handle = handle
+        self.world_count = int(native.lib.steel_snapshot_world_count(handle))
+
+    def __repr__(self) -> str:
+        return f"<steel_metal.Snapshot of {self.world_count} worlds>"
+
+    def __del__(self):
+        handle = getattr(self, "_handle", None)
+        if handle:
+            native.lib.steel_snapshot_destroy(handle)
+            self._handle = None
+
+
 class Sim:
     """`worlds` independent replicas of a Model, stepped together on Metal.
 
-    State (outputs): ``joint_q`` [worlds, coords_per_world], ``joint_qd``
-    [worlds, dofs_per_world]. Controls (inputs, caller-owned):
+    State (outputs, the solver's own memory): ``joint_q`` [worlds,
+    coords_per_world], ``joint_qd`` [worlds, dofs_per_world], ``body_pose``
+    [worlds, links_per_world, 8]. Controls (inputs, caller-owned):
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
+
+    Solver configuration (Newton's names, Documentation/Modes.md):
+    ``solve_mode`` "serial" or "colored", ``contact_response`` "immediate" or
+    "propagation" (colored requires propagation), ``preset`` "default" or
+    "newton" (``FPGSOptions.newtonSteel``). ``on_failure`` is what a step does
+    when a world fails (row capacity or non-finite state): "raise" (the step
+    raises; stepping raises SimFailedError until the failed worlds are
+    restored), "isolate" (flag them in ``failed`` and keep going) or "reset"
+    (reset them at the end of the step).
     """
 
-    OUTPUTS = ("joint_q", "joint_qd")
+    OUTPUTS = ("joint_q", "joint_qd", "body_pose")
     INPUTS = native.INPUTS
 
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0, solve_mode: str = "serial",
+                 contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16):
-        if solve_mode not in native.SOLVE_MODE:
-            raise InvalidArgumentError(f"solve_mode must be one of {sorted(native.SOLVE_MODE)}")
+        for name, value, table in (("solve_mode", solve_mode, native.SOLVE_MODE),
+                                   ("contact_response", contact_response, native.CONTACT_RESPONSE),
+                                   ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
+            if value not in table:
+                raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
         if int(substeps) < 1:
             raise InvalidArgumentError("substeps must be at least 1")
+        if worlds < 1:
+            raise InvalidArgumentError("worlds must be at least 1")
         self._handle = None
         desc = native.SimDesc()
         native.lib.steel_sim_desc_init(ctypes.byref(desc))
         desc.worlds = int(worlds)
         desc.dt = float(dt)
         desc.solve_mode = native.SOLVE_MODE[solve_mode]
+        desc.contact_response = native.CONTACT_RESPONSE[contact_response]
+        desc.options_preset = native.PRESET[preset]
+        desc.failure_policy = native.FAILURE_POLICY[on_failure]
         desc.iterations = int(iterations)
         desc.velocity_iterations = int(velocity_iterations)
         desc.max_rows_per_world = int(max_rows_per_world)
         desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
-        if worlds < 1:
-            raise InvalidArgumentError("worlds must be at least 1")
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
@@ -129,6 +172,8 @@ class Sim:
             native.lib.steel_model_destroy(model_handle)
         self._handle = handle
         self.substeps = int(substeps)
+        self.solve_mode, self.contact_response, self.preset, self.on_failure = (
+            solve_mode, contact_response, preset, on_failure)
         info = self._info()
         self.worlds = int(info.worlds)
         self.coords_per_world = int(info.coords_per_world)
@@ -161,22 +206,43 @@ class Sim:
     # -- buffers ----------------------------------------------------------
     @property
     def joint_q(self) -> Buffer:
+        """Joint coordinates [worlds, coords_per_world] (output)."""
         return self._buffers["joint_q"]
 
     @property
     def joint_qd(self) -> Buffer:
+        """Joint velocities [worlds, dofs_per_world] (output)."""
         return self._buffers["joint_qd"]
 
     @property
+    def body_pose(self) -> Buffer:
+        """Link frames in world space [worlds, links_per_world, 8]: position
+        xyz, 0, rotation xyzw (output; the forward kinematics of joint_q)."""
+        return self._buffers["body_pose"]
+
+    @property
+    def body_positions(self) -> np.ndarray:
+        """Zero-copy numpy view [worlds, links_per_world, 3] of the link positions."""
+        return self.body_pose.numpy()[..., 0:3]
+
+    @property
+    def body_rotations(self) -> np.ndarray:
+        """Zero-copy numpy view [worlds, links_per_world, 4] of the link quaternions (x, y, z, w)."""
+        return self.body_pose.numpy()[..., 4:8]
+
+    @property
     def target_pos(self) -> Buffer:
+        """Drive position targets [worlds, dofs_per_world] (input)."""
         return self._buffers["target_pos"]
 
     @property
     def target_vel(self) -> Buffer:
+        """Drive velocity targets [worlds, dofs_per_world] (input)."""
         return self._buffers["target_vel"]
 
     @property
     def joint_torque(self) -> Buffer:
+        """Joint forces and torques [worlds, dofs_per_world] (input)."""
         return self._buffers["joint_torque"]
 
     def _info(self) -> native.SimInfo:
@@ -186,11 +252,65 @@ class Sim:
 
     @property
     def time(self) -> float:
+        """Simulated seconds since creation or the last full ``set_state``."""
         return float(self._info().time)
 
     @property
     def substep_count(self) -> int:
+        """Substeps since creation or the last full ``set_state``."""
         return int(self._info().substep_count)
+
+    # -- world selections -------------------------------------------------
+    def _mask(self, mask) -> Optional[np.ndarray]:
+        """A uint8 mask of length worlds, or None for all."""
+        if mask is None:
+            return None
+        flags = np.ascontiguousarray(np.asarray(mask).reshape(-1) != 0, dtype=np.uint8)
+        if flags.shape[0] != self.worlds:
+            raise InvalidArgumentError(f"reset mask has {flags.shape[0]} entries, expected {self.worlds}")
+        return flags
+
+    def _indices(self, worlds: Worlds) -> np.ndarray:
+        """World indices (uint32) from None, a bool mask or an index sequence."""
+        if worlds is None:
+            return np.arange(self.worlds, dtype=np.uint32)
+        if isinstance(worlds, (int, np.integer)):
+            worlds = [int(worlds)]
+        array = np.asarray(worlds).reshape(-1)
+        if array.dtype == np.bool_:
+            if array.shape[0] != self.worlds:
+                raise InvalidArgumentError(f"world mask has {array.shape[0]} entries, expected {self.worlds}")
+            return np.flatnonzero(array).astype(np.uint32)
+        if array.size and not np.issubdtype(array.dtype, np.integer):
+            raise InvalidArgumentError(f"worlds must be indices or a bool mask, not {array.dtype}")
+        if array.size and (array.min() < 0 or array.max() >= self.worlds):
+            raise InvalidArgumentError(f"world indices must be in [0, {self.worlds})")
+        return np.ascontiguousarray(array, dtype=np.uint32)
+
+    @staticmethod
+    def _uint32_pointer(array: np.ndarray):
+        return array.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+
+    def _source(self, value, rows: int, width: int, keep: list) -> native.Source:
+        """Rows [rows, width] from numpy-like values (host) or an MLX array (GPU)."""
+        source = native.Source()
+        if _is_mlx(value):
+            import mlx.core as mx
+
+            array = mx.contiguous(mx.broadcast_to(value.astype(mx.float32), (rows, width)))
+            mx.eval(array)
+            mtl, offset, _, _ = _dlpack.metal_span(array)
+            keep.append(array)
+            source.mtl_buffer, source.byte_offset, source.count = mtl, offset, rows * width
+            return source
+        try:
+            array = np.ascontiguousarray(np.broadcast_to(np.asarray(value, dtype=np.float32), (rows, width)))
+        except ValueError as error:
+            raise InvalidArgumentError(f"expected values broadcastable to ({rows}, {width}): {error}") from None
+        keep.append(array)
+        source.host = array.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        source.count = array.size
+        return source
 
     # -- stepping ---------------------------------------------------------
     def set_inputs(self, **inputs) -> list:
@@ -234,11 +354,12 @@ class Sim:
                     raise InvalidArgumentError(f"{name}: {error}") from None
         return keep
 
-    def step(self, substeps: int | None = None, **inputs) -> None:
+    def step(self, substeps: Optional[int] = None, **inputs) -> None:
         """Advance every world by `substeps` (default: the Sim's) solver
         substeps of dt with controls held constant, in one GPU submission.
         Keyword inputs are applied first (see ``set_inputs``). Blocks until
-        the GPU is done; then joint_q/joint_qd hold the new state."""
+        the GPU is done; then joint_q, joint_qd and body_pose hold the new
+        state. A world failure is handled as ``on_failure`` says."""
         keep = self.set_inputs(**inputs)
         n = self.substeps if substeps is None else int(substeps)
         if n < 1:
@@ -246,28 +367,133 @@ class Sim:
         native.check(native.lib.steel_sim_step(self._handle, n))
         del keep
 
+    # -- reset and state --------------------------------------------------
     def reset(self, mask=None) -> None:
-        """Restore masked worlds (bool/0-1 array of length `worlds`; None = all)
-        to the reset state: joint_q/joint_qd from creation or the last
-        ``set_state``, with all solver history cleared. joint_q/joint_qd show
-        it on return; controls are not touched."""
+        """Put the masked worlds (bool/0-1 array of length `worlds`, numpy or
+        MLX; None = all) back to their reset state now, without stepping:
+        joint_q/joint_qd from their reset templates (creation, the last full
+        ``set_state``, or ``set_reset_state``), all solver history cleared and
+        failures dropped. Controls are not touched; time keeps counting."""
         self._check_open()
-        if mask is None:
+        flags = self._mask(mask)
+        if flags is None:
             native.check(native.lib.steel_sim_reset(self._handle, None, 0))
-            return
-        flags = np.ascontiguousarray(np.asarray(mask).reshape(-1) != 0, dtype=np.uint8)
-        if flags.shape[0] != self.worlds:
-            raise InvalidArgumentError(f"reset mask has {flags.shape[0]} entries, expected {self.worlds}")
-        native.check(native.lib.steel_sim_reset(self._handle, flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                                                flags.shape[0]))
+        else:
+            native.check(native.lib.steel_sim_reset(
+                self._handle, flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), flags.shape[0]))
 
-    def set_state(self, joint_q, joint_qd=None) -> None:
-        """Replace every world's state and make it the reset state. Clears
-        solver history, pending resets, time and a failed status."""
+    def reset_history(self, mask=None) -> None:
+        """Newton's ``SolverSteel.reset(state, world_mask)``: clear the solver
+        history (warm starts, friction anchors, row impulses, ...) of the
+        masked worlds and leave their state alone."""
         self._check_open()
-        q = np.ascontiguousarray(np.asarray(joint_q, dtype=np.float32).reshape(-1))
-        qd = None if joint_qd is None else np.ascontiguousarray(np.asarray(joint_qd, dtype=np.float32).reshape(-1))
+        flags = self._mask(mask)
+        pointer = None if flags is None else flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        native.check(native.lib.steel_sim_reset_history(self._handle, pointer, 0 if flags is None else flags.shape[0]))
+
+    def _write(self, slot: int, joint_q, joint_qd, worlds: Worlds) -> None:
+        self._check_open()
+        indices = self._indices(worlds)
+        if indices.size == 0:
+            return
+        keep: list = []
+        q = self._source(joint_q, indices.size, self.coords_per_world, keep)
+        qd = None if joint_qd is None else self._source(joint_qd, indices.size, self.dofs_per_world, keep)
+        native.check(native.lib.steel_sim_write_state(
+            self._handle, slot, self._uint32_pointer(indices), indices.size, ctypes.byref(q),
+            None if qd is None else ctypes.byref(qd)))
+
+    def set_state(self, joint_q, joint_qd=None, *, worlds: Worlds = None) -> None:
+        """Write the state of chosen worlds; rows broadcast to [len(worlds), n].
+        numpy values are copied from the host, MLX arrays on the GPU. Rows are
+        validated (finite, unit quaternions) before anything is written.
+
+        With ``worlds`` (indices or a bool mask): writes those worlds' joint_q
+        and joint_qd (None = zero velocity), clears their solver history and
+        failures, and refreshes their body poses. Other worlds, time and the
+        reset templates are untouched.
+
+        Without ``worlds``: a full re-initialization. Every world gets the
+        state, which also becomes every world's reset template; all history,
+        failures, time and substep_count are cleared."""
+        if worlds is not None:
+            self._write(native.STATE_CURRENT, joint_q, joint_qd, worlds)
+            return
+        self._check_open()
+        to_host = (lambda v: np.array(v)) if _is_mlx(joint_q) else (lambda v: v)
+        q = np.ascontiguousarray(np.asarray(to_host(joint_q), dtype=np.float32).reshape(-1))
+        qd = None if joint_qd is None else np.ascontiguousarray(
+            np.asarray(np.array(joint_qd) if _is_mlx(joint_qd) else joint_qd, dtype=np.float32).reshape(-1))
         fp = ctypes.POINTER(ctypes.c_float)
         native.check(native.lib.steel_sim_set_state(
             self._handle, q.ctypes.data_as(fp), q.size,
             None if qd is None else qd.ctypes.data_as(fp), 0 if qd is None else qd.size))
+
+    def set_reset_state(self, joint_q, joint_qd=None, *, worlds: Worlds = None) -> None:
+        """Set the reset templates of chosen worlds (None = all), which ``reset``
+        restores: per-world initial conditions, e.g. randomized. Same row
+        rules as ``set_state``; the live state is not touched."""
+        self._write(native.STATE_RESET, joint_q, joint_qd, worlds)
+
+    # -- branching and snapshots ------------------------------------------
+    def branch(self, source: int, targets: Worlds) -> None:
+        """Copy the complete state of world `source` (joint_q, joint_qd and all
+        solver history) to `targets` on the GPU. Under identical controls the
+        targets then step bitwise as the source does. A target equal to the
+        source is ignored; controls and reset templates are not copied."""
+        self._check_open()
+        indices = self._indices(targets)
+        if not 0 <= int(source) < self.worlds:
+            raise InvalidArgumentError(f"source world {source} is not in [0, {self.worlds})")
+        native.check(native.lib.steel_sim_branch(self._handle, int(source), self._uint32_pointer(indices),
+                                                 indices.size))
+
+    def snapshot(self, worlds: Worlds = None) -> Snapshot:
+        """Capture the complete state (what ``branch`` copies) of chosen worlds
+        (None = all) into GPU memory."""
+        self._check_open()
+        handle = ctypes.c_void_p()
+        if worlds is None:
+            native.check(native.lib.steel_sim_snapshot(self._handle, None, 0, ctypes.byref(handle)))
+        else:
+            indices = self._indices(worlds)
+            native.check(native.lib.steel_sim_snapshot(self._handle, self._uint32_pointer(indices), indices.size,
+                                                       ctypes.byref(handle)))
+        return Snapshot(self, handle)
+
+    def restore(self, snapshot: Snapshot, worlds: Worlds = None) -> None:
+        """Write a snapshot back: its i-th world into ``worlds[i]`` (None = the
+        worlds it was taken from). A one-world snapshot may be restored into
+        any number of worlds. A restored world replays bitwise what followed
+        the capture. Time keeps counting."""
+        self._check_open()
+        if not isinstance(snapshot, Snapshot) or snapshot._sim is not self:
+            raise InvalidArgumentError("the snapshot was not taken from this Sim")
+        if worlds is None:
+            native.check(native.lib.steel_sim_restore(self._handle, snapshot._handle, None, 0))
+        else:
+            indices = self._indices(worlds)
+            native.check(native.lib.steel_sim_restore(self._handle, snapshot._handle, self._uint32_pointer(indices),
+                                                      indices.size))
+
+    # -- failures ---------------------------------------------------------
+    def _status(self) -> np.ndarray:
+        status = np.zeros(self.worlds, np.uint8)
+        native.check(native.lib.steel_sim_get_world_status(
+            self._handle, status.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), self.worlds))
+        return status
+
+    @property
+    def failed(self) -> np.ndarray:
+        """Bool mask [worlds]: worlds that failed and have not been restored
+        (reset, set_state, branch or restore) since."""
+        self._check_open()
+        return (self._status() & native.WORLD_FAILED) != 0
+
+    @property
+    def last_step_failures(self) -> np.ndarray:
+        """Bool mask [worlds]: worlds that failed during the last step (row
+        capacity or non-finite state), including those ``on_failure="reset"``
+        has already reset."""
+        self._check_open()
+        return (self._status() & (native.WORLD_LAST_CAPACITY | native.WORLD_LAST_NON_FINITE)) != 0

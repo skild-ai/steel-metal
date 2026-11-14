@@ -2,7 +2,7 @@ import CSteel
 import Foundation
 
 /// The library version reported by steel_version_string.
-let steelVersion = "0.1.0"
+let steelVersion = "0.2.0"
 
 /// An error raised by the C layer itself, already classified.
 struct SteelCError: Error, CustomStringConvertible {

@@ -21,6 +21,9 @@ void steel_link_desc_init(steel_link_desc *desc) {
     desc->limit_lower = -INFINITY;
     desc->limit_upper = INFINITY;
     desc->velocity_limit = INFINITY;
+    desc->shape_type = STEEL_SHAPE_NONE;
+    desc->friction = 0.8f;
+    desc->restitution = 0.0f;
 }
 
 void steel_sim_desc_init(steel_sim_desc *desc) {
@@ -34,4 +37,7 @@ void steel_sim_desc_init(steel_sim_desc *desc) {
     desc->velocity_iterations = 0;
     desc->max_rows_per_world = 64;
     desc->max_contact_pairs_per_world = 16;
+    desc->contact_response = STEEL_RESPONSE_IMMEDIATE;
+    desc->options_preset = STEEL_PRESET_DEFAULT;
+    desc->failure_policy = STEEL_FAILURE_STRICT;
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
@@ -40,6 +40,10 @@ class LinkDesc(ctypes.Structure):
         ("limit_lower", ctypes.c_float),
         ("limit_upper", ctypes.c_float),
         ("velocity_limit", ctypes.c_float),
+        ("shape_type", ctypes.c_int32),
+        ("shape_size", c_float3),
+        ("friction", ctypes.c_float),
+        ("restitution", ctypes.c_float),
     ]
 
 
@@ -53,6 +57,9 @@ class SimDesc(ctypes.Structure):
         ("velocity_iterations", ctypes.c_uint32),
         ("max_rows_per_world", ctypes.c_uint32),
         ("max_contact_pairs_per_world", ctypes.c_uint32),
+        ("contact_response", ctypes.c_int32),
+        ("options_preset", ctypes.c_int32),
+        ("failure_policy", ctypes.c_int32),
     ]
 
 
@@ -83,19 +90,42 @@ class BufferDesc(ctypes.Structure):
     ]
 
 
+class Source(ctypes.Structure):
+    _fields_ = [
+        ("host", ctypes.POINTER(ctypes.c_float)),
+        ("mtl_buffer", ctypes.c_void_p),
+        ("byte_offset", ctypes.c_uint64),
+        ("count", ctypes.c_uint64),
+    ]
+
+
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4}
+SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3}
 SOLVE_MODE = {"serial": 0, "colored": 1}
-BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4}
+CONTACT_RESPONSE = {"immediate": 0, "propagation": 1}
+PRESET = {"default": 0, "newton": 1}
+FAILURE_POLICY = {"raise": 0, "isolate": 1, "reset": 2}
+BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4, "body_pose": 5}
 INPUTS = ("target_pos", "target_vel", "joint_torque")
+STATE_CURRENT, STATE_RESET = 0, 1
+WORLD_FAILED, WORLD_LAST_CAPACITY, WORLD_LAST_NON_FINITE = 1, 2, 4
+
+
+LIBRARY_ENV = "STEEL_METAL_LIB"
 
 
 def _candidates() -> list[Path]:
-    """The library built by SwiftPM in this repository: release first, then debug."""
-    repo = Path(__file__).resolve().parents[2]
+    """Where libSteelC.dylib may be, in order: $STEEL_METAL_LIB, the copy staged
+    into this package (`stage_native.py`, as in a wheel), then the SwiftPM build
+    of this repository, release first."""
+    if os.environ.get(LIBRARY_ENV):
+        return [Path(os.environ[LIBRARY_ENV])]
+    package = Path(__file__).resolve().parent
+    repo = package.parents[1]
     configs = ("release", "debug")
     if os.environ.get("STEEL_METAL_BUILD") in configs:
         configs = (os.environ["STEEL_METAL_BUILD"],)
-    return [repo / ".build" / config / "libSteelC.dylib" for config in configs]
+    return [package / "_lib" / "libSteelC.dylib"] + [repo / ".build" / config / "libSteelC.dylib" for config in configs]
 
 
 def _load() -> ctypes.CDLL:
@@ -105,7 +135,7 @@ def _load() -> ctypes.CDLL:
         tried = ", ".join(str(path) for path in candidates)
         raise ImportError(
             f"libSteelC.dylib not found (tried {tried}). Build it with "
-            "`swift build -c release --product SteelC`.")
+            "`swift build -c release --product SteelC`, or set STEEL_METAL_LIB.")
     path = found[0]
     lib = ctypes.CDLL(str(path))
     P = ctypes.POINTER
@@ -130,6 +160,16 @@ def _load() -> ctypes.CDLL:
         "steel_sim_step": ([vp, ctypes.c_uint32], st),
         "steel_sim_reset": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_set_state": ([vp, P(ctypes.c_float), ctypes.c_uint64, P(ctypes.c_float), ctypes.c_uint64], st),
+        "steel_shader_directory": ([P(ctypes.c_char_p)], st),
+        "steel_model_set_ground": ([vp, ctypes.c_int32, ctypes.c_float, ctypes.c_float], st),
+        "steel_sim_reset_history": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
+        "steel_sim_write_state": ([vp, ctypes.c_int32, P(ctypes.c_uint32), ctypes.c_uint64, P(Source), P(Source)], st),
+        "steel_sim_branch": ([vp, ctypes.c_uint32, P(ctypes.c_uint32), ctypes.c_uint64], st),
+        "steel_sim_snapshot": ([vp, P(ctypes.c_uint32), ctypes.c_uint64, P(vp)], st),
+        "steel_sim_restore": ([vp, vp, P(ctypes.c_uint32), ctypes.c_uint64], st),
+        "steel_snapshot_world_count": ([vp], ctypes.c_uint64),
+        "steel_snapshot_destroy": ([vp], None),
+        "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
@@ -142,9 +182,17 @@ def _load() -> ctypes.CDLL:
 
 
 lib = _load()
+library_path = Path(lib._name)
 
 
 def check(status: int) -> None:
     """Raise the Python exception for a nonzero steel_status."""
     if status != 0:
         raise_for_status(status, lib.steel_last_error_message().decode("utf-8", "replace"))
+
+
+def shader_directory() -> str:
+    """The directory the library compiles its Metal shaders from."""
+    out = ctypes.c_char_p()
+    check(lib.steel_shader_directory(ctypes.byref(out)))
+    return out.value.decode()
