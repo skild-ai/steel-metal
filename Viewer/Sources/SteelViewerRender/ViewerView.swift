@@ -2,11 +2,18 @@ import SwiftUI
 
 /// The window's content: the Metal view, the HUD (top left) and the playback controls (bottom).
 /// Keys: space plays and pauses, the right arrow steps one frame, R resets, C resets the camera.
-struct ViewerView: View {
+/// With `onMenu`, the controls start with a Menu button (the gallery uses it to go back).
+public struct ViewerView: View {
     @ObservedObject var model: PlayerModel
+    let onMenu: (() -> Void)?
     @State private var showsSettings = false
 
-    var body: some View {
+    public init(model: PlayerModel, onMenu: (() -> Void)? = nil) {
+        self.model = model
+        self.onMenu = onMenu
+    }
+
+    public var body: some View {
         HStack(spacing: 0) {
             stage
             if showsSettings, let panel = model.stage.settingsPanel {
@@ -24,7 +31,7 @@ struct ViewerView: View {
                 Spacer()
                 HStack {
                     Spacer()
-                    ControlBar(model: model)
+                    ControlBar(model: model, onMenu: onMenu)
                     Spacer()
                     if model.stage.settingsPanel != nil {
                         Button { showsSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
@@ -67,10 +74,15 @@ private struct HUDView: View {
 
 private struct ControlBar: View {
     @ObservedObject var model: PlayerModel
+    let onMenu: (() -> Void)?
     private static let speeds: [Double] = [0.1, 0.25, 0.5, 1, 2, 4]
 
     var body: some View {
         HStack(spacing: 10) {
+            if let onMenu {
+                Button("Menu", action: onMenu)
+                    .help("Back to the scene gallery")
+            }
             Button(action: model.togglePlaying) {
                 Image(systemName: model.status.isPlaying ? "pause.fill" : "play.fill").frame(width: 18)
             }

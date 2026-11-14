@@ -30,6 +30,19 @@ func run(_ arguments: ViewerArguments) throws {
     case .list:
         listDemos()
         return
+    case .gallery(let directory):
+        guard let viewer = Bundle.main.executableURL else {
+            throw ViewerError.rendering("cannot find the steel-viewer executable, which renders the gallery's thumbnails")
+        }
+        let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
+            .colored(try NewtonSceneFolderLoader.loadColored(ContentLoadRequest(url: folder)))
+        }
+        ViewerWindow.run(title: "Scenes — steel-viewer") { window in
+            gallery.onTitleChange = { [weak window] title in window?.title = "\(title) — steel-viewer" }
+            return SceneGalleryView(gallery: gallery)
+        }
+        gallery.stop()
+        return
     case .demo(let name):
         guard backend != .colored else { throw ViewerError.invalidArgument("\(DemoBackendError.coloredNeedsSceneFolder)") }
         content = .model(try SimulationContent.demo(named: name, configuration: arguments.configuration))

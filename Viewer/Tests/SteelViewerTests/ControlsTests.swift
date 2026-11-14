@@ -50,6 +50,30 @@ final class ArgumentsTests: XCTestCase {
         XCTAssertEqual(try ViewerArguments.parse(["list"]).command, .list)
         XCTAssertTrue(ViewerArguments.usage.contains("cpu, metal"), "backends come from DemoBackend")
     }
+
+    func testParsesTheGalleryCommand() throws {
+        XCTAssertEqual(try ViewerArguments.parse(["gallery", "/tmp/scenes"]).command, .gallery(URL(fileURLWithPath: "/tmp/scenes")))
+        for bad in [["gallery"], ["gallery", "/tmp/scenes", "--backend", "metal"]] {
+            XCTAssertThrowsError(try ViewerArguments.parse(bad), "\(bad)")
+        }
+    }
+
+    func testSceneIndexGroupsByCategoryInIndexOrder() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scene-index-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("""
+        [{"name": "a", "title": "A", "about": "first", "category": "Robots", "short": "1"},
+         {"name": "b", "title": "B", "about": "second"},
+         {"name": "c", "title": "C", "about": "third", "category": "Robots"}]
+        """.utf8).write(to: directory.appendingPathComponent("index.json"))
+        let index = try SceneIndex(directory: directory)
+        XCTAssertEqual(index.categories.map(\.name), ["Robots", "Scenes"])
+        XCTAssertEqual(index.categories.map { $0.entries.map(\.name) }, [["a", "c"], ["b"]])
+        XCTAssertEqual(index.entries[0].short, "1")
+        XCTAssertEqual(index.folder(of: index.entries[1]).lastPathComponent, "b")
+        XCTAssertThrowsError(try SceneIndex(directory: directory.appendingPathComponent("missing")))
+    }
 }
 
 final class HUDAndCameraTests: XCTestCase {

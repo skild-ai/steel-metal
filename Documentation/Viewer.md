@@ -23,6 +23,7 @@ steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
 steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
 steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
 steel-viewer scene <folder> [options]   # a Newton scene folder (scene.json + scene.bin), optional interop
+steel-viewer gallery <directory>        # the scene folders a directory's index.json lists, as cards
 ```
 
 File commands come from a loader registry (`ContentLoaders`): `urdf`, `mjcf` and `usd` are built
@@ -81,6 +82,35 @@ Headless capture differs from the window on purpose and is documented: it steps 
 thread, takes poses from forward kinematics of the host state, and draws at the renderer's reference
 quality (GTAO and contact shadows on), so its images are unchanged.
 
+### Scene gallery
+
+```bash
+steel-viewer gallery ../steel-webgpu/assets/scenes
+```
+
+The WebGPU viewer's gallery in the Metal viewer: the scenes of `<directory>/index.json` (the file
+the WebGPU gallery and scene picker read, written by steel-webgpu's `tools/scenes.py` with curated
+titles, categories and short descriptions) as cards, grouped by category in index order, with the
+same colours, spacing and monospaced type (`galleryStyles.ts`). A card shows the scene's initial
+state, its title, and its short description (the full one on hover). Folders the index does not list
+are not shown; the gallery takes no options.
+
+Clicking a card opens the scene on the colored backend in the same window, with its own settings
+and baked targets; the folder is read, packed and compiled off the main thread while "Loading
+scene..." shows. Menu (first in the control bar) brings the cards back with the scene paused and its
+card outlined; Close, Escape or the scene's own card return to it, playing again if it was. Picking
+another card stops the open scene.
+
+Thumbnails are rendered, not shipped (the WebGPU gallery renders its previews live too): each is
+`steel-viewer scene <folder> --backend colored --headless --frames 0 --size 720x450`, run as a
+child process one scene at a time, cards that came into view first, and paused while a scene is
+open. They are cached in `~/Library/Caches/steel-viewer/thumbnails/<directory>-<hash>/` and used
+while newer than the scene's `scene.json` and `scene.bin`; delete that folder to render them again
+(for example after a renderer change). A separate process keeps the window responsive and confines
+a scene that stops its process (the colored backend stops on a capacity overflow) to its own card.
+Nothing is substituted: a thumbnail that cannot be rendered shows the reason on its card, and a
+scene that cannot be opened shows the reason above the cards.
+
 ### Settings panel
 
 The panel (S, or the slider button) edits a `SimulationSettings` value that the session applies
@@ -105,7 +135,8 @@ Viewer/
                       (AppKit + SwiftUI), HeadlessCapture
   SteelViewer         SimulationSession, SimulationContent (demos, scene descriptions, imported
                       assets), ContentLoaders, the mapping of PhysicsScene and SceneDescription to
-                      VisualScene, SessionPlayer, ViewerArguments; re-exports SteelViewerRender
+                      VisualScene, SessionPlayer, ViewerArguments, the scene gallery (SceneIndex,
+                      SceneGallery, SceneGalleryView, GalleryThumbnails); re-exports SteelViewerRender
   SteelViewerNewton   `steel-viewer scene`: Newton scene folders through SteelNewtonScene
   Examples/ArmPushBox `arm-push-box`: a URDF arm scripted by joint name pushing a box
   steel-viewer        the command line (thin)

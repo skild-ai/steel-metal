@@ -10,18 +10,9 @@ public enum ViewerWindow {
     /// after a fixed time and capture a GPU trace; a capture failure is returned.
     @discardableResult
     public static func run(stage: ViewerStage, title: String, options: WindowOptions = WindowOptions()) -> String? {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
-        if app.mainMenu == nil { app.mainMenu = makeMenu() }
         let model = PlayerModel(stage: stage)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
-        window.title = title
-        window.isReleasedWhenClosed = false
+        let (window, closer) = makeWindow(title: title)
         window.contentView = NSHostingView(rootView: ViewerView(model: model))
-        let closer = WindowCloser()
-        window.delegate = closer
         model.onFinished = { [weak window] in window?.close() }
         stage.onProfileComplete = { [weak window] in window?.close() }
         if let seconds = options.quitAfter {
@@ -39,10 +30,7 @@ public enum ViewerWindow {
                 if made.frameWillDraw(), options.quitAfter == nil { window?.close() }
             }
         }
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        app.activate(ignoringOtherApps: true)
-        app.run()
+        show(window)
         stage.player.stop()
         if let profile = FrameProfile.shared {
             print(profile.report())
@@ -54,6 +42,39 @@ public enum ViewerWindow {
         if let failure = capture.failure { return failure }
         if case .finished = capture.state { return nil }
         return "the window closed before the GPU capture finished"
+    }
+
+    /// Shows the view `content` makes for the window (it may retitle the window) and returns when
+    /// the window is closed. Call it on the main thread.
+    public static func run(title: String, content: (NSWindow) -> some View) {
+        let (window, closer) = makeWindow(title: title)
+        window.contentView = NSHostingView(rootView: content(window))
+        show(window)
+        withExtendedLifetime(closer) {}
+    }
+
+    /// A 1280 x 800 window whose closing ends the event loop (keep the closer while it runs).
+    private static func makeWindow(title: String) -> (NSWindow, WindowCloser) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        if app.mainMenu == nil { app.mainMenu = makeMenu() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                              backing: .buffered, defer: false)
+        window.title = title
+        window.isReleasedWhenClosed = false
+        let closer = WindowCloser()
+        window.delegate = closer
+        return (window, closer)
+    }
+
+    /// Brings the window to the front and runs the event loop until it closes.
+    private static func show(_ window: NSWindow) {
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        let app = NSApplication.shared
+        app.activate(ignoringOtherApps: true)
+        app.run()
     }
 
     private static func makeMenu() -> NSMenu {
