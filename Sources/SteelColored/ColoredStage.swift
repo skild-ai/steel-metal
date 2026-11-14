@@ -23,7 +23,11 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case contactRefresh
     /// Every substep: writes the kept candidates, with their gaps as they are now, as the contact list.
     case contactUpdate
+    /// A substep's prepare. On a scene of thousands of bodies, its parts before and after the rows
+    /// are built: `ColoredSolver` sequences it with `prepareWide`.
     case prepare
+    /// The rows, or the units' torsion or patch rows, on a scene of thousands of bodies.
+    case prepareWide
     /// The whole solve of a substep. On a scene of thousands of bodies, what runs between two
     /// sweeps: `ColoredSolver` sequences it with `solveWide`.
     case solve
@@ -40,7 +44,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactUpdate: return ["ContactRefresh.metal"]
         case .contactReduce: return ["Articulation.metal", "Prepare.metal"]
-        case .prepare: return ["Articulation.metal", "Prepare.metal"]
+        case .prepare, .prepareWide: return ["Articulation.metal", "Prepare.metal"]
         case .solve, .solveWide: return ["Articulation.metal", "Solve.metal"]
         }
     }
@@ -50,13 +54,13 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
-        case .contactRefresh, .contactUpdate, .prepare, .solve, .solveWide: return false
+        case .contactRefresh, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide: return false
         }
     }
 
     /// The stages a scene with these constants is stepped with.
     public static func stages(constants: [String: Double]) -> [ColoredStage] {
-        allCases.filter { $0 != .solveWide || constants["WIDE"] == 1 }
+        allCases.filter { ($0 != .solveWide && $0 != .prepareWide) || constants["WIDE"] == 1 }
     }
 
     /// The kernel's name in the compiled library.
@@ -74,6 +78,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactUpdate: return "contact_update"
         case .contactReduce: return "reduce_detected"
         case .prepare: return "prepare"
+        case .prepareWide: return "prepare_wide"
         case .solve: return "solve"
         case .solveWide: return "solve_wide"
         }

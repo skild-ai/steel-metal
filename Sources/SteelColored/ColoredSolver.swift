@@ -108,9 +108,10 @@ public final class ColoredSolver {
     /// Threadgroups of the narrow phase in the frame being encoded.
     private var narrowGroups = 1024
     private var dispatches: [Dispatch] = []
-    /// A scene of thousands of bodies: the host sequences the solve (Solve.metal).
+    /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
+    /// Solve.metal).
     private let sequencesSolve: Bool
-    private let sweepSchedule: (contactsThenJoints: Bool, momentum: Bool, patches: Bool, velocityIterations: Int, colors: Int)
+    private let sweepSchedule: (contactsThenJoints: Bool, momentum: Bool, patches: Bool, torsion: Bool, velocityIterations: Int, colors: Int)
     /// The exact colors whose rows get a dispatch of their own in a sweep, and the threadgroups of
     /// each, for the frame being encoded. Any choice solves every row.
     private var colorDispatches = (colors: 16, groups: 8, unitGroups: 8)
@@ -162,7 +163,7 @@ public final class ColoredSolver {
         let buckets = try constant("GRID_BUCKETS")
         let grid = try makeBuffer((2 * buckets + 1 + 24 * (try constant("NS"))) * 4, "broad-phase grid")
         sequencesSolve = scene.constants["WIDE"] == 1
-        sweepSchedule = (contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1, patches: scene.constants["PATCH"] == 1,
+        sweepSchedule = (contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1, patches: scene.constants["PATCH"] == 1, torsion: scene.constants["TORS"] == 1,
                          velocityIterations: try constant("VELITERS"), colors: try constant("NCOL"))
         let responses = try makeBuffer(try constant("MAXC") * constant("RSP") * 16, "link responses")
         let bodyResponse = try makeBuffer(max(try constant("NB"), 1) * 3 * 16, "body responses")
@@ -194,6 +195,8 @@ public final class ColoredSolver {
             (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(256)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
+            (.prepareWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
+             nil, size(256)),
             (.solve, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(256)),
             (.solveWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
@@ -223,7 +226,7 @@ public final class ColoredSolver {
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
             if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
-            if stage == .prepare || stage == .contactReduce { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
+            if stage == .prepare || stage == .prepareWide || stage == .contactReduce { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
         }
         reset()
@@ -315,9 +318,11 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide {
                 if dispatch.stage == .solve && sequencesSolve {
                     encodeSequencedSolve(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .prepare && sequencesSolve {
+                    encodeSequencedPrepare(parameterSlot: slot, into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -352,12 +357,14 @@ public final class ColoredSolver {
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide {
                 guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
                     throw ColoredSolverError.device("no command buffer")
                 }
                 if dispatch.stage == .solve && sequencesSolve {
                     encodeSequencedSolve(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .prepare && sequencesSolve {
+                    encodeSequencedPrepare(parameterSlot: slot, into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -415,6 +422,26 @@ public final class ColoredSolver {
         }
         list += (0..<sweepSchedule.velocityIterations).map { valid | rows | velocity | iteration(iterations + $0) }
         return list
+    }
+
+    /// A substep's prepare on a scene of thousands of bodies: one threadgroup for what comes
+    /// before the rows, the rows and then the units' torsion and patch rows over many, and one
+    /// threadgroup for what comes after (`PreparePart` in Common.metal).
+    private func encodeSequencedPrepare(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+        let narrow = dispatches.first { $0.stage == .prepare }!, wide = dispatches.first { $0.stage == .prepareWide }!
+        func run(_ dispatch: Dispatch, part: UInt32, groups: Int) {
+            encoder.setComputePipelineState(dispatch.pipeline)
+            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+            var step = (part, UInt32(groups))
+            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
+            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+        }
+        run(narrow, part: 0, groups: 1)
+        run(wide, part: 1, groups: updateGroups)
+        if sweepSchedule.torsion { run(wide, part: 2, groups: colorDispatches.unitGroups) }
+        if sweepSchedule.patches { run(wide, part: 3, groups: colorDispatches.unitGroups) }
+        run(narrow, part: 4, groups: 1)
     }
 
     /// A substep's solve on a scene too large for one threadgroup: between two sweeps one

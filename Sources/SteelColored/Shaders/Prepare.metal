@@ -1505,11 +1505,17 @@ struct Prepare {
         at_detection = false;
     }
 
+    // A substep's prepare, in three parts. `open` is everything up to the rows: sleeping, targets,
+    // the articulations, and what follows from which contacts there are. `build_rows` and
+    // `build_unit_rows` build each row and each unit's torsion and patch rows; they are plain
+    // loops, which a scene of thousands of bodies runs over many threadgroups (prepare_wide).
+    // `close` rebuilds the rows of shared bodies and builds the rows inside articulations.
+    //
     // Which contacts there are changes only at a detection (ContactRefresh.metal), and which of
     // their pairs have rows only when a body falls asleep or wakes. Everything derived from that
     // (the units, their rows' order, the colors' layout) is rebuilt in those substeps alone; the
     // others rebuild the rows' numbers in the same places.
-    void run(uint worker) {
+    Share open(uint worker) {
         exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
         clear_tables(worker);
         if (worker == 0u) { atomic_store_explicit(&islands_changed, 0u, memory_order_relaxed); }
@@ -1533,8 +1539,8 @@ struct Prepare {
             if (worker == 0u) { unit_total = load(&schedule[S_META]); }
         }
         link_responses(worker);
-        const uint units = unit_total;
         if (regroup) {
+            const uint units = unit_total;
             if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
             for (uint i = worker; i < units; i += PWG) {
                 store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
@@ -1543,21 +1549,26 @@ struct Prepare {
             unit_starts_from_sizes(worker, units);
             reduce_contacts(worker, contact_count, units);
             unit_starts_from_sizes(worker, units);
-        }
-
-        const uint row_total = min(unit_start(units), uint(MAXC));
-        for (uint row = worker; row < row_total; row += PWG) { build_row(row, unit_containing(row, units)); }
-        if (TORS == 1u) {
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint unit = worker; unit < units; unit += PWG) { build_torsion(unit); }
-        }
-        if (PATCH == 1u) {
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint unit = worker; unit < units; unit += PWG) { build_patch(unit); }
+            color_rows(worker, contact_count, units, min(unit_start(units), uint(MAXC)));
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (regroup) { color_rows(worker, contact_count, units, row_total); }
-        rebuild_shared_rows(worker, units, row_total);
+        return share;
+    }
+    // Every `stride`-th row from `first`.
+    void build_rows(uint first, uint stride) {
+        const uint row_total = min(unit_start(load(&schedule[S_META])), uint(MAXC));
+        for (uint row = first; row < row_total; row += stride) { build_row(row, load(&schedule[S_RUNIT + row])); }
+    }
+    // Every `stride`-th unit from `first`: its torsion row, or its friction patches.
+    void build_unit_rows(uint first, uint stride, bool patches) {
+        const uint units = load(&schedule[S_META]);
+        for (uint unit = first; unit < units; unit += stride) {
+            if (patches) { build_patch(unit); } else { build_torsion(unit); }
+        }
+    }
+    void close(uint worker, Share share) {
+        const uint units = load(&schedule[S_META]);
+        rebuild_shared_rows(worker, units, min(unit_start(units), uint(MAXC)));
 
         // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics),
         // so the dense sweep order repeats from run to run.
@@ -1572,9 +1583,119 @@ struct Prepare {
         for (uint i = worker; i < NLOOP; i += PWG) { build_loop_closure(i, share.dense_total); }
         for (uint i = worker; i < NMIMIC; i += PWG) { build_mimic(i, share.dense_total + loop_rows + i); }
     }
+    void run(uint worker) {
+        const Share share = open(worker);
+        build_rows(worker, PWG);
+        if (TORS == 1u) {
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+            build_unit_rows(worker, PWG, false);
+        }
+        if (PATCH == 1u) {
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+            build_unit_rows(worker, PWG, true);
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        close(worker, share);
+    }
 };
 
-// One threadgroup of PWG threads.
+#if WIDE
+
+// One threadgroup: the parts of a substep's prepare before and after its rows are built, on a
+// scene of thousands of bodies, where the host sequences prepare (PrepareStep).
+kernel void prepare(const device float4* scene_f [[buffer(0)]],
+                    const device uint* scene_u [[buffer(1)]],
+                    device float4* poses [[buffer(2)]],
+                    device float4* twists [[buffer(3)]],
+                    device atomic_uint* counters [[buffer(4)]],
+                    device float4* contacts [[buffer(6)]],
+                    device atomic_uint* schedule [[buffer(7)]],
+                    device float4* rows [[buffer(8)]],
+                    device float4* responses [[buffer(13)]],
+                    device atomic_uint* warm [[buffer(9)]],
+                    device atomic_uint* stats [[buffer(11)]],
+                    device float* art [[buffer(10)]],
+                    device atomic_uint* body_scratch [[buffer(12)]],
+                    constant StepParams& params [[buffer(15)]],
+                    constant PrepareStep& step [[buffer(16)]],
+                    uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup uint scan_values[PWG];
+    threadgroup atomic_uint color_count[NCOL + 2u];
+    threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
+    threadgroup atomic_uint link_touched[NBP];
+    threadgroup atomic_uint joint_sharing[NLP];
+#endif
+    threadgroup uint shared_word;
+    threadgroup atomic_uint islands_changed;
+    threadgroup uint unit_total;
+    threadgroup atomic_uint shared_count;
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
+                  Articulations{scene_f, scene_u, art, params}, params,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  shared_word, islands_changed, unit_total, shared_count};
+    if (step.part == prepare_open) {
+        stage.open(thread_index);
+    } else {
+        stage.exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
+        stage.close(thread_index, stage.regroup_contacts(thread_index, min(load(&counters[1]), uint(MAXC))));
+    }
+}
+
+// The rows of a substep, or its units' torsion or patch rows, over step.groups threadgroups: each
+// thread takes every (step.groups * wide_threads)-th one, so all are built whatever number of
+// threadgroups the host chose. A row is built from its contact and its two bodies alone, and a
+// unit's torsion and patches from the unit's own rows.
+constant uint wide_threads = 256u;
+kernel void prepare_wide(const device float4* scene_f [[buffer(0)]],
+                         const device uint* scene_u [[buffer(1)]],
+                         device float4* poses [[buffer(2)]],
+                         device float4* twists [[buffer(3)]],
+                         device atomic_uint* counters [[buffer(4)]],
+                         device float4* contacts [[buffer(6)]],
+                         device atomic_uint* schedule [[buffer(7)]],
+                         device float4* rows [[buffer(8)]],
+                         device float4* responses [[buffer(13)]],
+                         device atomic_uint* warm [[buffer(9)]],
+                         device atomic_uint* stats [[buffer(11)]],
+                         device float* art [[buffer(10)]],
+                         device atomic_uint* body_scratch [[buffer(12)]],
+                         constant StepParams& params [[buffer(15)]],
+                         constant PrepareStep& step [[buffer(16)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup uint scan_values[PWG];
+    threadgroup atomic_uint color_count[NCOL + 2u];
+    threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
+    threadgroup atomic_uint link_touched[NBP];
+    threadgroup atomic_uint joint_sharing[NLP];
+#endif
+    threadgroup uint shared_word;
+    threadgroup atomic_uint islands_changed;
+    threadgroup uint unit_total;
+    threadgroup atomic_uint shared_count;
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
+                  Articulations{scene_f, scene_u, art, params}, params,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  shared_word, islands_changed, unit_total, shared_count};
+    stage.exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
+    const uint first = group.x * wide_threads + thread_index, stride = step.groups * wide_threads;
+    if (step.part == prepare_rows) {
+        stage.build_rows(first, stride);
+    } else {
+        stage.build_unit_rows(first, stride, step.part == prepare_patches);
+    }
+}
+
+#else
+
 // One threadgroup of PWG threads.
 kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     const device uint* scene_u [[buffer(1)]],
@@ -1611,6 +1732,8 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                   shared_word, islands_changed, unit_total, shared_count};
     stage.run(thread_index);
 }
+
+#endif
 
 // One threadgroup of PWG threads, at a detection: marks the contacts reduction keeps.
 kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
