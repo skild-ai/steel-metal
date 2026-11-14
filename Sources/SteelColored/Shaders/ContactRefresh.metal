@@ -61,10 +61,18 @@ static inline bool holds_every_color(BODY_SCRATCH uint* body_colors, int body, u
     return true;
 }
 
-// A contact's bid in a coloring round: distinct for every contact and never zero, higher for the
-// contacts within their gaps, and hashed below that.
-static inline uint priority(uint contact, bool within_gap) {
-    return (within_gap ? 0x80000000u : 0u) | (((contact * 0x9e3779b1u) & 0x3fffffffu) + 1u);
+// A contact's bid in a coloring round: distinct for every contact and never zero. The contacts
+// within their gaps bid above the others. Below that the heavier pairs bid higher, in steps of
+// a factor of the square root of two in the pair's reduced mass (a body nothing can move counts
+// as infinitely heavy): when a body carries more contacts than there are exact colors, the ones
+// that bear its load keep them, and the surplus that goes to the batches is its lightest
+// partners. A carton held by a gripper keeps the finger contacts exact while the cereal in it
+// shares it. Among equals the bids are hashed, which keeps the chains of contacts waiting on
+// each other short.
+static inline uint priority(Bodies bodies, uint contact, int a, int b, bool within_gap) {
+    const float compliance = (bodies.is_fixed(a) ? 0.0f : bodies.inverse_mass(a)) + (bodies.is_fixed(b) ? 0.0f : bodies.inverse_mass(b));
+    const uint heaviness = compliance > 0 ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
+    return (within_gap ? 0x80000000u : 0u) | (heaviness << 25) | ((contact * 0x9e3779b1u) & 0x1ffffffu);
 }
 
 // The color field of a candidate that waits for a color.
@@ -207,7 +215,7 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
                     candidates[o + 5u].w = float(exact + c % NBATCH);
                     continue;
                 }
-                const uint bid = priority(c, candidates[o].w <= candidates[o + 5u].z);
+                const uint bid = priority(bodies, c, a, b, candidates[o].w <= candidates[o + 5u].z);
                 if (a >= 0) { atomic_fetch_max_explicit(&highest_bid[uint(a)], bid, memory_order_relaxed); }
                 if (b >= 0) { atomic_fetch_max_explicit(&highest_bid[uint(b)], bid, memory_order_relaxed); }
             }
@@ -217,7 +225,7 @@ kernel void contact_refresh(const device float4* scene_f [[buffer(0)]],
                 if (candidates[o + 5u].w != uncolored) { continue; }
                 const float4 ids = candidates[o + 2u];
                 const int a = int(ids.x), b = int(ids.y);
-                const uint bid = priority(c, candidates[o].w <= candidates[o + 5u].z);
+                const uint bid = priority(bodies, c, a, b, candidates[o].w <= candidates[o + 5u].z);
                 if ((a >= 0 && atomic_load_explicit(&highest_bid[uint(a)], memory_order_relaxed) != bid)
                     || (b >= 0 && atomic_load_explicit(&highest_bid[uint(b)], memory_order_relaxed) != bid)) {
                     atomic_fetch_add_explicit(&waiting, 1u, memory_order_relaxed);
