@@ -98,7 +98,7 @@ body and a collision domain go through the broad-phase hierarchy.
 | torus-capsule | 32 spine samples, no refinement | 32 samples, refined | yes | CPU depth is coarse (ProducerParityTests tolerates it) |
 | hull-hull, hull-box | MPR/GJK, sampled manifold (<= 5) | oriented-bounds rejection, MPR, GJK, recovery ladder, polyhedral clipping (<= 8), edge enrichment | yes | |
 | hull-sphere, hull-capsule | MPR/GJK, sampled manifold | MPR/GJK, recovery ladder with certified smooth witness | yes | |
-| hull-torus | rejected at construction | rejected at construction | - | a torus has no support map (as in avbd-metal) |
+| hull-torus | rejected | rejected | - | a torus has no support map (as in avbd-metal). Checked against the filters and export worlds when `configureRigidContactExport` runs (or before the first detection), so batched worlds may hold a hull and a torus that never meet |
 
 Cylinders, cones, triangle meshes, signed distance fields and heightfields have no shape here:
 they did not exist in avbd-metal's rigid pipeline (meshes reached it only as CoACD convex
@@ -142,10 +142,11 @@ pair as Newton does) and in the scene: `SceneCollider` has no gap field. See sec
   subset).
 - **Contacts per pair.** At most 8 (`MAX_CONTACTS`); the narrow phase reduces to that.
 - **Per world.** `lastWorldPairDemand` reports the contact pairs each world produced.
-  `worldPairCapacity` (optional) sets header failure bit 4 when a world exceeds it, which the
-  solver treats as a failed batch; host APIs throw `worldPairCapacity(world:demand:capacity:)`.
-  The solver's own per-world limit (`FPGSCapacity.maxContactPairsPerWorld`) is enforced in its
-  preparation independently. The CPU producer reports `lastWorldContactDemand`.
+  `worldPairCapacity` (optional) sets header failure bit 4 when a world exceeds it, which a
+  consumer treats as a failed batch; host APIs throw `worldPairCapacity(world:demand:capacity:)`.
+  With per-world isolation (`rigidContactWorldFailures(worlds:)`, which the resident loop turns
+  on) the world is flagged in a per-world failure buffer instead and the header stays clean (see
+  section 6). The CPU producer reports `lastWorldContactDemand`.
 - **Host stream capacity.** `RigidContactStream.append` keeps leading contacts and counts the
   rest in `candidateCount`.
 - **Geometry failures.** A hull query with no certified witness sets header bit 1 (host APIs throw
@@ -169,7 +170,36 @@ The resident loop consumes this directly: `FPGSResidentSolver(model:..., produce
 RigidContactGPUProducer, bodyTargets:, worldOrigins:)` publishes all worlds' poses into the
 producer's buffers, encodes detection and the solve into one command buffer per rollout and never
 reads contacts on the host (`FPGSDeviceContactPreparationTests.testCollisionAndSolveShareOneCommand`,
-`testResidentSubsetResetPreservesOtherWorlds`).
+`testResidentSubsetResetPreservesOtherWorlds`). Per substep:
+
+1. motion publication (solver poses and velocities into the producer's body buffers);
+2. `setRigidContactTimeStep(dt)` (once per run): the look-ahead is the substep;
+3. detection (`encodeRigidContacts`);
+4. **per-world isolation** (`FPGSResidentContactGuard`, `fpgs_resident.metal`): count each world's
+   accepted pairs with exactly the preparation's acceptance rule, flag a world over
+   `FPGSCapacity.maxContactPairsPerWorld` or flagged in the producer's `worldFailures`, and zero
+   that world's pair contact counts so the preparation skips them; record the bits and the peak
+   demand per world for the run;
+5. contact preparation (identities, warm starts) and the solve.
+
+The failure policy reads the record: `strict` throws `FPGSResidentError.contactsIncomplete`
+naming the worlds, `isolate` flags them, `autoReset` resets them; `lastRunContactPairDemand`
+reports every world's peak. The other worlds are bitwise what they are without the failure
+(`FPGSResidentProducerTests`). This needed no change to the preparation kernels: the guard runs
+before them. Producer-wide failures (global pair capacity, geometry, cross-world pairs) still
+fail the batch: they cannot be attributed to one world.
+
+Branching, snapshots and restore work with a producer and replay bitwise: the producer is
+stateless across queries (`ProducerStatelessnessTests.testDetectionDependsOnlyOnPublishedPoses`:
+the same poses give the same exported bytes whatever was queried before), and the solver-side
+identity history the preparation keeps (pair keys, feature slots, occupancy, reservations, the
+high-water mark, and the warm starts and anchors indexed by identity) is copied with the world
+(`FPGSResidentWorldOps.carried`).
+
+Shared statics: a scene replicated in place may share static geometry between worlds (world -1)
+and disable the other copies; a disabled collider may repeat an identity. The demo runner does
+this for statics no joint, spring or exclusion refers to, which keeps the broad phase from
+testing one ground per world against every world.
 
 ## 7. Filtering
 
@@ -250,38 +280,43 @@ streams are additionally sorted by `(world, shapeA, shapeB, feature)`.
 - **Hull features** are exported as the 24-bit feature-pair hash itself (avbd stored it as a float
   and exported its bit pattern).
 
-## 11. Solver-side changes this needs
+## 11. Solver-side and C-side changes
 
-None are required for what is in place: the solver consumes both producers through the existing
-seams (host streams, `run(steps:dt:metalContacts:)`, `RigidContactMetalProducer` in
-`FPGSResidentSolver`). Changes that would use more of the producer:
+Done (workstream M):
 
-1. **C/Python API collision** (`Sources/SteelC/Swift/Core.swift`): `SteelSimulation` builds an
-   `FPGSModel` from links and passes `SteelNullContactProducer`. It needs a shape description in
-   the C ABI (per link: kind, size, local pose, friction, restitution, group, hull vertices),
-   from which it builds a `PhysicsScene` (one body per link, colliders on it, a static ground),
-   replicates it with `PhysicsScene.replicated(count: worlds, spacing: .zero)`, creates
-   `RigidContactGPUProducer(scene:)`, calls `configureRigidContactExport` with
-   `(shape: localCollider, world: w)` (shared statics `world: -1`) and passes it as the
-   resident producer with `bodyTargets[w * linksPerWorld + i] = replica[w].body(i)`.
-   `model.contactBodyOfShape` must then map collider index to FPGS body (today it maps link to
-   link, one shape per link). `Package.swift`: `SteelC` depends on `SteelCollision`.
-2. **Per-world failure isolation** (`FPGSResidentSolver`, `fpgs_contact_prepare.metal`): the batch
-   header has one failure word for all worlds. To fail only the overflowing world, the ABI needs a
-   per-world failure buffer (`RigidContactMetalBatch.worldFailures: MTLBuffer?`, one `UInt32` per
-   world, written by `rigid_contact_export` where it now sets bit 4) and the preparation kernels
-   would drop that world's pairs instead of rejecting the batch.
+1. **C/Python API collision.** `steel_model_add_shape` (sphere, box, capsule, torus, convex
+   hull; local pose; friction, restitution, collision group) and `steel_model_filter_shape_pair`;
+   `steel_sim_desc.contacts` picks the built-in narrow phase or the pipeline (automatically when
+   the model needs it). `Sources/SteelC/Swift/Collision.swift` builds one `PhysicsScene` holding
+   every world (one body per link, the shapes as colliders, parent links excluded, a shared static
+   ground box), configures the export identities `(shape: model-wide shape index, world: w)`
+   (ground `world: -1`), sets `model.contactBodyOfShape` to the shape's link and passes the
+   producer to `FPGSResidentSolver`. `SteelC` depends on `SteelCollision`.
+2. **Per-world failure isolation.** The producer side: `RigidContactMetalProducer` gained
+   `rigidContactWorldFailures(worlds:)` (default nil), the Metal producer writes a per-world
+   failure buffer (`50_contact_export.metal`, `worldFailureMode`). The resident side: the contact
+   guard of section 6, which isolates both the producer's flags and the solver's pair capacity
+   without touching `fpgs_contact_prepare.metal`.
+5. **Speculative time step.** `RigidContactMetalProducer.setRigidContactTimeStep(_:)` (default
+   no-op); the resident loop calls it with the run's substep.
+
+Open:
+
 3. **Per-shape gap** (`SceneCollider.gap: Float?` in `SteelCore`, additive): the producer would
    take `max(gapA, gapB)` or Newton's sum as the pair band and write the rest of Newton's
    `margin` into `thicknessA/B`. The solver already reads the thickness fields.
 4. **Compact contacts** (avbd `main` `2fa6a39`): would need `RigidContactMetalStorage` to carry a
    compacted record heap with a per-pair `(first, count)` index instead of `pairCapacity x 8`
    fixed slots, and `fpgs_contact_prepare.metal` to read records through that index.
-5. **Speculative time step**: the producer's look-ahead is `timeStep` (default the scene's frame
-   `dt`, avbd's choice). The demo path (`DemoSolver`) sets it to the solver substep, because it
-   regenerates contacts before every step, so a contact need only be anticipated one step ahead.
-   `FPGSResidentSolver` cannot set it (it never sees the producer type); a caller sets
-   `producer.timeStep = dt` before `run`.
+6. **Isolation inside the preparation** (optional, solve-path owner): the guard costs two
+   dispatches over the producer's pair capacity and one over worlds per substep. The same could
+   be done by `contact_world_scatter`/`contact_pairs_rank` if they took the per-world failure
+   buffer and, instead of setting error bit 4 for a world over capacity, set a per-world bit and
+   dropped that world's pairs (the scatter would need a second pass, as the guard does, because
+   it learns a world's total only after the atomics). Not needed for correctness.
+7. **Geometry failures per world**: a hull query without a certified witness still fails the
+   batch; attributing it to a world needs the narrow phase to mark the manifold (a flag in
+   `ContactManifold.header.w`) so the export can set that world's failure word.
 
 ## 12. Missing versus Newton's collision pipeline
 
@@ -294,6 +329,9 @@ contact-force readback through the ABI.
 ## 13. Tests
 
 `SteelCollisionTests` (no solver dependency):
+
+- `ProducerStatelessnessTests`: identical bytes for identical poses whatever came before; torus
+  and hull validation by export worlds.
 
 - `ProducerParityTests`: CPU and Metal on all 24 supported ordered shape pairs (normal, deepest
   depth, exact witnesses where the algorithms match), separated pairs, static partners, compound
@@ -308,3 +346,7 @@ contact-force readback through the ABI.
   CPU convex narrow-phase tests.
 
 Restored solver tests that use the producers are listed in `Tests/Quarantine/README.md`.
+`SteelMetalTests.FPGSResidentProducerTests` covers the resident path: snapshot/restore replay
+(serial and colored), branch and one-world restore into other worlds, per-world isolation of the
+solver's pair capacity and of the producer's `worldPairCapacity` under all three policies,
+pipelined runs, and the look-ahead.

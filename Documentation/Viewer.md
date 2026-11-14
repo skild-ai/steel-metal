@@ -130,8 +130,11 @@ viewer.Viewer(sim).render_png("frame.png", frames=120)   # headless, for scripts
 
 Build it with `swift build -c release --package-path Viewer --product SteelViewerC` (next to
 `swift build -c release --product SteelC` for the simulator). `Viewer(sim, shapes=None, camera=None,
-ground=False, spacing=0)`: shapes are `viewer.Shape(link, "box" | "sphere" | "capsule", size,
-pose, color)`; by default every link is drawn as the box with its mass and inertia.
+ground=None, spacing=0)`: shapes are `viewer.Shape(link, "box" | "sphere" | "capsule", size,
+pose, color)`. By default the links' collision shapes are drawn (`viewer.collision_shapes(sim)`:
+spheres, boxes and capsules exactly, a torus as a ring of 16 spheres, a convex hull as its
+bounding box), or, for a model without shapes, every link as the box with its mass and inertia.
+The ground plane is drawn when the model has one.
 
 ### Mechanism, and why
 

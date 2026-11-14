@@ -72,9 +72,13 @@ demo did with avbd-metal's AVBD pipeline:
 | external only | `treadmill` (moving surfaces) | producer |
 
 The contact source is chosen in `DemoSetup` and applied by `DemoSolver`, so `steel-demo` and
-`steel-viewer demo` behave alike. The producer path publishes poses, detects and solves once per
-substep, reading the state back on the host each substep (the resident loop without round trips
-is `FPGSResidentSolver`, which does not accept prescribed rotating surfaces). The Metal
+`steel-viewer demo` behave alike. On Metal the producer runs inside the resident loop
+(`FPGSResidentSolver` with `RigidContactGPUProducer`): poses are published, contacts detected and
+the step solved on the GPU, every substep, in one command buffer per `advance`, with no host
+round trip. Scenes the resident loop does not take (prescribed rotating surfaces: `treadmill`;
+sleeping) keep the host path (state read back each substep), as does the CPU oracle with
+`RigidContactCPUProducer`. In batched runs, static geometry that no joint, spring or exclusion
+refers to is shared by all worlds (one ground, not one per world). The Metal
 producer's speculative look-ahead (`timeStep`) is the solver substep, since contacts are
 regenerated before every solver step. With `--contacts built-in` the three approximated
 demos run as before. What changed, 120 frames of 4 substeps, release build, 2026-11-13:
@@ -89,7 +93,32 @@ demos run as before. What changed, 120 frames of 4 substeps, release build, 2026
 Cost per solver step on the producer: `chainmail` 1.7 ms (CPU), 16.7 ms (Metal serial), 2.5 ms
 (Metal colored); `car` 0.1 / 2.1 / 2.4 ms; `cargo` 0.2 / 1.8 / 1.1 ms; `treadmill` 0.2 / 2.9 /
 2.3 ms (Metal look-ahead = one substep). The Metal numbers include a host round trip per substep; the GPU was shared with other
-work. The timing table below predates the producer and shows the built-in path for the
+work.
+
+Host round trip (before) against the resident loop (after), wall-clock ms per solver step
+(`steel-demo run <demo> --backend <b> --worlds <w>`, release build, 2026-11-13, Apple silicon GPU
+shared with other agents' jobs, so differences under about 20% are noise; 60 frames at 1 world,
+20 to 30 at 64, 5 at 1,024; one run per row). "Before" also replicated the static geometry per world:
+
+| Demo | Backend | Worlds | Before | After | World-steps/s after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `chainmail` | metal-serial | 1 | 28.9 | 28.1 | 36 |
+| `chainmail` | metal-colored | 1 | 6.1 | 5.7 | 177 |
+| `cargo` | metal-serial | 1 | 3.5 | 2.9 | 341 |
+| `cargo` | metal-colored | 1 | 1.9 | 2.1 | 467 |
+| `car` | metal-serial | 1 | 3.9 | 3.2 | 310 |
+| `car` | metal-colored | 1 | 3.3 | 3.9 | 257 |
+| `chainmail` | metal-serial | 64 | 42.7 | 36.6 | 1,750 |
+| `cargo` | metal-serial | 64 | 4.2 | 3.6 | 17,600 |
+| `car` | metal-serial | 64 | 18.9 | 5.9 | 10,900 |
+| `cargo` | metal-serial | 1,024 | 56.7 | 13.4 | 76,700 |
+| `car` | metal-serial | 1,024 | 1,478 | 28.0 | 36,600 |
+| `chainmail` | metal-serial | 1,024 | 1,419 | 479 | 2,140 |
+
+At one world the step is GPU-bound (chainmail's 155 rings in one SIMD group per world on the
+serial path), so removing the round trip changes little; the gain grows with the worlds, where the
+host forward kinematics and pose upload per substep dominated, and `car` gains most from sharing
+its track. The "after" GPU time includes detection, which "before" timed separately. The timing table below predates the producer and shows the built-in path for the
 approximated demos.
 
 ## steel-demo
