@@ -444,9 +444,10 @@ public final class ColoredSolver {
         run(narrow, part: 4, groups: 1)
     }
 
-    /// A substep's solve on a scene too large for one threadgroup: between two sweeps one
-    /// threadgroup finishes the first and starts the second, and the rows of each exact color of a
-    /// sweep are a dispatch over many threadgroups.
+    /// A substep's solve on a scene of thousands of bodies: between two sweeps one threadgroup
+    /// finishes the first and starts the second, the rows of each exact color of a sweep are a
+    /// dispatch over many threadgroups, and so are the loops over bodies and rows that open and
+    /// close the solve.
     private func encodeSequencedSolve(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         let between = dispatches.first { $0.stage == .solve }!, wide = dispatches.first { $0.stage == .solveWide }!
         let threads = MTLSize(width: 256, height: 1, depth: 1)
@@ -460,21 +461,42 @@ public final class ColoredSolver {
             encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
             encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: threads)
         }
-        let list = sweeps
+        // The loops of WideLoop and the parts of SolvePart (Common.metal).
+        let bodyGroups = min(max(scene.bodyCount / 128, 1), 64), rowGroups = updateGroups
+        let open = 1, joints = 2, close = 3
+        let beginBodies = 0xfffffff0, beginSlots = 0xfffffff1, warmClaim = 0xfffffff2, warmStore = 0xfffffff3
+        let startPoses = 0xfffffff4, integrate = 0xfffffff5, anchors = 0xfffffff6, motion = 0xfffffff7, unitLoads = 0xffffffff
+        bind(between)
+        run(previous: 0, next: 0, color: open)
+        bind(wide)
+        run(previous: 0, next: 0, color: beginBodies, groups: bodyGroups)
+        run(previous: 0, next: 0, color: beginSlots, groups: rowGroups)
         var previous: UInt32 = 0
-        for sweep in list {
+        for sweep in sweeps {
             bind(between)
             run(previous: previous, next: sweep)
             // Joint-phase sweeps have no contact rows.
             if (sweep >> 4) & 3 != 2 {
                 bind(wide)
-                if sweepSchedule.patches && sweep & 2 != 0 { run(previous: 0, next: sweep, color: -1, groups: colorDispatches.unitGroups) }
+                if sweepSchedule.patches && sweep & 2 != 0 { run(previous: 0, next: sweep, color: unitLoads, groups: colorDispatches.unitGroups) }
                 for index in 0..<colorDispatches.colors { run(previous: 0, next: sweep, color: index, groups: colorDispatches.groups) }
             }
             previous = sweep
         }
         bind(between)
         run(previous: previous, next: 0)
+        bind(wide)
+        run(previous: 0, next: 0, color: warmClaim, groups: rowGroups)
+        run(previous: 0, next: 0, color: warmStore, groups: rowGroups)
+        if sweepSchedule.patches { run(previous: 0, next: 0, color: startPoses, groups: bodyGroups) }
+        run(previous: 0, next: 0, color: integrate, groups: bodyGroups)
+        bind(between)
+        run(previous: 0, next: 0, color: joints)
+        bind(wide)
+        if sweepSchedule.patches { run(previous: 0, next: 0, color: anchors, groups: rowGroups) }
+        run(previous: 0, next: 0, color: motion, groups: bodyGroups)
+        bind(between)
+        run(previous: 0, next: 0, color: close)
     }
 
     private func encode(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {

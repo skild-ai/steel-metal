@@ -28,7 +28,8 @@ read-backs.
 | contact sort | `contact_sort_blocks`, `contact_sort_merge` | at a detection |
 | contact reduction | `reduce_detected` | at a detection |
 | contact refresh | `contact_refresh` | every substep |
-| prepare | `prepare` | every substep |
+| contact update | `contact_update` | every substep |
+| prepare | `prepare`, and `prepare_wide` from 3000 bodies | every substep |
 | solve | `solve`, and `solve_wide` from 3000 bodies | every substep |
 
 The detection stages are encoded for a frame's first substep only. The narrow phase needs one
@@ -36,21 +37,30 @@ threadgroup per pair the broad phase finds, which the host cannot know while enc
 as many as the last finished detection found, with a quarter to spare, and each threadgroup strides
 over the pairs, so every pair is examined whatever that number is.
 
-## The solve on large scenes
+## Large scenes
 
-Up to 3000 bodies one threadgroup solves a substep in one dispatch, with a barrier between the
-colors of a sweep. From 3000 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or `wide_solve`
-in the scene's `solver` block) the host sequences the solve: the rows of each exact color of a
-sweep are a dispatch over as many threadgroups as there are rows, the unit loads are summed in
-another, and between two sweeps one threadgroup does the rest (the batches, joint and
-articulation rows, propagation). The host does not know how many colors a substep has or how
-many rows each holds while it encodes, so it sizes those dispatches from the last finished frame;
-every size solves every row, and the one threadgroup sweeps any color that got no dispatch.
-The rows and their order within a sweep are the same in both forms.
+Up to 3000 bodies one threadgroup prepares a substep and one solves it, each in one dispatch, with
+barriers between their steps. From 3000 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or
+`wide_solve` in the scene's `solver` block) one threadgroup is too few threads, and the host
+sequences both stages:
 
-On an M5 the one-threadgroup solve is faster at 1920 awake bodies (7.7 ms against 9.3) and the
-sequenced one at 4320 (13.8 ms against 17.0). At that size a color's dispatch is bound by the
-memory its rows read.
+- **Prepare**: one threadgroup for what comes before the rows, then the rows, and the units'
+  torsion and patch rows, each as a dispatch over as many threadgroups as there are items, then one
+  threadgroup for the rows of shared bodies and of articulations.
+- **Solve**: the rows of each exact color of a sweep are a dispatch over many threadgroups, and so
+  are the unit loads and the loops over bodies and rows that open and close the solve (the
+  response table, the slot table, the warm-start store, integration, friction anchors). Between
+  two sweeps one threadgroup does the rest: the batches, joint and articulation rows, propagation.
+
+The host does not know how many colors a substep has or how many rows each holds while it encodes,
+so it sizes those dispatches from the last finished frame; every size does all the work, and the
+one threadgroup sweeps any color that got no dispatch. The rows and their order within a sweep are
+the same in both forms, and the kernels' code is shared.
+
+On an M5 the one-dispatch form is faster at 1920 awake bodies and the sequenced one at 4320. At
+10080 awake dominoes (4 substeps of 13 sweeps over 44000 contacts) a frame takes about 30 ms: 14 in
+the solve, of which 11 are the 1456 color dispatches, 7 in prepare, and 8 in the reduction and
+coloring of a detection, which still run in one threadgroup each.
 
 ## Broad phase
 
@@ -81,7 +91,7 @@ from the same contact points.
 Because the list keeps its shape, what prepare derives from which contacts there are (the body
 pairs, each pair's rows, the rows' order by color) is built once per detection and again only in
 a substep where a body falls asleep or wakes. The other substeps rebuild the rows' numbers in
-place. At 10000 bodies that takes prepare from 25 ms a frame to 11.
+place.
 
 A contact that the candidates missed, because a body changed course after the detection, is found
 at the next frame. `ColoredSolver.detectionSlack` (`--detection-slack X`) tightens that: detection
@@ -132,9 +142,8 @@ block's spectrum, which prepare stores with the row.
 
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
-  that. Prepare and the contact refresh each run in one threadgroup, and so does the solve below
-  3000 bodies, so time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about
-  7 ms, and 10080 awake ones 37 ms on an M5 (4 substeps of 13 sweeps over 44000 contacts).
+  that. Time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about 7 ms, and
+  10080 awake ones about 30 ms on an M5 (see Large scenes).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |
