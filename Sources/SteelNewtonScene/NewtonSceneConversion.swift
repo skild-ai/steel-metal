@@ -94,9 +94,6 @@ struct NewtonSceneConverter {
         let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
-        if scene.solver.bool("enable_joint_friction") == true {
-            try report(.jointFriction, "solver.enable_joint_friction", "the solver has no joint Coulomb or load-dependent friction")
-        }
         d.solver = .init(options: settings.options, solveMode: settings.newtonSolveMode == "colored" ? .colored : .serial,
                          articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate)
         d.worldCount = try worldCount()
@@ -105,7 +102,7 @@ struct NewtonSceneConverter {
         for m in doc.mimics ?? [] where m.enabled {
             d.joints[m.follower].mimic = .init(leader: m.leader, offset: m.c0, scale: m.c1)
         }
-        d.shapes = try (0..<scene.shapes.count).map { try convertShape($0, restitution: settings.restitution) }
+        d.shapes = try (0..<scene.shapes.count).map { try convertShape($0, settings: settings) }
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
@@ -178,7 +175,12 @@ struct NewtonSceneConverter {
             dof.passiveStiffness = joints.springStiffness(dof: sd)
             dof.springReference = joints.springRef(dof: sd)
             dof.passiveDamping = joints.passiveDamping(dof: sd)
-            dof.friction = scene.solver.bool("enable_joint_friction") == true ? joints.friction[sd] : 0
+            // Dry joint friction only with enable_joint_friction; the load-dependent term is not
+            // implemented.
+            dof.friction = settings.jointFriction ? joints.friction[sd] : 0
+            if settings.jointFriction && joints.frictionLoadCoefficient(dof: sd) > 0 {
+                try report(.jointFriction, "\(loc).friction_load_coefficient", "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)")
+            }
             let ke = joints.ke[sd], kd = joints.kd[sd]
             let driven = ke > 0 || kd > 0
             if scalar || driven {
@@ -229,11 +231,14 @@ struct NewtonSceneConverter {
         return [Double](repeating: 0, count: range.count)
     }
 
-    mutating func convertShape(_ i: Int, restitution: Bool) throws -> SceneDescription.Shape {
+    mutating func convertShape(_ i: Int, settings: CompiledSolverSettings) throws -> SceneDescription.Shape {
         let s = scene.shapes[i]
         let loc = "shapes[\(i)]"
-        if s.resolvedCondim >= 4 {
-            try report(.contactMaterial, "\(loc).condim", "torsional/rolling friction (condim \(s.resolvedCondim)) is not in the contact ABI")
+        // Steel's free-rigid angular friction (steel:condim, MuJoCo's 3/4/6): torsional from 4,
+        // rolling from 6.
+        let condim = s.resolvedCondim
+        if ![3, 4, 6].contains(condim) {
+            try report(.contactMaterial, "\(loc).condim", "steel:condim must be 3, 4 or 6, got \(condim)")
         }
         if let r = s.torsionRadius, r > 0 {
             try report(.contactMaterial, "\(loc).torsion_radius", "Steel's contact torsion patch radius is not in the contact ABI")
@@ -241,9 +246,15 @@ struct NewtonSceneConverter {
         if let worlds = doc.worlds, worlds.count > 1, s.body >= 0, s.resolvedWorld != worlds.body[s.body] {
             throw fail(.worlds, "\(loc).world", "shape world \(s.resolvedWorld) differs from its body's world \(worlds.body[s.body])")
         }
+        // Steel scales every coefficient by contact_friction_scale and clamps each restitution to
+        // [0, 1] (non-finite as 0) before combining.
+        let authored = s.restitution ?? 0
+        let restitution = settings.restitution && authored.isFinite ? min(max(authored, 0), 1) : 0
         var shape = SceneDescription.Shape(name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
                                            geometry: try geometry(i),
-                                           material: .init(friction: s.mu, restitution: restitution ? (s.restitution ?? 0) : 0))
+                                           material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
+        shape.material.torsionalFriction = condim >= 4 ? s.muTorsional ?? 0 : 0
+        shape.material.rollingFriction = condim >= 6 ? s.muRolling ?? 0 : 0
         shape.gap = s.resolvedGap
         shape.collisionGroup = s.resolvedGroup
         shape.world = s.body < 0 && s.resolvedWorld >= 0 ? s.resolvedWorld : nil

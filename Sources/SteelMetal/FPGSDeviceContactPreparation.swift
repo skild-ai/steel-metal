@@ -16,7 +16,10 @@ final class FPGSDeviceContactPreparation {
     /// keep one serial owner per world, which is cheaper at that scale.
     let pairParallel: Bool
     let historyState: MTLBuffer
-    private let counts, keys, features, reserved, bodyMap, responds, dispatchArgs: MTLBuffer
+    private let counts, bodyMap, responds, dispatchArgs: MTLBuffer
+    /// Identity history per world-local pair slot (the resident loop copies
+    /// it when branching and snapshotting): keys, features, reservations.
+    let keys, features, reserved: MTLBuffer
     /// Per world-local pair slot: nonzero while the slot holds a live identity.
     let occupied: MTLBuffer
     let errors, totalPairs, solveDispatch: MTLBuffer

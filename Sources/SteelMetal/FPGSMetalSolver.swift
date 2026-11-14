@@ -119,6 +119,7 @@ public final class FPGSMetalSolver {
     /// response; propagation rows are Newton's point rows.
     var usesPatchWrenches: Bool {
         options.patchWrenchContacts && articulatedContactResponse == .immediate
+            && options.frictionModel == .steelMetal
     }
     /// Specialized row block storage: 8, 16, 32 or 64 floats per endpoint.
     public let rowBlockDofs: Int
@@ -148,6 +149,10 @@ public final class FPGSMetalSolver {
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
     let pairFillK: MTLComputePipelineState
+    /// Newton's fixed_normal friction rows and anchor release
+    /// (FPGSFrictionModel.newtonFixedNormal).
+    let frictionPatchFillK: MTLComputePipelineState
+    let frictionPatchFinishK: MTLComputePipelineState
     let response: MTLComputePipelineState
     let prepareClosures: MTLComputePipelineState
     let colorBodyUnits: MTLComputePipelineState
@@ -205,6 +210,8 @@ public final class FPGSMetalSolver {
     static let colorOffsetStride = colorBucketCount + 1
     /// Five 16-byte vectors in the matching Metal structure.
     static let patchFrictionAnchorStride = 80
+    /// Two transforms, two header vectors and eight 112-byte anchor records.
+    static let frictionPatchPairStride = 32 + 32 + 16 + 16 + 8 * 112
     let maxRows: Int
 
     struct Params {
@@ -254,6 +261,17 @@ public final class FPGSMetalSolver {
         var impactTargets: UInt32 = 1
         var limitGap: Float = .infinity
         var limitSpeedScale: Float = 0
+        var newtonFriction: UInt32 = 0
+        var frictionAnchorBeta: Float = 0
+        var frictionCombine: UInt32 = 0
+        var restitutionCombine: UInt32 = 0
+        var newtonIntegrator: UInt32 = 0
+        var groundTorsional: Float = 0
+        var groundRolling: Float = 0
+        var freeRigidTorsional: Float = -1
+        var freeRigidRolling: Float = -1
+        var contactSharedAnchor: UInt32 = 0
+        var contactFrictionSharedAnchor: UInt32 = 0
     }
 
     struct XFormGPU { var p: SIMD4<Float>; var q: SIMD4<Float> }
@@ -302,6 +320,9 @@ public final class FPGSMetalSolver {
     var bPairWrench: MTLBuffer
     var bPatchSupport: MTLBuffer
     var bPatchFrictionAnchor: MTLBuffer
+    /// Newton friction patches: the carried anchors of every pair
+    /// (`FrictionPatchPair` in Shaders/fpgs.metal).
+    var bFrictionPatches: MTLBuffer
     var bRowJ, bRowY, bRowPhi, bRowMu, bRowRest, bRowTargetVel: MTLBuffer
     var bRowDiag, bRowRhs, bRowRhsU, bRowLambda, bPositionLambda: MTLBuffer
     /// Normal event flags / prepared tangent cross-response; persists through
@@ -397,6 +418,11 @@ public final class FPGSMetalSolver {
         if articulatedContactResponse == .propagation,
            let reason = model.propagationUnsupportedReason() {
             throw FPGSConfigurationError.unsupported(reason)
+        }
+        if solveMode == .colored, articulatedContactResponse == .immediate,
+           options.frictionModel == .newtonFixedNormal {
+            throw FPGSConfigurationError.unsupported(
+                "FPGSFrictionModel.newtonFixedNormal is not implemented for the legacy colored immediate schedule, which Newton does not offer; use .serial or colored with propagation")
         }
         self.articulatedContactResponse = articulatedContactResponse
         if let count = model.articulationDofCount.first(where: {
@@ -541,6 +567,8 @@ public final class FPGSMetalSolver {
         pairCountK = try pipeline("fpgs_pair_count")
         pairScanK = try pipeline("fpgs_pair_scan")
         pairFillK = try pipeline("fpgs_pair_fill")
+        frictionPatchFillK = try pipeline("fpgs_friction_patch_fill")
+        frictionPatchFinishK = try pipeline("fpgs_friction_patch_finish")
         response = try pipeline("fpgs_response")
         prepareClosures = try pipeline("fpgs_prepare_closures")
         colorBodyUnits = try pipeline("fpgs_color_body_units")
@@ -655,6 +683,10 @@ public final class FPGSMetalSolver {
             }
         })
         bModel["bodyRestitution"] = makeBuf(model.bodyRestitution)
+        bModel["bodyAngularFriction"] = makeBuf(model.bodyAngularFriction)
+        bModel["staticAngularFriction"] = makeBuf((0..<max(model.staticShapes.count, 1)).map {
+            $0 < model.staticAngularFriction.count ? model.staticAngularFriction[$0] : SIMD2<Float>.zero
+        })
 
         func encodeShape(_ s: FPGSShape) -> (Int32, SIMD4<Float>) {
             switch s {
@@ -729,6 +761,7 @@ public final class FPGSMetalSolver {
         dofParams += model.limitUpper
         dofParams += model.passiveStiffness
         dofParams += model.passiveDamping
+        dofParams += model.jointFriction
         bModel["dofParams"] = makeBuf(dofParams)
 
         // Loop closures (identityBase points into the warm store past the
@@ -841,6 +874,9 @@ public final class FPGSMetalSolver {
             count: pairWorkCapacity * Self.slotsPerPair, stride: 8)
         bPatchFrictionAnchor = makeZeros(
             count: pairWorkCapacity, stride: Self.patchFrictionAnchorStride)
+        bFrictionPatches = makeZeros(
+            count: options.frictionModel == .newtonFixedNormal ? pairWorkCapacity : 1,
+            stride: Self.frictionPatchPairStride)
         bQdWork = makeZeros(count: model.dofCount, stride: 4)
         bVHat = makeZeros(count: model.dofCount, stride: 4)
         bVOut = makeZeros(count: model.dofCount, stride: 4)
@@ -1047,6 +1083,18 @@ public final class FPGSMetalSolver {
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
         p.limitGap = options.jointLimitActivationGap
         p.limitSpeedScale = options.jointLimitActivationSpeedScale
+        p.newtonFriction = options.frictionModel != .newtonFixedNormal ? 0
+            : (options.frictionAnchorBeta > 0 && options.frictionEnabled ? 2 : 1)
+        p.frictionAnchorBeta = options.frictionAnchorBeta
+        p.frictionCombine = UInt32(options.frictionCombine.rawValue)
+        p.restitutionCombine = UInt32(options.restitutionCombine.rawValue)
+        p.newtonIntegrator = options.integrator == .semiImplicitEuler ? 1 : 0
+        p.groundTorsional = model.groundAngularFriction.x
+        p.groundRolling = model.groundAngularFriction.y
+        p.freeRigidTorsional = options.freeRigidTorsionalFriction ?? -1
+        p.freeRigidRolling = options.freeRigidRollingFriction ?? -1
+        p.contactSharedAnchor = options.contactSharedAnchor ? 1 : 0
+        p.contactFrictionSharedAnchor = options.contactFrictionSharedAnchor ? 1 : 0
         p.contactRegularization = options.sanitizedContactRegularization
         p.residualTolerance = max(0, options.sweepResidualTolerance)
         p.contactMargin = options.contactMargin
@@ -1108,7 +1156,7 @@ public final class FPGSMetalSolver {
         linkedFlow?.reset()
         invalidateMassMatrix()
         for buffer in [bWarmStore, bPositionLambda, bRowLambda,
-                       bPatchFrictionAnchor] {
+                       bPatchFrictionAnchor, bFrictionPatches] {
             memset(buffer.contents(), 0, buffer.length)
         }
         if contactStorage == .compatible {
@@ -1177,6 +1225,13 @@ public final class FPGSMetalSolver {
         state.qd = read(bQd, model.dofCount)
     }
 
+    /// Discard one pair's Newton friction anchors.
+    func clearFrictionPatches(pair: Int) {
+        let stride = Self.frictionPatchPairStride
+        guard (pair + 1) * stride <= bFrictionPatches.length else { return }
+        memset(bFrictionPatches.contents().advanced(by: pair * stride), 0, stride)
+    }
+
     private func clearPatchHistory(pair: Int) {
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
         for row in FPGSWarmLayout.pointRowsPerPair..<FPGSWarmLayout.rowsPerPair {
@@ -1185,6 +1240,7 @@ public final class FPGSMetalSolver {
         let stride = Self.patchFrictionAnchorStride
         memset(bPatchFrictionAnchor.contents().advanced(by: pair * stride),
                0, stride)
+        clearFrictionPatches(pair: pair)
     }
 
     /// Both external consumers validate all feature uniqueness before this
@@ -1365,6 +1421,7 @@ public final class FPGSMetalSolver {
         }
         memset(bPatchFrictionAnchor.contents(), 0,
                bPatchFrictionAnchor.length)
+        memset(bFrictionPatches.contents(), 0, bFrictionPatches.length)
         externalPairIdentities.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairCapacity)
@@ -2322,6 +2379,10 @@ public final class FPGSMetalSolver {
         enc.setBuffer(bJointS, offset: 0, index: 11)
         enc.setBuffer(bQdWork, offset: 0, index: 12)
         enc.setBuffer(bVHat, offset: 0, index: 13)
+        enc.setBuffer(M("bodyRadius"), offset: 0, index: 14)
+        enc.setBuffer(M("bodyAngularFriction"), offset: 0, index: 15)
+        enc.setBuffer(M("staticAngularFriction"), offset: 0, index: 16)
+        enc.setBuffer(M("artDofCount"), offset: 0, index: 17)
         dispatchPairs(pairCountK)
 
         bindPositionParameters()
@@ -2348,38 +2409,54 @@ public final class FPGSMetalSolver {
         enc.setBuffer(bPairWrench, offset: 0, index: 21)
         dispatch(enc, pairScanK, threads: model.worldCount)
 
-        bindPositionParameters()
-        enc.setBuffer(bStaged, offset: 0, index: 1)
-        enc.setBuffer(pairBodyA, offset: 0, index: 2)
-        enc.setBuffer(pairBodyB, offset: 0, index: 3)
-        enc.setBuffer(bPairRowOffset, offset: 0, index: 4)
-        enc.setBuffer(M("bodyJoint"), offset: 0, index: 5)
-        enc.setBuffer(M("jointArticulation"), offset: 0, index: 6)
-        enc.setBuffer(M("jointQdStart"), offset: 0, index: 7)
-        enc.setBuffer(M("jointAncestor"), offset: 0, index: 8)
-        enc.setBuffer(M("artDofStart"), offset: 0, index: 9)
-        enc.setBuffer(M("artDofCount"), offset: 0, index: 10)
-        enc.setBuffer(bArtOrigin, offset: 0, index: 11)
-        enc.setBuffer(bJointS, offset: 0, index: 12)
-        enc.setBuffer(bBodyComWorld, offset: 0, index: 13)
-        enc.setBuffer(bRowBlockMeta, offset: 0, index: 14)
-        enc.setBuffer(bRowJ, offset: 0, index: 15)
-        enc.setBuffer(bRowPhi, offset: 0, index: 16)
-        enc.setBuffer(bRowMu, offset: 0, index: 17)
-        enc.setBuffer(bRowRest, offset: 0, index: 18)
-        enc.setBuffer(bRowTargetVel, offset: 0, index: 19)
-        enc.setBuffer(bRowType, offset: 0, index: 20)
-        enc.setBuffer(bRowParent, offset: 0, index: 21)
-        enc.setBuffer(pairWorld, offset: 0, index: 22)
-        enc.setBuffer(bPairWrench, offset: 0, index: 23)
-        enc.setBuffer(pairIdentity, offset: 0, index: 24)
-        enc.setBuffer(pairContactSlot, offset: 0, index: 25)
-        enc.setBuffer(bPatchSupport, offset: 0, index: 26)
-        enc.setBuffer(bBodyQ, offset: 0, index: 27)
-        enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 28)
-        enc.setBuffer(bWarmStore, offset: 0, index: 29)
-        enc.setBuffer(bBodyRowJ, offset: 0, index: 30)
-        dispatchPairs(pairFillK)
+        if options.frictionModel == .newtonFixedNormal {
+            // Newton's fixed_normal rows (fpgs_friction_patch_fill).
+            bindPositionParameters()
+            for (index, buffer) in [bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
+                                    M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
+                                    M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS,
+                                    bBodyComWorld, bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
+                                    bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
+                                    pairContactSlot, bBodyQ, bBodyRowJ, M("bodyRadius"),
+                                    bFrictionPatches, M("bodyAngularFriction"),
+                                    M("staticAngularFriction")].enumerated() {
+                enc.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            dispatchPairs(frictionPatchFillK)
+        } else {
+            bindPositionParameters()
+            enc.setBuffer(bStaged, offset: 0, index: 1)
+            enc.setBuffer(pairBodyA, offset: 0, index: 2)
+            enc.setBuffer(pairBodyB, offset: 0, index: 3)
+            enc.setBuffer(bPairRowOffset, offset: 0, index: 4)
+            enc.setBuffer(M("bodyJoint"), offset: 0, index: 5)
+            enc.setBuffer(M("jointArticulation"), offset: 0, index: 6)
+            enc.setBuffer(M("jointQdStart"), offset: 0, index: 7)
+            enc.setBuffer(M("jointAncestor"), offset: 0, index: 8)
+            enc.setBuffer(M("artDofStart"), offset: 0, index: 9)
+            enc.setBuffer(M("artDofCount"), offset: 0, index: 10)
+            enc.setBuffer(bArtOrigin, offset: 0, index: 11)
+            enc.setBuffer(bJointS, offset: 0, index: 12)
+            enc.setBuffer(bBodyComWorld, offset: 0, index: 13)
+            enc.setBuffer(bRowBlockMeta, offset: 0, index: 14)
+            enc.setBuffer(bRowJ, offset: 0, index: 15)
+            enc.setBuffer(bRowPhi, offset: 0, index: 16)
+            enc.setBuffer(bRowMu, offset: 0, index: 17)
+            enc.setBuffer(bRowRest, offset: 0, index: 18)
+            enc.setBuffer(bRowTargetVel, offset: 0, index: 19)
+            enc.setBuffer(bRowType, offset: 0, index: 20)
+            enc.setBuffer(bRowParent, offset: 0, index: 21)
+            enc.setBuffer(pairWorld, offset: 0, index: 22)
+            enc.setBuffer(bPairWrench, offset: 0, index: 23)
+            enc.setBuffer(pairIdentity, offset: 0, index: 24)
+            enc.setBuffer(pairContactSlot, offset: 0, index: 25)
+            enc.setBuffer(bPatchSupport, offset: 0, index: 26)
+            enc.setBuffer(bBodyQ, offset: 0, index: 27)
+            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 28)
+            enc.setBuffer(bWarmStore, offset: 0, index: 29)
+            enc.setBuffer(bBodyRowJ, offset: 0, index: 30)
+            dispatchPairs(pairFillK)
+        }
         try splitStage("FPGS response")
 
         // K4 response + rhs.
@@ -2923,6 +3000,17 @@ public final class FPGSMetalSolver {
             dispatch(enc, integrate, threads: model.articulationCount)
         }
 
+        // Newton's finish_patch_impulses on the final velocity.
+        func encodeFrictionPatchFinish() {
+            guard p.newtonFriction == 2 else { return }
+            bindPositionParameters()
+            for (index, buffer) in [bFrictionPatches, pairIdentity, bRowBlockMeta, bRowJ, bRowMu,
+                                    bRowTargetVel, bRowLambda, bVOut, bRowParent].enumerated() {
+                enc.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            dispatchPairs(frictionPatchFinishK)
+        }
+
         let needsVelocitySolve = options.velocityIterations > 0 || needsImpactPass || linkedFlow != nil
         if needsVelocitySolve {
             // vSnap = vOut
@@ -2957,12 +3045,14 @@ public final class FPGSMetalSolver {
                 linkedFlow.encode(self, enc, p)
             }
             try splitStage("FPGS integration")
+            encodeFrictionPatchFinish()
 
             // Positions from vSnap; final qd from vOut (with root damping).
             encodeIntegrate(positionVelocity: bVSnap,
                             finalVelocity: bVOut)
         } else {
             try splitStage("FPGS integration")
+            encodeFrictionPatchFinish()
             encodeIntegrate(positionVelocity: bVOut,
                             finalVelocity: bVOut)
         }

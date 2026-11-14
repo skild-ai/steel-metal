@@ -5,7 +5,8 @@ import Metal
 // (Conformance/RESET.md section 3). The caller writes the state of the selected
 // worlds (q, qd, controls) as before; this clears the history those worlds
 // carry from step to step, and nothing of the other worlds:
-// contact and closure warm-start impulses, friction-patch anchors, built-in
+// contact and closure warm-start impulses, friction-patch anchors (FPGS's and
+// Newton's persistent friction patches), built-in
 // contact feature slots, external pair identities, row and position impulses,
 // broken-closure state, sleep state and Metal's kinetic-flow step control.
 
@@ -38,6 +39,7 @@ extension FPGSCPUSolver {
         func clearPair(_ identity: Int) {
             for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
             patchFrictionAnchors[identity] = PatchFrictionAnchor()
+            frictionPatchHistory[identity] = FPGSFrictionPatchHistory()
         }
         for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p])) {
             nativeFeatureSlots[p] = FPGSContactFeatureSlots()
@@ -84,6 +86,7 @@ extension FPGSMetalSolver {
             let anchor = bPatchFrictionAnchor.contents().advanced(by: identity * anchorBytes)
             memset(anchor, 0, anchorBytes)
             anchor.advanced(by: 64).assumingMemoryBound(to: UInt32.self).pointee = lastSeen
+            clearFrictionPatches(pair: identity)
         }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)

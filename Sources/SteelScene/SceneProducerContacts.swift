@@ -25,6 +25,10 @@ struct ProducerShapePlan {
     var margin: Float = 0.004
     /// Shape-pair exclusions as collider index pairs.
     var excludedPairs: [SIMD2<Int32>] = []
+    /// Free-rigid (torsional, rolling) friction per description body (the contact ABI carries it
+    /// per solver body), and for static geometry (the stream's static side counts as the ground).
+    var angularFriction: [Int: SIMD2<Float>] = [:]
+    var groundAngularFriction: SIMD2<Float> = .zero
 }
 
 extension CompileBuilder {
@@ -85,7 +89,18 @@ extension CompileBuilder {
             if w >= 0 { perWorld[w] += 1 }
             // Template: world 0's shapes and the shared statics.
             guard w <= 0 else { continue }
-            try checkMaterial(i)
+            let angular = try angularFriction(i)
+            if let body = s.body {
+                if let previous = plan.angularFriction[body], previous != angular {
+                    try report(.contactMaterial, "shapes[\(i)] (\(s.name)).material", "shapes of body \(body) have different torsional/rolling friction; the solver holds one pair per body (lenient: the larger)")
+                }
+                plan.angularFriction[body] = simd_max(plan.angularFriction[body] ?? .zero, angular)
+            } else if angular != .zero {
+                if plan.groundAngularFriction != .zero && plan.groundAngularFriction != angular {
+                    try report(.contactMaterial, "shapes[\(i)] (\(s.name)).material", "static shapes have different torsional/rolling friction; contact streams carry one static value (lenient: the larger)")
+                }
+                plan.groundAngularFriction = simd_max(plan.groundAngularFriction, angular)
+            }
             var restitution = Float(s.material.restitution)
             if !(0...1).contains(restitution) {
                 try report(.contactMaterial, "shapes[\(i)] (\(s.name)).material.restitution", "restitution \(restitution) outside [0, 1] (lenient: clamped)")
@@ -181,11 +196,23 @@ extension CompileBuilder {
 
     /// The template collision scene (one body per FPGS body of world 0, one static body holding the
     /// static colliders) bound to the model; writes `model.contactBodyOfShape`.
-    func contactBinding(_ plan: ProducerShapePlan, localBodies: [Int], model: inout FPGSModel) throws -> RigidContactBinding {
+    func contactBinding(_ plan: ProducerShapePlan, localBodies: [Int], options: FPGSOptions,
+                        model: inout FPGSModel) throws -> RigidContactBinding {
         var template = PhysicsScene(name: d.name)
         template.settings.collisionMargin = plan.margin
-        template.settings.frictionCombineMode = .average
-        template.settings.restitutionCombineMode = .average
+        // The producer combines the two shapes' coefficients as the solver options say.
+        switch options.frictionCombine {
+        case .average: template.settings.frictionCombineMode = .average
+        case .min: template.settings.frictionCombineMode = .minimum
+        case .multiply: template.settings.frictionCombineMode = .multiply
+        case .max: template.settings.frictionCombineMode = .maximum
+        }
+        switch options.restitutionCombine {
+        case .average: template.settings.restitutionCombineMode = .average
+        case .min: template.settings.restitutionCombineMode = .minimum
+        case .multiply: template.settings.restitutionCombineMode = .multiply
+        case .max: template.settings.restitutionCombineMode = .maximum
+        }
         let localOfScene = Dictionary(uniqueKeysWithValues: localBodies.enumerated().map { ($0.element, $0.offset) })
         for _ in localBodies {
             template.bodies.append(SceneBody(size: F3(repeating: 0.1), density: 0, friction: 0, position: .zero,

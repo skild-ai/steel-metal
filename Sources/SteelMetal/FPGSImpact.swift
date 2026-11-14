@@ -1,5 +1,20 @@
 import simd
 
+/// Newton's restitution under `FPGSImpactModel.steelBias` (kernels.py
+/// `contact_rebound_velocity`, `contact_restitution_fires`): a contact
+/// closing faster than the threshold at the start of the step must leave with
+/// at least `-e * start`; the rebound replaces its bias when the contact
+/// touches or the free-flight prediction reaches the surface within the step.
+/// `start` and `incident` are relative normal velocities (negative closing),
+/// at the step start and of the unconstrained prediction. Returns the rebound
+/// speed, or nil. Metal: `fpgs_steel_rebound`.
+func fpgsSteelRebound(gap: Float, start: Float, incident: Float, restitution: Float,
+                      dt: Float, threshold: Float) -> Float? {
+    guard restitution > 0, start < -threshold else { return nil }
+    let fires = gap <= FPGSOptions.contactEndGapSlop || gap + dt * incident <= FPGSOptions.contactEndGapSlop
+    return fires ? -restitution * start : nil
+}
+
 struct FPGSImpactTarget {
     let velocity: SIMD2<Float>
     let hasRebound: Bool

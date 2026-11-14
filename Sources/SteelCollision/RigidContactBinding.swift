@@ -7,7 +7,8 @@ import SteelCore
 ///
 /// It is built from a one-world template. Several worlds replicate the template in place (no
 /// spacing); the export identities give every copy the template's collider index as its solver
-/// shape and its own world, so the producers' world filter keeps the copies apart. The solver's
+/// shape and its own world, so the producers' world filter keeps the copies apart. Static
+/// colliders that nothing in the template refers to are shared by every world (one ground for all). The solver's
 /// `contactBodyOfShape` maps template collider indices to its replica-local bodies.
 ///
 /// Both the demos (`SteelDemos.DemoContacts`) and compiled scene folders (`SteelScene`) use it, so
@@ -51,12 +52,27 @@ public struct RigidContactBinding {
             self.filter = filter
             return
         }
-        let (replicated, replicas) = template.replicated(count: worlds, spacing: .zero)
+        var (replicated, replicas) = template.replicated(count: worlds, spacing: .zero)
+        // Static geometry that no joint, spring or exclusion refers to is the same in every world:
+        // the first replica's copy is shared (world -1) and the others are disabled, so the broad
+        // phase tests one ground against every world instead of one ground per world.
+        var related = Set<Int>()
+        for joint in template.joints { related.insert(joint.bodyA); related.insert(joint.bodyB) }
+        for spring in template.springs { related.insert(spring.bodyA); related.insert(spring.bodyB) }
+        for pair in template.collisionExclusions { related.insert(pair.bodyA); related.insert(pair.bodyB) }
+        let shared = template.colliders.map { collider in
+            !template.bodies[collider.body].isDynamic && !related.contains(collider.body)
+        }
+        for replica in replicas.dropFirst() {
+            for c in template.colliders.indices where shared[c] {
+                replicated.colliders[replica.collider(c)].collisionEnabled = false
+            }
+        }
         scene = replicated
         bodyTargets = replicas.flatMap { replica in local.map { replica.body($0) } }
         identities = replicas.flatMap { replica in
             template.colliders.indices.map {
-                RigidContactShapeIdentity(shape: Int32($0), world: Int32(replica.index))
+                RigidContactShapeIdentity(shape: Int32($0), world: shared[$0] ? -1 : Int32(replica.index))
             }
         }
         worldOrigins = Array(repeating: .zero, count: worlds)

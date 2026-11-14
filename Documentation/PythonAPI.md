@@ -8,9 +8,10 @@ buffers, which MLX and numpy read and write without copying.
 ```
 your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h (ABI version 2)              Sources/SteelC (Swift, @_cdecl)
+        |  C ABI: steel.h (ABI version 3)              Sources/SteelC (Swift, @_cdecl)
         v
 FPGSResidentSolver on Metal                            Sources/SteelMetal
+  + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
 ```
 
 The package is pure Python. DLPack capsules are built with ctypes, so no compiled extension is
@@ -18,16 +19,20 @@ needed. Build and test commands are in [python/README.md](../python/README.md).
 
 ## Status
 
-You build a model of revolute, prismatic, ball, fixed and free-root links with collision shapes
-(sphere, box, capsule) and an optional ground plane, create a batched sim with a Newton solve
-configuration, and step it on Metal. Joint positions and velocities and the link poses are the
+You build a model of revolute, prismatic, ball, fixed and free-root links with names and
+collision shapes (spheres, boxes, capsules, tori and convex hulls, several per link with local
+poses, per-shape material and collision group, shape-pair filters) and an optional ground plane,
+create a batched sim with a Newton solve configuration, and step it on Metal. Joints and links are
+addressed by name (`sim.joint("elbow").target_pos[:] = 0.3`). Joint positions and velocities and the link poses are the
 solver's own memory, shared with numpy and MLX without copying; drive targets and joint torques
 are written the same way. Around the step there is everything an external controller needs,
 learned or not: immediate masked reset, per-world reset states, state writes of chosen worlds
 from the host or the GPU, branching one world's complete state into many, snapshots that replay
 bitwise, per-world failure handling, pipelined submission and per-world model parameters.
-Contacts come from the solver's built-in analytic narrow phase; scene loading and the general
-collision pipeline come from other workstreams (see [Collision](#collision)).
+Contacts come from the solver's built-in analytic narrow phase when the model fits it, and from
+SteelCollision's Metal producer inside the resident loop otherwise (see [Collision](#collision)).
+Loading URDF and MJCF files is a declared entry point (`sm.load`) whose native importer is not in
+this build yet (see [Loading robot descriptions](#loading-robot-descriptions)).
 
 ## Usage in one screen
 
@@ -52,16 +57,21 @@ for t in range(1000):
 | --- | --- |
 | `Pose(position=(x,y,z), rotation=(x,y,z,w))` | A rigid transform. |
 | `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit, shape=None, friction=0.8, restitution=0.0)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. `shape` is its collision shape. |
-| `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes, centred on the link's body frame; a capsule runs along local z and `half_length` excludes the caps. A link never collides with its parent. |
+| `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes; a capsule runs along local z and `half_length` excludes the caps. As `Link.shape` they are centred on the body frame. A link never collides with its parent. |
+| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of 4 to 256 points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
+| `Collider(shape, pose=Pose(), friction=None, restitution=None, group=0)` | A shape placed by `pose` in the link's body frame. Material defaults to the link's. `group` 0 collides with everything; nonzero groups collide only with the same group. |
+| `Link(..., name="", joint_name="", colliders=())` | Names of the body and of its joint (unique when set), and more collision shapes. A link's shapes are `shape` (if any) then `colliders`, in that order. |
+| `Model.filter((link, k), (link, k))` | Two shapes never collide; `link` is a name or model-wide index, `k` indexes that link's shapes. `Model.links`, `link_index(name)`, `link_count`, `dof_count`. |
 | `Ground(friction=0.8, restitution=0.0)` | The analytic plane z = 0 of every world. |
 | `Model(articulations, gravity, ground=None)` / `Model.add_articulation(links)` | What one world contains. A sim replicates it into every world. Links are listed parents first. |
 | `pendulum_chain(links, length, mass, stiffness=0, damping=0, axis)` | An N-link chain hanging from the origin; starts horizontal (q = 0) and swings under gravity. No collision. |
 | `free_box(half_extents=(0.1,)*3, mass=1, height=0.5, friction=0.8, ground=Ground())` | A box on a free joint above a ground plane. q: position, quaternion (7); qd: linear, angular (6). |
 | `quadruped(stiffness=80, damping=2, height=0.47, ground=Ground(friction=1))` | A box torso on a free joint with four PD-driven legs (hip and knee about y, capsule links) on a ground plane. 15 coordinates, 14 DOFs. |
+| `pushing_arm(stiffness=300, damping=30, box_position=(0.55, 0.25))` | Named joints `shoulder`, `elbow` (revolute about z, driven) and `box` (free); links `upper_arm`, `forearm` (capsules and a paddle as posed colliders) and `box`. Runs on the collision pipeline. |
 
 Every model is checked before it reaches the solver: topology, finiteness, quaternions, axes,
 limits, shape sizes, friction and restitution. A bad model raises `InvalidArgumentError` and
-does not crash the process. Loading a Newton scene folder comes later as `Model.from_scene(path)`.
+does not crash the process.
 
 ## Sim
 
@@ -69,8 +79,14 @@ does not crash the process. Loading a Newton scene folder comes later as `Model.
 sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_iterations=0,
              solve_mode="serial", contact_response="immediate", preset="default",
              on_failure="raise", max_rows_per_world=64, max_contact_pairs_per_world=16,
-             world_parameters=None)
+             world_parameters=None, contacts="auto")
 ```
+
+`contacts`: `"auto"` (built-in narrow phase when every link has at most one centred sphere, box or
+capsule, no groups and no filters; the collision pipeline otherwise), `"built-in"` (a model
+beyond it raises `UnsupportedModelError` naming the shape) or `"pipeline"`. `sim.contact_pipeline`
+says which one runs (`"built-in"` or `"pipeline"`); `max_contact_pairs_per_world` bounds the
+pipeline's pairs per world (see [Failures](#failures)).
 
 Creating a sim compiles Metal shaders. The first sim of a configuration on a machine takes
 seconds; Metal's shader cache makes later processes fast, and compiled libraries are cached per
@@ -89,6 +105,7 @@ process, so a second sim of the same configuration takes about 20 ms.
 | `worlds`, `coords_per_world`, `dofs_per_world`, `links_per_world`, `dt`, `substeps` | int / float | |
 | `time`, `substep_count` | float / int | since creation or the last full `set_state` |
 | `model`, `world_parameters` | | what the sim was built from |
+| `links`, `link_names`, `joint_names`, `shapes_per_world`, `contact_pipeline` | | layout and names, see [Joints by name](#joints-by-name) |
 
 The seven buffers are `Buffer` objects over the solver's own memory: `joint_q`, `joint_qd` and
 the three inputs are the resident solver's state and control buffers (the inputs are the three
@@ -126,6 +143,56 @@ they execute. Pass per-step inputs as MLX arrays, which are copied inside each s
 input synchronizes first. Open-loop rollouts with precomputed actions are where this pays:
 `bench.py` (3-link chain, 4 substeps) measures 1.74x the throughput of blocking steps at 1,024
 worlds, 1.32x at 4,096 and 1.07x at 16,384, where the GPU work dominates (see python/README.md).
+
+### Joints by name
+
+Every link carries the joint that attaches it, so a joint and its link share one index (the
+model-wide link order). Names come from `Link(name=..., joint_name=...)` (or, later, from a loaded
+file); a lookup accepts either name, or an index.
+
+| Call | Result |
+| --- | --- |
+| `sim.joint(name)` | a `Joint` with zero-copy numpy views: `q` [worlds, coords], `qd` [worlds, dofs] (read-only), `target_pos`, `target_vel`, `joint_torque` [worlds, dofs] (writable: `elbow.target_pos[:] = 0.3`) |
+| `sim.set_targets({"shoulder": 0.4, "elbow": per_world}, velocity=False, worlds=None)` | write drive targets by name; a value broadcasts to [rows, dofs], and a 1-D array is one value per world for a one-dof joint |
+| `sim.joint_index(name)` / `sim.link_index(name)` | the model-wide index (row of `body_position[w]`) |
+| `sim.dof_slice(name)`, `sim.coord_slice(name)` | the columns of `joint_qd` / inputs, and of `joint_q` |
+| `sim.links` | a `LinkLayout` per link: `index, name, joint_name, joint, parent, articulation, coords, dofs, shape_count, driven, limits, effort_limit` |
+
+The layout comes from the library (`steel_sim_get_link_info`), so it is right for loaded models
+too. An unknown name raises `KeyError` listing the known ones.
+
+#### An arm pushing a box
+
+`python/examples/push_box.py` (tested by `tests/test_controllers.py`): a two-joint arm follows
+keyframes and sweeps a box across the ground. The whole controller is the keyframe table and two
+named targets per step:
+
+```python
+import numpy as np
+import steel_metal as sm
+
+KEYFRAMES = np.array([[0.0, 1.3, 0.0],    # time, shoulder, elbow
+                      [0.5, 1.3, 0.0],
+                      [2.5, -0.4, 0.2],
+                      [3.0, -0.4, 0.2]])
+
+sim = sm.Sim(sm.pushing_arm(), worlds=1, dt=1 / 240, substeps=4)   # posed colliders: collision pipeline
+q = sim.joint_q.numpy().copy()
+q[:, sim.coord_slice("shoulder")] = 1.3                            # start clear of the box
+sim.set_state(q)
+
+def control():
+    t = sim.time
+    sim.set_targets({"shoulder": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 1]),
+                     "elbow": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 2])})
+    sim.step()
+    return t < 3.0
+
+while control():
+    pass
+print(sim.joint("box").q[0, :3])   # the box moved from y = 0.25 to about y = -0.33
+# from steel_metal import viewer; viewer.show(sim, control)   # the same loop, watched
+```
 
 ### Reset and state control
 
@@ -202,20 +269,22 @@ known up front (no feedback inside a rollout), `step(..., wait=False)` pipelines
 
 ### Failures
 
-A world *fails* when its constraint rows exceed `max_rows_per_world` or its state becomes
-non-finite. Worlds never share state, so a failed world cannot disturb another under any policy;
+A world *fails* when its constraint rows exceed `max_rows_per_world`, when (collision pipeline)
+it needs more contact pairs in a substep than `max_contact_pairs_per_world` (its pairs are dropped
+for that substep, so it is wrong from there on), or when its state becomes non-finite. Worlds never share state, so a failed world cannot disturb another under any policy;
 the tests check that the others stay bitwise equal to a run without the failure. `on_failure`
 chooses what a step does:
 
 | `on_failure` | The step | Afterwards |
 | --- | --- | --- |
-| `"raise"` (default, strict) | raises `CapacityError` or `NonFiniteStateError`, naming the worlds; outputs show the failed state | `step` raises `SimFailedError` until every failed world is restored: `reset(sim.failed)`, `set_state(..., worlds=...)`, `branch`, `restore` or a full `set_state` |
+| `"raise"` (default, strict) | raises `CapacityError` (rows or contact pairs) or `NonFiniteStateError`, naming the worlds; outputs show the failed state | `step` raises `SimFailedError` until every failed world is restored: `reset(sim.failed)`, `set_state(..., worlds=...)`, `branch`, `restore` or a full `set_state` |
 | `"isolate"` | succeeds | `sim.failed` flags the worlds; they keep stepping on their own state until you restore them |
 | `"reset"` | succeeds after resetting the failed worlds to their reset state | `sim.last_step_failures` reports them; `sim.failed` is clear |
 
 `sim.failed` is the bool mask of worlds that failed and have not been restored since;
 `sim.last_step_failures` is the mask of worlds that failed during the last step (including those
-`"reset"` already reset).
+`"reset"` already reset); `sim.last_step_contact_failures` the subset whose contacts were
+incomplete.
 
 ### Solve configuration
 
@@ -247,10 +316,11 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 | --- | --- | --- |
 | `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, Newton-invalid configuration, closed sim | Unchanged |
 | `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
-| `CapacityError` | Constraint rows exceeded `max_rows_per_world` (strict policy). The message names the worlds, as `emitted/demanded`. | Those worlds are failed |
+| `CapacityError` | Constraint rows exceeded `max_rows_per_world`, or contact pairs exceeded `max_contact_pairs_per_world` (strict policy). The message names the worlds and the demand. | Those worlds are failed |
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
 | `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
 | `MetalError` | Device, allocation, shader or command failure | |
+| `NotAvailableError` | A component this build does not include (the native asset importer of `sm.load`) | Nothing created |
 
 ### Determinism and seeds
 
@@ -436,19 +506,91 @@ class SteelVectorEnv:
 
 ## Collision
 
-Contacts come from the solver's built-in analytic narrow phase, the generator
-`FPGSMetalSolver.run(steps:dt:)` uses: the ground plane, static shapes, and per-link spheres,
-boxes and capsules, all pairs within a world except a link and its parent, with friction and
-restitution from the link (and the ground). It runs inside the resident loop every substep, so
-the shapes of `Link` and `Model.ground` are all a Python model needs.
+Two contact sources, chosen per sim (`contacts=`), both inside the resident loop every substep:
 
-The seam for a general collision pipeline stays: `FPGSResidentSolver` also takes a
-`RigidContactMetalProducer` (Sources/SteelCore/Scenes/RigidContactMetalProducer.swift), which
-receives the body motion before every substep and emits contacts on the GPU into device-owned,
-world-local pair identities. With a producer, reset and state writes work as above; branching and
-snapshots throw `unsupported`, because the producer may keep its own contact-matching history,
-which the solver cannot copy. The producer protocol would need a per-world copy hook for that.
-The C ABI and Python use the built-in narrow phase until a producer ships.
+- **Built-in**: the solver's analytic narrow phase, the generator `FPGSMetalSolver.run(steps:dt:)`
+  uses: the ground plane, and one centred sphere, box or capsule per link, all pairs within a
+  world except a link and its parent, with friction and restitution averaged.
+- **Collision pipeline**: SteelCollision's `RigidContactGPUProducer` (Documentation/Collision.md)
+  built from the model: one collision scene holds every world (shape ids are the model-wide shape
+  indices, the world is the export identity), the ground is a static 400 m box whose top is
+  z = 0, shared by all worlds; links never collide with their parent; `Model.filters` become
+  shape-pair filters; groups follow SteelCore's rule; friction and restitution are averaged like
+  the built-in path, and `WorldParameters.link_friction` replaces the friction of every shape of
+  a link per world. The resident solver publishes the poses into the producer's buffers,
+  detection and solve share one command buffer per step, and nothing goes through the host. The
+  producer's speculative look-ahead is the substep.
+
+With the pipeline, reset, state writes, branching and snapshots work exactly as above, and replay
+bitwise: the producer keeps no state between queries (tested), and the contact identity history
+(pair keys, feature slots, warm starts, anchors) lives in the solver, which copies it with the
+world. A world that needs more contact pairs than `max_contact_pairs_per_world` in a substep fails
+alone (`CapacityError` under `"raise"`); the other worlds are bitwise unaffected (tested).
+
+What the pipeline does not do: cylinders, cones, meshes other than convex hulls (decompose them),
+heightfields, per-shape contact gaps, torsional or rolling friction, a hull touching a torus.
+
+## Loading robot descriptions
+
+```python
+model = sm.load("arm.urdf", fixed_base=True)   # or "robot.xml" (MJCF)
+sim = sm.Sim(model, worlds=64)
+sim.joint("elbow").target_pos[:] = 0.5
+```
+
+`sm.load(path, *, fixed_base=False, scale=1.0)` returns a model a `Sim` accepts, with link names,
+joint names, the dof layout and drive (actuator) data available through `sim.links`. Two routes:
+
+- A **Python importer** registered for the suffix: `sm.register_importer(".usd", fn)` where
+  `fn(path, *, fixed_base, scale)` returns a `Model` built from `Link` and `Collider`. This is the
+  hook for USD: an importer that uses `pxr` (`usd-core`) walks the stage and builds links;
+  steel_metal does not depend on `usd-core`.
+- The **native importer** of libSteelC, `steel_model_load` (URDF and MJCF through the `SteelAssets`
+  importers producing SteelScene's native description, compiled by `SceneCompiler`). It returns
+  a `NativeModel` (a C model handle with `link_names`, `joint_names`, `link_count`, `dof_count`,
+  `shape_count`). **Not wired in this build**: `steel_model_load` returns
+  `STEEL_ERROR_NOT_AVAILABLE` and `load` raises `NotAvailableError` naming the missing importer.
+  The wiring left to do is in `Sources/SteelC/Swift/CABI.swift` (`steelModelLoad`): import the
+  file, compile it with `SceneCompiler`, and fill a `SteelModelBuilder` (links with names, drive
+  gains, limits; shapes; filters), which everything downstream already consumes.
+
+Newton scene folders (`scene.json` + `scene.bin`) are not loaded by this package; their reader
+and compiler binding belong to the interop tooling.
+
+## Controllers
+
+A controller is any callable run once per control step before `sim.step()`: it reads state
+(zero-copy numpy or MLX views) and writes inputs. `python/examples/controllers.py` has three on
+the quadruped, which touches the ground every step, tested in `tests/test_controllers.py`:
+
+```python
+def run(sim, controller, steps):
+    for _ in range(steps):
+        controller(sim)
+        sim.step()
+
+class ScriptedPD:                       # keyframes / set-points by joint name
+    def __call__(self, sim):
+        phase = 2 * np.pi * sim.time / 0.6
+        sim.set_targets({"front_left_hip": 0.35 * np.sin(phase), ...})
+
+class NumpyPolicy:                      # observation -> action in numpy
+    def __call__(self, sim):
+        obs = np.concatenate([sim.joint_q.numpy(), sim.joint_qd.numpy()], axis=1)
+        sim.set_inputs(target_pos=self.mlp(obs))
+
+class MLXPolicy:                        # the same in MLX, no host copy either way
+    def __init__(self, sim):
+        self.q, self.qd = sim.joint_q.mlx(), sim.joint_qd.mlx()
+    def __call__(self, sim):
+        obs = mx.concatenate([self.q, self.qd], axis=1)
+        sim.set_inputs(target_pos=self.mlp(obs))   # bound to the next step, copied on the GPU
+```
+
+The policies are stubs with fixed random weights: the point is the plumbing. The viewer is
+optional: `viewer.show(sim, lambda: (controller(sim), sim.step()))` runs the same loop in a
+window, and draws the links' collision shapes (a torus as a ring of spheres, a hull as its
+bounding box).
 
 ## Design: a GPU-resident task hook (not built)
 
@@ -493,8 +635,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
   and contact forces are not yet.
 - **Simulator-side observation, reward and termination.** Those belong to the experiment, in
   MLX; see the task hook design above for the GPU-resident form.
-- **Selecting a subset of worlds to step, CPU fallback, a scene loader, a gym adapter.** These
-  are either out of scope (the adapter) or depend on other workstreams (the scene loader).
+- **Selecting a subset of worlds to step, CPU fallback, a gym adapter.** Out of scope.
   Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
   (Documentation/Viewer.md).
 - **Changing gains or solver options at runtime.** Create a new sim (`world_parameters` covers
@@ -502,13 +643,18 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` (ABI version 2) is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 3) is the full contract. In short:
 
 ```c
-steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc)
+steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc{..., name, joint_name})
+steel_model_add_shape(model, link, steel_shape_desc{type, size, pose, friction, restitution,
+                      collision_group, vertices}, &shape) / steel_model_filter_shape_pair(model, a, b)
+steel_model_link_count / shape_count / get_link_info(model, link, &steel_link_info)
+steel_model_load(path, steel_load_options{fixed_base, scale}, &model)   // STEEL_ERROR_NOT_AVAILABLE for now
 steel_sim_create(model, steel_sim_desc{worlds, dt, solve_mode, contact_response, options_preset,
-                 failure_policy, iterations, ..., per-world parameter arrays}, &sim) / destroy
-steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count
+                 failure_policy, contacts, iterations, ..., per-world parameter arrays}, &sim) / destroy
+steel_sim_get_info(sim, &info)                       // worlds, widths, dt, time, substep_count, shapes, pipeline
+steel_sim_get_link_info(sim, link, &info)            // names, joint type, parent, coord/dof ranges, drive, limits
 steel_sim_get_buffer(sim, STEEL_BUFFER_*, &buffer)   // JOINT_Q ... BODY_ROTATION: the solver's memory
 steel_sim_bind_device_input(sim, id, mtl_buffer, byte_offset, byte_length)   // one-shot GPU source
 steel_sim_step(sim, substeps) / steel_sim_step_async / steel_sim_synchronize
@@ -517,20 +663,26 @@ steel_sim_set_state(sim, q, q_count, qd, qd_count)                    // full re
 steel_sim_write_state(sim, STEEL_STATE_CURRENT | STEEL_STATE_RESET, worlds, count, &q, &qd)
 steel_sim_branch(sim, source, targets, count)
 steel_sim_snapshot(sim, worlds, count, &snapshot) / steel_sim_restore / steel_snapshot_destroy
-steel_sim_get_world_status(sim, status, worlds)      // FAILED, LAST_CAPACITY, LAST_NON_FINITE bits
+steel_sim_get_world_status(sim, status, worlds)      // FAILED, LAST_CAPACITY, LAST_NON_FINITE, LAST_CONTACTS bits
 steel_version_string / steel_abi_version / steel_last_error_message / steel_shader_directory
 ```
 
 Opaque handles are used throughout, and no Swift type crosses the boundary. Structs carry
 `struct_size`. Every fallible call returns a `steel_status` code. `steel_source` carries state
 rows from host floats or from an MTLBuffer read on the GPU. Only
-`Sources/SteelC/Swift/Core.swift` imports the solver modules.
+`Sources/SteelC/Swift/Core.swift` and `Collision.swift` (the pipeline) import the solver and
+collision modules; libSteelC does not depend on SteelSceneIO.
+
+ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `steel_sim_info`
+(`shapes_per_world`, `contact_pipeline`), and added the shape, layout and loading calls,
+`STEEL_ERROR_NOT_AVAILABLE` and `STEEL_WORLD_LAST_CONTACTS`.
 
 ## Distribution: finding the shaders
 
-The solver compiles its Metal shader sources at run time. `libSteelC.dylib` finds them in
-`steel-metal_SteelMetal.bundle` next to itself, wherever it is copied, so a folder holding both
-is self-contained. The search order, reported by `sm.shader_directory()`:
+The solver and the collision pipeline compile their Metal shader sources at run time.
+`libSteelC.dylib` finds them in `steel-metal_SteelMetal.bundle` and
+`steel-metal_SteelCollision.bundle` next to itself, wherever it is copied, so a folder holding all
+three is self-contained. The search order, reported by `sm.shader_directory()`:
 
 1. `STEEL_METAL_RESOURCES`: the bundle, or a directory containing it. If set, it must be valid.
 2. The bundle next to the binary that contains the solver (the dylib).
@@ -538,7 +690,7 @@ is self-contained. The search order, reported by `sm.shader_directory()`:
 4. The source checkout the library was built from.
 
 Nothing found is a `MetalError` that lists the searched paths. `python/stage_native.py` copies
-the dylib and the bundle into a folder (by default `steel_metal/_lib`, as a wheel would ship
+the dylib and both bundles into a folder (by default `steel_metal/_lib`, as a wheel would ship
 them); the package loads `$STEEL_METAL_LIB`, then that staged copy, then the SwiftPM build.
 `tests/test_relocation.py` stages into a temporary directory and checks that a sim there compiles
 from the staged bundle.

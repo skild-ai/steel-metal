@@ -97,6 +97,8 @@ struct CompileBuilder {
         } else {
             let p = try planProducerShapes(frames: frames)
             plan.margin = p.margin
+            plan.angularFriction = p.angularFriction
+            plan.groundAngularFriction = p.groundAngularFriction
             producerPlan = p
         }
         solverOptions.contactMargin = plan.margin
@@ -171,7 +173,11 @@ struct CompileBuilder {
         var contacts: RigidContactBinding?
         if let producerPlan {
             model.groundEnabled = false
-            contacts = try contactBinding(producerPlan, localBodies: worlds[0].sceneBody, model: &model)
+            // External streams carry no angular coefficients for static geometry: the static side
+            // counts as the ground's (Documentation/Friction.md).
+            model.groundAngularFriction = producerPlan.groundAngularFriction
+            contacts = try contactBinding(producerPlan, localBodies: worlds[0].sceneBody,
+                                          options: solverOptions, model: &model)
         } else {
             try applyStatics(plan, model: &model)
         }
@@ -231,6 +237,7 @@ struct CompileBuilder {
                     model.bodyShape[g] = body.shape
                     model.bodyFriction[g] = body.friction
                     model.bodyRestitution[g] = body.restitution
+                    model.bodyAngularFriction[g] = SIMD2(body.torsionalFriction, body.rollingFriction)
                     model.bodyGravityScale[g] = body.gravityScale
                     localBody += 1
                 }

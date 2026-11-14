@@ -25,6 +25,7 @@ func steelClassify(_ error: Error) -> steel_status {
     case let error as FPGSResidentError:
         switch error {
         case .failedWorlds: return steel_status(STEEL_ERROR_SIM_FAILED)
+        case .contactsIncomplete: return steel_status(STEEL_ERROR_CAPACITY)
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         case .reentrant, .invalidWorlds, .invalidState, .foreignSnapshot:
             return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
@@ -57,11 +58,67 @@ nonisolated(unsafe) private var shaderDirectoryString: UnsafeMutablePointer<CCha
 
 // MARK: - Model
 
-/// Template for one world: a list of articulations, each a list of links.
-/// Validates eagerly, because FPGSModel/FPGSJoint construction uses
-/// preconditions that would terminate the host process.
+/// C strings owned by a model and every sim built from it (names returned by
+/// the info queries stay valid as long as either lives).
+final class SteelNameTable {
+    private var storage: [UnsafeMutablePointer<CChar>] = []
+    private let empty = strdup("")!
+    func intern(_ value: String) -> UnsafePointer<CChar> {
+        guard !value.isEmpty else { return UnsafePointer(empty) }
+        let copy = strdup(value)!
+        storage.append(copy)
+        return UnsafePointer(copy)
+    }
+    deinit {
+        storage.forEach { free($0) }
+        free(empty)
+    }
+}
+
+/// One collision shape, model-wide.
+struct SteelShapeRecord {
+    var link: Int
+    var type: steel_shape_type
+    var size: SIMD3<Float>
+    var pose: Transform
+    var friction: Float
+    var restitution: Float
+    var group: UInt32
+    var vertices: [F3]
+
+    /// A centred primitive the built-in narrow phase represents exactly.
+    var builtIn: FPGSShape? {
+        guard group == 0, pose == .identity else { return nil }
+        switch type {
+        case steel_shape_type(STEEL_SHAPE_SPHERE): return .sphere(radius: size.x)
+        case steel_shape_type(STEEL_SHAPE_BOX): return .box(size)
+        case steel_shape_type(STEEL_SHAPE_CAPSULE): return .capsule(radius: size.x, halfLength: size.y)
+        default: return nil
+        }
+    }
+}
+
+/// One link: its descriptor (name pointers cleared) and copied names.
+struct SteelLinkRecord {
+    var desc: steel_link_desc
+    var name: UnsafePointer<CChar>
+    var jointName: UnsafePointer<CChar>
+    var articulation: Int
+    /// Model-wide index of the parent link, -1 = world.
+    var parent: Int
+}
+
+/// Template for one world: a list of articulations, each a list of links,
+/// plus collision shapes and filters. Validates eagerly, because
+/// FPGSModel/FPGSJoint construction uses preconditions that would terminate
+/// the host process.
 final class SteelModelBuilder {
     private(set) var articulations: [[steel_link_desc]] = []
+    private(set) var links: [SteelLinkRecord] = []
+    private(set) var shapes: [SteelShapeRecord] = []
+    private(set) var filters: [(Int, Int)] = []
+    let names = SteelNameTable()
+    private var linkNames: [String: Int] = [:]
     var gravity = SIMD3<Float>(0, 0, -9.81)
     var ground: (enabled: Bool, friction: Float, restitution: Float) = (false, 0.8, 0)
 
@@ -113,51 +170,160 @@ final class SteelModelBuilder {
         guard link.restitution.isFinite, link.restitution >= 0, link.restitution <= 1 else {
             throw SteelCError.invalid("link \(index): restitution must be in [0, 1] (got \(link.restitution))")
         }
-        _ = try shape(link, index: index)
         for rotation in [link.parent_anchor.rotation, link.child_anchor.rotation] where simd_length(SIMD4(tuple4(rotation))) < 1e-6 {
             throw SteelCError.invalid("link \(index): anchor rotation quaternion is zero")
         }
         if (type == .revolute || type == .prismatic) && simd_length(SIMD3(tuple3(link.axis))) < 1e-6 {
             throw SteelCError.invalid("link \(index): joint axis is zero")
         }
-        articulations[articulations.count - 1].append(link)
+        let global = links.count
+        var own: SteelShapeRecord?
+        if link.shape_type != steel_shape_type(STEEL_SHAPE_NONE) {
+            guard [STEEL_SHAPE_SPHERE, STEEL_SHAPE_BOX, STEEL_SHAPE_CAPSULE].map(steel_shape_type.init).contains(link.shape_type) else {
+                throw SteelCError.invalid("link \(index): shape_type \(link.shape_type) is not a sphere, box or capsule; "
+                    + "add tori and hulls with steel_model_add_shape")
+            }
+            own = try Self.shape(link: global, type: link.shape_type, size: SIMD3(tuple3(link.shape_size)),
+                                 pose: .identity, friction: link.friction, restitution: link.restitution,
+                                 group: 0, vertices: [], what: "link \(index)")
+        }
+        let name = link.name.map { String(cString: $0) } ?? ""
+        let jointName = link.joint_name.map { String(cString: $0) } ?? ""
+        if !name.isEmpty {
+            guard linkNames[name] == nil else { throw SteelCError.invalid("link name \"\(name)\" is used twice") }
+        }
+        if !jointName.isEmpty, links.contains(where: { String(cString: $0.jointName) == jointName }) {
+            throw SteelCError.invalid("joint name \"\(jointName)\" is used twice")
+        }
+        var stored = link
+        stored.name = nil
+        stored.joint_name = nil
+        let first = links.count - Int(index)
+        links.append(SteelLinkRecord(desc: stored, name: names.intern(name), jointName: names.intern(jointName),
+                                     articulation: articulations.count - 1,
+                                     parent: link.parent < 0 ? -1 : first + Int(link.parent)))
+        if !name.isEmpty { linkNames[name] = global }
+        if let own { shapes.append(own) }
+        articulations[articulations.count - 1].append(stored)
         return index
     }
 
-    /// The collision shape of a link, validated.
-    func shape(_ link: steel_link_desc, index: Int32) throws -> FPGSShape {
-        let size = tuple3(link.shape_size)
-        func positive(_ values: ArraySlice<Float>) throws {
-            guard values.allSatisfy({ $0 > 0 }) else {
-                throw SteelCError.invalid("link \(index): shape_size \(Array(values)) must be positive")
+    /// A validated shape record.
+    static func shape(link: Int, type: steel_shape_type, size: SIMD3<Float>, pose: Transform, friction: Float,
+                      restitution: Float, group: UInt32, vertices: [F3], what: String) throws -> SteelShapeRecord {
+        func positive(_ count: Int) throws {
+            guard (0..<count).allSatisfy({ size[$0] > 0 && size[$0].isFinite }) else {
+                throw SteelCError.invalid("\(what): shape size \(size) must be positive and finite")
             }
         }
-        switch link.shape_type {
-        case steel_shape_type(STEEL_SHAPE_NONE): return .none
-        case steel_shape_type(STEEL_SHAPE_SPHERE): try positive(size[0..<1]); return .sphere(radius: size[0])
-        case steel_shape_type(STEEL_SHAPE_BOX): try positive(size[0..<3]); return .box(F3(size[0], size[1], size[2]))
+        switch type {
+        case steel_shape_type(STEEL_SHAPE_SPHERE): try positive(1)
+        case steel_shape_type(STEEL_SHAPE_BOX): try positive(3)
         case steel_shape_type(STEEL_SHAPE_CAPSULE):
-            try positive(size[0..<1])
-            guard size[1] >= 0 else { throw SteelCError.invalid("link \(index): capsule half length is negative") }
-            return .capsule(radius: size[0], halfLength: size[1])
-        default: throw SteelCError.invalid("link \(index): unknown shape type \(link.shape_type)")
+            try positive(1)
+            guard size.y >= 0, size.y.isFinite else { throw SteelCError.invalid("\(what): capsule half length is negative") }
+        case steel_shape_type(STEEL_SHAPE_TORUS):
+            try positive(2)
+            guard size.y < size.x else { throw SteelCError.invalid("\(what): torus minor radius must be below the major radius") }
+        case steel_shape_type(STEEL_SHAPE_CONVEX_HULL):
+            guard (4...256).contains(vertices.count) else {
+                throw SteelCError.invalid("\(what): a convex hull needs 4 to 256 vertices (got \(vertices.count))")
+            }
+            guard vertices.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+                throw SteelCError.invalid("\(what): convex hull vertices must be finite")
+            }
+            let lo = vertices.reduce(F3(repeating: .infinity)) { simd_min($0, $1) }
+            let hi = vertices.reduce(F3(repeating: -.infinity)) { simd_max($0, $1) }
+            guard (0..<3).allSatisfy({ hi[$0] - lo[$0] > 1e-6 }) else {
+                throw SteelCError.invalid("\(what): convex hull vertices are degenerate (flat)")
+            }
+        default: throw SteelCError.invalid("\(what): unknown shape type \(type)")
         }
+        guard friction.isFinite, friction >= 0 else { throw SteelCError.invalid("\(what): friction must be finite and nonnegative") }
+        guard restitution.isFinite, restitution >= 0, restitution <= 1 else {
+            throw SteelCError.invalid("\(what): restitution must be in [0, 1]")
+        }
+        guard [pose.position.x, pose.position.y, pose.position.z].allSatisfy(\.isFinite) else {
+            throw SteelCError.invalid("\(what): shape pose must be finite")
+        }
+        return SteelShapeRecord(link: link, type: type, size: size, pose: pose, friction: friction,
+                                restitution: restitution, group: group, vertices: vertices)
     }
 
-    /// Instantiate `worlds` replicas. Contacts come from the solver's built-in
-    /// narrow phase over these shapes and the ground plane; a link never
-    /// collides with its parent link.
-    func makeModel(worlds: Int) throws -> FPGSModel {
+    func addShape(link: Int, _ desc: steel_shape_desc) throws -> Int32 {
+        guard desc.struct_size == UInt32(MemoryLayout<steel_shape_desc>.size) else {
+            throw SteelCError.invalid("steel_shape_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_shape_desc>.size)")
+        }
+        guard links.indices.contains(link) else {
+            throw SteelCError.invalid("shape link \(link) is not one of the \(links.count) links added so far")
+        }
+        let r = desc.pose.rotation
+        guard tuple4(r).allSatisfy(\.isFinite), simd_length(SIMD4(tuple4(r))) > 1e-6 else {
+            throw SteelCError.invalid("link \(link): shape rotation must be a finite nonzero quaternion")
+        }
+        var vertices: [F3] = []
+        if desc.type == steel_shape_type(STEEL_SHAPE_CONVEX_HULL) {
+            guard let pointer = desc.vertices, desc.vertex_count > 0 else {
+                throw SteelCError.invalid("link \(link): a convex hull needs vertices")
+            }
+            vertices = (0..<Int(desc.vertex_count)).map { F3(pointer[$0 * 3], pointer[$0 * 3 + 1], pointer[$0 * 3 + 2]) }
+        }
+        shapes.append(try Self.shape(link: link, type: desc.type, size: SIMD3(tuple3(desc.size)),
+                                     pose: transform(desc.pose), friction: desc.friction,
+                                     restitution: desc.restitution, group: desc.collision_group,
+                                     vertices: vertices, what: "link \(link)"))
+        return Int32(shapes.count - 1)
+    }
+
+    func filterShapePair(_ a: Int, _ b: Int) throws {
+        guard shapes.indices.contains(a), shapes.indices.contains(b), a != b else {
+            throw SteelCError.invalid("shape pair (\(a), \(b)) must name two different shapes of the \(shapes.count) added")
+        }
+        filters.append((min(a, b), max(a, b)))
+    }
+
+    /// Shapes the built-in narrow phase cannot represent, or nil when it can.
+    var builtInObstacle: String? {
+        if let filter = filters.first { return "shape-pair filter (\(filter.0), \(filter.1))" }
+        var count = [Int](repeating: 0, count: links.count)
+        for (index, shape) in shapes.enumerated() {
+            count[shape.link] += 1
+            if count[shape.link] > 1 { return "link \(shape.link) has several shapes" }
+            if shape.builtIn == nil {
+                let kind = ["none", "sphere", "box", "capsule", "torus", "convex hull"][Int(shape.type)]
+                if shape.group != 0 { return "shape \(index) has collision group \(shape.group)" }
+                if shape.pose != .identity { return "shape \(index) (\(kind)) is not centred on its link" }
+                return "shape \(index) is a \(kind)"
+            }
+        }
+        return nil
+    }
+
+
+    /// Instantiate `worlds` replicas. With `builtInShapes` the links carry
+    /// their shape for the built-in narrow phase (and the ground plane is
+    /// the model's); otherwise contacts come from the collision pipeline and
+    /// the model has no shapes. A link never collides with its parent link.
+    func makeModel(worlds: Int, builtInShapes: Bool) throws -> FPGSModel {
         let nonEmpty = articulations.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { throw SteelCError.invalid("model has no links") }
         var bodyBase = 0
         var excluded = Set<UInt64>()
-        let built = try nonEmpty.map { links -> FPGSArticulation in
+        var shapeOf = [FPGSShape](repeating: .none, count: links.count)
+        var frictionOf = links.map(\.desc.friction), restitutionOf = links.map(\.desc.restitution)
+        if builtInShapes {
+            for shape in shapes {
+                shapeOf[shape.link] = shape.builtIn ?? .none
+                frictionOf[shape.link] = shape.friction
+                restitutionOf[shape.link] = shape.restitution
+            }
+        }
+        let built = nonEmpty.map { links -> FPGSArticulation in
             defer { bodyBase += links.count }
-            let bodies = try links.enumerated().map { index, link in
+            let bodies = links.enumerated().map { index, link in
                 FPGSBody(mass: link.mass, inertia: F3(tuple3(link.inertia)), com: F3(tuple3(link.com)),
-                         shape: try shape(link, index: Int32(index)), friction: link.friction,
-                         restitution: link.restitution, gravityScale: link.gravity_scale)
+                         shape: shapeOf[bodyBase + index], friction: frictionOf[bodyBase + index],
+                         restitution: restitutionOf[bodyBase + index], gravityScale: link.gravity_scale)
             }
             let joints = links.enumerated().map { index, link in
                 FPGSJoint(type: FPGSJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
@@ -176,19 +342,51 @@ final class SteelModelBuilder {
         }
         var model = FPGSModel(articulations: built, worlds: worlds, gravity: F3(gravity))
         model.collisionExcluded = excluded
-        model.groundEnabled = ground.enabled
+        model.groundEnabled = builtInShapes && ground.enabled
         model.groundFriction = ground.friction
         model.groundRestitution = ground.restitution
         return model
     }
 
-    var linkCount: Int { articulations.reduce(0) { $0 + $1.count } }
+    var linkCount: Int { links.count }
+
+    /// Layout of a link from joint types alone (model order), as FPGSModel lays it out.
+    func linkInfo(_ link: Int, coordStart: Int? = nil, dofStart: Int? = nil) throws -> steel_link_info {
+        guard links.indices.contains(link) else {
+            throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
+        }
+        var coord = 0, dof = 0
+        for record in links[..<link] {
+            let type = FPGSJointType(rawValue: record.desc.joint_type)!
+            coord += type.coordCount
+            dof += type.dofCount
+        }
+        let record = links[link]
+        let type = FPGSJointType(rawValue: record.desc.joint_type)!
+        var info = steel_link_info()
+        info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
+        info.name = record.name
+        info.joint_name = record.jointName
+        info.joint_type = record.desc.joint_type
+        info.parent = Int32(record.parent)
+        info.articulation = UInt32(record.articulation)
+        info.coord_start = UInt32(coordStart ?? coord)
+        info.coord_count = UInt32(type.coordCount)
+        info.dof_start = UInt32(dofStart ?? dof)
+        info.dof_count = UInt32(type.dofCount)
+        info.shape_count = UInt32(shapes.filter { $0.link == link }.count)
+        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.limit_lower = record.desc.limit_lower
+        info.limit_upper = record.desc.limit_upper
+        info.effort_limit = record.desc.effort_limit
+        return info
+    }
 }
 
 private func tuple3(_ t: (Float, Float, Float)) -> [Float] { [t.0, t.1, t.2] }
 private func tuple4(_ t: (Float, Float, Float, Float)) -> [Float] { [t.0, t.1, t.2, t.3] }
 
-private func transform(_ t: steel_transform) -> Transform {
+func transform(_ t: steel_transform) -> Transform {
     let r = t.rotation
     let q = simd_normalize(simd_quatf(ix: r.0, iy: r.1, iz: r.2, r: r.3))
     return Transform(position: F3(t.position.0, t.position.1, t.position.2), rotation: q)
@@ -209,6 +407,12 @@ final class SteelSimulation {
     let dt: Float
     let resident: FPGSResidentSolver
     private let model: FPGSModel
+    /// Link records, names and shapes as the model was when the sim was created.
+    let links: [SteelLinkRecord]
+    let shapeLinks: [Int]
+    let names: SteelNameTable
+    /// The collision pipeline, when contacts come from it.
+    let pipeline: SteelCollisionPipeline?
     private var bindings: [Int: (buffer: MTLBuffer, offset: Int)] = [:]
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
@@ -254,15 +458,43 @@ final class SteelSimulation {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        var model = try builder.makeModel(worlds: worlds)
-        try Self.applyWorldParameters(desc, to: &model)
+        let obstacle = builder.builtInObstacle
+        let usePipeline: Bool
+        switch desc.contacts {
+        case steel_contacts(STEEL_CONTACTS_AUTO): usePipeline = obstacle != nil
+        case steel_contacts(STEEL_CONTACTS_BUILT_IN):
+            if let obstacle {
+                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED),
+                    "the built-in narrow phase cannot represent this model: \(obstacle); use the collision pipeline")
+            }
+            usePipeline = false
+        case steel_contacts(STEEL_CONTACTS_PIPELINE): usePipeline = true
+        default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
+        }
+        var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
+        let linkFriction = try Self.applyWorldParameters(desc, to: &model)
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         let capacity = FPGSCapacity(maxRowsPerWorld: Int(desc.max_rows_per_world),
                                     maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
-        resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
-                                          capacity: capacity, configuration: configuration,
-                                          failurePolicy: policy, device: device)
+        if usePipeline {
+            let pipeline = try SteelCollisionPipeline(builder: builder, worlds: worlds, dt: desc.dt,
+                                                      linkFriction: linkFriction, device: device)
+            model.contactBodyOfShape = pipeline.contactBodyOfShape
+            resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model),
+                producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
+                configuration: configuration, failurePolicy: policy)
+            self.pipeline = pipeline
+        } else {
+            resident = try FPGSResidentSolver(model: model, initialState: FPGSState(model: model), options: options,
+                                              capacity: capacity, configuration: configuration,
+                                              failurePolicy: policy, device: device)
+            pipeline = nil
+        }
+        links = builder.links
+        shapeLinks = builder.shapes.map(\.link)
+        names = builder.names
         self.device = device
         self.model = model
         self.worlds = worlds
@@ -275,7 +507,9 @@ final class SteelSimulation {
     /// Per-world masses, frictions and drive gains (domain randomization).
     /// Every replica starts from the same template, so world w owns bodies
     /// [w * links, (w + 1) * links) and DOFs [w * dofs, (w + 1) * dofs).
-    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout FPGSModel) throws {
+    /// Returns the per-world link frictions, which the collision pipeline applies to the shapes.
+    @discardableResult
+    static func applyWorldParameters(_ desc: steel_sim_desc, to model: inout FPGSModel) throws -> [Float]? {
         let bodies = model.bodyCount, dofs = model.dofCount
         func values(_ pointer: UnsafePointer<Float>?, _ count: Int, _ name: String,
                     _ valid: (Float) -> Bool) throws -> [Float]? {
@@ -292,15 +526,15 @@ final class SteelSimulation {
                 model.bodyInertia[body] *= scale[body]
             }
         }
-        if let friction = try values(desc.link_friction, bodies, "link_friction", { $0 >= 0 }) {
-            model.bodyFriction = friction
-        }
+        let friction = try values(desc.link_friction, bodies, "link_friction", { $0 >= 0 })
+        if let friction { model.bodyFriction = friction }
         if let scale = try values(desc.drive_gain_scale, dofs, "drive_gain_scale", { $0 >= 0 }) {
             for dof in 0..<dofs {
                 model.targetKe[dof] *= scale[dof]
                 model.targetKd[dof] *= scale[dof]
             }
         }
+        return friction
     }
 
     /// The MTLBuffer, byte offset, shape and direction of a buffer id.
@@ -439,8 +673,38 @@ final class SteelSimulation {
         for failure in resident.lastRunFailures {
             if failure.rowCapacityExceeded { status[failure.world] |= UInt8(STEEL_WORLD_LAST_CAPACITY) }
             if failure.nonFinite { status[failure.world] |= UInt8(STEEL_WORLD_LAST_NON_FINITE) }
+            if failure.contactsIncomplete { status[failure.world] |= UInt8(STEEL_WORLD_LAST_CONTACTS) }
         }
         return status
+    }
+}
+
+extension SteelSimulation {
+    /// Names and layout of a link; coordinate and dof starts from the solver's model.
+    func linkInfo(_ link: Int) throws -> steel_link_info {
+        guard links.indices.contains(link) else {
+            throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
+        }
+        let record = links[link]
+        let type = FPGSJointType(rawValue: record.desc.joint_type)!
+        var info = steel_link_info()
+        info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
+        info.name = record.name
+        info.joint_name = record.jointName
+        info.joint_type = record.desc.joint_type
+        info.parent = Int32(record.parent)
+        info.articulation = UInt32(record.articulation)
+        // FPGS joint j of world 0 is model-wide link j.
+        info.coord_start = UInt32(model.jointQStart[link])
+        info.coord_count = UInt32(type.coordCount)
+        info.dof_start = UInt32(model.jointQdStart[link])
+        info.dof_count = UInt32(type.dofCount)
+        info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
+        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.limit_lower = record.desc.limit_lower
+        info.limit_upper = record.desc.limit_upper
+        info.effort_limit = record.desc.effort_limit
+        return info
     }
 }
 

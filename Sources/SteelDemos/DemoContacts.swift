@@ -50,6 +50,15 @@ public struct DemoContacts {
         binding = try RigidContactBinding(template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfFPGSBody,
                                           worlds: worlds)
     }
+
+    /// Collision-scene body of every FPGS body, all worlds, world-major.
+    var bodyTargets: [Int] { binding.bodyTargets }
+    var worldOrigins: [F3] { binding.worldOrigins }
+
+    /// SteelCollision's Metal producer for this scene, configured for the solver's worlds.
+    func makeGPUProducer() throws -> RigidContactGPUProducer {
+        try binding.makeGPUProducer(maxPairsPerBody: DemoContacts.producerPairsPerBody)
+    }
 }
 
 /// The producer of one `DemoSolver`, and the forward kinematics that publish
@@ -73,7 +82,7 @@ final class DemoContactFeed {
             gpu = nil
         case .metal:
             cpu = nil
-            gpu = try contacts.binding.makeGPUProducer(maxPairsPerBody: DemoContacts.producerPairsPerBody)
+            gpu = try contacts.makeGPUProducer()
         }
     }
 

@@ -23,6 +23,7 @@ final class GoldenReplayTests: XCTestCase {
         let tolerance = try Tolerance.load(name)
         let reference = golden.trajectory()
         let trajectory = try replay(compiled, steps: golden.meta.steps, events: golden.meta.events, backend: backend)
+        trajectory.dumpIfRequested(name, backend)
         let result = compare(trajectory, reference, tolerance: tolerance.accumulated, horizon: tolerance.horizon,
                              quaternionStarts: compiled.sceneQuaternionStarts, name: name, backend: backend.rawValue)
         print("GOLDEN \(result)")
@@ -32,8 +33,8 @@ final class GoldenReplayTests: XCTestCase {
         XCTAssertTrue(result.passed, "\(result)")
     }
 
-    func testBoxDropCPU() throws { try run("box_drop", .cpu, expectedFailure: Known.landing("step 49: body_pos 3.2e-6 m > 2e-6, body_lin_vel 7.4e-4 m/s")) }
-    func testBoxDropMetal() throws { try run("box_drop", .metal, expectedFailure: Known.landing("step 49: body_pos 3.2e-6 m > 2e-6, body_lin_vel 7.4e-4 m/s")) }
+    func testBoxDropCPU() throws { try run("box_drop", .cpu) }
+    func testBoxDropMetal() throws { try run("box_drop", .metal) }
     func testInclineStickCPU() throws { try run("incline_stick", .cpu) }
     func testInclineStickMetal() throws { try run("incline_stick", .metal) }
     func testInclineSlipCPU() throws { try run("incline_slip", .cpu) }
@@ -42,21 +43,35 @@ final class GoldenReplayTests: XCTestCase {
     func testChainMetal() throws { try run("chain", .metal) }
     func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu) }
     func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal) }
-    func testFloatingBaseCPU() throws { try run("floating_base", .cpu, expectedFailure: Known.floatingBase("body_pos 5.1e-5 m > 5e-5 at step 33")) }
-    func testFloatingBaseMetal() throws { try run("floating_base", .metal, expectedFailure: Known.floatingBase("body_pos 5.1e-5 m > 5e-5 at step 33")) }
-    func testMultiWorldCPU() throws { try run("multi_world", .cpu, expectedFailure: Known.multiWorld) }
-    func testMultiWorldMetal() throws { try run("multi_world", .metal, expectedFailure: Known.multiWorld) }
+    func testFloatingBaseCPU() throws { try run("floating_base", .cpu) }
+    func testFloatingBaseMetal() throws { try run("floating_base", .metal) }
+    func testMultiWorldCPU() throws { try run("multi_world", .cpu) }
+    func testMultiWorldMetal() throws { try run("multi_world", .metal) }
     func testResetWorldsCPU() throws { try run("reset_worlds", .cpu) }
     func testResetWorldsMetal() throws { try run("reset_worlds", .metal) }
+
+    // Friction and restitution (Documentation/Friction.md).
+    func testBoxSlideCPU() throws { try run("box_slide", .cpu) }
+    func testBoxSlideMetal() throws { try run("box_slide", .metal) }
+    func testBoxSlidePointCPU() throws { try run("box_slide_point", .cpu) }
+    func testBoxSlidePointMetal() throws { try run("box_slide_point", .metal) }
+    func testBoxSlideSharedCPU() throws { try run("box_slide_shared", .cpu) }
+    func testBoxSlideSharedMetal() throws { try run("box_slide_shared", .metal) }
+    func testBoxSpinCPU() throws { try run("box_spin", .cpu) }
+    func testBoxSpinMetal() throws { try run("box_spin", .metal) }
+    func testInclineCombineCPU() throws { try run("incline_combine", .cpu) }
+    func testInclineCombineMetal() throws { try run("incline_combine", .metal) }
+    func testBounceCPU() throws { try run("bounce", .cpu) }
+    func testBounceMetal() throws { try run("bounce", .metal) }
 
     /// Newton's `articulated_contact_response="propagation"` with `solve_mode="colored"` (which
     /// Newton's CPU path runs as the serial propagation sweep): FPGS's propagation response, Metal in
     /// serial mode (the serial propagation order, as on Newton's CPU).
     func testFloatingBasePropagationCPU() throws {
-        try run("floating_base_propagation", .cpu, expectedFailure: Known.floatingBase("body_rot 2.05e-4 > 2e-4 at step 25"))
+        try run("floating_base_propagation", .cpu, expectedFailure: Known.propagationLanding)
     }
     func testFloatingBasePropagationMetal() throws {
-        try run("floating_base_propagation", .metal, expectedFailure: Known.floatingBase("body_rot 2.05e-4 > 2e-4 at step 25"))
+        try run("floating_base_propagation", .metal, expectedFailure: Known.propagationLanding)
     }
 }
 
@@ -89,14 +104,8 @@ final class GoldenOneStepTests: XCTestCase {
 /// Diagnosed solver differences (Documentation/Conformance.md, "Diagnosed differences"). Each
 /// replay that fails because of one carries the reason as its XCTExpectFailure message.
 enum Known {
-    static func landing(_ size: String) -> String {
-        "Landing step under FPGSOptions.newtonSteel (D1, D2, D4 closed): the first contact step differs slightly (\(size)); free fall and the resting phase match. Not yet isolated; candidates are D6 (point rows with FPGS's static anchors vs Steel's persistent friction patches) and Steel's contact reduction."
-    }
-    static func floatingBase(_ size: String) -> String {
-        "Floating base under FPGSOptions.newtonSteel (D1, D2, D4 closed): \(size), growing in flight before the landing; free-root integration is not yet Newton's (D5, angular damping inside the solve vs after integration, is the main suspect), then the landing contacts as in box_drop."
-    }
     static func oneStep(_ size: String) -> String {
         "One-step residual under FPGSOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
     }
-    static let multiWorld = "Under FPGSOptions.newtonSteel the chains match (D2, D4 closed); each world's box leaves tolerance at its landing step (body_pos 2.6e-4 m at step 41) as in box_drop, and the tilted boxes then tumble differently."
+    static let propagationLanding = "Propagation response under FPGSOptions.newtonSteel with Steel's friction patches and free-root integration (D1, D2, D4, D5, D6 closed; the immediate-response floating_base passes): the flight matches to 1e-7 m, the first leg contact (step 51, one capsule-end anchor on an articulated link) leaves tolerance at step 52 (body_pos 5.8e-5 m > 5e-5), identically on CPU and Metal, and also with point friction on both sides. Not yet isolated; the immediate response with the same contacts matches, so the difference is in the propagation sweep."
 }

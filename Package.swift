@@ -50,7 +50,7 @@ let package = Package(
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
-        .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal"], path: "Sources/SteelC/Swift"),
+        .target(name: "SteelC", dependencies: ["CSteel", "SteelCore", "SteelMetal", "SteelCollision"], path: "Sources/SteelC/Swift"),
         // Compiler tests on native descriptions.
         .testTarget(name: "SteelSceneTests", dependencies: ["SteelScene", "SteelCore", "SteelMetal", "SteelCollision", "SteelDemos"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal

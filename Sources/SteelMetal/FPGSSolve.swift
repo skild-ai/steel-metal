@@ -198,8 +198,8 @@ extension FPGSCPUSolver {
             if bRaw == -1 {
                 collideWithGroundPlane(a, poseA, shapeA, margin: margin,
                                        world: world,
-                                       friction: 0.5 * (fA + model.groundFriction),
-                                       restitution: 0.5 * (rA + model.groundRestitution),
+                                       friction: options.frictionCombine.combine(fA, model.groundFriction),
+                                       restitution: options.restitutionCombine.combine(rA, model.groundRestitution),
                                        identityBase: identityBase,
                                        into: &contacts)
                 continue
@@ -211,8 +211,8 @@ extension FPGSCPUSolver {
                     bodyA: a, poseA: poseA, shapeA: shapeA,
                     bodyB: -1, poseB: model.staticPoses[k],
                     shapeB: model.staticShapes[k],
-                    friction: 0.5 * (fA + model.staticFriction[k]),
-                    restitution: 0.5 * (rA + model.staticRestitution[k]),
+                    friction: options.frictionCombine.combine(fA, model.staticFriction[k]),
+                    restitution: options.restitutionCombine.combine(rA, model.staticRestitution[k]),
                     into: &contacts)
                 continue
             }
@@ -221,8 +221,8 @@ extension FPGSCPUSolver {
                 world: world, margin: margin, identityBase: identityBase,
                 bodyA: a, poseA: poseA, shapeA: shapeA,
                 bodyB: b, poseB: bodyQ[b], shapeB: model.bodyShape[b],
-                friction: 0.5 * (fA + model.bodyFriction[b]),
-                restitution: 0.5 * (rA + model.bodyRestitution[b]),
+                friction: options.frictionCombine.combine(fA, model.bodyFriction[b]),
+                restitution: options.restitutionCombine.combine(rA, model.bodyRestitution[b]),
                 into: &contacts)
         }
         return contacts
@@ -545,11 +545,12 @@ extension FPGSCPUSolver {
             // lower witnesses at the same planar projection; its normal
             // inequality is redundant, including angular point velocities.
             let down = pose.rotation.inverse.act(F3(0,0,-1))
-            var k = 0
-            for sx in [Float(-1), 1] {
+            // Newton's corner order (x fastest, then y, then z): the slot is
+            // the corner's index in it, so rows follow Newton's contact order.
+            for sz in [Float(-1), 1] {
                 for sy in [Float(-1), 1] {
-                    for sz in [Float(-1), 1] {
-                        defer { k += 1 }
+                    for sx in [Float(-1), 1] {
+                        let k = (sz > 0 ? 4 : 0) + (sy > 0 ? 2 : 0) + (sx > 0 ? 1 : 0)
                         guard sx*down.x > 0 || sy*down.y > 0 || sz*down.z > 0 else { continue }
                         let corner = pose.point(F3(sx * half.x, sy * half.y,
                                                    sz * half.z))
@@ -1072,6 +1073,27 @@ extension FPGSCPUSolver {
                     positionLambdaSnapshot[world][i]))
             }
         }
+        // Dry joint friction (Newton enable_joint_friction): after the limit
+        // and drive rows, as Newton builds them after its joint limits. One
+        // row per DOF of a prismatic, revolute or ball joint, cold-started.
+        for j in 0..<model.jointCount {
+            let type = FPGSJointType(rawValue: model.jointType[j])!
+            guard type == .revolute || type == .prismatic || type == .ball else { continue }
+            let art = Int(model.jointArticulation[j])
+            let world = Int(model.articulationWorld[art])
+            let base = Int(model.articulationDofStart[art])
+            for d in Int(model.jointQdStart[j])..<Int(model.jointQdStart[j + 1]) {
+                let friction = model.jointFriction[d]
+                guard friction > 0, friction.isFinite else { continue }
+                appendRow(world: world) { r, i in
+                    r.blockStart[i] = SIMD2(Int32(base), -1)
+                    r.blockWidth[i] = SIMD2(model.articulationDofCount[art], 0)
+                    r.J[i * rowStride + d - base] = 1
+                    r.type[i] = .jointFriction
+                    r.restitution[i] = friction * dt
+                }
+            }
+        }
         for w in 0..<model.worldCount { rows[w].limitEnd = rows[w].count }
 
         // 1b. Loop-closure bilateral rows: 3 point-coincidence axes, plus 3
@@ -1182,6 +1204,42 @@ extension FPGSCPUSolver {
         // friction pair, polygon-coupled tipping moments, torsion). Everything else gets
         // classic per-contact triples. Contacts arrive pair-major, so pair
         // groups are contiguous runs of identity/8.
+        // One contact row along `direction`: the Jacobian at `pointA` on A
+        // and `pointB` on B, the surface motion as target velocity.
+        func contactRow(_ contact: ContactPoint, direction: F3, pointA: F3, pointB: F3,
+                        _ configure: (Rows, Int) -> Void) {
+            let sameArt = contact.bodyA >= 0 && contact.bodyB >= 0
+                && model.jointArticulation[jointOfBody(contact.bodyA)]
+                    == model.jointArticulation[jointOfBody(contact.bodyB)]
+            appendRow(world: contact.world, reserved: true) { r, i in
+                self.accumulateBlock(&r, row: i, slot: 0,
+                                     body: contact.bodyA, sign: 1,
+                                     point: pointA, direction: direction)
+                // Same-articulation pairs merge into block 0 so the
+                // slice solve sees the combined test impulse once.
+                let sideSlot = (sameArt || contact.bodyA < 0) ? 0 : 1
+                self.accumulateBlock(&r, row: i, slot: sideSlot,
+                                     body: contact.bodyB, sign: -1,
+                                     point: pointB, direction: direction)
+                r.targetVelocity[i] = simd_dot(direction,
+                    contact.motionB.velocity(at: pointB) - contact.motionA.velocity(at: pointA))
+                configure(r, i)
+            }
+        }
+        // Warm start by contact identity: seed a contact's rows from last
+        // frame's converged values.
+        func seedContactRows(_ contact: ContactPoint, slot: Int, rowsInContact: [Int]) {
+            guard contact.identity >= 0 else { return }
+            let w = contact.world
+            for (offset, row) in rowsInContact.enumerated() where slot + offset < rows[w].count {
+                let id = FPGSWarmLayout.point(
+                    pair: contact.identity / FPGSWarmLayout.contactsPerPair,
+                    slot: contact.identity % FPGSWarmLayout.contactsPerPair,
+                    row: row)
+                rowIdentity[w][slot + offset] = id
+                rows[w].lambda[slot + offset] = warmLambda[id]
+            }
+        }
         func classicRows(_ contact: ContactPoint, bias: F3 = .zero, retained: Bool = false) {
             let w = contact.world
             let slotsNeeded = options.frictionEnabled ? 3 : 1
@@ -1190,23 +1248,9 @@ extension FPGSCPUSolver {
             let n = -contact.normal
             let phi = simd_dot(n, contact.pointA - contact.pointB)
             let (t0, t1) = tangentBasis(n)
-            let anchorA = contact.pointA
-            let anchorB = contact.pointB
             let slot = rows[w].count
-            let sameArt = contact.bodyA >= 0 && contact.bodyB >= 0
-                && model.jointArticulation[jointOfBody(contact.bodyA)]
-                    == model.jointArticulation[jointOfBody(contact.bodyB)]
-            func contactRow(direction: F3, type: RowType) {
-                appendRow(world: w, reserved: true) { r, i in
-                    self.accumulateBlock(&r, row: i, slot: 0,
-                                         body: contact.bodyA, sign: 1,
-                                         point: anchorA, direction: direction)
-                    // Same-articulation pairs merge into block 0 so the
-                    // slice solve sees the combined test impulse once.
-                    let sideSlot = (sameArt || contact.bodyA < 0) ? 0 : 1
-                    self.accumulateBlock(&r, row: i, slot: sideSlot,
-                                         body: contact.bodyB, sign: -1,
-                                         point: anchorB, direction: direction)
+            func row(direction: F3, type: RowType) {
+                contactRow(contact, direction: direction, pointA: contact.pointA, pointB: contact.pointB) { r, i in
                     r.type[i] = type
                     if type == .contact {
                         r.phi[i] = phi
@@ -1219,27 +1263,114 @@ extension FPGSCPUSolver {
                         r.restitution[i] = contact.staticFriction >= 0 && contact.staticFriction.isFinite
                             ? contact.staticFriction : contact.friction
                     }
-                    r.targetVelocity[i] = simd_dot(direction,
-                        contact.motionB.velocity(at: anchorB) - contact.motionA.velocity(at: anchorA))
                     r.mu[i] = contact.friction
                 }
             }
-            contactRow(direction: n, type: .contact)
+            row(direction: n, type: .contact)
             if options.frictionEnabled {
-                contactRow(direction: t0, type: .friction)
-                contactRow(direction: t1, type: .friction)
+                row(direction: t0, type: .friction)
+                row(direction: t1, type: .friction)
             }
-            // Warm start by contact identity: seed this contact triple's
-            // impulses from last frame's converged values.
-            if contact.identity >= 0 {
-                let nRows = options.frictionEnabled ? 3 : 1
-                for r in 0..<nRows where slot + r < rows[w].count {
-                    let id = FPGSWarmLayout.point(
-                        pair: contact.identity / FPGSWarmLayout.contactsPerPair,
-                        slot: contact.identity % FPGSWarmLayout.contactsPerPair,
-                        row: r)
-                    rowIdentity[w][slot + r] = id
-                    rows[w].lambda[slot + r] = warmLambda[id]
+            seedContactRows(contact, slot: slot, rowsInContact: options.frictionEnabled ? [0, 1, 2] : [0])
+        }
+
+        // Newton's fixed_normal friction (FPGSFrictionModel.newtonFixedNormal).
+        // Every contact keeps its normal row. With friction patches a region's
+        // rows are contiguous (members in contact order) and only its anchors
+        // carry friction rows, at the anchor location, with the coefficient
+        // divided by the anchor count and the region's normal rows as load
+        // (Newton `link_patch_rows`); the bias is `frictionAnchorBeta *
+        // displacement / dt` (`compute_world_contact_bias`). Point friction
+        // puts friction rows at every contact's witness points.
+        func newtonContactRows(_ group: ArraySlice<ContactPoint>, pairId: Int) {
+            let contacts = Array(group)
+            let patches = options.frictionAnchorBeta > 0 && options.frictionEnabled
+                ? buildFrictionPatches(group, pairId: pairId) : nil
+            let regions = patches?.regions ?? contacts.indices.map {
+                FPGSFrictionRegion(members: [$0], anchors: options.frictionEnabled
+                    ? [(contact: $0, location: .zero)] : [])
+            }
+            let w = contacts[0].world
+            for region in regions {
+                let firstAnchor = region.anchors.map(\.contact).min()
+                let angularRows = firstAnchor.map { c -> Int in
+                    let angular = freeRigidAngularFriction(contacts[c], pairId: pairId)
+                    return (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0)
+                } ?? 0
+                guard reserveRows(world: w, count: region.members.count + 2 * region.anchors.count + angularRows)
+                else { continue }
+                let regionStart = rows[w].count
+                var normalMask: Int32 = 0
+                for c in region.members {
+                    let contact = contacts[c]
+                    let n = -contact.normal
+                    let phi = simd_dot(n, contact.pointA - contact.pointB)
+                    let slot = rows[w].count
+                    normalMask |= 1 << Int32(slot - regionStart)
+                    // Newton's shared anchors (k contact_row_points): the witness midpoint.
+                    let midpoint = 0.5 * (contact.pointA + contact.pointB)
+                    let normalPoints = options.contactSharedAnchor
+                        ? (midpoint, midpoint) : (contact.pointA, contact.pointB)
+                    let pointFriction = options.contactSharedAnchor || options.contactFrictionSharedAnchor
+                        ? (midpoint, midpoint) : (contact.pointA, contact.pointB)
+                    contactRow(contact, direction: n, pointA: normalPoints.0, pointB: normalPoints.1) { r, i in
+                        r.type[i] = .contact
+                        r.phi[i] = phi
+                        r.restitution[i] = contact.restitution
+                        r.mu[i] = contact.friction
+                    }
+                    guard region.anchors.contains(where: { $0.contact == c }) else {
+                        seedContactRows(contact, slot: slot, rowsInContact: [0])
+                        continue
+                    }
+                    let anchor = patches?.anchors[c]
+                    let (t0, t1) = tangentBasis(n)
+                    for direction in [t0, t1] {
+                        contactRow(contact, direction: direction,
+                                   pointA: anchor?.location ?? pointFriction.0,
+                                   pointB: anchor?.location ?? pointFriction.1) { r, i in
+                            r.type[i] = .friction
+                            r.parent[i] = slot
+                            let mu = contact.friction * (anchor?.share ?? 1)
+                            r.mu[i] = mu
+                            r.restitution[i] = mu
+                            r.phi[i] = options.frictionAnchorBeta * simd_dot(anchor?.displacement ?? .zero, direction) / dt
+                        }
+                    }
+                    if anchor != nil { frictionPatchHistory[pairId].records[c].row = slot + 1 }
+                    seedContactRows(contact, slot: slot, rowsInContact: [0, 1, 2])
+                    // Free-rigid rolling pair and spin row on the region's first
+                    // anchor in contact order (Newton _first_patch_anchor),
+                    // with the region's whole coefficients.
+                    if c == region.anchors.map(\.contact).min() {
+                        let angular = freeRigidAngularFriction(contact, pairId: pairId)
+                        func angularRow(_ axis: F3, _ type: RowType, _ mu: Float) {
+                            appendRow(world: w, reserved: true) { r, i in
+                                self.accumulateAngularBlock(&r, row: i, slot: 0, body: contact.bodyA,
+                                                            sign: 1, direction: axis)
+                                let sameArt = contact.bodyA >= 0 && contact.bodyB >= 0
+                                    && self.model.jointArticulation[self.jointOfBody(contact.bodyA)]
+                                        == self.model.jointArticulation[self.jointOfBody(contact.bodyB)]
+                                self.accumulateAngularBlock(&r, row: i, slot: (sameArt || contact.bodyA < 0) ? 0 : 1,
+                                                            body: contact.bodyB, sign: -1, direction: axis)
+                                r.type[i] = type
+                                r.parent[i] = slot
+                                r.mu[i] = mu
+                                r.restitution[i] = mu
+                            }
+                        }
+                        if angular.y > 0 {
+                            angularRow(t0, .rolling, angular.y)
+                            angularRow(t1, .rolling, angular.y)
+                        }
+                        if angular.x > 0 { angularRow(n, .spin, angular.x) }
+                    }
+                }
+                if patches != nil {
+                    for i in regionStart..<rows[w].count
+                    where [.friction, .rolling, .spin].contains(rows[w].type[i]) {
+                        rows[w].frictionLoad[i] = SIMD2(Int32(regionStart), normalMask)
+                    }
                 }
             }
         }
@@ -1706,7 +1837,9 @@ extension FPGSCPUSolver {
                     }
                 }
             }
-            if coplanar {
+            if options.frictionModel == .newtonFixedNormal {
+                newtonContactRows(group, pairId: pairId)
+            } else if coplanar {
                 wrenchRows(group, pairId: pairId, affine: affine)
             } else {
                 seedPointWrench(group,pairId:pairId)
@@ -1786,6 +1919,7 @@ extension FPGSCPUSolver {
         rows[world].blockWidth[i] = SIMD2(0, 0)
         rows[world].slotBody[i] = SIMD2(-1, -1)
         rows[world].isPropagation[i] = false
+        rows[world].frictionLoad[i] = .zero
         let base = i * rowStride
         for k in base..<(base + rowStride) { rows[world].J[k] = 0 }
         fill(&rows[world], i)
@@ -1991,6 +2125,14 @@ extension FPGSCPUSolver {
                         rhs += scale * phi / dt
                     }
                     let e: Float = contact ? r.restitution[i] : 0
+                    if steelBias, contact, let rebound = fpgsSteelRebound(gap: phi,
+                        start: rowDotVelocity(w, i, qdWork) - r.targetVelocity[i],
+                        incident: rowDotVelocity(w, i, vHat) - r.targetVelocity[i],
+                        restitution: e, dt: dt, threshold: options.restitutionVelocityThreshold) {
+                        // Solved rigidly (no regularization), as an impact is not a spring.
+                        rhs = -r.targetVelocity[i] - rebound
+                        r.contactFlags[i] |= Self.contactHardTarget | Self.contactRebound
+                    }
                     if !steelBias, let impact = fpgsImpactTargets(gap: phi,
                         start: rowDotVelocity(w, i, qdWork)-r.targetVelocity[i],
                         predicted: rowDotVelocity(w, i, vHat)-r.targetVelocity[i],
@@ -2029,7 +2171,7 @@ extension FPGSCPUSolver {
                     }
                 case .patchMoment, .patchTipping:
                     rhs += options.beta*phi/dt
-                case .velocityLimit, .drive, .rotor:
+                case .velocityLimit, .drive, .rotor, .jointFriction, .rolling, .spin:
                     break
                 }
                 r.rhs[i] = rhs
@@ -2038,11 +2180,39 @@ extension FPGSCPUSolver {
     }
 
     func computeVelocityPassRhs(dt: Float) {
+        let steelBias = options.impactModel == .steelBias
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
                 let phi = r.phi[i]
                 var rhs = -r.targetVelocity[i]
+                if steelBias {
+                    // Newton's velocity-only rhs (kernels.py
+                    // compute_world_contact_velocity_bias): a fired rebound
+                    // keeps its target; an open contact whose end gap stays
+                    // open keeps its speculative allowance; a limit keeps phi/dt.
+                    switch r.type[i] {
+                    case .contact:
+                        if r.contactFlags[i] & Self.contactRebound != 0,
+                           let rebound = fpgsSteelRebound(gap: phi,
+                                start: rowDotVelocity(w, i, qdWork) - r.targetVelocity[i],
+                                incident: rowDotVelocity(w, i, vHat) - r.targetVelocity[i],
+                                restitution: r.restitution[i], dt: dt,
+                                threshold: options.restitutionVelocityThreshold) {
+                            rhs -= rebound
+                        } else if phi > 0,
+                                  phi + dt * (rowDotVelocity(w, i, vSnap) - r.targetVelocity[i])
+                                    > FPGSOptions.contactEndGapSlop {
+                            rhs += phi / dt
+                        }
+                    case .jointLimit:
+                        if phi >= 0 { rhs += phi / dt }
+                    default:
+                        break
+                    }
+                    r.rhsUnbiased[i] = rhs
+                    continue
+                }
                 switch r.type[i] {
                 case .contact, .jointLimit:
                     let e: Float = r.type[i] == .contact ? r.restitution[i] : 0
@@ -2068,7 +2238,8 @@ extension FPGSCPUSolver {
                 case .friction:
                     // Keep surface motion, omit only positional anchor recovery.
                     break
-                case .velocityLimit, .bilateral, .patchMoment, .patchTipping, .drive, .rotor:
+                case .velocityLimit, .bilateral, .patchMoment, .patchTipping, .drive, .rotor, .jointFriction,
+                     .rolling, .spin:
                     break
                 }
                 r.rhsUnbiased[i] = rhs
@@ -2190,12 +2361,14 @@ extension FPGSCPUSolver {
         // must not route the other tangent through a different material law.
         @inline(never)
         func tangentBlock(_ first: Int) -> Bool {
+            // A sliding pair follows its normal; a rolling pair (Newton's
+            // free-rigid angular rows) is solved on its disk the same way.
             guard first + 1 < m,
-                  r.type[first] == .friction,
-                  r.type[first + 1] == .friction else { return false }
+                  r.type[first] == .friction || r.type[first] == .rolling,
+                  r.type[first + 1] == r.type[first] else { return false }
             let parent = r.parent[first]
             let identity = rowIdentity[w][parent]
-            guard first == parent + 1,
+            guard first == parent + 1 || (r.type[first] == .rolling && r.type[first - 1] != .rolling),
                   r.parent[first + 1] == parent,
                   identity >= 0,
                   diagOf(first) > 0,
@@ -2245,7 +2418,7 @@ extension FPGSCPUSolver {
                 loadCandidate = old + solve(velocity)
             }
 
-            let normal = max(r.lambda[parent], 0)
+            let normal = frictionNormalLoad(r, first)
             var sliding = false
             var friction = dynamicMu
             if hasStaticBand {
@@ -2520,7 +2693,8 @@ extension FPGSCPUSolver {
             var deltaImpulse: Float
 
             switch r.type[i] {
-            case .drive:
+            case .drive, .jointFriction:
+                // Box [-cap, cap]: the drive's effort or the joint friction bound.
                 let cap = r.restitution[i]
                 new = min(max(new, -cap), cap)
                 deltaImpulse = new - old
@@ -2528,6 +2702,11 @@ extension FPGSCPUSolver {
                 // All built bilateral rows are consumed by the block
                 // path above. Retain a scalar fallback for corrupted or
                 // future row layouts instead of silently skipping one.
+                deltaImpulse = new - old
+            case .rolling, .spin:
+                // The spin box (and a rolling row whose pair has no response).
+                let radius = max(r.mu[i] * frictionNormalLoad(r, i), 0)
+                new = min(max(new, -radius), radius)
                 deltaImpulse = new - old
             case .patchMoment, .patchTipping:
                 // Tipping was consumed above; only spin reaches here.
@@ -2549,7 +2728,7 @@ extension FPGSCPUSolver {
                 let alreadySlipped = (anchorIndex >= 0
                     && patchFrictionAnchors[anchorIndex].slipped)
                     || r.contactFlags[parent+2] & Self.contactStartedSliding != 0
-                let normalImpulse = max(r.lambda[parent], 0)
+                let normalImpulse = frictionNormalLoad(r, i)
                 let dynamicRadius = max(r.mu[i] * normalImpulse, 0)
                 let staticRadius = max(r.restitution[i] * normalImpulse,
                                        dynamicRadius)
@@ -2828,6 +3007,11 @@ extension FPGSCPUSolver {
                 r.contactFlags[$0] & Self.contactImpact != 0
                     || ((r.type[$0] == .contact || r.type[$0] == .jointLimit)
                         && r.phi[$0] > FPGSOptions.contactEndGapSlop)
+            }
+        }
+        defer {
+            if options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 {
+                finishFrictionPatches(velocity: vOut, dt: dt)
             }
         }
         let needsVelocitySolve = budget.velocityIterations > 0

@@ -28,6 +28,11 @@ struct ShapePlan {
 
     /// Dynamic body shape per description body.
     var bodyShape: [Int: BodyShape] = [:]
+    /// Free-rigid (torsional, rolling) friction per description body, m.
+    var angularFriction: [Int: SIMD2<Float>] = [:]
+    var groundAngularFriction: SIMD2<Float> = .zero
+    /// Per static shape, by description shape.
+    var staticAngularFriction: [Int: SIMD2<Float>] = [:]
     var statics: [Static] = []
     var grounds: [Ground] = []
     var margin: Float = 0.004
@@ -36,12 +41,16 @@ struct ShapePlan {
 }
 
 extension CompileBuilder {
-    /// Checks shared by both contact paths: materials the contact ABI has no place for.
-    mutating func checkMaterial(_ i: Int) throws {
-        let s = d.shapes[i]
-        if s.material.torsionalFriction != 0 || s.material.rollingFriction != 0 {
-            try report(.contactMaterial, "shapes[\(i)] (\(s.name)).material", "torsional/rolling friction is not in the contact ABI")
+    /// The shape's free-rigid torsional and rolling friction [m] (Documentation/Friction.md),
+    /// checked finite and non-negative (lenient: clamped).
+    mutating func angularFriction(_ i: Int) throws -> SIMD2<Float> {
+        let m = d.shapes[i].material
+        let ok = m.torsionalFriction.isFinite && m.torsionalFriction >= 0 && m.rollingFriction.isFinite && m.rollingFriction >= 0
+        if !ok {
+            try report(.contactMaterial, "shapes[\(i)] (\(d.shapes[i].name)).material", "torsional/rolling friction must be finite and non-negative (lenient: 0)")
+            return .zero
         }
+        return SIMD2(Float(m.torsionalFriction), Float(m.rollingFriction))
     }
 
     mutating func planShapes(frames: [BodyFrame]) throws -> ShapePlan {
@@ -50,7 +59,7 @@ extension CompileBuilder {
         for (i, s) in d.shapes.enumerated() {
             let loc = "shapes[\(i)] (\(s.name))"
             if s.collisionGroup == 0 { continue }   // collides with nothing
-            try checkMaterial(i)
+            let angular = try angularFriction(i)
             let friction = Float(s.material.friction)
             let restitution = Float(s.material.restitution)
             let w = shapeWorld(s)
@@ -59,6 +68,7 @@ extension CompileBuilder {
             case .plane:
                 guard s.body == nil else { try report(.plane, loc, "a plane on a dynamic body"); continue }
                 let level = simd_length(s.pose.position) <= 1e-9 && abs(abs(s.pose.rotation.real) - 1) <= 1e-12
+                plan.staticAngularFriction[i] = angular
                 if level {
                     plan.grounds.append(.init(world: w, friction: friction, restitution: restitution, sceneShape: i))
                 } else {
@@ -79,6 +89,7 @@ extension CompileBuilder {
             }
             gaps.insert(s.gap)
             guard let body = s.body else {
+                plan.staticAngularFriction[i] = angular
                 plan.statics.append(.init(world: w, shape: shape, pose: s.pose.transform, friction: friction,
                                           restitution: restitution, sceneShape: i))
                 plan.active.insert(i)
@@ -95,6 +106,7 @@ extension CompileBuilder {
                 continue
             }
             plan.bodyShape[body] = .init(shape: aligned, friction: friction, restitution: restitution, sceneShape: i)
+            plan.angularFriction[body] = angular
             plan.active.insert(i)
         }
         if gaps.count > 1 {
@@ -195,6 +207,7 @@ extension CompileBuilder {
             model.groundEnabled = true
             model.groundFriction = g.friction
             model.groundRestitution = g.restitution
+            model.groundAngularFriction = plan.staticAngularFriction[g.sceneShape] ?? .zero
         } else {
             model.groundEnabled = false
         }
@@ -213,6 +226,7 @@ extension CompileBuilder {
             model.staticPoses.append(s.pose)
             model.staticFriction.append(s.friction)
             model.staticRestitution.append(s.restitution)
+            model.staticAngularFriction.append(plan.staticAngularFriction[s.sceneShape] ?? .zero)
         }
     }
 

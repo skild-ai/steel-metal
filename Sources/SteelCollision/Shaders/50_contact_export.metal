@@ -13,6 +13,9 @@ using namespace metal;
 #define EXPORT_FAILURE_CROSS_WORLD 2u   // a pair joined two different worlds
 #define EXPORT_FAILURE_WORLD_CAPACITY 4u // a world demanded more than worldPairCapacity pairs
 
+// Per-world failure words (worldFailures[world], P.worldFailureMode == 1).
+#define WORLD_FAILURE_PAIR_CAPACITY 1u
+
 struct RigidContactRecordGPU {
     int4 metadata;             // shapeA, shapeB, world, feature
     float4 pointAThickness;    // body-local (replica-local world for static), thickness
@@ -51,6 +54,7 @@ kernel void rigid_contact_export(
     device int* pairWorlds                           [[buffer(13)]],
     device atomic_uint* batchHeader                  [[buffer(14)]],
     device atomic_uint* worldPairDemand              [[buffer(15)]],
+    device atomic_uint* worldFailures                [[buffer(16)]],
     uint pair                                        [[thread_position_in_grid]])
 {
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
@@ -74,7 +78,13 @@ kernel void rigid_contact_export(
     }
     uint demand = atomic_fetch_add_explicit(&worldPairDemand[world], 1u, memory_order_relaxed);
     if (P.worldPairCapacity != 0u && demand >= P.worldPairCapacity) {
-        atomic_fetch_or_explicit(&batchHeader[2], EXPORT_FAILURE_WORLD_CAPACITY, memory_order_relaxed);
+        // Isolated: only this world fails (its consumer drops its pairs);
+        // otherwise the whole batch fails closed.
+        if (P.worldFailureMode != 0u) {
+            atomic_fetch_or_explicit(&worldFailures[world], WORLD_FAILURE_PAIR_CAPACITY, memory_order_relaxed);
+        } else {
+            atomic_fetch_or_explicit(&batchHeader[2], EXPORT_FAILURE_WORLD_CAPACITY, memory_order_relaxed);
+        }
     }
     pairWorlds[pair] = world;
     pairShapes[pair] = int2(a.x, b.x);

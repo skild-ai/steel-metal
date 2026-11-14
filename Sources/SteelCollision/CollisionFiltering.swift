@@ -187,8 +187,11 @@ struct ContactExportLayout {
         var shared = Set<Int32>(), local = Set<Int32>()
         var bodyWorld: [Int: Int32] = [:]
         for (collider, identity) in shapes.enumerated() {
+            // A disabled collider never pairs, so it may repeat an identity
+            // (the disabled copies of geometry shared by every world).
+            let disabled = !scene.colliders[collider].collisionEnabled
             guard identity.shape >= 0, identity.world >= -1,
-                  identity.world < worldOrigins.count, seen.insert(identity).inserted else {
+                  identity.world < worldOrigins.count, seen.insert(identity).inserted || disabled else {
                 throw CollisionConfigurationError.invalidLayout("invalid or duplicate identity at collider \(collider)")
             }
             let owner = scene.colliders[collider].body

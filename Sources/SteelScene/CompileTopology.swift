@@ -129,6 +129,9 @@ extension CompileBuilder {
                 friction: shape?.friction ?? 0.8,
                 restitution: shape?.restitution ?? 0,
                 gravityScale: body.affectedByGravity ? 1 : 0))
+            let angular = plan.angularFriction[b] ?? .zero
+            fbodies[fbodies.count - 1].torsionalFriction = angular.x
+            fbodies[fbodies.count - 1].rollingFriction = angular.y
             world.sceneBody.append(b)
             world.sceneJoint.append(j)
         }
@@ -194,6 +197,13 @@ extension CompileBuilder {
         let q = joint.position ?? joint.kind.neutralCoordinates
         for (k, dof) in joint.dofs.enumerated() {
             let fd = ds + k
+            // Dry (Coulomb) joint friction: rows on prismatic, revolute and ball dofs.
+            if dof.friction != 0 {
+                guard dof.friction.isFinite, dof.friction > 0, type != .free, type != .fixed else {
+                    throw fail(.jointFriction, "\(loc).dofs[\(k)].friction", "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute and ball dofs")
+                }
+            }
+            model.jointFriction[fd] = Float(max(dof.friction, 0))
             if !scalar {
                 if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
                     try report(.multiDofDrive, "\(loc).dofs[\(k)].drive", "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")

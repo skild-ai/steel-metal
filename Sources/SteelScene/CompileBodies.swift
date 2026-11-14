@@ -28,9 +28,6 @@ extension CompileBuilder {
             if joint.mimic != nil {
                 try report(.mimic, "joints[\(j)] (\(joint.name)).mimic", "the solver has no mimic constraints")
             }
-            if let k = joint.dofs.firstIndex(where: { $0.friction != 0 }) {
-                try report(.jointFriction, "joints[\(j)] (\(joint.name)).dofs[\(k)].friction", "the solver has no joint Coulomb friction")
-            }
         }
         // Angular damping of free bodies: one solver value.
         var angular: Set<Double> = []

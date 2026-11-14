@@ -361,7 +361,8 @@ final class SceneCompilerTests: XCTestCase {
         try assertRejects("box_drop", .shapeType) { json in Self.editShape(&json, 1) { $0["type"] = 6 } }
         try assertRejects("box_drop", .contactGap) { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
         try assertRejects("box_drop", .plane) { json in Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] } }
-        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 6 } }
+        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 5 } }
+        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 } }
         try assertRejects("box_drop", .collisionFilter) { json in json["filters"] = [[0, 1]] }
         try assertRejects("box_drop", .shapeOffset) { json in
             Self.editShape(&json, 1) { $0["xf"] = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
@@ -409,13 +410,66 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("friction_mode", "bisection")
         try rejects("contact_warmstart", true)
         try rejects("nesterov_momentum", true)
-        try rejects("friction_combine", "max")
-        try rejects("enable_joint_friction", true, .jointFriction)
+        try rejects("friction_combine", "harmonic")
+        try rejects("friction_anchor_beta", -1.0)
+        try rejects("contact_friction_scale", -0.5)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         _ = try compile("box_drop") { json in
             Self.edit(&json, "solver") { $0["friction_mode"] = "fixed_normal"; $0["deterministic"] = 1; $0["row_watermark"] = true }
         }
+    }
+
+    /// Steel's friction options map onto FPGSOptions (Documentation/Friction.md).
+    func testMapsFrictionOptions() throws {
+        let defaults = try compile("box_drop") { _ in }
+        XCTAssertEqual(defaults.options.frictionModel, .newtonFixedNormal)
+        XCTAssertEqual(defaults.options.frictionAnchorBeta, 0.2)
+        XCTAssertEqual(defaults.options.frictionCombine, .average)
+        let c = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_anchor_beta"] = 0.0
+                $0["friction_combine"] = "max"
+                $0["restitution_combine"] = "multiply"
+                $0["contact_friction_scale"] = 0.5
+            }
+        }
+        XCTAssertEqual(c.options.frictionAnchorBeta, 0)
+        XCTAssertEqual(c.options.frictionCombine, .max)
+        XCTAssertEqual(c.options.restitutionCombine, .multiply)
+        // box_drop's shapes have mu 0.5; the scale halves both.
+        XCTAssertEqual(c.model.bodyFriction[0], 0.25, accuracy: 1e-7)
+        XCTAssertEqual(c.model.groundFriction, 0.25, accuracy: 1e-7)
+        // enable_joint_friction compiles each dof's friction; free roots and load-dependent friction reject.
+        let chain = try compile("chain") { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
+        }
+        XCTAssertEqual(chain.model.jointFriction, [0.5, 0.25, 0, 1])
+        let ignored = try compile("chain") { json in Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] } }
+        XCTAssertEqual(ignored.model.jointFriction, [0, 0, 0, 0], "friction needs enable_joint_friction")
+        try assertRejects("chain", .jointFriction) { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0]; $0["friction_load_coefficient"] = [0.1, 0.0, 0.0, 0.0] }
+        }
+        try assertRejects("chain", .jointFriction) { json in
+            Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
+            Self.edit(&json, "joints") { $0["friction"] = [-0.5, 0.25, 0.0, 1.0] }
+        }
+        // steel:condim gates the free-rigid coefficients: 4 torsional, 6 also rolling.
+        let angular = try compile("box_drop") { json in
+            Self.editShape(&json, 1) { $0["condim"] = 6; $0["mu_torsional"] = 0.01; $0["mu_rolling"] = 0.002 }
+            Self.editShape(&json, 0) { $0["condim"] = 4; $0["mu_torsional"] = 0.02; $0["mu_rolling"] = 0.5 }
+            Self.edit(&json, "solver") { $0["free_rigid_rolling_friction"] = 0.003 }
+        }
+        XCTAssertEqual(angular.model.bodyAngularFriction[0], SIMD2(0.01, 0.002))
+        XCTAssertEqual(angular.model.groundAngularFriction, SIMD2(0.02, 0))
+        XCTAssertEqual(angular.options.freeRigidRollingFriction, 0.003)
+        XCTAssertNil(angular.options.freeRigidTorsionalFriction)
+        let restituting = try compile("box_drop") { json in
+            Self.editShape(&json, 1) { $0["restitution"] = 1.5 }
+        }
+        XCTAssertEqual(restituting.model.bodyRestitution[0], 1, "Steel clamps restitution to [0, 1]")
     }
 
     func testLenientModeListsEveryApproximation() throws {

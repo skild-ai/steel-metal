@@ -1,0 +1,91 @@
+import XCTest
+import simd
+import SteelCore
+@testable import SteelMetal
+
+/// Newton's free-rigid torsional and rolling friction (`steel:condim` 4 / 6, `FPGSBody`
+/// `torsionalFriction` / `rollingFriction`): a spinning sphere stops in the predicted time, a rolling
+/// sphere decelerates at the predicted rate, on the CPU oracle and every Metal configuration. Newton
+/// runs these rows only on CUDA, so no golden covers them (Documentation/Friction.md).
+final class FPGSAngularFrictionTests: XCTestCase {
+    static let dt: Float = 1.0 / 240
+    static let g: Float = 9.81
+    static let radius: Float = 0.1
+    static let mass: Float = 1
+    static var inertia: Float { 0.4 * mass * radius * radius }
+
+    enum Backend: CaseIterable { case cpu, throughput, serialPropagation, latency }
+
+    static func sphere(torsional: Float, rolling: Float) -> FPGSModel {
+        var body = FPGSBody(mass: mass, inertia: F3(repeating: inertia), shape: .sphere(radius: radius), friction: 0.8)
+        body.torsionalFriction = torsional
+        body.rollingFriction = rolling
+        let art = FPGSArticulation(bodies: [body], joints: [FPGSJoint(type: .free, parent: -1, child: 0)])
+        var model = FPGSModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -g))
+        model.groundFriction = 0.8
+        return model
+    }
+
+    static func run(_ model: FPGSModel, _ initial: FPGSState, _ backend: Backend, steps: Int) throws -> FPGSState {
+        var options = FPGSOptions.newtonSteel
+        options.angularDamping = 0
+        var state = initial
+        switch backend {
+        case .cpu:
+            let solver = FPGSCPUSolver(model: model, options: options)
+            for _ in 0..<steps { try solver.stepChecked(&state, dt: dt) }
+        case .throughput, .serialPropagation, .latency:
+            let configuration: FPGSSolverConfiguration = backend == .throughput ? .throughput
+                : backend == .serialPropagation ? .serialPropagation : .latency
+            let solver = try FPGSMetalSolver(model: model, options: options, configuration: configuration)
+            solver.upload(state)
+            for _ in 0..<steps { try solver.run(steps: 1, dt: dt) }
+            solver.download(into: &state)
+        }
+        return state
+    }
+
+    /// Spin about the vertical decelerates at mu_t m g / I and stops; without the coefficient a point
+    /// contact exerts no spin torque.
+    func testSpinningSphereStopsUnderTorsionalFriction() throws {
+        let torsional: Float = 0.01, spin: Float = 5
+        let alpha = torsional * Self.mass * Self.g / Self.inertia
+        for backend in Backend.allCases {
+            for coefficient in [torsional, 0] {
+                let model = Self.sphere(torsional: coefficient, rolling: 0)
+                var initial = FPGSState(model: model)
+                initial.q[2] = Self.radius
+                initial.qd[5] = spin
+                let steps = 24
+                let half = try Self.run(model, initial, backend, steps: steps)
+                let expected = coefficient > 0 ? spin - alpha * Float(steps) * Self.dt : spin
+                XCTAssertEqual(half.qd[5], expected, accuracy: 0.02 * spin, "\(backend) mu_t \(coefficient)")
+                if coefficient > 0 {
+                    let stopped = try Self.run(model, initial, backend, steps: Int(1.5 * spin / alpha / Self.dt))
+                    XCTAssertEqual(stopped.qd[5], 0, accuracy: 1e-3, "\(backend): spin did not stop")
+                }
+            }
+        }
+    }
+
+    /// A sphere rolling without slip decelerates at mu_r g / (r (1 + I / (m r^2))).
+    func testRollingSphereDeceleratesAtThePredictedRate() throws {
+        let rolling: Float = 0.002, speed: Float = 1
+        let deceleration = rolling * Self.g / (Self.radius * (1 + Self.inertia / (Self.mass * Self.radius * Self.radius)))
+        let model = Self.sphere(torsional: 0, rolling: rolling)
+        var initial = FPGSState(model: model)
+        initial.q[2] = Self.radius
+        initial.qd[0] = speed
+        initial.qd[4] = speed / Self.radius
+        let steps = 240
+        for backend in Backend.allCases {
+            let end = try Self.run(model, initial, backend, steps: steps)
+            let expected = speed - deceleration * Float(steps) * Self.dt
+            XCTAssertEqual(end.qd[0], expected, accuracy: 0.05 * deceleration, "\(backend): rolling speed")
+            XCTAssertEqual(end.qd[4] * Self.radius, end.qd[0], accuracy: 1e-3, "\(backend): still rolling")
+        }
+        // Without the coefficient it keeps rolling.
+        let free = try Self.run(Self.sphere(torsional: 0, rolling: 0), initial, .cpu, steps: steps)
+        XCTAssertEqual(free.qd[0], speed, accuracy: 1e-3)
+    }
+}
