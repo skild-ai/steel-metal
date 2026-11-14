@@ -135,15 +135,14 @@ static inline float3 contact_block(uint mode, float un, float2 ut0, float4 g0, f
 struct Vector5 { float v[5]; };
 struct Matrix5 { float m[25]; };
 struct Active5 { bool v[5]; };
-struct Factor5 { Matrix5 L; bool ok; };
-struct BallSolve { Vector5 y; bool ok; bool interior; };
+struct BallSolve { Vector5 y; bool ok; bool interior; float alpha; };
 
-static inline float euclidean_norm(Vector5 y) {
+static inline float euclidean_norm(const thread Vector5& y) {
     float s = 0;
     for (uint k = 0; k < 5u; k++) { s += y.v[k] * y.v[k]; }
     return sqrt(s);
 }
-static inline float cone_norm(Vector5 y) {
+static inline float cone_norm(const thread Vector5& y) {
     if (PYRAMID == 1u) { return length(float2(y.v[0], y.v[1])) + abs(y.v[2]) + length(float2(y.v[3], y.v[4])); }
     return euclidean_norm(y);
 }
@@ -177,76 +176,97 @@ static inline void project_to_cone(thread Vector5& y, float3 w, float load) {
     }
     if (total > load) { for (uint k = 0; k < 5u; k++) { y.v[k] *= load / total; } }
 }
-static inline bool is_live(Matrix5 H, Active5 active, uint k) { return active.v[k] && H.m[k * 5u + k] > 0; }
+// The live rows of a block as a packed symmetric system (lower triangle, row by row). A row is live
+// when it is active and has a positive diagonal; a dead row becomes an identity row with a zero
+// right side, so its solution is zero and the factorization needs no case for it.
+struct BallSystem { float m[15]; float b[5]; bool live[5]; };
+static inline uint packed(uint k, uint l) { return k * (k + 1u) / 2u + l; }
 
-// Cholesky of H + alpha I over the live rows. Fails when a pivot keeps under 1e-6 of its diagonal.
-static inline Factor5 factor(Matrix5 H, Active5 active, float alpha) {
-    Factor5 f = {};
-    f.ok = true;
+static inline BallSystem live_system(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active) {
+    BallSystem s;
+    for (uint k = 0; k < 5u; k++) { s.live[k] = active.v[k] && H.m[k * 5u + k] > 0; }
     for (uint k = 0; k < 5u; k++) {
-        for (uint l = 0; l <= k; l++) {
-            float v = (is_live(H, active, k) && is_live(H, active, l)) ? H.m[k * 5u + l] : 0.0f;
-            if (k == l) { v = is_live(H, active, k) ? v + alpha : 1.0f; }
-            for (uint m = 0; m < l; m++) { v -= f.L.m[k * 5u + m] * f.L.m[l * 5u + m]; }
-            if (k == l) {
-                if (!(v > 1e-6f * (is_live(H, active, k) ? H.m[k * 5u + k] + alpha : 1.0f))) { f.ok = false; return f; }
-                f.L.m[k * 5u + k] = sqrt(v);
-            } else {
-                f.L.m[k * 5u + l] = v / f.L.m[l * 5u + l];
-            }
+        s.b[k] = s.live[k] ? c.v[k] : 0.0f;
+        for (uint l = 0; l < k; l++) { s.m[packed(k, l)] = (s.live[k] && s.live[l]) ? H.m[k * 5u + l] : 0.0f; }
+        s.m[packed(k, k)] = s.live[k] ? H.m[k * 5u + k] : 1.0f;
+    }
+    return s;
+}
+
+// Cholesky of the system with alpha added to its live diagonals: L below the diagonal, and the
+// reciprocals of L's diagonal in d. Fails when a pivot keeps under 1e-6 of its diagonal.
+static inline bool factor(const thread BallSystem& s, float alpha, thread float* L, thread float* d) {
+    for (uint k = 0; k < 5u; k++) {
+        for (uint l = 0; l < k; l++) {
+            float v = s.m[packed(k, l)];
+            for (uint m = 0; m < l; m++) { v -= L[packed(k, m)] * L[packed(l, m)]; }
+            L[packed(k, l)] = v * d[l];
         }
+        const float diagonal = s.m[packed(k, k)] + (s.live[k] ? alpha : 0.0f);
+        float v = diagonal;
+        for (uint m = 0; m < k; m++) { v -= L[packed(k, m)] * L[packed(k, m)]; }
+        if (!(v > 1e-6f * diagonal)) { return false; }
+        d[k] = rsqrt(v);
     }
-    return f;
+    return true;
 }
-static inline Vector5 solve_lower(Matrix5 L, Vector5 x) {
+static inline void solve_lower(const thread float* L, const thread float* d, thread float* x) {
     for (uint k = 0; k < 5u; k++) {
-        for (uint m = 0; m < k; m++) { x.v[k] -= L.m[k * 5u + m] * x.v[m]; }
-        x.v[k] /= L.m[k * 5u + k];
+        for (uint m = 0; m < k; m++) { x[k] -= L[packed(k, m)] * x[m]; }
+        x[k] *= d[k];
     }
-    return x;
 }
-static inline Vector5 solve_upper(Matrix5 L, Vector5 x) {
+static inline void solve_upper(const thread float* L, const thread float* d, thread float* x) {
     for (uint kk = 0; kk < 5u; kk++) {
         const uint k = 4u - kk;
-        for (uint m = k + 1u; m < 5u; m++) { x.v[k] -= L.m[m * 5u + k] * x.v[m]; }
-        x.v[k] /= L.m[k * 5u + k];
+        for (uint m = k + 1u; m < 5u; m++) { x[k] -= L[packed(m, k)] * x[m]; }
+        x[k] *= d[k];
     }
-    return x;
 }
 
 // y = -(H + alpha I)^-1 c, with alpha by Newton's method on 1 / |y(alpha)| inside a bracket. ok
-// when it met the 1e-5 boundary residual or found an interior minimizer.
-static inline BallSolve solve_in_ball(Matrix5 H, Vector5 c, Active5 active, float load) {
+// when it met the 1e-5 boundary residual or found an interior minimizer. The search starts from
+// `start`, the multiplier the same block ended on at its previous visit (0 when there is none): a
+// contact that keeps sliding then needs one or two factorizations instead of a search from zero.
+static inline BallSolve solve_in_ball(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active, float load, float start) {
     BallSolve r = {};
-    Vector5 b = {};
+    const BallSystem s = live_system(H, c, active);
     float cn = 0;
-    for (uint k = 0; k < 5u; k++) { b.v[k] = is_live(H, active, k) ? c.v[k] : 0.0f; cn += b.v[k] * b.v[k]; }
+    for (uint k = 0; k < 5u; k++) { cn += s.b[k] * s.b[k]; }
     cn = sqrt(cn);
     r.interior = !(cn > 0);
     r.ok = true;
     if (!(load > 0 && cn > 0)) { return r; }
     r.ok = false;
-    float lo = 0, hi = cn / load, alpha = 0;
+    float lo = 0, hi = cn / load, alpha = clamp(start, 0.0f, hi);
+    // An interior minimizer shows only at alpha = 0, which a warm start has not tried yet.
+    bool zero_tried = alpha == 0;
+    float L[15], d[5];
     for (uint it = 0; it < 40u; it++) {
         float next = -1.0f;
-        const Factor5 f = factor(H, active, alpha);
-        if (f.ok) {
-            Vector5 negative = {};
-            for (uint k = 0; k < 5u; k++) { negative.v[k] = -b.v[k]; }
-            r.y = solve_upper(f.L, solve_lower(f.L, negative));
-            const float n = euclidean_norm(r.y);
+        if (factor(s, alpha, L, d)) {
+            float y[5], w[5];
+            for (uint k = 0; k < 5u; k++) { y[k] = -s.b[k]; }
+            solve_lower(L, d, y);
+            solve_upper(L, d, y);
+            float nn = 0;
+            for (uint k = 0; k < 5u; k++) { r.y.v[k] = y[k]; w[k] = y[k]; nn += y[k] * y[k]; }
+            const float n = sqrt(nn);
             if (alpha == 0 && n <= load) { r.interior = true; r.ok = true; return r; }
-            if (abs(n - load) <= 1e-5f * load) { r.ok = true; break; }
+            if (abs(n - load) <= 1e-5f * load) { r.ok = true; r.alpha = alpha; break; }
             if (n < load) { hi = alpha; } else { lo = alpha; }
-            const Vector5 w = solve_lower(f.L, r.y);
+            solve_lower(L, d, w);
             float wn = 0;
-            for (uint k = 0; k < 5u; k++) { wn += w.v[k] * w.v[k]; }
-            next = alpha + n * n / wn * (n - load) / load;
+            for (uint k = 0; k < 5u; k++) { wn += w[k] * w[k]; }
+            next = alpha + nn / wn * (n - load) / load;
         } else {
             lo = alpha;
         }
         if (hi - lo <= 1e-4f * hi) { break; }
-        alpha = (next > lo && next < hi) ? next : (lo > 0 ? sqrt(lo * hi) : 1e-3f * hi);
+        if (next > lo && next < hi) { alpha = next; }
+        else if (lo > 0) { alpha = sqrt(lo * hi); }
+        else { alpha = zero_tried ? 1e-3f * hi : 0.0f; }
+        zero_tried = zero_tried || alpha == 0;
     }
     const float n = euclidean_norm(r.y);
     if (n > load) { for (uint k = 0; k < 5u; k++) { r.y.v[k] *= load / n; } }
@@ -256,8 +276,8 @@ static inline BallSolve solve_in_ball(Matrix5 H, Vector5 c, Active5 active, floa
 // Minimize 0.5 y'Hy + c'y over |y| <= load. When dependent rows defeat the factorization, add a
 // proximal term 0.5 rho (y - centre / scale)' diag(H) (y - centre / scale), with rho raised tenfold
 // until the ball solve converges.
-static inline BallSolve trust_region(Matrix5 H, Vector5 c, Active5 active, float load, Vector5 centre, Vector5 scale) {
-    const BallSolve first = solve_in_ball(H, c, active, load);
+static inline BallSolve trust_region(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active, float load, const thread Vector5& centre, const thread Vector5& scale, float start) {
+    const BallSolve first = solve_in_ball(H, c, active, load, start);
     if (first.ok) { return first; }
     Vector5 ce = {};
     for (uint k = 0; k < 5u; k++) { ce.v[k] = (active.v[k] && scale.v[k] > 0) ? centre.v[k] / scale.v[k] : 0.0f; }
@@ -266,12 +286,12 @@ static inline BallSolve trust_region(Matrix5 H, Vector5 c, Active5 active, float
         Matrix5 K = H;
         Vector5 g = {};
         for (uint k = 0; k < 5u; k++) {
-            const float weight = is_live(H, active, k) ? rho * H.m[k * 5u + k] : 0.0f;
+            const float weight = (active.v[k] && H.m[k * 5u + k] > 0) ? rho * H.m[k * 5u + k] : 0.0f;
             K.m[k * 5u + k] += weight;
             g.v[k] = c.v[k] - weight * ce.v[k];
         }
         rho *= 10.0f;
-        const BallSolve t = solve_in_ball(K, g, active, load);
+        const BallSolve t = solve_in_ball(K, g, active, load, 0.0f);
         if (!t.ok) { continue; }
         bool finite = true;
         for (uint k = 0; k < 5u; k++) { finite = finite && abs(t.y.v[k]) < 3.0e38f; }
@@ -282,7 +302,7 @@ static inline BallSolve trust_region(Matrix5 H, Vector5 c, Active5 active, float
 
 // The face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled
 // coordinates.
-static inline Vector5 descend_on_pyramid(Matrix5 H, Vector5 c, Active5 active, float load, Vector5 y0) {
+static inline Vector5 descend_on_pyramid(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active, float load, const thread Vector5& y0) {
     Vector5 s = {};
     float3 w = float3(1.0f);
     for (uint g = 0; g < 3u; g++) {
@@ -334,9 +354,11 @@ static inline Vector5 descend_on_pyramid(Matrix5 H, Vector5 c, Active5 active, f
 
 // One visit of the block: H0 and g0 are the rows' response and current velocity residual, mu_in
 // the row coefficients, lambda the current impulses, load_in the normal impulse. Returns the new
-// impulses.
-static inline Vector5 solve_angular_block(Matrix5 H0, Vector5 g0, Vector5 mu_in, Vector5 lambda, float load_in) {
+// impulses. `multiplier` carries the block's trust-region multiplier from one visit to the next.
+static inline Vector5 solve_angular_block(const thread Matrix5& H0, const thread Vector5& g0, const thread Vector5& mu_in, const thread Vector5& lambda, float load_in, thread float& multiplier) {
     const float load = max(load_in, 0.0f);
+    // Without load the cone is a point: every impulse of the block is zero.
+    if (!(load > 0)) { multiplier = 0; return Vector5{}; }
     Vector5 mu = {};
     Matrix5 H = H0;
     Vector5 gradient = g0;
@@ -360,8 +382,9 @@ static inline Vector5 solve_angular_block(Matrix5 H0, Vector5 g0, Vector5 mu_in,
         for (uint l = 0; l < 5u; l++) { v -= H.m[k * 5u + l] * y0.v[l]; }
         c.v[k] = active.v[k] ? v : 0.0f;
     }
-    const BallSolve region = trust_region(H, c, active, load, lambda, mu_in);
+    const BallSolve region = trust_region(H, c, active, load, lambda, mu_in, multiplier);
     y = region.y;
+    multiplier = region.alpha;
     const bool sticks = region.interior && cone_norm(y) <= load;
     if (!sticks) {
         if (PYRAMID == 1u) {
@@ -380,7 +403,7 @@ static inline Vector5 solve_angular_block(Matrix5 H0, Vector5 g0, Vector5 mu_in,
                     cr.v[k] = r.v[k] * c.v[k];
                     for (uint l = 0; l < 5u; l++) { Hu.m[k * 5u + l] = r.v[k] * r.v[l] * H.m[k * 5u + l]; }
                 }
-                y = trust_region(Hu, cr, active, load, y, r).y;
+                y = trust_region(Hu, cr, active, load, y, r, 0.0f).y;
                 for (uint k = 0; k < 5u; k++) { y.v[k] *= r.v[k]; }
             }
         }
@@ -663,14 +686,13 @@ struct Solve {
             if (elliptic && friction_on) {
                 // Articulated torsional and rolling friction: after the sliding pair, Steel's
                 // block over sliding, spin and rolling together.
-                Matrix5 H = {};
+                // The block's response: the upper triangle, row by row, in four records.
+                const float4 h0 = rows[o + EO], h1 = rows[o + EO + 1u], h2 = rows[o + EO + 2u], h3 = rows[o + EO + 3u];
+                const float upper[15] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w, h3.x, h3.y, h3.z};
+                Matrix5 H;
                 uint index = 0u;
                 for (uint x = 0; x < 5u; x++) {
-                    for (uint y = x; y < 5u; y++) {
-                        const float h = rows[o + EO + index / 4u][index % 4u];
-                        H.m[x * 5u + y] = h; H.m[y * 5u + x] = h;
-                        index++;
-                    }
+                    for (uint y = x; y < 5u; y++) { H.m[x * 5u + y] = upper[index]; H.m[y * 5u + x] = upper[index]; index++; }
                 }
                 const float3 vt = point_velocity(ta, fra, tb, frb);
                 const float3 wr = tb.angular - ta.angular;
@@ -678,7 +700,8 @@ struct Solve {
                 const Vector5 g = {{dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr)}};
                 const Vector5 mu5 = {{r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y}};
                 const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
-                const Vector5 solved = solve_angular_block(H, g, mu5, old, pooled);
+                float multiplier = angular.w;
+                const Vector5 solved = solve_angular_block(H, g, mu5, old, pooled, multiplier);
                 float d[5] = {};
                 for (uint k = 0; k < 5u; k++) { d[k] = solved.v[k] - old.v[k]; }
                 apply(ta, tb, o, response_tangent1, d[0]);
@@ -691,7 +714,7 @@ struct Solve {
                 add_link_impulse(link_a, -f, -cross(fra, f) - torque);
                 add_link_impulse(link_b, f, cross(frb, f) + torque);
                 lambda.y = solved.v[0]; lambda.z = solved.v[1];
-                rows[o + 21u] = float4(solved.v[2], solved.v[3], solved.v[4], 0);
+                rows[o + 21u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
             }
             rows[o + 6u] = lambda;
             if (ANG == 1u) {
