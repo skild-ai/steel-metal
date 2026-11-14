@@ -38,6 +38,12 @@ public final class SimulationRunner: @unchecked Sendable {
         /// Why the session stopped, or why the last settings change was refused.
         public var error: String?
         public var settingsError: String?
+        /// The path actually running (`SimulationSession.solverPath`).
+        public var solverPath = ""
+        /// What the session did on its own (`SimulationSession.notices`).
+        public var notices: [String] = []
+        /// What the last settings change did (`SimulationSession.lastApplied`).
+        public var lastApplied: String?
     }
 
     /// Wall-clock time the simulation may fall behind before the excess is dropped (it then runs as
@@ -65,6 +71,7 @@ public final class SimulationRunner: @unchecked Sendable {
         self.posesFromSolver = posesFromSolver
         shared = Snapshot(time: session.time, frame: session.frame, statistics: session.statistics,
                           settings: session.settings, isPlaying: playing, speed: 1)
+        shared.solverPath = session.solverPath
         commands = [.setPlaying(playing)]
     }
 
@@ -229,7 +236,11 @@ public final class SimulationRunner: @unchecked Sendable {
         }
         let time = session.time, frame = session.frame, statistics = session.statistics
         let settings = session.settings, failure = session.failure.map { "\($0)" }
+        let path = session.solverPath, notices = session.notices, applied = session.lastApplied
         condition.withLock {
+            shared.solverPath = path
+            shared.notices = notices
+            shared.lastApplied = applied
             shared.time = time
             shared.frame = frame
             shared.statistics = statistics
@@ -239,8 +250,10 @@ public final class SimulationRunner: @unchecked Sendable {
     }
 
     private func setSettingsError(_ message: String?) {
-        let settings = session.settings
+        let settings = session.settings, path = session.solverPath, applied = session.lastApplied
         condition.withLock {
+            shared.solverPath = path
+            shared.lastApplied = applied
             shared.settingsError = message
             shared.settings = settings
         }

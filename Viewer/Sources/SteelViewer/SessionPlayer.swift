@@ -115,6 +115,8 @@ public final class SessionPlayer: Player {
                                   isPlaying: isPlaying, speed: speed,
                                   error: error ?? session.failure?.description, notes: session.content.notes)
         status.substeps = session.settings.substeps
+        status.solverPath = session.solverPath
+        status.notices = session.notices
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
         return status
     }

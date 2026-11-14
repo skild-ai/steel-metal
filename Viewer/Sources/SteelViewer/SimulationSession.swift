@@ -114,6 +114,31 @@ public final class SimulationSession {
     /// The backend in effect (the settings' backend).
     public var currentBackend: DemoBackend { settings.backend }
 
+    /// The solver path actually running: backend and solve mode, articulated contact response,
+    /// options preset when not the loaded ones, and where contacts come from.
+    public var solverPath: String {
+        var parts = ["\(settings.backend)"]
+        if case .metal(.colored) = settings.backend, settings.articulatedContactResponse == .immediate {
+            parts.append("immediate response (historical colored schedule)")
+        } else {
+            parts.append("\(settings.articulatedContactResponse.rawValue) response")
+        }
+        if settings.preset == .newtonSteel { parts.append("Newton SolverSteel options") }
+        if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
+        parts.append(solver.contactPath)
+        return parts.joined(separator: ", ")
+    }
+
+    /// Things the session did on its own that change what runs, for the HUD: row-capacity
+    /// regrowth rebuilds the solver from the frame's start state and clears its history.
+    public var notices: [String] {
+        guard statistics.rowCapacityRegrowths > 0 else { return [] }
+        return ["row capacity grew \(statistics.rowCapacityRegrowths)x to \(capacity.maxRowsPerWorld) rows per world (solver rebuilt from the frame's start state, history cleared)"]
+    }
+
+    /// What the last `apply(_:)` did, in words (nil before any change).
+    public private(set) var lastApplied: String?
+
     /// Seconds per solver substep under the current settings.
     public var solverDt: Float { content.frameDt / Float(settings.substeps) }
 
@@ -123,9 +148,15 @@ public final class SimulationSession {
     public func apply(_ new: SimulationSettings) throws {
         guard new != settings else { return }
         try new.validate(controlSubsteps: content.controlSubsteps)
-        if new.rebuildsSolver(from: settings) || !solver.setOptions(new.options(loaded: content.options)) {
+        let rebuilds = new.rebuildsSolver(from: settings)
+        if rebuilds || !solver.setOptions(new.options(loaded: content.options)) {
             solver.download(into: &state)
             solver = try Self.makeSolver(content, settings: new, state: state, capacity: capacity)
+            lastApplied = rebuilds
+                ? "solver rebuilt from the current state (history cleared)"
+                : "the resident solver fixes its options at creation: rebuilt from the current state (history cleared)"
+        } else {
+            lastApplied = "applied from the next frame"
         }
         settings = new
     }

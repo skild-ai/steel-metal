@@ -56,8 +56,10 @@ The HUD shows the work per frame, never an interval that includes waiting for th
 
 ```
 box_turn  ·  metal-serial
+solver: metal-serial, immediate response, producer contacts in the resident loop
 t 2.00 s  ·  frame 120
 sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time
+render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows
 3 notes from loading (see Settings)
 ```
 
@@ -66,6 +68,18 @@ one drawn frame (CPU encoding plus GPU execution), `total` their sum. "behind re
 while playing when the simulation advances more than 5% slower than the requested speed (measured
 over half-second windows). Notes from loading (approximations, ignored elements) are counted here
 and listed in the settings panel.
+
+Nothing is substituted silently. The `solver:` and `render:` lines name the path actually running,
+including the automatic choices: where contacts come from (the built-in narrow phase, the
+producer inside the resident loop, or the producer fed from the host every substep for scenes the
+resident loop does not take) and which render passes are on. Things the session does on its own
+are listed under them: a row-capacity overflow rebuilds the solver with more rows from the frame's
+start state (history cleared) and says so. A settings change that cannot be applied is refused
+with the reason, and the previous settings stay; one that rebuilds the solver (including an
+iteration change on the resident loop, which fixes its options at creation) says so in the panel.
+Headless capture differs from the window on purpose and is documented: it steps on the calling
+thread, takes poses from forward kinematics of the host state, and draws at the renderer's reference
+quality (GTAO and contact shadows on), so its images are unchanged.
 
 ### Settings panel
 

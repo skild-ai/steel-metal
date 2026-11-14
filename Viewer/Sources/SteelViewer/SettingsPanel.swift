@@ -77,8 +77,10 @@ struct SettingsPanel: View {
             }
             Text("Substeps and iterations apply from the next frame. Backend, contact response, options and gravity rebuild the solver from the current state (positions and velocities kept, warm starts cleared).")
                 .font(.caption).foregroundStyle(.secondary)
+            Text("Running: \(model.solverPath)").font(.caption)
+            if let applied = model.lastApplied { Text("Last change: \(applied)").font(.caption).foregroundStyle(.secondary) }
             if let error = model.settingsError {
-                Text(error).font(.caption).foregroundStyle(.red)
+                Text("Not applied (previous settings kept): \(error)").font(.caption).foregroundStyle(.red)
             }
         }
     }
@@ -134,6 +136,7 @@ struct SettingsPanel: View {
             Toggle("Ground plane", isOn: $model.quality.groundPlane)
             Toggle("Ambient occlusion (GTAO, about +5.6 ms)", isOn: $model.quality.ambientOcclusion)
             Toggle("Contact shadows (about +0.9 ms)", isOn: $model.quality.contactShadows)
+            Text("Running: \(model.quality.summary)").font(.caption)
             Text("GPU costs measured at 2560x1600 on an M5; the defaults keep a frame under 3 ms.")
                 .font(.caption).foregroundStyle(.secondary)
         }

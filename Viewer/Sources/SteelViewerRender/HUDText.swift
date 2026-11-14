@@ -8,6 +8,7 @@ public enum HUDText {
     /// display is shown.
     public static func lines(_ status: PlayerStatus) -> [String] {
         var lines = ["\(status.title)  ·  \(status.backend)" + (status.worlds > 1 ? "  ·  \(status.worlds) worlds" : "")]
+        if let path = status.solverPath { lines.append("solver: " + path) }
         lines.append(String(format: "t %.2f s  ·  frame %d", status.time, status.frame)
                      + (status.isPlaying ? "" : "  ·  paused"))
         var work: [String] = []
@@ -22,6 +23,8 @@ public enum HUDText {
         }
         if status.isBehindRealTime { work.append("behind real time") }
         if !work.isEmpty { lines.append(work.joined(separator: "  ·  ")) }
+        if let path = status.renderPath { lines.append("render: " + path) }
+        lines += status.notices
         if !status.notes.isEmpty {
             lines.append(status.notes.count == 1 ? "1 note from loading (see Settings)" : "\(status.notes.count) notes from loading (see Settings)")
         }

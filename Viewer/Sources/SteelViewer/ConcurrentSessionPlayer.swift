@@ -93,6 +93,8 @@ public final class ConcurrentSessionPlayer: Player {
                                   isPlaying: playing, speed: requestedSpeed,
                                   error: snapshot.error ?? drawError, notes: content.notes)
         status.substeps = snapshot.settings.substeps
+        status.solverPath = snapshot.solverPath
+        status.notices = snapshot.notices
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
         status.realTimeFactor = snapshot.isPlaying ? snapshot.realTimeFactor : nil
         return status
@@ -131,12 +133,16 @@ public final class ConcurrentSessionPlayer: Player {
 }
 
 extension ConcurrentSessionPlayer {
-    /// A player for `content` with a fresh session and render scene, `settings` applied where
-    /// they fit the content.
+    /// A player for `content` with a fresh session and render scene and `settings` applied; throws
+    /// when the settings do not fit the content (nothing is substituted).
     public static func make(_ content: SimulationContent, settings: SimulationSettings, playing: Bool, speed: Double,
                             device: MTLDevice) throws -> ConcurrentSessionPlayer {
         let session = try SimulationSession(content: content, backend: settings.backend)
-        try? session.apply(settings)
+        do {
+            try session.apply(settings)
+        } catch {
+            throw ViewerError.invalidArgument("the current solver settings do not fit the rebuilt scene: \(error)")
+        }
         let scene = try RenderScene(device: device, visuals: content.visuals, worlds: content.worlds,
                                     poses: session.bodyPoses())
         let player = try ConcurrentSessionPlayer(session: session, renderScene: scene, playing: playing)

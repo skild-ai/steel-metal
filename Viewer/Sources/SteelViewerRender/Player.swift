@@ -57,6 +57,12 @@ public struct PlayerStatus: Equatable {
     public var error: String?
     /// Approximations made when loading (the HUD shows their count; the settings panel the text).
     public var notes: [String]
+    /// The solver path actually running (backend, mode, response, contacts); nil when unknown.
+    public var solverPath: String?
+    /// The render path actually running (set by the stage).
+    public var renderPath: String?
+    /// What the simulation did on its own that changes what runs (for example row-capacity regrowth).
+    public var notices: [String] = []
 
     public init(title: String, backend: String, worlds: Int, time: Double, frame: Int,
                 isPlaying: Bool, speed: Double, error: String?, notes: [String]) {

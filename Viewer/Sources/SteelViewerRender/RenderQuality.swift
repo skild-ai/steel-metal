@@ -19,6 +19,18 @@ public struct RenderQuality: Equatable, Sendable {
     /// The renderer's checker ground plane (when the scene has a ground).
     public var groundPlane = true
 
+    /// The render path as running, for the HUD: "Fast raster, 100%, edge AA, shadow map; GTAO off,
+    /// contact shadows off".
+    public var summary: String {
+        var on = ["Fast raster", "\(Int((resolutionScale * 100).rounded()))%",
+                  edgeAntialiasing ? "edge AA" : "4x MSAA", "shadow map"]
+        var off: [String] = []
+        if ambientOcclusion { on.append("GTAO") } else { off.append("GTAO") }
+        if contactShadows { on.append("contact shadows") } else { off.append("contact shadows") }
+        if !groundPlane { off.append("ground") }
+        return on.joined(separator: ", ") + (off.isEmpty ? "" : "; off: " + off.joined(separator: ", "))
+    }
+
     public static let resolutionScales: ClosedRange<Double> = 0.25...1
 
     public init() {}

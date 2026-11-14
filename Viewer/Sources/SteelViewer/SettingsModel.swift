@@ -13,6 +13,9 @@ public final class SettingsModel: ObservableObject {
     public let stage: ViewerStage
     @Published public private(set) var settings: SimulationSettings
     @Published public private(set) var settingsError: String?
+    /// The solver path actually running and what the last change did.
+    @Published public private(set) var solverPath = ""
+    @Published public private(set) var lastApplied: String?
     @Published public private(set) var reloadError: String?
     @Published public var quality: RenderQuality {
         didSet { if quality != oldValue { stage.quality = quality } }
@@ -54,6 +57,8 @@ public final class SettingsModel: ObservableObject {
         let snapshot = player.snapshot
         if snapshot.settings != settings { settings = snapshot.settings }
         if snapshot.settingsError != settingsError { settingsError = snapshot.settingsError }
+        if snapshot.solverPath != solverPath { solverPath = snapshot.solverPath }
+        if snapshot.lastApplied != lastApplied { lastApplied = snapshot.lastApplied }
     }
 
     /// Builds the content again with `choices` and draws its visuals or its collision shapes;

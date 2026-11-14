@@ -68,3 +68,14 @@ extension DemoSolver {
         return true
     }
 }
+
+extension DemoSolver {
+    /// Where contacts come from, as running: the built-in narrow phase, SteelCollision's producer
+    /// inside the resident loop, or the producer fed from a host readback every substep (scenes the
+    /// resident loop does not take: prescribed rotating surfaces, sleeping).
+    public var contactPath: String {
+        if resident != nil { return "producer contacts in the resident loop" }
+        if usesContactProducer { return "producer contacts fed from the host every substep" }
+        return "built-in contacts"
+    }
+}

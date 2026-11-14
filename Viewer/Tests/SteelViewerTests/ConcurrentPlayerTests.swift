@@ -92,6 +92,8 @@ final class ConcurrentPlayerTests: XCTestCase {
         try wait(player) { $0.frame == 2 }
         XCTAssertEqual(player.snapshot.settings.backend, .metal(.colored))
         XCTAssertEqual(player.status.backend, "metal-colored")
+        XCTAssertEqual(player.status.solverPath, "metal-colored, propagation response, built-in contacts")
+        XCTAssertEqual(player.snapshot.lastApplied, "solver rebuilt from the current state (history cleared)")
 
         var bad = settings
         bad.substeps = 0

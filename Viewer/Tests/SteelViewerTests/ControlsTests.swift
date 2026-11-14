@@ -81,6 +81,15 @@ final class HUDAndCameraTests: XCTestCase {
         status.isPlaying = false
         status.realTimeFactor = 0.1
         XCTAssertFalse(status.isBehindRealTime, "a paused scene is not behind")
+
+        // What actually runs is spelled out: no silent substitutions.
+        status.solverPath = "metal-serial, immediate response, built-in contacts"
+        status.renderPath = RenderQuality().summary
+        status.notices = ["row capacity grew 1x"]
+        let lines = HUDText.lines(status)
+        XCTAssertEqual(lines[1], "solver: metal-serial, immediate response, built-in contacts")
+        XCTAssertEqual(lines[4], "render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows")
+        XCTAssertEqual(lines[5], "row capacity grew 1x")
     }
 
     func testOrbitPanAndZoom() {
