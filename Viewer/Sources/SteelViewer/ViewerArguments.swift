@@ -28,6 +28,8 @@ public struct ViewerArguments {
     public var configuration = DemoRunConfiguration()
     public var paused = false
     public var headless: Headless?
+    /// Window diagnostics: `--quit-after`, `--capture-gputrace`, `--capture-frames`.
+    public var window = WindowOptions()
     /// Fixed or floating root for loaded files (`--fixed`, `--floating`).
     public var base: ContentLoadRequest.Base = .asAuthored
 
@@ -75,6 +77,12 @@ public struct ViewerArguments {
           --output <path>     a .png file for the last frame, or a directory for
                               every frame (frame_0000.png is the initial state)
           --size <w>x<h>      image size (default 1280x720)
+        window diagnostics:
+          --quit-after <s>    close the window after s seconds (for xctrace record --launch)
+          --capture-gputrace <path.gputrace>
+                              after 3 s, capture the next drawn frame (renderer and
+                              simulation command buffers) into a GPU trace for Xcode
+          --capture-frames <n>  frames to capture (default 1)
 
         In the window: drag a body to pull it, drag elsewhere to orbit, right-drag or
         shift-drag to pan, scroll or pinch to zoom; space plays and pauses, right arrow
@@ -143,6 +151,15 @@ public struct ViewerArguments {
                 guard parts.count == 2, let number = Float(parts[1]) else { throw fail("--param expects key=value, got \(text)") }
                 parsed.configuration.params[String(parts[0])] = number
                 demoOnly.append(flag)
+            case "--quit-after":
+                let text = try value(flag)
+                guard let seconds = Double(text), seconds > 0 else { throw fail("--quit-after expects positive seconds, got \(text)") }
+                parsed.window.quitAfter = seconds
+            case "--capture-gputrace":
+                let path = try value(flag)
+                guard path.hasSuffix(".gputrace") else { throw fail("--capture-gputrace expects a path ending in .gputrace") }
+                parsed.window.gpuTrace = URL(fileURLWithPath: path)
+            case "--capture-frames": parsed.window.captureFrames = try integer(flag, minimum: 1)
             case "--headless": headless = true
             case "--frames": frames = try integer(flag, minimum: 0)
             case "--output": output = URL(fileURLWithPath: try value(flag))
@@ -161,6 +178,9 @@ public struct ViewerArguments {
         }
         if case .demo = parsed.command, let flag = fileOnly.first {
             throw fail("\(flag) applies to loaded files")
+        }
+        if headless, parsed.window != WindowOptions() {
+            throw fail("--quit-after and --capture-gputrace apply to the window, not --headless")
         }
         if headless {
             guard let output else { throw fail("--headless needs --output <file.png or directory>") }

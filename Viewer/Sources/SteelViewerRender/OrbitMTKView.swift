@@ -13,12 +13,41 @@ final class OrbitMTKView: MTKView {
         self.stage = stage
         super.init(frame: .zero, device: stage.renderer.device)
         stage.renderer.configure(self)
+        autoResizeDrawable = false
+        timing = FrameTimingDelegate(stage: stage)
+        delegate = timing
+        stage.resolutionDidChange = { [weak self] in self?.updateDrawableSize() }
     }
+
+    /// The draw-timing delegate (the view holds its delegate weakly).
+    private var timing: FrameTimingDelegate?
 
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("OrbitMTKView is created in code") }
 
     override var acceptsFirstResponder: Bool { true }
+
+    /// Sizes the drawable to the view times the backing scale times the quality's resolution scale.
+    func updateDrawableSize() {
+        let scale = (window?.backingScaleFactor ?? 2) * stage.quality.resolutionScale
+        let size = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
+        if drawableSize != size { drawableSize = size }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateDrawableSize()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDrawableSize()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+    }
 
     override func mouseDown(with event: NSEvent) {
         let panning = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)

@@ -4,8 +4,19 @@ import SwiftUI
 /// Keys: space plays and pauses, the right arrow steps one frame, R resets, C resets the camera.
 struct ViewerView: View {
     @ObservedObject var model: PlayerModel
+    @State private var showsSettings = false
 
     var body: some View {
+        HStack(spacing: 0) {
+            stage
+            if showsSettings, let panel = model.stage.settingsPanel {
+                Divider()
+                panel()
+            }
+        }
+    }
+
+    private var stage: some View {
         ZStack {
             MetalView(stage: model.stage)
             VStack(alignment: .leading) {
@@ -15,6 +26,13 @@ struct ViewerView: View {
                     Spacer()
                     ControlBar(model: model)
                     Spacer()
+                    if model.stage.settingsPanel != nil {
+                        Button { showsSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                            .keyboardShortcut("s", modifiers: [])
+                            .help("Settings (S)")
+                            .padding(8)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    }
                 }
             }
             .padding(12)
@@ -38,9 +56,6 @@ private struct HUDView: View {
             ForEach(HUDText.lines(status), id: \.self) { Text($0) }
             if let error = status.error {
                 Text(error).foregroundStyle(.red).lineLimit(3)
-            }
-            ForEach(status.notes.prefix(2), id: \.self) { note in
-                Text(note).foregroundStyle(.secondary).lineLimit(2)
             }
         }
         .font(.system(.caption, design: .monospaced))

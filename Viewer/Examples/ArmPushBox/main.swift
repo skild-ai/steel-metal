@@ -45,7 +45,7 @@ if arguments.first == "--headless", let output = arguments.dropFirst().first {
 } else {
     MainActor.assumeIsolated {
         do {
-            let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: true)
+            let stage = try ViewerStage.session(content, backend: .metal(.serial), playing: true, concurrent: true)
             ViewerWindow.run(stage: stage, title: "arm-push-box — steel-viewer")
         } catch {
             print("arm-push-box: \(error)")

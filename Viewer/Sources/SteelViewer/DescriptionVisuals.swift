@@ -13,7 +13,10 @@ extension VisualScene {
     /// Visuals are moved into the solver's (principal-axis) body frames, so the renderer gets
     /// solver poses as is. Bodies of worlds other than the first
     /// are not described: the renderer instances world 0.
-    public init(description d: SceneDescription, compiled: CompiledScene) {
+    ///
+    /// With `collisionOnly`, the visuals are left out and every collision shape is drawn, visible
+    /// or not, in its color: what the solver collides.
+    public init(description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false) {
         let bodiesPerWorld = compiled.sceneBodyOfFPGSBody.count / max(compiled.worldCount, 1)
         var shapes: [VisualShape] = []
         var showsGround = false
@@ -28,7 +31,7 @@ extension VisualScene {
         }
 
         var bodiesWithVisuals = Set<Int?>()
-        for visual in d.visuals {
+        for visual in d.visuals where !collisionOnly {
             guard let (attachment, transform) = place(visual.body, visual.pose) else { continue }
             let geometry: VisualGeometry
             switch visual.geometry {
@@ -49,7 +52,7 @@ extension VisualScene {
             // Importers decide visibility: a shape marked visible is drawn even when its body has
             // visuals (box_turn's box carries thin label plates as visuals and is itself a visible
             // collision box; skipping it left only the plates, so the box looked see-through).
-            guard shape.visible else { continue }
+            guard shape.visible || collisionOnly else { continue }
             guard let (attachment, transform) = place(shape.body, shape.pose) else { continue }
             var frame = transform
             if shape.geometry == .plane {

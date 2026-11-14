@@ -83,10 +83,12 @@ func printResult(_ r: DemoRunResult) {
     for warning in r.warnings.prefix(3) { print("warning     \(warning)") }
     if r.warnings.count > 3 { print("warning     ... \(r.warnings.count - 3) more") }
     print("setup       compile \(format(r.compileSeconds * 1000, 1)) ms, solver \(format(r.setupSeconds * 1000, 1)) ms")
-    var timing = "timing      \(format(r.msPerFrame)) ms/frame, \(format(r.msPerSolverStep)) ms/step, \(format(r.worldStepsPerSecond, 0)) world-steps/s, \(format(r.realTimeFactor, 2))x real time"
-    if let gpu = r.gpuSeconds, r.solverSteps > 0 {
-        timing += ", GPU \(format(gpu * 1000 / Double(r.solverSteps))) ms/step"
+    let substeps = max(1, r.configuration.substeps)
+    var timing = "timing      \(format(r.msPerFrame)) ms/frame (\(substeps) × \(format(r.msPerSolverStep)) ms)"
+    if let gpu = r.gpuSeconds, r.framesCompleted > 0 {
+        timing += ", GPU \(format(gpu * 1000 / Double(r.framesCompleted))) ms/frame"
     }
+    timing += ", \(format(r.worldStepsPerSecond, 0)) world-steps/s, could run at \(format(r.realTimeFactor, 2))x real time"
     print(timing)
     if let s = r.summary {
         print("state       t=\(format(s.time, 3)) s, \(s.dynamicBodies) bodies, finite \(s.finite), z [\(format(Double(s.lowestZ))), \(format(Double(s.highestZ)))], mean (\(format(Double(s.meanPosition.x))), \(format(Double(s.meanPosition.y))), \(format(Double(s.meanPosition.z))))")

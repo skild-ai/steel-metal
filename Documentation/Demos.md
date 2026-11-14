@@ -182,7 +182,7 @@ demo        pyramid (scale 1)
 backend     metal-colored  worlds 1  bodies/world 36  dofs/world 216
 schedule    120/120 frames x 4 substeps, frame dt 0.01667 s, iterations 6+1
 setup       compile 0.1 ms, solver 38.8 ms
-timing      6.558 ms/frame, 1.640 ms/step, 610 world-steps/s, 2.54x real time, GPU 1.502 ms/step
+timing      6.558 ms/frame (4 × 1.640 ms), GPU 6.008 ms/frame, 610 world-steps/s, could run at 2.54x real time
 state       t=2.000 s, 36 bodies, finite true, z [0.475, 7.124], mean (-0.499, 0.001, 2.691)
             max |v| 0.027 m/s, max |w| 0.008 rad/s, broken closures 0, peak rows 834/2160
 errors      none

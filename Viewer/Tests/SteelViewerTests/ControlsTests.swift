@@ -28,13 +28,23 @@ final class ArgumentsTests: XCTestCase {
         XCTAssertEqual(parsed.configuration.backend, .cpu)
     }
 
-    func testRejectsBadCommandLines() {
+    func testRejectsBadCommandLines() throws {
         for arguments in [["demo"], ["demo", "x", "--worlds", "0"], ["demo", "x", "--backend", "gpu"],
                           ["urdf", "/tmp/s", "--scale", "2"], ["demo", "x", "--fixed"], ["demo", "x", "--headless"],
                           ["demo", "x", "--frames", "3"], ["bogus"], ["demo", "x", "--size", "10x10"]] {
             XCTAssertThrowsError(try ViewerArguments.parse(arguments), "\(arguments)") { error in
                 guard case .invalidArgument = error as? ViewerError else { return XCTFail("\(arguments): \(error)") }
             }
+        }
+        let window = try ViewerArguments.parse(["demo", "pyramid", "--quit-after", "8", "--capture-gputrace", "/tmp/f.gputrace",
+                                                 "--capture-frames", "2"]).window
+        XCTAssertEqual(window.quitAfter, 8)
+        XCTAssertEqual(window.gpuTrace?.path, "/tmp/f.gputrace")
+        XCTAssertEqual(window.captureFrames, 2)
+        for bad in [["demo", "pyramid", "--capture-gputrace", "/tmp/f.trace"],
+                    ["demo", "pyramid", "--quit-after", "0"],
+                    ["demo", "pyramid", "--headless", "--output", "/tmp/x.png", "--quit-after", "1"]] {
+            XCTAssertThrowsError(try ViewerArguments.parse(bad), "\(bad)")
         }
         XCTAssertEqual(try ViewerArguments.parse([]).command, .help)
         XCTAssertEqual(try ViewerArguments.parse(["list"]).command, .list)
@@ -43,13 +53,43 @@ final class ArgumentsTests: XCTestCase {
 }
 
 final class HUDAndCameraTests: XCTestCase {
-    func testHUDLines() {
-        let status = PlayerStatus(title: "pyramid", backend: "metal-serial", worlds: 4, time: 1.5, frame: 90,
-                                  millisecondsPerStep: 1.25, gpuMillisecondsPerStep: nil, realTimeFactor: 3.2,
+    func testHUDLinesArePerFrame() {
+        var status = PlayerStatus(title: "pyramid", backend: "metal-serial", worlds: 4, time: 1.5, frame: 90,
                                   isPlaying: false, speed: 1, error: nil, notes: [])
+        status.substeps = 4
+        status.millisecondsPerFrame = 5
         XCTAssertEqual(HUDText.lines(status), ["pyramid  ·  metal-serial  ·  4 worlds",
                                                "t 1.50 s  ·  frame 90  ·  paused",
-                                               "1.25 ms/step  ·  3.2x real time"])
+                                               "sim 5.0 ms (4 substeps)"])
+    }
+
+    func testHUDShowsWorkPerFrameAndWhetherTheSimulationIsBehind() {
+        var status = PlayerStatus(title: "box_turn", backend: "metal-serial", worlds: 1, time: 2, frame: 120,
+                                  isPlaying: true, speed: 1, error: nil, notes: ["a", "b", "c"])
+        status.substeps = 4
+        status.millisecondsPerFrame = 2.4
+        status.renderMilliseconds = 2.8
+        status.realTimeFactor = 0.62
+        XCTAssertTrue(status.isBehindRealTime)
+        XCTAssertEqual(HUDText.lines(status), ["box_turn  ·  metal-serial",
+                                               "t 2.00 s  ·  frame 120",
+                                               "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time",
+                                               "3 notes from loading (see Settings)"])
+        status.realTimeFactor = 0.99
+        XCTAssertFalse(status.isBehindRealTime)
+        XCTAssertEqual(HUDText.lines(status)[2], "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms")
+        status.isPlaying = false
+        status.realTimeFactor = 0.1
+        XCTAssertFalse(status.isBehindRealTime, "a paused scene is not behind")
+
+        // What actually runs is spelled out: no silent substitutions.
+        status.solverPath = "metal-serial, immediate response, built-in contacts"
+        status.renderPath = RenderQuality().summary
+        status.notices = ["row capacity grew 1x"]
+        let lines = HUDText.lines(status)
+        XCTAssertEqual(lines[1], "solver: metal-serial, immediate response, built-in contacts")
+        XCTAssertEqual(lines[4], "render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows")
+        XCTAssertEqual(lines[5], "row capacity grew 1x")
     }
 
     func testOrbitPanAndZoom() {

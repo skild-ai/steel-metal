@@ -27,12 +27,20 @@ extension SimulationContent {
             } else if let detail = setup.contactSupport.detail {
                 notes.insert("contacts approximated: \(detail)", at: 0)
             }
-            return SimulationContent(
+            var content = SimulationContent(
                 name: name, model: compiled.model, initialState: compiled.initialState,
                 options: configuration.options(), capacity: setup.initialCapacity(for: compiled),
                 frameDt: setup.frameDt, substeps: configuration.substeps, controlSubsteps: configuration.substeps,
                 controller: controller, visuals: VisualScene(scene: setup.scene, bodyMap: compiled.bodyMap),
                 notes: notes, contacts: try setup.contacts(for: compiled))
+            content.contactSource = configuration.contacts
+            content.reload = { choices in
+                var changed = configuration
+                changed.worlds = choices.worlds
+                if let contacts = choices.contacts { changed.contacts = contacts }
+                return try demo(named: name, configuration: changed)
+            }
+            return content
         } catch {
             throw ViewerError.load("\(name): \(error)")
         }
@@ -55,13 +63,15 @@ extension SimulationContent {
             if compiled.contactSource == .producer {
                 notes.insert("contacts from SteelCollision's producer, fresh every substep", at: 0)
             }
-            return SimulationContent(
+            var content = SimulationContent(
                 name: name ?? d.name, model: compiled.model, initialState: compiled.initialState,
                 options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
                 controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
                 controller: control, visuals: VisualScene(description: replicated, compiled: compiled),
                 draggable: draggable, notes: notes, contacts: compiled.contacts.map(DemoContacts.init(binding:)))
+            content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
+            return content
         } catch let error as ViewerError {
             throw error
         } catch {
