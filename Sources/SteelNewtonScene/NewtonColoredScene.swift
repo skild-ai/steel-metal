@@ -248,7 +248,11 @@ extension ColoredSceneInput.Options {
 
 extension ColoredScenePacker {
     /// Packs a Newton scene folder for the colored step.
-    public static func pack(sceneFolder: URL) throws -> ColoredPackedScene {
-        try pack(ColoredSceneInput(newtonScene: SteelScene.load(from: sceneFolder)))
+    /// Packs a scene folder, as `worlds` copies side by side when there are more than one
+    /// (`ColoredSceneInput.replicated`).
+    public static func pack(sceneFolder: URL, worlds: Int = 1, spacing: Double? = nil) throws -> ColoredPackedScene {
+        try pack(
+            ColoredSceneInput(newtonScene: SteelScene.load(from: sceneFolder)).replicated(
+                worlds: worlds, spacing: spacing))
     }
 }

@@ -201,7 +201,11 @@ struct BroadPhase {
         if (bodies.is_fixed(body_i) && bodies.is_fixed(body_j)) {
             return;
         }
-        const uint bit = i * NS + j;
+        // The filter is one copy's; shapes of different copies never meet.
+        if (i / NSC != j / NSC) {
+            return;
+        }
+        const uint bit = (i % NSC) * NSC + j % NSC;
         if ((scene_u[SU_FILTER + (bit >> 5)] & (1u << (bit & 31u))) != 0u) {
             return;
         }

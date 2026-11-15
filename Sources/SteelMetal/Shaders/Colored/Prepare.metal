@@ -842,10 +842,12 @@ struct Prepare {
     // path at any substep count. They are sampled at the substep's midpoint half a frame back, so a
     // frame's substeps average to that frame's sample: the timing of a target held per frame, as
     // Newton applies it. TGT_HELD scenes hold each frame's sample instead (paths tuned that way).
-    // One worker per driven dof.
-    void play_targets(uint worker) {
+    // Every copy of the scene follows the one path, on its own leading dofs.
+    void play_targets(uint first) {
         device float* art = links.art;
-        if (worker < params.driven) {
+        for (uint driven = first; driven < NCOPY * params.driven; driven += PWG) {
+            const uint copy = driven / params.driven, worker = driven % params.driven;
+            const uint q = copy * NQC + worker, dof = copy * NDC + worker;
             const float ramp = (params.phase + (float(params.substep) + 0.5f) * params.dt) * 60.0f - 0.5f;
             const float frame =
                 clamp(TGT_HELD == 1u ? params.phase * 60.0f : ramp, 0.0f, float(params.path_frames - 1u));
@@ -856,15 +858,15 @@ struct Prepare {
             float value = mix(pa, pb, frame - float(a));
             if (worker < params.integral_count) {
                 if (params.substep == 0u) {
-                    const float error = clamp(value - art[A_Q + worker], -0.08f, 0.08f);
-                    art[A_INT + worker] = clamp(art[A_INT + worker] + 3.0f * params.frame_dt * error, -0.12f, 0.12f);
+                    const float error = clamp(value - art[A_Q + q], -0.08f, 0.08f);
+                    art[A_INT + dof] = clamp(art[A_INT + dof] + 3.0f * params.frame_dt * error, -0.12f, 0.12f);
                 }
-                value += art[A_INT + worker];
+                value += art[A_INT + dof];
             }
-            art[A_TGT + worker] = value;
+            art[A_TGT + dof] = value;
         }
         // A scene's built-in controller, every substep.
-        if (CTRL_KIND == 1u && worker == 0u) {
+        if (CTRL_KIND == 1u && first == 0u) {
             const float4 c = scene_f[SF_CTRL];
             art[A_TGTV + CTRL_B] = c.y * clamp(art[A_Q + CTRL_A] / c.x, 0.0f, 1.0f);
         }

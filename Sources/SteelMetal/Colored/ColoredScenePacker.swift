@@ -15,6 +15,8 @@ public enum ColoredScenePacker {
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
         public static let articulations = 256
+        /// Contact and limit rows inside articulations, unless the scene sets `max_articulation_rows`.
+        public static let articulationRows = 512
         /// Bodies from which the host sequences prepare and the solve over many threadgroups. The
         /// two forms take the same time at about 1400 awake dominoes, 2600 with three quarters of
         /// them asleep, and 2400 to 2800 bodies of a pile (Documentation/Colored.md, Large scenes).
@@ -66,7 +68,8 @@ public enum ColoredScenePacker {
                 atLeast: try setting(options.maxContacts, Self.sceneKeys.contacts, or: 32 * shapes), from: 8192)
             units = powerOfTwo(
                 atLeast: try setting(options.maxBodyPairs, Self.sceneKeys.units, or: 16 * bodies), from: 2048)
-            articulationRows = try setting(options.maxArticulationRows, Self.sceneKeys.articulationRows, or: 512)
+            articulationRows = try setting(
+                options.maxArticulationRows, Self.sceneKeys.articulationRows, or: Capacity.articulationRows)
         }
 
         /// The fixed capacities of the reference packer, which the packing is checked against.
@@ -330,6 +333,9 @@ public enum ColoredScenePacker {
         // Collision shapes and their hulls; shapes sharing vertex data share a hull.
         let shapes = input.shapes, hulls = input.hulls
         let shapeCount = shapes.count, hullCount = hulls.count
+        guard input.replicas >= 1, shapeCount % input.replicas == 0, input.bodies.count % input.replicas == 0 else {
+            throw ColoredSceneError.unsupported("\(input.replicas) copies that are not alike")
+        }
         let hullVertexCounts = hulls.map(\.vertexCount), hullFaceCounts = hulls.map(\.faceCount)
         let vertexTotal = hullVertexCounts.reduce(0, +), faceTotal = hullFaceCounts.reduce(0, +)
         let faceVertexTotal = hulls.reduce(0) { $0 + $1.faceVertices.count }
@@ -402,11 +408,13 @@ public enum ColoredScenePacker {
         let articulationWords = reserve("SU_ART", max(articulationCount, 1) * 4, in: &wordOffsets)
         let constrainedWords = reserve("SU_ACON", max(articulationCount, 1), in: &wordOffsets)
         // A bit per ordered shape pair that must not collide.
-        let filterWords = reserve("SU_FILTER", (shapeCount * shapeCount + 31) / 32, in: &wordOffsets)
+        // The collision filter is one copy's: shapes of different copies never meet.
+        let copyShapes = shapeCount / input.replicas
+        let filterWords = reserve("SU_FILTER", (copyShapes * copyShapes + 31) / 32, in: &wordOffsets)
         let closureColorWords = reserve("SU_PINCOL", input.closures.isEmpty ? 0 : closureColors + 1, in: &wordOffsets)
         var sceneWords = [UInt32](repeating: 0, count: cursor)
         func exclude(_ a: Int, _ b: Int) {
-            for k in [a * shapeCount + b, b * shapeCount + a] {
+            for k in [a * copyShapes + b, b * copyShapes + a] {
                 sceneWords[filterWords + (k >> 5)] |= 1 << UInt32(k & 31)
             }
         }
@@ -414,8 +422,8 @@ public enum ColoredScenePacker {
         // World and collision-group rules: shapes meet within a world (or with the shared world),
         // and a positive group meets itself and negative groups.
         let worlds = shapes.map(\.world), groups = shapes.map(\.group)
-        for a in 0..<shapeCount {
-            for b in (a + 1)..<max(shapeCount, a + 1) {
+        for a in 0..<copyShapes {
+            for b in (a + 1)..<max(copyShapes, a + 1) {
                 let sameWorld = worlds[a] < 0 || worlds[b] < 0 || worlds[a] == worlds[b]
                 let ga = groups[a], gb = groups[b]
                 let groupsMeet = ga != 0 && gb != 0 && (ga > 0 ? (ga == gb || gb < 0) : ga != gb)
@@ -761,7 +769,10 @@ public enum ColoredScenePacker {
             "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),
             "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches),
-            "NS": Double(shapeCount),
+            "NS": Double(shapeCount), "NSC": Double(max(copyShapes, 1)),
+            // Copies of the scene, and the coordinates and dofs of one copy's articulations.
+            "NCOPY": Double(input.replicas), "NQC": Double(initialCoordinates.count / input.replicas),
+            "NDC": Double(dofCount / input.replicas),
             "NA": Double(articulationCount), "NL": Double(linkCount), "ND": Double(dofCount),
             "NDP": Double(max(dofCount, 1)),
             "NPIN": Double(input.closures.count), "NPINCOL": Double(closureColors),

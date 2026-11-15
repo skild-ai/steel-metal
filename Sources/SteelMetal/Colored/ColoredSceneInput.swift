@@ -301,8 +301,12 @@ public struct ColoredSceneInput: Sendable {
     public var closures: [Closure] = []
     public var shapes: [Shape] = []
     public var hulls: [Hull] = []
-    /// Pairs of shapes that never collide.
+    /// Pairs of shapes that never collide; of the first copy when there are `replicas`.
     public var excludedShapePairs: [(Int, Int)] = []
+    /// Copies of one scene held side by side (`replicated(worlds:)`): bodies, joints, closures and
+    /// shapes are listed copy by copy in the same order, hulls and baked targets are those of one
+    /// copy, and shapes of different copies never meet.
+    public var replicas = 1
     public var options = Options()
     public var bakedTargets: BakedTargets?
     public var control: FaderControl?

@@ -9,6 +9,8 @@ import SteelNewtonScene
 let coloredUsage = """
     usage: steel-bench --mode colored <scene folder>... [options]
       --frames <n>            timed frames (default 240)
+      --worlds <n>            copies of the scene side by side, solved as one colored system
+      --spacing <m>           metres between the copies (default: the scene's extent plus 2)
       --warmup <n>            untimed frames first (default 120)
       --pace <hz>             submit one frame per display interval, as a viewer does, instead of
                               back to back
@@ -30,6 +32,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var folders: [String] = [], frames = 240, warmup = 120
     var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0
     var detectionSlack: Float?
+    var worlds = 1, spacing: Double?
     var tracked: (body: Int, path: String)?
     while !arguments.isEmpty {
         let argument = arguments.removeFirst()
@@ -41,6 +44,12 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--frames":
             guard let count = Int(value()) else { fail("--frames needs a whole number") }
             frames = count
+        case "--worlds":
+            guard let count = Int(value()), count >= 1 else { fail("--worlds needs a whole number from 1") }
+            worlds = count
+        case "--spacing":
+            guard let metres = Double(value()), metres > 0 else { fail("--spacing needs metres") }
+            spacing = metres
         case "--warmup":
             guard let count = Int(value()) else { fail("--warmup needs a whole number") }
             warmup = count
@@ -71,7 +80,8 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     )
     for folder in folders {
         do {
-            let scene = try ColoredScenePacker.pack(sceneFolder: URL(fileURLWithPath: folder))
+            let scene = try ColoredScenePacker.pack(
+                sceneFolder: URL(fileURLWithPath: folder), worlds: worlds, spacing: spacing)
             let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
             solver.detectionSlack = detectionSlack
             var times: [Double] = [], track = Data()
