@@ -1,6 +1,7 @@
 import Foundation
 import SteelDemos
 import SteelAssets
+import SteelMetal
 import SteelScene
 
 /// What a file loader gets from the command line.
@@ -23,7 +24,7 @@ public struct ContentLoadRequest: Sendable {
 /// target does not depend on them.
 public enum ContentLoaders {
     public typealias Loader = (ContentLoadRequest) throws -> SimulationContent
-    /// Loads the same source for the colored backend, which packs it itself.
+    /// Loads the same source for the colored step.
     public typealias ColoredLoader = (ContentLoadRequest) throws -> ColoredSceneContent
 
     public struct Entry {
@@ -31,14 +32,14 @@ public enum ContentLoaders {
         /// What the command opens, for the usage text.
         public var summary: String
         public var loader: Loader
-        /// Nil for formats the colored backend cannot run.
+        /// Nil for sources the colored step cannot run.
         public var coloredLoader: ColoredLoader?
 
-        /// The command's content for `backend`.
-        public func content(_ request: ContentLoadRequest, backend: DemoBackend) throws -> ViewerContent {
-            guard backend == .colored else { return .model(try loader(request)) }
+        /// The command's content for `mode`.
+        public func content(_ request: ContentLoadRequest, mode: SteelSolveMode) throws -> ViewerContent {
+            guard mode == .colored else { return .model(try loader(request)) }
             guard let coloredLoader else {
-                throw ViewerError.invalidArgument("the colored backend runs scene folders (steel-viewer scene <folder>); `\(command)` content is not one")
+                throw ViewerError.invalidArgument("`\(command)` content cannot be loaded for the colored step")
             }
             return .colored(try coloredLoader(request))
         }
@@ -61,27 +62,45 @@ public enum ContentLoaders {
 
     public static func entry(_ command: String) -> Entry? { entries.first { $0.command == command } }
 
+    /// An importer's command: its asset compiles to a model for the serial solvers, and its scene
+    /// description packs for the colored step.
+    private static func importer(_ command: String, summary: String, load: @escaping (ContentLoadRequest) throws -> ImportedAsset) -> Entry {
+        Entry(command: command, summary: summary, loader: { request in
+            try SimulationContent.asset(try load(request), name: request.url.lastPathComponent, worlds: request.worlds)
+        }, coloredLoader: { request in
+            guard request.worlds == 1 else {
+                throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
+            }
+            let asset = try load(request)
+            do {
+                return ColoredSceneContent(name: request.url.lastPathComponent, scene: try SceneCompiler.coloredInput(asset.scene),
+                                           visuals: VisualScene(description: asset.scene),
+                                           collisionVisuals: VisualScene(description: asset.scene, collisionOnly: true),
+                                           notes: asset.report.ignored.map { "ignored: \($0)" } + asset.report.conversions.map { "converted: \($0)" })
+            } catch {
+                throw ViewerError.load("\(request.url.path): \(error)")
+            }
+        })
+    }
+
     static let builtIn: [Entry] = [
-        Entry(command: "urdf", summary: "a URDF robot (fixed base unless --floating)") { request in
+        importer("urdf", summary: "a URDF robot (fixed base unless --floating)") { request in
             var options = URDFImporter.Options()
             options.base = request.base == .floating ? .floating : .fixed
             if options.base == .floating { options.basePose = .translation(0, 0, 1) }
-            let asset = try URDFImporter(options: options).load(request.url)
-            return try SimulationContent.asset(asset, name: request.url.lastPathComponent, worlds: request.worlds)
+            return try URDFImporter(options: options).load(request.url)
         },
-        Entry(command: "mjcf", summary: "a MuJoCo MJCF model (base as authored unless --fixed or --floating)") { request in
+        importer("mjcf", summary: "a MuJoCo MJCF model (base as authored unless --fixed or --floating)") { request in
             var options = MJCFImporter.Options()
             switch request.base {
             case .asAuthored: options.base = .asAuthored
             case .fixed: options.base = .fixed
             case .floating: options.base = .floating
             }
-            let asset = try MJCFImporter(options: options).load(request.url)
-            return try SimulationContent.asset(asset, name: request.url.lastPathComponent, worlds: request.worlds)
+            return try MJCFImporter(options: options).load(request.url)
         },
-        Entry(command: "usd", summary: "a USDA file with UsdPhysics rigid bodies and joints (text .usda only)") { request in
-            let asset = try USDAImporter().load(request.url)
-            return try SimulationContent.asset(asset, name: request.url.lastPathComponent, worlds: request.worlds)
+        importer("usd", summary: "a USDA file with UsdPhysics rigid bodies and joints (text .usda only)") { request in
+            try USDAImporter().load(request.url)
         },
     ]
 }

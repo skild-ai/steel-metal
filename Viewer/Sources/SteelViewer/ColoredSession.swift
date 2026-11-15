@@ -57,7 +57,7 @@ public final class ColoredSession: PlayableSession {
         solver.playsBakedTargets = content.playsBakedTargets
         sceneGravity = solver.scene.gravity
         settings = SimulationSettings(substeps: solver.scene.substeps, iterations: solver.scene.iterations,
-                                      velocityIterations: Int(solver.scene.constants["VELITERS"] ?? 0), backend: .colored,
+                                      velocityIterations: Int(solver.scene.constants["VELITERS"] ?? 0), mode: .colored, backend: .metal,
                                       articulatedContactResponse: .propagation)
     }
 
@@ -74,7 +74,7 @@ public final class ColoredSession: PlayableSession {
         return path
     }
 
-    /// The colored backend changes nothing on its own; a frame over a capacity stops the process.
+    /// The colored step changes nothing on its own; a frame over a capacity stops the process.
     public var notices: [String] { [] }
 
     public func step(frames: Int = 1) throws {
@@ -119,22 +119,22 @@ public final class ColoredSession: PlayableSession {
     }
 
     /// Substeps, iterations and gravity change from the next frame. The rest is fixed for the
-    /// colored backend, and asking to change it is an error, not a substitution.
+    /// colored step, and asking to change it is an error, not a substitution.
     public func apply(_ new: SimulationSettings) throws {
         guard new != settings else { return }
         try new.validate(controlSubsteps: 1)
-        guard new.backend == .colored else {
-            throw ViewerError.invalidArgument("\(name) was loaded for the colored backend; start the viewer with --backend \(new.backend) to run it there")
+        guard new.mode == .colored, new.backend == .metal else {
+            throw ViewerError.invalidArgument("\(name) was loaded for the colored step, which runs on Metal; start the viewer with --mode serial to run it on the serial solvers")
         }
         guard new.velocityIterations == settings.velocityIterations else {
-            throw ViewerError.invalidArgument("the colored backend compiles the velocity iteration count into its kernels; it cannot change while running")
+            throw ViewerError.invalidArgument("the colored step compiles the velocity iteration count into its kernels; it cannot change while running")
         }
         guard new.articulatedContactResponse == settings.articulatedContactResponse, new.preset == settings.preset else {
-            throw ViewerError.invalidArgument("the colored backend has one contact response (propagation) and runs the scene's own solver options")
+            throw ViewerError.invalidArgument("the colored step has one contact response and runs the scene's own solver options")
         }
         if new.iterations != solver.iterations {
             guard solver.iterationsAreAdjustable else {
-                throw ViewerError.invalidArgument("this scene starts friction at a fixed iteration, which the colored backend compiles into its kernels; iterations cannot change while running")
+                throw ViewerError.invalidArgument("this scene starts friction at a fixed iteration, which the colored step compiles into its kernels; iterations cannot change while running")
             }
             solver.iterations = new.iterations
         }

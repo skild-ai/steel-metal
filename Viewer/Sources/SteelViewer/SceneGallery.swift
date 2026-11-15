@@ -3,7 +3,7 @@ import SteelViewerRender
 import SwiftUI
 
 /// `steel-viewer gallery <directory>`: the scenes of a directory's `index.json` as cards, grouped
-/// by category, as in the WebGPU viewer's gallery. A card opens its scene on the colored backend in
+/// by category, as in the WebGPU viewer's gallery. A card opens its scene on the colored step in
 /// the same window; the scene's Menu button comes back here, with the scene paused, and Close (or
 /// Escape, or the scene's own card) returns to it.
 @MainActor
@@ -30,7 +30,7 @@ public final class SceneGallery: ObservableObject {
     private var resumesPlaying = false
 
     /// `viewer` is the `steel-viewer` executable (it renders the thumbnails); `load` reads a scene
-    /// folder for the colored backend.
+    /// folder for the colored step.
     public init(index: SceneIndex, viewer: URL, load: @escaping (URL) throws -> ViewerContent) throws {
         self.index = index
         self.load = load
@@ -58,7 +58,7 @@ public final class SceneGallery: ObservableObject {
             do {
                 let (content, session) = try await Task.detached {
                     let content = try load(folder)
-                    return (content, try content.makeSession(backend: .colored))
+                    return (content, try content.makeSession(backend: .metal))
                 }.value
                 let stage = try ViewerStage.session(session, of: content, playing: true, concurrent: true)
                 scene?.model.stage.player.stop()

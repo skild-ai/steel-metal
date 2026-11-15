@@ -3,12 +3,17 @@
 The colored step is the solver's latency path: one world, stepped as fast as one frame can go,
 with contacts that share no body solved at the same time. It is `ColoredSolver` in the `SteelMetal`
 library (`Sources/SteelMetal/Colored`, kernels in `Sources/SteelMetal/Shaders/Colored`), next to
-`SteelMetalSolver`, which sweeps the rows of many worlds in order. It runs scene folders
-(`scene.json` + `scene.bin`), which `ColoredScenePacker` packs; content compiled to a model
-(demos, URDF, MJCF, USD) runs on the serial solvers only.
+`SteelMetalSolver`, which sweeps the rows of many worlds in order.
+
+`ColoredScenePacker` packs a `ColoredSceneInput`: bodies, joints, shapes with their hulls and
+solver settings. Two front ends build one. `SceneCompiler.coloredInput` takes a scene description,
+which is what URDF, MJCF and USD files import to; `ColoredSceneInput(newtonScene:)` takes a Newton
+scene folder (`scene.json` + `scene.bin`) as exported, with nothing approximated. The demos are
+built directly as solver models, without a description, and run on the serial solvers only.
 
 ```bash
-swift run -c release --package-path Viewer steel-viewer scene <folder> --backend colored
+swift run -c release --package-path Viewer steel-viewer scene <folder> --mode colored
+swift run -c release --package-path Viewer steel-viewer urdf <file> --mode colored
 swift run -c release steel-bench --mode colored <folder>... [--pace 60] [--profile 20]
 ```
 
@@ -192,8 +197,10 @@ block's spectrum, which prepare stores with the row.
 - **Fixed limits.** 32 substeps per frame and 256 articulations. The packer refuses a scene past
   one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
   joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
-- **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
-  on the serial backends; asking for `--backend colored` there is an error that says so.
+- **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
+  one world. The demos are built as solver models and run serial only; asking for `--mode colored`
+  there is an error that says so. From a description the step takes initial joint velocities of
+  free roots only, and no cable joints.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
   which change every substep, and the packer refuses it.
 - **Settings while running.** Substeps, iterations and gravity can change. The velocity iteration

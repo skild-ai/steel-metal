@@ -27,7 +27,7 @@ final class SessionTests: XCTestCase {
 
     func testBackendsAgreeOnFreeFall() throws {
         var heights: [Float] = []
-        for backend in DemoBackend.forModels {
+        for backend in DemoBackend.all {
             let session = try SimulationSession(content: Fixtures.probe(), backend: backend)
             try session.step(frames: 30)
             heights.append(session.bodyPoses()[0].position.z)

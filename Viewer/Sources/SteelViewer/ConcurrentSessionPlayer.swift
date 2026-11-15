@@ -93,7 +93,7 @@ public final class ConcurrentSessionPlayer: Player {
         let snapshot = runner.snapshot
         let stats = snapshot.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        var status = PlayerStatus(title: content.name, backend: snapshot.settings.backend.description,
+        var status = PlayerStatus(title: content.name, backend: snapshot.settings.solverName,
                                   worlds: content.worlds, time: snapshot.time, frame: snapshot.frame,
                                   isPlaying: playing, speed: requestedSpeed,
                                   error: snapshot.error ?? drawError, notes: content.notes)

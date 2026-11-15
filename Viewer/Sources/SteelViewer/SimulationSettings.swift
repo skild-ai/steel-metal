@@ -5,7 +5,7 @@ import SteelMetal
 /// The solver settings a running session can change: what the settings panel edits and
 /// `SimulationSession.apply(_:)` applies.
 ///
-/// Substeps and iteration counts apply from the next frame. The backend (solve mode), the
+/// Substeps and iteration counts apply from the next frame. The backend, the
 /// articulated contact response, the options preset and gravity rebuild the solver from the current
 /// state (positions and velocities are kept; warm starts and other solver history are cleared).
 public struct SimulationSettings: Equatable, Sendable {
@@ -21,6 +21,8 @@ public struct SimulationSettings: Equatable, Sendable {
     public var substeps: Int
     public var iterations: Int
     public var velocityIterations: Int
+    /// Serial sweeps on `backend`, or the colored step, which runs on Metal.
+    public var mode: SteelSolveMode
     public var backend: DemoBackend
     public var articulatedContactResponse: SteelArticulatedContactResponse
     public var preset: Preset
@@ -32,22 +34,27 @@ public struct SimulationSettings: Equatable, Sendable {
         substeps = content.substeps
         iterations = content.options.iterations
         velocityIterations = content.options.velocityIterations
+        mode = .serial
         self.backend = backend
         articulatedContactResponse = .immediate
         preset = .loaded
         gravityScale = 1
     }
 
-    public init(substeps: Int, iterations: Int, velocityIterations: Int, backend: DemoBackend,
+    public init(substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: DemoBackend,
                 articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1) {
         self.substeps = substeps
         self.iterations = iterations
         self.velocityIterations = velocityIterations
+        self.mode = mode
         self.backend = backend
         self.articulatedContactResponse = articulatedContactResponse
         self.preset = preset
         self.gravityScale = gravityScale
     }
+
+    /// What steps the scene, for the status line.
+    public var solverName: String { mode == .colored ? mode.rawValue : backend.description }
 
     public static let iterationRange = 1...64
     public static let velocityIterationRange = 0...32
@@ -61,7 +68,7 @@ public struct SimulationSettings: Equatable, Sendable {
 
     /// Whether going from `old` to these settings needs a new solver.
     public func rebuildsSolver(from old: SimulationSettings) -> Bool {
-        backend != old.backend || articulatedContactResponse != old.articulatedContactResponse
+        mode != old.mode || backend != old.backend || articulatedContactResponse != old.articulatedContactResponse
             || preset != old.preset || gravityScale != old.gravityScale
     }
 

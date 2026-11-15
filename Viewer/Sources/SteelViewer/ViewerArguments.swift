@@ -12,7 +12,7 @@ public struct ViewerArguments {
         /// A file or folder opened by the loader registered for the command (`ContentLoaders`).
         case load(String, URL)
         /// The scene folders listed in a directory's `index.json`, as cards that open on the
-        /// colored backend in the same window (`SceneGallery`).
+        /// colored step in the same window (`SceneGallery`).
         case gallery(URL)
     }
 
@@ -29,6 +29,8 @@ public struct ViewerArguments {
     /// Backend, worlds, scale, timing, iterations, tunables and the default controller. Scene
     /// folders use only the backend (their timing and solver settings are the scene's).
     public var configuration = DemoRunConfiguration()
+    /// Serial sweeps on the backend, or the colored step.
+    public var mode = SteelSolveMode.serial
     public var paused = false
     public var headless: Headless?
     /// Window diagnostics: `--quit-after`, `--capture-gputrace`, `--capture-frames`.
@@ -58,6 +60,8 @@ public struct ViewerArguments {
           steel-viewer gallery <directory>            the scenes listed in <directory>/index.json, as cards
 
         options:
+          --mode <m>          serial (default): the solver for batches of worlds; colored: one world
+                              as fast as a frame can go, for files and scene folders (on Metal)
           --backend <b>       \(backends) (default metal)
           --paused            open paused (space plays, right arrow steps one frame)
           --no-controller     do not run the default controller (demos) or the baked
@@ -106,7 +110,7 @@ public struct ViewerArguments {
             parsed = ViewerArguments(command: .demo(target))
         case "gallery":
             guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("gallery needs a scenes directory") }
-            guard rest.isEmpty else { throw fail("gallery takes no options; its scenes run on the colored backend with their own settings") }
+            guard rest.isEmpty else { throw fail("gallery takes no options; its scenes run on the colored step with their own settings") }
             return ViewerArguments(command: .gallery(URL(fileURLWithPath: target)))
         default:
             guard ContentLoaders.entry(command) != nil else { throw fail("unknown command \(command)") }
@@ -130,8 +134,12 @@ public struct ViewerArguments {
             switch flag {
             case "--backend":
                 let text = try value(flag)
-                guard let backend = DemoBackend(name: text) else { throw fail("unknown backend \(text)") }
+                guard let backend = DemoBackend(name: text) else { throw fail("unknown backend \(text); the colored step is --mode colored") }
                 parsed.configuration.backend = backend
+            case "--mode":
+                let text = try value(flag)
+                guard let mode = SteelSolveMode(rawValue: text) else { throw fail("--mode: serial or colored, got \(text)") }
+                parsed.mode = mode
             case "--paused": parsed.paused = true
             case "--no-controller": parsed.configuration.usesDefaultController = false
             case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1)

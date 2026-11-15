@@ -1,5 +1,6 @@
 import Foundation
 import SteelDemos
+import SteelMetal
 import SteelViewer
 import SteelViewerNewton
 
@@ -44,14 +45,16 @@ func run(_ arguments: ViewerArguments) throws {
         gallery.stop()
         return
     case .demo(let name):
-        guard backend != .colored else { throw ViewerError.invalidArgument("\(DemoBackendError.coloredNeedsSceneFolder)") }
+        guard arguments.mode == .serial else {
+            throw ViewerError.invalidArgument("the demos are built as solver models and have no scene description for the colored step to pack; open a file or a scene folder with --mode colored")
+        }
         content = .model(try SimulationContent.demo(named: name, configuration: arguments.configuration))
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        if backend == .colored {
-            content = try entry.content(request, backend: backend)
+        if arguments.mode == .colored {
+            content = try entry.content(request, mode: .colored)
         } else {
             var loaded = try entry.loader(request)
             loaded.reload = { choices in
@@ -77,7 +80,7 @@ func run(_ arguments: ViewerArguments) throws {
         let capture = HeadlessCapture(stage: stage, width: headless.width, height: headless.height)
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
-        print("\(content.name) on \(backend): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
+        print("\(content.name) on \(content.mode == .colored ? "colored" : "\(backend)"): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
               + (status.millisecondsPerFrame.map { ms in
                   String(format: ", %.3f ms/frame", ms)
                       + (status.substeps.map { $0 > 1 ? String(format: " (%d substeps of %.3f ms)", $0, ms / Double($0)) : "" } ?? "")

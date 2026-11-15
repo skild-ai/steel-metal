@@ -10,13 +10,8 @@ public enum DemoBackend: String, Hashable, Sendable, CaseIterable, CustomStringC
     case cpu
     /// `SteelMetalSolver` (or the resident loop with a contact producer).
     case metal
-    /// `ColoredSolver`, the single-world colored step. It runs scene folders, which it packs
-    /// itself, so `DemoSolver` cannot create it: `steel-viewer scene` and `steel-bench --mode colored` do.
-    case colored
 
     public static var all: [DemoBackend] { allCases }
-    /// The backends that run a compiled model (what `DemoSolver` creates).
-    public static let forModels: [DemoBackend] = [.cpu, .metal]
 
     public var description: String { rawValue }
 
@@ -401,17 +396,5 @@ public enum DemoRunner {
     static func seconds(_ duration: Duration) -> Double {
         let parts = duration.components
         return Double(parts.seconds) + Double(parts.attoseconds) * 1e-18
-    }
-}
-
-/// Why a backend cannot run what it was asked to.
-public enum DemoBackendError: Error, CustomStringConvertible {
-    case coloredNeedsSceneFolder
-
-    public var description: String {
-        switch self {
-        case .coloredNeedsSceneFolder:
-            return "the colored backend runs scene folders (steel-viewer scene <folder> --backend colored, or steel-bench --mode colored <folder>); this content is not one"
-        }
     }
 }

@@ -37,7 +37,7 @@ extension VisualScene {
 
     /// The visuals of a scene description whose bodies are drawn as they are described: body `b`
     /// of the description is pose `b`, in the description's own body frame. This is what the
-    /// colored backend publishes, since it runs the described bodies directly.
+    /// colored step publishes, since it runs the described bodies directly.
     public init(description d: SceneDescription, collisionOnly: Bool = false, textures: [String: VisualTexture] = [:]) {
         self.init(description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, textures: textures,
                   frame: { ($0, .identity) }, undrawn: { drawn in

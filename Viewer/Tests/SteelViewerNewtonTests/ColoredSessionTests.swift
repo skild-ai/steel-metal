@@ -7,21 +7,21 @@ import SteelViewerNewton
 import SteelViewerRender
 import XCTest
 
-/// Scene folders on the colored backend through the viewer: the folder is packed and stepped by
+/// Scene folders on the colored step through the viewer: the folder is packed and stepped by
 /// `ColoredSolver`, and the viewer only draws it.
 final class ColoredSessionTests: XCTestCase {
     private func content(_ folder: URL) throws -> ViewerContent {
         NewtonSceneFolderLoader.register()
         let entry = try XCTUnwrap(ContentLoaders.entry("scene"))
-        return try entry.content(ContentLoadRequest(url: folder), backend: .colored)
+        return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
     }
 
     /// d6, linkages and ragdoll use joints the serial solvers' model cannot express; the colored
     /// backend runs them, because nothing is compiled for those solvers on this path.
     func testScenesTheSerialModelCannotExpressRunOnColored() throws {
         for name in ["d6", "linkages", "ragdoll", "kinematic", "load_friction"] {
-            let session = try content(NewtonFixtures.sceneIO(name)).makeSession(backend: .colored)
-            XCTAssertEqual(session.settings.backend, .colored, name)
+            let session = try content(NewtonFixtures.sceneIO(name)).makeSession(backend: .metal)
+            XCTAssertEqual(session.settings.mode, .colored, name)
             let before = session.bodyPoses()
             try session.step(frames: 30)
             let after = session.bodyPoses()
@@ -37,8 +37,8 @@ final class ColoredSessionTests: XCTestCase {
 
     func testSettingsChangeWhatTheBackendAllowsAndRefuseTheRest() throws {
         // bounce: a ball dropped onto the ground.
-        let falling = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .colored)
-        let session = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .colored)
+        let falling = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
+        let session = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
         var settings = session.settings
         settings.substeps = 2
         settings.gravityScale = 0
@@ -52,21 +52,21 @@ final class ColoredSessionTests: XCTestCase {
         XCTAssertTrue(zip(falling.bodyPoses(), before).contains { $0.position.z < $1.position.z - 0.01 })
 
         var other = session.settings
-        other.backend = .metal
+        other.mode = .serial
         XCTAssertThrowsError(try session.apply(other))
         other = session.settings
         other.velocityIterations += 1
         XCTAssertThrowsError(try session.apply(other))
-        XCTAssertEqual(session.settings.backend, .colored)
+        XCTAssertEqual(session.settings.mode, .colored)
     }
 
     func testTheMouseSpringPullsAFreeBody() throws {
         // The golden scenes turn dragging off, and the backend honours that.
-        let fixed = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .colored)
+        let fixed = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
         XCTAssertFalse((0..<fixed.bodiesPerWorld).contains { fixed.canGrab(body: $0) })
         XCTAssertThrowsError(try fixed.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
         // kinematic: free boxes beside a kinematic one; the spring pulls the free ones only.
-        let session = try content(NewtonFixtures.sceneIO("kinematic")).makeSession(backend: .colored)
+        let session = try content(NewtonFixtures.sceneIO("kinematic")).makeSession(backend: .metal)
         XCTAssertFalse(session.canGrab(body: 0))
         let body = try XCTUnwrap((0..<session.bodiesPerWorld).first { session.canGrab(body: $0) })
         try session.step(frames: 5)
@@ -80,17 +80,19 @@ final class ColoredSessionTests: XCTestCase {
         XCTAssertNil(session.spring)
     }
 
-    func testModelContentDoesNotRunOnColoredAndSaysWhy() throws {
+    func testContentRunsInTheModeItWasLoadedFor() throws {
         let model = ViewerContent.model(try NewtonFixtures.folder(NewtonFixtures.golden("bounce")))
-        XCTAssertFalse(model.runs(on: .colored))
-        XCTAssertThrowsError(try model.makeSession(backend: .colored)) { XCTAssertTrue("\($0)".contains("scene folder"), "\($0)") }
+        XCTAssertEqual(model.mode, .serial)
+        XCTAssertTrue(model.runs(on: .cpu) && model.runs(on: .metal))
         let colored = try content(NewtonFixtures.golden("bounce"))
-        XCTAssertThrowsError(try colored.makeSession(backend: .metal))
+        XCTAssertEqual(colored.mode, .colored)
+        XCTAssertFalse(colored.runs(on: .cpu))
+        XCTAssertThrowsError(try colored.makeSession(backend: .cpu)) { XCTAssertTrue("\($0)".contains("Metal"), "\($0)") }
     }
 
     @MainActor
     func testAColoredSceneRendersAndMoves() throws {
-        let capture = HeadlessCapture(stage: try ViewerStage.session(try content(NewtonFixtures.sceneIO("ragdoll")), backend: .colored, playing: false),
+        let capture = HeadlessCapture(stage: try ViewerStage.session(try content(NewtonFixtures.sceneIO("ragdoll")), backend: .metal, playing: false),
                                       width: 480, height: 300)
         let first = try capture.render()
         for _ in 0..<40 { try capture.step() }
@@ -121,17 +123,17 @@ final class ColoredSessionTests: XCTestCase {
         XCTAssertLessThan(simd_distance(camera.eye, SIMD3(1.25, -1.6, 1.25)), 1e-5)
         XCTAssertLessThan(simd_distance(camera.target, SIMD3(0.1, 0.05, 0.15)), 1e-6)
         XCTAssertEqual(camera.fieldOfView, 40)
-        let stage = try ViewerStage.session(loaded, backend: .colored, playing: false)
+        let stage = try ViewerStage.session(loaded, backend: .metal, playing: false)
         XCTAssertEqual(OrbitCamera(renderer: stage.renderer).orbit, camera, "the window opens on it")
     }
 
-    /// A pull through the pointer on the colored backend: the grab starts where the pointer hits a
+    /// A pull through the pointer on the colored step: the grab starts where the pointer hits a
     /// free body, the body follows, and the captured image carries the amber drag line and dot.
     @MainActor
     func testPullingDrawsTheDragMarks() throws {
         let width = 640, height = 400
         let size = CGSize(width: width, height: height)
-        let stage = try ViewerStage.session(try content(NewtonFixtures.sceneIO("kinematic")), backend: .colored, playing: false)
+        let stage = try ViewerStage.session(try content(NewtonFixtures.sceneIO("kinematic")), backend: .metal, playing: false)
         let capture = HeadlessCapture(stage: stage, width: width, height: height)
         let player = stage.player
         XCTAssertTrue(player.status.canPull)

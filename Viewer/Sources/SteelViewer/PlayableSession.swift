@@ -1,9 +1,10 @@
 import SteelCore
 import SteelDemos
+import SteelMetal
 import SteelViewerRender
 
 /// What the players and the simulation thread need from a running simulation, whichever solver
-/// family steps it: `SimulationSession` over a compiled model, `ColoredSession` over a scene folder.
+/// family steps it: `SimulationSession` over a compiled model, `ColoredSession` over a packed scene.
 ///
 /// Not thread-safe: one thread at a time owns a session.
 public protocol PlayableSession: AnyObject {
@@ -52,8 +53,8 @@ extension SimulationSession: PlayableSession {
     public var frameDt: Float { content.frameDt }
 }
 
-/// What the viewer plays: content compiled to a model for the serial and CPU solvers, or a scene
-/// folder for the colored backend, which packs the folder itself.
+/// What the viewer plays, loaded for one solve mode: content compiled to a model for the serial
+/// solvers, or a scene packed for the colored step.
 public enum ViewerContent {
     case model(SimulationContent)
     case colored(ColoredSceneContent)
@@ -118,22 +119,24 @@ public enum ViewerContent {
         return .model(rebuilt)
     }
 
-    /// The backends this content runs on.
-    public func runs(on backend: DemoBackend) -> Bool {
+    /// The solve mode the content was loaded for.
+    public var mode: SteelSolveMode {
         switch self {
-        case .model: return backend != .colored
-        case .colored: return backend == .colored
+        case .model: return .serial
+        case .colored: return .colored
         }
     }
+
+    /// The backends this content runs on: the colored step is a Metal one.
+    public func runs(on backend: DemoBackend) -> Bool { mode == .serial || backend == .metal }
 
     public func makeSession(backend: DemoBackend) throws -> any PlayableSession {
         switch self {
         case .model(let content):
-            guard backend != .colored else { throw ViewerError.invalidArgument("\(DemoBackendError.coloredNeedsSceneFolder)") }
             return try SimulationSession(content: content, backend: backend)
         case .colored(let content):
-            guard backend == .colored else {
-                throw ViewerError.invalidArgument("\(content.name) was loaded for the colored backend; start the viewer with --backend \(backend) to run it there")
+            guard backend == .metal else {
+                throw ViewerError.invalidArgument("the colored step runs on Metal; \(content.name) cannot run it on the \(backend) backend")
             }
             return try ColoredSession(content: content)
         }

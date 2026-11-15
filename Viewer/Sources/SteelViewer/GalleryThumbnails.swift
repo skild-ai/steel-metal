@@ -4,13 +4,13 @@ import Foundation
 import SteelViewerRender
 
 /// The gallery's card images: each scene's initial state, rendered by the viewer's own headless
-/// capture (`steel-viewer scene <folder> --backend colored --headless --frames 0`) and cached as a
+/// capture (`steel-viewer scene <folder> --mode colored --headless --frames 0`) and cached as a
 /// PNG under the user's caches directory. A cached image is used while it is newer than the
 /// scene's `scene.json` and `scene.bin`; delete the cache folder to render every scene again.
 ///
 /// Scenes render one at a time, cards that came into view first, each in a process of its own:
 /// the window stays responsive while a scene packs and compiles, and a scene that stops its process
-/// (the colored backend stops on a capacity overflow) fails only its own card, with the reason.
+/// (the colored step stops on a capacity overflow) fails only its own card, with the reason.
 @MainActor
 final class GalleryThumbnails: ObservableObject {
     enum Thumbnail {
@@ -94,7 +94,7 @@ final class GalleryThumbnails: ObservableObject {
         let partial = cache.appendingPathComponent("\(entry.name).partial.png")
         let process = Process()
         process.executableURL = viewer
-        process.arguments = ["scene", index.folder(of: entry).path, "--backend", "colored", "--headless", "--frames", "0",
+        process.arguments = ["scene", index.folder(of: entry).path, "--mode", "colored", "--headless", "--frames", "0",
                              "--size", "\(Self.width)x\(Self.height)", "--output", partial.path]
         process.standardOutput = FileHandle.nullDevice
         let errors = Pipe()

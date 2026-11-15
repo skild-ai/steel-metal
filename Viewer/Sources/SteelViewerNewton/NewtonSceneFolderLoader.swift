@@ -51,14 +51,14 @@ public enum NewtonSceneFolderLoader {
     public static func loadColored(_ request: ContentLoadRequest) throws -> ColoredSceneContent {
         let name = request.url.standardizedFileURL.lastPathComponent
         guard request.worlds == 1 else {
-            throw ViewerError.invalidArgument("the colored backend runs one world; \(request.worlds) were asked for")
+            throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
         }
         do {
             let scene = try SteelScene.load(from: request.url)
             let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
             var notes: [String] = []
             if let control = scene.document.control, control != .null, control["type"]?.stringValue != "fader" {
-                notes.append("the scene's demo controller (`control`) is not one the colored backend knows and does not run")
+                notes.append("the scene's demo controller (`control`) is not one the colored step knows and does not run")
             }
             let images = try textures(of: scene, folder: request.url.standardizedFileURL)
             var visuals = VisualScene(description: description, textures: images)

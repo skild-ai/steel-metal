@@ -17,13 +17,13 @@ let bodySpace = try SteelMetalSolver(model: model, configuration: .propagation)
 let oracle   = try SteelCPUSolver(model: model, configuration: .propagation)
 ```
 
-**The latency path** (Newton's `solve_mode="colored"`: contacts that share no responding body
-solved concurrently within one world, for one world with many contacts) is the separate
-colored step, `ColoredSolver` (Documentation/Colored.md). It runs scene folders, which it packs itself:
-`steel-viewer scene <folder> --backend colored` and `steel-bench --mode colored <folder>`. It is not yet a mode of
-`SteelMetalSolver`: the model-based solvers, the demos, the C ABI and Python stay serial, a scene
-compiled for them that asks for colored is refused, and nothing falls back to serial in its
-place.
+**The colored mode** (`SteelSolveMode.colored`, Newton's `solve_mode="colored"`: contacts that
+share no responding body solved at the same time, for one world with many contacts) is
+`ColoredSolver` (Documentation/Colored.md), in the same library. It runs a scene packed from a
+scene description or a Newton scene folder: `steel-viewer <command> <path> --mode colored` and
+`steel-bench --mode colored <folder>`. It is a second solver, not an option of `SteelMetalSolver`:
+the demos, the C ABI and Python build solver models and stay serial, a scene compiled to a model
+that asks for colored is refused, and nothing falls back to serial in its place.
 
 References below are `file:line` at the commits of this change. Newton sources are `skild-ai/newton`
 commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):

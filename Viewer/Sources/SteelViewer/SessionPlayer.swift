@@ -122,7 +122,7 @@ public final class SessionPlayer: Player {
     public var status: PlayerStatus {
         let stats = session.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        var status = PlayerStatus(title: session.name, backend: session.settings.backend.description,
+        var status = PlayerStatus(title: session.name, backend: session.settings.solverName,
                                   worlds: session.worlds, time: session.time, frame: session.frame,
                                   isPlaying: isPlaying, speed: speed,
                                   error: error ?? session.failure?.description, notes: session.notes)

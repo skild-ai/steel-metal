@@ -148,7 +148,6 @@ struct SettingsPanel: View {
         switch backend {
         case .cpu: return "CPU"
         case .metal: return "Metal"
-        case .colored: return "Colored"
         }
     }
 

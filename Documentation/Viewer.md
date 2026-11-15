@@ -33,7 +33,8 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 
 | Option | Meaning |
 | --- | --- |
-| `--backend <b>` | `cpu`, `metal`, or `colored`; default `metal`. `colored` is the latency backend (Documentation/Colored.md) and runs scene folders only: `steel-viewer scene <folder> --backend colored`. It packs the folder itself, so the limits of the model-based solvers do not apply there |
+| `--mode <m>` | `serial` (default) or `colored`. `colored` is the colored step (Documentation/Colored.md): one world, on Metal, for files and scene folders (`steel-viewer scene <folder> --mode colored`, `steel-viewer urdf <file> --mode colored`); demos have no scene description and run serial only |
+| `--backend <b>` | `cpu` or `metal`; default `metal`. What runs the serial solver. It packs the folder itself, so the limits of the model-based solvers do not apply there |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
 | `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `SteelSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
@@ -117,19 +118,19 @@ same colours, spacing and monospaced type (`galleryStyles.ts`). A card shows the
 state, its title, and its short description (the full one on hover). Folders the index does not list
 are not shown; the gallery takes no options.
 
-Clicking a card opens the scene on the colored backend in the same window, with its own settings
+Clicking a card opens the scene on the colored step in the same window, with its own settings
 and baked targets; the folder is read, packed and compiled off the main thread while "Loading
 scene..." shows. Menu (first in the control bar) brings the cards back with the scene paused and its
 card outlined; Close, Escape or the scene's own card return to it, playing again if it was. Picking
 another card stops the open scene.
 
 Thumbnails are rendered, not shipped (the WebGPU gallery renders its previews live too): each is
-`steel-viewer scene <folder> --backend colored --headless --frames 0 --size 720x450`, run as a
+`steel-viewer scene <folder> --mode colored --headless --frames 0 --size 720x450`, run as a
 child process one scene at a time, cards that came into view first, and paused while a scene is
 open. They are cached in `~/Library/Caches/steel-viewer/thumbnails/<directory>-<hash>/` and used
 while newer than the scene's `scene.json` and `scene.bin`; delete that folder to render them again
 (for example after a renderer change). A separate process keeps the window responsive and confines
-a scene that stops its process (the colored backend stops on a capacity overflow) to its own card.
+a scene that stops its process (the colored step stops on a capacity overflow) to its own card.
 Nothing is substituted: a thumbnail that cannot be rendered shows the reason on its card, and a
 scene that cannot be opened shows the reason above the cards.
 
@@ -348,7 +349,7 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
 shapes, anchors and grid; picking (meshes and tori exactly, unpullable bodies skipped), the pull
 (drag plane facing the camera, wheel depth) and the mouse spring (holds against gravity and lets go
-on every backend; drag policies); on the colored backend, a pull through the pointer moves the body
+on every backend; drag policies); on the colored step, a pull through the pointer moves the body
 and the captured image carries the drag line and dot; scene folders open with the WebGPU camera; headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
 folder are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
 worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are

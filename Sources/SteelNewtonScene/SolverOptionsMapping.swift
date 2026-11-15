@@ -237,7 +237,7 @@ extension SceneCompiler {
     /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
     /// a scene compiled to a model runs the serial sweep; the colored step runs the scene folder
     /// itself (`ColoredSolver`).
-    static let coloredUnsupported = "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step runs scene folders directly (steel-viewer scene <folder> --backend colored)"
+    static let coloredUnsupported = "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step packs the scene itself (steel-viewer scene <folder> --mode colored)"
 
     /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
     static func applyArticulatedContactResponse(_ response: String, to options: inout SteelOptions,

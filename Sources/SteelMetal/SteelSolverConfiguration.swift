@@ -1,5 +1,15 @@
 import Foundation
 
+/// Newton `SolverSteel(solve_mode=...)`: how a substep's rows are swept.
+public enum SteelSolveMode: String, Sendable, CaseIterable, Hashable {
+    /// Each world's rows in order, one SIMD group per world: batches of worlds. `SteelMetalSolver`
+    /// and `SteelCPUSolver`, on a compiled model.
+    case serial
+    /// Contacts that share no body at the same time: one world, as fast as a frame can go.
+    /// `ColoredSolver`, on a scene packed by `ColoredScenePacker` (Documentation/Colored.md).
+    case colored
+}
+
 /// Newton `SolverSteel(articulated_contact_response=...)`: how contacts of
 /// articulated bodies are solved.
 public enum SteelArticulatedContactResponse: String, Sendable, CaseIterable, Hashable {
@@ -31,10 +41,8 @@ public enum SteelConfigurationError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// The Newton `SolverSteel` options that select the solve in this backend.
-/// The solvers here sweep each world's rows in order, one SIMD group per world
-/// on Metal: Newton's `solve_mode="serial"`, the only solve mode they run
-/// (Documentation/Modes.md).
+/// The contact response of the serial solvers (`SteelSolveMode.serial`), which sweep each world's
+/// rows in order, one SIMD group per world on Metal (Documentation/Modes.md).
 public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConvertible {
     public var articulatedContactResponse: SteelArticulatedContactResponse
 
