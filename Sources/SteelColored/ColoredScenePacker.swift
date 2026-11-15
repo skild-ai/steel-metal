@@ -15,9 +15,10 @@ public enum ColoredScenePacker {
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
         public static let articulations = 256
-        /// Bodies from which the host sequences prepare and the solve over many threadgroups. On
-        /// awake dominoes the two forms take the same time at 720 bodies (about 3300 contacts).
-        public static let wideSolveBodies = 720
+        /// Bodies from which the host sequences prepare and the solve over many threadgroups. The
+        /// two forms take the same time at about 1400 awake dominoes, 2600 with three quarters of
+        /// them asleep, and 2400 to 2800 bodies of a pile (Documentation/Colored.md, Large scenes).
+        public static let wideSolveBodies = 2400
         /// Body indices travel in 16 bits of a pair key, with one value for the world.
         public static let bodies = 65534
     }
@@ -682,14 +683,15 @@ public enum ColoredScenePacker {
         let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 32 * 4 + 64
         let scratchOnDevice = max(solveBytes, prepareBytes, refreshBytes) > Capacity.threadgroupBytes
         // Past a few thousand bodies one threadgroup is too few threads for the solve, and the host
-        // sequences it over many (Solve.metal, WIDE). `wide_solve` in the scene's solver block
-        // chooses for the scene.
-        let wide = sequenced ?? (options["wide_solve"].isAbsent ? bodyCount >= Capacity.wideSolveBodies : options["wide_solve"].isOn)
+        // sequences it over many (Solve.metal, WIDE). The one-threadgroup solve also holds the
+        // joint rates in threadgroup memory, so a scene with more dofs than fit there is sequenced
+        // too. `wide_solve` in the scene's solver block chooses for the scene.
+        let jointRatesFit = max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes
+        let wide = sequenced ?? (options["wide_solve"].isAbsent ? bodyCount >= Capacity.wideSolveBodies || !jointRatesFit : options["wide_solve"].isOn)
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
-        // Otherwise the joint rates stay in threadgroup memory.
-        guard wide || max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes else {
-            throw ColoredSceneError.unsupported("\(dofCount) joint dofs: the colored solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)")
+        guard wide || jointRatesFit else {
+            throw ColoredSceneError.unsupported("\(dofCount) joint dofs with wide_solve off: the one-threadgroup solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)")
         }
         guard bodyCount <= Capacity.bodies else {
             throw ColoredSceneError.unsupported("\(bodyCount) bodies (at most \(Capacity.bodies))")

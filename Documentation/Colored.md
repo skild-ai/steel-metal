@@ -29,8 +29,8 @@ read-backs.
 | contact reduction | `reduce_detected` | at a detection |
 | contact refresh | `contact_refresh` | every substep |
 | contact update | `contact_update` | every substep |
-| prepare | `prepare`, and `prepare_wide` from 720 bodies | every substep |
-| solve | `solve`, and `solve_wide` from 720 bodies | every substep |
+| prepare | `prepare`, and `prepare_wide` from 2400 bodies | every substep |
+| solve | `solve`, and `solve_wide` from 2400 bodies | every substep |
 
 The detection stages are encoded for a frame's first substep only. The narrow phase needs one
 threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
@@ -39,10 +39,10 @@ over the pairs, so every pair is examined whatever that number is.
 
 ## Large scenes
 
-Up to 3000 bodies one threadgroup prepares a substep and one solves it, each in one dispatch, with
-barriers between their steps. From 720 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or
-`wide_solve` in the scene's `solver` block) one threadgroup is too few threads, and the host
-sequences both stages:
+On most scenes one threadgroup prepares a substep and one solves it, each in one dispatch, with
+barriers between their steps. From 2400 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`), or
+when `wide_solve` in the scene's `solver` block says so, one threadgroup is too few threads, and
+the host sequences both stages:
 
 - **Prepare**: one threadgroup for what comes before the rows, then the rows, and the units'
   torsion and patch rows, each as a dispatch over as many threadgroups as there are items, then one
@@ -68,16 +68,22 @@ kernels. Fourteen of the 42 WebGPU scenes differ that way from their first frame
 are equal bit for bit (`ColoredSolverTests` checks three of those); compiled without fast math
 the five of those that were tried are equal for 60 frames.
 
-On an M5, on awake dominoes, the two forms take the same time at 720 bodies; the one-dispatch form
-is faster below and the sequenced one above. Simulation time per frame in the sequenced form:
+The sequenced form issues thousands of small dispatches a frame, which cost 5 to 9 ms however
+small the scene, and it gains nothing from sleeping bodies below about 2000, because a sleeping
+row saves no dispatch. The one-dispatch form is faster below the threshold and the sequenced one
+above. Simulation time per frame on an M5, at the scenes' own settings (4 substeps of 12 iterations
+for dominoes, of 16 for the pile), one dispatch / sequenced:
 
-| Awake dominoes | 2 substeps of 4 iterations | 4 substeps of 12 iterations (the scene's own) |
-|---|---|---|
-| 1920 | 2.4 ms | 7.2 ms |
-| 4320 | 3.8 ms | 9.8 ms |
-| 10080 (44000 contacts) | 7.5 ms | 19.4 ms |
+| Bodies | Dominoes, awake | Dominoes, 77% asleep | Bodies | Pile (`lava_fall` tiled), awake |
+|---|---|---|---|---|
+| 480 | 3.5 / 6.0 ms | 2.8 / 5.5 ms | 201 | 4.5 / 12.4 ms |
+| 960 | 6.0 / 9.1 ms | 4.1 / 6.4 ms | 804 | 5.6 / 9.3 ms |
+| 1920 | 10.6 / 8.3 ms | 7.2 / 9.1 ms | 1809 | 12.4 / 14.0 ms |
+| 4320 | 27.8 / 12.6 ms | 15.2 / 11.3 ms | 5025 | 31.6 / 20.0 ms |
+| 10080 (53000 contacts) | 58.2 / 32.2 ms | 35.3 / 25.6 ms | 9849 | 61.7 / 37.2 ms |
 
-At the scene's own settings the time is the sweeps: 52 a frame over 24 colors, each color's
+At 2 substeps of 4 iterations 10080 awake dominoes take 7.5 ms sequenced. At the scene's own
+settings the time is the sweeps: 52 a frame over 24 colors, each color's
 dispatch bound by the memory its rows read.
 
 ## Broad phase
@@ -164,7 +170,7 @@ block's spectrum, which prepare stores with the row.
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
   that. Time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about 7 ms, and
-  10080 awake ones about 19 ms on an M5 at the scene's own settings (see Large scenes).
+  10080 awake ones about 32 ms on an M5 at the scene's own settings (see Large scenes).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |
@@ -176,9 +182,9 @@ block's spectrum, which prepare stores with the row.
 
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
   the capacity and the key to set. `steel-colored --profile N` prints each peak next to its capacity.
-- **Fixed limits.** 32 substeps per frame, 256 articulations, and below 720 bodies about 7800
-  joint dofs (the one-threadgroup solve keeps joint rates in threadgroup memory). The packer refuses
-  a scene past one and says which.
+- **Fixed limits.** 32 substeps per frame and 256 articulations. The packer refuses a scene past
+  one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
+  joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs
   on the serial backends; asking for `--backend colored` there is an error that says so.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
