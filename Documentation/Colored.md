@@ -131,9 +131,10 @@ uncolored contact bids a priority on its two bodies, and the one that holds the 
 takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
 
-A step is built to repeat exactly: the same scene stepped twice gives the same poses bit for bit.
-One scene does not yet: about one run in six of `drawer_fork` differs in the pose of a cutlery
-articulation from the moment it falls asleep.
+A step repeats exactly: the same scene stepped twice gives the same poses bit for bit. That takes
+every loop that reads what another thread wrote to wait for it. Missing waits show only sometimes,
+and mostly beside other GPU work such as the keep-warm kernel, so repeatability is checked over
+several runs with that kernel on.
 
 ## Rows
 

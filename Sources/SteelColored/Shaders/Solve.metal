@@ -1726,7 +1726,9 @@ struct Solve {
             art[A_QD + i] = joint_rate[i];
             if (VELITERS > 0u) { joint_rate[i] = art[A_SNAP + NB * 8u + i]; }
         }
-        // Floating-base roots: Steel's angular damping on the stored angular velocity.
+        // Floating-base roots: Steel's angular damping on the stored angular velocity. Another
+        // thread stored that velocity in the loop above, so this one waits for it.
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint link = worker; link < NL; link += solve_threads) {
             if (links.link_type(link) != JT_FREE || links.link_parent(link) >= 0) { continue; }
             const float k = 1.0f - table.limits(links.link_body(link)).x * dt;

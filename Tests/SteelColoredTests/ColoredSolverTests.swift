@@ -34,6 +34,23 @@ final class ColoredSolverTests: XCTestCase {
         }
     }
 
+    /// A scene with a free-floating articulation repeats while the keep-warm kernel shares the GPU.
+    /// That kernel changes how the frame's threads are scheduled, which is what exposes a loop that
+    /// reads what another thread is still writing: the damping of a floating root's angular rate
+    /// once raced with the store of that rate, and one run in six of a scene differed. A race
+    /// shows in some runs only, so this compares several.
+    func testAFloatingArticulationRepeatsBesideTheKeepWarmKernel() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let scene = try ColoredScenePacker.pack(sceneFolder: ColoredFixtures.scene("ragdoll"))
+        var outcomes = Set<[Float]>()
+        for _ in 0..<8 {
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: true)
+            try step(solver, frames: 90)
+            outcomes.insert(poses(solver))
+        }
+        XCTAssertEqual(outcomes.count, 1, "the ragdoll ended in \(outcomes.count) different states over 8 runs")
+    }
+
     /// A scene stepped in one threadgroup and the same scene with prepare and the solve sequenced
     /// over many threadgroups, as large scenes are, give the same poses bit for bit.
     func testBothFormsOfTheStepAgree() throws {
