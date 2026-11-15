@@ -52,16 +52,28 @@ sequences both stages:
   response table, the slot table, the warm-start store, integration, friction anchors). Between
   two sweeps one threadgroup does the rest: the batches, joint and articulation rows, propagation.
 
-The host does not know how many colors a substep has or how many rows each holds while it encodes,
-so it sizes those dispatches from the last finished frame; every size does all the work, and the
-one threadgroup sweeps any color that got no dispatch. The rows and their order within a sweep are
-the same in both forms, and the kernels' code is shared.
+A detection is sequenced the same way: one threadgroup groups the contacts into body pairs, the
+eight passes of the reduction and the loops of the coloring (storing the candidates, counting the
+touching contacts, each round's bids) run over many, and one threadgroup sizes the palette and
+colors whatever the dispatched rounds left.
+
+The host does not know how many colors a substep has, how many rows each holds or how many rounds
+a coloring takes while it encodes, so it sizes those dispatches from the last finished frame; every
+size does all the work, and one threadgroup finishes what got no dispatch. Loops over contacts get
+at most 32 threadgroups, which is as many as an M5 runs at once: more only queue. Both forms give
+the same poses bit for bit, which `ColoredSolverTests` checks, and the kernels' code is shared.
 
 On an M5, on awake dominoes, the two forms take the same time at 720 bodies; the one-dispatch form
-is faster below (2.7 ms against 3.5 at 480) and the sequenced one above (5.9 ms against 9.0 at
-1920). At 10080 awake dominoes (4 substeps of 13 sweeps over 44000 contacts) a frame takes about 30 ms: 14 in
-the solve, of which 11 are the 1456 color dispatches, 7 in prepare, and 8 in the reduction and
-coloring of a detection, which still run in one threadgroup each.
+is faster below and the sequenced one above. Simulation time per frame in the sequenced form:
+
+| Awake dominoes | 2 substeps of 4 iterations | 4 substeps of 12 iterations (the scene's own) |
+|---|---|---|
+| 1920 | 2.4 ms | 7.2 ms |
+| 4320 | 3.8 ms | 9.8 ms |
+| 10080 (44000 contacts) | 7.5 ms | 19.4 ms |
+
+At the scene's own settings the time is the sweeps: 52 a frame over 24 colors, each color's
+dispatch bound by the memory its rows read.
 
 ## Broad phase
 
@@ -146,7 +158,7 @@ block's spectrum, which prepare stores with the row.
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
   that. Time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about 7 ms, and
-  10080 awake ones about 30 ms on an M5 (see Large scenes).
+  10080 awake ones about 19 ms on an M5 at the scene's own settings (see Large scenes).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |

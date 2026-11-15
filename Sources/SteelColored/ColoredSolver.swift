@@ -117,6 +117,8 @@ public final class ColoredSolver {
     private var colorDispatches = (colors: 16, groups: 8, unitGroups: 8)
     /// Threadgroups of the per-substep contact update in the frame being encoded.
     private var updateGroups = 16
+    /// Coloring rounds dispatched over many threadgroups at a detection of the frame being encoded.
+    private var coloringRounds = 32
     private let parameters: MTLBuffer
     private let parameterStride = MemoryLayout<StepParameters>.stride
     /// Frames whose parameter blocks may be in use by the GPU at once.
@@ -172,7 +174,9 @@ public final class ColoredSolver {
         let solveScratch = try makeBuffer(2 * (try constant("NBP2")) * 16, "solve body scratch")
         let prepareScratch = try makeBuffer((bodySlots + linkSlots) * 4, "prepare body scratch")
         let colorScratch = try makeBuffer(bodySlots * (try constant("NCOLW")) * 4, "coloring masks")
-        let countScratch = try makeBuffer(bodySlots * 4, "coloring counts")
+        let coloringWork = try makeBuffer(try constant("MAXC") * 16, "coloring work")
+        // Two more words: the contacts a coloring round left uncolored, and whether the coloring is finished.
+        let countScratch = try makeBuffer((bodySlots + 2) * 4, "coloring counts")
         parameters = try makeBuffer(parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
 
         bodyTable = try constant("SF_BODY")
@@ -194,6 +198,7 @@ public final class ColoredSolver {
             (.contactReduceWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              nil, size(256)),
             (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(1024)),
+            (.contactRefreshWide, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], nil, size(256)),
             (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(256)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
@@ -227,7 +232,8 @@ public final class ColoredSolver {
             if stage == .gridCount || stage == .gridOffsets || stage == .gridFill { bindings.append((index: 5, buffer: grid)) }
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
-            if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
+            if stage == .contactRefresh || stage == .contactRefreshWide { bindings.append((index: 5, buffer: coloringWork)) }
+            if stage == .contactRefresh || stage == .contactRefreshWide { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
             if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
         }
@@ -320,13 +326,15 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide && dispatch.stage != .contactReduceWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains(dispatch.stage) {
                 if dispatch.stage == .solve && sequencesSolve {
                     encodeSequencedSolve(parameterSlot: slot, into: encoder)
                 } else if dispatch.stage == .prepare && sequencesSolve {
                     encodeSequencedPrepare(parameterSlot: slot, into: encoder)
                 } else if dispatch.stage == .contactReduce && sequencesSolve {
                     encodeSequencedReduce(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .contactRefresh && sequencesSolve {
+                    encodeSequencedRefresh(parameterSlot: slot, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -361,7 +369,7 @@ public final class ColoredSolver {
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide && dispatch.stage != .contactReduceWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains(dispatch.stage) {
                 guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
                     throw ColoredSolverError.device("no command buffer")
                 }
@@ -371,6 +379,8 @@ public final class ColoredSolver {
                     encodeSequencedPrepare(parameterSlot: slot, into: encoder)
                 } else if dispatch.stage == .contactReduce && sequencesSolve {
                     encodeSequencedReduce(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .contactRefresh && sequencesSolve {
+                    encodeSequencedRefresh(parameterSlot: slot, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -396,7 +406,9 @@ public final class ColoredSolver {
     /// that has finished. Every size does all the work; a good one does it fastest.
     ///
     /// - The narrow phase: a threadgroup per pair of the last detection, with a quarter to spare.
-    /// - The contact update: two threads per contact of the last substep.
+    /// - The loops over contacts (the contact update, the reduction, the coloring, the rows): two
+    ///   threads per contact of the last substep, in at most 32 threadgroups, which is as many as
+    ///   an M5 runs at once; more only queue.
     /// - A sequenced solve: a dispatch for each color the last substep used and four more, each
     ///   with twice the threadgroups that an even share of that substep's contacts would fill, and
     ///   a thread per contact for the unit loads.
@@ -406,7 +418,8 @@ public final class ColoredSolver {
         let wanted = lastPairs == 0 ? 1024 : lastPairs + lastPairs / 4 + 32
         narrowGroups = min(max(wanted, 64), scene.capacity.pairs)
         let contacts = Int(words[5]), colors = Int(words[6])
-        if contacts > 0 { updateGroups = min(max(2 * contacts / 256, 1), 256) }
+        if contacts > 0 { updateGroups = min(max(2 * contacts / 256, 1), 32) }
+        if colors > 0 { coloringRounds = min(colors + 8, 72) }
         if colors > 0 {
             colorDispatches = (min(colors + 4, sweepSchedule.colors), min(max(2 * contacts / colors / 256, 1), 64), min(max(contacts / 256, 1), 32))
         }
@@ -448,6 +461,39 @@ public final class ColoredSolver {
         run(narrow, part: 1, groups: 1)
     }
 
+    /// The refresh stage on a scene of thousands of bodies (`RefreshPart` in Common.metal). One
+    /// threadgroup does what every substep needs. In a substep that can detect, the candidates
+    /// are stored and their touching contacts counted over many threadgroups, one threadgroup
+    /// sizes the palette, the coloring rounds follow, three dispatches each, as many as the colors
+    /// of the last finished frame and eight more, one threadgroup colors whatever is left, and
+    /// the colors go to the candidates.
+    private func encodeSequencedRefresh(parameterSlot slot: Int, detects: Bool, into encoder: MTLComputeCommandEncoder) {
+        let narrow = dispatches.first { $0.stage == .contactRefresh }!, wide = dispatches.first { $0.stage == .contactRefreshWide }!
+        func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1) {
+            encoder.setComputePipelineState(dispatch.pipeline)
+            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+            var step = (part, UInt32(groups))
+            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
+            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+        }
+        let open: UInt32 = 0, palette: UInt32 = 1, finish: UInt32 = 2, store: UInt32 = 3, count: UInt32 = 4, mark: UInt32 = 5
+        let firstReset: UInt32 = 6, reset: UInt32 = 7, bid: UInt32 = 8, color: UInt32 = 9
+        run(narrow, part: open)
+        guard detects else { return }
+        run(wide, part: store, groups: updateGroups)
+        run(wide, part: count, groups: updateGroups)
+        run(narrow, part: palette)
+        run(wide, part: mark, groups: updateGroups)
+        for round in 0..<coloringRounds {
+            run(wide, part: round == 0 ? firstReset : reset, groups: updateGroups)
+            run(wide, part: bid, groups: updateGroups)
+            run(wide, part: color, groups: updateGroups)
+        }
+        run(narrow, part: finish)
+        run(wide, part: 10, groups: updateGroups)
+    }
+
     /// A substep's prepare on a scene of thousands of bodies: one threadgroup for what comes
     /// before the rows, the rows and then the units' torsion and patch rows over many, and one
     /// threadgroup for what comes after (`PreparePart` in Common.metal).
@@ -461,8 +507,8 @@ public final class ColoredSolver {
             encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
             encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
         }
-        // The tables cleared are twice the contact capacity; 64 threadgroups are as many as run at once.
-        run(wide, part: 5, groups: 64)
+        // The tables cleared are twice the contact capacity.
+        run(wide, part: 5, groups: 32)
         run(narrow, part: 0, groups: 1)
         run(wide, part: 1, groups: updateGroups)
         if sweepSchedule.torsion { run(wide, part: 2, groups: colorDispatches.unitGroups) }
