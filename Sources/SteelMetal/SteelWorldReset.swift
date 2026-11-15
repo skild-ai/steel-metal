@@ -133,10 +133,17 @@ extension SteelMetalSolver {
         if let linkedFlow {
             let failed = linkedFlow.failed.contents().assumingMemoryBound(to: UInt32.self)
             let interval = linkedFlow.suggested.contents().assumingMemoryBound(to: Float.self)
-            for art in arts { failed[art] = 0; interval[art] = 0 }
+            for art in arts {
+                failed[art] = 0
+                interval[art] = 0
+            }
         }
         if !sleepQuiet.isEmpty {
-            for art in arts { sleepQuiet[art] = 0; sleepHold[art] = 0; sleeping[art] = false }
+            for art in arts {
+                sleepQuiet[art] = 0
+                sleepHold[art] = 0
+                sleeping[art] = false
+            }
             publishSleepFlags()
         }
     }

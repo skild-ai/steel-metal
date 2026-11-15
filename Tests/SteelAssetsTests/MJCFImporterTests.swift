@@ -16,16 +16,20 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(d.bodies.map(\.name), ["pole"])
         XCTAssertEqual(d.joints.map(\.name), ["hinge"])
         let hinge = d.joints[0].dofs[0]
-        XCTAssertEqual(hinge.lower, -170 * .pi / 180, accuracy: 1e-12)     // degrees by default
-        XCTAssertEqual(d.timing.substeps, 8)                              // 1/60 s in 0.002 s steps
+        XCTAssertEqual(hinge.lower, -170 * .pi / 180, accuracy: 1e-12)  // degrees by default
+        XCTAssertEqual(d.timing.substeps, 8)  // 1/60 s in 0.002 s steps
         XCTAssertTrue(asset.report.ignored.contains { $0.element == "mujoco/sensor" })
-        XCTAssertEqual(d.visuals.count, 1)                                // contype = conaffinity = 0
+        XCTAssertEqual(d.visuals.count, 1)  // contype = conaffinity = 0
 
         var hand = SceneDescription(name: "pendulum")
-        hand.bodies = [.init(name: "pole", mass: 1, principalInertia: SIMD3(repeating: 1e-4), centerOfMass: SIMD3(0, 0, -1))]
-        var j = SceneDescription.Joint.revolute("hinge", parent: nil, child: 0, parentFrame: .translation(0, 0, 2),
-                                                 axis: SIMD3(0, 1, 0))
-        j.dofs[0].lower = hinge.lower; j.dofs[0].upper = hinge.upper
+        hand.bodies = [
+            .init(name: "pole", mass: 1, principalInertia: SIMD3(repeating: 1e-4), centerOfMass: SIMD3(0, 0, -1))
+        ]
+        var j = SceneDescription.Joint.revolute(
+            "hinge", parent: nil, child: 0, parentFrame: .translation(0, 0, 2),
+            axis: SIMD3(0, 1, 0))
+        j.dofs[0].lower = hinge.lower
+        j.dofs[0].upper = hinge.upper
         hand.joints = [j]
         let a = try SceneCompiler.compile(d), b = try SceneCompiler.compile(hand)
         XCTAssertEqual(a.model.jointXp, b.model.jointXp)
@@ -53,8 +57,9 @@ final class MJCFImporterTests: XCTestCase {
         let asset = try MJCFImporter().load(fixtures.appendingPathComponent("hopper.xml"))
         let d = asset.scene
         // Two hinge joints in one body become a chain through a massless frame.
-        XCTAssertEqual(d.joints.filter { $0.kind == .revolute }.map(\.name),
-                       ["left_hip", "left_hip_roll", "left_knee", "right_hip", "right_knee"])
+        XCTAssertEqual(
+            d.joints.filter { $0.kind == .revolute }.map(\.name),
+            ["left_hip", "left_hip_roll", "left_knee", "right_hip", "right_knee"])
         XCTAssertTrue(d.bodies.contains { $0.name == "left_thigh_frame0" && $0.mass == 0 })
         XCTAssertTrue(asset.report.conversions.contains { $0.reason.contains("chain through 1 massless") })
         // Class defaults: damping from main, range from "leg", autolimits.
@@ -66,7 +71,10 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(d.actuators.map(\.kind), [.position, .position, .position, .position, .force])
         XCTAssertEqual(d.actuators.last?.gear, 10)
         // Both feet collide as hulls of their meshes and are drawn as meshes.
-        let feet = d.shapes.filter { if case .convexHull = $0.geometry { return true }; return false }
+        let feet = d.shapes.filter {
+            if case .convexHull = $0.geometry { return true }
+            return false
+        }
         XCTAssertEqual(feet.count, 2)
         XCTAssertEqual(d.visuals.count, 2)
         // fromto capsules: half length 0.125 along the segment.
@@ -93,12 +101,13 @@ final class MJCFImporterTests: XCTestCase {
     }
 
     func testEulerSequencesAndQuaternionOrder() throws {
-        let xml = Data("""
-        <mujoco><compiler angle="radian" eulerseq="zyx"/><worldbody>
-          <body name="a" quat="0 1 0 0"><geom size="0.1"/></body>
-          <body name="b" euler="1.5707963267948966 0 0"><geom size="0.1"/></body>
-        </worldbody></mujoco>
-        """.utf8)
+        let xml = Data(
+            """
+            <mujoco><compiler angle="radian" eulerseq="zyx"/><worldbody>
+              <body name="a" quat="0 1 0 0"><geom size="0.1"/></body>
+              <body name="b" euler="1.5707963267948966 0 0"><geom size="0.1"/></body>
+            </worldbody></mujoco>
+            """.utf8)
         let d = try MJCFImporter().load(xml: xml, base: fixtures).scene
         // quat is w first: (0, 1, 0, 0) is a half turn about X.
         let qa = d.joints[0].parentFrame.rotation
@@ -111,12 +120,16 @@ final class MJCFImporterTests: XCTestCase {
     // MARK: errors
 
     func testErrorsNameFileAndElement() {
-        let unknown = Data("<mujoco><worldbody><body name=\"a\"><joint name=\"j\" type=\"screw\"/></body></worldbody></mujoco>".utf8)
+        let unknown = Data(
+            "<mujoco><worldbody><body name=\"a\"><joint name=\"j\" type=\"screw\"/></body></worldbody></mujoco>".utf8)
         XCTAssertThrowsError(try MJCFImporter().load(xml: unknown, file: "m.xml", base: fixtures)) {
-            XCTAssertEqual($0 as? AssetImportError,
-                           .unknownJointType(file: "m.xml", element: "worldbody/body[@name='a']/joint[@name='j']", type: "screw"))
+            XCTAssertEqual(
+                $0 as? AssetImportError,
+                .unknownJointType(file: "m.xml", element: "worldbody/body[@name='a']/joint[@name='j']", type: "screw"))
         }
-        let missing = Data("<mujoco><asset><mesh name=\"m\" file=\"absent.stl\"/></asset><worldbody><body><geom type=\"mesh\" mesh=\"m\"/></body></worldbody></mujoco>".utf8)
+        let missing = Data(
+            "<mujoco><asset><mesh name=\"m\" file=\"absent.stl\"/></asset><worldbody><body><geom type=\"mesh\" mesh=\"m\"/></body></worldbody></mujoco>"
+                .utf8)
         XCTAssertThrowsError(try MJCFImporter().load(xml: missing, file: "m.xml", base: fixtures)) { error in
             guard case let .missingMesh(file, _, path) = error as? AssetImportError else { return XCTFail("\(error)") }
             XCTAssertEqual(file, "m.xml")
@@ -128,7 +141,9 @@ final class MJCFImporterTests: XCTestCase {
         }
         let badNumber = Data("<mujoco><worldbody><body pos=\"0 zero 0\"/></worldbody></mujoco>".utf8)
         XCTAssertThrowsError(try MJCFImporter().load(xml: badNumber, file: "m.xml", base: fixtures)) {
-            guard case .invalidValue(file: "m.xml", element: _, attribute: "pos", value: "0 zero 0", reason: _) = $0 as? AssetImportError
+            guard
+                case .invalidValue(file: "m.xml", element: _, attribute: "pos", value: "0 zero 0", reason: _) = $0
+                    as? AssetImportError
             else { return XCTFail("\($0)") }
         }
     }
@@ -140,7 +155,7 @@ final class MeshFileTests: XCTestCase {
         let stl = try MeshFiles.load(fixtures.appendingPathComponent("foot.stl"))
         XCTAssertEqual(obj.positions.count, 6)
         XCTAssertEqual(obj.triangles.count, 8)
-        XCTAssertEqual(stl.positions.count, 6)   // welded
+        XCTAssertEqual(stl.positions.count, 6)  // welded
         XCTAssertEqual(stl.triangles.count, 8)
         let a = try ConvexHull(points: obj.positions).massProperties.volume
         let b = try ConvexHull(points: stl.positions).massProperties.volume
@@ -149,17 +164,18 @@ final class MeshFileTests: XCTestCase {
     }
 
     func testASCIISTLAndBadInput() throws {
-        let ascii = Data("""
-        solid t
-        facet normal 0 0 1
-          outer loop
-            vertex 0 0 0
-            vertex 1 0 0
-            vertex 0 1 0
-          endloop
-        endfacet
-        endsolid t
-        """.utf8)
+        let ascii = Data(
+            """
+            solid t
+            facet normal 0 0 1
+              outer loop
+                vertex 0 0 0
+                vertex 1 0 0
+                vertex 0 1 0
+              endloop
+            endfacet
+            endsolid t
+            """.utf8)
         let mesh = try MeshFiles.stl(ascii)
         XCTAssertEqual(mesh.triangles.count, 1)
         XCTAssertThrowsError(try MeshFiles.obj(Data("v 0 0 0\nf 1 2 3\n".utf8))) {

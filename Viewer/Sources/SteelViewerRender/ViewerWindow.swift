@@ -22,8 +22,9 @@ public enum ViewerWindow {
         }
         var capture: GPUTraceCapture?
         if let url = options.gpuTrace {
-            let made = GPUTraceCapture(device: stage.renderer.device, url: url, frames: options.captureFrames,
-                                       delay: options.captureDelay)
+            let made = GPUTraceCapture(
+                device: stage.renderer.device, url: url, frames: options.captureFrames,
+                delay: options.captureDelay)
             capture = made
             stage.beforeFrame = { [weak window] in
                 // A capture alone closes the window when done; with --quit-after the timer does.
@@ -58,9 +59,10 @@ public enum ViewerWindow {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         if app.mainMenu == nil { app.mainMenu = makeMenu() }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered, defer: false)
         window.title = title
         window.isReleasedWhenClosed = false
         let closer = WindowCloser()
@@ -96,8 +98,9 @@ private final class WindowCloser: NSObject, NSWindowDelegate {
         let app = NSApplication.shared
         app.stop(nil)
         // stop takes effect after the next event; post one so run() returns now.
-        let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
-                                       windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
+        let event = NSEvent.otherEvent(
+            with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
         if let event { app.postEvent(event, atStart: true) }
     }
 }

@@ -30,8 +30,10 @@ public struct SteelSupportReport: Sendable, Equatable {
         return issues.count > 3 ? text + "; \(issues.count - 3) more issues" : text
     }
 
-    public init(errors: [SteelSupportIssue] = [],
-                warnings: [SteelSupportIssue] = []) {
+    public init(
+        errors: [SteelSupportIssue] = [],
+        warnings: [SteelSupportIssue] = []
+    ) {
         self.errors = errors
         self.warnings = warnings
     }
@@ -45,8 +47,9 @@ public struct SteelBodyMap: Sendable, Equatable {
 
     public init(sceneBodyOfSteelBody: [Int]) {
         self.sceneBodyOfSteelBody = sceneBodyOfSteelBody
-        steelBodyOfSceneBody = Dictionary(uniqueKeysWithValues:
-            sceneBodyOfSteelBody.enumerated().map { ($0.element, $0.offset) })
+        steelBodyOfSceneBody = Dictionary(
+            uniqueKeysWithValues:
+                sceneBodyOfSteelBody.enumerated().map { ($0.element, $0.offset) })
     }
 }
 
@@ -78,31 +81,40 @@ public enum SteelSceneCompiler {
         supportReport(for: scene).supported
     }
 
-    public static func supportReport(for scene: PhysicsScene,
-                                     budget: TreeBudget = .metal) -> SteelSupportReport {
+    public static func supportReport(
+        for scene: PhysicsScene,
+        budget: TreeBudget = .metal
+    ) -> SteelSupportReport {
         var errors: [SteelSupportIssue] = []
         let missing = scene.requiredFeatures.subtracting(supportedFeatures)
         if !missing.isEmpty {
-            errors.append(SteelSupportIssue(.unsupportedFeatures,
-                "scene requires unsupported features (raw: \(missing.rawValue))"))
+            errors.append(
+                SteelSupportIssue(
+                    .unsupportedFeatures,
+                    "scene requires unsupported features (raw: \(missing.rawValue))"))
         }
 
         var spinnerBodies = Set<Int>()
         for spinner in scene.spinners {
             guard scene.bodies.indices.contains(spinner.body),
-                  !scene.bodies[spinner.body].isDynamic,
-                  spinner.omega.isFinite, simd_length_squared(spinner.axis).isFinite,
-                  abs(simd_length_squared(spinner.axis) - 1) < 1e-4,
-                  spinnerBodies.insert(spinner.body).inserted else {
-                errors.append(SteelSupportIssue(.unsupportedFeatures,
-                    "spinner requires one finite rotation on a static body"))
+                !scene.bodies[spinner.body].isDynamic,
+                spinner.omega.isFinite, simd_length_squared(spinner.axis).isFinite,
+                abs(simd_length_squared(spinner.axis) - 1) < 1e-4,
+                spinnerBodies.insert(spinner.body).inserted
+            else {
+                errors.append(
+                    SteelSupportIssue(
+                        .unsupportedFeatures,
+                        "spinner requires one finite rotation on a static body"))
                 continue
             }
             if scene.joints.contains(where: {
                 isConstraining($0) && ($0.bodyA == spinner.body || $0.bodyB == spinner.body)
             }) {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "moving joint anchors on spinner body \(spinner.body) are not yet supported"))
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "moving joint anchors on spinner body \(spinner.body) are not yet supported"))
             }
         }
 
@@ -111,52 +123,77 @@ public enum SteelSceneCompiler {
         // reduced-coordinate owner, so compound/offset shapes do not alter
         // the articulation model and must not be rejected here.
         for (index, body) in scene.bodies.enumerated()
-            where body.isDynamic && (!body.gravityScale.isFinite || body.gravityScale < 0) {
-            errors.append(SteelSupportIssue(.perBodyGravity,
-                "dynamic body \(index) has invalid gravityScale \(body.gravityScale)"))
+        where body.isDynamic && (!body.gravityScale.isFinite || body.gravityScale < 0) {
+            errors.append(
+                SteelSupportIssue(
+                    .perBodyGravity,
+                    "dynamic body \(index) has invalid gravityScale \(body.gravityScale)"))
         }
         for (index, joint) in scene.joints.enumerated() {
             guard scene.bodies.indices.contains(joint.bodyB),
-                  joint.bodyA == -1 || scene.bodies.indices.contains(joint.bodyA) else {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) references an invalid body"))
+                joint.bodyA == -1 || scene.bodies.indices.contains(joint.bodyA)
+            else {
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) references an invalid body"))
                 continue
             }
             if let axis = joint.prismaticAxis,
-               !axis.x.isFinite || !axis.y.isFinite || !axis.z.isFinite
-                || simd_length_squared(axis) <= 1e-12 || joint.hingeAxis != nil {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) requires a finite, nonzero prismatic axis and no hinge axis"))
+                !axis.x.isFinite || !axis.y.isFinite || !axis.z.isFinite
+                    || simd_length_squared(axis) <= 1e-12 || joint.hingeAxis != nil
+            {
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) requires a finite, nonzero prismatic axis and no hinge axis"))
                 continue
             }
             if let limits = joint.translationLimits,
-               joint.prismaticAxis == nil || !limits.lowerBound.isFinite || !limits.upperBound.isFinite {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) requires finite translation limits on a prismatic joint"))
+                joint.prismaticAxis == nil || !limits.lowerBound.isFinite || !limits.upperBound.isFinite
+            {
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) requires finite translation limits on a prismatic joint"))
                 continue
             }
             if !joint.passiveDamping.isFinite || joint.passiveDamping < 0
-                || (joint.passiveDamping > 0 && (joint.hingeAxis != nil || joint.prismaticAxis != nil
-                    || joint.stiffnessAng != 0 || joint.stiffnessLin != .infinity)) {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) has invalid passive ball-joint damping"))
+                || (joint.passiveDamping > 0
+                    && (joint.hingeAxis != nil || joint.prismaticAxis != nil
+                        || joint.stiffnessAng != 0 || joint.stiffnessLin != .infinity))
+            {
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) has invalid passive ball-joint damping"))
             }
             let hardLinear = joint.stiffnessLin == .infinity
             let hardAngular = joint.stiffnessAng == .infinity
-            let marker = joint.stiffnessLin == 0 && joint.stiffnessAng == 0
+            let marker =
+                joint.stiffnessLin == 0 && joint.stiffnessAng == 0
                 && joint.hingeAxis == nil && joint.prismaticAxis == nil
-            let representable = marker || (hardLinear && (
-                joint.hingeAxis != nil || joint.prismaticAxis != nil ? hardAngular
-                    : (joint.stiffnessAng == 0 || hardAngular)))
+            let representable =
+                marker
+                || (hardLinear
+                    && (joint.hingeAxis != nil || joint.prismaticAxis != nil
+                        ? hardAngular
+                        : (joint.stiffnessAng == 0 || hardAngular)))
             if !representable {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) uses finite or partial stiffness not representable by a hard Steel tree/closure"))
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) uses finite or partial stiffness not representable by a hard Steel tree/closure"
+                    ))
             }
             if joint.motorTorque > 0
                 && (joint.motorMode != .implicitPositionPD
-                    || joint.motorRate != 0 || (joint.hingeAxis == nil && joint.prismaticAxis == nil)) {
-                errors.append(SteelSupportIssue(.motorSemantics,
-                    "joint \(index) requires an implicit position motor on a hinge or slider with a fixed target"))
+                    || joint.motorRate != 0 || (joint.hingeAxis == nil && joint.prismaticAxis == nil))
+            {
+                errors.append(
+                    SteelSupportIssue(
+                        .motorSemantics,
+                        "joint \(index) requires an implicit position motor on a hinge or slider with a fixed target"))
             }
         }
         guard errors.isEmpty else { return SteelSupportReport(errors: errors) }
@@ -164,8 +201,10 @@ public enum SteelSceneCompiler {
         normalized.joints = scene.joints.map { dynamicChildJoint(scene, $0) }
         for index in spanningForest(normalized, budget: budget).closures {
             if let feature = closureLimitation(normalized.joints[index]) {
-                errors.append(SteelSupportIssue(.jointSemantics,
-                    "joint \(index) cannot fit the articulation forest: loop closures cannot preserve \(feature)"))
+                errors.append(
+                    SteelSupportIssue(
+                        .jointSemantics,
+                        "joint \(index) cannot fit the articulation forest: loop closures cannot preserve \(feature)"))
             }
         }
         return SteelSupportReport(errors: errors)
@@ -183,11 +222,14 @@ public enum SteelSceneCompiler {
     /// hinge axis while changing sides to preserve the authored coordinate
     /// sign, including its motor target and limits. Static-to-static joints
     /// constrain no solver state.
-    static func dynamicChildJoint(_ scene: PhysicsScene,
-                                  _ authored: SceneJoint) -> SceneJoint {
+    static func dynamicChildJoint(
+        _ scene: PhysicsScene,
+        _ authored: SceneJoint
+    ) -> SceneJoint {
         if scene.bodies[authored.bodyB].isDynamic { return authored }
         guard authored.bodyA >= 0,
-              scene.bodies[authored.bodyA].isDynamic else { return authored }
+            scene.bodies[authored.bodyA].isDynamic
+        else { return authored }
 
         var reversed = authored
         reversed.bodyA = authored.bodyB
@@ -208,8 +250,11 @@ public enum SteelSceneCompiler {
 
     /// Joints anchored on STATIC bodies are world joints: Featherstone has
     /// no static-body notion, so the anchor folds into world space.
-    static func normalizedParent(_ scene: PhysicsScene, _ joint: SceneJoint)
-        -> (bodyA: Int, rA: F3) {
+    static func normalizedParent(
+        _ scene: PhysicsScene, _ joint: SceneJoint
+    )
+        -> (bodyA: Int, rA: F3)
+    {
         guard joint.bodyA >= 0 else { return (-1, joint.rA) }
         let parent = scene.bodies[joint.bodyA]
         guard !parent.isDynamic else { return (joint.bodyA, joint.rA) }
@@ -239,15 +284,18 @@ public enum SteelSceneCompiler {
     /// Two distinct hard point coincidences between the same bodies leave
     /// exactly rotation about their common line. Use that minimal coordinate
     /// only when the edge joins the tree; loop/fracture semantics stay explicit.
-    private static func pairedBallHinges(_ scene: PhysicsScene, order: [Int])
-        -> [Int: (other: Int, joint: SceneJoint)] {
+    private static func pairedBallHinges(
+        _ scene: PhysicsScene, order: [Int]
+    )
+        -> [Int: (other: Int, joint: SceneJoint)]
+    {
         var groups: [SIMD2<Int>: [Int]] = [:]
         for j in scene.joints.indices {
             let c = scene.joints[j]
             guard c.bodyA != c.bodyB else { continue }
-            groups[SIMD2(min(c.bodyA,c.bodyB),max(c.bodyA,c.bodyB)), default: []].append(j)
+            groups[SIMD2(min(c.bodyA, c.bodyB), max(c.bodyA, c.bodyB)), default: []].append(j)
         }
-        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element,$0.offset) })
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
         func eligible(_ j: SceneJoint) -> Bool {
             j.stiffnessLin == .infinity && j.stiffnessAng == 0
                 && j.hingeAxis == nil && j.prismaticAxis == nil && j.translationLimits == nil
@@ -265,17 +313,20 @@ public enum SteelSceneCompiler {
             let deltaA = (sameOrder ? other.rA : other.rB) - first.rA
             let deltaB = (sameOrder ? other.rB : other.rA) - first.rB
             let lengthA = simd_length(deltaA), lengthB = simd_length(deltaB)
-            guard min(lengthA,lengthB) > 1e-6 else { continue }
-            let tolerance = 32 * Float.ulpOfOne * max(lengthA,lengthB)
-            guard simd_length(rotation(first.bodyA).act(deltaA)
-                - rotation(first.bodyB).act(deltaB)) <= tolerance else { continue }
+            guard min(lengthA, lengthB) > 1e-6 else { continue }
+            let tolerance = 32 * Float.ulpOfOne * max(lengthA, lengthB)
+            guard
+                simd_length(
+                    rotation(first.bodyA).act(deltaA)
+                        - rotation(first.bodyB).act(deltaB)) <= tolerance
+            else { continue }
             let armature = first.armature + other.armature
             guard armature.isFinite else { continue }
             var hinge = first
-            hinge.hingeAxis = deltaB / lengthB // SceneJoint's axis is child-local.
+            hinge.hingeAxis = deltaB / lengthB  // SceneJoint's axis is child-local.
             hinge.stiffnessAng = .infinity
             hinge.armature = armature
-            result[sorted[0]] = (sorted[1],hinge)
+            result[sorted[0]] = (sorted[1], hinge)
         }
         return result
     }
@@ -284,16 +335,19 @@ public enum SteelSceneCompiler {
     /// joints, one inbound per body, acyclic, size-capped) and the
     /// remaining loop closures. Reserve tree slots for features that a
     /// closure cannot represent; authored order breaks ties deterministically.
-    static func spanningForest(_ scene: PhysicsScene,
-                               budget: TreeBudget = .metal)
-        -> (tree: [Int], closures: [Int], joints: [SceneJoint]) {
+    static func spanningForest(
+        _ scene: PhysicsScene,
+        budget: TreeBudget = .metal
+    )
+        -> (tree: [Int], closures: [Int], joints: [SceneJoint])
+    {
         var selectedJoints = scene.joints
         var absorbed = Set<Int>()
         var tree: [Int] = []
         var closures: [Int] = []
-        var parentOf = [Int: Int]()      // body → tree parent body
-        var treeDofs = [Int: Int]()      // root body → Σ joint dofs
-        var treeJoints = [Int: Int]()    // root body → joint count
+        var parentOf = [Int: Int]()  // body → tree parent body
+        var treeDofs = [Int: Int]()  // root body → Σ joint dofs
+        var treeJoints = [Int: Int]()  // root body → joint count
 
         func rootOf(_ body: Int) -> Int {
             var cur = body
@@ -306,7 +360,7 @@ public enum SteelSceneCompiler {
         }
         func dofs(of joint: SceneJoint) -> Int {
             if joint.hingeAxis != nil || joint.prismaticAxis != nil { return 1 }
-            return joint.stiffnessAng > 0 ? 0 : 3   // weld : ball
+            return joint.stiffnessAng > 0 ? 0 : 3  // weld : ball
         }
 
         func treePriority(_ joint: SceneJoint) -> Int {
@@ -337,11 +391,11 @@ public enum SteelSceneCompiler {
             let (bodyA, _) = normalizedParent(scene, joint)
             let child = joint.bodyB
             if parentOf[child] != nil {
-                closures.append(j)      // second inbound joint
+                closures.append(j)  // second inbound joint
                 continue
             }
             if bodyA >= 0, rootOf(bodyA) == child {
-                closures.append(j)      // cycle
+                closures.append(j)  // cycle
                 continue
             }
             let root = bodyA >= 0 ? rootOf(bodyA) : child
@@ -355,7 +409,7 @@ public enum SteelSceneCompiler {
             let newDofs = treeDofs[root, default: 0] + jd + mergedDofs
             let newJoints = treeJoints[root, default: 0] + 1 + mergedJoints
             if newDofs > budget.jointDofs || newJoints > budget.joints {
-                closures.append(j)      // tree budget exhausted
+                closures.append(j)  // tree budget exhausted
                 continue
             }
             parentOf[child] = bodyA
@@ -417,34 +471,45 @@ public enum SteelSceneCompiler {
         var closures: [LoopClosure]
     }
 
-    static func compilation(from scene: PhysicsScene,
-                            budget: TreeBudget = .metal)
-        throws -> Compilation {
+    static func compilation(
+        from scene: PhysicsScene,
+        budget: TreeBudget = .metal
+    )
+        throws -> Compilation
+    {
         let support = supportReport(for: scene, budget: budget)
         guard support.supported else { throw CompileError.unsupported(support) }
         return try compilationUnchecked(from: scene, budget: budget)
     }
 
-    private static func compilationUnchecked(from scene: PhysicsScene,
-                                              budget: TreeBudget)
-        throws -> Compilation {
+    private static func compilationUnchecked(
+        from scene: PhysicsScene,
+        budget: TreeBudget
+    )
+        throws -> Compilation
+    {
         var map: [Int] = []
         var closures: [LoopClosure] = []
-        let arts = try articulations(from: scene, sceneBodyOf: &map,
-                                     closures: &closures, budget: budget)
-        return Compilation(articulations: arts, sceneBodyOf: map,
-                           closures: closures)
+        let arts = try articulations(
+            from: scene, sceneBodyOf: &map,
+            closures: &closures, budget: budget)
+        return Compilation(
+            articulations: arts, sceneBodyOf: map,
+            closures: closures)
     }
 
     /// Build one articulation set from the scene's dynamic bodies + joints.
     /// Joint trees follow the scene's joint order (parents authored first);
     /// jointless dynamic bodies become free-rigid articulations. Static
     /// geometry must be the ground slab (validated by `requiredFeatures`).
-    private static func articulations(from authoredScene: PhysicsScene,
-                              sceneBodyOf: inout [Int],
-                              closures: inout [LoopClosure],
-                              budget: TreeBudget = .metal)
-        throws -> [SteelArticulation] {
+    private static func articulations(
+        from authoredScene: PhysicsScene,
+        sceneBodyOf: inout [Int],
+        closures: inout [LoopClosure],
+        budget: TreeBudget = .metal
+    )
+        throws -> [SteelArticulation]
+    {
         var scene = authoredScene
         scene.joints = authoredScene.joints.map {
             dynamicChildJoint(authoredScene, $0)
@@ -480,7 +545,8 @@ public enum SteelSceneCompiler {
         func rigidlyConnected(_ a: Int, _ b: Int) -> Bool {
             guard a >= 0, b >= 0 else { return false }
             guard let chainA = weldChainToRoot(a),
-                  let chainB = weldChainToRoot(b) else { return false }
+                let chainB = weldChainToRoot(b)
+            else { return false }
             // Common ancestor reachable from BOTH via all-weld paths.
             for (body, weldA) in chainA {
                 if let weldB = chainB[body], weldA, weldB { return true }
@@ -492,18 +558,21 @@ public enum SteelSceneCompiler {
             let (bodyA, rA) = normalizedParent(scene, joint)
             let isWeld = joint.hingeAxis == nil && joint.prismaticAxis == nil && joint.stiffnessAng > 0
             if isWeld, rigidlyConnected(bodyA, joint.bodyB) { continue }
-            let qA = bodyA >= 0 ? scene.bodies[bodyA].rotation
+            let qA =
+                bodyA >= 0
+                ? scene.bodies[bodyA].rotation
                 : Quat(real: 1, imag: .zero)
             let qB = scene.bodies[joint.bodyB].rotation
-            closures.append(LoopClosure(
-                bodyA: bodyA, bodyB: joint.bodyB,
-                rA: rA, rB: joint.rB,
-                lockRotation: isWeld,
-                armature: isWeld ? 0 : joint.armature,
-                passiveDamping: joint.passiveDamping,
-                restRotation: (qA.inverse * qB).normalized,
-                fracture: joint.fracture,
-                fractureLinear: joint.fractureLinear))
+            closures.append(
+                LoopClosure(
+                    bodyA: bodyA, bodyB: joint.bodyB,
+                    rA: rA, rB: joint.rB,
+                    lockRotation: isWeld,
+                    armature: isWeld ? 0 : joint.armature,
+                    passiveDamping: joint.passiveDamping,
+                    restRotation: (qA.inverse * qB).normalized,
+                    fracture: joint.fracture,
+                    fractureLinear: joint.fractureLinear))
         }
 
         func inertia(of body: SceneBody) -> (Float, F3) {
@@ -522,54 +591,68 @@ public enum SteelSceneCompiler {
                 let ms = body.density * 4 / 3 * .pi * r * r * r
                 let m = max(mc + ms, 1e-6)
                 let iz = 0.5 * mc * r * r + 0.4 * ms * r * r
-                let ix = mc * (h * h / 12 + r * r / 4)
+                let ix =
+                    mc * (h * h / 12 + r * r / 4)
                     + ms * (0.4 * r * r + h * h / 4 + 3 / 8 * r * h)
                 return (m, F3(ix, ix, iz))
             case .torus:
                 let major = body.size.x
                 let minor = body.size.y
-                let m = max(2 * .pi * .pi * major * minor * minor
-                            * body.density, 1e-6)
-                let diameter = m * (major * major / 2
-                                    + 5 * minor * minor / 8)
-                let axis = m * (major * major
-                                + 3 * minor * minor / 4)
+                let m = max(
+                    2 * .pi * .pi * major * minor * minor
+                        * body.density, 1e-6)
+                let diameter =
+                    m
+                    * (major * major / 2
+                        + 5 * minor * minor / 8)
+                let axis =
+                    m
+                    * (major * major
+                        + 3 * minor * minor / 4)
                 return (m, F3(diameter, diameter, axis))
             default:
                 let m = max(body.density * body.size.x * body.size.y * body.size.z, 1e-6)
                 let h = body.size / 2
-                return (m, F3(m / 12 * (4 * h.y * h.y + 4 * h.z * h.z),
-                              m / 12 * (4 * h.x * h.x + 4 * h.z * h.z),
-                              m / 12 * (4 * h.x * h.x + 4 * h.y * h.y)))
+                return (
+                    m,
+                    F3(
+                        m / 12 * (4 * h.y * h.y + 4 * h.z * h.z),
+                        m / 12 * (4 * h.x * h.x + 4 * h.z * h.z),
+                        m / 12 * (4 * h.x * h.x + 4 * h.y * h.y))
+                )
             }
         }
         func shape(_ kind: BodyShape, size: F3) -> SteelShape {
             switch kind {
             case .sphere: return .sphere(radius: size.x / 2)
-            case .capsule: return .capsule(radius: size.y,
-                                           halfLength: size.x / 2)
+            case .capsule:
+                return .capsule(
+                    radius: size.y,
+                    halfLength: size.x / 2)
             case .box: return .box(size / 2)
             case .torus: return .none
             }
         }
         func steelBody(_ i: Int) -> SteelBody {
             let b = scene.bodies[i]
-            precondition(b.isDynamic,
-                         "static scene body cannot become an Steel link")
+            precondition(
+                b.isDynamic,
+                "static scene body cannot become an Steel link")
             let (m, d) = inertia(of: b)
             let collider = scene.colliders.first {
                 $0.body == i && $0.collisionEnabled
             }
-            return SteelBody(mass: m, inertia: d, com: .zero,
-                            shape: collider.map { shape($0.shape, size: $0.size) }
-                                ?? .none,
-                            friction: collider?.friction ?? b.friction,
-                            restitution: collider?.restitution ?? b.restitution,
-                            gravityScale: b.gravityScale)
+            return SteelBody(
+                mass: m, inertia: d, com: .zero,
+                shape: collider.map { shape($0.shape, size: $0.size) }
+                    ?? .none,
+                friction: collider?.friction ?? b.friction,
+                restitution: collider?.restitution ?? b.restitution,
+                gravityScale: b.gravityScale)
         }
 
         var jointed = Set<Int>()
-        var childJoints: [Int: [Int]] = [:]   // parent scene body → TREE joints
+        var childJoints: [Int: [Int]] = [:]  // parent scene body → TREE joints
         var rootJoints: [Int] = []
         for (j, joint) in scene.joints.enumerated() where treeSet.contains(j) {
             jointed.insert(joint.bodyB)
@@ -600,12 +683,14 @@ public enum SteelSceneCompiler {
                 let (bodyA, rAn) = normalizedParent(scene, joint)
                 let child = joint.bodyB
                 let qc = scene.bodies[child].rotation
-                let qp = bodyA >= 0
+                let qp =
+                    bodyA >= 0
                     ? scene.bodies[bodyA].rotation
                     : Quat(real: 1, imag: .zero)
                 let rel = (qp.conjugate * qc).normalized
                 if let axis = joint.prismaticAxis {
-                    let parentAxis = joint.bodyA >= 0 && bodyA < 0
+                    let parentAxis =
+                        joint.bodyA >= 0 && bodyA < 0
                         ? scene.bodies[joint.bodyA].rotation.act(axis) : axis
                     let motorEnabled = joint.motorTorque > 0
                     return SteelJoint(
@@ -624,10 +709,12 @@ public enum SteelSceneCompiler {
                     let motorEnabled = joint.motorTorque > 0
                     return SteelJoint(
                         type: .revolute, parent: parentLocal, child: childLocal,
-                        parentAnchor: Transform(position: rAn,
-                                                rotation: Quat(real: 1, imag: .zero)),
-                        childAnchor: Transform(position: joint.rB,
-                                               rotation: rel.conjugate.normalized),
+                        parentAnchor: Transform(
+                            position: rAn,
+                            rotation: Quat(real: 1, imag: .zero)),
+                        childAnchor: Transform(
+                            position: joint.rB,
+                            rotation: rel.conjugate.normalized),
                         axis: rel.act(axis),
                         armature: joint.armature,
                         targetKe: motorEnabled ? joint.motorStiffness : 0,
@@ -643,10 +730,12 @@ public enum SteelSceneCompiler {
                 return SteelJoint(
                     type: joint.stiffnessAng > 0 ? .fixed : .ball,
                     parent: parentLocal, child: childLocal,
-                    parentAnchor: Transform(position: rAn,
-                                            rotation: Quat(real: 1, imag: .zero)),
-                    childAnchor: Transform(position: joint.rB,
-                                           rotation: rel.conjugate.normalized),
+                    parentAnchor: Transform(
+                        position: rAn,
+                        rotation: Quat(real: 1, imag: .zero)),
+                    childAnchor: Transform(
+                        position: joint.rB,
+                        rotation: rel.conjugate.normalized),
                     armature: joint.armature, passiveDamping: joint.passiveDamping)
             }
 
@@ -655,10 +744,12 @@ public enum SteelSceneCompiler {
                 joints.append(jointFrom(rj, parentLocal: -1, childLocal: rootLocal))
             } else {
                 let b = scene.bodies[rootBody]
-                joints.append(SteelJoint(
-                    type: .free, parent: -1, child: rootLocal,
-                    parentAnchor: Transform(position: b.position,
-                                            rotation: b.rotation)))
+                joints.append(
+                    SteelJoint(
+                        type: .free, parent: -1, child: rootLocal,
+                        parentAnchor: Transform(
+                            position: b.position,
+                            rotation: b.rotation)))
             }
             // Depth-first over authored joint order.
             var stack = childJoints[rootBody, default: []].reversed().map { $0 }
@@ -667,8 +758,10 @@ public enum SteelSceneCompiler {
                 let (bodyA, _) = normalizedParent(scene, joint)
                 let parentLocal = localOf[bodyA]!
                 let childLocal = addBody(joint.bodyB)
-                joints.append(jointFrom(j, parentLocal: parentLocal,
-                                        childLocal: childLocal))
+                joints.append(
+                    jointFrom(
+                        j, parentLocal: parentLocal,
+                        childLocal: childLocal))
                 stack.append(contentsOf: childJoints[joint.bodyB, default: []].reversed())
             }
             articulations.append(SteelArticulation(bodies: bodies, joints: joints))
@@ -679,7 +772,8 @@ public enum SteelSceneCompiler {
         for j in rootJoints { buildTree(rootBody: scene.joints[j].bodyB, rootJoint: j) }
         for (i, body) in scene.bodies.enumerated()
         where body.isDynamic && !body.isParticle && !jointed.contains(i)
-            && childJoints[i] == nil {
+            && childJoints[i] == nil
+        {
             buildTree(rootBody: i, rootJoint: nil)
         }
         // Free-based trees: a jointless dynamic body that PARENTS joints.
@@ -692,21 +786,26 @@ public enum SteelSceneCompiler {
 
     /// Compile exactly once for the selected backend budget. Every consumer
     /// receives data derived from this same forest and body ordering.
-    public static func compile(from scene: PhysicsScene, worlds: Int = 1,
-                               gravity: F3 = F3(0, 0, -9.81),
-                               budget: TreeBudget = .metal)
-        throws -> SteelCompiledScene {
+    public static func compile(
+        from scene: PhysicsScene, worlds: Int = 1,
+        gravity: F3 = F3(0, 0, -9.81),
+        budget: TreeBudget = .metal
+    )
+        throws -> SteelCompiledScene
+    {
         var support = supportReport(for: scene, budget: budget)
         guard support.supported else { throw CompileError.unsupported(support) }
         let compiled = try compilationUnchecked(from: scene, budget: budget)
-        var model = makeModel(from: scene, compiled: compiled, worlds: worlds,
-                              gravity: gravity)
+        var model = makeModel(
+            from: scene, compiled: compiled, worlds: worlds,
+            gravity: gravity)
 
         let bodiesPerWorld = compiled.sceneBodyOf.count
         var velocityBodies = Set<Int>()
         for j in 0..<model.jointCount
-            where model.jointParent[j] < 0
-                && SteelJointType(rawValue: model.jointType[j]) == .free {
+        where model.jointParent[j] < 0
+            && SteelJointType(rawValue: model.jointType[j]) == .free
+        {
             let child = Int(model.jointChild[j])
             let local = child % max(bodiesPerWorld, 1)
             guard compiled.sceneBodyOf.indices.contains(local) else { continue }
@@ -723,16 +822,24 @@ public enum SteelSceneCompiler {
             model.initialQd[ds + 5] = angularVelocity.z
         }
         for (index, body) in scene.bodies.enumerated()
-            where body.isDynamic && simd_length(body.velocity) > 0
-                && !velocityBodies.contains(index) {
-            support.warnings.append(SteelSupportIssue(.authoredVelocity,
-                "body \(index)'s authored linear velocity is not representable by its constrained root and was ignored"))
+        where body.isDynamic && simd_length(body.velocity) > 0
+            && !velocityBodies.contains(index)
+        {
+            support.warnings.append(
+                SteelSupportIssue(
+                    .authoredVelocity,
+                    "body \(index)'s authored linear velocity is not representable by its constrained root and was ignored"
+                ))
         }
         for (index, body) in scene.bodies.enumerated()
-            where body.isDynamic && simd_length(body.angularVelocity) > 0
-                && !velocityBodies.contains(index) {
-            support.warnings.append(SteelSupportIssue(.authoredVelocity,
-                "body \(index)'s authored angular velocity is not representable by its constrained root and was ignored"))
+        where body.isDynamic && simd_length(body.angularVelocity) > 0
+            && !velocityBodies.contains(index)
+        {
+            support.warnings.append(
+                SteelSupportIssue(
+                    .authoredVelocity,
+                    "body \(index)'s authored angular velocity is not representable by its constrained root and was ignored"
+                ))
         }
 
         let closureRows = compiled.closures.reduce(0) {
@@ -741,27 +848,36 @@ public enum SteelSceneCompiler {
         let recommendedRowsPerWorld = max(
             64, bodiesPerWorld * 60 + closureRows)
         let state = SteelState(model: model)
-        return SteelCompiledScene(model: model, initialState: state,
+        return SteelCompiledScene(
+            model: model, initialState: state,
             bodyMap: SteelBodyMap(sceneBodyOfSteelBody: compiled.sceneBodyOf),
             support: support,
             recommendedRowsPerWorld: recommendedRowsPerWorld)
     }
 
-    static func model(from scene: PhysicsScene, worlds: Int,
-                      gravity: F3 = F3(0, 0, -9.81),
-                      budget: TreeBudget = .metal) throws -> SteelModel {
-        try compile(from: scene, worlds: worlds, gravity: gravity,
-                    budget: budget).model
+    static func model(
+        from scene: PhysicsScene, worlds: Int,
+        gravity: F3 = F3(0, 0, -9.81),
+        budget: TreeBudget = .metal
+    ) throws -> SteelModel {
+        try compile(
+            from: scene, worlds: worlds, gravity: gravity,
+            budget: budget
+        ).model
     }
 
-    private static func makeModel(from scene: PhysicsScene,
-                                  compiled: Compilation, worlds: Int,
-                                  gravity: F3) -> SteelModel {
+    private static func makeModel(
+        from scene: PhysicsScene,
+        compiled: Compilation, worlds: Int,
+        gravity: F3
+    ) -> SteelModel {
         func shape(_ kind: BodyShape, size: F3) -> SteelShape {
             switch kind {
             case .sphere: return .sphere(radius: size.x / 2)
-            case .capsule: return .capsule(radius: size.y,
-                                           halfLength: size.x / 2)
+            case .capsule:
+                return .capsule(
+                    radius: size.y,
+                    halfLength: size.x / 2)
             case .box: return .box(size / 2)
             case .torus: return .none
             }
@@ -779,18 +895,22 @@ public enum SteelSceneCompiler {
         var staticIndicesOfScene: [Int: [Int]] = [:]
         var contactShapeOfStatic: [Int32] = []
         for (colliderIndex, collider) in scene.colliders.enumerated()
-            where collider.collisionEnabled {
+        where collider.collisionEnabled {
             guard scene.bodies.indices.contains(collider.body) else { continue }
             let body = scene.bodies[collider.body]
             guard !body.isDynamic && !body.isParticle else { continue }
-            let pose = Transform(position: body.position, rotation: body.rotation)
-                * Transform(position: collider.localPosition,
-                            rotation: collider.localRotation)
-            let horizontal = simd_length(pose.rotation.imag) < 1e-6
+            let pose =
+                Transform(position: body.position, rotation: body.rotation)
+                * Transform(
+                    position: collider.localPosition,
+                    rotation: collider.localRotation)
+            let horizontal =
+                simd_length(pose.rotation.imag) < 1e-6
                 && abs(abs(pose.rotation.real) - 1) < 1e-6
             let top = pose.position.z + collider.size.z / 2
             if ground == nil, collider.shape == .box, horizontal,
-               abs(top) <= 1e-4 {
+                abs(top) <= 1e-4
+            {
                 ground = collider
                 groundShape = Int32(colliderIndex)
                 continue
@@ -810,19 +930,19 @@ public enum SteelSceneCompiler {
         let closures = compiled.closures.compactMap { c -> SteelLoopClosure? in
             guard let b = localOfScene[c.bodyB] else { return nil }
             let a: Int32
-            if c.bodyA < 0 { a = -1 }
-            else if let mapped = localOfScene[c.bodyA] { a = mapped }
-            else { return nil }
-            return SteelLoopClosure(bodyA: a, bodyB: b, rA: c.rA, rB: c.rB,
-                                   lockRotation: c.lockRotation,
-                                   armature: c.armature, passiveDamping: c.passiveDamping,
-                                   restRotation: c.restRotation,
-                                   fracture: c.fracture,
-                                   fractureLinear: c.fractureLinear)
+            if c.bodyA < 0 { a = -1 } else if let mapped = localOfScene[c.bodyA] { a = mapped } else { return nil }
+            return SteelLoopClosure(
+                bodyA: a, bodyB: b, rA: c.rA, rB: c.rB,
+                lockRotation: c.lockRotation,
+                armature: c.armature, passiveDamping: c.passiveDamping,
+                restRotation: c.restRotation,
+                fracture: c.fracture,
+                fractureLinear: c.fractureLinear)
         }
-        var model = SteelModel(articulations: compiled.articulations,
-                              worlds: worlds, gravity: gravity,
-                              closures: closures)
+        var model = SteelModel(
+            articulations: compiled.articulations,
+            worlds: worlds, gravity: gravity,
+            closures: closures)
         // Slider coordinates are absolute signed anchor displacements, not
         // deltas from the spawn pose. Preserve nonzero authored positions,
         // including static-parent folding and reversed dynamic/static joints.
@@ -850,28 +970,32 @@ public enum SteelSceneCompiler {
         model.staticRestitution = staticRestitution
         model.contactBodyOfShape = scene.colliders.map { collider in
             guard collider.collisionEnabled,
-                  scene.bodies.indices.contains(collider.body) else {
+                scene.bodies.indices.contains(collider.body)
+            else {
                 return Int32.min
             }
             return localOfScene[collider.body] ?? -1
         }
         model.kinematicRotations = scene.spinners.map { spinner in
             let body = scene.bodies[spinner.body]
-            return SteelKinematicRotation(sceneBody: spinner.body,
+            return SteelKinematicRotation(
+                sceneBody: spinner.body,
                 initialPose: Transform(position: body.position, rotation: body.rotation),
                 angularVelocity: spinner.axis * spinner.omega)
         }
         if !scene.spinners.isEmpty {
-            let indexOfBody = Dictionary(uniqueKeysWithValues:
-                scene.spinners.enumerated().map { ($0.element.body, Int32($0.offset)) })
+            let indexOfBody = Dictionary(
+                uniqueKeysWithValues:
+                    scene.spinners.enumerated().map { ($0.element.body, Int32($0.offset)) })
             model.kinematicRotationOfShape = scene.colliders.map {
                 indexOfBody[$0.body] ?? -1
             }
         }
         model.contactShapeOfBody = compiled.sceneBodyOf.map { sceneBody in
-            Int32(scene.colliders.firstIndex {
-                $0.body == sceneBody && $0.collisionEnabled
-            } ?? -1)
+            Int32(
+                scene.colliders.firstIndex {
+                    $0.body == sceneBody && $0.collisionEnabled
+                } ?? -1)
         }
         model.contactShapeOfStatic = contactShapeOfStatic
         model.groundContactShape = groundShape

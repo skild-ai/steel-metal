@@ -12,9 +12,11 @@ final class SteelStageSampler {
     private(set) var labels: [String] = []
 
     init(device: MTLDevice) throws {
-        guard let timestamps = device.counterSets?.first(where: {
-            $0.name.lowercased().contains("timestamp")
-        }) else {
+        guard
+            let timestamps = device.counterSets?.first(where: {
+                $0.name.lowercased().contains("timestamp")
+            })
+        else {
             throw SteelMetalRunError.profilingUnavailable("timestamp counter set is unavailable")
         }
         self.device = device
@@ -22,8 +24,11 @@ final class SteelStageSampler {
     }
 
     /// Encoder whose start and end timestamps land in the next interval.
-    func makeStageEncoder(_ command: MTLCommandBuffer, _ label: String) throws
-        -> MTLComputeCommandEncoder {
+    func makeStageEncoder(
+        _ command: MTLCommandBuffer, _ label: String
+    ) throws
+        -> MTLComputeCommandEncoder
+    {
         let index = labels.count
         if index % 7 == 0 {
             let descriptor = MTLCounterSampleBufferDescriptor()
@@ -31,8 +36,9 @@ final class SteelStageSampler {
             descriptor.storageMode = .shared
             descriptor.sampleCount = 14
             descriptor.label = "Steel stage timestamps \(buffers.count)"
-            do { buffers.append(try device.makeCounterSampleBuffer(descriptor: descriptor)) }
-            catch { throw SteelMetalRunError.profilingUnavailable(error.localizedDescription) }
+            do { buffers.append(try device.makeCounterSampleBuffer(descriptor: descriptor)) } catch {
+                throw SteelMetalRunError.profilingUnavailable(error.localizedDescription)
+            }
         }
         let pass = MTLComputePassDescriptor()
         let attachment = pass.sampleBufferAttachments[0]!
@@ -58,11 +64,13 @@ final class SteelStageSampler {
     }
     func begin(_ calibration: inout Calibration) {
         let sample = device.sampleTimestamps()
-        calibration.cpu0 = sample.cpu; calibration.gpu0 = sample.gpu
+        calibration.cpu0 = sample.cpu
+        calibration.gpu0 = sample.gpu
     }
     func end(_ calibration: inout Calibration) {
         let sample = device.sampleTimestamps()
-        calibration.cpu1 = sample.cpu; calibration.gpu1 = sample.gpu
+        calibration.cpu1 = sample.cpu
+        calibration.gpu1 = sample.gpu
     }
 
     /// Seconds per label in encoder order. With a valid calibration the
@@ -77,8 +85,9 @@ final class SteelStageSampler {
             timestamps += data.withUnsafeBytes { Array($0.bindMemory(to: UInt64.self).prefix(count)) }
         }
         guard timestamps.count == labels.count * 2,
-              timestamps.allSatisfy({ $0 != UInt64.max }),
-              labels.indices.allSatisfy({ timestamps[$0 * 2 + 1] >= timestamps[$0 * 2] }) else {
+            timestamps.allSatisfy({ $0 != UInt64.max }),
+            labels.indices.allSatisfy({ timestamps[$0 * 2 + 1] >= timestamps[$0 * 2] })
+        else {
             throw SteelMetalRunError.profilingUnavailable("timestamp samples are invalid")
         }
         let sampled = labels.indices.reduce(UInt64(0)) { $0 + timestamps[$1 * 2 + 1] - timestamps[$1 * 2] }

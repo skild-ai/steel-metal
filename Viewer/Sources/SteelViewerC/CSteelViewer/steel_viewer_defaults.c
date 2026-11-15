@@ -3,8 +3,9 @@
 
 #include <string.h>
 
-void steel_viewer_shape_init(steel_viewer_shape *shape) {
-    if (!shape) return;
+void steel_viewer_shape_init(steel_viewer_shape* shape) {
+    if (!shape)
+        return;
     memset(shape, 0, sizeof *shape);
     shape->struct_size = (uint32_t)sizeof *shape;
     shape->kind = STEEL_VIEWER_BOX;
@@ -13,8 +14,9 @@ void steel_viewer_shape_init(steel_viewer_shape *shape) {
     shape->color[0] = shape->color[1] = shape->color[2] = 0.6f;
 }
 
-void steel_viewer_desc_init(steel_viewer_desc *desc) {
-    if (!desc) return;
+void steel_viewer_desc_init(steel_viewer_desc* desc) {
+    if (!desc)
+        return;
     memset(desc, 0, sizeof *desc);
     desc->struct_size = (uint32_t)sizeof *desc;
     desc->worlds = 1;

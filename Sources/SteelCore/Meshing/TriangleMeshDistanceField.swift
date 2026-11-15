@@ -50,8 +50,8 @@ public struct TriangleMeshDistanceField: Sendable {
     public let topology: Topology
     public let signMethod: SignMethod
     private let faceNormals: [F3]
-    private let vertexNormals: [F3]          // angle weighted
-    private let edgeNormals: [UInt64: F3]    // key = min << 32 | max
+    private let vertexNormals: [F3]  // angle weighted
+    private let edgeNormals: [UInt64: F3]  // key = min << 32 | max
     private let origin: F3
     private let cell: Float
     private let dims: SIMD3<Int>
@@ -60,7 +60,7 @@ public struct TriangleMeshDistanceField: Sendable {
 
     public init(mesh: SurfaceMesh, cellSize: Float? = nil) throws {
         for (i, v) in mesh.vertices.enumerated()
-            where !(v.x.isFinite && v.y.isFinite && v.z.isFinite) {
+        where !(v.x.isFinite && v.y.isFinite && v.z.isFinite) {
             throw Error.nonFiniteVertex(index: i)
         }
         let count = mesh.vertices.count
@@ -69,12 +69,14 @@ public struct TriangleMeshDistanceField: Sendable {
         var degenerate = 0
         for (t, tri) in mesh.triangles.enumerated() {
             guard tri.0 >= 0, tri.0 < count, tri.1 >= 0, tri.1 < count,
-                  tri.2 >= 0, tri.2 < count else {
+                tri.2 >= 0, tri.2 < count
+            else {
                 throw Error.triangleIndexOutOfRange(triangle: t)
             }
             let a = mesh.vertices[tri.0], b = mesh.vertices[tri.1], c = mesh.vertices[tri.2]
             if tri.0 == tri.1 || tri.1 == tri.2 || tri.0 == tri.2
-                || simd_length_squared(simd_cross(b - a, c - a)) <= 1e-24 {
+                || simd_length_squared(simd_cross(b - a, c - a)) <= 1e-24
+            {
                 degenerate += 1
                 continue
             }
@@ -109,14 +111,19 @@ public struct TriangleMeshDistanceField: Sendable {
         }
         var boundary = 0, nonManifold = 0, inconsistent = 0
         for e in edgeUse.values {
-            if e.count == 1 { boundary += 1 }
-            else if e.count > 2 { nonManifold += 1 }
-            else if e.forward != 1 { inconsistent += 1 }   // both faces traverse it the same way
+            if e.count == 1 {
+                boundary += 1
+            } else if e.count > 2 {
+                nonManifold += 1
+            } else if e.forward != 1 {
+                inconsistent += 1
+            }  // both faces traverse it the same way
         }
-        let topology = Topology(degenerateTriangles: degenerate, boundaryEdges: boundary,
-                                nonManifoldEdges: nonManifold,
-                                inconsistentlyWoundEdges: inconsistent,
-                                orientationFlipped: flipped)
+        let topology = Topology(
+            degenerateTriangles: degenerate, boundaryEdges: boundary,
+            nonManifoldEdges: nonManifold,
+            inconsistentlyWoundEdges: inconsistent,
+            orientationFlipped: flipped)
 
         vertices = mesh.vertices
         triangles = tris
@@ -151,9 +158,10 @@ public struct TriangleMeshDistanceField: Sendable {
         cell = max(cellSize ?? meanEdge * 2, 1e-5)
         origin = lo - F3(repeating: cell)
         let span = hi - lo + F3(repeating: 2 * cell)
-        dims = SIMD3<Int>(max(1, Int(ceil(span.x / cell))),
-                          max(1, Int(ceil(span.y / cell))),
-                          max(1, Int(ceil(span.z / cell))))
+        dims = SIMD3<Int>(
+            max(1, Int(ceil(span.x / cell))),
+            max(1, Int(ceil(span.y / cell))),
+            max(1, Int(ceil(span.z / cell))))
         let cellCount = dims.x * dims.y * dims.z
         var counts = [Int32](repeating: 0, count: cellCount + 1)
         var entries: [(Int, Int32)] = []
@@ -162,11 +170,15 @@ public struct TriangleMeshDistanceField: Sendable {
             let a = vertices[Int(tri.x)], b = vertices[Int(tri.y)], c = vertices[Int(tri.z)]
             let tlo = simd_min(simd_min(a, b), c), thi = simd_max(simd_max(a, b), c)
             let c0 = Self.coord(tlo, origin, cell, dims), c1 = Self.coord(thi, origin, cell, dims)
-            for i in c0.x...c1.x { for j in c0.y...c1.y { for k in c0.z...c1.z {
-                let idx = (i * dims.y + j) * dims.z + k
-                counts[idx + 1] += 1
-                entries.append((idx, Int32(t)))
-            } } }
+            for i in c0.x...c1.x {
+                for j in c0.y...c1.y {
+                    for k in c0.z...c1.z {
+                        let idx = (i * dims.y + j) * dims.z + k
+                        counts[idx + 1] += 1
+                        entries.append((idx, Int32(t)))
+                    }
+                }
+            }
         }
         for i in 0..<cellCount { counts[i + 1] += counts[i] }
         var cursor = counts
@@ -179,8 +191,10 @@ public struct TriangleMeshDistanceField: Sendable {
         cellTris = packed
     }
 
-    private static func coord(_ p: F3, _ origin: F3, _ cell: Float,
-                              _ dims: SIMD3<Int>) -> SIMD3<Int> {
+    private static func coord(
+        _ p: F3, _ origin: F3, _ cell: Float,
+        _ dims: SIMD3<Int>
+    ) -> SIMD3<Int> {
         let q = (p - origin) / cell
         return SIMD3<Int>(
             min(dims.x - 1, max(0, Int(floor(q.x)))),
@@ -190,8 +204,11 @@ public struct TriangleMeshDistanceField: Sendable {
 
     /// Closest point on triangle abc to p; feature 0-2 vertex, 3-5 edge
     /// (ab, bc, ca), 6 face.
-    private static func closest(_ p: F3, _ a: F3, _ b: F3, _ c: F3)
-        -> (point: F3, feature: Int) {
+    private static func closest(
+        _ p: F3, _ a: F3, _ b: F3, _ c: F3
+    )
+        -> (point: F3, feature: Int)
+    {
         let ab = b - a, ac = c - a, ap = p - a
         let d1 = simd_dot(ab, ap), d2 = simd_dot(ac, ap)
         if d1 <= 0 && d2 <= 0 { return (a, 0) }
@@ -230,7 +247,8 @@ public struct TriangleMeshDistanceField: Sendable {
                 for j in (center.y - ring)...(center.y + ring) {
                     guard j >= 0, j < dims.y else { continue }
                     let onSide = abs(i - center.x) == ring || abs(j - center.y) == ring
-                    let ks: [Int] = onSide
+                    let ks: [Int] =
+                        onSide
                         ? Array((center.z - ring)...(center.z + ring))
                         : (ring == 0 ? [center.z] : [center.z - ring, center.z + ring])
                     for k in ks {
@@ -242,7 +260,12 @@ public struct TriangleMeshDistanceField: Sendable {
                             let (q, feature) = Self.closest(
                                 p, vertices[Int(tri.x)], vertices[Int(tri.y)], vertices[Int(tri.z)])
                             let d = simd_length(q - p)
-                            if d < best { best = d; bestTri = t; bestPoint = q; bestFeature = feature }
+                            if d < best {
+                                best = d
+                                bestTri = t
+                                bestPoint = q
+                                bestFeature = feature
+                            }
                         }
                     }
                 }

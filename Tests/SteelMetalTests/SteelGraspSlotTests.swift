@@ -10,10 +10,12 @@ import SteelCore
 /// frame; a screwed-on lid is the same weld with a parent body.
 final class SteelGraspSlotTests: XCTestCase {
     private func fallingBoxes(count: Int) -> SteelModel {
-        SteelModel(articulations: (0..<count).map { index in
-            SteelSystemTests.freeBox(half: F3(repeating: 0.05), mass: 1,
-                                    at: F3(Float(index) * 0.5, 0, 1))
-        }, worlds: 1, gravity: F3(0, 0, -10))
+        SteelModel(
+            articulations: (0..<count).map { index in
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.05), mass: 1,
+                    at: F3(Float(index) * 0.5, 0, 1))
+            }, worlds: 1, gravity: F3(0, 0, -10))
     }
 
     /// A reserved slot must not constrain its placeholder. Before this was
@@ -52,13 +54,15 @@ final class SteelGraspSlotTests: XCTestCase {
         solver.upload(state)
 
         let target = F3(0, 0, 1)
-        solver.setGrasp(slot: slots.lowerBound, body: 0, worldAnchor: target,
-                        restRotation: Quat(real: 1, imag: .zero))
+        solver.setGrasp(
+            slot: slots.lowerBound, body: 0, worldAnchor: target,
+            restRotation: Quat(real: 1, imag: .zero))
         XCTAssertTrue(solver.graspIsActive(slot: slots.lowerBound))
         for _ in 0..<60 { try solver.run(steps: 1, dt: 1.0 / 240) }
         solver.download(into: &state)
-        XCTAssertEqual(simd_length(F3(state.q[0], state.q[1], state.q[2]) - target), 0,
-                       accuracy: 1e-3)
+        XCTAssertEqual(
+            simd_length(F3(state.q[0], state.q[1], state.q[2]) - target), 0,
+            accuracy: 1e-3)
 
         // A hand that moves and turns carries the payload with it. The hold
         // needs the target's velocity: position error alone is corrected at
@@ -69,20 +73,24 @@ final class SteelGraspSlotTests: XCTestCase {
         for step in 1...120 {
             moved = target + speed * (Float(step) / 240)
             turn = Quat(angle: spin.z * Float(step) / 240, axis: F3(0, 0, 1))
-            solver.updateGrasp(slot: slots.lowerBound, worldAnchor: moved,
-                               restRotation: turn)
-            solver.setGraspTargetVelocity(slot: slots.lowerBound,
-                                          linear: speed, angular: spin)
+            solver.updateGrasp(
+                slot: slots.lowerBound, worldAnchor: moved,
+                restRotation: turn)
+            solver.setGraspTargetVelocity(
+                slot: slots.lowerBound,
+                linear: speed, angular: spin)
             try solver.run(steps: 1, dt: 1.0 / 240)
         }
         solver.download(into: &state)
         // One step of lead remains: the target names the end of the step the
         // solver is about to take. At 0.48 m/s that is 2 mm.
-        XCTAssertEqual(simd_length(F3(state.q[0], state.q[1], state.q[2]) - moved),
-                       0.48 / 240, accuracy: 5e-4)
+        XCTAssertEqual(
+            simd_length(F3(state.q[0], state.q[1], state.q[2]) - moved),
+            0.48 / 240, accuracy: 5e-4)
         let held = Quat(vector: SIMD4(state.q[3], state.q[4], state.q[5], state.q[6]))
-        XCTAssertEqual(abs(simd_dot(held.normalized.vector, turn.normalized.vector)), 1,
-                       accuracy: 2e-3)
+        XCTAssertEqual(
+            abs(simd_dot(held.normalized.vector, turn.normalized.vector)), 1,
+            accuracy: 2e-3)
         solver.setGraspTargetVelocity(slot: slots.lowerBound)
 
         solver.releaseGrasp(slot: slots.lowerBound)
@@ -97,10 +105,11 @@ final class SteelGraspSlotTests: XCTestCase {
     /// welded to a jar rests on it instead of falling through it.
     func testCouplingCarriesLoadBothWays() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        var model = SteelModel(articulations: [
-            SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.5)),
-            SteelSystemTests.freeBox(half: F3(repeating: 0.02), mass: 0.05, at: F3(0, 0, 0.7)),
-        ], worlds: 1, gravity: F3(0, 0, -10))
+        var model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.5)),
+                SteelSystemTests.freeBox(half: F3(repeating: 0.02), mass: 0.05, at: F3(0, 0, 0.7)),
+            ], worlds: 1, gravity: F3(0, 0, -10))
         let slots = model.reserveGraspSlots(2, placeholder: 0)
         var options = SteelOptions()
         options.iterations = 8
@@ -108,33 +117,40 @@ final class SteelGraspSlotTests: XCTestCase {
         var state = SteelState(model: model)
         solver.upload(state)
         // Hold the lower body in the air and screw the lid onto its top.
-        solver.setGrasp(slot: slots.lowerBound, body: 0, worldAnchor: F3(0, 0, 0.5),
-                        restRotation: Quat(real: 1, imag: .zero))
-        solver.setCoupling(slot: slots.lowerBound + 1, parent: 0, body: 1,
-                           parentAnchor: F3(0, 0, 0.2),
-                           restRotation: Quat(real: 1, imag: .zero))
+        solver.setGrasp(
+            slot: slots.lowerBound, body: 0, worldAnchor: F3(0, 0, 0.5),
+            restRotation: Quat(real: 1, imag: .zero))
+        solver.setCoupling(
+            slot: slots.lowerBound + 1, parent: 0, body: 1,
+            parentAnchor: F3(0, 0, 0.2),
+            restRotation: Quat(real: 1, imag: .zero))
         for _ in 0..<120 { try solver.run(steps: 1, dt: 1.0 / 240) }
         solver.download(into: &state)
-        XCTAssertEqual(state.q[2], 0.5, accuracy: 2e-3)          // jar held
-        XCTAssertEqual(state.q[7 + 2], 0.7, accuracy: 3e-3)      // lid carried
+        XCTAssertEqual(state.q[2], 0.5, accuracy: 2e-3)  // jar held
+        XCTAssertEqual(state.q[7 + 2], 0.7, accuracy: 3e-3)  // lid carried
 
         // Unscrew it at one turn per second for three turns: a 6 mm lead
         // lifts it 18 mm, and the turn must not slip a revolution.
         let rate = 2 * Float.pi
         for step in 1...720 {
             let turn = rate * Float(step) / 240
-            solver.updateGrasp(slot: slots.lowerBound + 1,
-                               worldAnchor: F3(0, 0, 0.2 + 0.006 * turn / (2 * .pi)),
-                               restRotation: Quat(angle: turn, axis: F3(0, 0, 1)))
-            solver.setGraspTargetVelocity(slot: slots.lowerBound + 1,
-                                          linear: F3(0, 0, 0.006 * rate / (2 * .pi)),
-                                          angular: F3(0, 0, rate))
+            solver.updateGrasp(
+                slot: slots.lowerBound + 1,
+                worldAnchor: F3(0, 0, 0.2 + 0.006 * turn / (2 * .pi)),
+                restRotation: Quat(angle: turn, axis: F3(0, 0, 1)))
+            solver.setGraspTargetVelocity(
+                slot: slots.lowerBound + 1,
+                linear: F3(0, 0, 0.006 * rate / (2 * .pi)),
+                angular: F3(0, 0, rate))
             try solver.run(steps: 1, dt: 1.0 / 240)
         }
         solver.download(into: &state)
         XCTAssertEqual(state.q[7 + 2], 0.718, accuracy: 3e-3)
-        let lid = Quat(vector: SIMD4(state.q[7 + 3], state.q[7 + 4],
-                                     state.q[7 + 5], state.q[7 + 6])).normalized
+        let lid = Quat(
+            vector: SIMD4(
+                state.q[7 + 3], state.q[7 + 4],
+                state.q[7 + 5], state.q[7 + 6])
+        ).normalized
         XCTAssertEqual(abs(2 * atan2(lid.imag.z, lid.real)), 2 * Float.pi, accuracy: 0.05)
         solver.setGraspTargetVelocity(slot: slots.lowerBound + 1)
 

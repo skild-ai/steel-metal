@@ -4,15 +4,17 @@ import SteelCore
 @testable import SteelMetal
 
 final class SteelGravityTests: XCTestCase {
-    private func advance(_ compiled: SteelCompiledScene, backend: String,
-                         gravity: F3, steps: Int = 1, forceX: Float = 0) throws -> SteelState {
+    private func advance(
+        _ compiled: SteelCompiledScene, backend: String,
+        gravity: F3, steps: Int = 1, forceX: Float = 0
+    ) throws -> SteelState {
         var options = SteelOptions()
         options.angularDamping = 0
         options.iterations = 0
         options.velocityIterations = 0
         var state = compiled.initialState
         if forceX != 0 {
-            for body in 0..<compiled.model.bodyCount { state.appliedTau[body*6] = forceX }
+            for body in 0..<compiled.model.bodyCount { state.appliedTau[body * 6] = forceX }
         }
         if backend == "cpu" {
             let solver = SteelCPUSolver(model: compiled.model, options: options)
@@ -32,7 +34,8 @@ final class SteelGravityTests: XCTestCase {
         var scene = PhysicsScene(name: "mixed-gravity")
         let scales: [Float] = [0, 0.25, 1, 2]
         for (i, scale) in scales.enumerated() {
-            _ = scene.addBody(size: F3(repeating: 0.2), density: 0, friction: 0,
+            _ = scene.addBody(
+                size: F3(repeating: 0.2), density: 0, friction: 0,
                 position: F3(Float(i), 0, 10), mass: 2,
                 diagonalInertia: F3(repeating: 0.1), gravityScale: scale, collisionEnabled: false)
         }
@@ -44,7 +47,7 @@ final class SteelGravityTests: XCTestCase {
                     let local = body % scales.count
                     let sceneBody = compiled.bodyMap.sceneBodyOfSteelBody[local]
                     let expected = (gravity * scales[sceneBody] + F3(2, 0, 0)) * 0.01
-                    let actual = F3(state.qd[body*6], state.qd[body*6+1], state.qd[body*6+2])
+                    let actual = F3(state.qd[body * 6], state.qd[body * 6 + 1], state.qd[body * 6 + 2])
                     XCTAssertLessThan(length(actual - expected), 2e-6, backend)
                 }
             }
@@ -53,18 +56,24 @@ final class SteelGravityTests: XCTestCase {
 
     func testGravityOnWeldedDescendantPropagatesThroughHinge() throws {
         var scene = PhysicsScene(name: "gravity-through-arm")
-        let upper = scene.addBody(size: F3(repeating: 0.2), density: 0, friction: 0,
+        let upper = scene.addBody(
+            size: F3(repeating: 0.2), density: 0, friction: 0,
             position: F3(1, 0, 0), mass: 2, diagonalInertia: F3(repeating: 1),
             gravityScale: 0, collisionEnabled: false)
-        let payload = scene.addBody(size: F3(repeating: 0.2), density: 0, friction: 0,
+        let payload = scene.addBody(
+            size: F3(repeating: 0.2), density: 0, friction: 0,
             position: F3(2, 0, 0), mass: 3, diagonalInertia: F3(repeating: 1),
             gravityScale: 1, collisionEnabled: false)
-        scene.addJoint(SceneJoint(bodyA: -1, bodyB: upper, rA: .zero,
-            rB: F3(-1, 0, 0), stiffnessLin: .infinity, stiffnessAng: .infinity,
-            hingeAxis: F3(0, 1, 0)))
-        scene.addJoint(SceneJoint(bodyA: upper, bodyB: payload,
-            rA: F3(1, 0, 0), rB: .zero,
-            stiffnessLin: .infinity, stiffnessAng: .infinity))
+        scene.addJoint(
+            SceneJoint(
+                bodyA: -1, bodyB: upper, rA: .zero,
+                rB: F3(-1, 0, 0), stiffnessLin: .infinity, stiffnessAng: .infinity,
+                hingeAxis: F3(0, 1, 0)))
+        scene.addJoint(
+            SceneJoint(
+                bodyA: upper, bodyB: payload,
+                rA: F3(1, 0, 0), rB: .zero,
+                stiffnessLin: .infinity, stiffnessAng: .infinity))
         let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 3, budget: .metal)
         XCTAssertEqual(compiled.model.dofCount, 3)
         // Torque = 3 kg * 10 m/s² * 2 m; I = 1+2*1² + 1+3*2².
@@ -78,12 +87,14 @@ final class SteelGravityTests: XCTestCase {
     func testInvalidAuthoredGravityIsRejected() {
         for scale: Float in [-1, .nan, .infinity, -.infinity] {
             var scene = PhysicsScene(name: "invalid-gravity")
-            _ = scene.addBody(size: F3(repeating: 1), density: 1, friction: 0,
+            _ = scene.addBody(
+                size: F3(repeating: 1), density: 1, friction: 0,
                 position: .zero)
             scene.bodies[0].gravityScale = scale
-            XCTAssertTrue(SteelSceneCompiler.supportReport(for: scene).errors.contains {
-                $0.code == .perBodyGravity
-            })
+            XCTAssertTrue(
+                SteelSceneCompiler.supportReport(for: scene).errors.contains {
+                    $0.code == .perBodyGravity
+                })
             XCTAssertThrowsError(try SteelSceneCompiler.compile(from: scene))
         }
     }

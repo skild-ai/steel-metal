@@ -6,15 +6,20 @@ import XCTest
 
 /// Scene folders of the repository's fixtures, for tests that need a packed scene.
 enum ColoredFixtures {
-    static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    static func scene(_ name: String) -> URL { repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)") }
+    static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent()
+    static func scene(_ name: String) -> URL {
+        repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
+    }
     static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
 }
 
 final class ColoredShaderTests: XCTestCase {
     func testEveryStageCompilesToAPipelineForScenesWithAndWithoutArticulations() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for folder in [ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("kinematic"), ColoredFixtures.golden("box_drop")] {
+        for folder in [
+            ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("kinematic"), ColoredFixtures.golden("box_drop"),
+        ] {
             // As a small scene, as one too large for threadgroup memory, and as one of thousands of bodies.
             var constants = try ColoredScenePacker.pack(sceneFolder: folder).constants
             for (big, wide) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)] {
@@ -23,7 +28,9 @@ final class ColoredShaderTests: XCTestCase {
                 let shaders = ColoredShaders(constants: constants)
                 for stage in ColoredStage.stages(constants: constants).compiled {
                     let function = try shaders.function(stage, device: device)
-                    XCTAssertNoThrow(try device.makeComputePipelineState(function: function), "\(folder.lastPathComponent), BIG \(big), WIDE \(wide): \(stage.rawValue)")
+                    XCTAssertNoThrow(
+                        try device.makeComputePipelineState(function: function),
+                        "\(folder.lastPathComponent), BIG \(big), WIDE \(wide): \(stage.rawValue)")
                 }
             }
         }

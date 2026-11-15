@@ -13,9 +13,9 @@ inline float3 npClosestOnSegment(float3 p, float3 a, float3 b) {
 }
 
 struct TorusFrame {
-    float3 center;      // world
-    float3 axis;        // world (unit)
-    float3 u, v;        // spine plane basis
+    float3 center; // world
+    float3 axis;   // world (unit)
+    float3 u, v;   // spine plane basis
     float R, r;
 };
 
@@ -23,8 +23,7 @@ inline TorusFrame torusFrame(float3 pos, float4 q, float R, float r) {
     TorusFrame t;
     t.center = pos;
     t.axis = q_rotate(q, float3(0, 0, 1));
-    t.u = abs(t.axis.x) > abs(t.axis.z) ? float3(-t.axis.y, t.axis.x, 0)
-                                        : float3(0, -t.axis.z, t.axis.y);
+    t.u = abs(t.axis.x) > abs(t.axis.z) ? float3(-t.axis.y, t.axis.x, 0) : float3(0, -t.axis.z, t.axis.y);
     t.u = normalize(t.u);
     t.v = cross(t.axis, t.u);
     t.R = R;
@@ -41,9 +40,9 @@ inline float3 torusProjSpine(TorusFrame t, float3 p) {
 
 // One torus contact sample.
 struct TorusHit {
-    float3 xT;          // point on torus surface
-    float3 xO;          // point on other shape
-    float3 n;           // other -> torus
-    float separation;   // signed surface gap (negative = penetration)
+    float3 xT;        // point on torus surface
+    float3 xO;        // point on other shape
+    float3 n;         // other -> torus
+    float separation; // signed surface gap (negative = penetration)
     uint feature;
 };

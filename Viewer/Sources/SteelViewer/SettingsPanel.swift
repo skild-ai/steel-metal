@@ -35,43 +35,73 @@ struct SettingsPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Solver").font(.headline)
             let choices = SimulationSettings.substepChoices(controlSubsteps: model.content.controlSubsteps)
-            Stepper(value: Binding(get: { model.settings.substeps },
-                                   set: { value in model.change { $0.substeps = Self.nearest(value, in: choices) } }),
-                    in: (choices.first ?? 1)...(choices.last ?? 32), step: choices.count > 1 ? choices[1] - choices[0] : 1) {
+            Stepper(
+                value: Binding(
+                    get: { model.settings.substeps },
+                    set: { value in model.change { $0.substeps = Self.nearest(value, in: choices) } }),
+                in: (choices.first ?? 1)...(choices.last ?? 32), step: choices.count > 1 ? choices[1] - choices[0] : 1
+            ) {
                 Text("Substeps per frame: \(model.settings.substeps)")
             }
-            Stepper(value: Binding(get: { model.settings.iterations }, set: { value in model.change { $0.iterations = value } }),
-                    in: SimulationSettings.iterationRange) {
+            Stepper(
+                value: Binding(
+                    get: { model.settings.iterations }, set: { value in model.change { $0.iterations = value } }),
+                in: SimulationSettings.iterationRange
+            ) {
                 Text("Iterations: \(model.settings.iterations)")
             }
-            Stepper(value: Binding(get: { model.settings.velocityIterations },
-                                   set: { value in model.change { $0.velocityIterations = value } }),
-                    in: SimulationSettings.velocityIterationRange) {
+            Stepper(
+                value: Binding(
+                    get: { model.settings.velocityIterations },
+                    set: { value in model.change { $0.velocityIterations = value } }),
+                in: SimulationSettings.velocityIterationRange
+            ) {
                 Text("Velocity iterations: \(model.settings.velocityIterations)")
             }
-            Picker("Backend", selection: Binding(get: { model.settings.backend },
-                                                 set: { backend in model.change { $0.backend = backend } })) {
-                ForEach(DemoBackend.all.filter { model.content.runs(on: $0) }, id: \.self) { Text(Self.backendLabel($0)).tag($0) }
+            Picker(
+                "Backend",
+                selection: Binding(
+                    get: { model.settings.backend },
+                    set: { backend in model.change { $0.backend = backend } })
+            ) {
+                ForEach(DemoBackend.all.filter { model.content.runs(on: $0) }, id: \.self) {
+                    Text(Self.backendLabel($0)).tag($0)
+                }
             }
-            Picker("Contact response", selection: Binding(get: { model.settings.articulatedContactResponse },
-                                                          set: { response in model.change { $0.articulatedContactResponse = response } })) {
+            Picker(
+                "Contact response",
+                selection: Binding(
+                    get: { model.settings.articulatedContactResponse },
+                    set: { response in model.change { $0.articulatedContactResponse = response } })
+            ) {
                 ForEach(SteelArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            Picker("Options", selection: Binding(get: { model.settings.preset }, set: { preset in model.change { $0.preset = preset } })) {
+            Picker(
+                "Options",
+                selection: Binding(
+                    get: { model.settings.preset }, set: { preset in model.change { $0.preset = preset } })
+            ) {
                 Text("as loaded").tag(SimulationSettings.Preset.loaded)
                 Text("Newton SolverSteel").tag(SimulationSettings.Preset.newtonSteel)
             }
             HStack {
                 Text("Gravity")
-                Slider(value: Binding(get: { Double(model.settings.gravityScale) },
-                                      set: { value in model.change { $0.gravityScale = Float((value * 20).rounded() / 20) } }),
-                       in: 0...2)
-                Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(width: 44, alignment: .trailing)
+                Slider(
+                    value: Binding(
+                        get: { Double(model.settings.gravityScale) },
+                        set: { value in model.change { $0.gravityScale = Float((value * 20).rounded() / 20) } }),
+                    in: 0...2)
+                Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(
+                    width: 44, alignment: .trailing)
             }
-            Text("Substeps and iterations apply from the next frame. Backend, contact response, options and gravity rebuild the solver from the current state (positions and velocities kept, warm starts cleared).")
-                .font(.caption).foregroundStyle(.secondary)
+            Text(
+                "Substeps and iterations apply from the next frame. Backend, contact response, options and gravity rebuild the solver from the current state (positions and velocities kept, warm starts cleared)."
+            )
+            .font(.caption).foregroundStyle(.secondary)
             Text("Running: \(model.solverPath)").font(.caption)
-            if let applied = model.lastApplied { Text("Last change: \(applied)").font(.caption).foregroundStyle(.secondary) }
+            if let applied = model.lastApplied {
+                Text("Last change: \(applied)").font(.caption).foregroundStyle(.secondary)
+            }
             if let error = model.settingsError {
                 Text("Not applied (previous settings kept): \(error)").font(.caption).foregroundStyle(.red)
             }
@@ -84,27 +114,38 @@ struct SettingsPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Scene").font(.headline)
             if model.content.canReload {
-                Stepper(value: Binding(get: { model.choices.worlds }, set: { worlds in
-                    var choices = model.choices
-                    choices.worlds = worlds
-                    model.reload(choices: choices, drawsCollision: model.drawsCollision)
-                }), in: ContentChoices.worldRange) {
+                Stepper(
+                    value: Binding(
+                        get: { model.choices.worlds },
+                        set: { worlds in
+                            var choices = model.choices
+                            choices.worlds = worlds
+                            model.reload(choices: choices, drawsCollision: model.drawsCollision)
+                        }), in: ContentChoices.worldRange
+                ) {
                     Text("Worlds: \(model.choices.worlds)")
                 }
                 if let source = model.choices.contacts {
-                    Picker("Contacts", selection: Binding(get: { source }, set: { value in
-                        var choices = model.choices
-                        choices.contacts = value
-                        model.reload(choices: choices, drawsCollision: model.drawsCollision)
-                    })) {
+                    Picker(
+                        "Contacts",
+                        selection: Binding(
+                            get: { source },
+                            set: { value in
+                                var choices = model.choices
+                                choices.contacts = value
+                                model.reload(choices: choices, drawsCollision: model.drawsCollision)
+                            })
+                    ) {
                         ForEach(DemoContactSource.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                 }
             }
             if model.content.collisionVisuals != nil {
-                Toggle("Draw collision shapes instead of visuals", isOn: Binding(
-                    get: { model.drawsCollision },
-                    set: { model.reload(choices: model.choices, drawsCollision: $0) }))
+                Toggle(
+                    "Draw collision shapes instead of visuals",
+                    isOn: Binding(
+                        get: { model.drawsCollision },
+                        set: { model.reload(choices: model.choices, drawsCollision: $0) }))
             }
             Text("These rebuild the scene and reset the simulation to its start.")
                 .font(.caption).foregroundStyle(.secondary)

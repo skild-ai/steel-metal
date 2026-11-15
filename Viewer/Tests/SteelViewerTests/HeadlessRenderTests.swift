@@ -14,8 +14,9 @@ final class HeadlessRenderTests: XCTestCase {
     static let width = 480, height = 300
 
     func capture(_ content: SimulationContent, backend: DemoBackend = .metal) throws -> HeadlessCapture {
-        HeadlessCapture(stage: try ViewerStage.session(content, backend: backend, playing: false),
-                        width: Self.width, height: Self.height)
+        HeadlessCapture(
+            stage: try ViewerStage.session(content, backend: backend, playing: false),
+            width: Self.width, height: Self.height)
     }
 
     /// Distinct colors in an image, a cheap test that something was drawn.
@@ -28,7 +29,9 @@ final class HeadlessRenderTests: XCTestCase {
         return colors.count
     }
 
-    func assertChanges(_ content: SimulationContent, frames: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+    func assertChanges(
+        _ content: SimulationContent, frames: Int, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
         let capture = try capture(content)
         let first = try capture.render()
         for _ in 0..<frames { try capture.step() }
@@ -41,16 +44,18 @@ final class HeadlessRenderTests: XCTestCase {
     }
 
     func testPyramidRenders() throws {
-        try assertChanges(try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration()), frames: 45)
+        try assertChanges(
+            try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration()), frames: 45)
     }
 
     func testRobotDropRenders() throws {
-        try assertChanges(try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration()), frames: 30)
+        try assertChanges(
+            try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration()), frames: 30)
     }
 
-
     func testCaptureWritesFiles() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("steel-viewer-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "steel-viewer-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let capture = try capture(Fixtures.probe())
         let frames = try capture.capture(frames: 2, to: directory)
@@ -70,15 +75,20 @@ final class HeadlessRenderTests: XCTestCase {
         XCTAssertLessThan(position.z, 0.8, "the probe has fallen")
 
         let renderer = capture.stage.renderer
-        let clip = renderer.projectionMatrix(aspect: Float(Self.width) / Float(Self.height)) * renderer.viewMatrix
+        let clip =
+            renderer.projectionMatrix(aspect: Float(Self.width) / Float(Self.height)) * renderer.viewMatrix
             * SIMD4(position, 1)
-        let expected = SIMD2((clip.x / clip.w + 1) / 2 * Float(Self.width), (1 - clip.y / clip.w) / 2 * Float(Self.height))
+        let expected = SIMD2(
+            (clip.x / clip.w + 1) / 2 * Float(Self.width), (1 - clip.y / clip.w) / 2 * Float(Self.height))
 
         var sum = SIMD2<Float>.zero, count: Float = 0
         for y in 0..<frame.height {
             for x in 0..<frame.width {
                 let rgba = frame.rgba(x: x, y: y)
-                if rgba.x > 120, rgba.y < 60, rgba.z < 60 { sum += SIMD2(Float(x), Float(y)); count += 1 }
+                if rgba.x > 120, rgba.y < 60, rgba.z < 60 {
+                    sum += SIMD2(Float(x), Float(y))
+                    count += 1
+                }
             }
         }
         XCTAssertGreaterThan(count, 30, "the red probe is visible")
@@ -88,38 +98,51 @@ final class HeadlessRenderTests: XCTestCase {
 
     /// A cube whose eight corners carry texture coordinates (all inside one solid-coloured image).
     private static func cube(_ half: Float) -> VisualGeometry {
-        let corners = (0..<8).map { SIMD3<Float>($0 & 1 == 0 ? -half : half, $0 & 2 == 0 ? -half : half, $0 & 4 == 0 ? -half : half) }
-        let faces: [SIMD3<UInt32>] = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
-                                      [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]].map { SIMD3($0[0], $0[1], $0[2]) }
+        let corners = (0..<8).map {
+            SIMD3<Float>($0 & 1 == 0 ? -half : half, $0 & 2 == 0 ? -half : half, $0 & 4 == 0 ? -half : half)
+        }
+        let faces: [SIMD3<UInt32>] = [
+            [0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+            [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5],
+        ].map { SIMD3($0[0], $0[1], $0[2]) }
         return .mesh(vertices: corners, triangles: faces, flat: true)
     }
 
     /// A mesh carrying a texture is drawn with the image (times its white color), and texture
     /// coordinates that do not match the mesh are an error, not an untextured mesh.
     func testTexturedMeshesShowTheirImage() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("steel-viewer-texture-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "steel-viewer-texture-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let image = directory.appendingPathComponent("green.png")
-        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
-                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         context.setFillColor(CGColor(srgbRed: 0.1, green: 0.8, blue: 0.1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
 
         var probe = Fixtures.probe(start: F3(0, 0, 0.6))
         let coordinates = (0..<8).map { SIMD2<Float>(Float($0 & 1), Float($0 >> 1 & 1)) }
-        probe.visuals.shapes = [VisualShape(attachment: .body(0), geometry: Self.cube(0.25), color: .one,
-                                            texture: VisualTexture(image: image, coordinates: coordinates))]
+        probe.visuals.shapes = [
+            VisualShape(
+                attachment: .body(0), geometry: Self.cube(0.25), color: .one,
+                texture: VisualTexture(image: image, coordinates: coordinates))
+        ]
         let capture = try capture(probe, backend: .cpu)
         XCTAssertEqual(capture.stage.textures.images, [image])
-        let centre = capture.stage.renderer.projectionMatrix(aspect: Float(Self.width) / Float(Self.height))
+        let centre =
+            capture.stage.renderer.projectionMatrix(aspect: Float(Self.width) / Float(Self.height))
             * capture.stage.renderer.viewMatrix * SIMD4(0, 0, 0.6, 1)
-        let pixel = try capture.render().rgba(x: Int((centre.x / centre.w + 1) / 2 * Float(Self.width)),
-                                              y: Int((1 - centre.y / centre.w) / 2 * Float(Self.height)))
+        let pixel = try capture.render().rgba(
+            x: Int((centre.x / centre.w + 1) / 2 * Float(Self.width)),
+            y: Int((1 - centre.y / centre.w) / 2 * Float(Self.height)))
         XCTAssertGreaterThan(Int(pixel.y), Int(pixel.x) + 60, "green, not the mesh's white: \(pixel)")
         XCTAssertGreaterThan(Int(pixel.y), Int(pixel.z) + 60, "green, not the mesh's white: \(pixel)")
 
@@ -144,6 +167,8 @@ final class HeadlessRenderTests: XCTestCase {
         let line = try XCTUnwrap(stage.player.pullLine)
         XCTAssertLessThan(simd_distance(line.grab, SIMD3(0, -0.1, 0.25)), 1e-5)
         let session = try XCTUnwrap(stage.player as? SessionPlayer).session
-        XCTAssertLessThan(simd_distance(session.spring?.target ?? .zero, SIMD3(0, -0.1, -0.5)), 1e-5, "the spring works in the simulation frame")
+        XCTAssertLessThan(
+            simd_distance(session.spring?.target ?? .zero, SIMD3(0, -0.1, -0.5)), 1e-5,
+            "the spring works in the simulation frame")
     }
 }

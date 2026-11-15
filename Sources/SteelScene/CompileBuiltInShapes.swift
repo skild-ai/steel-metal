@@ -45,9 +45,13 @@ extension CompileBuilder {
     /// checked finite and non-negative (lenient: clamped).
     mutating func angularFriction(_ i: Int) throws -> SIMD2<Float> {
         let m = d.shapes[i].material
-        let ok = m.torsionalFriction.isFinite && m.torsionalFriction >= 0 && m.rollingFriction.isFinite && m.rollingFriction >= 0
+        let ok =
+            m.torsionalFriction.isFinite && m.torsionalFriction >= 0 && m.rollingFriction.isFinite
+            && m.rollingFriction >= 0
         if !ok {
-            try report(.contactMaterial, "shapes[\(i)] (\(d.shapes[i].name)).material", "torsional/rolling friction must be finite and non-negative (lenient: 0)")
+            try report(
+                .contactMaterial, "shapes[\(i)] (\(d.shapes[i].name)).material",
+                "torsional/rolling friction must be finite and non-negative (lenient: 0)")
             return .zero
         }
         return SIMD2(Float(m.torsionalFriction), Float(m.rollingFriction))
@@ -58,7 +62,7 @@ extension CompileBuilder {
         var gaps: Set<Double> = []
         for (i, s) in d.shapes.enumerated() {
             let loc = "shapes[\(i)] (\(s.name))"
-            if s.collisionGroup == 0 { continue }   // collides with nothing
+            if s.collisionGroup == 0 { continue }  // collides with nothing
             let angular = try angularFriction(i)
             let friction = Float(s.material.friction)
             let restitution = Float(s.material.restitution)
@@ -66,16 +70,24 @@ extension CompileBuilder {
             var shape: SteelShape
             switch s.geometry {
             case .plane:
-                guard s.body == nil else { try report(.plane, loc, "a plane on a dynamic body"); continue }
+                guard s.body == nil else {
+                    try report(.plane, loc, "a plane on a dynamic body")
+                    continue
+                }
                 let level = simd_length(s.pose.position) <= 1e-9 && abs(abs(s.pose.rotation.real) - 1) <= 1e-12
                 plan.staticAngularFriction[i] = angular
                 if level {
                     plan.grounds.append(.init(world: w, friction: friction, restitution: restitution, sceneShape: i))
                 } else {
-                    try report(.plane, loc, "plane not at z = 0 with +Z normal; the built-in ground is the z = 0 plane (lenient: a 200 m x 200 m x 2 m static box under it)")
+                    try report(
+                        .plane, loc,
+                        "plane not at z = 0 with +Z normal; the built-in ground is the z = 0 plane (lenient: a 200 m x 200 m x 2 m static box under it)"
+                    )
                     let below = Transform(position: F3(0, 0, -1), rotation: Quat(real: 1, imag: .zero))
-                    plan.statics.append(.init(world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
-                                              friction: friction, restitution: restitution, sceneShape: i))
+                    plan.statics.append(
+                        .init(
+                            world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
+                            friction: friction, restitution: restitution, sceneShape: i))
                 }
                 gaps.insert(s.gap)
                 plan.active.insert(i)
@@ -84,25 +96,36 @@ extension CompileBuilder {
             case let .capsule(r, h): shape = .capsule(radius: Float(r), halfLength: Float(h))
             case .box(let h): shape = .box(SIMD3<Float>(h))
             case .cylinder, .cone, .convexHull:
-                try report(.shapeType, "\(loc).geometry", "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only")
+                try report(
+                    .shapeType, "\(loc).geometry",
+                    "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only"
+                )
                 continue
             }
             gaps.insert(s.gap)
             guard let body = s.body else {
                 plan.staticAngularFriction[i] = angular
-                plan.statics.append(.init(world: w, shape: shape, pose: s.pose.transform, friction: friction,
-                                          restitution: restitution, sceneShape: i))
+                plan.statics.append(
+                    .init(
+                        world: w, shape: shape, pose: s.pose.transform, friction: friction,
+                        restitution: restitution, sceneShape: i))
                 plan.active.insert(i)
                 continue
             }
             // A body's shape sits on the body origin, axis-aligned with the Steel body frame.
             let local = frames[body].toPrincipal(s.pose)
             guard simd_length(local.position) <= 1e-6, let aligned = align(shape, local.rotation) else {
-                try report(.shapeOffset, "\(loc).pose", "shape is offset or rotated relative to body \(body)'s (principal) frame; the built-in narrow phase centres one shape on the body origin")
+                try report(
+                    .shapeOffset, "\(loc).pose",
+                    "shape is offset or rotated relative to body \(body)'s (principal) frame; the built-in narrow phase centres one shape on the body origin"
+                )
                 continue
             }
             if let existing = plan.bodyShape[body] {
-                try report(.multipleShapes, loc, "body \(body) already has shape \(existing.sceneShape); the built-in narrow phase holds one shape per body (lenient: extra shapes dropped)")
+                try report(
+                    .multipleShapes, loc,
+                    "body \(body) already has shape \(existing.sceneShape); the built-in narrow phase holds one shape per body (lenient: extra shapes dropped)"
+                )
                 continue
             }
             plan.bodyShape[body] = .init(shape: aligned, friction: friction, restitution: restitution, sceneShape: i)
@@ -110,7 +133,10 @@ extension CompileBuilder {
             plan.active.insert(i)
         }
         if gaps.count > 1 {
-            try report(.contactGap, "shapes[].gap", "shapes use different contact gaps \(gaps.sorted()); the solver has one margin (lenient: twice the largest)")
+            try report(
+                .contactGap, "shapes[].gap",
+                "shapes use different contact gaps \(gaps.sorted()); the solver has one margin (lenient: twice the largest)"
+            )
         }
         // A pair's gap is the sum of the two shapes' gaps.
         if let g = gaps.max() { plan.margin = Float(2 * g) }
@@ -166,7 +192,10 @@ extension CompileBuilder {
                     guard let lb = localOf[otherBody] else { continue }
                     world.exclusions.insert(UInt64(UInt32(min(la, lb))) << 32 | UInt64(UInt32(max(la, lb))))
                 } else if isGround.contains(other) {
-                    try report(.collisionFilter, "shapes[\(dyn)]", "shape does not collide with the ground plane shapes[\(other)]; the built-in ground collides with every body")
+                    try report(
+                        .collisionFilter, "shapes[\(dyn)]",
+                        "shape does not collide with the ground plane shapes[\(other)]; the built-in ground collides with every body"
+                    )
                 } else if let k = staticIndex[other] {
                     world.staticExclusions.insert(UInt64(UInt32(la)) << 32 | UInt64(UInt32(k)))
                 }
@@ -184,8 +213,10 @@ extension CompileBuilder {
             shared.append(s)
         }
         for s in plan.statics where d.worldCount > 1 && s.world > 0 {
-            out[s.sceneShape] = shared.firstIndex { $0.shape == s.shape && $0.pose == s.pose
-                && $0.friction == s.friction && $0.restitution == s.restitution }
+            out[s.sceneShape] = shared.firstIndex {
+                $0.shape == s.shape && $0.pose == s.pose
+                    && $0.friction == s.friction && $0.restitution == s.restitution
+            }
         }
         return out
     }
@@ -193,8 +224,11 @@ extension CompileBuilder {
     mutating func applyStatics(_ plan: ShapePlan, model: inout SteelModel) throws {
         let worldCount = d.worldCount
         if let g = plan.grounds.first {
-            for other in plan.grounds.dropFirst() where other.friction != g.friction || other.restitution != g.restitution {
-                try report(.plane, "shapes[\(other.sceneShape)]", "several ground planes with different materials; the built-in ground is one")
+            for other in plan.grounds.dropFirst()
+            where other.friction != g.friction || other.restitution != g.restitution {
+                try report(
+                    .plane, "shapes[\(other.sceneShape)]",
+                    "several ground planes with different materials; the built-in ground is one")
             }
             if worldCount > 1 {
                 let worlds = Set(plan.grounds.map(\.world))
@@ -202,7 +236,9 @@ extension CompileBuilder {
                     throw fail(.worlds, "shapes[\(g.sceneShape)]", "a ground plane present in some worlds only")
                 }
             } else if plan.grounds.count > 1 {
-                try report(.plane, "shapes[\(plan.grounds[1].sceneShape)]", "several ground planes; the built-in ground is one")
+                try report(
+                    .plane, "shapes[\(plan.grounds[1].sceneShape)]", "several ground planes; the built-in ground is one"
+                )
             }
             model.groundEnabled = true
             model.groundFriction = g.friction
@@ -213,12 +249,18 @@ extension CompileBuilder {
         }
         let index = staticIndices(plan)
         for s in plan.statics where worldCount > 1 && s.world > 0 && index[s.sceneShape] == nil {
-            throw fail(.worlds, "shapes[\(s.sceneShape)]", "world \(s.world) has static geometry that world 0 does not have; static shapes are shared by every world")
+            throw fail(
+                .worlds, "shapes[\(s.sceneShape)]",
+                "world \(s.world) has static geometry that world 0 does not have; static shapes are shared by every world"
+            )
         }
         if worldCount > 1 {
             let base = Set(plan.statics.filter { $0.world == 0 }.compactMap { index[$0.sceneShape] })
-            for w in 1..<worldCount where Set(plan.statics.filter { $0.world == w }.compactMap { index[$0.sceneShape] }) != base {
-                throw fail(.worlds, "shapes", "world \(w)'s static geometry differs from world 0's; static shapes are shared by every world")
+            for w in 1..<worldCount
+            where Set(plan.statics.filter { $0.world == w }.compactMap { index[$0.sceneShape] }) != base {
+                throw fail(
+                    .worlds, "shapes",
+                    "world \(w)'s static geometry differs from world 0's; static shapes are shared by every world")
             }
         }
         for s in plan.statics where worldCount == 1 || s.world <= 0 {

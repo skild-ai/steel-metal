@@ -44,11 +44,16 @@ public struct ColoredStatistics: Equatable, Sendable {
 
     /// Each peak that is bounded by a capacity, with that capacity and the key of the scene's
     /// `solver` block that sets it.
-    public func peaks(against capacity: ColoredScenePacker.Capacities) -> [(name: String, peak: Int, capacity: Int, sceneKey: String)] {
+    public func peaks(
+        against capacity: ColoredScenePacker.Capacities
+    ) -> [(name: String, peak: Int, capacity: Int, sceneKey: String)] {
         let keys = ColoredScenePacker.Capacities.sceneKeys
-        return [("broad-phase pairs", peakPairs, capacity.pairs, keys.pairs), ("detected contacts", peakDetectedContacts, capacity.contacts, keys.contacts),
-                ("contact body pairs", peakBodyPairs, capacity.units, keys.units),
-                ("rows inside articulations", peakDenseRows, capacity.articulationRows, keys.articulationRows)]
+        return [
+            ("broad-phase pairs", peakPairs, capacity.pairs, keys.pairs),
+            ("detected contacts", peakDetectedContacts, capacity.contacts, keys.contacts),
+            ("contact body pairs", peakBodyPairs, capacity.units, keys.units),
+            ("rows inside articulations", peakDenseRows, capacity.articulationRows, keys.articulationRows),
+        ]
     }
 }
 
@@ -113,7 +118,8 @@ public final class ColoredSolver {
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
     /// Solve.metal).
     private let sequencesSolve: Bool
-    private let sweepSchedule: (contactsThenJoints: Bool, momentum: Bool, patches: Bool, torsion: Bool, velocityIterations: Int, colors: Int)
+    private let sweepSchedule:
+        (contactsThenJoints: Bool, momentum: Bool, patches: Bool, torsion: Bool, velocityIterations: Int, colors: Int)
     /// The exact colors whose rows get a dispatch of their own in a sweep, and the threadgroups of
     /// each, for the frame being encoded. Any choice solves every row.
     private var colorDispatches = (colors: 16, groups: 8, unitGroups: 8)
@@ -146,16 +152,22 @@ public final class ColoredSolver {
         queue.label = "steel colored step"
         keepWarm = keepsGPUWarm ? try GPUKeepWarm(device: device) : nil
         func makeBuffer(_ length: Int, _ label: String) throws -> MTLBuffer {
-            guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else { throw ColoredSolverError.device("no memory for \(label) (\(length) bytes)") }
+            guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else {
+                throw ColoredSolverError.device("no memory for \(label) (\(length) bytes)")
+            }
             buffer.label = label
             return buffer
         }
         for buffer in ColoredBuffer.allCases {
-            guard let contents = scene.buffers[buffer] else { throw ColoredSolverError.scene("the packed scene has no \(buffer.rawValue) buffer") }
+            guard let contents = scene.buffers[buffer] else {
+                throw ColoredSolverError.scene("the packed scene has no \(buffer.rawValue) buffer")
+            }
             buffers[buffer] = try makeBuffer(contents.size, buffer.rawValue)
         }
         func constant(_ name: String) throws -> Int {
-            guard let value = scene.constants[name] else { throw ColoredSolverError.scene("the packed scene has no constant \(name)") }
+            guard let value = scene.constants[name] else {
+                throw ColoredSolverError.scene("the packed scene has no constant \(name)")
+            }
             return Int(value)
         }
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
@@ -166,8 +178,11 @@ public final class ColoredSolver {
         let buckets = try constant("GRID_BUCKETS")
         let grid = try makeBuffer((2 * buckets + 1 + 24 * (try constant("NS"))) * 4, "broad-phase grid")
         sequencesSolve = scene.constants["WIDE"] == 1
-        sweepSchedule = (contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1, patches: scene.constants["PATCH"] == 1, torsion: scene.constants["TORS"] == 1,
-                         velocityIterations: try constant("VELITERS"), colors: try constant("NCOL"))
+        sweepSchedule = (
+            contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1,
+            patches: scene.constants["PATCH"] == 1, torsion: scene.constants["TORS"] == 1,
+            velocityIterations: try constant("VELITERS"), colors: try constant("NCOL")
+        )
         let responses = try makeBuffer(try constant("MAXC") * constant("RSP") * 16, "link responses")
         let bodyResponse = try makeBuffer(max(try constant("NB"), 1) * 3 * 16, "body responses")
         let jointRates = try makeBuffer(max(try constant("NDP"), 1) * 4, "joint rates")
@@ -178,7 +193,8 @@ public final class ColoredSolver {
         let coloringWork = try makeBuffer(try constant("MAXC") * 16, "coloring work")
         // Two more words: the contacts a coloring round left uncolored, and whether the coloring is finished.
         let countScratch = try makeBuffer((bodySlots + 2) * 4, "coloring counts")
-        parameters = try makeBuffer(parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
+        parameters = try makeBuffer(
+            parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters")
 
         bodyTable = try constant("SF_BODY")
         let shaders = ColoredShaders(constants: scene.constants)
@@ -190,25 +206,82 @@ public final class ColoredSolver {
             (.gridOffsets, [(4, .counters)], size(1), size(Code.gridOffsetThreads)),
             (.gridFill, [(4, .counters)], size((shapes + 63) / 64), size(64)),
             // A thread per shape and grid level, and one more row for the large shapes.
-            (.broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)], size((shapes + 31) / 32, try constant("GRID_LEVELS") + 1), size(32, 1)),
-            (.narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil, size(32)),
-            (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / (try constant("CSB"))), size(try constant("CSB") / 2)),
-            (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / 1024), size(256)),
-            (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             size(1), size(try constant("PWG"))),
-            (.contactReduceWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(Code.wideThreads)),
-            (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(Code.refreshThreads)),
-            (.contactRefreshWide, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], nil, size(Code.wideThreads)),
+            (
+                .broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)],
+                size((shapes + 31) / 32, try constant("GRID_LEVELS") + 1), size(32, 1)
+            ),
+            (
+                .narrowPhase,
+                [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil,
+                size(32)
+            ),
+            (
+                .contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)],
+                size(contacts / (try constant("CSB"))), size(try constant("CSB") / 2)
+            ),
+            (
+                .contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)],
+                size(contacts / 1024), size(256)
+            ),
+            (
+                .contactReduce,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts),
+                    (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                size(1), size(try constant("PWG"))
+            ),
+            (
+                .contactReduceWide,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts),
+                    (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                nil, size(Code.wideThreads)
+            ),
+            (
+                .contactRefresh,
+                [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)],
+                size(1), size(Code.refreshThreads)
+            ),
+            (
+                .contactRefreshWide,
+                [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)],
+                nil, size(Code.wideThreads)
+            ),
             (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(Code.wideThreads)),
-            (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             size(1), size(try constant("PWG"))),
-            (.prepareWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(Code.wideThreads)),
-            (.solve, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             size(1), size(Code.solveThreads)),
-            (.solveWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(Code.wideThreads)),
+            (
+                .prepare,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts),
+                    (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                size(1), size(try constant("PWG"))
+            ),
+            (
+                .prepareWide,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts),
+                    (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                nil, size(Code.wideThreads)
+            ),
+            (
+                .solve,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule),
+                    (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                size(1), size(Code.solveThreads)
+            ),
+            (
+                .solveWide,
+                [
+                    (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule),
+                    (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
+                ],
+                nil, size(Code.wideThreads)
+            ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
         for (stage, uses, groups, threads) in plan where stages.compiled.contains(stage) {
@@ -224,19 +297,36 @@ public final class ColoredSolver {
             }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             if stage == .solve || stage == .solveWide {
-                bindings += [(index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 17, buffer: bodyResponse), (index: 18, buffer: responses)]
+                bindings += [
+                    (index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 17, buffer: bodyResponse),
+                    (index: 18, buffer: responses),
+                ]
                 bindings.append((index: 14, buffer: solveScratch))
                 // What a solve the host sequences keeps between its dispatches.
                 if sequencesSolve { bindings += [(index: 5, buffer: momentum), (index: 13, buffer: jointRates)] }
             }
-            if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase { bindings.append((index: 3, buffer: motion)) }
-            if stage == .gridCount || stage == .gridOffsets || stage == .gridFill { bindings.append((index: 5, buffer: grid)) }
+            if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase {
+                bindings.append((index: 3, buffer: motion))
+            }
+            if stage == .gridCount || stage == .gridOffsets || stage == .gridFill {
+                bindings.append((index: 5, buffer: grid))
+            }
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
-            if stage == .contactRefresh || stage == .contactRefreshWide { bindings.append((index: 5, buffer: coloringWork)) }
-            if stage == .contactRefresh || stage == .contactRefreshWide { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
-            if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
-            let dispatch = Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads)
+            if stage == .contactRefresh || stage == .contactRefreshWide {
+                bindings.append((index: 5, buffer: coloringWork))
+            }
+            if stage == .contactRefresh || stage == .contactRefreshWide {
+                bindings += [
+                    (index: 12, buffer: candidates), (index: 13, buffer: colorScratch),
+                    (index: 14, buffer: countScratch),
+                ]
+            }
+            if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide {
+                bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)]
+            }
+            let dispatch = Dispatch(
+                stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads)
             if stages.encoded.contains(stage) { dispatches.append(dispatch) }
             if let owner = stages.encoded.first(where: { $0.loops == stage }) { loopDispatches[owner] = dispatch }
         }
@@ -249,7 +339,9 @@ public final class ColoredSolver {
         for (buffer, contents) in scene.buffers {
             let target = buffers[buffer]!
             memset(target.contents(), 0, target.length)
-            contents.initial?.withUnsafeBytes { target.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, target.length)) }
+            contents.initial?.withUnsafeBytes {
+                target.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, target.length))
+            }
         }
         memset(jointResponse.contents(), 0, jointResponse.length)
         // Detection runs in the first substep, and the detection flag is set. The motion buffer
@@ -258,12 +350,21 @@ public final class ColoredSolver {
         memset(motion.contents(), 0, motion.length)
         let bodies = scene.bodyCount
         scene.buffers[.twists]?.initial?.withUnsafeBytes { twists in
-            for copy in 0..<2 { (motion.contents() + copy * bodies * 32).copyMemory(from: twists.baseAddress!, byteCount: min(twists.count, bodies * 32)) }
+            for copy in 0..<2 {
+                (motion.contents() + copy * bodies * 32).copyMemory(
+                    from: twists.baseAddress!, byteCount: min(twists.count, bodies * 32))
+            }
         }
-        for body in 0..<bodies { (motion.contents() + bodies * 64 + body * 16).copyMemory(from: buffers[.poses]!.contents() + body * 32, byteCount: 16) }
+        for body in 0..<bodies {
+            (motion.contents() + bodies * 64 + body * 16).copyMemory(
+                from: buffers[.poses]!.contents() + body * 32, byteCount: 16)
+        }
         buffers[.counters]!.contents().storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
         narrowGroups = 1024
-        frame = 0; substepCount = 0; phase = 0; pick = nil
+        frame = 0
+        substepCount = 0
+        phase = 0
+        pick = nil
     }
 
     /// The buffer holding body poses: for body b, its centre of mass at float4 index `2 b` and its
@@ -280,7 +381,8 @@ public final class ColoredSolver {
 
     /// A body's centre of mass in its own frame.
     public func centreOfMass(_ body: Int) -> SIMD3<Float> {
-        let records = buffers[.sceneFloats]!.contents().bindMemory(to: SIMD4<Float>.self, capacity: bodyTable + scene.bodyCount * 8)
+        let records = buffers[.sceneFloats]!.contents().bindMemory(
+            to: SIMD4<Float>.self, capacity: bodyTable + scene.bodyCount * 8)
         let record = records[bodyTable + body * 8 + 1]
         return SIMD3(record.x, record.y, record.z)
     }
@@ -302,15 +404,18 @@ public final class ColoredSolver {
     /// Every `step()` checks the frames before it; call this after the last one.
     public func requireCapacity() {
         for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) where peak > capacity {
-            fatalError("steel colored, scene \(scene.name): \(peak) \(name) in a frame, capacity \(capacity). Set solver.\(key) in the scene's scene.json")
+            fatalError(
+                "steel colored, scene \(scene.name): \(peak) \(name) in a frame, capacity \(capacity). Set solver.\(key) in the scene's scene.json"
+            )
         }
     }
 
     public var statistics: ColoredStatistics {
         let words = buffers[.statistics]!.contents().bindMemory(to: UInt32.self, capacity: 16)
-        return ColoredStatistics(contacts: Int(words[5]), colors: Int(words[6]), sleepingNodes: Int(words[8]),
-                                 peakDetectedContacts: Int(words[10]), peakPairs: Int(words[4]), peakBodyPairs: Int(words[9]),
-                                 peakColors: Int(words[2]), peakDenseRows: Int(words[7]), peakLargeShapes: Int(words[12]))
+        return ColoredStatistics(
+            contacts: Int(words[5]), colors: Int(words[6]), sleepingNodes: Int(words[8]),
+            peakDetectedContacts: Int(words[10]), peakPairs: Int(words[4]), peakBodyPairs: Int(words[9]),
+            peakColors: Int(words[2]), peakDenseRows: Int(words[7]), peakLargeShapes: Int(words[12]))
     }
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
@@ -363,7 +468,8 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
-                guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
+                guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder()
+                else {
                     throw ColoredSolverError.device("no command buffer")
                 }
                 encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
@@ -406,7 +512,10 @@ public final class ColoredSolver {
         if contacts > 0 { updateGroups = min(max(2 * contacts / threads, 1), widest) }
         if colors > 0 {
             coloringRounds = min(colors + 8, 72)
-            colorDispatches = (exactColors, min(max(2 * contacts / colors / threads, 1), 2 * widest), min(max(contacts / threads, 1), widest))
+            colorDispatches = (
+                exactColors, min(max(2 * contacts / colors / threads, 1), 2 * widest),
+                min(max(contacts / threads, 1), widest)
+            )
         }
     }
 
@@ -419,25 +528,34 @@ public final class ColoredSolver {
         func iteration(_ index: Int) -> UInt32 { UInt32(index) << Sweep.iterationShift }
         var list = [Sweep.valid]
         if sweepSchedule.contactsThenJoints {
-            list += (0..<iterations).map { Sweep.valid | Sweep.rows | momentum | Sweep.contactRows << Sweep.phaseShift | iteration($0) }
-            list += (0..<iterations).map { Sweep.valid | Sweep.rows | Sweep.jointRows << Sweep.phaseShift | iteration($0) }
+            list += (0..<iterations).map {
+                Sweep.valid | Sweep.rows | momentum | Sweep.contactRows << Sweep.phaseShift | iteration($0)
+            }
+            list += (0..<iterations).map {
+                Sweep.valid | Sweep.rows | Sweep.jointRows << Sweep.phaseShift | iteration($0)
+            }
         } else {
             list += (0..<iterations).map { Sweep.valid | Sweep.rows | momentum | iteration($0) }
         }
-        list += (0..<sweepSchedule.velocityIterations).map { Sweep.valid | Sweep.rows | Sweep.velocity | iteration(iterations + $0) }
+        list += (0..<sweepSchedule.velocityIterations).map {
+            Sweep.valid | Sweep.rows | Sweep.velocity | iteration(iterations + $0)
+        }
         return list
     }
 
     /// Encodes a stage of a substep: one dispatch, or on a scene of thousands of bodies the
     /// stage's sequence of them. Both pipelines of a sequenced stage read the same buffers, which
     /// are bound once.
-    private func encode(_ dispatch: Dispatch, substep: Int, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+    private func encode(
+        _ dispatch: Dispatch, substep: Int, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
+    ) {
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, into: encoder) }
         switch dispatch.stage {
         case .contactReduce: encodeSequencedReduce(dispatch, loops, into: encoder)
-        case .contactRefresh: encodeSequencedRefresh(dispatch, loops, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
+        case .contactRefresh:
+            encodeSequencedRefresh(dispatch, loops, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
         case .prepare: encodeSequencedPrepare(dispatch, loops, into: encoder)
         default: encodeSequencedSolve(dispatch, loops, into: encoder)
         }
@@ -449,7 +567,8 @@ public final class ColoredSolver {
         var step = step
         encoder.setComputePipelineState(dispatch.pipeline)
         encoder.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
     }
     private func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1, into encoder: MTLComputeCommandEncoder) {
         run(dispatch, (part, UInt32(groups)), groups: groups, into: encoder)
@@ -467,7 +586,9 @@ public final class ColoredSolver {
     /// detect, the candidates are stored and counted over many threadgroups, one threadgroup
     /// sizes the palette, the coloring's rounds run over many, one threadgroup colors what they
     /// left, and the colors are stored over many.
-    private func encodeSequencedRefresh(_ one: Dispatch, _ loops: Dispatch, detects: Bool, into encoder: MTLComputeCommandEncoder) {
+    private func encodeSequencedRefresh(
+        _ one: Dispatch, _ loops: Dispatch, detects: Bool, into encoder: MTLComputeCommandEncoder
+    ) {
         typealias Part = Code.RefreshPart
         run(one, part: Part.open.rawValue, into: encoder)
         guard detects else { return }
@@ -492,8 +613,12 @@ public final class ColoredSolver {
         run(loops, part: Part.clear.rawValue, groups: Self.concurrentGroups, into: encoder)
         run(one, part: Part.open.rawValue, into: encoder)
         run(loops, part: Part.rows.rawValue, groups: updateGroups, into: encoder)
-        if sweepSchedule.torsion { run(loops, part: Part.torsion.rawValue, groups: colorDispatches.unitGroups, into: encoder) }
-        if sweepSchedule.patches { run(loops, part: Part.patches.rawValue, groups: colorDispatches.unitGroups, into: encoder) }
+        if sweepSchedule.torsion {
+            run(loops, part: Part.torsion.rawValue, groups: colorDispatches.unitGroups, into: encoder)
+        }
+        if sweepSchedule.patches {
+            run(loops, part: Part.patches.rawValue, groups: colorDispatches.unitGroups, into: encoder)
+        }
         run(one, part: Part.close.rawValue, into: encoder)
     }
 
@@ -520,8 +645,12 @@ public final class ColoredSolver {
             part(.between, finishing: previous, starting: sweep)
             // Joint-phase sweeps have no contact rows.
             if (sweep >> Sweep.phaseShift) & 3 != Sweep.jointRows {
-                if sweepSchedule.patches && sweep & Sweep.rows != 0 { loop(Loop.unitLoads.rawValue, of: sweep, groups: colorDispatches.unitGroups) }
-                for color in 0..<colorDispatches.colors { loop(UInt32(color), of: sweep, groups: colorDispatches.groups) }
+                if sweepSchedule.patches && sweep & Sweep.rows != 0 {
+                    loop(Loop.unitLoads.rawValue, of: sweep, groups: colorDispatches.unitGroups)
+                }
+                for color in 0..<colorDispatches.colors {
+                    loop(UInt32(color), of: sweep, groups: colorDispatches.groups)
+                }
             }
             previous = sweep
         }
@@ -575,7 +704,10 @@ public final class ColoredSolver {
         block.regularization = scene.settings.regularization
         block.detectionSlack = detectionSlack ?? 0
         block.narrowGroups = UInt32(narrowGroups)
-        if let pick { block.pickLocal = pick.local; block.pickTarget = pick.target }
+        if let pick {
+            block.pickLocal = pick.local
+            block.pickTarget = pick.target
+        }
         (parameters.contents() + slot * parameterStride).storeBytes(of: block, as: StepParameters.self)
     }
 }

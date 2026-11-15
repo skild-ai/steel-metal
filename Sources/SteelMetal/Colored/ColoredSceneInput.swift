@@ -111,7 +111,9 @@ public struct ColoredSceneInput: Sendable {
         public var faceStart: [UInt32]
         public var faceVertices: [UInt32]
         public init(vertices: [Float], facePlanes: [Float], faceStart: [UInt32], faceVertices: [UInt32]) {
-            (self.vertices, self.facePlanes, self.faceStart, self.faceVertices) = (vertices, facePlanes, faceStart, faceVertices)
+            (self.vertices, self.facePlanes, self.faceStart, self.faceVertices) = (
+                vertices, facePlanes, faceStart, faceVertices
+            )
         }
         public var vertexCount: Int { vertices.count / 3 }
         public var faceCount: Int { faceStart.count - 1 }
@@ -121,7 +123,8 @@ public struct ColoredSceneInput: Sendable {
     /// `GeoType`). A plane is the XY plane of the shape's frame; every other shape collides as its
     /// hull, and a sphere or capsule also by its analytic form.
     public enum Geometry: Int, Sendable {
-        case plane = 1, sphere = 3, capsule = 4, ellipsoid = 5, cylinder = 6, box = 7, mesh = 8, cone = 9, convexHull = 10
+        case plane = 1, sphere = 3, capsule = 4, ellipsoid = 5, cylinder = 6, box = 7, mesh = 8, cone = 9, convexHull =
+            10
     }
 
     /// A sphere, or a capsule along the shape's Z axis.
@@ -235,7 +238,9 @@ public struct ColoredSceneInput: Sendable {
         public var held = false
         /// The leading driven dofs that get an integral correction.
         public var integralCount = 0
-        public init(frames: Int, driven: Int, values: [Float]) { (self.frames, self.driven, self.values) = (frames, driven, values) }
+        public init(frames: Int, driven: Int, values: [Float]) {
+            (self.frames, self.driven, self.values) = (frames, driven, values)
+        }
     }
 
     /// The one scripted controller: a wheel dof driven so that a fader coordinate follows the
@@ -244,7 +249,9 @@ public struct ColoredSceneInput: Sendable {
         public var faderCoordinate: Int, wheelDof: Int
         public var travel: Double, maxSpeed: Double
         public init(faderCoordinate: Int, wheelDof: Int, travel: Double, maxSpeed: Double) {
-            (self.faderCoordinate, self.wheelDof, self.travel, self.maxSpeed) = (faderCoordinate, wheelDof, travel, maxSpeed)
+            (self.faderCoordinate, self.wheelDof, self.travel, self.maxSpeed) = (
+                faderCoordinate, wheelDof, travel, maxSpeed
+            )
         }
     }
 

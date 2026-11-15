@@ -73,7 +73,9 @@ public final class SessionPlayer: Player {
     }
 
     public func grab(_ ray: PointerRay) -> Bool {
-        guard let found = renderScene.pull(ray, poses: shownPoses, draggable: session.canGrab(body:)) else { return false }
+        guard let found = renderScene.pull(ray, poses: shownPoses, draggable: session.canGrab(body:)) else {
+            return false
+        }
         do {
             try session.grab(MouseSpring(found))
         } catch {
@@ -122,10 +124,11 @@ public final class SessionPlayer: Player {
     public var status: PlayerStatus {
         let stats = session.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        var status = PlayerStatus(title: session.name, backend: session.settings.solverName,
-                                  worlds: session.worlds, time: session.time, frame: session.frame,
-                                  isPlaying: isPlaying, speed: speed,
-                                  error: error ?? session.failure?.description, notes: session.notes)
+        var status = PlayerStatus(
+            title: session.name, backend: session.settings.solverName,
+            worlds: session.worlds, time: session.time, frame: session.frame,
+            isPlaying: isPlaying, speed: speed,
+            error: error ?? session.failure?.description, notes: session.notes)
         status.substeps = session.settings.substeps
         status.solverPath = session.solverPath
         status.notices = session.notices

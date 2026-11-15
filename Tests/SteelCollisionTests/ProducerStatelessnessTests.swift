@@ -14,9 +14,10 @@ final class ProducerStatelessnessTests: XCTestCase {
         scene.bodies.indices.filter { scene.bodies[$0].isDynamic }.map { body in
             let base = scene.bodies[body].position
             let offset = F3(0.03 * sin(phase + Float(body)), 0.02 * cos(phase * 1.3 + Float(body)), -0.015 * phase)
-            return BodyPoseRecord(body: body, position: base + offset,
-                                  rotation: Quat(angle: 0.3 * phase + 0.1 * Float(body), axis: normalize(F3(1, 2, 3))),
-                                  linearVelocity: F3(0, 0, -0.5 * phase), angularVelocity: F3(0.2, 0, phase))
+            return BodyPoseRecord(
+                body: body, position: base + offset,
+                rotation: Quat(angle: 0.3 * phase + 0.1 * Float(body), axis: normalize(F3(1, 2, 3))),
+                linearVelocity: F3(0, 0, -0.5 * phase), angularVelocity: F3(0.2, 0, phase))
         }
     }
 
@@ -24,12 +25,15 @@ final class ProducerStatelessnessTests: XCTestCase {
         var scene = PhysicsScene(name: "stateless")
         CollisionTestSupport.addGround(&scene)
         for i in 0..<4 {
-            scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                          position: F3(Float(i % 2) * 0.19, Float(i / 2) * 0.19, 0.1 + 0.19 * Float(i / 2)))
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                position: F3(Float(i % 2) * 0.19, Float(i / 2) * 0.19, 0.1 + 0.19 * Float(i / 2)))
         }
-        scene.addBody(size: F3(repeating: 0.16), density: 100, friction: 0.5, position: F3(0.4, 0, 0.08), shape: .sphere)
-        let hull = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(-0.3, 0, 0.1),
-                                 collisionEnabled: false)
+        scene.addBody(
+            size: F3(repeating: 0.16), density: 100, friction: 0.5, position: F3(0.4, 0, 0.08), shape: .sphere)
+        let hull = scene.addBody(
+            size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(-0.3, 0, 0.1),
+            collisionEnabled: false)
         scene.addConvexCollider(body: hull, vertices: CollisionTestSupport.boxHull(F3(0.1, 0.08, 0.1)))
         let torus = scene.addTorus(major: 0.15, minor: 0.04, density: 100, friction: 0.5, position: F3(0, 0.45, 0.04))
         scene.addCollisionExclusion(bodyA: hull, bodyB: torus)
@@ -87,14 +91,19 @@ final class ProducerStatelessnessTests: XCTestCase {
         try CollisionTestSupport.requireMetal()
         var scene = PhysicsScene(name: "torus-hull-worlds")
         CollisionTestSupport.addGround(&scene)
-        let hull = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.1),
-                                 collisionEnabled: false)
+        let hull = scene.addBody(
+            size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.1),
+            collisionEnabled: false)
         scene.addConvexCollider(body: hull, vertices: CollisionTestSupport.boxHull(F3(repeating: 0.1)))
         scene.addTorus(major: 0.15, minor: 0.04, density: 100, friction: 0.5, position: F3(0, 0, 0.1))
-        let apart: [RigidContactShapeIdentity] = [.init(shape: 0, world: -1), .init(shape: 1, world: 0),
-                                                  .init(shape: 1, world: 1)]
-        let together: [RigidContactShapeIdentity] = [.init(shape: 0, world: -1), .init(shape: 1, world: 0),
-                                                     .init(shape: 2, world: 0)]
+        let apart: [RigidContactShapeIdentity] = [
+            .init(shape: 0, world: -1), .init(shape: 1, world: 0),
+            .init(shape: 1, world: 1),
+        ]
+        let together: [RigidContactShapeIdentity] = [
+            .init(shape: 0, world: -1), .init(shape: 1, world: 0),
+            .init(shape: 2, world: 0),
+        ]
         let origins = [F3](repeating: .zero, count: 2)
         let gpu = try RigidContactGPUProducer(scene: scene)
         try gpu.configureRigidContactExport(shapes: apart, worldOrigins: origins)
@@ -108,7 +117,9 @@ final class ProducerStatelessnessTests: XCTestCase {
         let cpu = try RigidContactCPUProducer(scene: scene)
         try cpu.configureRigidContactExport(shapes: apart, worldOrigins: origins)
         _ = try cpu.detect(poses: CollisionTestSupport.poses(scene), capacity: 64)
-        XCTAssertThrowsError(try RigidContactCPUProducer(scene: scene).detect(poses: CollisionTestSupport.poses(scene),
-                                                                              capacity: 64))
+        XCTAssertThrowsError(
+            try RigidContactCPUProducer(scene: scene).detect(
+                poses: CollisionTestSupport.poses(scene),
+                capacity: 64))
     }
 }

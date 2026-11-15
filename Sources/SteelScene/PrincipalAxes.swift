@@ -17,9 +17,11 @@ struct PrincipalAxes {
             return
         }
         // Symmetrize (the exporter writes float32-rounded tensors).
-        var a = [[m[0], 0.5 * (m[1] + m[3]), 0.5 * (m[2] + m[6])],
-                 [0.5 * (m[1] + m[3]), m[4], 0.5 * (m[5] + m[7])],
-                 [0.5 * (m[2] + m[6]), 0.5 * (m[5] + m[7]), m[8]]]
+        var a = [
+            [m[0], 0.5 * (m[1] + m[3]), 0.5 * (m[2] + m[6])],
+            [0.5 * (m[1] + m[3]), m[4], 0.5 * (m[5] + m[7])],
+            [0.5 * (m[2] + m[6]), 0.5 * (m[5] + m[7]), m[8]],
+        ]
         var v = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]
         // Cyclic Jacobi rotations; converges quadratically, 3x3 needs a handful of sweeps.
         for _ in 0..<64 {
@@ -56,7 +58,10 @@ struct PrincipalAxes {
         var bestScore = -Double.infinity
         for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             let score = (0..<3).reduce(0.0) { $0 + abs(columns[perm[$1]][$1]) }
-            if score > bestScore { bestScore = score; order = perm }
+            if score > bestScore {
+                bestScore = score
+                order = perm
+            }
         }
         columns = order.map { columns[$0] }
         values = order.map { values[$0] }

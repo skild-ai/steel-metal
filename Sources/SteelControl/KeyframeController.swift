@@ -34,14 +34,17 @@ public final class KeyframeController: Controller {
     public let interpolation: KeyframeInterpolation
     public let loops: Bool
 
-    public init(dofs: [Int], keyframes: [JointKeyframe], interpolation: KeyframeInterpolation = .smooth,
-                loops: Bool = false) throws {
+    public init(
+        dofs: [Int], keyframes: [JointKeyframe], interpolation: KeyframeInterpolation = .smooth,
+        loops: Bool = false
+    ) throws {
         let name = "keyframe controller"
         guard !keyframes.isEmpty else { throw ControlError.invalid(controller: name, "needs at least one keyframe") }
         guard Set(dofs).count == dofs.count else { throw ControlError.invalid(controller: name, "dofs repeat") }
         for (i, frame) in keyframes.enumerated() {
             guard frame.positions.count == dofs.count else {
-                throw ControlError.invalid(controller: name, "keyframe \(i) has \(frame.positions.count) positions for \(dofs.count) dofs")
+                throw ControlError.invalid(
+                    controller: name, "keyframe \(i) has \(frame.positions.count) positions for \(dofs.count) dofs")
             }
             guard frame.time.isFinite, frame.positions.allSatisfy(\.isFinite) else {
                 throw ControlError.invalid(controller: name, "keyframe \(i) is not finite")

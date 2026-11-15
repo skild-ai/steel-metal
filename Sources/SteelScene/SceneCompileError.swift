@@ -87,7 +87,9 @@ public enum SceneCompileError: Error, Sendable, Equatable, CustomStringConvertib
     case unsupported(SceneCompileIssue)
 
     public var issue: SceneCompileIssue {
-        switch self { case .unsupported(let issue): return issue }
+        switch self {
+        case .unsupported(let issue): return issue
+        }
     }
 
     public var feature: SceneFeature { issue.feature }

@@ -65,7 +65,7 @@ extension SurfaceMesh {
             for vertexIndex in [triangle.0, triangle.1, triangle.2] {
                 var sum = F3.zero
                 for otherNormal in adjacentFaceNormals[vertexIndex]
-                    where dot(faceNormal, otherNormal) > creaseDot {
+                where dot(faceNormal, otherNormal) > creaseDot {
                     sum += otherNormal
                 }
                 outputVertices.append(weldedPositions[vertexIndex])
@@ -77,7 +77,8 @@ extension SurfaceMesh {
         return SurfaceMesh(
             vertices: outputVertices,
             normals: outputNormals,
-            triangles: outputTriangles).withConsistentNormals()
+            triangles: outputTriangles
+        ).withConsistentNormals()
     }
 }
 
@@ -99,12 +100,15 @@ extension SurfaceMesh {
             sums[triangle.2] += normal
         }
         let smoothed = sums.enumerated().map { index, sum in
-            normalizedOrZero(sum, fallback: normals.indices.contains(index)
-                ? normals[index] : F3(0, 0, 1))
+            normalizedOrZero(
+                sum,
+                fallback: normals.indices.contains(index)
+                    ? normals[index] : F3(0, 0, 1))
         }
         return SurfaceMesh(
-            vertices: vertices, normals: smoothed, triangles: triangles)
-            .withConsistentNormals()
+            vertices: vertices, normals: smoothed, triangles: triangles
+        )
+        .withConsistentNormals()
     }
 }
 

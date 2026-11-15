@@ -34,8 +34,10 @@ extension SteelState {
     func validateInput(for model: SteelModel) throws {
         guard hasExpectedLayout(for: model) else { throw SteelInputError.stateLayout }
         guard time.isFinite else { throw SteelInputError.nonFiniteValue(field: "time", index: 0) }
-        for (field, values) in [("q", q), ("qd", qd), ("targetPos", targetPos),
-                                ("targetVel", targetVel), ("appliedTau", appliedTau)] {
+        for (field, values) in [
+            ("q", q), ("qd", qd), ("targetPos", targetPos),
+            ("targetVel", targetVel), ("appliedTau", appliedTau),
+        ] {
             if let index = values.firstIndex(where: { !$0.isFinite }) {
                 throw SteelInputError.nonFiniteValue(field: field, index: index)
             }
@@ -46,10 +48,10 @@ extension SteelState {
             let type = SteelJointType(rawValue: model.jointType[joint])!
             guard type == .ball || type == .free else { continue }
             let start = Int(model.jointQStart[joint]) + (type == .free ? 3 : 0)
-            let squared = (start..<(start+4)).reduce(0.0) {
-                $0 + Double(q[$1])*Double(q[$1])
+            let squared = (start..<(start + 4)).reduce(0.0) {
+                $0 + Double(q[$1]) * Double(q[$1])
             }
-            guard abs(squared-1) <= 0.001 else {
+            guard abs(squared - 1) <= 0.001 else {
                 throw SteelInputError.quaternion(joint: joint)
             }
         }

@@ -15,7 +15,9 @@ enum NewtonFixtures {
     static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
-    static func sceneIO(_ name: String) -> URL { repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)") }
+    static func sceneIO(_ name: String) -> URL {
+        repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
+    }
     static func folder(_ url: URL) throws -> SimulationContent {
         try NewtonSceneFolderLoader.load(ContentLoadRequest(url: url))
     }
@@ -32,8 +34,9 @@ enum NewtonFixtures {
     /// SteelViewerTests' HeadlessRenderTests checks demos).
     @MainActor
     static func assertRenderChanges(_ content: SimulationContent, frames: Int) throws {
-        let capture = HeadlessCapture(stage: try ViewerStage.session(content, backend: .metal, playing: false),
-                                      width: 480, height: 300)
+        let capture = HeadlessCapture(
+            stage: try ViewerStage.session(content, backend: .metal, playing: false),
+            width: 480, height: 300)
         let first = try capture.render()
         for _ in 0..<frames { try capture.step() }
         let later = try capture.render()
@@ -84,7 +87,8 @@ final class SceneFolderTests: XCTestCase {
         // synthetic_driven: mesh visuals on both bodies and a world hull, a camera in info.
         let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("synthetic_driven"))
         let visuals = content.visuals
-        XCTAssertEqual(visuals.shapes.count, 4, "two body meshes, the world hull, and the one collider the scene marks visible")
+        XCTAssertEqual(
+            visuals.shapes.count, 4, "two body meshes, the world hull, and the one collider the scene marks visible")
         XCTAssertEqual(visuals.shapes.filter { $0.attachment == .world }.count, 1)
         let camera = try XCTUnwrap(visuals.camera)
         XCTAssertEqual(camera.eye.x, 1, accuracy: 1e-5)
@@ -129,7 +133,8 @@ final class SceneFolderTests: XCTestCase {
 
     @MainActor
     func testSceneFolderRenders() throws {
-        try NewtonFixtures.assertRenderChanges(try NewtonFixtures.folder(NewtonFixtures.golden("floating_base")), frames: 20)
+        try NewtonFixtures.assertRenderChanges(
+            try NewtonFixtures.folder(NewtonFixtures.golden("floating_base")), frames: 20)
     }
 
     func testSceneFolderPlaysItsBakedTargetsPerSubstep() throws {
@@ -145,7 +150,14 @@ final class SceneFolderTests: XCTestCase {
         for (column, dof) in playback.dofs.enumerated() {
             XCTAssertEqual(session.state.targetPos[dof], expected[column], accuracy: 1e-5)
         }
-        XCTAssertNil(try NewtonSceneFolderLoader.load({ var r = ContentLoadRequest(url: NewtonFixtures.sceneIO("synthetic_driven")); r.runsController = false; return r }()).controller)
+        XCTAssertNil(
+            try NewtonSceneFolderLoader.load(
+                {
+                    var r = ContentLoadRequest(url: NewtonFixtures.sceneIO("synthetic_driven"))
+                    r.runsController = false
+                    return r
+                }()
+            ).controller)
     }
 
     func testSceneFolderLoadErrorsAreReported() {

@@ -19,7 +19,8 @@ public final class SceneTextures {
             var material = GPUSimSurfaceMaterial()
             material.roughness = 0.45
             do {
-                material.baseColorTexture = try GPUSimMaterialLibrary.loadTexture(device: device, url: image, sRGB: true)
+                material.baseColorTexture = try GPUSimMaterialLibrary.loadTexture(
+                    device: device, url: image, sRGB: true)
             } catch {
                 throw ViewerError.rendering("cannot load the texture \(image.path): \(error)")
             }
@@ -35,7 +36,8 @@ public final class SceneTextures {
     /// The material showing `image`.
     public func materialID(of image: URL) throws -> UInt32 {
         guard let index = images.firstIndex(of: image) else {
-            throw ViewerError.rendering("the texture \(image.lastPathComponent) is not among the renderer's \(images.count) images")
+            throw ViewerError.rendering(
+                "the texture \(image.lastPathComponent) is not among the renderer's \(images.count) images")
         }
         return UInt32(index + 1)
     }

@@ -29,7 +29,8 @@ final class SteelImportedModel {
         self.lenient = lenient
         layout = try SteelImportedModel.compile(description, worlds: 1, contacts: .automatic, lenient: lenient)
         let lines = entries + layout.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
-        report = strdup(lines.map { [$0.0, $0.1, $0.2, $0.3].map(Self.clean).joined(separator: "\t") }.joined(separator: "\n"))
+        report = strdup(
+            lines.map { [$0.0, $0.1, $0.2, $0.3].map(Self.clean).joined(separator: "\t") }.joined(separator: "\n"))
         updateShapeLinks()
     }
 
@@ -58,23 +59,28 @@ final class SteelImportedModel {
     }
 
     /// Compiles the description for `worlds` worlds; compile rejections become typed C errors.
-    static func compile(_ description: SceneDescription, worlds: Int, contacts: SceneContactSource,
-                        lenient: Bool, options: SteelOptions? = nil) throws -> CompiledScene {
+    static func compile(
+        _ description: SceneDescription, worlds: Int, contacts: SceneContactSource,
+        lenient: Bool, options: SteelOptions? = nil
+    ) throws -> CompiledScene {
         var d = try worlds > 1 ? description.replicated(worlds: worlds) : description
         if let options { d.solver.options = options }
         do {
             return try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: lenient, contacts: contacts))
         } catch let error as SceneCompileError {
-            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
-                              "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
-                              element: error.issue.location)
+            throw SteelCError(
+                Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
+                "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
+                element: error.issue.location)
         }
     }
 
     /// Reads `path` with the importer for its extension: `.urdf`, `.xml`/`.mjcf` (MJCF), `.usda`.
     static func load(path: String, fixedBase: Bool, scale: Float, lenient: Bool) throws -> SteelImportedModel {
         let url = URL(fileURLWithPath: path)
-        guard scale.isFinite, scale > 0 else { throw SteelCError.invalid("scale must be finite and positive (got \(scale))") }
+        guard scale.isFinite, scale > 0 else {
+            throw SteelCError.invalid("scale must be finite and positive (got \(scale))")
+        }
         var notes: [(String, String, String, String)] = []
         let asset: ImportedAsset
         do {
@@ -90,18 +96,23 @@ final class SteelImportedModel {
             case "usda":
                 asset = try USDAImporter().load(url)
                 if fixedBase {
-                    notes.append(("ignored", "stage", "fixed_base", "USD joints say how bodies attach; fixed_base has no effect"))
+                    notes.append(
+                        ("ignored", "stage", "fixed_base", "USD joints say how bodies attach; fixed_base has no effect")
+                    )
                 }
             default:
-                throw SteelCError(Int32(STEEL_ERROR_NOT_AVAILABLE),
-                                  "cannot load \(path): no importer for \".\(url.pathExtension)\" (URDF .urdf, MJCF .xml/.mjcf, USD .usda)")
+                throw SteelCError(
+                    Int32(STEEL_ERROR_NOT_AVAILABLE),
+                    "cannot load \(path): no importer for \".\(url.pathExtension)\" (URDF .urdf, MJCF .xml/.mjcf, USD .usda)"
+                )
             }
         } catch let error as AssetImportError {
             throw SteelCError(Int32(STEEL_ERROR_ASSET), error.description, element: Self.element(of: error))
         }
         notes += asset.report.ignored.map { ("ignored", $0.element, $0.attribute ?? "", $0.reason) }
         notes += asset.report.conversions.map { ("converted", $0.element, $0.attribute ?? "", $0.reason) }
-        return try SteelImportedModel(description: asset.scene.scaled(by: Double(scale)), report: notes, lenient: lenient)
+        return try SteelImportedModel(
+            description: asset.scene.scaled(by: Double(scale)), report: notes, lenient: lenient)
     }
 
     static func element(of error: AssetImportError) -> String {
@@ -109,8 +120,8 @@ final class SteelImportedModel {
         case let .unreadableFile(path, _): return path
         case let .malformed(file, line, _, _): return "\(file):\(line)"
         case let .missingAttribute(_, element, _), let .invalidValue(_, element, _, _, _),
-             let .unknownJointType(_, element, _), let .missingMesh(_, element, _),
-             let .unsupportedMesh(_, element, _, _), let .structure(_, element, _):
+            let .unknownJointType(_, element, _), let .missingMesh(_, element, _),
+            let .unsupportedMesh(_, element, _, _), let .structure(_, element, _):
             return element
         }
     }
@@ -134,9 +145,10 @@ final class SteelImportedModel {
             let body = Int(m.jointChild[j])
             let sceneBody = layout.sceneBodyOfSteelBody[body]
             let sceneJoint = layout.sceneJointOfSteelJoint[j]
-            return SteelLinkRecord(desc: desc, name: names.intern(description.bodies[sceneBody].name),
-                                   jointName: names.intern(description.joints[sceneJoint].name),
-                                   articulation: Int(m.jointArticulation[j]), parent: Int(m.jointParent[j]))
+            return SteelLinkRecord(
+                desc: desc, name: names.intern(description.bodies[sceneBody].name),
+                jointName: names.intern(description.joints[sceneJoint].name),
+                articulation: Int(m.jointArticulation[j]), parent: Int(m.jointParent[j]))
         }
     }
 }
@@ -157,11 +169,13 @@ extension SteelCollisionPipeline {
             }
         }
         do {
-            let producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, filter: binding.filter)
+            let producer = try RigidContactGPUProducer(
+                scene: scene, device: device, maxPairsPerBody: 32, filter: binding.filter)
             if let identities = binding.identities {
                 try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }
-            self.init(producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape)
+            self.init(
+                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape)
         } catch let error as CollisionSceneError {
             throw SteelCError.invalid("collision shapes: \(error)")
         } catch let error as CollisionConfigurationError {

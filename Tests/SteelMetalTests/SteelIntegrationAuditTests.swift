@@ -29,7 +29,7 @@ final class SteelIntegrationAuditTests: XCTestCase {
             let art = Int(model.jointArticulation[b])
             let center = d(cpu.bodyComWorld[b])
             let w = d(cpu.bodyV[b].ang)
-            let v = d(cpu.bodyV[b].lin) + simd_cross(w, center-d(cpu.articulationOrigin[art]))
+            let v = d(cpu.bodyV[b].lin) + simd_cross(w, center - d(cpu.articulationOrigin[art]))
             let mass = Double(model.bodyMass[b])
             let rotation = cpu.bodyQ[b].rotation
             let localW = d(rotation.inverse.act(cpu.bodyV[b].ang))
@@ -39,12 +39,17 @@ final class SteelIntegrationAuditTests: XCTestCase {
             result.kinetic += kinetic
             result.potential -= mass * simd_dot(d(model.gravity), center)
             result.momentum += mass * v
-            let spinMomentum = d(rotation.act(F3(Float(localAngularMomentum.x),
-                Float(localAngularMomentum.y), Float(localAngularMomentum.z))))
+            let spinMomentum = d(
+                rotation.act(
+                    F3(
+                        Float(localAngularMomentum.x),
+                        Float(localAngularMomentum.y), Float(localAngularMomentum.z))))
             result.angularMomentum += spinMomentum + simd_cross(center, mass * v)
             result.positions.append([center.x, center.y, center.z])
-            result.rotations.append([Double(rotation.imag.x), Double(rotation.imag.y),
-                                     Double(rotation.imag.z), Double(rotation.real)])
+            result.rotations.append([
+                Double(rotation.imag.x), Double(rotation.imag.y),
+                Double(rotation.imag.z), Double(rotation.real),
+            ])
         }
         // Authored rotor inertia belongs to energy; world momentum above is
         // rigid-body momentum only (anchored mechanisms exchange reactions).
@@ -60,7 +65,8 @@ final class SteelIntegrationAuditTests: XCTestCase {
     }
 
     func testEnergyMeasurementMatchesFreeBodyAnalytic() {
-        let art = SteelArticulation(bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
+        let art = SteelArticulation(
+            bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
             joints: [SteelJoint(type: .free, parent: -1, child: 0)])
         let model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
         var state = SteelState(model: model)
@@ -70,7 +76,6 @@ final class SteelIntegrationAuditTests: XCTestCase {
         XCTAssertEqual(sample.momentum.x, 6, accuracy: 1e-7)
         XCTAssertEqual(sample.angularMomentum.z, 0.4, accuracy: 1e-7)
     }
-
 
     /// Preserve all authored chain bodies, inertias, anchors and armatures.
     /// Other building bodies cannot affect this experiment with contacts off.
@@ -85,7 +90,10 @@ final class SteelIntegrationAuditTests: XCTestCase {
             while let b = queue.popLast() {
                 for joint in edges {
                     let next = joint.bodyA == b ? joint.bodyB : (joint.bodyB == b ? joint.bodyA : -1)
-                    if remaining.remove(next) != nil { component.insert(next); queue.append(next) }
+                    if remaining.remove(next) != nil {
+                        component.insert(next)
+                        queue.append(next)
+                    }
                 }
             }
             if component.count > largest.count { largest = component.sorted() }
@@ -96,7 +104,9 @@ final class SteelIntegrationAuditTests: XCTestCase {
         scene.bodies = largest.map { source.bodies[$0] }
         scene.colliders = source.colliders.compactMap { collider in
             guard let b = map[collider.body] else { return nil }
-            var value = collider; value.body = b; return value
+            var value = collider
+            value.body = b
+            return value
         }
         scene.joints = edges.compactMap { joint in
             guard let b = map[joint.bodyB] else { return nil }
@@ -116,7 +126,8 @@ final class SteelIntegrationAuditTests: XCTestCase {
             }
             return value
         }
-        let result = try SteelSceneCompiler.compile(from: scene,
+        let result = try SteelSceneCompiler.compile(
+            from: scene,
             gravity: F3(0, 0, source.settings.gravity), budget: .cpu)
         XCTAssertEqual(result.model.articulationCount, 1)
         XCTAssertTrue(result.model.closureBodyA.isEmpty)
@@ -127,11 +138,13 @@ final class SteelIntegrationAuditTests: XCTestCase {
     func testExtractedWreckingChainRetainsItsStaticAnchor() throws {
         let extracted = try wreckingChain()
         let source = Demos.wreckingball()
-        let fullModel = try SteelSceneCompiler.model(from: source, worlds: 1,
+        let fullModel = try SteelSceneCompiler.model(
+            from: source, worlds: 1,
             gravity: F3(0, 0, source.settings.gravity), budget: .cpu)
-        let art = try XCTUnwrap(fullModel.articulationDofCount.indices.max {
-            fullModel.articulationDofCount[$0] < fullModel.articulationDofCount[$1]
-        })
+        let art = try XCTUnwrap(
+            fullModel.articulationDofCount.indices.max {
+                fullModel.articulationDofCount[$0] < fullModel.articulationDofCount[$1]
+            })
         let reference = SteelWreckingSnapshotTests().isolate(fullModel, articulation: art)
         XCTAssertEqual(extracted.model.dofCount, 39)
         XCTAssertEqual(extracted.model.articulationRootIsFree, [0])
@@ -147,8 +160,10 @@ final class SteelIntegrationAuditTests: XCTestCase {
         full.prepareStep(fullState, dt: 1.0 / 240)
         chain.prepareStep(subset, dt: 1.0 / 240)
         for (local, global) in reference.bodies.enumerated() {
-            XCTAssertLessThan(simd_length(full.bodyComWorld[global]
-                - chain.bodyComWorld[local]), 1e-5)
+            XCTAssertLessThan(
+                simd_length(
+                    full.bodyComWorld[global]
+                        - chain.bodyComWorld[local]), 1e-5)
         }
         for (local, global) in reference.velocities.enumerated() {
             XCTAssertEqual(full.vHat[global], chain.vHat[local], accuracy: 1e-5)
@@ -161,15 +176,16 @@ final class SteelIntegrationAuditTests: XCTestCase {
         }
         try skipUnlessPerformanceReady()
         let wreck = try wreckingChain()
-        let deep = SteelModel(articulations: [SteelSpinEdgeTests.ballChain(links: 12)],
-                             worlds: 1, gravity: .zero)
+        let deep = SteelModel(
+            articulations: [SteelSpinEdgeTests.ballChain(links: 12)],
+            worlds: 1, gravity: .zero)
         var spinning = SteelState(model: deep)
         spinning.qd[0] = 12
-        for j in 1..<12 { spinning.qd[3*j+j%2] = 0.24 }
+        for j in 1..<12 { spinning.qd[3 * j + j % 2] = 0.24 }
         var records: [[String: Any]] = []
         for (name, authored, initial, duration) in [
             ("wreckingball-chain", wreck.model, wreck.initialState, 10),
-            ("deep-spin-12", deep, spinning, 1)
+            ("deep-spin-12", deep, spinning, 1),
         ] {
             var model = authored
             model.groundEnabled = false
@@ -183,7 +199,8 @@ final class SteelIntegrationAuditTests: XCTestCase {
                 options.iterations = 0
                 options.velocityIterations = 0
                 options.angularDamping = 0
-                let cpu = SteelCPUSolver(model: model, options: options,
+                let cpu = SteelCPUSolver(
+                    model: model, options: options,
                     capacity: SteelCapacity(maxRowsPerWorld: 8), contactStorage: .externalOnly)
                 var state = initial
                 state.appliedTau = state.appliedTau.map { _ in 0 }
@@ -195,16 +212,23 @@ final class SteelIntegrationAuditTests: XCTestCase {
                 let start = Date()
                 let dt = Float(1) / Float(rate)
                 for step in 0..<(duration * rate) {
-                    do { try cpu.step(&state, contacts: RigidContactStream(capacity: 0), dt: dt) }
-                    catch { failure = String(describing: error); break }
+                    do { try cpu.step(&state, contacts: RigidContactStream(capacity: 0), dt: dt) } catch {
+                        failure = String(describing: error)
+                        break
+                    }
                     guard state.q.allSatisfy(\.isFinite), state.qd.allSatisfy(\.isFinite) else {
-                        failure = "nonfinite state"; break
+                        failure = "nonfinite state"
+                        break
                     }
                     let value = measure(cpu, state)
-                    guard value.energy.isFinite else { failure = "nonfinite measured energy"; break }
+                    guard value.energy.isFinite else {
+                        failure = "nonfinite measured energy"
+                        break
+                    }
                     completed = step + 1
                     last = value
-                    minimum = min(minimum, value.energy); maximum = max(maximum, value.energy)
+                    minimum = min(minimum, value.energy)
+                    maximum = max(maximum, value.energy)
                     peakSpeed = max(peakSpeed, state.qd.map(abs).max() ?? 0)
                     if value.energy > 1000 * max(first.kinetic + abs(first.potential), 1) {
                         failure = "energy divergence (>1000x initial energy scale); experiment stopped without clipping"
@@ -212,25 +236,36 @@ final class SteelIntegrationAuditTests: XCTestCase {
                     }
                 }
                 let scale = max(first.kinetic + abs(first.potential), 1)
-                records.append(["fixture": name, "rate": rate, "dt": dt,
+                records.append([
+                    "fixture": name, "rate": rate, "dt": dt,
                     "duration": duration, "completedSteps": completed, "failed": failure != nil,
                     "failure": failure ?? "", "seconds": Date().timeIntervalSince(start),
                     "bodyCount": model.bodyCount, "dofCount": model.dofCount,
                     "armature": model.armature, "externalNonconservativeWork": 0,
                     "initialKinetic": first.kinetic, "initialPotential": first.potential,
                     "finalEnergy": last.energy, "minimumEnergy": minimum, "maximumEnergy": maximum,
-                    "relativeEnergyChange": (last.energy-first.energy)/scale,
+                    "relativeEnergyChange": (last.energy - first.energy) / scale,
                     "peakGeneralizedSpeed": peakSpeed,
                     "initialBodyMomentum": [first.momentum.x, first.momentum.y, first.momentum.z],
                     "finalBodyMomentum": [last.momentum.x, last.momentum.y, last.momentum.z],
-                    "initialBodyAngularMomentum": [first.angularMomentum.x, first.angularMomentum.y, first.angularMomentum.z],
-                    "finalBodyAngularMomentum": [last.angularMomentum.x, last.angularMomentum.y, last.angularMomentum.z],
-                    "momentumConserved": false, "momentumNote": "anchored; support reaction and rotor momentum are not measured",
-                    "finalBodyPositions": last.positions, "finalBodyRotations": last.rotations])
-                print("integration audit \(name) 1/\(rate): \(completed) steps, dE/scale=\((last.energy-first.energy)/scale), failure=\(failure ?? "none")")
+                    "initialBodyAngularMomentum": [
+                        first.angularMomentum.x, first.angularMomentum.y, first.angularMomentum.z,
+                    ],
+                    "finalBodyAngularMomentum": [
+                        last.angularMomentum.x, last.angularMomentum.y, last.angularMomentum.z,
+                    ],
+                    "momentumConserved": false,
+                    "momentumNote": "anchored; support reaction and rotor momentum are not measured",
+                    "finalBodyPositions": last.positions, "finalBodyRotations": last.rotations,
+                ])
+                print(
+                    "integration audit \(name) 1/\(rate): \(completed) steps, dE/scale=\((last.energy-first.energy)/scale), failure=\(failure ?? "none")"
+                )
             }
         }
-        try JSONSerialization.data(withJSONObject: ["schema": 1, "records": records],
-            options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: output))
+        try JSONSerialization.data(
+            withJSONObject: ["schema": 1, "records": records],
+            options: [.prettyPrinted, .sortedKeys]
+        ).write(to: URL(fileURLWithPath: output))
     }
 }

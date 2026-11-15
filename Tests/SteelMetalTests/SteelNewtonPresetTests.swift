@@ -12,13 +12,15 @@ final class SteelNewtonPresetTests: XCTestCase {
         let link = SteelBody(mass: 0.4, inertia: F3(1e-3, 2e-3, 2e-3), com: F3(0.1, 0, 0))
         var joints: [SteelJoint] = []
         for k in 0..<4 {
-            joints.append(SteelJoint(
-                type: .revolute, parent: Int32(k) - 1, child: Int32(k),
-                parentAnchor: Transform(position: k == 0 ? F3(0, 0, 1) : F3(0.2, 0, 0),
-                                        rotation: Quat(real: 1, imag: .zero)),
-                axis: F3(0, 1, 0), targetKe: 20, targetKd: 0.5,
-                targetPosition: k % 2 == 0 ? 0.3 : -0.3,
-                limitLower: k == 0 ? -0.2 : -0.35, limitUpper: k == 0 ? 0.6 : 0.35))
+            joints.append(
+                SteelJoint(
+                    type: .revolute, parent: Int32(k) - 1, child: Int32(k),
+                    parentAnchor: Transform(
+                        position: k == 0 ? F3(0, 0, 1) : F3(0.2, 0, 0),
+                        rotation: Quat(real: 1, imag: .zero)),
+                    axis: F3(0, 1, 0), targetKe: 20, targetKd: 0.5,
+                    targetPosition: k % 2 == 0 ? 0.3 : -0.3,
+                    limitLower: k == 0 ? -0.2 : -0.35, limitUpper: k == 0 ? 0.6 : 0.35))
         }
         return SteelArticulation(bodies: Array(repeating: link, count: 4), joints: joints)
     }
@@ -47,8 +49,8 @@ final class SteelNewtonPresetTests: XCTestCase {
         let model = SteelModel(articulations: [Self.drivenLimitedChain()], worlds: 2)
         var initial = SteelState(model: model)
         for w in 0..<2 {
-            initial.q[w * 4] = 0.65            // outside the upper limit
-            initial.q[w * 4 + 1] = -0.4         // outside the lower limit
+            initial.q[w * 4] = 0.65  // outside the upper limit
+            initial.q[w * 4 + 1] = -0.4  // outside the lower limit
             for k in 0..<4 { initial.qd[w * 4 + k] = (k % 2 == 0 ? 1.5 : -2.0) * Float(w + 1) }
         }
         let options = SteelOptions.newtonSteel
@@ -128,15 +130,17 @@ final class SteelNewtonPresetTests: XCTestCase {
             let label = metal ? "Metal" : "CPU"
             for i in 0...40 {
                 for c in 0..<coords {
-                    XCTAssertEqual(b[40 + i].q[coords + c].bitPattern, a[i].q[coords + c].bitPattern,
-                                   "\(label) reset world row \(40 + i) coordinate \(c)")
+                    XCTAssertEqual(
+                        b[40 + i].q[coords + c].bitPattern, a[i].q[coords + c].bitPattern,
+                        "\(label) reset world row \(40 + i) coordinate \(c)")
                 }
             }
             for k in 0...80 {
                 for w in [0, 2] {
                     for c in 0..<coords {
-                        XCTAssertEqual(b[k].q[w * coords + c].bitPattern, a[k].q[w * coords + c].bitPattern,
-                                       "\(label) untouched world \(w) row \(k)")
+                        XCTAssertEqual(
+                            b[k].q[w * coords + c].bitPattern, a[k].q[w * coords + c].bitPattern,
+                            "\(label) untouched world \(w) row \(k)")
                     }
                 }
             }

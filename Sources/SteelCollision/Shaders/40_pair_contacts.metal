@@ -19,17 +19,17 @@ using namespace metal;
 // ============================================================================
 
 struct NPPair {
-    uint ia, ib;               // colliders
-    uint ba, bb;               // owner bodies
-    float3 bodyPA, bodyPB;     // owner origins
-    float4 qBodyA, qBodyB;     // owner rotations
-    float3 centerA, centerB;   // collider centres (world)
-    float4 qA, qB;             // collider rotations (world)
-    float3 vA, vB;             // velocities at the collider centres
-    float3 relVel;             // vB - vA
-    uint stA, stB;             // collider kinds
-    float4 shapeA, shapeB;     // xyz authored size, w bounding radius
-    NPBox A, B;                // oriented boxes of both colliders
+    uint ia, ib;             // colliders
+    uint ba, bb;             // owner bodies
+    float3 bodyPA, bodyPB;   // owner origins
+    float4 qBodyA, qBodyB;   // owner rotations
+    float3 centerA, centerB; // collider centres (world)
+    float4 qA, qB;           // collider rotations (world)
+    float3 vA, vB;           // velocities at the collider centres
+    float3 relVel;           // vB - vA
+    uint stA, stB;           // collider kinds
+    float4 shapeA, shapeB;   // xyz authored size, w bounding radius
+    NPBox A, B;              // oriented boxes of both colliders
 };
 
 struct NPPairContacts {
@@ -41,20 +41,18 @@ struct NPPairContacts {
 // ----------------------------------------------------------------------------
 // Hull pairs
 // ----------------------------------------------------------------------------
-inline void npHullPairContacts(
-    thread const NPPair& p,
-    constant CollisionParams& P,
-    device atomic_uint* counters,
-    device const uint2* colliderHullRange,
-    device const float4* convexHullVertices,
-    device const uint* colliderConvexAssetID,
-    device const ConvexHullGPU* convexHulls,
-    device const ConvexFaceGPU* convexFaces,
-    device const uint* convexFaceVertexIndices,
-    device const ConvexEdgeGPU* convexEdges,
-    device atomic_uint* convexQueryPoison,
-    thread NPPairContacts& out)
-{
+inline void npHullPairContacts(thread const NPPair& p,
+                               constant CollisionParams& P,
+                               device atomic_uint* counters,
+                               device const uint2* colliderHullRange,
+                               device const float4* convexHullVertices,
+                               device const uint* colliderConvexAssetID,
+                               device const ConvexHullGPU* convexHulls,
+                               device const ConvexFaceGPU* convexFaces,
+                               device const uint* convexFaceVertexIndices,
+                               device const ConvexEdgeGPU* convexEdges,
+                               device atomic_uint* convexQueryPoison,
+                               thread NPPairContacts& out) {
     out.count = 0;
     NPCShape convexA;
     convexA.collider = p.ia;
@@ -73,8 +71,10 @@ inline void npHullPairContacts(
     // enclosed convex hulls. Use the maximum directional speculative reach
     // so this rejects only pairs the exact query must reject too.
     if ((p.stA == SHAPE_BOX || p.stA == SHAPE_HULL) && (p.stB == SHAPE_BOX || p.stB == SHAPE_HULL)) {
-        float3 axesA[3] = {q_rotate(p.qA, float3(1,0,0)), q_rotate(p.qA, float3(0,1,0)), q_rotate(p.qA, float3(0,0,1))};
-        float3 axesB[3] = {q_rotate(p.qB, float3(1,0,0)), q_rotate(p.qB, float3(0,1,0)), q_rotate(p.qB, float3(0,0,1))};
+        float3 axesA[3] = {q_rotate(p.qA, float3(1, 0, 0)), q_rotate(p.qA, float3(0, 1, 0)),
+                           q_rotate(p.qA, float3(0, 0, 1))};
+        float3 axesB[3] = {q_rotate(p.qB, float3(1, 0, 0)), q_rotate(p.qB, float3(0, 1, 0)),
+                           q_rotate(p.qB, float3(0, 0, 1))};
         float3 halfA = p.shapeA.xyz * 0.5f, halfB = p.shapeB.xyz * 0.5f;
         float3 boundsCenterA = p.centerA, boundsCenterB = p.centerB;
         // Hull support origins are interior vertex means, not necessarily
@@ -91,13 +91,15 @@ inline void npHullPairContacts(
             halfB = (hi - lo) * 0.5f;
             boundsCenterB += q_rotate(p.qB, (lo + hi) * 0.5f);
         }
-        float padding = P.collisionMargin + min(length(p.vA - p.vB) * P.dt,
-            npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin));
+        float padding = P.collisionMargin
+                        + min(length(p.vA - p.vB) * P.dt, npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin));
         float3 delta = boundsCenterB - boundsCenterA;
         for (uint axis = 0; axis < 6; axis++) {
             float3 n = axis < 3 ? axesA[axis] : axesB[axis - 3];
-            float ra = halfA.x*fabs(dot(n,axesA[0])) + halfA.y*fabs(dot(n,axesA[1])) + halfA.z*fabs(dot(n,axesA[2]));
-            float rb = halfB.x*fabs(dot(n,axesB[0])) + halfB.y*fabs(dot(n,axesB[1])) + halfB.z*fabs(dot(n,axesB[2]));
+            float ra =
+                halfA.x * fabs(dot(n, axesA[0])) + halfA.y * fabs(dot(n, axesA[1])) + halfA.z * fabs(dot(n, axesA[2]));
+            float rb =
+                halfB.x * fabs(dot(n, axesB[0])) + halfB.y * fabs(dot(n, axesB[1])) + halfB.z * fabs(dot(n, axesB[2]));
             // Rounding allowance of the bound, relative to the coordinates.
             float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + ra + rb);
             if (fabs(dot(delta, n)) > ra + rb + padding + error) {
@@ -121,8 +123,7 @@ inline void npHullPairContacts(
     uint cqSATQueries = 0u, cqSATEdgeAxes = 0u, cqSATEdgePruned = 0u;
     float enlargedSupportGap = -FLT_MAX;
     if (!result.valid || !result.overlap) {
-        float maxDetect = P.collisionMargin
-            + npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin);
+        float maxDetect = P.collisionMargin + npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin);
         result = npcGJK(convexA, convexB, maxDetect, colliderHullRange, convexHullVertices);
         cqGJK = (result.valid && !result.overlap) ? 1u : 0u;
         // GJK is only the separated-distance fallback. It does not
@@ -157,57 +158,64 @@ inline void npHullPairContacts(
                 // walk at the same numerical boundary. The speculative band
                 // caps this one-shot retry; witnesses are corrected to the
                 // undilated surfaces and certified before the distance gate.
-                float adaptiveEnlarge = min(2.0f * maxDetect + 1.0e-4f,
-                    max(1.0e-3f, 2.0f * failedGJK.signedDistance + 1.0e-4f));
-                NPCResult retry = npcMPRWithEnlarge(convexA, convexB,
-                    colliderHullRange, convexHullVertices, adaptiveEnlarge);
-                if (finite_bits(failedGJK.signedDistance)
-                    && failedGJK.signedDistance >= 0.0f
-                    && adaptiveEnlarge > failedGJK.signedDistance + 5.0e-5f
-                    && npcCorrectedMPRIsConsistent(retry)) {
-                    enlargedSupportGap = npcEnlargedSupportGap(
-                        convexA, convexB, colliderHullRange, convexHullVertices, retry);
+                float adaptiveEnlarge =
+                    min(2.0f * maxDetect + 1.0e-4f, max(1.0e-3f, 2.0f * failedGJK.signedDistance + 1.0e-4f));
+                NPCResult retry =
+                    npcMPRWithEnlarge(convexA, convexB, colliderHullRange, convexHullVertices, adaptiveEnlarge);
+                if (finite_bits(failedGJK.signedDistance) && failedGJK.signedDistance >= 0.0f
+                    && adaptiveEnlarge > failedGJK.signedDistance + 5.0e-5f && npcCorrectedMPRIsConsistent(retry)) {
+                    enlargedSupportGap =
+                        npcEnlargedSupportGap(convexA, convexB, colliderHullRange, convexHullVertices, retry);
                     result = retry;
                     recovered = true;
                     cqEnlarged = 1u;
                 }
             }
             if (!recovered) {
-                NPCResult face = npcBoxFaceWitness(convexA, convexB,
-                    colliderHullRange, convexHullVertices);
+                NPCResult face = npcBoxFaceWitness(convexA, convexB, colliderHullRange, convexHullVertices);
                 if (!face.valid) {
-                    face = npcBoxFaceWitness(convexB, convexA,
-                        colliderHullRange, convexHullVertices);
+                    face = npcBoxFaceWitness(convexB, convexA, colliderHullRange, convexHullVertices);
                     if (face.valid) {
                         NPCResult mapped = face;
-                        mapped.pointA = face.pointB; mapped.pointB = face.pointA;
+                        mapped.pointA = face.pointB;
+                        mapped.pointB = face.pointA;
                         mapped.normalAB = -face.normalAB;
-                        mapped.featureA = face.featureB; mapped.featureB = face.featureA;
+                        mapped.featureA = face.featureB;
+                        mapped.featureB = face.featureA;
                         face = mapped;
                     }
                 }
-                if (face.valid) { result = face; recovered = true; cqFace = 1u; }
+                if (face.valid) {
+                    result = face;
+                    recovered = true;
+                    cqFace = 1u;
+                }
             }
             if (!recovered) {
                 cqSATQueries = 1u;
-                NPCResult sat = npcPolySATWitness(convexA, convexB, maxDetect,
-                    colliderHullRange, convexHullVertices, colliderConvexAssetID,
-                    convexHulls, convexFaces, convexFaceVertexIndices, convexEdges,
-                    cqSATEdgeAxes, cqSATEdgePruned);
-                if (sat.valid) { result = sat; recovered = true; cqSAT = 1u; }
+                NPCResult sat = npcPolySATWitness(convexA, convexB, maxDetect, colliderHullRange, convexHullVertices,
+                                                  colliderConvexAssetID, convexHulls, convexFaces,
+                                                  convexFaceVertexIndices, convexEdges, cqSATEdgeAxes, cqSATEdgePruned);
+                if (sat.valid) {
+                    result = sat;
+                    recovered = true;
+                    cqSAT = 1u;
+                }
             }
             if (!recovered) {
                 // Spheres and capsules never reach the polyhedral SAT; certify
                 // their contact against the hull's faces and edges instead.
-                NPCResult smooth = npcSmoothPolyWitness(convexA, convexB,
-                    colliderHullRange, convexHullVertices, colliderConvexAssetID,
-                    convexHulls, convexFaces, convexFaceVertexIndices);
-                if (smooth.valid) { result = smooth; recovered = true; }
+                NPCResult smooth =
+                    npcSmoothPolyWitness(convexA, convexB, colliderHullRange, convexHullVertices, colliderConvexAssetID,
+                                         convexHulls, convexFaces, convexFaceVertexIndices);
+                if (smooth.valid) {
+                    result = smooth;
+                    recovered = true;
+                }
             }
             if (!recovered) {
-                npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped,
-                    cqEnlarged, cqFace, cqSAT, cqSATQueries, cqSATEdgeAxes,
-                    cqSATEdgePruned);
+                npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped, cqEnlarged, cqFace, cqSAT, cqSATQueries,
+                                         cqSATEdgeAxes, cqSATEdgePruned);
                 npcCaptureFailure(convexQueryPoison, convexA, convexB);
                 latchConvexQueryFailure(counters, convexQueryPoison);
                 return;
@@ -215,16 +223,16 @@ inline void npHullPairContacts(
         }
     }
 
-    npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped, cqEnlarged,
-        cqFace, cqSAT, cqSATQueries, cqSATEdgeAxes, cqSATEdgePruned);
+    npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped, cqEnlarged, cqFace, cqSAT, cqSATQueries, cqSATEdgeAxes,
+                             cqSATEdgePruned);
 
-    float3 normalAtoB = npcSafeNormalize(result.normalAB,
-        npcSafeNormalize(p.centerB - p.centerA, float3(0, 0, 1)));
-    float3 normal = -normalAtoB;            // B -> A
+    float3 normalAtoB = npcSafeNormalize(result.normalAB, npcSafeNormalize(p.centerB - p.centerA, float3(0, 0, 1)));
+    float3 normal = -normalAtoB; // B -> A
     normal = npcSafeNormalize(normal, npcSafeNormalize(p.centerA - p.centerB, float3(0, 0, 1)));
     float detect = npDetectMargin(normal, p.vA - p.vB, P, p.shapeA.w, p.shapeB.w);
     float rejectionDistance = max(result.signedDistance, enlargedSupportGap);
-    if (rejectionDistance > detect) return;
+    if (rejectionDistance > detect)
+        return;
 
     NPCManifoldContact convexContacts[MAX_CONTACTS];
     int contactCount = 0;
@@ -233,15 +241,11 @@ inline void npHullPairContacts(
     bool polyB = p.stB == SHAPE_BOX || p.stB == SHAPE_HULL;
     if (polyA && polyB) {
         contactCount = npcBuildPolyhedralManifold(
-            convexA, convexB, normalAtoB, detect,
-            colliderHullRange, convexHullVertices,
-            colliderConvexAssetID, convexHulls, convexFaces,
-            convexFaceVertexIndices, convexEdges, convexContacts,
-            convexEdgePairTests);
+            convexA, convexB, normalAtoB, detect, colliderHullRange, convexHullVertices, colliderConvexAssetID,
+            convexHulls, convexFaces, convexFaceVertexIndices, convexEdges, convexContacts, convexEdgePairTests);
     }
     if (convexEdgePairTests > 0u) {
-        atomic_fetch_add_explicit(&counters[CTR_CONVEX_EDGE_PAIRS], convexEdgePairTests,
-                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_EDGE_PAIRS], convexEdgePairTests, memory_order_relaxed);
     }
     if (contactCount == 0) {
         if (enlargedSupportGap > result.signedDistance) {
@@ -249,20 +253,18 @@ inline void npHullPairContacts(
             // clipping yields no contacts, require a geometric witness
             // instead of emitting points on an invented tangent plane.
             uint satEdgeAxes = 0u, satEdgePruned = 0u;
-            NPCResult sat = npcPolySATWitness(
-                convexA, convexB, detect, colliderHullRange,
-                convexHullVertices, colliderConvexAssetID, convexHulls,
-                convexFaces, convexFaceVertexIndices, convexEdges,
-                satEdgeAxes, satEdgePruned);
+            NPCResult sat = npcPolySATWitness(convexA, convexB, detect, colliderHullRange, convexHullVertices,
+                                              colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices,
+                                              convexEdges, satEdgeAxes, satEdgePruned);
             // The polyhedral SAT cannot certify a sphere or capsule pair.
-            if (!polyA || !polyB) sat = npcSmoothPolyWitness(
-                convexA, convexB, colliderHullRange, convexHullVertices,
-                colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices);
+            if (!polyA || !polyB)
+                sat = npcSmoothPolyWitness(convexA, convexB, colliderHullRange, convexHullVertices,
+                                           colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices);
             atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], 1u, memory_order_relaxed);
-            if (satEdgeAxes > 0u) atomic_fetch_add_explicit(
-                &counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
-            if (satEdgePruned > 0u) atomic_fetch_add_explicit(
-                &counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
+            if (satEdgeAxes > 0u)
+                atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
+            if (satEdgePruned > 0u)
+                atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
             if (!sat.valid) {
                 npcCaptureFailure(convexQueryPoison, convexA, convexB);
                 latchConvexQueryFailure(counters, convexQueryPoison);
@@ -270,7 +272,8 @@ inline void npHullPairContacts(
             }
             float3 satNormal = -npcSafeNormalize(sat.normalAB, normalAtoB);
             float satDetect = npDetectMargin(satNormal, p.vA - p.vB, P, p.shapeA.w, p.shapeB.w);
-            if (sat.signedDistance > satDetect) return;
+            if (sat.signedDistance > satDetect)
+                return;
             result = sat;
             normal = satNormal;
         }
@@ -293,11 +296,7 @@ inline void npHullPairContacts(
 // ----------------------------------------------------------------------------
 // Capsule with sphere, capsule or box (no torus): closest points
 // ----------------------------------------------------------------------------
-inline void npCapsulePairContacts(
-    thread const NPPair& p,
-    constant CollisionParams& P,
-    thread NPPairContacts& out)
-{
+inline void npCapsulePairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     bool cIsA = p.stA == SHAPE_CAPSULE;
     float4 shapeC = cIsA ? p.shapeA : p.shapeB;
@@ -316,7 +315,7 @@ inline void npCapsulePairContacts(
 
     NPContact hits2[3];
     int nh = 0;
-    float3 nCO = float3(0, 0, 1);    // capsule -> other
+    float3 nCO = float3(0, 0, 1); // capsule -> other
 
     if (otherType == SHAPE_SPHERE) {
         float rs = shapeO.x * 0.5f;
@@ -327,8 +326,8 @@ inline void npCapsulePairContacts(
         float detectM = npDetectMargin(nTmp, relCO, P, shapeC.w, shapeO.w);
         if (dist <= rc + rs + detectM) {
             nCO = nTmp;
-            hits2[0].xA = q + nCO * rc;        // on capsule
-            hits2[0].xB = pO - nCO * rs;       // on sphere
+            hits2[0].xA = q + nCO * rc;  // on capsule
+            hits2[0].xB = pO - nCO * rs; // on sphere
             hits2[0].feature = 0;
             nh = 1;
         }
@@ -373,17 +372,20 @@ inline void npCapsulePairContacts(
                 float3 lb = q_rotate(qOc, q - pO);
                 float3 pen = halfO - fabs(lb);
                 int axisI = 0;
-                if (pen.y < pen[axisI]) axisI = 1;
-                if (pen.z < pen[axisI]) axisI = 2;
+                if (pen.y < pen[axisI])
+                    axisI = 1;
+                if (pen.z < pen[axisI])
+                    axisI = 2;
                 float3 nl = float3(0);
                 nl[axisI] = lb[axisI] >= 0.0f ? 1.0f : -1.0f;
-                n = -q_rotate(qO, nl);            // capsule -> box
+                n = -q_rotate(qO, nl); // capsule -> box
                 bw = q - n * pen[axisI];
                 separation = -pen[axisI] - rc;
             } else {
                 n = d / dist;
                 float detectM = npDetectMargin(n, relCO, P, shapeC.w, shapeO.w);
-                if (dist - rc > detectM) continue;
+                if (dist - rc > detectM)
+                    continue;
                 separation = dist - rc;
             }
             bool dup = false;
@@ -391,10 +393,13 @@ inline void npCapsulePairContacts(
                 // Scale-aware: a flat 5 cm dedup radius is longer than a
                 // short capsule, so every seed collapsed onto one point and
                 // a small capsule rested on a single-point axle.
-                if (distance(hits2[h].xA, q + n * rc)
-                    < 0.4f * rc + min(0.05f, 0.25f * half_)) { dup = true; break; }
+                if (distance(hits2[h].xA, q + n * rc) < 0.4f * rc + min(0.05f, 0.25f * half_)) {
+                    dup = true;
+                    break;
+                }
             }
-            if (dup) continue;
+            if (dup)
+                continue;
             hits2[nh].xA = q + n * rc;
             hits2[nh].xB = bw;
             hits2[nh].feature = uint(seedI);
@@ -412,7 +417,8 @@ inline void npCapsulePairContacts(
             // witnesses with that common separating direction.
             int kept = 0;
             for (int i = 0; i < nh; i++) {
-                if (dot(normals[i], nCO) <= 0.5f) continue;
+                if (dot(normals[i], nCO) <= 0.5f)
+                    continue;
                 hits2[kept] = hits2[i];
                 hits2[kept].xA += (nCO - normals[i]) * rc;
                 kept++;
@@ -438,11 +444,7 @@ inline void npCapsulePairContacts(
 // Contacts kept per torus pair; each masks +-3 neighbouring samples (45 deg).
 #define TORUS_MAX_HITS 4
 
-inline void npTorusPairContacts(
-    thread const NPPair& p,
-    constant CollisionParams& P,
-    thread NPPairContacts& out)
-{
+inline void npTorusPairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     TorusHit hits[TORUS_MAX_HITS];
     int nHits = 0;
@@ -469,7 +471,7 @@ inline void npTorusPairContacts(
             float3 n = dist > 1e-6f ? d / dist : float3(0, 0, 1); // torus -> sphere
             hits[0].xT = spine + n * T.r;
             hits[0].xO = pO - n * rs;
-            hits[0].n = -n;          // other -> torus
+            hits[0].n = -n; // other -> torus
             hits[0].separation = dist - T.r - rs;
             hits[0].feature = 0;
             nHits = 1;
@@ -516,16 +518,23 @@ inline void npTorusPairContacts(
 
         // Greedy: deepest first, then deepest with >= 45 deg separation.
         bool used[TORUS_SPINE_SAMPLES];
-        for (int i = 0; i < TORUS_SPINE_SAMPLES; i++) used[i] = false;
+        for (int i = 0; i < TORUS_SPINE_SAMPLES; i++)
+            used[i] = false;
         for (int pick = 0; pick < TORUS_MAX_HITS; pick++) {
             int best = -1;
             float bd = FLT_MAX;
             for (int i = 0; i < TORUS_SPINE_SAMPLES; i++) {
-                if (used[i]) continue;
-                if (dists[i] < bd) { bd = dists[i]; best = i; }
+                if (used[i])
+                    continue;
+                if (dists[i] < bd) {
+                    bd = dists[i];
+                    best = i;
+                }
             }
-            if (best < 0) break;
-            if (bd - T.r - otherR > detectM) break;
+            if (best < 0)
+                break;
+            if (bd - T.r - otherR > detectM)
+                break;
             // Mask neighbours within 45 degrees.
             for (int k = -3; k <= 3; k++) {
                 used[(best + k + TORUS_SPINE_SAMPLES) % TORUS_SPINE_SAMPLES] = true;
@@ -555,8 +564,10 @@ inline void npTorusPairContacts(
                     float3 lb = q_rotate(qOc, q - pO);
                     float3 pen = halfO - fabs(lb);
                     int axisI = 0;
-                    if (pen.y < pen[axisI]) axisI = 1;
-                    if (pen.z < pen[axisI]) axisI = 2;
+                    if (pen.y < pen[axisI])
+                        axisI = 1;
+                    if (pen.z < pen[axisI])
+                        axisI = 2;
                     float3 nl = float3(0);
                     nl[axisI] = lb[axisI] >= 0.0f ? 1.0f : -1.0f;
                     n = q_rotate(qO, nl);
@@ -567,8 +578,9 @@ inline void npTorusPairContacts(
                     n = normalize(cross(T.axis, T2.axis) + float3(1e-4f, 0, 0));
                 }
             } else {
-                if (dist - T.r - otherR > detectM) continue;
-                n = d / dist;                   // other -> torus
+                if (dist - T.r - otherR > detectM)
+                    continue;
+                n = d / dist; // other -> torus
             }
             hits[nHits].xT = q - n * T.r;
             hits[nHits].xO = xO_ + (isBox ? float3(0) : n * otherR);
@@ -579,7 +591,8 @@ inline void npTorusPairContacts(
         }
     }
 
-    if (nHits == 0) return;
+    if (nHits == 0)
+        return;
 
     // The deepest contact's normal defines the manifold normal.
     int deep = 0;
@@ -590,7 +603,7 @@ inline void npTorusPairContacts(
             deep = h;
         }
     }
-    float3 nTorus = hits[deep].n;                  // other -> torus
+    float3 nTorus = hits[deep].n; // other -> torus
     // A box threaded through a torus can yield opposing face samples. One
     // manifold carries one separating normal, so compact to the deepest
     // coherent patch instead of applying unrelated witnesses through it.
@@ -614,11 +627,7 @@ inline void npTorusPairContacts(
 // ----------------------------------------------------------------------------
 // Sphere with sphere or box
 // ----------------------------------------------------------------------------
-inline void npSpherePairContacts(
-    thread const NPPair& p,
-    constant CollisionParams& P,
-    thread NPPairContacts& out)
-{
+inline void npSpherePairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     bool sphA = p.stA == SHAPE_SPHERE;
     bool sphB = p.stB == SHAPE_SPHERE;
@@ -629,7 +638,8 @@ inline void npSpherePairContacts(
         float dist = length(d);
         float3 nTmp = dist > 1e-9f ? d / dist : float3(0, 0, 1);
         float detectM = npDetectMargin(nTmp, p.vA - p.vB, P, rA, rB);
-        if (dist > rA + rB + detectM) return;
+        if (dist > rA + rB + detectM)
+            return;
         out.normalBA = nTmp;
         out.contacts[0].xA = p.A.center - nTmp * rA;
         out.contacts[0].xB = p.B.center + nTmp * rB;
@@ -654,8 +664,10 @@ inline void npSpherePairContacts(
     if (all(clamped == local)) {
         float3 pen = half3_ - fabs(local);
         int axis = 0;
-        if (pen.y < pen[axis]) axis = 1;
-        if (pen.z < pen[axis]) axis = 2;
+        if (pen.y < pen[axis])
+            axis = 1;
+        if (pen.z < pen[axis])
+            axis = 2;
         float3 n = float3(0);
         n[axis] = local[axis] >= 0.0f ? 1.0f : -1.0f;
         nLocal = n;
@@ -665,17 +677,17 @@ inline void npSpherePairContacts(
         float3 d = local - clamped;
         float dist = length(d);
         float3 nLocalTmp = d / max(dist, 1e-9f);
-        float3 nWTmp = q_rotate(qBox, nLocalTmp);      // box -> sphere
+        float3 nWTmp = q_rotate(qBox, nLocalTmp); // box -> sphere
         float3 vSphere = sIsA ? p.vA : p.vB;
         float3 vBox = sIsA ? p.vB : p.vA;
-        float detectM = npDetectMargin(nWTmp, vSphere - vBox, P,
-                                       r, sIsA ? p.shapeB.w : p.shapeA.w);
-        if (dist > r + detectM) return;
+        float detectM = npDetectMargin(nWTmp, vSphere - vBox, P, r, sIsA ? p.shapeB.w : p.shapeA.w);
+        if (dist > r + detectM)
+            return;
         nLocal = nLocalTmp;
         qLocal = clamped;
     }
 
-    float3 nW = q_rotate(qBox, nLocal);      // box -> sphere
+    float3 nW = q_rotate(qBox, nLocal); // box -> sphere
     float3 qW = q_rotate(qBox, qLocal) + box.center;
     float3 xSphere = sphereC - nW * r;
 
@@ -689,38 +701,41 @@ inline void npSpherePairContacts(
 // ----------------------------------------------------------------------------
 // Box with box: SAT, reference-face clipping or edge-edge closest points
 // ----------------------------------------------------------------------------
-inline void npBoxPairContacts(
-    thread const NPPair& p,
-    constant CollisionParams& P,
-    device const float4* velAng,
-    thread NPPairContacts& out)
-{
+inline void npBoxPairContacts(thread const NPPair& p,
+                              constant CollisionParams& P,
+                              device const float4* velAng,
+                              thread NPPairContacts& out) {
     out.count = 0;
     thread const NPBox& A = p.A;
     thread const NPBox& B = p.B;
     float3 delta = B.center - A.center;
     float speculativeCap = npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin);
 
-    NPAxisBest bestFace; bestFace.valid = false; bestFace.separation = -FLT_MAX;
-    NPAxisBest bestEdge; bestEdge.valid = false; bestEdge.separation = -FLT_MAX;
+    NPAxisBest bestFace;
+    bestFace.valid = false;
+    bestFace.separation = -FLT_MAX;
+    NPAxisBest bestEdge;
+    bestEdge.valid = false;
+    bestEdge.separation = -FLT_MAX;
 
     bool separated = false;
     for (int i = 0; i < 3 && !separated; i++) {
-        if (!npTestAxis(A, B, delta, npAxis(A, i), 0, i, -1,
-                        p.relVel, speculativeCap, P, bestFace)) separated = true;
+        if (!npTestAxis(A, B, delta, npAxis(A, i), 0, i, -1, p.relVel, speculativeCap, P, bestFace))
+            separated = true;
     }
     for (int i = 0; i < 3 && !separated; i++) {
-        if (!npTestAxis(A, B, delta, npAxis(B, i), 1, -1, i,
-                        p.relVel, speculativeCap, P, bestFace)) separated = true;
+        if (!npTestAxis(A, B, delta, npAxis(B, i), 1, -1, i, p.relVel, speculativeCap, P, bestFace))
+            separated = true;
     }
     for (int i = 0; i < 3 && !separated; i++) {
         for (int j = 0; j < 3 && !separated; j++) {
             float3 axis = cross(npAxis(A, i), npAxis(B, j));
-            if (!npTestAxis(A, B, delta, axis, 2, i, j,
-                            p.relVel, speculativeCap, P, bestEdge)) separated = true;
+            if (!npTestAxis(A, B, delta, axis, 2, i, j, p.relVel, speculativeCap, P, bestEdge))
+                separated = true;
         }
     }
-    if (separated || !bestFace.valid) return;
+    if (separated || !bestFace.valid)
+        return;
 
     // Prefer a face axis unless an edge axis separates clearly further
     // (relative 0.95 and absolute 0.01 m hysteresis). Fast pairs (relative
@@ -728,9 +743,9 @@ inline void npBoxPairContacts(
     // overlaps favour the face (avbd-metal main, aa9dc4f).
     NPAxisBest best = bestFace;
     if (bestEdge.valid) {
-        if (length(p.relVel) > 1.0f
-            ? 0.95f * bestEdge.separation > bestFace.separation + 0.01f
-            : bestEdge.separation > 0.95f * bestFace.separation + 0.01f) best = bestEdge;
+        if (length(p.relVel) > 1.0f ? 0.95f * bestEdge.separation > bestFace.separation + 0.01f
+                                    : bestEdge.separation > 0.95f * bestFace.separation + 0.01f)
+            best = bestEdge;
     }
 
     NPContact contacts[MAX_CONTACTS];
@@ -762,20 +777,25 @@ inline void npBoxPairContacts(
         float signR = dot(refOutward, npAxis(refBox, refAxis)) >= 0.0f ? 1.0f : -1.0f;
         float3 refNormal = npAxis(refBox, refAxis) * signR;
         float3 refCenter = refBox.center + refNormal * npHalf(refBox, refAxis);
-        float3 refU, refV; float refEU, refEV;
+        float3 refU, refV;
+        float refEU, refEV;
         npFaceAxes(refBox, refAxis, refU, refV, refEU, refEV);
 
         int incAxis = 0;
         float bestD = -FLT_MAX;
         for (int i = 0; i < 3; i++) {
             float d = fabs(dot(npAxis(incBox, i), refNormal));
-            if (d > bestD) { bestD = d; incAxis = i; }
+            if (d > bestD) {
+                bestD = d;
+                incAxis = i;
+            }
         }
 
         float signI = dot(npAxis(incBox, incAxis), refNormal) > 0.0f ? -1.0f : 1.0f;
         float3 incNormal = npAxis(incBox, incAxis) * signI;
         float3 incCenter = incBox.center + incNormal * npHalf(incBox, incAxis);
-        float3 incU, incV; float incEU, incEV;
+        float3 incU, incV;
+        float incEU, incEV;
         npFaceAxes(incBox, incAxis, incU, incV, incEU, incEV);
 
         float3 poly0[NP_MAX_POLY];
@@ -807,14 +827,14 @@ inline void npBoxPairContacts(
                 // Retain each nearby or closing corner, not just the deepest
                 // point: rotation can close a face while its centre recedes.
                 // The consumer activates each witness itself.
-                float3 pointRelVel = p.relVel
-                    + cross(velAng[p.bb].xyz, xB - p.centerB)
-                    - cross(velAng[p.ba].xyz, xA - p.centerA);
+                float3 pointRelVel =
+                    p.relVel + cross(velAng[p.bb].xyz, xB - p.centerB) - cross(velAng[p.ba].xyz, xA - p.centerA);
                 float approach = max(0.0f, -dot(pointRelVel, best.normalAB));
                 float band = P.queryMargin + min(approach * P.dt, speculativeCap);
                 witnessSlop = max(witnessSlop, PLANE_EPS + band);
             }
-            if (d > witnessSlop) continue;
+            if (d > witnessSlop)
+                continue;
             npAddContact(contacts, count, midpoints, xA, xB, prefix | uint(i & 0xFF));
         }
 
@@ -827,5 +847,6 @@ inline void npBoxPairContacts(
 
     out.normalBA = -best.normalAB;
     out.count = count;
-    for (int i = 0; i < count; i++) out.contacts[i] = contacts[i];
+    for (int i = 0; i < count; i++)
+        out.contacts[i] = contacts[i];
 }

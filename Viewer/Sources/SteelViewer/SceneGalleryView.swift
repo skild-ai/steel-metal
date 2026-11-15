@@ -105,12 +105,17 @@ private struct GalleryGrid: View {
                 .padding(.bottom, 8)
             Rectangle().fill(GalleryStyle.rule).frame(height: 1)
                 .padding(.bottom, 14)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: GalleryStyle.cardMinimumWidth), spacing: GalleryStyle.gap)],
-                      spacing: GalleryStyle.gap) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: GalleryStyle.cardMinimumWidth), spacing: GalleryStyle.gap)],
+                spacing: GalleryStyle.gap
+            ) {
                 ForEach(category.entries) { entry in
-                    Button { gallery.pick(entry) } label: {
-                        GalleryCard(entry: entry, thumbnail: thumbnails.images[entry.name],
-                                    isCurrent: entry.name == gallery.scene?.entry.name)
+                    Button {
+                        gallery.pick(entry)
+                    } label: {
+                        GalleryCard(
+                            entry: entry, thumbnail: thumbnails.images[entry.name],
+                            isCurrent: entry.name == gallery.scene?.entry.name)
                     }
                     .buttonStyle(GalleryCardStyle())
                     .onAppear { thumbnails.prioritize(entry.name) }

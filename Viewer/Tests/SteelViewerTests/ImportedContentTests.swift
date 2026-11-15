@@ -21,7 +21,9 @@ final class ImportedContentTests: XCTestCase {
         XCTAssertNotNil(content.contacts)
         XCTAssertTrue(content.visuals.showsGround)
         // Two links have visuals (box, cylinder); the forearm is drawn by its capsule collider.
-        let capsules = content.visuals.shapes.filter { if case .capsule = $0.geometry { return true } else { return false } }
+        let capsules = content.visuals.shapes.filter {
+            if case .capsule = $0.geometry { return true } else { return false }
+        }
         XCTAssertEqual(capsules.count, 1)
         XCTAssertTrue(content.notes.contains { $0.contains("ignored") && $0.contains("transmission") })
         let session = try SimulationSession(content: content, backend: .metal)
@@ -47,13 +49,15 @@ final class ImportedContentTests: XCTestCase {
         asset.scene.joints.append(.free("box", child: box, pose: .translation(0.45, -0.3, 0.07)))
         asset.scene.shapes.append(.init(name: "box", body: box, geometry: .box(halfExtents: SIMD3(repeating: 0.07))))
         let content = try SimulationContent.asset(asset, name: "arm-push-box") { compiled in
-            try KeyframeController(dofs: ["yaw", "shoulder", "elbow"].compactMap { compiled.dof(ofJoint: $0) }, keyframes: [
-                JointKeyframe(time: 0.0, positions: [0.0, 0.0, 0.0]),
-                JointKeyframe(time: 1.0, positions: [0.3, 0.6, 1.2]),
-                JointKeyframe(time: 2.0, positions: [0.3, 1.0, 1.5]),
-                JointKeyframe(time: 4.0, positions: [-1.0, 1.0, 1.5]),
-                JointKeyframe(time: 5.0, positions: [-1.0, 0.3, 0.6]),
-            ])
+            try KeyframeController(
+                dofs: ["yaw", "shoulder", "elbow"].compactMap { compiled.dof(ofJoint: $0) },
+                keyframes: [
+                    JointKeyframe(time: 0.0, positions: [0.0, 0.0, 0.0]),
+                    JointKeyframe(time: 1.0, positions: [0.3, 0.6, 1.2]),
+                    JointKeyframe(time: 2.0, positions: [0.3, 1.0, 1.5]),
+                    JointKeyframe(time: 4.0, positions: [-1.0, 1.0, 1.5]),
+                    JointKeyframe(time: 5.0, positions: [-1.0, 0.3, 0.6]),
+                ])
         }
         let session = try SimulationSession(content: content, backend: .metal)
         let boxBody = try XCTUnwrap(content.model.bodyCount > 0 ? Optional(content.model.bodyCount - 1) : nil)
@@ -61,6 +65,7 @@ final class ImportedContentTests: XCTestCase {
         try session.step(frames: 300)
         let end = session.bodyPoses()[boxBody].position
         XCTAssertTrue(session.state.q.allSatisfy(\.isFinite))
-        XCTAssertGreaterThan(simd_length(SIMD2(end.x - start.x, end.y - start.y)), 0.05, "the paddle moved the box (\(start) -> \(end))")
+        XCTAssertGreaterThan(
+            simd_length(SIMD2(end.x - start.x, end.y - start.y)), 0.05, "the paddle moved the box (\(start) -> \(end))")
     }
 }

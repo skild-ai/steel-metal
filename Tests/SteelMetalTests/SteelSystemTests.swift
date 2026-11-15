@@ -10,57 +10,78 @@ final class SteelSystemTests: XCTestCase {
 
     static func worldFixedBox() -> SteelArticulation {
         SteelArticulation(
-            bodies: [SteelBody(
-                mass: 1, inertia: F3(repeating: 0.01),
-                shape: .box(F3(repeating: 0.1)))],
-            joints: [SteelJoint(
-                type: .fixed, parent: -1, child: 0,
-                parentAnchor: Transform(
-                    position: F3(0, 0, 0.05),
-                    rotation: Quat(real: 1, imag: .zero)))])
+            bodies: [
+                SteelBody(
+                    mass: 1, inertia: F3(repeating: 0.01),
+                    shape: .box(F3(repeating: 0.1)))
+            ],
+            joints: [
+                SteelJoint(
+                    type: .fixed, parent: -1, child: 0,
+                    parentAnchor: Transform(
+                        position: F3(0, 0, 0.05),
+                        rotation: Quat(real: 1, imag: .zero)))
+            ])
     }
 
     static func worldFixedContact() -> RigidContactStream {
         var stream = RigidContactStream(capacity: 1)
-        stream.append(RigidContactRecord(
-            shapeA: 0, shapeB: -1, worldIndex: 0,
-            pointA: F3(0, 0, -0.1), thicknessA: 0,
-            pointB: .zero, thicknessB: 0,
-            normal: F3(0, 0, -1), friction: 0.5),
+        stream.append(
+            RigidContactRecord(
+                shapeA: 0, shapeB: -1, worldIndex: 0,
+                pointA: F3(0, 0, -0.1), thicknessA: 0,
+                pointB: .zero, thicknessB: 0,
+                normal: F3(0, 0, -1), friction: 0.5),
             material: RigidContactMaterial(restitution: 0))
         return stream
     }
 
-    static func freeBox(half: F3, mass: Float, friction: Float = 0.6,
-                        restitution: Float = 0, at position: F3,
-                        velocity: F3 = .zero) -> SteelArticulation {
+    static func freeBox(
+        half: F3, mass: Float, friction: Float = 0.6,
+        restitution: Float = 0, at position: F3,
+        velocity: F3 = .zero
+    ) -> SteelArticulation {
         // Solid cuboid principal inertia.
         let ix = mass / 12 * (4 * half.y * half.y + 4 * half.z * half.z)
         let iy = mass / 12 * (4 * half.x * half.x + 4 * half.z * half.z)
         let iz = mass / 12 * (4 * half.x * half.x + 4 * half.y * half.y)
-        var joint = SteelJoint(type: .free, parent: -1, child: 0,
-                              parentAnchor: Transform(position: position,
-                                                      rotation: Quat(real: 1, imag: .zero)))
+        var joint = SteelJoint(
+            type: .free, parent: -1, child: 0,
+            parentAnchor: Transform(
+                position: position,
+                rotation: Quat(real: 1, imag: .zero)))
         joint.armature = 0
         let art = SteelArticulation(
-            bodies: [SteelBody(mass: mass, inertia: F3(ix, iy, iz),
-                              shape: .box(half), friction: friction,
-                              restitution: restitution)],
+            bodies: [
+                SteelBody(
+                    mass: mass, inertia: F3(ix, iy, iz),
+                    shape: .box(half), friction: friction,
+                    restitution: restitution)
+            ],
             joints: [joint])
         _ = velocity
         return art
     }
 
-    static func freeSphere(radius: Float, mass: Float, friction: Float = 0.6,
-                           restitution: Float = 0, at position: F3) -> SteelArticulation {
+    static func freeSphere(
+        radius: Float, mass: Float, friction: Float = 0.6,
+        restitution: Float = 0, at position: F3
+    ) -> SteelArticulation {
         let i0 = 0.4 * mass * radius * radius
         return SteelArticulation(
-            bodies: [SteelBody(mass: mass, inertia: F3(repeating: i0),
-                              shape: .sphere(radius: radius), friction: friction,
-                              restitution: restitution)],
-            joints: [SteelJoint(type: .free, parent: -1, child: 0,
-                               parentAnchor: Transform(position: position,
-                                                       rotation: Quat(real: 1, imag: .zero)))])
+            bodies: [
+                SteelBody(
+                    mass: mass, inertia: F3(repeating: i0),
+                    shape: .sphere(radius: radius), friction: friction,
+                    restitution: restitution)
+            ],
+            joints: [
+                SteelJoint(
+                    type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(
+                        position: position,
+                        rotation: Quat(real: 1, imag: .zero)))
+            ])
     }
 
     // Contact topology
@@ -89,8 +110,10 @@ final class SteelSystemTests: XCTestCase {
         solver.step(&state, dt: 0.005)
         XCTAssertEqual(solver.pairBodyA.count, 0)
         XCTAssertEqual(solver.rowCapacityUsage[0].demanded, 0)
-        XCTAssertTrue(try solver.validatedExternalContactRuns(
-            Self.worldFixedContact()).isEmpty)
+        XCTAssertTrue(
+            try solver.validatedExternalContactRuns(
+                Self.worldFixedContact()
+            ).isEmpty)
     }
 
     // Ballistics
@@ -100,11 +123,15 @@ final class SteelSystemTests: XCTestCase {
         // compare against its closed form (v_k = v0 + k g dt;
         // x_k = x0 + Σ v_i dt).
         let model = SteelModel(
-            articulations: [Self.freeSphere(radius: 0.1, mass: 1,
-                                            at: F3(0, 0, 50))], worlds: 1)
+            articulations: [
+                Self.freeSphere(
+                    radius: 0.1, mass: 1,
+                    at: F3(0, 0, 50))
+            ], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        state.qd[0] = 3; state.qd[2] = 2   // v_com = (3, 0, 2)
+        state.qd[0] = 3
+        state.qd[2] = 2  // v_com = (3, 0, 2)
         let dt: Float = 0.005
         let steps = 200
         for _ in 0..<steps { solver.step(&state, dt: dt) }
@@ -130,8 +157,11 @@ final class SteelSystemTests: XCTestCase {
         let theta0: Float = 1.0
         let arm = SteelArticulation(
             bodies: [SteelBody(mass: m, inertia: F3(repeating: 1e-6), com: F3(0, 0, -l))],
-            joints: [SteelJoint(type: .revolute, parent: -1, child: 0,
-                               axis: F3(0, 1, 0))])
+            joints: [
+                SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    axis: F3(0, 1, 0))
+            ])
         let model = SteelModel(articulations: [arm], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
@@ -155,7 +185,11 @@ final class SteelSystemTests: XCTestCase {
         // K(m) via AGM: K = π / (2 agm(1, √(1−m))).
         let mParam = Double(sin(theta0 / 2) * sin(theta0 / 2))
         var a = 1.0, b = (1 - mParam).squareRoot()
-        for _ in 0..<10 { let an = (a + b) / 2; b = (a * b).squareRoot(); a = an }
+        for _ in 0..<10 {
+            let an = (a + b) / 2
+            b = (a * b).squareRoot()
+            a = an
+        }
         let K = Double.pi / (2 * a)
         let expected = Float(4 * (Double(l) / 9.81).squareRoot() * K)
         XCTAssertEqual(period, expected, accuracy: 0.01 * expected)
@@ -166,8 +200,11 @@ final class SteelSystemTests: XCTestCase {
         let l: Float = 0.5
         let arm = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1e-6), com: F3(0, 0, -l))],
-            joints: [SteelJoint(type: .revolute, parent: -1, child: 0,
-                               axis: F3(0, 1, 0))])
+            joints: [
+                SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    axis: F3(0, 1, 0))
+            ])
         let model = SteelModel(articulations: [arm], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
@@ -185,7 +222,8 @@ final class SteelSystemTests: XCTestCase {
         for _ in 0..<20000 {
             solver.step(&state, dt: dt)
             let e = energy()
-            minE = min(minE, e); maxE = max(maxE, e)
+            minE = min(minE, e)
+            maxE = max(maxE, e)
         }
         // Bounded oscillation, no secular growth: window stays within 2%.
         XCTAssertLessThan(maxE - minE, 0.02 * max(abs(e0), 1))
@@ -202,16 +240,21 @@ final class SteelSystemTests: XCTestCase {
         let art = SteelArticulation(
             bodies: [base, arm],
             joints: [
-                SteelJoint(type: .free, parent: -1, child: 0,
-                          parentAnchor: Transform(position: F3(0, 0, 1),
-                                                  rotation: Quat(real: 1, imag: .zero))),
-                SteelJoint(type: .revolute, parent: 0, child: 1,
-                          parentAnchor: Transform(position: F3(0.3, 0, 0),
-                                                  rotation: Quat(real: 1, imag: .zero)),
-                          axis: F3(0, 0, 1)),
+                SteelJoint(
+                    type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(
+                        position: F3(0, 0, 1),
+                        rotation: Quat(real: 1, imag: .zero))),
+                SteelJoint(
+                    type: .revolute, parent: 0, child: 1,
+                    parentAnchor: Transform(
+                        position: F3(0.3, 0, 0),
+                        rotation: Quat(real: 1, imag: .zero)),
+                    axis: F3(0, 0, 1)),
             ])
-        let model = SteelModel(articulations: [art], worlds: 1,
-                              gravity: .zero)
+        let model = SteelModel(
+            articulations: [art], worlds: 1,
+            gravity: .zero)
         let solver = SteelCPUSolver(model: model)
         solver.options.angularDamping = 0
         var state = SteelState(model: model)
@@ -238,10 +281,12 @@ final class SteelSystemTests: XCTestCase {
                 let m = model.bodyMass[b]
                 p += m * vCom
                 // Angular momentum about the multibody COM.
-                let iWorld = simd_float3x3(solver.bodyQ[b].rotation)
+                let iWorld =
+                    simd_float3x3(solver.bodyQ[b].rotation)
                     * simd_float3x3(diagonal: model.bodyInertia[b])
                     * simd_float3x3(solver.bodyQ[b].rotation).transpose
-                lTotal += iWorld * v.ang
+                lTotal +=
+                    iWorld * v.ang
                     + m * simd_cross(solver.bodyComWorld[b] - com, vCom)
             }
             return (p, lTotal)
@@ -250,10 +295,12 @@ final class SteelSystemTests: XCTestCase {
         let (p0, l0) = momentum()
         for _ in 0..<2000 { solver.step(&state, dt: 0.002) }
         let (p1, l1) = momentum()
-        XCTAssertLessThan(simd_length(p1 - p0), 0.01 * max(simd_length(p0), 0.1),
-                          "linear momentum leaked: \(p0) → \(p1)")
-        XCTAssertLessThan(simd_length(l1 - l0), 0.02 * max(simd_length(l0), 0.1),
-                          "angular momentum leaked: \(l0) → \(l1)")
+        XCTAssertLessThan(
+            simd_length(p1 - p0), 0.01 * max(simd_length(p0), 0.1),
+            "linear momentum leaked: \(p0) → \(p1)")
+        XCTAssertLessThan(
+            simd_length(l1 - l0), 0.02 * max(simd_length(l0), 0.1),
+            "angular momentum leaked: \(l0) → \(l1)")
     }
 
     // ── Restitution ─────────────────────────────────────────────────────
@@ -263,8 +310,11 @@ final class SteelSystemTests: XCTestCase {
         let h0: Float = 1.0
         let r: Float = 0.1
         var model = SteelModel(
-            articulations: [Self.freeSphere(radius: r, mass: 1, friction: 0.3,
-                                            restitution: e, at: F3(0, 0, h0 + r))],
+            articulations: [
+                Self.freeSphere(
+                    radius: r, mass: 1, friction: 0.3,
+                    restitution: e, at: F3(0, 0, h0 + r))
+            ],
             worlds: 1)
         // The built-in primitive path follows the scene default (.average)
         // restitution combine rule, so both colliders author e here.
@@ -293,8 +343,11 @@ final class SteelSystemTests: XCTestCase {
     func testSlowContactDoesNotBounce() {
         // Below the restitution velocity threshold: rests, never rebounds.
         let model = SteelModel(
-            articulations: [Self.freeSphere(radius: 0.1, mass: 1,
-                                            restitution: 0.9, at: F3(0, 0, 0.105))],
+            articulations: [
+                Self.freeSphere(
+                    radius: 0.1, mass: 1,
+                    restitution: 0.9, at: F3(0, 0, 0.105))
+            ],
             worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
@@ -310,8 +363,11 @@ final class SteelSystemTests: XCTestCase {
     func testRestingContactIsStable() {
         // Box resting on the plane: no jitter, no sink, no creep over 2k steps.
         let model = SteelModel(
-            articulations: [Self.freeBox(half: F3(0.1, 0.1, 0.1), mass: 1,
-                                         at: F3(0, 0, 0.1))], worlds: 1)
+            articulations: [
+                Self.freeBox(
+                    half: F3(0.1, 0.1, 0.1), mass: 1,
+                    at: F3(0, 0, 0.1))
+            ], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
         for _ in 0..<2000 { solver.step(&state, dt: 0.005) }
@@ -327,8 +383,11 @@ final class SteelSystemTests: XCTestCase {
         // term selects the balanced solution with a predictable load bias.
         func solve(strength: Float, hardTarget: Bool = false) -> SIMD2<Float> {
             let model = SteelModel(
-                articulations: [Self.freeSphere(radius: 0.1, mass: 1,
-                                                at: F3(0, 0, 1))],
+                articulations: [
+                    Self.freeSphere(
+                        radius: 0.1, mass: 1,
+                        at: F3(0, 0, 1))
+                ],
                 worlds: 1, gravity: .zero)
             var options = SteelOptions()
             options.contactRegularization = strength
@@ -344,7 +403,8 @@ final class SteelSystemTests: XCTestCase {
                 rows.diag[i] = 1
                 rows.rhs[i] = -1
                 rows.type[i] = .contact
-                rows.contactFlags[i] = hardTarget
+                rows.contactFlags[i] =
+                    hardTarget
                     ? SteelCPUSolver.contactHardTarget : 0
             }
             solver.vOut = Array(repeating: 0, count: model.dofCount)
@@ -364,8 +424,9 @@ final class SteelSystemTests: XCTestCase {
         let regularizedEach = 1 / (2 + gamma)
         XCTAssertEqual(compliant.x, regularizedEach, accuracy: 1e-5)
         XCTAssertEqual(compliant.y, regularizedEach, accuracy: 1e-5)
-        XCTAssertEqual(compliant.x + compliant.y,
-                       2 * regularizedEach, accuracy: 1e-5)
+        XCTAssertEqual(
+            compliant.x + compliant.y,
+            2 * regularizedEach, accuracy: 1e-5)
         XCTAssertLessThan(abs(compliant.x - compliant.y), 1e-5)
 
         // Speculative and restitution rows carry an exact velocity target;
@@ -377,9 +438,12 @@ final class SteelSystemTests: XCTestCase {
 
     func testContactRhsClassifiesOnlySpeculationAndRestitutionAsHard() {
         let model = SteelModel(
-            articulations: [Self.freeSphere(radius: 0.1, mass: 1,
-                                            restitution: 1,
-                                            at: F3(0, 0, 1))],
+            articulations: [
+                Self.freeSphere(
+                    radius: 0.1, mass: 1,
+                    restitution: 1,
+                    at: F3(0, 0, 1))
+            ],
             worlds: 1, gravity: .zero)
         let solver = SteelCPUSolver(model: model)
         let row = solver.rows[0]
@@ -393,13 +457,15 @@ final class SteelSystemTests: XCTestCase {
         row.phi[0] = 0
         row.restitution[0] = 0
         solver.computeRhs(dt: 0.01)
-        XCTAssertEqual(row.contactFlags[0], 0,
-                       "surface contact should remain regularized")
+        XCTAssertEqual(
+            row.contactFlags[0], 0,
+            "surface contact should remain regularized")
 
         row.phi[0] = 0.5 * SteelOptions.contactEndGapSlop
         solver.computeRhs(dt: 0.01)
-        XCTAssertEqual(row.contactFlags[0], SteelCPUSolver.contactHardTarget,
-                       "every positive gap is speculative")
+        XCTAssertEqual(
+            row.contactFlags[0], SteelCPUSolver.contactHardTarget,
+            "every positive gap is speculative")
 
         row.phi[0] = 2 * SteelOptions.contactEndGapSlop
         solver.computeRhs(dt: 0.01)
@@ -412,8 +478,9 @@ final class SteelSystemTests: XCTestCase {
         row.restitution[0] = 1
         solver.vHat[0] = -1
         solver.computeRhs(dt: 0.01)
-        XCTAssertEqual(row.contactFlags[0], 0,
-                       "acceleration into resting contact is not an incoming impact")
+        XCTAssertEqual(
+            row.contactFlags[0], 0,
+            "acceleration into resting contact is not an incoming impact")
         solver.qdWork[0] = -1
         solver.computeRhs(dt: 0.01)
         XCTAssertEqual(
@@ -437,10 +504,12 @@ final class SteelSystemTests: XCTestCase {
     func testMovingPairKeepsAuthoredStaticConeWithoutAnchor() {
         let model = SteelModel(
             articulations: [
-                Self.freeBox(half: F3(repeating: 0.1), mass: 1,
-                             at: F3(0, 0, 0.2)),
-                Self.freeBox(half: F3(repeating: 0.1), mass: 1,
-                             at: .zero),
+                Self.freeBox(
+                    half: F3(repeating: 0.1), mass: 1,
+                    at: F3(0, 0, 0.2)),
+                Self.freeBox(
+                    half: F3(repeating: 0.1), mass: 1,
+                    at: .zero),
             ], worlds: 1)
         var options = SteelOptions()
         options.iterations = 0
@@ -463,8 +532,9 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertEqual(solver.rows[0].type[1], .friction)
         XCTAssertEqual(solver.rows[0].restitution[1], 0.8, accuracy: 1e-6)
         XCTAssertEqual(solver.rows[0].restitution[2], 0.8, accuracy: 1e-6)
-        XCTAssertFalse(solver.patchFrictionAnchors[0].hasPositionAnchor,
-                       "moving pairs must not acquire a positional anchor")
+        XCTAssertFalse(
+            solver.patchFrictionAnchors[0].hasPositionAnchor,
+            "moving pairs must not acquire a positional anchor")
         XCTAssertEqual(solver.rows[0].targetVelocity[1], 0)
         XCTAssertEqual(solver.rows[0].targetVelocity[2], 0)
     }
@@ -477,9 +547,11 @@ final class SteelSystemTests: XCTestCase {
         let supports = [F3(-1, -1, 0), F3(1, -1, 0), F3(-1, 1, 0)]
         let bodyPosition = F3(0.5, 0.5, 0.1)
         let model = SteelModel(
-            articulations: [Self.freeBox(
-                half: F3(1, 1, 0.1), mass: 1, friction: 0,
-                at: bodyPosition)], worlds: 1)
+            articulations: [
+                Self.freeBox(
+                    half: F3(1, 1, 0.1), mass: 1, friction: 0,
+                    at: bodyPosition)
+            ], worlds: 1)
         var options = SteelOptions()
         options.iterations = 32
         options.velocityIterations = 0
@@ -512,19 +584,24 @@ final class SteelSystemTests: XCTestCase {
         let copX = -rows.lambda[2] / normalImpulse
         let copY = rows.lambda[1] / normalImpulse
         let cop = patchCenter + copX * t0 + copY * t1
-        XCTAssertLessThanOrEqual(cop.x + cop.y, 0.02,
+        XCTAssertLessThanOrEqual(
+            cop.x + cop.y, 0.02,
             "patch wrench invented support at the triangle's empty corner: \(cop)")
     }
 
     func testCPUCapacityIsImmutableAndDropsOnlyCompleteContactBlocks() {
         let model = SteelModel(
-            articulations: [Self.freeBox(half: F3(repeating: 0.1), mass: 1,
-                                         at: F3(0, 0, 0.1))], worlds: 1)
+            articulations: [
+                Self.freeBox(
+                    half: F3(repeating: 0.1), mass: 1,
+                    at: F3(0, 0, 0.1))
+            ], worlds: 1)
         var options = SteelOptions()
         options.patchWrenchContacts = false
         let capacity = SteelCapacity(maxRowsPerWorld: 4)
-        let solver = SteelCPUSolver(model: model, options: options,
-                                   capacity: capacity)
+        let solver = SteelCPUSolver(
+            model: model, options: options,
+            capacity: capacity)
         var state = SteelState(model: model)
         solver.step(&state, dt: 1.0 / 60)
 
@@ -532,8 +609,9 @@ final class SteelSystemTests: XCTestCase {
         let usage = solver.rowCapacityUsage[0]
         XCTAssertTrue(usage.overflowed)
         XCTAssertEqual(usage.capacity, 4)
-        XCTAssertEqual(usage.emitted, 3,
-                       "one complete normal+friction contact block should fit")
+        XCTAssertEqual(
+            usage.emitted, 3,
+            "one complete normal+friction contact block should fit")
         XCTAssertEqual(usage.emitted % 3, 0)
         XCTAssertGreaterThan(usage.demanded, usage.emitted)
     }
@@ -545,8 +623,11 @@ final class SteelSystemTests: XCTestCase {
         let g: Float = 9.81
         let gravity = F3(g * sin(angle), 0, -g * cos(angle))
         var model = SteelModel(
-            articulations: [Self.freeBox(half: F3(0.1, 0.1, 0.02), mass: 1,
-                                         friction: mu, at: F3(0, 0, 0.02))],
+            articulations: [
+                Self.freeBox(
+                    half: F3(0.1, 0.1, 0.02), mass: 1,
+                    friction: mu, at: F3(0, 0, 0.02))
+            ],
             worlds: 1, gravity: gravity)
         model.groundFriction = mu
         let solver = SteelCPUSolver(model: model)
@@ -603,13 +684,16 @@ final class SteelSystemTests: XCTestCase {
         let l: Float = 0.4
         let arm = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1e-4), com: F3(0, 0, -l))],
-            joints: [SteelJoint(type: .revolute, parent: -1, child: 0,
-                               axis: F3(0, 1, 0),
-                               limitLower: -0.5, limitUpper: 0.5)])
+            joints: [
+                SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    axis: F3(0, 1, 0),
+                    limitLower: -0.5, limitUpper: 0.5)
+            ])
         let model = SteelModel(articulations: [arm], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        state.qd = [4.0]   // slam into the upper limit
+        state.qd = [4.0]  // slam into the upper limit
         var maxQ: Float = -1
         for _ in 0..<4000 {
             solver.step(&state, dt: 0.002)
@@ -626,13 +710,16 @@ final class SteelSystemTests: XCTestCase {
         // Strong drive toward a far target; qd must saturate at the limit.
         let arm = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.02))],
-            joints: [SteelJoint(type: .revolute, parent: -1, child: 0,
-                               axis: F3(0, 1, 0), targetKe: 500, targetKd: 5,
-                               velocityLimit: 1.5)])
+            joints: [
+                SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    axis: F3(0, 1, 0), targetKe: 500, targetKd: 5,
+                    velocityLimit: 1.5)
+            ])
         let model = SteelModel(articulations: [arm], worlds: 1, gravity: .zero)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        state.targetPos = [30]   // far away: drive wants huge speed
+        state.targetPos = [30]  // far away: drive wants huge speed
         var maxSpeed: Float = 0
         for _ in 0..<600 {
             solver.step(&state, dt: 0.005)
@@ -648,8 +735,11 @@ final class SteelSystemTests: XCTestCase {
         // v·dt = 10·0.005 = 5 cm ≫ margin: the speculative closing allowance
         // must catch the surface without tunneling.
         let model = SteelModel(
-            articulations: [Self.freeSphere(radius: 0.05, mass: 1,
-                                            at: F3(0, 0, 0.5))], worlds: 1)
+            articulations: [
+                Self.freeSphere(
+                    radius: 0.05, mass: 1,
+                    at: F3(0, 0, 0.5))
+            ], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
         state.qd[2] = -10
@@ -666,8 +756,9 @@ final class SteelSystemTests: XCTestCase {
 
     func testStackConvergesAndStands() {
         let boxes = (0..<4).map { i in
-            Self.freeBox(half: F3(0.1, 0.1, 0.05), mass: 1,
-                         at: F3(0, 0, 0.05 + Float(i) * 0.1001))
+            Self.freeBox(
+                half: F3(0.1, 0.1, 0.05), mass: 1,
+                at: F3(0, 0, 0.05 + Float(i) * 0.1001))
         }
         let model = SteelModel(articulations: boxes, worlds: 1)
         let solver = SteelCPUSolver(model: model)
@@ -686,8 +777,9 @@ final class SteelSystemTests: XCTestCase {
         // must not affect them (island independence), and repeat runs are
         // bit-identical (determinism).
         func run(perturbThird: Bool) -> [Float] {
-            let art = Self.freeBox(half: F3(0.1, 0.1, 0.1), mass: 1,
-                                   at: F3(0, 0, 0.3))
+            let art = Self.freeBox(
+                half: F3(0.1, 0.1, 0.1), mass: 1,
+                at: F3(0, 0, 0.3))
             let model = SteelModel(articulations: [art], worlds: 3)
             let solver = SteelCPUSolver(model: model)
             var state = SteelState(model: model)

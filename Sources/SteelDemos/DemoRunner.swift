@@ -178,22 +178,28 @@ public enum DemoRunner {
     /// Compile `entry`'s scene for the configured backend and step it.
     /// Solver errors are captured in the result rather than thrown; only an
     /// invalid request throws.
-    public static func run(_ entry: DemoCatalogEntry,
-                           configuration config: DemoRunConfiguration,
-                           recorder: DemoTrajectoryRecorder? = nil) throws -> DemoRunResult {
+    public static func run(
+        _ entry: DemoCatalogEntry,
+        configuration config: DemoRunConfiguration,
+        recorder: DemoTrajectoryRecorder? = nil
+    ) throws -> DemoRunResult {
         let scene = entry.makeScene(scale: config.scale, params: config.params)
-        let makeController = config.usesDefaultController
+        let makeController =
+            config.usesDefaultController
             ? { try entry.makeDefaultController(scene: scene, compiled: $0) } : nil
-        return try run(scene: scene, name: entry.name, configuration: config, recorder: recorder,
-                       makeController: makeController)
+        return try run(
+            scene: scene, name: entry.name, configuration: config, recorder: recorder,
+            makeController: makeController)
     }
 
     /// Runs `scene`. `makeController` builds a controller for the compiled model, which then runs
     /// once per frame, before the frame's substeps.
-    public static func run(scene: PhysicsScene, name: String,
-                           configuration config: DemoRunConfiguration,
-                           recorder: DemoTrajectoryRecorder? = nil,
-                           makeController: ((SteelCompiledScene) throws -> Controller?)? = nil) throws -> DemoRunResult {
+    public static func run(
+        scene: PhysicsScene, name: String,
+        configuration config: DemoRunConfiguration,
+        recorder: DemoTrajectoryRecorder? = nil,
+        makeController: ((SteelCompiledScene) throws -> Controller?)? = nil
+    ) throws -> DemoRunResult {
         let setup = try DemoSetup(scene: scene, name: name, configuration: config)
         let frameDt = setup.frameDt
         var result = DemoRunResult(
@@ -234,9 +240,11 @@ public enum DemoRunner {
         // Like avbd-metal's app, grow the row capacity when a step overflows
         // it, and restart from the initial state so the run stays exact.
         for _ in 0..<8 {
-            switch attempt(result, scene: scene, compiled: compiled, configuration: config,
-                           capacity: capacity, dt: setup.solverDt, frameDt: frameDt, recorder: recorder,
-                           controller: controller, contacts: contacts) {
+            switch attempt(
+                result, scene: scene, compiled: compiled, configuration: config,
+                capacity: capacity, dt: setup.solverDt, frameDt: frameDt, recorder: recorder,
+                controller: controller, contacts: contacts)
+            {
             case .done(let finished):
                 return finished
             case .overflow(let demanded):
@@ -255,34 +263,42 @@ public enum DemoRunner {
 
     /// One run at a fixed row capacity. A row-capacity overflow is reported
     /// to the caller, which retries from the initial state with more rows.
-    private static func attempt(_ partial: DemoRunResult, scene: PhysicsScene,
-                                compiled: SteelCompiledScene,
-                                configuration config: DemoRunConfiguration,
-                                capacity: SteelCapacity, dt: Float, frameDt: Float,
-                                recorder: DemoTrajectoryRecorder?, controller: Controller?,
-                                contacts: DemoContacts?) -> Attempt {
+    private static func attempt(
+        _ partial: DemoRunResult, scene: PhysicsScene,
+        compiled: SteelCompiledScene,
+        configuration config: DemoRunConfiguration,
+        capacity: SteelCapacity, dt: Float, frameDt: Float,
+        recorder: DemoTrajectoryRecorder?, controller: Controller?,
+        contacts: DemoContacts?
+    ) -> Attempt {
         var result = partial
         let clock = ContinuousClock()
         let model = compiled.model
         let options = config.options()
         var overflow: Int?
         // Forward kinematics only: no built-in pair storage.
-        let kinematics = SteelCPUSolver(model: model, options: options,
-                                       capacity: SteelCapacity(maxRowsPerWorld: 64),
-                                       contactStorage: .externalOnly)
+        let kinematics = SteelCPUSolver(
+            model: model, options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 64),
+            contactStorage: .externalOnly)
         var state = compiled.initialState
         recorder?.begin(scene: scene, compiled: compiled, configuration: config, frameDt: frameDt)
         func record(_ frame: Int) {
             guard let recorder, let every = config.recordEvery, every > 0,
-                  frame % every == 0 else { return }
-            recorder.append(DemoFrame(index: frame, time: state.time,
-                                      poses: kinematics.worldPoses(state)))
+                frame % every == 0
+            else { return }
+            recorder.append(
+                DemoFrame(
+                    index: frame, time: state.time,
+                    poses: kinematics.worldPoses(state)))
         }
         var peakRows = 0
         func finished(_ result: DemoRunResult, brokenClosures: Int) -> Attempt {
-            .done(finish(result, state: state, kinematics: kinematics, peakRows: peakRows,
-                         rowCapacity: capacity.maxRowsPerWorld, brokenClosures: brokenClosures,
-                         recorder: recorder))
+            .done(
+                finish(
+                    result, state: state, kinematics: kinematics, peakRows: peakRows,
+                    rowCapacity: capacity.maxRowsPerWorld, brokenClosures: brokenClosures,
+                    recorder: recorder))
         }
 
         let layout = ControlLayout(model: model)
@@ -290,8 +306,9 @@ public enum DemoRunner {
         let solver: DemoSolver
         do {
             try controller?.prepare(for: layout)
-            solver = try DemoSolver(model: model, state: state, options: options, capacity: capacity,
-                                    backend: config.backend, contacts: contacts)
+            solver = try DemoSolver(
+                model: model, state: state, options: options, capacity: capacity,
+                backend: config.backend, contacts: contacts)
         } catch let error as SteelMetalModelError {
             result.failure = .metalModelLimit("\(error)")
             return finished(result, brokenClosures: 0)
@@ -313,8 +330,9 @@ public enum DemoRunner {
             let count = min(chunk, config.frames - frame)
             if let controller {
                 solver.download(into: &state)
-                controller.control(ControlTime(time: state.time, step: frame, period: Double(frameDt)),
-                                   state: &state, layout: layout)
+                controller.control(
+                    ControlTime(time: state.time, step: frame, period: Double(frameDt)),
+                    state: &state, layout: layout)
                 solver.uploadControls(state)
             }
             let start = clock.now
@@ -349,13 +367,16 @@ public enum DemoRunner {
         return finished(result, brokenClosures: solver.brokenClosureCount)
     }
 
-    private static func finish(_ partial: DemoRunResult, state: SteelState,
-                               kinematics: SteelCPUSolver, peakRows: Int, rowCapacity: Int,
-                               brokenClosures: Int,
-                               recorder: DemoTrajectoryRecorder?) -> DemoRunResult {
+    private static func finish(
+        _ partial: DemoRunResult, state: SteelState,
+        kinematics: SteelCPUSolver, peakRows: Int, rowCapacity: Int,
+        brokenClosures: Int,
+        recorder: DemoTrajectoryRecorder?
+    ) -> DemoRunResult {
         var result = partial
-        result.summary = summarize(state, kinematics: kinematics, peakRows: peakRows,
-                                   rowCapacity: rowCapacity, brokenClosures: brokenClosures)
+        result.summary = summarize(
+            state, kinematics: kinematics, peakRows: peakRows,
+            rowCapacity: rowCapacity, brokenClosures: brokenClosures)
         if let recorder {
             do { try recorder.finish(result: result) } catch {
                 if result.failure == nil { result.failure = .trajectory("\(error)") }
@@ -364,9 +385,11 @@ public enum DemoRunner {
         return result
     }
 
-    static func summarize(_ state: SteelState, kinematics: SteelCPUSolver,
-                          peakRows: Int, rowCapacity: Int,
-                          brokenClosures: Int) -> DemoStateSummary {
+    static func summarize(
+        _ state: SteelState, kinematics: SteelCPUSolver,
+        peakRows: Int, rowCapacity: Int,
+        brokenClosures: Int
+    ) -> DemoStateSummary {
         let finite = state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite)
         var summary = DemoStateSummary(
             time: state.time, dynamicBodies: kinematics.model.bodyCount, finite: finite,

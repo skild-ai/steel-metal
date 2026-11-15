@@ -24,16 +24,18 @@ final class SteelDynamicsThroughputTests: XCTestCase {
                 try autoreleasepool {
                     var model = SteelModel(articulations: [art], worlds: worlds, gravity: .zero)
                     model.groundEnabled = false
-                    var options = SteelOptions(); options.angularDamping = 0
+                    var options = SteelOptions()
+                    options.angularDamping = 0
                     options.massMatrixInterval = interval
-                    let gpu = try SteelMetalSolver(model: model, options: options,
+                    let gpu = try SteelMetalSolver(
+                        model: model, options: options,
                         capacity: SteelCapacity(maxRowsPerWorld: 16, maxContactPairsPerWorld: 1))
                     XCTAssertEqual(gpu.rowBlockDofs, name == "free6" ? 8 : 16)
                     var initial = SteelState(model: model)
                     let stride = model.dofCount / worlds
                     for world in 0..<worlds {
-                        initial.qd[world*stride] = 1
-                        initial.qd[world*stride+3] = 2
+                        initial.qd[world * stride] = 1
+                        initial.qd[world * stride + 3] = 2
                     }
                     for dof in initial.qd.indices where model.targetKe[dof] > 0 {
                         initial.targetPos[dof] = 0.3
@@ -54,24 +56,31 @@ final class SteelDynamicsThroughputTests: XCTestCase {
                             device.append(gpu.lastGPUTime)
                         }
                     }
-                    var final = initial; gpu.download(into: &final)
+                    var final = initial
+                    gpu.download(into: &final)
                     XCTAssertTrue(final.q.allSatisfy(\.isFinite) && final.qd.allSatisfy(\.isFinite))
                     XCTAssertFalse(gpu.rowCapacityUsage.contains(where: \.overflowed))
                     // Every replica starts identically and remains independent.
                     let qStride = model.coordCount / worlds
                     for world in 1..<worlds {
-                        XCTAssertEqual(Array(final.q[(world*qStride)..<((world+1)*qStride)]), Array(final.q.prefix(qStride)))
-                        XCTAssertEqual(Array(final.qd[(world*stride)..<((world+1)*stride)]), Array(final.qd.prefix(stride)))
+                        XCTAssertEqual(
+                            Array(final.q[(world * qStride)..<((world + 1) * qStride)]), Array(final.q.prefix(qStride)))
+                        XCTAssertEqual(
+                            Array(final.qd[(world * stride)..<((world + 1) * stride)]), Array(final.qd.prefix(stride)))
                     }
-                    let medianWall = wall.sorted()[wall.count/2]
-                    let medianGPU = device.sorted()[device.count/2]
-                    rows.append(["model": name, "worlds": worlds, "steps": steps, "massMatrixInterval": interval,
+                    let medianWall = wall.sorted()[wall.count / 2]
+                    let medianGPU = device.sorted()[device.count / 2]
+                    rows.append([
+                        "model": name, "worlds": worlds, "steps": steps, "massMatrixInterval": interval,
                         "wallSeconds": wall, "gpuSeconds": device,
                         "medianWallSeconds": medianWall, "medianGPUSeconds": medianGPU,
-                        "worldStepsPerSecond": Double(worlds*steps)/medianWall,
+                        "worldStepsPerSecond": Double(worlds * steps) / medianWall,
                         "initialPositionVelocitySHA256": digest(initial),
-                        "finalPositionVelocitySHA256": digest(final)])
-                    print("batched dynamics \(name) \(worlds): \(Double(worlds*steps)/medianWall) world-steps/s, GPU \(medianGPU) s")
+                        "finalPositionVelocitySHA256": digest(final),
+                    ])
+                    print(
+                        "batched dynamics \(name) \(worlds): \(Double(worlds*steps)/medianWall) world-steps/s, GPU \(medianGPU) s"
+                    )
                 }
             }
         }

@@ -14,12 +14,14 @@ extension Demos {
         scene.settings.rigidLinearDamping = 0
         scene.settings.rigidAngularDamping = 0
         let count = max(2, min(scale * 2, 12))
-        scene.addBody(size: F3(Float(count), 2, 0.1), density: 0, friction: 0.5,
-                      position: F3(0, 0, 999.95))
+        scene.addBody(
+            size: F3(Float(count), 2, 0.1), density: 0, friction: 0.5,
+            position: F3(0, 0, 999.95))
         for i in 0..<count {
-            scene.addBody(size: F3(repeating: 0.2), density: 1000, friction: 0.5,
-                          position: F3((Float(i)-Float(count-1)/2)*0.5, 0, 1000.6),
-                          shape: i.isMultiple(of: 2) ? .box : .sphere)
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 1000, friction: 0.5,
+                position: F3((Float(i) - Float(count - 1) / 2) * 0.5, 0, 1000.6),
+                shape: i.isMultiple(of: 2) ? .box : .sphere)
         }
         scene.settings.cameraDistance = max(4, Float(count))
         scene.settings.cameraTargetZ = 1000.2
@@ -38,10 +40,11 @@ extension Demos {
         let count = max(3, min(scale * 3, 12))
         let speeds: [Float] = [20, 100, 300]
         for lane in 0..<count {
-            let body = scene.addBody(size: F3(0.49, 0.095, 0.055), density: 400,
-                friction: 0, position: F3((Float(lane)-Float(count-1)/2)*0.9, 0, 2))
+            let body = scene.addBody(
+                size: F3(0.49, 0.095, 0.055), density: 400,
+                friction: 0, position: F3((Float(lane) - Float(count - 1) / 2) * 0.9, 0, 2))
             let speed = speeds[lane % 3]
-            scene.bodies[body].angularVelocity = F3(speed, speed/5, speed/2)
+            scene.bodies[body].angularVelocity = F3(speed, speed / 5, speed / 2)
         }
         scene.settings.cameraDistance = max(4, Float(count))
         scene.settings.cameraTargetZ = 2

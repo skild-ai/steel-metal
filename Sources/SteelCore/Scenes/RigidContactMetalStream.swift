@@ -12,10 +12,12 @@ public struct RigidContactMetalStorage {
     public let pairWorlds: MTLBuffer?
     public let pairCapacity: Int
 
-    public init(records: MTLBuffer, materials: MTLBuffer,
-                pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
-                pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
-                pairCapacity: Int) {
+    public init(
+        records: MTLBuffer, materials: MTLBuffer,
+        pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
+        pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
+        pairCapacity: Int
+    ) {
         self.records = records
         self.materials = materials
         self.pairContactCounts = pairContactCounts
@@ -40,11 +42,14 @@ public struct RigidContactMetalStream {
     public var pairWorlds: MTLBuffer? { storage.pairWorlds }
     public var pairCapacity: Int { storage.pairCapacity }
 
-    public init(records: MTLBuffer, materials: MTLBuffer,
-                pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
-                pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
-                pairCount: Int, candidatePairCount: Int, pairCapacity: Int) {
-        storage = RigidContactMetalStorage(records: records, materials: materials,
+    public init(
+        records: MTLBuffer, materials: MTLBuffer,
+        pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
+        pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
+        pairCount: Int, candidatePairCount: Int, pairCapacity: Int
+    ) {
+        storage = RigidContactMetalStorage(
+            records: records, materials: materials,
             pairContactCounts: pairContactCounts, pairShapes: pairShapes,
             pairFeatures: pairFeatures, pairWorlds: pairWorlds, pairCapacity: pairCapacity)
         self.pairCount = pairCount

@@ -13,8 +13,12 @@ enum Fixtures {
 
     static func load(_ name: String) throws -> SteelScene { try SteelScene.load(from: url(name)) }
 
-    static func json(_ name: String) throws -> Data { try Data(contentsOf: url(name).appendingPathComponent("scene.json")) }
-    static func bin(_ name: String) throws -> Data { try Data(contentsOf: url(name).appendingPathComponent("scene.bin")) }
+    static func json(_ name: String) throws -> Data {
+        try Data(contentsOf: url(name).appendingPathComponent("scene.json"))
+    }
+    static func bin(_ name: String) throws -> Data {
+        try Data(contentsOf: url(name).appendingPathComponent("scene.bin"))
+    }
 
     /// The fixture's scene.json as a mutable JSON object.
     static func object(_ name: String) throws -> [String: Any] {
@@ -25,8 +29,10 @@ enum Fixtures {
 }
 
 /// Asserts that `body` throws a `SteelSceneError` of `kind` whose file and field are as given.
-func assertSceneError(_ kind: SteelSceneError.Kind, file: String, field: String,
-                      _ body: () throws -> Void, line: UInt = #line) {
+func assertSceneError(
+    _ kind: SteelSceneError.Kind, file: String, field: String,
+    _ body: () throws -> Void, line: UInt = #line
+) {
     do {
         try body()
         XCTFail("expected a \(kind) error at \(file): \(field)", line: line)

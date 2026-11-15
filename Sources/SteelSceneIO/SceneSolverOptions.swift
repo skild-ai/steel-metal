@@ -119,5 +119,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         return nil
     }
 
-    private static let nullable: Set<String> = ["contact_gap_gate", "contact_friction_gap_max", "joint_limit_activation_gap"]
+    private static let nullable: Set<String> = [
+        "contact_gap_gate", "contact_friction_gap_max", "joint_limit_activation_gap",
+    ]
 }

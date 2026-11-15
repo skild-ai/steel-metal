@@ -34,11 +34,15 @@ public struct ViewerView: View {
                     ControlBar(model: model, onMenu: onMenu)
                     Spacer()
                     if model.stage.settingsPanel != nil {
-                        Button { showsSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
-                            .keyboardShortcut("s", modifiers: [])
-                            .help("Settings (S)")
-                            .padding(8)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        Button {
+                            showsSettings.toggle()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .keyboardShortcut("s", modifiers: [])
+                        .help("Settings (S)")
+                        .padding(8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
             }

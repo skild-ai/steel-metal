@@ -25,8 +25,9 @@ extension GPUSimRenderer {
     public func pointerRay(at point: CGPoint, in size: CGSize) -> PointerRay {
         let ray = ray(at: point, in: size)
         let view = viewMatrix
-        return PointerRay(origin: ray.origin, direction: ray.dir, eye: eyePosition,
-                          forward: -SIMD3(view.columns.0.z, view.columns.1.z, view.columns.2.z))
+        return PointerRay(
+            origin: ray.origin, direction: ray.dir, eye: eyePosition,
+            forward: -SIMD3(view.columns.0.z, view.columns.1.z, view.columns.2.z))
     }
 }
 
@@ -102,8 +103,11 @@ extension RenderScene {
     /// world-major), with the bodies posed at `poses`; nil when it hits none.
     public func pull(_ ray: PointerRay, poses: [Transform], draggable: (Int) -> Bool) -> PointerPull? {
         let offsets = worldOffsets, perWorld = visuals.bodiesPerWorld
-        guard let hit = visuals.pick(origin: ray.origin, direction: ray.direction, poses: poses, offsets: offsets,
-                                     accepts: { draggable($0 * perWorld + $1) }) else { return nil }
+        guard
+            let hit = visuals.pick(
+                origin: ray.origin, direction: ray.direction, poses: poses, offsets: offsets,
+                accepts: { draggable($0 * perWorld + $1) })
+        else { return nil }
         let body = hit.world * perWorld + hit.body
         return PointerPull(body: body, pose: poses[body], point: hit.point, offset: offsets[hit.world])
     }

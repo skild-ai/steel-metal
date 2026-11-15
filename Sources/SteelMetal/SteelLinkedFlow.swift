@@ -28,16 +28,19 @@ final class SteelLinkedFlow {
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 }
         if model.kineticFlowsDisabled { return Array(repeating: false, count: model.articulationCount) }
         return (0..<model.articulationCount).map { art in
-            guard !hasClosureRotors, !closureOwners.contains(art), !isolated[art], model.articulationDofCount[art] > 1 else {
+            guard !hasClosureRotors, !closureOwners.contains(art), !isolated[art], model.articulationDofCount[art] > 1
+            else {
                 return false
             }
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
             if model.jointType[joints.lowerBound] == SteelJointType.free.rawValue {
                 guard model.centroidalTranslationFlows[art] else { return false }
             }
-            guard !joints.contains(where: {
-                model.jointType[$0] == SteelJointType.free.rawValue && model.jointParent[$0] >= 0
-            }) else { return false }
+            guard
+                !joints.contains(where: {
+                    model.jointType[$0] == SteelJointType.free.rawValue && model.jointParent[$0] >= 0
+                })
+            else { return false }
             return joints.contains {
                 model.jointType[$0] != SteelJointType.fixed.rawValue
                     && model.jointType[$0] != SteelJointType.prismatic.rawValue
@@ -67,7 +70,9 @@ final class SteelLinkedFlow {
         }
         activeArticulations = activeBuffer
         let width = active.map { Int(model.articulationDofCount[$0]) }.max()!
-        let jointRanges = active.map { Int(model.articulationJointStart[$0])..<Int(model.articulationJointStart[$0 + 1]) }
+        let jointRanges = active.map {
+            Int(model.articulationJointStart[$0])..<Int(model.articulationJointStart[$0 + 1])
+        }
         let jointCount = jointRanges.map(\.count).max()!
         let coordinateCount = jointRanges.map {
             Int(model.jointQStart[$0.upperBound] - model.jointQStart[$0.lowerBound])
@@ -87,19 +92,22 @@ final class SteelLinkedFlow {
             "STEEL_FLOW_COORDS": coordinateCount,
         ].mapValues { NSNumber(value: $0) }
         func makePipeline(_ library: MTLLibrary, predicting: Bool) throws -> MTLComputePipelineState {
-            let constants=MTLFunctionConstantValues()
-            var predicting=predicting
-            constants.setConstantValue(&predicting,type:.bool,index:0)
-            let function=try library.makeFunction(name:"steel_adaptive_flow",constantValues:constants)
-            return try device.makeLabeledPipeline(function, variant: predicting ? "predict" : nil,
-                                                  maxTotalThreadsPerThreadgroup: 32)
+            let constants = MTLFunctionConstantValues()
+            var predicting = predicting
+            constants.setConstantValue(&predicting, type: .bool, index: 0)
+            let function = try library.makeFunction(name: "steel_adaptive_flow", constantValues: constants)
+            return try device.makeLabeledPipeline(
+                function, variant: predicting ? "predict" : nil,
+                maxTotalThreadsPerThreadgroup: 32)
         }
         let library = try SteelShaderResources.library(device: device, source: source, options: options)
-        beginCorrectionPipeline = try device.makeLabeledPipeline(library.makeFunction(name:"steel_begin_contact_correction")!)
-        warmAcceptancePipeline = try device.makeLabeledPipeline(library.makeFunction(name:"steel_accept_warm_start")!)
-        curvatureTargetPipeline = try device.makeLabeledPipeline(library.makeFunction(name:"steel_update_curvature_targets")!)
-        pipeline = try makePipeline(library,predicting:false)
-        predictionPipeline = try makePipeline(library,predicting:true)
+        beginCorrectionPipeline = try device.makeLabeledPipeline(
+            library.makeFunction(name: "steel_begin_contact_correction")!)
+        warmAcceptancePipeline = try device.makeLabeledPipeline(library.makeFunction(name: "steel_accept_warm_start")!)
+        curvatureTargetPipeline = try device.makeLabeledPipeline(
+            library.makeFunction(name: "steel_update_curvature_targets")!)
+        pipeline = try makePipeline(library, predicting: false)
+        predictionPipeline = try makePipeline(library, predicting: true)
         previousProjection = try buffer(gpu.bRowLambda.length, "Steel previous projected curvature")
         acceleration = try buffer(gpu.bQd.length, "Steel kinetic acceleration")
         stageCoordinates = try buffer(gpu.bQ.length, "Steel kinetic stage coordinates")
@@ -115,76 +123,100 @@ final class SteelLinkedFlow {
         memset(suggested.contents(), 0, suggested.length)
     }
 
-    func encode(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-                _ parameters: SteelMetalSolver.Params, predictionVelocity: MTLBuffer? = nil) {
+    func encode(
+        _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
+        _ parameters: SteelMetalSolver.Params, predictionVelocity: MTLBuffer? = nil
+    ) {
         var parameters = parameters, tolerance: Float = 5e-4
-        let predicting=parameters.velocityPass==3
+        let predicting = parameters.velocityPass == 3
         let selected = predicting ? predictionPipeline : pipeline
         encoder.setComputePipelineState(selected)
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
-        for (index, name) in ["topo", "dofParams", "jointXp", "jointXc", "jointAxis",
-                              "bodyMass", "bodyInertia", "bodyCom"].enumerated() {
+        for (index, name) in [
+            "topo", "dofParams", "jointXp", "jointXc", "jointAxis",
+            "bodyMass", "bodyInertia", "bodyCom",
+        ].enumerated() {
             encoder.setBuffer(gpu.bModel[name]!, offset: 0, index: index + 1)
         }
-        for (index, value) in [gpu.bQd, coordinates, parameters.velocityPass == 3 ? (predictionVelocity ?? gpu.bQd) : gpu.bVOut, acceleration, stageCoordinates, stageVelocity, failed, suggested].enumerated() {
+        for (index, value) in [
+            gpu.bQd, coordinates, parameters.velocityPass == 3 ? (predictionVelocity ?? gpu.bQd) : gpu.bVOut,
+            acceleration, stageCoordinates, stageVelocity, failed, suggested,
+        ].enumerated() {
             encoder.setBuffer(value, offset: 0, index: index + 9)
         }
         encoder.setBytes(&tolerance, length: 4, index: 17)
-        for (index, value) in [gpu.bQ, gpu.bVSnap, activeArticulations, parameters.velocityPass == 3 ? (predictionVelocity ?? gpu.bQd) : gpu.bVHat,
-                              gpu.bRowCount, gpu.bRowBlockMeta].enumerated() {
+        for (index, value) in [
+            gpu.bQ, gpu.bVSnap, activeArticulations,
+            parameters.velocityPass == 3 ? (predictionVelocity ?? gpu.bQd) : gpu.bVHat,
+            gpu.bRowCount, gpu.bRowBlockMeta,
+        ].enumerated() {
             encoder.setBuffer(value, offset: 0, index: index + 18)
         }
         for (index, value) in [gpu.bBodyComWorld, gpu.bJointS, centroidalTargets].enumerated() {
             encoder.setBuffer(value, offset: 0, index: index + 24)
         }
         encoder.setBuffer(gpu.bRowType, offset: 0, index: 28)
-        encoder.dispatchThreads(MTLSize(width: activeCount, height: 1, depth: 1),
+        encoder.dispatchThreads(
+            MTLSize(width: activeCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(32, selected.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 
-    func beginContactCorrection(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-                          _ parameters: SteelMetalSolver.Params) {
-        var parameters=parameters
+    func beginContactCorrection(
+        _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
+        _ parameters: SteelMetalSolver.Params
+    ) {
+        var parameters = parameters
         encoder.setComputePipelineState(beginCorrectionPipeline)
-        encoder.setBytes(&parameters,length:MemoryLayout<SteelMetalSolver.Params>.stride,index:0)
-        encoder.setBuffer(gpu.bRowCount,offset:0,index:1)
-        encoder.setBuffer(gpu.bRowType,offset:0,index:2)
-        encoder.dispatchThreadgroups(MTLSize(width:gpu.model.worldCount,height:1,depth:1),
-            threadsPerThreadgroup:MTLSize(width:32,height:1,depth:1))
+        encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        encoder.setBuffer(gpu.bRowCount, offset: 0, index: 1)
+        encoder.setBuffer(gpu.bRowType, offset: 0, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
-    func acceptWarmStart(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-                      _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil) {
+    func acceptWarmStart(
+        _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
+        _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil
+    ) {
         var parameters = parameters
         encoder.setComputePipelineState(warmAcceptancePipeline)
-        encoder.setBytes(&parameters,length:MemoryLayout<SteelMetalSolver.Params>.stride,index:0)
-        for (i,b) in [gpu.bRowBlockMeta,gpu.bRowCount,gpu.bRowJ,gpu.bRowLambda,gpu.bRowType,
-                      gpu.bRowMu,gpu.bVHat,gpu.bVOut,rhs ?? gpu.bRowRhsU,gpu.bRowDiag,gpu.bRowSolveAux,gpu.bRowY].enumerated() {
-            encoder.setBuffer(b,offset:0,index:i+1)
+        encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        for (i, b) in [
+            gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, gpu.bRowLambda, gpu.bRowType,
+            gpu.bRowMu, gpu.bVHat, gpu.bVOut, rhs ?? gpu.bRowRhsU, gpu.bRowDiag, gpu.bRowSolveAux, gpu.bRowY,
+        ].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i + 1)
         }
-        encoder.dispatchThreadgroups(MTLSize(width:gpu.model.worldCount,height:1,depth:1),
-            threadsPerThreadgroup:MTLSize(width:32,height:1,depth:1))
+        encoder.dispatchThreadgroups(
+            MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
-    func updateCurvatureTargets(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-                      _ parameters: SteelMetalSolver.Params, sign: Float) {
+    func updateCurvatureTargets(
+        _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
+        _ parameters: SteelMetalSolver.Params, sign: Float
+    ) {
         var parameters = parameters, sign = sign
         encoder.setComputePipelineState(curvatureTargetPipeline)
-        encoder.setBytes(&parameters,length:MemoryLayout<SteelMetalSolver.Params>.stride,index:0)
-        for (i,b) in [gpu.bRowBlockMeta,gpu.bRowCount,gpu.bRowJ,stageVelocity,gpu.bRowRhs].enumerated() {
-            encoder.setBuffer(b,offset:0,index:i+1)
+        encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        for (i, b) in [gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, stageVelocity, gpu.bRowRhs].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i + 1)
         }
-        encoder.setBytes(&sign,length:4,index:6)
-        encoder.setBuffer(previousProjection,offset:0,index:7)
-        encoder.setBuffer(gpu.bRowType,offset:0,index:8)
-        encoder.dispatchThreadgroups(MTLSize(width:gpu.model.worldCount,height:1,depth:1),
-            threadsPerThreadgroup:MTLSize(width:32,height:1,depth:1))
+        encoder.setBytes(&sign, length: 4, index: 6)
+        encoder.setBuffer(previousProjection, offset: 0, index: 7)
+        encoder.setBuffer(gpu.bRowType, offset: 0, index: 8)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
-    func predict(_ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-                 _ parameters: SteelMetalSolver.Params, velocity: MTLBuffer? = nil) {
+    func predict(
+        _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
+        _ parameters: SteelMetalSolver.Params, velocity: MTLBuffer? = nil
+    ) {
         var parameters = parameters
-        parameters.velocityPass = 3 // Compute curvature without changing the force velocity.
+        parameters.velocityPass = 3  // Compute curvature without changing the force velocity.
         encode(gpu, encoder, parameters, predictionVelocity: velocity)
     }
 }

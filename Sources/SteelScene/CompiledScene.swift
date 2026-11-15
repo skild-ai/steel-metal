@@ -120,8 +120,10 @@ public struct CompiledScene {
 
     /// Writes description-layout coordinates and velocities into `state` for the coordinates/dofs of
     /// the selected worlds (all worlds when nil). Drive targets and applied forces are untouched.
-    public func write(jointQ q: [Float], jointQd qd: [Float], into state: inout SteelState,
-                      worlds: Set<Int>? = nil) {
+    public func write(
+        jointQ q: [Float], jointQd qd: [Float], into state: inout SteelState,
+        worlds: Set<Int>? = nil
+    ) {
         precondition(q.count == steelCoordOfSceneCoord.count && qd.count == steelDofOfSceneDof.count)
         for (i, c) in steelCoordOfSceneCoord.enumerated() where c >= 0 {
             if let worlds, !worlds.contains(worldOfSceneCoord[i]) { continue }
@@ -137,9 +139,11 @@ public struct CompiledScene {
     /// linear velocity is at the body origin).
     public func bodyStates(_ steel: [SteelBodyState]) -> [SceneBodyState] {
         precondition(steel.count == sceneBodyOfSteelBody.count)
-        var out = [SceneBodyState](repeating: SceneBodyState(position: .zero, rotation: Quat(real: 1, imag: .zero),
-                                                             linearVelocity: .zero, angularVelocity: .zero),
-                                   count: steelBodyOfSceneBody.count)
+        var out = [SceneBodyState](
+            repeating: SceneBodyState(
+                position: .zero, rotation: Quat(real: 1, imag: .zero),
+                linearVelocity: .zero, angularVelocity: .zero),
+            count: steelBodyOfSceneBody.count)
         for (b, s) in steel.enumerated() {
             let comWorld = s.pose.rotation.act(steelCom[b])
             out[sceneBodyOfSteelBody[b]] = SceneBodyState(

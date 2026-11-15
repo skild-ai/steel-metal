@@ -10,35 +10,46 @@
 using namespace metal;
 
 // Adjacent outward face normals of a polyhedron edge in the query frame.
-inline bool npcPolyEdgeFaceNormals(
-    thread const NPCShape& shape, uint localEdge,
-    device const uint* assetIDs, device const ConvexHullGPU* hulls,
-    device const ConvexFaceGPU* faces, device const ConvexEdgeGPU* edges,
-    thread float3& n0, thread float3& n1)
-{
+inline bool npcPolyEdgeFaceNormals(thread const NPCShape& shape,
+                                   uint localEdge,
+                                   device const uint* assetIDs,
+                                   device const ConvexHullGPU* hulls,
+                                   device const ConvexFaceGPU* faces,
+                                   device const ConvexEdgeGPU* edges,
+                                   thread float3& n0,
+                                   thread float3& n1) {
     if (shape.kind == 0u) {
-        if (localEdge >= 12u) return false;
+        if (localEdge >= 12u)
+            return false;
         uint2 v = npcBoxEdgeVertices(localEdge);
-        uint along = v.x ^ v.y;   // the single differing vertex bit is the edge axis
+        uint along = v.x ^ v.y; // the single differing vertex bit is the edge axis
         uint count = 0u;
         for (uint axis = 0u; axis < 3u; ++axis) {
-            if ((along & (1u << axis)) != 0u) continue;
+            if ((along & (1u << axis)) != 0u)
+                continue;
             uint face = 2u * axis + (((v.x >> axis) & 1u) != 0u ? 1u : 0u);
             float3 n = q_rotate(shape.rotation, npcBoxFaceLocalNormal(face));
-            if (count == 0u) n0 = n; else n1 = n;
+            if (count == 0u)
+                n0 = n;
+            else
+                n1 = n;
             ++count;
         }
         return count == 2u;
     }
-    if (shape.kind != 4u) return false;
+    if (shape.kind != 4u)
+        return false;
     uint asset = assetIDs[shape.collider];
-    if (asset == 0xFFFFFFFFu) return false;
+    if (asset == 0xFFFFFFFFu)
+        return false;
     ConvexHullGPU hull = hulls[asset];
-    if (localEdge >= hull.edgesLoops.y) return false;
+    if (localEdge >= hull.edgesLoops.y)
+        return false;
     ConvexEdgeGPU edge = edges[hull.edgesLoops.x + localEdge];
     NPCPolyFace f0 = npcPolyFace(shape, edge.endpointsFaces.z, assetIDs, hulls, faces);
     NPCPolyFace f1 = npcPolyFace(shape, edge.endpointsFaces.w, assetIDs, hulls, faces);
-    if (!f0.valid || !f1.valid) return false;
+    if (!f0.valid || !f1.valid)
+        return false;
     n0 = f0.normal;
     n1 = f1.normal;
     return true;
@@ -50,58 +61,82 @@ inline bool npcPolyEdgeFaceNormals(
 // between B's negated adjacent normals. Pairs that clearly cannot are pruned;
 // near-boundary and degenerate pairs are kept, so pruning never drops an axis
 // the complete search would have needed.
-inline bool npcEdgePairCannotBeMinkowskiFace(
-    float3 a, float3 b, float3 nb0, float3 nb1)
-{
+inline bool npcEdgePairCannotBeMinkowskiFace(float3 a, float3 b, float3 nb0, float3 nb1) {
     float3 c = -nb0, d = -nb1;
     float3 bxa = cross(b, a);
     float3 dxc = cross(d, c);
     float cba = dot(c, bxa), dba = dot(d, bxa);
     float adc = dot(a, dxc), bdc = dot(b, dxc);
-    if (!finite_bits(cba) || !finite_bits(dba)
-        || !finite_bits(adc) || !finite_bits(bdc)) return false;
+    if (!finite_bits(cba) || !finite_bits(dba) || !finite_bits(adc) || !finite_bits(bdc))
+        return false;
     const float eps = 1.0e-8f;
     return (cba * dba > eps) || (adc * bdc > eps) || (cba * bdc < -eps);
 }
 
-inline void npcFlushConvexQueryStats(
-    device atomic_uint* counters,
-    uint mpr, uint gjk, uint swapped, uint enlarged, uint face, uint sat,
-    uint satQueries, uint satEdgeAxes, uint satEdgePruned)
-{
-    if (mpr) atomic_fetch_add_explicit(&counters[CTR_CONVEX_MPR_ACCEPTED], mpr, memory_order_relaxed);
-    if (gjk) atomic_fetch_add_explicit(&counters[CTR_CONVEX_GJK_SEPARATED], gjk, memory_order_relaxed);
-    if (swapped) atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_SWAPPED], swapped, memory_order_relaxed);
-    if (enlarged) atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_ENLARGED], enlarged, memory_order_relaxed);
-    if (face) atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_FACE], face, memory_order_relaxed);
-    if (sat) atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_SAT], sat, memory_order_relaxed);
-    if (satQueries) atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], satQueries, memory_order_relaxed);
-    if (satEdgeAxes) atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
-    if (satEdgePruned) atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
+inline void npcFlushConvexQueryStats(device atomic_uint* counters,
+                                     uint mpr,
+                                     uint gjk,
+                                     uint swapped,
+                                     uint enlarged,
+                                     uint face,
+                                     uint sat,
+                                     uint satQueries,
+                                     uint satEdgeAxes,
+                                     uint satEdgePruned) {
+    if (mpr)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_MPR_ACCEPTED], mpr, memory_order_relaxed);
+    if (gjk)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_GJK_SEPARATED], gjk, memory_order_relaxed);
+    if (swapped)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_SWAPPED], swapped, memory_order_relaxed);
+    if (enlarged)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_ENLARGED], enlarged, memory_order_relaxed);
+    if (face)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_FACE], face, memory_order_relaxed);
+    if (sat)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_RECOVERED_SAT], sat, memory_order_relaxed);
+    if (satQueries)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], satQueries, memory_order_relaxed);
+    if (satEdgeAxes)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
+    if (satEdgePruned)
+        atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
 }
 
 // Complete polyhedral SAT for the rare polytope query that MPR/GJK cannot
 
 // certify. Unlike a box-face-only guess this includes hull faces and every
 // edge/edge cross axis, so floor-edge contacts are classified too.
-inline bool npcSATAxis(
-    thread const NPCShape& a, thread const NPCShape& b, float3 axis,
-    device const uint2* ranges, device const float4* vertices,
-    thread float& bestGap, thread float3& bestNormal)
-{
+inline bool npcSATAxis(thread const NPCShape& a,
+                       thread const NPCShape& b,
+                       float3 axis,
+                       device const uint2* ranges,
+                       device const float4* vertices,
+                       thread float& bestGap,
+                       thread float3& bestNormal) {
     float lengthSquared = dot(axis, axis);
-    if (!finite_bits(lengthSquared)) return false;
-    if (lengthSquared == 0.0f) return true; // exactly parallel edges
+    if (!finite_bits(lengthSquared))
+        return false;
+    if (lengthSquared == 0.0f)
+        return true; // exactly parallel edges
     float3 n = axis * rsqrt(lengthSquared);
-    if (!finite3(n)) return false;
+    if (!finite3(n))
+        return false;
     float aMax = dot(npcShapeSupport(a, n, ranges, vertices).point, n);
     float aMin = dot(npcShapeSupport(a, -n, ranges, vertices).point, n);
     float bMax = dot(npcShapeSupport(b, n, ranges, vertices).point, n);
     float bMin = dot(npcShapeSupport(b, -n, ranges, vertices).point, n);
     float forward = bMin - aMax, reverse = aMin - bMax;
-    if (!finite_bits(forward) || !finite_bits(reverse)) return false;
-    if (forward > bestGap) { bestGap = forward; bestNormal = n; }
-    if (reverse > bestGap) { bestGap = reverse; bestNormal = -n; }
+    if (!finite_bits(forward) || !finite_bits(reverse))
+        return false;
+    if (forward > bestGap) {
+        bestGap = forward;
+        bestNormal = n;
+    }
+    if (reverse > bestGap) {
+        bestGap = reverse;
+        bestNormal = -n;
+    }
     return true;
 }
 
@@ -114,44 +149,52 @@ inline bool npcSATAxis(
 // normal and both shapes' frame axes as an additional rejection bound.
 // Keep the MPR witnesses intact: projecting support vertices to a common
 // tangent midpoint does not generally put either point on its hull surface.
-inline float npcEnlargedSupportGap(
-    thread const NPCShape& a, thread const NPCShape& b,
-    device const uint2* ranges, device const float4* vertices,
-    thread const NPCResult& result)
-{
-    if (!result.valid || !finite_bits(result.signedDistance)) return -FLT_MAX;
+inline float npcEnlargedSupportGap(thread const NPCShape& a,
+                                   thread const NPCShape& b,
+                                   device const uint2* ranges,
+                                   device const float4* vertices,
+                                   thread const NPCResult& result) {
+    if (!result.valid || !finite_bits(result.signedDistance))
+        return -FLT_MAX;
     NPCShape localA, localB;
-    float3 origin; float4 rotation;
+    float3 origin;
+    float4 rotation;
     npcMakeAFrame(a, b, localA, localB, origin, rotation);
-    float bestGap = -FLT_MAX; float3 bestNormal = float3(1, 0, 0);
-    if (!npcSATAxis(localA, localB,
-            q_rotate(q_conj(rotation), result.normalAB),
-            ranges, vertices, bestGap, bestNormal)) return -FLT_MAX;
+    float bestGap = -FLT_MAX;
+    float3 bestNormal = float3(1, 0, 0);
+    if (!npcSATAxis(localA, localB, q_rotate(q_conj(rotation), result.normalAB), ranges, vertices, bestGap, bestNormal))
+        return -FLT_MAX;
     for (uint axis = 0u; axis < 3u; ++axis) {
-        float3 unit = float3(0); unit[axis] = 1.0f;
-        if (!npcSATAxis(localA, localB,
-                q_rotate(localA.rotation, unit), ranges, vertices,
-                bestGap, bestNormal)) return -FLT_MAX;
-        if (!npcSATAxis(localA, localB,
-                q_rotate(localB.rotation, unit), ranges, vertices,
-                bestGap, bestNormal)) return -FLT_MAX;
+        float3 unit = float3(0);
+        unit[axis] = 1.0f;
+        if (!npcSATAxis(localA, localB, q_rotate(localA.rotation, unit), ranges, vertices, bestGap, bestNormal))
+            return -FLT_MAX;
+        if (!npcSATAxis(localA, localB, q_rotate(localB.rotation, unit), ranges, vertices, bestGap, bestNormal))
+            return -FLT_MAX;
     }
     return bestGap;
 }
 
-inline NPCResult npcPolySATWitness(
-    thread const NPCShape& a, thread const NPCShape& b, float maxDistance,
-    device const uint2* ranges, device const float4* vertices,
-    device const uint* assetIDs, device const ConvexHullGPU* hulls,
-    device const ConvexFaceGPU* faces, device const uint* loops,
-    device const ConvexEdgeGPU* edges,
-    thread uint& edgeAxesTested, thread uint& edgePairsPruned)
-{
-    NPCResult out; out.valid = false; out.overlap = false;
-    if (!((a.kind == 0u || a.kind == 4u)
-        && (b.kind == 0u || b.kind == 4u))) return out;
+inline NPCResult npcPolySATWitness(thread const NPCShape& a,
+                                   thread const NPCShape& b,
+                                   float maxDistance,
+                                   device const uint2* ranges,
+                                   device const float4* vertices,
+                                   device const uint* assetIDs,
+                                   device const ConvexHullGPU* hulls,
+                                   device const ConvexFaceGPU* faces,
+                                   device const uint* loops,
+                                   device const ConvexEdgeGPU* edges,
+                                   thread uint& edgeAxesTested,
+                                   thread uint& edgePairsPruned) {
+    NPCResult out;
+    out.valid = false;
+    out.overlap = false;
+    if (!((a.kind == 0u || a.kind == 4u) && (b.kind == 0u || b.kind == 4u)))
+        return out;
     NPCShape localA, localB;
-    float3 origin; float4 rotation;
+    float3 origin;
+    float4 rotation;
     npcMakeAFrame(a, b, localA, localB, origin, rotation);
     uint facesA = npcPolyFaceCount(localA, assetIDs, hulls);
     uint facesB = npcPolyFaceCount(localB, assetIDs, hulls);
@@ -161,56 +204,66 @@ inline NPCResult npcPolySATWitness(
     // Detailed rounded floors against small hardware exceed 16K edge axes.
     // Two supported 120-vertex rounded hulls can each have 300 edges.
     // 128K covers their complete 90K-axis query without truncation.
-    if (facesA == 0u || facesB == 0u || edgesA == 0u || edgesB == 0u
-        || facesA > 2048u || facesB > 2048u
-        || edgesA > 2048u || edgesB > 2048u
-        || edgesA * edgesB > 131072u) return out;
-    float bestGap = -FLT_MAX; float3 bestNormal = float3(1,0,0);
+    if (facesA == 0u || facesB == 0u || edgesA == 0u || edgesB == 0u || facesA > 2048u || facesB > 2048u
+        || edgesA > 2048u || edgesB > 2048u || edgesA * edgesB > 131072u)
+        return out;
+    float bestGap = -FLT_MAX;
+    float3 bestNormal = float3(1, 0, 0);
     for (uint side = 0u; side < 2u; ++side) {
         NPCShape shape = side == 0u ? localA : localB;
         uint count = side == 0u ? facesA : facesB;
         for (uint f = 0u; f < count; ++f) {
             NPCPolyFace face = npcPolyFace(shape, f, assetIDs, hulls, faces);
-            if (!face.valid || !npcSATAxis(localA, localB, face.normal,
-                ranges, vertices, bestGap, bestNormal)) return out;
+            if (!face.valid || !npcSATAxis(localA, localB, face.normal, ranges, vertices, bestGap, bestNormal))
+                return out;
         }
     }
     for (uint i = 0u; i < edgesA; ++i) {
         NPCPolyEdge ea = npcPolyEdge(localA, i, assetIDs, hulls, edges, vertices);
-        if (!ea.valid) { if (ea.degenerate) continue; return out; }
+        if (!ea.valid) {
+            if (ea.degenerate)
+                continue;
+            return out;
+        }
         float3 na0 = float3(0), na1 = float3(0);
         bool arcsA = npcPolyEdgeFaceNormals(localA, i, assetIDs, hulls, faces, edges, na0, na1);
         for (uint j = 0u; j < edgesB; ++j) {
             float3 nb0 = float3(0), nb1 = float3(0);
-            if (arcsA
-                && npcPolyEdgeFaceNormals(localB, j, assetIDs, hulls, faces, edges, nb0, nb1)
+            if (arcsA && npcPolyEdgeFaceNormals(localB, j, assetIDs, hulls, faces, edges, nb0, nb1)
                 && npcEdgePairCannotBeMinkowskiFace(na0, na1, nb0, nb1)) {
                 ++edgePairsPruned;
                 continue;
             }
             NPCPolyEdge eb = npcPolyEdge(localB, j, assetIDs, hulls, edges, vertices);
-            if (!eb.valid) { if (eb.degenerate) continue; return out; }
+            if (!eb.valid) {
+                if (eb.degenerate)
+                    continue;
+                return out;
+            }
             ++edgeAxesTested;
-            if (!npcSATAxis(localA, localB,
-                cross(ea.b - ea.a, eb.b - eb.a),
-                ranges, vertices, bestGap, bestNormal)) return out;
+            if (!npcSATAxis(localA, localB, cross(ea.b - ea.a, eb.b - eb.a), ranges, vertices, bestGap, bestNormal))
+                return out;
         }
     }
     // A separation certified beyond the detection band is an answer, not a
     // failure: the caller discards any pair whose distance exceeds its band,
     // and maxDistance bounds that band. The slack scales with the projected
     // magnitudes so a room-sized slab and a small prop share one rule.
-    float bandSlack = 8.0f * FLT_EPSILON * (fabs(maxDistance)
-        + fabs(dot(npcShapeSupport(localA, bestNormal, ranges, vertices).point, bestNormal))
-        + fabs(dot(npcShapeSupport(localB, -bestNormal, ranges, vertices).point, bestNormal)));
+    float bandSlack =
+        8.0f * FLT_EPSILON
+        * (fabs(maxDistance) + fabs(dot(npcShapeSupport(localA, bestNormal, ranges, vertices).point, bestNormal))
+           + fabs(dot(npcShapeSupport(localB, -bestNormal, ranges, vertices).point, bestNormal)));
     if (bestGap > maxDistance + bandSlack) {
         // Support points along the certified axis, not a closest-point pair:
         // the caller discards a pair beyond its band before reading them.
         out.pointA = npcShapeSupport(localA, bestNormal, ranges, vertices).point;
         out.pointB = npcShapeSupport(localB, -bestNormal, ranges, vertices).point;
-        out.normalAB = bestNormal; out.signedDistance = bestGap;
-        out.featureA = NPC_FEATURE_SMOOTH; out.featureB = NPC_FEATURE_SMOOTH;
-        out.valid = true; out.overlap = false;
+        out.normalAB = bestNormal;
+        out.signedDistance = bestGap;
+        out.featureA = NPC_FEATURE_SMOOTH;
+        out.featureB = NPC_FEATURE_SMOOTH;
+        out.valid = true;
+        out.overlap = false;
         return npcResultFromAFrame(out, origin, rotation);
     }
     if (bestGap > 0.0f) {
@@ -224,53 +277,70 @@ inline NPCResult npcPolySATWitness(
         float supportB = dot(npcShapeSupport(localB, -bestNormal, ranges, vertices).point, bestNormal);
         for (uint i = 0u; i < countA; ++i) {
             NPCPolyEdge ea = npcPolyEdge(localA, i, assetIDs, hulls, edges, vertices);
-            if (!ea.valid) { if (ea.degenerate) continue; return out; }
-            if (min(fabs(dot(ea.a, bestNormal)-supportA),
-                    fabs(dot(ea.b, bestNormal)-supportA)) > 5.0e-5f) continue;
+            if (!ea.valid) {
+                if (ea.degenerate)
+                    continue;
+                return out;
+            }
+            if (min(fabs(dot(ea.a, bestNormal) - supportA), fabs(dot(ea.b, bestNormal) - supportA)) > 5.0e-5f)
+                continue;
             for (uint j = 0u; j < countB; ++j) {
                 NPCPolyEdge eb = npcPolyEdge(localB, j, assetIDs, hulls, edges, vertices);
-                if (!eb.valid) { if (eb.degenerate) continue; return out; }
-                if (min(fabs(dot(eb.a, bestNormal)-supportB),
-                        fabs(dot(eb.b, bestNormal)-supportB)) > 5.0e-5f) continue;
+                if (!eb.valid) {
+                    if (eb.degenerate)
+                        continue;
+                    return out;
+                }
+                if (min(fabs(dot(eb.a, bestNormal) - supportB), fabs(dot(eb.b, bestNormal) - supportB)) > 5.0e-5f)
+                    continue;
                 float3 pa, pb;
                 npClosestSegSeg(ea.a, ea.b, eb.a, eb.b, pa, pb);
-                float distance = length(pb-pa);
-                if (!finite3(pa) || !finite3(pb) || !finite_bits(distance)
-                    || distance <= 0.0f || fabs(distance-bestGap) > 5.0e-5f) continue;
-                out.pointA=pa; out.pointB=pb; out.signedDistance=distance;
-                out.normalAB=(pb-pa)/distance;
-                out.featureA=(localA.kind==4u ? NPC_FEATURE_HULL_EDGE : NPC_FEATURE_BOX_EDGE) | i;
-                out.featureB=(localB.kind==4u ? NPC_FEATURE_HULL_EDGE : NPC_FEATURE_BOX_EDGE) | j;
-                out.valid=true; out.overlap=false;
+                float distance = length(pb - pa);
+                if (!finite3(pa) || !finite3(pb) || !finite_bits(distance) || distance <= 0.0f
+                    || fabs(distance - bestGap) > 5.0e-5f)
+                    continue;
+                out.pointA = pa;
+                out.pointB = pb;
+                out.signedDistance = distance;
+                out.normalAB = (pb - pa) / distance;
+                out.featureA = (localA.kind == 4u ? NPC_FEATURE_HULL_EDGE : NPC_FEATURE_BOX_EDGE) | i;
+                out.featureB = (localB.kind == 4u ? NPC_FEATURE_HULL_EDGE : NPC_FEATURE_BOX_EDGE) | j;
+                out.valid = true;
+                out.overlap = false;
                 return npcResultFromAFrame(out, origin, rotation);
             }
         }
     }
-    NPCManifoldContact contacts[MAX_CONTACTS]; uint attempts = 0u;
-    int count = npcBuildPolyhedralManifold(localA, localB, bestNormal, maxDistance,
-        ranges, vertices, assetIDs, hulls, faces, loops, edges, contacts, attempts);
+    NPCManifoldContact contacts[MAX_CONTACTS];
+    uint attempts = 0u;
+    int count = npcBuildPolyhedralManifold(localA, localB, bestNormal, maxDistance, ranges, vertices, assetIDs, hulls,
+                                           faces, loops, edges, contacts, attempts);
     if (count == 0 && bestGap > maxDistance) {
         // Just beyond the band edge the clipper may keep no contact. The
         // caller discards this certified separation before reading points.
         out.pointA = npcShapeSupport(localA, bestNormal, ranges, vertices).point;
         out.pointB = npcShapeSupport(localB, -bestNormal, ranges, vertices).point;
-        out.normalAB = bestNormal; out.signedDistance = bestGap;
-        out.featureA = NPC_FEATURE_SMOOTH; out.featureB = NPC_FEATURE_SMOOTH;
-        out.valid = true; out.overlap = false;
+        out.normalAB = bestNormal;
+        out.signedDistance = bestGap;
+        out.featureA = NPC_FEATURE_SMOOTH;
+        out.featureB = NPC_FEATURE_SMOOTH;
+        out.valid = true;
+        out.overlap = false;
         return npcResultFromAFrame(out, origin, rotation);
     }
     // Reconstruct actual surface witnesses, not unrelated support vertices.
     for (int i = 0; i < count; ++i) {
-        out.pointA = contacts[i].pointA; out.pointB = contacts[i].pointB;
+        out.pointA = contacts[i].pointA;
+        out.pointB = contacts[i].pointB;
         out.normalAB = bestNormal;
         out.signedDistance = dot(out.pointB - out.pointA, bestNormal);
-        out.featureA = contacts[i].features.x; out.featureB = contacts[i].features.y;
+        out.featureA = contacts[i].features.x;
+        out.featureB = contacts[i].features.y;
         // For separation, SAT is only a lower bound. A surface witness must
         // attain that bound before it can serve as a closest-point result.
         out.overlap = true;
         out.valid = bestGap <= 0.0f ? out.signedDistance <= 0.0f
-            : out.signedDistance > 0.0f
-                && fabs(out.signedDistance - bestGap) <= 5.0e-5f;
+                                    : out.signedDistance > 0.0f && fabs(out.signedDistance - bestGap) <= 5.0e-5f;
         if (npcCorrectedMPRInAFrameIsConsistent(out)) {
             out.overlap = bestGap <= 0.0f;
             return npcResultFromAFrame(out, origin, rotation);
@@ -286,63 +356,97 @@ inline NPCResult npcPolySATWitness(
 // certify the chosen distance against the shapes' opposing support planes.
 // Work in the polyhedron frame to keep the certificate translation stable.
 // Core-intersection/uncertified cases remain invalid and fail closed.
-inline NPCResult npcSmoothPolyWitness(
-    thread const NPCShape& a, thread const NPCShape& b,
-    device const uint2* ranges, device const float4* vertices,
-    device const uint* assets, device const ConvexHullGPU* hulls,
-    device const ConvexFaceGPU* faces, device const uint* indices)
-{
-    NPCResult out; out.valid=false; out.overlap=false;
+inline NPCResult npcSmoothPolyWitness(thread const NPCShape& a,
+                                      thread const NPCShape& b,
+                                      device const uint2* ranges,
+                                      device const float4* vertices,
+                                      device const uint* assets,
+                                      device const ConvexHullGPU* hulls,
+                                      device const ConvexFaceGPU* faces,
+                                      device const uint* indices) {
+    NPCResult out;
+    out.valid = false;
+    out.overlap = false;
     bool swap = a.kind == 1u || a.kind == 3u;
     NPCShape poly = swap ? b : a, smooth = swap ? a : b;
-    if ((poly.kind!=0u && poly.kind!=4u) || (smooth.kind!=1u && smooth.kind!=3u)) return out;
-    NPCShape p,s; float3 origin; float4 rotation;
-    npcMakeAFrame(poly,smooth,p,s,origin,rotation);
-    float radius = s.kind==1u ? s.dimensions.x*0.5f : s.dimensions.y;
-    float3 halfAxis = s.kind==1u ? float3(0) : q_rotate(s.rotation,float3(0,0,s.dimensions.x*0.5f));
-    float3 start=s.center-halfAxis, end=s.center+halfAxis;
-    float best=FLT_MAX; float3 core=0,surface=0; uint feature=0;
-    uint count=npcPolyFaceCount(p,assets,hulls);
-    for(uint f=0;f<count;f++) {
-        NPCPolyFace face=npcPolyFace(p,f,assets,hulls,faces);
-        if(!face.valid) return out;
-        for(uint endpoint=0;endpoint<2;endpoint++) {
-            float3 point=endpoint==0?start:end;
-            float gap=dot(face.normal,point)-face.distance;
-            float3 projected=point-gap*face.normal;
-            bool inside=true;
-            for(uint k=0;k<face.count;k++) {
+    if ((poly.kind != 0u && poly.kind != 4u) || (smooth.kind != 1u && smooth.kind != 3u))
+        return out;
+    NPCShape p, s;
+    float3 origin;
+    float4 rotation;
+    npcMakeAFrame(poly, smooth, p, s, origin, rotation);
+    float radius = s.kind == 1u ? s.dimensions.x * 0.5f : s.dimensions.y;
+    float3 halfAxis = s.kind == 1u ? float3(0) : q_rotate(s.rotation, float3(0, 0, s.dimensions.x * 0.5f));
+    float3 start = s.center - halfAxis, end = s.center + halfAxis;
+    float best = FLT_MAX;
+    float3 core = 0, surface = 0;
+    uint feature = 0;
+    uint count = npcPolyFaceCount(p, assets, hulls);
+    for (uint f = 0; f < count; f++) {
+        NPCPolyFace face = npcPolyFace(p, f, assets, hulls, faces);
+        if (!face.valid)
+            return out;
+        for (uint endpoint = 0; endpoint < 2; endpoint++) {
+            float3 point = endpoint == 0 ? start : end;
+            float gap = dot(face.normal, point) - face.distance;
+            float3 projected = point - gap * face.normal;
+            bool inside = true;
+            for (uint k = 0; k < face.count; k++) {
                 uint unused;
-                float3 v0=npcPolyFaceVertex(p,face,k,assets,hulls,indices,vertices,unused);
-                float3 v1=npcPolyFaceVertex(p,face,(k+1)%face.count,assets,hulls,indices,vertices,unused);
-                if(dot(cross(v1-v0,projected-v0),face.normal)<0) inside=false;
+                float3 v0 = npcPolyFaceVertex(p, face, k, assets, hulls, indices, vertices, unused);
+                float3 v1 = npcPolyFaceVertex(p, face, (k + 1) % face.count, assets, hulls, indices, vertices, unused);
+                if (dot(cross(v1 - v0, projected - v0), face.normal) < 0)
+                    inside = false;
             }
-            if(inside && gap*gap<best) {best=gap*gap;core=point;surface=projected;feature=npcFaceFeature(p,f);}
+            if (inside && gap * gap < best) {
+                best = gap * gap;
+                core = point;
+                surface = projected;
+                feature = npcFaceFeature(p, f);
+            }
         }
-        for(uint k=0;k<face.count;k++) {
+        for (uint k = 0; k < face.count; k++) {
             uint unused;
-            float3 v0=npcPolyFaceVertex(p,face,k,assets,hulls,indices,vertices,unused);
-            float3 v1=npcPolyFaceVertex(p,face,(k+1)%face.count,assets,hulls,indices,vertices,unused);
-            float3 x,y; npClosestSegSeg(start,end,v0,v1,x,y);
-            float d2=dot(x-y,x-y);
-            if(d2<best) {best=d2;core=x;surface=y;feature=npcFaceEdgeFeature(p,f,k);}
+            float3 v0 = npcPolyFaceVertex(p, face, k, assets, hulls, indices, vertices, unused);
+            float3 v1 = npcPolyFaceVertex(p, face, (k + 1) % face.count, assets, hulls, indices, vertices, unused);
+            float3 x, y;
+            npClosestSegSeg(start, end, v0, v1, x, y);
+            float d2 = dot(x - y, x - y);
+            if (d2 < best) {
+                best = d2;
+                core = x;
+                surface = y;
+                feature = npcFaceEdgeFeature(p, f, k);
+            }
         }
     }
-    if(!finite_bits(best) || best<=0 || best==FLT_MAX) return out;
-    float distance=sqrt(best); float3 normal=(core-surface)/distance;
-    NPCShapePoint hp=npcShapeSupport(p,normal,ranges,vertices);
-    NPCShapePoint sp=npcShapeSupport(s,-normal,ranges,vertices);
-    float lower=dot(sp.point-hp.point,normal), upper=distance-radius;
-    float error=32.0f*FLT_EPSILON*(length(s.center)+length(p.dimensions.xyz)+length(s.dimensions.xyz));
-    if(!finite_bits(lower) || fabs(upper-lower)>max(error,1.0e-9f)) return out;
-    out.valid=true;out.overlap=upper<=0;out.signedDistance=upper;
-    out.normalAB=normal;out.pointA=surface;out.pointB=core-radius*normal;
-    out.featureA=feature;out.featureB=NPC_FEATURE_SMOOTH | (s.kind==1u?1u:2u);
-    out=npcResultFromAFrame(out,origin,rotation);
-    if(swap) {
-        float3 point=out.pointA;out.pointA=out.pointB;out.pointB=point;
-        uint feat=out.featureA;out.featureA=out.featureB;out.featureB=feat;out.normalAB=-out.normalAB;
+    if (!finite_bits(best) || best <= 0 || best == FLT_MAX)
+        return out;
+    float distance = sqrt(best);
+    float3 normal = (core - surface) / distance;
+    NPCShapePoint hp = npcShapeSupport(p, normal, ranges, vertices);
+    NPCShapePoint sp = npcShapeSupport(s, -normal, ranges, vertices);
+    float lower = dot(sp.point - hp.point, normal), upper = distance - radius;
+    float error = 32.0f * FLT_EPSILON * (length(s.center) + length(p.dimensions.xyz) + length(s.dimensions.xyz));
+    if (!finite_bits(lower) || fabs(upper - lower) > max(error, 1.0e-9f))
+        return out;
+    out.valid = true;
+    out.overlap = upper <= 0;
+    out.signedDistance = upper;
+    out.normalAB = normal;
+    out.pointA = surface;
+    out.pointB = core - radius * normal;
+    out.featureA = feature;
+    out.featureB = NPC_FEATURE_SMOOTH | (s.kind == 1u ? 1u : 2u);
+    out = npcResultFromAFrame(out, origin, rotation);
+    if (swap) {
+        float3 point = out.pointA;
+        out.pointA = out.pointB;
+        out.pointB = point;
+        uint feat = out.featureA;
+        out.featureA = out.featureB;
+        out.featureB = feat;
+        out.normalAB = -out.normalAB;
     }
     return out;
 }
-

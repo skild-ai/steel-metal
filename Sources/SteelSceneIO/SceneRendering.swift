@@ -88,7 +88,8 @@ public enum SceneMeshRef: Decodable, Sendable, Equatable {
     /// A shared, content-addressed file (path relative to the scene folder): `nv` float32 xyz
     /// positions, then `ni` indices (u16 or u32) starting at byte `12 * nv`, then, when `uv`, `nv`
     /// float32 uv pairs starting at the next 4-byte boundary.
-    case file(path: String, vertexCount: Int, indexCount: Int, index16: Bool, hasUVs: Bool, texture: String?, crease: Bool)
+    case file(
+        path: String, vertexCount: Int, indexCount: Int, index16: Bool, hasUVs: Bool, texture: String?, crease: Bool)
 
     enum CodingKeys: String, CodingKey { case v, i, uv, texture, crease, file, nv, ni, index }
 
@@ -99,14 +100,17 @@ public enum SceneMeshRef: Decodable, Sendable, Equatable {
         if let path = try c.decodeIfPresent(String.self, forKey: .file) {
             let index = try c.decode(String.self, forKey: .index)
             guard index == "u16" || index == "u32" else {
-                throw DecodingError.dataCorruptedError(forKey: .index, in: c, debugDescription: "expected \"u16\" or \"u32\", found \"\(index)\"")
+                throw DecodingError.dataCorruptedError(
+                    forKey: .index, in: c, debugDescription: "expected \"u16\" or \"u32\", found \"\(index)\"")
             }
-            self = .file(path: path, vertexCount: try c.decode(Int.self, forKey: .nv),
-                         indexCount: try c.decode(Int.self, forKey: .ni), index16: index == "u16",
-                         hasUVs: try c.decode(Bool.self, forKey: .uv), texture: texture, crease: crease)
+            self = .file(
+                path: path, vertexCount: try c.decode(Int.self, forKey: .nv),
+                indexCount: try c.decode(Int.self, forKey: .ni), index16: index == "u16",
+                hasUVs: try c.decode(Bool.self, forKey: .uv), texture: texture, crease: crease)
         } else {
-            self = .inline(positions: try c.decode(BinRange.self, forKey: .v), indices: try c.decode(BinRange.self, forKey: .i),
-                           uvs: try c.decodeIfPresent(BinRange.self, forKey: .uv), texture: texture, crease: crease)
+            self = .inline(
+                positions: try c.decode(BinRange.self, forKey: .v), indices: try c.decode(BinRange.self, forKey: .i),
+                uvs: try c.decodeIfPresent(BinRange.self, forKey: .uv), texture: texture, crease: crease)
         }
     }
 }
@@ -135,15 +139,18 @@ public struct SceneRendering: Sendable {
     public func mesh(_ ref: SceneMeshRef, field: String = "visuals[].mesh") throws -> SceneVisualMesh {
         switch ref {
         case let .inline(v, i, uv, texture, crease):
-            return SceneVisualMesh(positions: try binary.floats(v, field: field + ".v"),
-                                   indices: try binary.uints(i, field: field + ".i"),
-                                   uvs: try uv.map { try binary.floats($0, field: field + ".uv") },
-                                   texture: texture, crease: crease)
+            return SceneVisualMesh(
+                positions: try binary.floats(v, field: field + ".v"),
+                indices: try binary.uints(i, field: field + ".i"),
+                uvs: try uv.map { try binary.floats($0, field: field + ".uv") },
+                texture: texture, crease: crease)
         case let .file(path, nv, ni, index16, hasUVs, texture, crease):
             let url = folder.appendingPathComponent(path).standardizedFileURL
             let data: Data
             do { data = try Data(contentsOf: url) } catch {
-                throw SteelSceneError(.unreadableFile, file: path, field: field, "cannot read shared mesh file (\(error.localizedDescription))")
+                throw SteelSceneError(
+                    .unreadableFile, file: path, field: field,
+                    "cannot read shared mesh file (\(error.localizedDescription))")
             }
             let file = SceneBinary(name: path, data: data)
             let indexOffset = 12 * nv
@@ -151,15 +158,20 @@ public struct SceneRendering: Sendable {
             let uvOffset = indexOffset + (indexBytes + 3) / 4 * 4
             let needed = hasUVs ? uvOffset + 8 * nv : indexOffset + indexBytes
             guard nv >= 0, ni >= 0, needed <= data.count else {
-                throw SteelSceneError(.binaryOutOfBounds, file: path, field: field,
-                                      "\(nv) vertices and \(ni) \(index16 ? "u16" : "u32") indices\(hasUVs ? " with UVs" : "") need \(needed) bytes; the file has \(data.count)")
+                throw SteelSceneError(
+                    .binaryOutOfBounds, file: path, field: field,
+                    "\(nv) vertices and \(ni) \(index16 ? "u16" : "u32") indices\(hasUVs ? " with UVs" : "") need \(needed) bytes; the file has \(data.count)"
+                )
             }
-            let indices = index16 ? file.readU16(byteOffset: indexOffset, count: ni).map(UInt32.init)
-                                  : file.read(byteOffset: indexOffset, count: ni) { $0 }
-            return SceneVisualMesh(positions: file.read(byteOffset: 0, count: 3 * nv) { Float(bitPattern: $0) },
-                                   indices: indices,
-                                   uvs: hasUVs ? file.read(byteOffset: uvOffset, count: 2 * nv) { Float(bitPattern: $0) } : nil,
-                                   texture: texture, crease: crease)
+            let indices =
+                index16
+                ? file.readU16(byteOffset: indexOffset, count: ni).map(UInt32.init)
+                : file.read(byteOffset: indexOffset, count: ni) { $0 }
+            return SceneVisualMesh(
+                positions: file.read(byteOffset: 0, count: 3 * nv) { Float(bitPattern: $0) },
+                indices: indices,
+                uvs: hasUVs ? file.read(byteOffset: uvOffset, count: 2 * nv) { Float(bitPattern: $0) } : nil,
+                texture: texture, crease: crease)
         }
     }
 

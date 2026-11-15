@@ -49,18 +49,22 @@ extension SteelSceneError {
     static func from(_ error: DecodingError, file: String) -> SteelSceneError {
         switch error {
         case let .keyNotFound(key, context):
-            return SteelSceneError(.missingKey, file: file, field: path(context.codingPath + [key]),
-                                   "required key \"\(key.stringValue)\" is missing")
+            return SteelSceneError(
+                .missingKey, file: file, field: path(context.codingPath + [key]),
+                "required key \"\(key.stringValue)\" is missing")
         case let .typeMismatch(type, context):
-            return SteelSceneError(.typeMismatch, file: file, field: path(context.codingPath),
-                                   "expected \(describe(type)); \(context.debugDescription)")
+            return SteelSceneError(
+                .typeMismatch, file: file, field: path(context.codingPath),
+                "expected \(describe(type)); \(context.debugDescription)")
         case let .valueNotFound(type, context):
-            return SteelSceneError(.typeMismatch, file: file, field: path(context.codingPath),
-                                   "expected \(describe(type)), found null")
+            return SteelSceneError(
+                .typeMismatch, file: file, field: path(context.codingPath),
+                "expected \(describe(type)), found null")
         case let .dataCorrupted(context):
             if context.codingPath.isEmpty {
-                return SteelSceneError(.malformedJSON, file: file, field: "",
-                                       "not valid JSON (\(context.underlyingError.map { "\($0)" } ?? context.debugDescription))")
+                return SteelSceneError(
+                    .malformedJSON, file: file, field: "",
+                    "not valid JSON (\(context.underlyingError.map { "\($0)" } ?? context.debugDescription))")
             }
             return SteelSceneError(.typeMismatch, file: file, field: path(context.codingPath), context.debugDescription)
         @unknown default:

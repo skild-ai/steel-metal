@@ -73,8 +73,9 @@ public final class SettingsModel: ObservableObject {
             }
             var shown = content
             if collision, let shapes = content.collisionVisuals { shown.visuals = shapes }
-            let next = try ConcurrentSessionPlayer.make(shown, settings: settings, playing: current.isPlaying,
-                                                        speed: current.speed, textures: stage.textures)
+            let next = try ConcurrentSessionPlayer.make(
+                shown, settings: settings, playing: current.isPlaying,
+                speed: current.speed, textures: stage.textures)
             try stage.replace(player: next)
             baseContent = content
             choices = new

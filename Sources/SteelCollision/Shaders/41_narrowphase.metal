@@ -10,78 +10,75 @@ using namespace metal;
 // dispatch the convex kernel.
 // ============================================================================
 
-inline void npWriteManifold(
-    device ContactManifold& m,
-    thread const NPPair& p,
-    thread const NPPairContacts& found,
-    bool roundA, bool roundB,
-    device const float2* colliderFriction,   // static, dynamic
-    constant CollisionParams& P)
-{
+inline void npWriteManifold(device ContactManifold& m,
+                            thread const NPPair& p,
+                            thread const NPPairContacts& found,
+                            bool roundA,
+                            bool roundB,
+                            device const float2* colliderFriction, // static, dynamic
+                            constant CollisionParams& P) {
     m.colliders = uint4(p.ia, p.ib, 0u, 0u);
     if (found.count == 0) {
         m.header = uint4(p.ba, p.bb, 0u, 0u);
         return;
     }
-    float staticFriction = combine_friction(
-        colliderFriction[p.ia].x, colliderFriction[p.ib].x, P.frictionCombineMode);
-    float dynamicFriction = combine_friction(
-        colliderFriction[p.ia].y, colliderFriction[p.ib].y, P.frictionCombineMode);
-    m.header = uint4(p.ba, p.bb, uint(found.count),
-                     (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
+    float staticFriction = combine_friction(colliderFriction[p.ia].x, colliderFriction[p.ib].x, P.frictionCombineMode);
+    float dynamicFriction = combine_friction(colliderFriction[p.ia].y, colliderFriction[p.ib].y, P.frictionCombineMode);
+    m.header =
+        uint4(p.ba, p.bb, uint(found.count), (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
     m.normalFriction = float4(-found.normalBA, dynamicFriction);
     m.material = float4(staticFriction, 0, 0, 0);
     float4 qAc = q_conj(p.qBodyA);
     float4 qBc = q_conj(p.qBodyB);
     for (int i = 0; i < found.count; i++) {
-        float3 rA = roundA ? (found.contacts[i].xA - p.bodyPA)
-                           : q_rotate(qAc, found.contacts[i].xA - p.bodyPA);
-        float3 rB = roundB ? (found.contacts[i].xB - p.bodyPB)
-                           : q_rotate(qBc, found.contacts[i].xB - p.bodyPB);
+        float3 rA = roundA ? (found.contacts[i].xA - p.bodyPA) : q_rotate(qAc, found.contacts[i].xA - p.bodyPA);
+        float3 rB = roundB ? (found.contacts[i].xB - p.bodyPB) : q_rotate(qBc, found.contacts[i].xB - p.bodyPB);
         m.anchorA[i] = float4(rA, as_type<float>(found.contacts[i].feature));
         m.anchorB[i] = float4(rB, 0.0f);
     }
 }
 
 template <bool CONVEX_PASS>
-inline void npCollidePass(
-    device const float4* posLin,
-    device const float4* posAng,
-    device const float4* velLin,
-    device const float4* velAng,
-    device const uint2* pairs,
-    device atomic_uint* counters,
-    device ContactManifold* manifolds,
-    constant CollisionParams& P,
-    device const uint* colliderOwner,
-    device const uint* shapeType,
-    device const float4* shape,                  // xyz size, w bounding radius
-    device const float4* colliderLocalPosition,
-    device const float4* colliderLocalRotation,
-    device const float2* colliderFriction,
-    device const uint2* colliderHullRange,
-    device const float4* convexHullVertices,
-    device const uint* colliderConvexAssetID,
-    device const ConvexHullGPU* convexHulls,
-    device const ConvexFaceGPU* convexFaces,
-    device const uint* convexFaceVertexIndices,
-    device const ConvexEdgeGPU* convexEdges,
-    device atomic_uint* convexQueryPoison,
-    uint gid)
-{
+inline void npCollidePass(device const float4* posLin,
+                          device const float4* posAng,
+                          device const float4* velLin,
+                          device const float4* velAng,
+                          device const uint2* pairs,
+                          device atomic_uint* counters,
+                          device ContactManifold* manifolds,
+                          constant CollisionParams& P,
+                          device const uint* colliderOwner,
+                          device const uint* shapeType,
+                          device const float4* shape, // xyz size, w bounding radius
+                          device const float4* colliderLocalPosition,
+                          device const float4* colliderLocalRotation,
+                          device const float2* colliderFriction,
+                          device const uint2* colliderHullRange,
+                          device const float4* convexHullVertices,
+                          device const uint* colliderConvexAssetID,
+                          device const ConvexHullGPU* convexHulls,
+                          device const ConvexFaceGPU* convexFaces,
+                          device const uint* convexFaceVertexIndices,
+                          device const ConvexEdgeGPU* convexEdges,
+                          device atomic_uint* convexQueryPoison,
+                          uint gid) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    if (gid >= numPairs) return;
+    if (gid >= numPairs)
+        return;
 
     uint2 pair = pairs[gid];
     NPPair p;
-    p.ia = pair.x; p.ib = pair.y;
+    p.ia = pair.x;
+    p.ib = pair.y;
     p.stA = shapeType[p.ia] & SHAPE_KIND_MASK;
     p.stB = shapeType[p.ib] & SHAPE_KIND_MASK;
     bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL;
     // Reject the other pass's pairs before loading poses.
-    if (CONVEX_PASS != hullPair) return;
+    if (CONVEX_PASS != hullPair)
+        return;
 
-    p.ba = colliderOwner[p.ia]; p.bb = colliderOwner[p.ib];
+    p.ba = colliderOwner[p.ia];
+    p.bb = colliderOwner[p.ib];
     p.bodyPA = posLin[p.ba].xyz;
     p.bodyPB = posLin[p.bb].xyz;
     p.qBodyA = posAng[p.ba];
@@ -95,10 +92,16 @@ inline void npCollidePass(
     p.relVel = p.vB - p.vA;
     p.shapeA = shape[p.ia];
     p.shapeB = shape[p.ib];
-    p.A.center = p.centerA; p.A.half3_ = p.shapeA.xyz * 0.5f;
-    p.A.ax0 = q_rotate(p.qA, float3(1,0,0)); p.A.ax1 = q_rotate(p.qA, float3(0,1,0)); p.A.ax2 = q_rotate(p.qA, float3(0,0,1));
-    p.B.center = p.centerB; p.B.half3_ = p.shapeB.xyz * 0.5f;
-    p.B.ax0 = q_rotate(p.qB, float3(1,0,0)); p.B.ax1 = q_rotate(p.qB, float3(0,1,0)); p.B.ax2 = q_rotate(p.qB, float3(0,0,1));
+    p.A.center = p.centerA;
+    p.A.half3_ = p.shapeA.xyz * 0.5f;
+    p.A.ax0 = q_rotate(p.qA, float3(1, 0, 0));
+    p.A.ax1 = q_rotate(p.qA, float3(0, 1, 0));
+    p.A.ax2 = q_rotate(p.qA, float3(0, 0, 1));
+    p.B.center = p.centerB;
+    p.B.half3_ = p.shapeB.xyz * 0.5f;
+    p.B.ax0 = q_rotate(p.qB, float3(1, 0, 0));
+    p.B.ax1 = q_rotate(p.qB, float3(0, 1, 0));
+    p.B.ax2 = q_rotate(p.qB, float3(0, 0, 1));
 
     bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
     bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
@@ -108,9 +111,8 @@ inline void npCollidePass(
 
     NPPairContacts found;
     if (CONVEX_PASS) {
-        npHullPairContacts(p, P, counters, colliderHullRange, convexHullVertices,
-            colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices,
-            convexEdges, convexQueryPoison, found);
+        npHullPairContacts(p, P, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
+                           convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, found);
     } else if (capsulePair && !torusPair) {
         npCapsulePairContacts(p, P, found);
     } else if (torusPair) {
@@ -126,38 +128,28 @@ inline void npCollidePass(
     npWriteManifold(manifolds[gid], p, found, roundA, roundB, colliderFriction, P);
 }
 
-#define NARROWPHASE_KERNEL(NAME, CONVEX)                                        \
-kernel void NAME(                                                               \
-    device const float4* posLin                  [[buffer(0)]],                 \
-    device const float4* posAng                  [[buffer(1)]],                 \
-    device const float4* velLin                  [[buffer(2)]],                 \
-    device const float4* velAng                  [[buffer(3)]],                 \
-    device const uint2* pairs                    [[buffer(4)]],                 \
-    device atomic_uint* counters                 [[buffer(5)]],                 \
-    device ContactManifold* manifolds            [[buffer(6)]],                 \
-    constant CollisionParams& P                  [[buffer(7)]],                 \
-    device const uint* colliderOwner             [[buffer(8)]],                 \
-    device const uint* shapeType                 [[buffer(9)]],                 \
-    device const float4* shape                   [[buffer(10)]],                \
-    device const float4* colliderLocalPosition   [[buffer(11)]],                \
-    device const float4* colliderLocalRotation   [[buffer(12)]],                \
-    device const float2* colliderFriction        [[buffer(13)]],                \
-    device const uint2* colliderHullRange        [[buffer(14)]],                \
-    device const float4* convexHullVertices      [[buffer(15)]],                \
-    device const uint* colliderConvexAssetID     [[buffer(16)]],                \
-    device const ConvexHullGPU* convexHulls      [[buffer(17)]],                \
-    device const ConvexFaceGPU* convexFaces      [[buffer(18)]],                \
-    device const uint* convexFaceVertexIndices   [[buffer(19)]],                \
-    device const ConvexEdgeGPU* convexEdges      [[buffer(20)]],                \
-    device atomic_uint* convexQueryPoison        [[buffer(21)]],                \
-    uint gid                                     [[thread_position_in_grid]])   \
-{                                                                               \
-    npCollidePass<CONVEX>(posLin, posAng, velLin, velAng, pairs, counters,      \
-        manifolds, P, colliderOwner, shapeType, shape, colliderLocalPosition,   \
-        colliderLocalRotation, colliderFriction, colliderHullRange,             \
-        convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,    \
-        convexFaceVertexIndices, convexEdges, convexQueryPoison, gid);          \
-}
+#define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
+    kernel void NAME(                                                                                                  \
+        device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],                          \
+        device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],                          \
+        device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],                           \
+        device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],                    \
+        device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],                    \
+        device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],          \
+        device const float4* colliderLocalRotation [[buffer(12)]],                                                     \
+        device const float2* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],    \
+        device const float4* convexHullVertices [[buffer(15)]],                                                        \
+        device const uint* colliderConvexAssetID [[buffer(16)]],                                                       \
+        device const ConvexHullGPU* convexHulls [[buffer(17)]],                                                        \
+        device const ConvexFaceGPU* convexFaces [[buffer(18)]],                                                        \
+        device const uint* convexFaceVertexIndices [[buffer(19)]],                                                     \
+        device const ConvexEdgeGPU* convexEdges [[buffer(20)]], device atomic_uint* convexQueryPoison [[buffer(21)]],  \
+        uint gid [[thread_position_in_grid]]) {                                                                        \
+        npCollidePass<CONVEX>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner, shapeType, \
+                              shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,                   \
+                              colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,  \
+                              convexFaceVertexIndices, convexEdges, convexQueryPoison, gid);                           \
+    }
 
 NARROWPHASE_KERNEL(np_collide_analytic, false)
 NARROWPHASE_KERNEL(np_collide_convex, true)

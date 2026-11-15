@@ -98,8 +98,10 @@ public struct CompiledSolverSettings: Sendable {
 extension SceneCompiler {
     /// Maps the scene's `solver` object (and top-level `iterations`) onto Steel options. `dt` is the
     /// substep length; `report` throws in strict mode.
-    static func solverSettings(_ scene: SteelScene, dt: Double,
-                               report: (SceneCompileIssue) throws -> Void) throws -> CompiledSolverSettings {
+    static func solverSettings(
+        _ scene: SteelScene, dt: Double,
+        report: (SceneCompileIssue) throws -> Void
+    ) throws -> CompiledSolverSettings {
         let raw = scene.solver.raw
         // Newton's integration and contact/limit treatment (semi-implicit Euler, no diagonal load,
         // Steel's bias without impact targets, speed-aware limit gate); scene values override below.
@@ -113,22 +115,25 @@ extension SceneCompiler {
 
         o.iterations = scene.document.iterations
         if let sub = scene.solver.integer("iterations"), sub != scene.document.iterations {
-            try reject("iterations", "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use")
+            try reject(
+                "iterations",
+                "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use"
+            )
         }
         o.velocityIterations = scene.solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
-        o.contactRegularization = Float(number("contact_regularization") ?? 0)   // Steel 0.01
-        o.beta = Float(number("baumgarte") ?? 0.2)                                // Steel 0.1
+        o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
+        o.beta = Float(number("baumgarte") ?? 0.2)  // Steel 0.1
         o.cfm = Float(number("cfm") ?? 1e-6)
         o.omega = Float(number("relaxation") ?? 1)
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
-        o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)   // Steel 1.5
-        o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0) // Steel 0.9
+        o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
+        o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
         o.massMatrixInterval = max(scene.solver.integer("update_mass_matrix_interval") ?? 1, 1)
         o.sleepEnabled = bool("enable_sleeping") ?? false
-        o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)       // Steel 0.004
-        o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)     // Steel 0.04
-        o.sleepSteps = max(Int((( number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
+        o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
+        o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
+        o.sleepSteps = max(Int(((number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
         // Steel bounds depenetration per body only when authored (default unbounded); Steel caps it
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
@@ -149,14 +154,18 @@ extension SceneCompiler {
         // friction patches (`friction_anchor_beta`, None selects 0.2, 0 point friction) and the
         // material combine modes.
         if let mode = string("friction_mode"), mode != "fixed_normal" {
-            try reject("friction_mode", "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); Steel implements \"fixed_normal\"")
+            try reject(
+                "friction_mode",
+                "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); Steel implements \"fixed_normal\""
+            )
         }
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
                 try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
-                return CompiledSolverSettings(options: o, articulatedContactResponse: "immediate",
-                                              jointLimits: false, jointVelocityLimits: false, restitution: true,
-                                              driveMode: "augmented")
+                return CompiledSolverSettings(
+                    options: o, articulatedContactResponse: "immediate",
+                    jointLimits: false, jointVelocityLimits: false, restitution: true,
+                    driveMode: "augmented")
             }
             o.frictionAnchorBeta = Float(value)
         }
@@ -173,17 +182,27 @@ extension SceneCompiler {
         }
         o.frictionCombine = try combine("friction_combine")
         o.restitutionCombine = try combine("restitution_combine")
-        for (key, apply) in [("free_rigid_torsional_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidTorsionalFriction = v }),
-                             ("free_rigid_rolling_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidRollingFriction = v })] {
+        for (key, apply) in [
+            (
+                "free_rigid_torsional_friction",
+                { (o: inout SteelOptions, v: Float) in o.freeRigidTorsionalFriction = v }
+            ),
+            ("free_rigid_rolling_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidRollingFriction = v }),
+        ] {
             guard let value = raw[key], !value.isNull else { continue }
-            if let x = value.doubleValue, x.isFinite, x >= 0 { apply(&o, Float(x)) }
-            else { try reject(key, "\(key) must be finite and non-negative [m], or null") }
+            if let x = value.doubleValue, x.isFinite, x >= 0 {
+                apply(&o, Float(x))
+            } else {
+                try reject(key, "\(key) must be finite and non-negative [m], or null")
+            }
         }
         o.contactSharedAnchor = bool("contact_shared_anchor") ?? false
         o.contactFrictionSharedAnchor = bool("contact_friction_shared_anchor") ?? false
         let frictionScale = number("contact_friction_scale") ?? 1
         if !(frictionScale.isFinite && frictionScale >= 0) {
-            try reject("contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)")
+            try reject(
+                "contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)"
+            )
         }
 
         let driveMode = string("drive_mode") ?? "augmented"
@@ -237,11 +256,14 @@ extension SceneCompiler {
     /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
     /// a scene compiled to a model runs the serial sweep; the colored step runs the scene folder
     /// itself (`ColoredSolver`).
-    static let coloredUnsupported = "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step packs the scene itself (steel-viewer scene <folder> --mode colored)"
+    static let coloredUnsupported =
+        "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step packs the scene itself (steel-viewer scene <folder> --mode colored)"
 
     /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
-    static func applyArticulatedContactResponse(_ response: String, to options: inout SteelOptions,
-                                                report: (SceneCompileIssue) throws -> Void) throws {
+    static func applyArticulatedContactResponse(
+        _ response: String, to options: inout SteelOptions,
+        report: (SceneCompileIssue) throws -> Void
+    ) throws {
         switch response {
         case "immediate":
             break
@@ -249,8 +271,10 @@ extension SceneCompiler {
             // A solver construction parameter (CompiledScene.configuration), not an SteelOptions field.
             break
         default:
-            try report(SceneCompileIssue(.solverOption, "solver.articulated_contact_response",
-                "unknown articulated contact response \"\(response)\""))
+            try report(
+                SceneCompileIssue(
+                    .solverOption, "solver.articulated_contact_response",
+                    "unknown articulated contact response \"\(response)\""))
         }
     }
 }

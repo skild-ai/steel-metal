@@ -47,8 +47,9 @@ public struct DemoContacts {
             throw DemoRunError.invalidConfiguration(
                 "prescribed rotating surfaces run with the contact producer in one world only")
         }
-        binding = try RigidContactBinding(template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfSteelBody,
-                                          worlds: worlds)
+        binding = try RigidContactBinding(
+            template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfSteelBody,
+            worlds: worlds)
     }
 
     /// Collision-scene body of every Steel body, all worlds, world-major.
@@ -70,11 +71,14 @@ final class DemoContactFeed {
     private let gpu: RigidContactGPUProducer?
     private let contactCapacity: Int
 
-    init(_ contacts: DemoContacts, model: SteelModel, options: SteelOptions, capacity: SteelCapacity,
-         backend: DemoBackend) throws {
+    init(
+        _ contacts: DemoContacts, model: SteelModel, options: SteelOptions, capacity: SteelCapacity,
+        backend: DemoBackend
+    ) throws {
         self.contacts = contacts
-        kinematics = SteelCPUSolver(model: model, options: options,
-                                   capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        kinematics = SteelCPUSolver(
+            model: model, options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
         contactCapacity = capacity.maxContactPairsPerWorld * collisionContactsPerPair * model.worldCount
         switch backend {
         case .cpu:

@@ -9,20 +9,26 @@ import SteelCore
 final class SteelChainTests: XCTestCase {
 
     /// N-link serial pendulum chain hanging from the world.
-    static func chain(links: Int, linkLength l: Float = 0.15,
-                      mass m: Float = 0.4) -> SteelArticulation {
+    static func chain(
+        links: Int, linkLength l: Float = 0.15,
+        mass m: Float = 0.4
+    ) -> SteelArticulation {
         var bodies: [SteelBody] = []
         var joints: [SteelJoint] = []
         let i0 = m * l * l / 12
         for k in 0..<links {
-            bodies.append(SteelBody(mass: m, inertia: F3(repeating: max(i0, 1e-5)),
-                                   com: F3(0, 0, -l / 2)))
-            joints.append(SteelJoint(
-                type: .revolute, parent: Int32(k - 1), child: Int32(k),
-                parentAnchor: Transform(position: k == 0 ? F3(0, 0, 1.5) : F3(0, 0, -l),
-                                        rotation: Quat(real: 1, imag: .zero)),
-                axis: k % 2 == 0 ? F3(0, 1, 0) : F3(1, 0, 0),
-                armature: 0.001))
+            bodies.append(
+                SteelBody(
+                    mass: m, inertia: F3(repeating: max(i0, 1e-5)),
+                    com: F3(0, 0, -l / 2)))
+            joints.append(
+                SteelJoint(
+                    type: .revolute, parent: Int32(k - 1), child: Int32(k),
+                    parentAnchor: Transform(
+                        position: k == 0 ? F3(0, 0, 1.5) : F3(0, 0, -l),
+                        rotation: Quat(real: 1, imag: .zero)),
+                    axis: k % 2 == 0 ? F3(0, 1, 0) : F3(1, 0, 0),
+                    armature: 0.001))
         }
         return SteelArticulation(bodies: bodies, joints: joints)
     }
@@ -31,30 +37,36 @@ final class SteelChainTests: XCTestCase {
     /// (free root + branches), 12 DOFs total.
     static func freeBaseBiped() -> SteelArticulation {
         var bodies: [SteelBody] = [
-            SteelBody(mass: 3, inertia: F3(0.05, 0.05, 0.03),
-                     shape: .box(F3(0.1, 0.08, 0.05))),
+            SteelBody(
+                mass: 3, inertia: F3(0.05, 0.05, 0.03),
+                shape: .box(F3(0.1, 0.08, 0.05)))
         ]
         var joints: [SteelJoint] = [
-            SteelJoint(type: .free, parent: -1, child: 0,
-                      parentAnchor: Transform(position: F3(0, 0, 0.6),
-                                              rotation: Quat(real: 1, imag: .zero))),
+            SteelJoint(
+                type: .free, parent: -1, child: 0,
+                parentAnchor: Transform(
+                    position: F3(0, 0, 0.6),
+                    rotation: Quat(real: 1, imag: .zero)))
         ]
         for (leg, sy) in [(0, Float(-0.06)), (1, Float(0.06))] {
             var parent: Int32 = 0
             for seg in 0..<3 {
                 let body = Int32(bodies.count)
-                bodies.append(SteelBody(mass: 0.5, inertia: F3(repeating: 0.002),
-                                       com: F3(0, 0, -0.09),
-                                       shape: seg == 2 ? .sphere(radius: 0.03) : .none,
-                                       friction: 0.8))
-                joints.append(SteelJoint(
-                    type: .revolute, parent: parent, child: body,
-                    parentAnchor: Transform(
-                        position: seg == 0 ? F3(0, sy, -0.05) : F3(0, 0, -0.18),
-                        rotation: Quat(real: 1, imag: .zero)),
-                    axis: F3(0, 1, 0), armature: 0.002,
-                    targetKe: 60, targetKd: 3,
-                    limitLower: -1.6, limitUpper: 1.6, velocityLimit: 12))
+                bodies.append(
+                    SteelBody(
+                        mass: 0.5, inertia: F3(repeating: 0.002),
+                        com: F3(0, 0, -0.09),
+                        shape: seg == 2 ? .sphere(radius: 0.03) : .none,
+                        friction: 0.8))
+                joints.append(
+                    SteelJoint(
+                        type: .revolute, parent: parent, child: body,
+                        parentAnchor: Transform(
+                            position: seg == 0 ? F3(0, sy, -0.05) : F3(0, 0, -0.18),
+                            rotation: Quat(real: 1, imag: .zero)),
+                        axis: F3(0, 1, 0), armature: 0.002,
+                        targetKe: 60, targetKd: 3,
+                        limitLower: -1.6, limitUpper: 1.6, velocityLimit: 12))
                 parent = body
                 _ = leg
             }
@@ -68,7 +80,7 @@ final class SteelChainTests: XCTestCase {
         let model = SteelModel(articulations: [Self.chain(links: 8)], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        state.q[0] = 1.5   // swing the first joint out
+        state.q[0] = 1.5  // swing the first joint out
         func energy() -> Float {
             solver.qdWork = state.qd
             solver.forwardKinematics(state)
@@ -81,7 +93,8 @@ final class SteelChainTests: XCTestCase {
                 let rCom = solver.bodyComWorld[b] - solver.articulationOrigin[0]
                 let vCom = v.lin + simd_cross(v.ang, rCom)
                 e += 0.5 * m * simd_length_squared(vCom)
-                let iW = simd_float3x3(solver.bodyQ[b].rotation)
+                let iW =
+                    simd_float3x3(solver.bodyQ[b].rotation)
                     * simd_float3x3(diagonal: model.bodyInertia[b])
                     * simd_float3x3(solver.bodyQ[b].rotation).transpose
                 e += 0.5 * simd_dot(v.ang, iW * v.ang)
@@ -100,12 +113,15 @@ final class SteelChainTests: XCTestCase {
         // Bound long-horizon error in the complete physical energy. Both
         // secular growth and excessive numerical dissipation are failures.
         let final = energy()
-        XCTAssertLessThan(final - e0, 0.05 * max(abs(e0), 1),
-                          "secular energy growth: \(final - e0) from \(e0)")
-        XCTAssertGreaterThan(final - e0, -0.12 * max(abs(e0), 1),
-                             "excess dissipation: \(final - e0) from \(e0)")
-        XCTAssertLessThan(maxExcursion, 0.25 * max(abs(e0), 1),
-                          "unbounded energy excursion \(maxExcursion)")
+        XCTAssertLessThan(
+            final - e0, 0.05 * max(abs(e0), 1),
+            "secular energy growth: \(final - e0) from \(e0)")
+        XCTAssertGreaterThan(
+            final - e0, -0.12 * max(abs(e0), 1),
+            "excess dissipation: \(final - e0) from \(e0)")
+        XCTAssertLessThan(
+            maxExcursion, 0.25 * max(abs(e0), 1),
+            "unbounded energy excursion \(maxExcursion)")
     }
 
     func testBipedDropsStandsAndMatchesMetal() throws {
@@ -135,8 +151,9 @@ final class SteelChainTests: XCTestCase {
         }
         // Trajectory agreement to fp32 contact-rich tolerance.
         for i in 0..<sc.q.count {
-            XCTAssertEqual(sc.q[i], sg.q[i], accuracy: 3e-2,
-                           "q[\(i)] diverged cpu=\(sc.q[i]) gpu=\(sg.q[i])")
+            XCTAssertEqual(
+                sc.q[i], sg.q[i], accuracy: 3e-2,
+                "q[\(i)] diverged cpu=\(sc.q[i]) gpu=\(sg.q[i])")
         }
     }
 
@@ -161,8 +178,9 @@ final class SteelChainTests: XCTestCase {
                 for k in 0...j { s += L[i * n + k] * L[j * n + k] }
                 // massMatrix() already folds armature + drive K into H.
                 let want = H[i * n + j]
-                XCTAssertEqual(s, want, accuracy: 1e-3 * max(1, abs(want)),
-                               "LL^T[\(i)][\(j)]")
+                XCTAssertEqual(
+                    s, want, accuracy: 1e-3 * max(1, abs(want)),
+                    "LL^T[\(i)][\(j)]")
             }
         }
     }

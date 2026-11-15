@@ -44,7 +44,8 @@ public struct SurfaceMesh {
 
     public init(vertices: [F3], normals: [F3], triangles: [(Int, Int, Int)]) {
         self.vertices = vertices
-        self.normals = normals.count == vertices.count
+        self.normals =
+            normals.count == vertices.count
             ? normals : Self.computeNormals(vertices: vertices, triangles: triangles)
         self.triangles = triangles
     }
@@ -63,11 +64,12 @@ public struct SurfaceMesh {
         func append(mesh: MDLMesh) throws {
             let desc = mesh.vertexDescriptor
             guard let posAttr = desc.attributeNamed(MDLVertexAttributePosition),
-                  let posLayout = desc.layouts[posAttr.bufferIndex] as? MDLVertexBufferLayout
+                let posLayout = desc.layouts[posAttr.bufferIndex] as? MDLVertexBufferLayout
             else { throw SurfaceMeshError.missingPositions(mesh.name) }
             let posBuffer = mesh.vertexBuffers[posAttr.bufferIndex]
-            let posBytes = posBuffer.map().bytes.bindMemory(to: UInt8.self,
-                                                            capacity: posBuffer.length)
+            let posBytes = posBuffer.map().bytes.bindMemory(
+                to: UInt8.self,
+                capacity: posBuffer.length)
 
             let normAttr = desc.attributeNamed(MDLVertexAttributeNormal)
             let normLayout = normAttr.flatMap {
@@ -82,17 +84,26 @@ public struct SurfaceMesh {
             vertices.reserveCapacity(vertices.count + mesh.vertexCount)
             normals.reserveCapacity(normals.count + mesh.vertexCount)
             for i in 0..<mesh.vertexCount {
-                let pPtr = UnsafeRawPointer(posBytes.advanced(by: i * posLayout.stride
-                                                              + posAttr.offset))
-                    .bindMemory(to: Float.self, capacity: 3)
-                vertices.append(orientMeshPoint(
-                    F3(pPtr[0], pPtr[1], pPtr[2]), upAxis: upAxis))
+                let pPtr = UnsafeRawPointer(
+                    posBytes.advanced(
+                        by: i * posLayout.stride
+                            + posAttr.offset)
+                )
+                .bindMemory(to: Float.self, capacity: 3)
+                vertices.append(
+                    orientMeshPoint(
+                        F3(pPtr[0], pPtr[1], pPtr[2]), upAxis: upAxis))
                 if let normAttr, let normLayout, let normBytes {
-                    let nPtr = UnsafeRawPointer(normBytes.advanced(by: i * normLayout.stride
-                                                                   + normAttr.offset))
-                        .bindMemory(to: Float.self, capacity: 3)
-                    normals.append(safeNormalize(orientMeshPoint(
-                        F3(nPtr[0], nPtr[1], nPtr[2]), upAxis: upAxis)))
+                    let nPtr = UnsafeRawPointer(
+                        normBytes.advanced(
+                            by: i * normLayout.stride
+                                + normAttr.offset)
+                    )
+                    .bindMemory(to: Float.self, capacity: 3)
+                    normals.append(
+                        safeNormalize(
+                            orientMeshPoint(
+                                F3(nPtr[0], nPtr[1], nPtr[2]), upAxis: upAxis)))
                 } else {
                     normals.append(.zero)
                 }
@@ -112,20 +123,29 @@ public struct SurfaceMesh {
                 case .uInt8:
                     let p = map.bytes.bindMemory(to: UInt8.self, capacity: count)
                     for i in stride(from: 0, to: count - 2, by: 3) {
-                        triangles.append((base + Int(p[i]), base + Int(p[i + 1]),
-                                          base + Int(p[i + 2])))
+                        triangles.append(
+                            (
+                                base + Int(p[i]), base + Int(p[i + 1]),
+                                base + Int(p[i + 2])
+                            ))
                     }
                 case .uInt16:
                     let p = map.bytes.bindMemory(to: UInt16.self, capacity: count)
                     for i in stride(from: 0, to: count - 2, by: 3) {
-                        triangles.append((base + Int(p[i]), base + Int(p[i + 1]),
-                                          base + Int(p[i + 2])))
+                        triangles.append(
+                            (
+                                base + Int(p[i]), base + Int(p[i + 1]),
+                                base + Int(p[i + 2])
+                            ))
                     }
                 case .uInt32:
                     let p = map.bytes.bindMemory(to: UInt32.self, capacity: count)
                     for i in stride(from: 0, to: count - 2, by: 3) {
-                        triangles.append((base + Int(p[i]), base + Int(p[i + 1]),
-                                          base + Int(p[i + 2])))
+                        triangles.append(
+                            (
+                                base + Int(p[i]), base + Int(p[i + 1]),
+                                base + Int(p[i + 2])
+                            ))
                     }
                 default:
                     throw SurfaceMeshError.unsupportedIndices(mesh.name)
@@ -173,8 +193,9 @@ public struct SurfaceMesh {
             var remap = [Int](repeating: 0, count: vertices.count)
             for (i, p) in vertices.enumerated() {
                 let q = clamp((p - mn) / extent, min: F3.zero, max: F3(repeating: 0.999999))
-                let key = Key(x: Int(q.x * Float(div)), y: Int(q.y * Float(div)),
-                              z: Int(q.z * Float(div)))
+                let key = Key(
+                    x: Int(q.x * Float(div)), y: Int(q.y * Float(div)),
+                    z: Int(q.z * Float(div)))
                 if let id = map[key] {
                     pos[id] += p
                     nrm[id] += normals[i]
@@ -227,8 +248,9 @@ public struct SurfaceMesh {
     }
 
     public func translated(_ offset: F3) -> SurfaceMesh {
-        SurfaceMesh(vertices: vertices.map { $0 + offset }, normals: normals,
-                    triangles: triangles)
+        SurfaceMesh(
+            vertices: vertices.map { $0 + offset }, normals: normals,
+            triangles: triangles)
     }
 
     public func bounds() -> (F3, F3) {
@@ -263,7 +285,9 @@ public struct SurfaceMesh {
         var out = [F3](repeating: .zero, count: vertices.count)
         for (a, b, c) in triangles {
             let n = cross(vertices[b] - vertices[a], vertices[c] - vertices[a])
-            out[a] += n; out[b] += n; out[c] += n
+            out[a] += n
+            out[b] += n
+            out[c] += n
         }
         for i in 0..<out.count { out[i] = safeNormalize(out[i], fallback: F3(0, 0, 1)) }
         return out
@@ -273,8 +297,10 @@ public struct SurfaceMesh {
         let dir = safeNormalize(F3(1, 0.173, 0.097))
         var hits = 0
         for (ia, ib, ic) in triangles {
-            if rayIntersectsTriangle(origin: p, dir: dir,
-                                     a: vertices[ia], b: vertices[ib], c: vertices[ic]) {
+            if rayIntersectsTriangle(
+                origin: p, dir: dir,
+                a: vertices[ia], b: vertices[ib], c: vertices[ic])
+            {
                 hits += 1
             }
         }
@@ -284,8 +310,11 @@ public struct SurfaceMesh {
     private func distanceSquared(to p: F3) -> Float {
         var best = Float.greatestFiniteMagnitude
         for (ia, ib, ic) in triangles {
-            best = min(best, pointTriangleDistanceSquared(p, vertices[ia],
-                                                          vertices[ib], vertices[ic]))
+            best = min(
+                best,
+                pointTriangleDistanceSquared(
+                    p, vertices[ia],
+                    vertices[ib], vertices[ic]))
         }
         return best
     }
@@ -305,8 +334,10 @@ private func safeNormalize(_ v: F3, fallback: F3 = .zero) -> F3 {
     return l2 > 1e-20 ? v * rsqrt(l2) : fallback
 }
 
-private func rayIntersectsTriangle(origin o: F3, dir d: F3,
-                                   a: F3, b: F3, c: F3) -> Bool {
+private func rayIntersectsTriangle(
+    origin o: F3, dir d: F3,
+    a: F3, b: F3, c: F3
+) -> Bool {
     let eps: Float = 1e-7
     let e1 = b - a
     let e2 = c - a

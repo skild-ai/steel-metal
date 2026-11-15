@@ -36,8 +36,10 @@ public struct ConvexHullEdge: Codable, Equatable, Hashable, Sendable {
     public let faceA: UInt32
     public let faceB: UInt32
 
-    public init(vertexA: UInt32, vertexB: UInt32,
-                faceA: UInt32, faceB: UInt32) {
+    public init(
+        vertexA: UInt32, vertexB: UInt32,
+        faceA: UInt32, faceB: UInt32
+    ) {
         self.vertexA = vertexA
         self.vertexB = vertexB
         self.faceA = faceA
@@ -110,10 +112,11 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
         do {
             try validate()
         } catch let error as ConvexAssetValidationError {
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: decoder.codingPath,
-                debugDescription: error.description
-            ))
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: error.description
+                ))
         }
     }
 
@@ -139,7 +142,8 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
             )
         }
         guard vertices.count <= ConvexAssetLimits.maximumVerticesPerHull else {
-            throw ConvexAssetValidationError("convex hull exceeds the \(ConvexAssetLimits.maximumVerticesPerHull)-vertex runtime limit")
+            throw ConvexAssetValidationError(
+                "convex hull exceeds the \(ConvexAssetLimits.maximumVerticesPerHull)-vertex runtime limit")
         }
         guard triangles.count >= 4 else {
             throw ConvexAssetValidationError("convex hull requires at least four triangles")
@@ -151,9 +155,10 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
             throw ConvexAssetValidationError("convex hull exceeds the edge runtime limit")
         }
         guard vertices.allSatisfy(Self.isFinite),
-              Self.isFinite(boundsMin), Self.isFinite(boundsMax),
-              Self.isFinite(centroid), boundingRadius.isFinite,
-              volume.isFinite else {
+            Self.isFinite(boundsMin), Self.isFinite(boundsMax),
+            Self.isFinite(centroid), boundingRadius.isFinite,
+            volume.isFinite
+        else {
             throw ConvexAssetValidationError("convex hull contains a non-finite value")
         }
         guard boundingRadius > 0, volume > 0 else {
@@ -200,7 +205,8 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 )
             }
             if let previousTriangle,
-               Self.trianglePrecedes(triangle, previousTriangle) {
+                Self.trianglePrecedes(triangle, previousTriangle)
+            {
                 throw ConvexAssetValidationError(
                     "convex hull triangles are not canonically sorted"
                 )
@@ -224,7 +230,8 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
         }
         let tolerance = max(diagonal * 1e-5, 1e-7)
         guard Self.approximatelyEqual(boundsMin, computedBoundsMin, tolerance),
-              Self.approximatelyEqual(boundsMax, computedBoundsMax, tolerance) else {
+            Self.approximatelyEqual(boundsMax, computedBoundsMax, tolerance)
+        else {
             throw ConvexAssetValidationError("convex hull stored bounds are incorrect")
         }
         let boundsCenter = (computedBoundsMin + computedBoundsMax) * 0.5
@@ -287,10 +294,11 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
         // Eight Float ulps of the hull-scale cube covers the arithmetic floor;
         // the relative term covers accumulated face summation error.
         let scale = Double(diagonal)
-        let dimensionalVolumeFloor = Float(max(
-            Double(Float.leastNormalMagnitude),
-            scale * scale * scale * Double(Float.ulpOfOne) * 8
-        ))
+        let dimensionalVolumeFloor = Float(
+            max(
+                Double(Float.leastNormalMagnitude),
+                scale * scale * scale * Double(Float.ulpOfOne) * 8
+            ))
         let volumeTolerance = max(
             dimensionalVolumeFloor,
             abs(computedVolume) * 5e-5
@@ -311,10 +319,11 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 )
             }
             let sortedFaces = incidentFaces.sorted()
-            expectedEdges.append(ConvexHullEdge(
-                vertexA: key.a, vertexB: key.b,
-                faceA: sortedFaces[0], faceB: sortedFaces[1]
-            ))
+            expectedEdges.append(
+                ConvexHullEdge(
+                    vertexA: key.a, vertexB: key.b,
+                    faceA: sortedFaces[0], faceB: sortedFaces[1]
+                ))
         }
         guard edges == expectedEdges else {
             throw ConvexAssetValidationError("convex hull edge adjacency is not canonical")
@@ -357,13 +366,15 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     /// those fields without constituting a SHA-256 collision.
     func hasSameDigestGeometry(as other: ConvexHullAsset) -> Bool {
         guard vertices.count == other.vertices.count,
-              triangles.count == other.triangles.count else {
+            triangles.count == other.triangles.count
+        else {
             return false
         }
         for (lhs, rhs) in zip(vertices, other.vertices) {
             guard lhs.x.bitPattern == rhs.x.bitPattern,
-                  lhs.y.bitPattern == rhs.y.bitPattern,
-                  lhs.z.bitPattern == rhs.z.bitPattern else {
+                lhs.y.bitPattern == rhs.y.bitPattern,
+                lhs.z.bitPattern == rhs.z.bitPattern
+            else {
                 return false
             }
         }
@@ -418,16 +429,18 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     ) throws -> [F3] {
         var values = try container.nestedUnkeyedContainer(forKey: key)
         if let count = values.count,
-           count > ConvexAssetLimits.maximumVerticesPerHull {
+            count > ConvexAssetLimits.maximumVerticesPerHull
+        {
             throw DecodingError.dataCorruptedError(
                 forKey: key, in: container,
                 debugDescription: "vertex count exceeds runtime limit"
             )
         }
         var result: [F3] = []
-        result.reserveCapacity(min(
-            values.count ?? 0, ConvexAssetLimits.maximumVerticesPerHull
-        ))
+        result.reserveCapacity(
+            min(
+                values.count ?? 0, ConvexAssetLimits.maximumVerticesPerHull
+            ))
         while !values.isAtEnd {
             guard result.count < ConvexAssetLimits.maximumVerticesPerHull else {
                 throw DecodingError.dataCorruptedError(
@@ -461,16 +474,18 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     ) throws -> [SIMD3<UInt32>] {
         var values = try container.nestedUnkeyedContainer(forKey: key)
         if let count = values.count,
-           count > ConvexAssetLimits.maximumTrianglesPerHull {
+            count > ConvexAssetLimits.maximumTrianglesPerHull
+        {
             throw DecodingError.dataCorruptedError(
                 forKey: key, in: container,
                 debugDescription: "triangle count exceeds runtime limit"
             )
         }
         var result: [SIMD3<UInt32>] = []
-        result.reserveCapacity(min(
-            values.count ?? 0, ConvexAssetLimits.maximumTrianglesPerHull
-        ))
+        result.reserveCapacity(
+            min(
+                values.count ?? 0, ConvexAssetLimits.maximumTrianglesPerHull
+            ))
         while !values.isAtEnd {
             guard result.count < ConvexAssetLimits.maximumTrianglesPerHull else {
                 throw DecodingError.dataCorruptedError(
@@ -504,16 +519,18 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     ) throws -> [ConvexHullEdge] {
         var values = try container.nestedUnkeyedContainer(forKey: key)
         if let count = values.count,
-           count > ConvexAssetLimits.maximumEdgesPerHull {
+            count > ConvexAssetLimits.maximumEdgesPerHull
+        {
             throw DecodingError.dataCorruptedError(
                 forKey: key, in: container,
                 debugDescription: "edge count exceeds runtime limit"
             )
         }
         var result: [ConvexHullEdge] = []
-        result.reserveCapacity(min(
-            values.count ?? 0, ConvexAssetLimits.maximumEdgesPerHull
-        ))
+        result.reserveCapacity(
+            min(
+                values.count ?? 0, ConvexAssetLimits.maximumEdgesPerHull
+            ))
         while !values.isAtEnd {
             guard result.count < ConvexAssetLimits.maximumEdgesPerHull else {
                 throw DecodingError.dataCorruptedError(
@@ -527,9 +544,10 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     }
 
     fileprivate static func isLowercaseSHA256(_ value: String) -> Bool {
-        value.count == 64 && value.utf8.allSatisfy {
-            (48...57).contains($0) || (97...102).contains($0)
-        }
+        value.count == 64
+            && value.utf8.allSatisfy {
+                (48...57).contains($0) || (97...102).contains($0)
+            }
     }
 
     private static func isFinite(_ value: F3) -> Bool {
@@ -599,16 +617,19 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 )
             }
             let normal = crossValue / crossLength
-            prepared.append(Prepared(
-                key: Float(crossLength), index: triangleIndex, triangle: triangle,
-                normal: normal, distance: simd_dot(normal, a)))
+            prepared.append(
+                Prepared(
+                    key: Float(crossLength), index: triangleIndex, triangle: triangle,
+                    normal: normal, distance: simd_dot(normal, a)))
         }
         prepared.sort { $0.key == $1.key ? $0.index < $1.index : $0.key > $1.key }
 
         func edgeKeys(_ triangle: SIMD3<UInt32>) -> Set<EdgeKey> {
-            [EdgeKey(triangle.x, triangle.y),
-             EdgeKey(triangle.y, triangle.z),
-             EdgeKey(triangle.z, triangle.x)]
+            [
+                EdgeKey(triangle.x, triangle.y),
+                EdgeKey(triangle.y, triangle.z),
+                EdgeKey(triangle.z, triangle.x),
+            ]
         }
         func onPlane(_ group: PlaneGroup, _ triangle: SIMD3<UInt32>) -> Bool {
             [triangle.x, triangle.y, triangle.z].allSatisfy {
@@ -628,9 +649,10 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 groups[groupIndex].triangles.append(item.triangle)
                 groups[groupIndex].edges.formUnion(edges)
             } else {
-                groups.append(PlaneGroup(
-                    normal: item.normal, distance: item.distance,
-                    triangles: [item.triangle], edges: edges))
+                groups.append(
+                    PlaneGroup(
+                        normal: item.normal, distance: item.distance,
+                        triangles: [item.triangle], edges: edges))
             }
         }
         var merged = true
@@ -640,9 +662,9 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 for j in (i + 1)..<max(i + 1, groups.count) {
                     let first = groups[i], second = groups[j]
                     guard simd_dot(first.normal, second.normal) > 0,
-                          simd_length(simd_cross(first.normal, second.normal)) <= normalTolerance,
-                          !first.edges.isDisjoint(with: second.edges),
-                          second.triangles.allSatisfy({ onPlane(first, $0) })
+                        simd_length(simd_cross(first.normal, second.normal)) <= normalTolerance,
+                        !first.edges.isDisjoint(with: second.edges),
+                        second.triangles.allSatisfy({ onPlane(first, $0) })
                     else { continue }
                     groups[i].triangles.append(contentsOf: second.triangles)
                     groups[i].edges.formUnion(second.edges)
@@ -683,8 +705,9 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
                 adjacency[vertex]!.sort()
             }
             guard adjacency.values.allSatisfy({ $0.count == 2 }),
-                  let start = adjacency.keys.min(),
-                  let first = adjacency[start]?.first else {
+                let start = adjacency.keys.min(),
+                let first = adjacency[start]?.first
+            else {
                 throw ConvexAssetValidationError(
                     "coplanar face \(groupIndex) is not one convex loop"
                 )
@@ -697,14 +720,16 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
             while current != start, loop.count <= boundary.count {
                 loop.append(current)
                 guard let neighbors = adjacency[current],
-                      let next = neighbors.first(where: { $0 != previous }) else {
+                    let next = neighbors.first(where: { $0 != previous })
+                else {
                     break
                 }
                 previous = current
                 current = next
             }
             guard current == start, loop.count == boundary.count,
-                  Set(loop).count == boundary.count else {
+                Set(loop).count == boundary.count
+            else {
                 throw ConvexAssetValidationError(
                     "coplanar face \(groupIndex) boundary is disconnected"
                 )
@@ -773,8 +798,10 @@ public struct ConvexAssetSourceMetadata: Codable, Equatable, Sendable {
     public let upAxis: String
     public let bakedScale: F3
 
-    public init(uri: String, byteCount: Int, sha256: String,
-                geometrySHA256: String, upAxis: String, bakedScale: F3) throws {
+    public init(
+        uri: String, byteCount: Int, sha256: String,
+        geometrySHA256: String, upAxis: String, bakedScale: F3
+    ) throws {
         self.uri = uri
         self.byteCount = byteCount
         self.sha256 = sha256
@@ -815,10 +842,11 @@ public struct ConvexAssetSourceMetadata: Codable, Equatable, Sendable {
         do {
             try validate()
         } catch let error as ConvexAssetValidationError {
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: decoder.codingPath,
-                debugDescription: error.description
-            ))
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: error.description
+                ))
         }
     }
 
@@ -835,21 +863,24 @@ public struct ConvexAssetSourceMetadata: Codable, Equatable, Sendable {
 
     public func validate() throws {
         guard !uri.isEmpty, !uri.contains("\0"),
-              uri.lengthOfBytes(using: .utf8) <= ConvexAssetLimits.maximumSourceURIBytes else {
+            uri.lengthOfBytes(using: .utf8) <= ConvexAssetLimits.maximumSourceURIBytes
+        else {
             throw ConvexAssetValidationError("convex source URI is invalid")
         }
         guard byteCount > 0 else {
             throw ConvexAssetValidationError("convex source byte count must be positive")
         }
         guard ConvexHullAsset.isLowercaseSHA256(sha256),
-              ConvexHullAsset.isLowercaseSHA256(geometrySHA256) else {
+            ConvexHullAsset.isLowercaseSHA256(geometrySHA256)
+        else {
             throw ConvexAssetValidationError("convex source digest is not a lowercase SHA-256")
         }
         guard ["x", "y", "z"].contains(upAxis) else {
             throw ConvexAssetValidationError("convex source up axis must be x, y, or z")
         }
         guard bakedScale.x.isFinite, bakedScale.y.isFinite, bakedScale.z.isFinite,
-              bakedScale.x != 0, bakedScale.y != 0, bakedScale.z != 0 else {
+            bakedScale.x != 0, bakedScale.y != 0, bakedScale.z != 0
+        else {
             throw ConvexAssetValidationError("convex source baked scale is invalid")
         }
     }
@@ -924,26 +955,29 @@ public struct ConvexAssetCookerParameters: Codable, Equatable, Sendable {
 
     public func validate() throws {
         guard thresholdMeters.isFinite, thresholdMeters > 0,
-              weldToleranceRelative.isFinite, weldToleranceRelative > 0,
-              weldToleranceAbsolute.isFinite, weldToleranceAbsolute > 0,
-              coacdExtrudeMargin.isFinite, coacdExtrudeMargin > 0 else {
+            weldToleranceRelative.isFinite, weldToleranceRelative > 0,
+            weldToleranceAbsolute.isFinite, weldToleranceAbsolute > 0,
+            coacdExtrudeMargin.isFinite, coacdExtrudeMargin > 0
+        else {
             throw ConvexAssetValidationError("convex cooker tolerances must be positive and finite")
         }
         guard (1...ConvexAssetLimits.maximumParts).contains(maxHulls),
-              (4...ConvexAssetLimits.maximumVerticesPerHull).contains(maxVerticesPerHull),
-              seed <= UInt32(Int32.max) else {
+            (4...ConvexAssetLimits.maximumVerticesPerHull).contains(maxVerticesPerHull),
+            seed <= UInt32(Int32.max)
+        else {
             throw ConvexAssetValidationError("convex cooker hull limits are invalid")
         }
         guard splitConnectedComponents else {
             throw ConvexAssetValidationError("convex cooker must split connected components")
         }
         guard (1...Int(UInt32.max)).contains(coacdMCTSNodes),
-              (1...Int(UInt32.max)).contains(coacdMCTSIterations),
-              coacdMCTSMaxDepth > 0, coacdPreprocessResolution > 0,
-              coacdResolution > 0,
-              coacdMCTSMaxDepth <= Int(UInt32.max),
-              coacdPreprocessResolution <= Int(UInt32.max),
-              coacdResolution <= Int(UInt32.max) else {
+            (1...Int(UInt32.max)).contains(coacdMCTSIterations),
+            coacdMCTSMaxDepth > 0, coacdPreprocessResolution > 0,
+            coacdResolution > 0,
+            coacdMCTSMaxDepth <= Int(UInt32.max),
+            coacdPreprocessResolution <= Int(UInt32.max),
+            coacdResolution <= Int(UInt32.max)
+        else {
             throw ConvexAssetValidationError("convex cooker CoACD counts must be positive")
         }
         guard ["auto", "on", "off"].contains(coacdPreprocessMode) else {
@@ -961,8 +995,10 @@ public struct ConvexAssetCookerMetadata: Codable, Equatable, Sendable {
     public let backendVersion: String
     public let parameters: ConvexAssetCookerParameters
 
-    public init(algorithm: String, backend: String, backendVersion: String,
-                parameters: ConvexAssetCookerParameters) throws {
+    public init(
+        algorithm: String, backend: String, backendVersion: String,
+        parameters: ConvexAssetCookerParameters
+    ) throws {
         self.algorithm = algorithm
         self.backend = backend
         self.backendVersion = backendVersion
@@ -1039,9 +1075,10 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
             )
         }
         var decodedParts: [ConvexHullAsset] = []
-        decodedParts.reserveCapacity(min(
-            encodedParts.count ?? 0, ConvexAssetLimits.maximumParts
-        ))
+        decodedParts.reserveCapacity(
+            min(
+                encodedParts.count ?? 0, ConvexAssetLimits.maximumParts
+            ))
         while !encodedParts.isAtEnd {
             guard decodedParts.count < ConvexAssetLimits.maximumParts else {
                 throw DecodingError.dataCorruptedError(
@@ -1055,10 +1092,11 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
         do {
             try validate()
         } catch let error as ConvexAssetValidationError {
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: decoder.codingPath,
-                debugDescription: error.description
-            ))
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: error.description
+                ))
         }
     }
 
@@ -1086,12 +1124,14 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
         try source.validate()
         try cooker.validate()
         guard ConvexHullAsset.isLowercaseSHA256(cacheKey),
-              ConvexHullAsset.isLowercaseSHA256(digest) else {
+            ConvexHullAsset.isLowercaseSHA256(digest)
+        else {
             throw ConvexAssetValidationError("convex compound digest is not a lowercase SHA-256")
         }
         guard !parts.isEmpty,
-              parts.count <= ConvexAssetLimits.maximumParts,
-              parts.count <= cooker.parameters.maxHulls else {
+            parts.count <= ConvexAssetLimits.maximumParts,
+            parts.count <= cooker.parameters.maxHulls
+        else {
             throw ConvexAssetValidationError("convex compound part count exceeds its cooker limit")
         }
         var previousDigest: String?
@@ -1158,7 +1198,8 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
             )
         }
         guard metadata.st_size >= 0,
-              UInt64(metadata.st_size) <= UInt64(ConvexAssetLimits.maximumEncodedBytes) else {
+            UInt64(metadata.st_size) <= UInt64(ConvexAssetLimits.maximumEncodedBytes)
+        else {
             throw ConvexAssetValidationError(
                 "convex asset exceeds the 16 MiB encoded-size limit"
             )
@@ -1173,7 +1214,8 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
         while data.count < readLimit {
             let request = min(64 * 1024, readLimit - data.count)
             guard let chunk = try handle.read(upToCount: request),
-                  !chunk.isEmpty else {
+                !chunk.isEmpty
+            else {
                 break
             }
             data.append(chunk)
@@ -1194,7 +1236,8 @@ public struct ConvexCompoundAsset: Codable, Equatable, Sendable {
         var indexByDigest: [String: Int] = [:]
         for (index, part) in table.enumerated() {
             if let prior = indexByDigest[part.digest],
-               !table[prior].hasSameDigestGeometry(as: part) {
+                !table[prior].hasSameDigestGeometry(as: part)
+            {
                 throw ConvexAssetValidationError(
                     "scene convex table contains a digest collision for \(part.digest)"
                 )
@@ -1359,12 +1402,13 @@ public extension ConvexCompoundAsset {
                 volume += tetraVolume
                 firstMoment += tetraVolume * (a + b + c) / 4
 
-                func squaredMoment(_ u: Double, _ v: Double,
-                                   _ w: Double) -> Double {
-                    tetraVolume * (
-                        u * u + v * v + w * w
-                            + u * v + u * w + v * w
-                    ) / 10
+                func squaredMoment(
+                    _ u: Double, _ v: Double,
+                    _ w: Double
+                ) -> Double {
+                    tetraVolume
+                        * (u * u + v * v + w * w
+                            + u * v + u * w + v * w) / 10
                 }
                 func productMoment(
                     _ ux: Double, _ uy: Double,
@@ -1373,10 +1417,9 @@ public extension ConvexCompoundAsset {
                 ) -> Double {
                     // Integral of x*y over a tetrahedron with its fourth
                     // vertex at the local reference origin.
-                    tetraVolume * (
-                        (ux + vx + wx) * (uy + vy + wy)
-                            + ux * uy + vx * vy + wx * wy
-                    ) / 20
+                    tetraVolume
+                        * ((ux + vx + wx) * (uy + vy + wy)
+                            + ux * uy + vx * vy + wx * wy) / 20
                 }
 
                 xx += squaredMoment(a.x, b.x, c.x)
@@ -1407,18 +1450,16 @@ public extension ConvexCompoundAsset {
             xz: -xz,
             yz: -yz
         )
-        tensor.xx -= volume * (
-            localCenter.y * localCenter.y + localCenter.z * localCenter.z)
-        tensor.yy -= volume * (
-            localCenter.x * localCenter.x + localCenter.z * localCenter.z)
-        tensor.zz -= volume * (
-            localCenter.x * localCenter.x + localCenter.y * localCenter.y)
+        tensor.xx -= volume * (localCenter.y * localCenter.y + localCenter.z * localCenter.z)
+        tensor.yy -= volume * (localCenter.x * localCenter.x + localCenter.z * localCenter.z)
+        tensor.zz -= volume * (localCenter.x * localCenter.x + localCenter.y * localCenter.y)
         tensor.xy += volume * localCenter.x * localCenter.y
         tensor.xz += volume * localCenter.x * localCenter.z
         tensor.yz += volume * localCenter.y * localCenter.z
 
         guard tensor.isFinite, center.x.isFinite, center.y.isFinite,
-              center.z.isFinite else {
+            center.z.isFinite
+        else {
             throw ConvexAssetValidationError(
                 "convex compound has non-finite integrated mass properties"
             )
@@ -1430,8 +1471,9 @@ public extension ConvexCompoundAsset {
             max(abs(tensor.zz), Double.leastNormalMagnitude)
         )
         guard eigensystem.values.x > scale * 1e-12,
-              eigensystem.values.y > scale * 1e-12,
-              eigensystem.values.z > scale * 1e-12 else {
+            eigensystem.values.y > scale * 1e-12,
+            eigensystem.values.z > scale * 1e-12
+        else {
             throw ConvexAssetValidationError(
                 "convex compound inertia tensor is not positive definite"
             )
@@ -1440,42 +1482,48 @@ public extension ConvexCompoundAsset {
         let axis0 = F3(eigensystem.axes.0)
         let axis1 = F3(eigensystem.axes.1)
         let axis2 = F3(eigensystem.axes.2)
-        let sourceFromPrincipal = simd_float3x3(columns: (
-            axis0, axis1, axis2
-        ))
+        let sourceFromPrincipal = simd_float3x3(
+            columns: (
+                axis0, axis1, axis2
+            ))
         var rotation = Quat(sourceFromPrincipal).normalized
-        if rotation.real < 0 || (rotation.real == 0
-            && Self.lexicographicallyNegative(rotation.imag)) {
+        if rotation.real < 0
+            || (rotation.real == 0
+                && Self.lexicographicallyNegative(rotation.imag))
+        {
             rotation = Quat(real: -rotation.real, imag: -rotation.imag)
         }
 
-        let floatTensor = simd_float3x3(columns: (
-            F3(Float(tensor.xx), Float(tensor.xy), Float(tensor.xz)),
-            F3(Float(tensor.xy), Float(tensor.yy), Float(tensor.yz)),
-            F3(Float(tensor.xz), Float(tensor.yz), Float(tensor.zz))
-        ))
+        let floatTensor = simd_float3x3(
+            columns: (
+                F3(Float(tensor.xx), Float(tensor.xy), Float(tensor.xz)),
+                F3(Float(tensor.xy), Float(tensor.yy), Float(tensor.yz)),
+                F3(Float(tensor.xz), Float(tensor.yz), Float(tensor.zz))
+            ))
         let floatPrincipal = F3(eigensystem.values)
         let tensorIsFinite = (0..<3).allSatisfy { column in
             (0..<3).allSatisfy { row in
                 floatTensor[column][row].isFinite
             }
         }
-        let triangleTolerance = max(
-            floatPrincipal.x, max(floatPrincipal.y, floatPrincipal.z)
-        ) * 1e-5
+        let triangleTolerance =
+            max(
+                floatPrincipal.x, max(floatPrincipal.y, floatPrincipal.z)
+            ) * 1e-5
         guard tensorIsFinite,
-              floatPrincipal.x.isFinite, floatPrincipal.y.isFinite,
-              floatPrincipal.z.isFinite,
-              floatPrincipal.x > 0, floatPrincipal.y > 0,
-              floatPrincipal.z > 0,
-              rotation.real.isFinite, rotation.imag.x.isFinite,
-              rotation.imag.y.isFinite, rotation.imag.z.isFinite,
-              floatPrincipal.x <= floatPrincipal.y + floatPrincipal.z
-                  + triangleTolerance,
-              floatPrincipal.y <= floatPrincipal.x + floatPrincipal.z
-                  + triangleTolerance,
-              floatPrincipal.z <= floatPrincipal.x + floatPrincipal.y
-                  + triangleTolerance else {
+            floatPrincipal.x.isFinite, floatPrincipal.y.isFinite,
+            floatPrincipal.z.isFinite,
+            floatPrincipal.x > 0, floatPrincipal.y > 0,
+            floatPrincipal.z > 0,
+            rotation.real.isFinite, rotation.imag.x.isFinite,
+            rotation.imag.y.isFinite, rotation.imag.z.isFinite,
+            floatPrincipal.x <= floatPrincipal.y + floatPrincipal.z
+                + triangleTolerance,
+            floatPrincipal.y <= floatPrincipal.x + floatPrincipal.z
+                + triangleTolerance,
+            floatPrincipal.z <= floatPrincipal.x + floatPrincipal.y
+                + triangleTolerance
+        else {
             throw ConvexAssetValidationError(
                 "convex compound inertia is not a finite physical tensor"
             )
@@ -1489,12 +1537,13 @@ public extension ConvexCompoundAsset {
             principalRotation: rotation
         )
         guard output.volume.isFinite, output.volume > 0,
-              output.centerOfMass.x.isFinite,
-              output.centerOfMass.y.isFinite,
-              output.centerOfMass.z.isFinite,
-              output.principalInertiaAtUnitDensity.x.isFinite,
-              output.principalInertiaAtUnitDensity.y.isFinite,
-              output.principalInertiaAtUnitDensity.z.isFinite else {
+            output.centerOfMass.x.isFinite,
+            output.centerOfMass.y.isFinite,
+            output.centerOfMass.z.isFinite,
+            output.principalInertiaAtUnitDensity.x.isFinite,
+            output.principalInertiaAtUnitDensity.y.isFinite,
+            output.principalInertiaAtUnitDensity.z.isFinite
+        else {
             throw ConvexAssetValidationError(
                 "convex compound mass properties exceed Float range"
             )
@@ -1540,10 +1589,11 @@ private struct SymmetricDouble3 {
             [0.0, 0.0, 1.0],
         ]
         let pairs = [(0, 1), (0, 2), (1, 2)]
-        let tolerance = max(
-            max(abs(xx), abs(yy)),
-            max(abs(zz), Double.leastNormalMagnitude)
-        ) * 1e-14
+        let tolerance =
+            max(
+                max(abs(xx), abs(yy)),
+                max(abs(zz), Double.leastNormalMagnitude)
+            ) * 1e-14
 
         for _ in 0..<48 {
             var selected = pairs[0]
@@ -1561,7 +1611,8 @@ private struct SymmetricDouble3 {
             let q = selected.1
             let apq = a[p][q]
             let tau = (a[q][q] - a[p][p]) / (2 * apq)
-            let t = tau >= 0
+            let t =
+                tau >= 0
                 ? 1 / (tau + sqrt(1 + tau * tau))
                 : -1 / (-tau + sqrt(1 + tau * tau))
             let cosine = 1 / sqrt(1 + t * t)
@@ -1603,9 +1654,10 @@ private struct SymmetricDouble3 {
         // right-handed even when a repeated eigenvalue admits many bases.
         axes[2] = simd_normalize(simd_cross(axes[0], axes[1]))
         return (
-            SIMD3(a[order[0]][order[0]],
-                  a[order[1]][order[1]],
-                  a[order[2]][order[2]]),
+            SIMD3(
+                a[order[0]][order[0]],
+                a[order[1]][order[1]],
+                a[order[2]][order[2]]),
             (axes[0], axes[1], axes[2])
         )
     }

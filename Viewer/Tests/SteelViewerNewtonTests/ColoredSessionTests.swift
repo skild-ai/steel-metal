@@ -27,10 +27,14 @@ final class ColoredSessionTests: XCTestCase {
             let after = session.bodyPoses()
             XCTAssertEqual(session.frame, 30, name)
             XCTAssertEqual(session.time, 30 * Double(session.frameDt), accuracy: 1e-5, name)
-            XCTAssertTrue(after.allSatisfy { $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite }, "\(name) is not finite")
+            XCTAssertTrue(
+                after.allSatisfy { $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite },
+                "\(name) is not finite")
             XCTAssertTrue(session.solverPath.hasPrefix("colored"), name)
             try session.reset()
-            for (a, b) in zip(session.bodyPoses(), before) { XCTAssertEqual(a.position, b.position, "\(name) did not reset") }
+            for (a, b) in zip(session.bodyPoses(), before) {
+                XCTAssertEqual(a.position, b.position, "\(name) did not reset")
+            }
             XCTAssertEqual(session.frame, 0, name)
         }
     }
@@ -87,13 +91,17 @@ final class ColoredSessionTests: XCTestCase {
         let colored = try content(NewtonFixtures.golden("bounce"))
         XCTAssertEqual(colored.mode, .colored)
         XCTAssertFalse(colored.runs(on: .cpu))
-        XCTAssertThrowsError(try colored.makeSession(backend: .cpu)) { XCTAssertTrue("\($0)".contains("Metal"), "\($0)") }
+        XCTAssertThrowsError(try colored.makeSession(backend: .cpu)) {
+            XCTAssertTrue("\($0)".contains("Metal"), "\($0)")
+        }
     }
 
     @MainActor
     func testAColoredSceneRendersAndMoves() throws {
-        let capture = HeadlessCapture(stage: try ViewerStage.session(try content(NewtonFixtures.sceneIO("ragdoll")), backend: .metal, playing: false),
-                                      width: 480, height: 300)
+        let capture = HeadlessCapture(
+            stage: try ViewerStage.session(
+                try content(NewtonFixtures.sceneIO("ragdoll")), backend: .metal, playing: false),
+            width: 480, height: 300)
         let first = try capture.render()
         for _ in 0..<40 { try capture.step() }
         let later = try capture.render()
@@ -133,14 +141,16 @@ final class ColoredSessionTests: XCTestCase {
     func testPullingDrawsTheDragMarks() throws {
         let width = 640, height = 400
         let size = CGSize(width: width, height: height)
-        let stage = try ViewerStage.session(try content(NewtonFixtures.sceneIO("kinematic")), backend: .metal, playing: false)
+        let stage = try ViewerStage.session(
+            try content(NewtonFixtures.sceneIO("kinematic")), backend: .metal, playing: false)
         let capture = HeadlessCapture(stage: stage, width: width, height: height)
         let player = stage.player
         XCTAssertTrue(player.status.canPull)
         func ray(_ x: Int, _ y: Int) -> PointerRay { stage.renderer.pointerRay(at: CGPoint(x: x, y: y), in: size) }
-        let grabbed = try XCTUnwrap(stride(from: 20, to: height, by: 10).lazy.flatMap { y in
-            stride(from: 20, to: width, by: 10).lazy.map { x in (x, y) }
-        }.first { player.canPull(at: ray($0.0, $0.1)) }, "no pullable body on screen")
+        let grabbed = try XCTUnwrap(
+            stride(from: 20, to: height, by: 10).lazy.flatMap { y in
+                stride(from: 20, to: width, by: 10).lazy.map { x in (x, y) }
+            }.first { player.canPull(at: ray($0.0, $0.1)) }, "no pullable body on screen")
         XCTAssertTrue(player.grab(ray(grabbed.0, grabbed.1)))
         let start = try XCTUnwrap(player.pullLine)
         player.drag(ray(grabbed.0 + 120, grabbed.1 - 60))
@@ -177,7 +187,8 @@ final class ColoredSessionTests: XCTestCase {
         }
         let samples = (15..<95).map { CGFloat($0) / 100 }
         let onLine = samples.filter { s in
-            let x = marks.grab.x + (marks.target.x - marks.grab.x) * s, y = marks.grab.y + (marks.target.y - marks.grab.y) * s
+            let x = marks.grab.x + (marks.target.x - marks.grab.x) * s,
+                y = marks.grab.y + (marks.target.y - marks.grab.y) * s
             return (-1...1).contains { dx in (-1...1).contains { dy in tinted(Int(x) + dx, Int(y) + dy) } }
         }
         XCTAssertGreaterThan(onLine.count, samples.count * 9 / 10, "the line from the grab point to the target")

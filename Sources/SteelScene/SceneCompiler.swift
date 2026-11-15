@@ -19,8 +19,10 @@ public enum SceneCompiler {
     ///
     /// Throws `SceneCompileError` naming the first unsupported feature (strict) or a feature with
     /// no approximation (both modes), and `.malformed` for a description that fails `validate()`.
-    public static func compile(_ description: SceneDescription,
-                               options: SceneCompileOptions = SceneCompileOptions()) throws -> CompiledScene {
+    public static func compile(
+        _ description: SceneDescription,
+        options: SceneCompileOptions = SceneCompileOptions()
+    ) throws -> CompiledScene {
         var builder = CompileBuilder(description: description, options: options)
         return try builder.build()
     }
@@ -44,7 +46,10 @@ struct CompileBuilder {
     /// Strict: throw. Lenient: record and continue with the documented approximation.
     mutating func report(_ feature: SceneFeature, _ location: String, _ detail: String) throws {
         let issue = SceneCompileIssue(feature, location, detail)
-        if deferred != nil { deferred?.append(issue); return }
+        if deferred != nil {
+            deferred?.append(issue)
+            return
+        }
         if !lenient { throw SceneCompileError.unsupported(issue) }
         issues.append(issue)
     }
@@ -118,15 +123,19 @@ struct CompileBuilder {
         }
         for w in 1..<max(worldCount, 1) {
             if worlds[w].signature != worlds[0].signature || worlds[w].closureSignature != worlds[0].closureSignature {
-                throw fail(.worlds, "worlds", "world \(w) has a different articulation topology than world 0; Steel replicates one template")
+                throw fail(
+                    .worlds, "worlds",
+                    "world \(w) has a different articulation topology than world 0; Steel replicates one template")
             }
-            if worlds[w].exclusions != worlds[0].exclusions || worlds[w].staticExclusions != worlds[0].staticExclusions {
+            if worlds[w].exclusions != worlds[0].exclusions || worlds[w].staticExclusions != worlds[0].staticExclusions
+            {
                 throw fail(.worlds, "worlds", "world \(w) has different collision filters than world 0")
             }
         }
 
-        var model = SteelModel(articulations: worlds[0].articulations, worlds: worldCount,
-                              gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
+        var model = SteelModel(
+            articulations: worlds[0].articulations, worlds: worldCount,
+            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
         let bodiesPerWorld = worlds[0].sceneBody.count
         let jointsPerWorld = worlds[0].sceneJoint.count
         writePerWorldValues(worlds, into: &model, bodiesPerWorld: bodiesPerWorld, jointsPerWorld: jointsPerWorld)
@@ -145,7 +154,10 @@ struct CompileBuilder {
                 let cs = Int(model.jointQStart[g]), nc = Int(model.jointQStart[g + 1]) - cs
                 let ds = Int(model.jointQdStart[g]), nd = Int(model.jointQdStart[g + 1]) - ds
                 guard nc == joint.kind.coordinateCount, nd == joint.dofs.count else {
-                    throw fail(.malformed, "joints[\(sj)]", "coordinate/dof count \(joint.kind.coordinateCount)/\(joint.dofs.count) does not match the compiled joint type")
+                    throw fail(
+                        .malformed, "joints[\(sj)]",
+                        "coordinate/dof count \(joint.kind.coordinateCount)/\(joint.dofs.count) does not match the compiled joint type"
+                    )
                 }
                 let q = joint.position ?? joint.kind.neutralCoordinates
                 let qd = joint.velocity ?? [Double](repeating: 0, count: nd)
@@ -176,12 +188,13 @@ struct CompileBuilder {
             // External streams carry no angular coefficients for static geometry: the static side
             // counts as the ground's (Documentation/Friction.md).
             model.groundAngularFriction = producerPlan.groundAngularFriction
-            contacts = try contactBinding(producerPlan, localBodies: worlds[0].sceneBody,
-                                          options: solverOptions, model: &model)
+            contacts = try contactBinding(
+                producerPlan, localBodies: worlds[0].sceneBody,
+                options: solverOptions, model: &model)
         } else {
             try applyStatics(plan, model: &model)
         }
-        model.authoredAngularDamping = 0   // free roots only, through SteelOptions.angularDamping
+        model.authoredAngularDamping = 0  // free roots only, through SteelOptions.angularDamping
         model.authoredLinearDamping = 0
 
         var worldOfCoord = [Int](repeating: 0, count: steelCoordOfSceneCoord.count)
@@ -198,7 +211,8 @@ struct CompileBuilder {
             }
         }
 
-        let capacity = producerPlan == nil
+        let capacity =
+            producerPlan == nil
             ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
             : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
         return CompiledScene(
@@ -216,7 +230,8 @@ struct CompileBuilder {
     }
 
     /// Joint frames, axes and body values of every world (worlds may differ in all but topology).
-    func writePerWorldValues(_ worlds: [World], into model: inout SteelModel, bodiesPerWorld: Int, jointsPerWorld: Int) {
+    func writePerWorldValues(_ worlds: [World], into model: inout SteelModel, bodiesPerWorld: Int, jointsPerWorld: Int)
+    {
         for (w, world) in worlds.enumerated() {
             var localJoint = 0
             var localBody = 0

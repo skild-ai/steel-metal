@@ -80,20 +80,24 @@ public struct SteelJoint: Sendable {
     /// `friction * dt` around a zero-velocity target. Zero builds no row.
     public var friction: Float = 0
 
-    public init(type: SteelJointType, parent: Int32, child: Int32,
-                parentAnchor: Transform = .identity,
-                childAnchor: Transform = .identity,
-                axis: F3 = F3(0, 0, 1), armature: Float = 0,
-                targetKe: Float = 0, targetKd: Float = 0,
-                passiveStiffness: Float = 0, passiveDamping: Float = 0,
-                targetPosition: Float = 0, targetVelocity: Float = 0,
-                effortLimit: Float = .infinity,
-                limitLower: Float = -.infinity, limitUpper: Float = .infinity,
-                velocityLimit: Float = .infinity) {
-        precondition(passiveStiffness.isFinite && passiveStiffness >= 0
-            && passiveDamping.isFinite && passiveDamping >= 0)
-        precondition((passiveStiffness == 0 && passiveDamping == 0)
-            || type == .ball || type == .revolute || type == .prismatic)
+    public init(
+        type: SteelJointType, parent: Int32, child: Int32,
+        parentAnchor: Transform = .identity,
+        childAnchor: Transform = .identity,
+        axis: F3 = F3(0, 0, 1), armature: Float = 0,
+        targetKe: Float = 0, targetKd: Float = 0,
+        passiveStiffness: Float = 0, passiveDamping: Float = 0,
+        targetPosition: Float = 0, targetVelocity: Float = 0,
+        effortLimit: Float = .infinity,
+        limitLower: Float = -.infinity, limitUpper: Float = .infinity,
+        velocityLimit: Float = .infinity
+    ) {
+        precondition(
+            passiveStiffness.isFinite && passiveStiffness >= 0
+                && passiveDamping.isFinite && passiveDamping >= 0)
+        precondition(
+            (passiveStiffness == 0 && passiveDamping == 0)
+                || type == .ball || type == .revolute || type == .prismatic)
         self.passiveStiffness = passiveStiffness
         self.passiveDamping = passiveDamping
         self.type = type
@@ -118,9 +122,9 @@ public struct SteelJoint: Sendable {
 /// proxies (a minimal primitive set sufficient for the v1 test scenes; the
 /// production path consumes an external `RigidContactStream`).
 public struct SteelBody: Sendable {
-    public var mass: Float           // 0 = kinematic/static participant
-    public var inertia: F3           // principal, about COM, body frame
-    public var com: F3               // COM offset in body frame
+    public var mass: Float  // 0 = kinematic/static participant
+    public var inertia: F3  // principal, about COM, body frame
+    public var com: F3  // COM offset in body frame
     public var shape: SteelShape
     public var friction: Float
     public var restitution: Float
@@ -134,9 +138,11 @@ public struct SteelBody: Sendable {
     /// response to contacts/actuation are unchanged.
     public var gravityScale: Float
 
-    public init(mass: Float, inertia: F3, com: F3 = .zero,
-                shape: SteelShape = .none, friction: Float = 0.8,
-                restitution: Float = 0, gravityScale: Float = 1) {
+    public init(
+        mass: Float, inertia: F3, com: F3 = .zero,
+        shape: SteelShape = .none, friction: Float = 0.8,
+        restitution: Float = 0, gravityScale: Float = 1
+    ) {
         self.mass = mass
         self.inertia = inertia
         self.com = com
@@ -171,8 +177,9 @@ public enum SteelContactStreamError: Error, CustomStringConvertible, Equatable {
     case inconsistentMaterial(index: Int)
     case nonContiguousPair(index: Int)
     case tooManyContacts(world: Int, shapeA: Int32, shapeB: Int32)
-    case duplicateFeature(world: Int, shapeA: Int32, shapeB: Int32,
-                          feature: Int32)
+    case duplicateFeature(
+        world: Int, shapeA: Int32, shapeB: Int32,
+        feature: Int32)
     case pairCapacityExceeded(world: Int, demanded: Int, capacity: Int)
 
     public var description: String {
@@ -208,8 +215,10 @@ public enum SteelContactStreamError: Error, CustomStringConvertible, Equatable {
 }
 
 @inline(__always)
-func steelContactPayloadIsValid(_ record: RigidContactRecord,
-                               _ material: RigidContactMaterial) -> Bool {
+func steelContactPayloadIsValid(
+    _ record: RigidContactRecord,
+    _ material: RigidContactMaterial
+) -> Bool {
     let a = record.pointAAndThickness
     let b = record.pointBAndThickness
     return a.x.isFinite && a.y.isFinite && a.z.isFinite && a.w.isFinite
@@ -247,8 +256,11 @@ struct SteelContactFeatureSlots {
 
     /// Returns one stable slot per input feature and a mask of slots whose
     /// previous impulse belongs to a different feature and must be cleared.
-    mutating func assign(_ features: SIMD8<Int32>, count: Int)
-        -> (slots: SIMD8<Int32>, reset: UInt8) {
+    mutating func assign(
+        _ features: SIMD8<Int32>, count: Int
+    )
+        -> (slots: SIMD8<Int32>, reset: UInt8)
+    {
         precondition((0...SteelWarmLayout.contactsPerPair).contains(count))
         var slots = SIMD8<Int32>(repeating: -1)
         var claimed: UInt8 = 0
@@ -322,11 +334,13 @@ public struct SteelLoopClosure: Sendable {
     /// Angular torque is always included for weld closures.
     public var fractureLinear: Bool
 
-    public init(bodyA: Int32, bodyB: Int32, rA: F3, rB: F3,
-                lockRotation: Bool, armature: Float = 0, passiveDamping: Float = 0,
-                restRotation: Quat = Quat(real: 1, imag: .zero),
-                fracture: Float = .infinity,
-                fractureLinear: Bool = false) {
+    public init(
+        bodyA: Int32, bodyB: Int32, rA: F3, rB: F3,
+        lockRotation: Bool, armature: Float = 0, passiveDamping: Float = 0,
+        restRotation: Quat = Quat(real: 1, imag: .zero),
+        fracture: Float = .infinity,
+        fractureLinear: Bool = false
+    ) {
         self.bodyA = bodyA
         self.bodyB = bodyB
         self.rA = rA
@@ -361,12 +375,15 @@ public struct SteelCapacity: Sendable, Equatable {
     public let maxRowsPerWorld: Int
     public let maxContactPairsPerWorld: Int
 
-    public init(maxRowsPerWorld: Int = 64,
-                maxContactPairsPerWorld: Int? = nil) {
+    public init(
+        maxRowsPerWorld: Int = 64,
+        maxContactPairsPerWorld: Int? = nil
+    ) {
         precondition(maxRowsPerWorld > 0, "maxRowsPerWorld must be positive")
         let contactPairs = maxContactPairsPerWorld ?? maxRowsPerWorld
-        precondition(contactPairs > 0,
-                     "maxContactPairsPerWorld must be positive")
+        precondition(
+            contactPairs > 0,
+            "maxContactPairsPerWorld must be positive")
         self.maxRowsPerWorld = maxRowsPerWorld
         self.maxContactPairsPerWorld = contactPairs
     }
@@ -398,7 +415,8 @@ public enum SteelStepError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .rowCapacityExceeded(let usage):
-            return "Steel row capacity exceeded: " + usage.enumerated()
+            return "Steel row capacity exceeded: "
+                + usage.enumerated()
                 .filter { $0.element.overflowed }
                 .map { "world \($0.offset): \($0.element.emitted)/\($0.element.demanded) rows" }
                 .joined(separator: ", ")
@@ -447,8 +465,10 @@ public struct SteelIterationBudget: Sendable, Equatable {
         fullRowIterationsPerSubstep * closureIterationsPerIteration
     }
 
-    public init(positionIterations: Int, velocityIterations: Int,
-                closureIterationsPerIteration: Int) {
+    public init(
+        positionIterations: Int, velocityIterations: Int,
+        closureIterationsPerIteration: Int
+    ) {
         self.positionIterations = max(positionIterations, 0)
         self.velocityIterations = max(velocityIterations, 0)
         self.closureIterationsPerIteration = max(
@@ -497,16 +517,16 @@ public struct SteelOptions: Sendable {
     /// contact pairs with other sleepers are dropped before upload.
     public var sleepEnabled: Bool = false
     /// Speeds a body must stay below to be considered at rest.
-    public var sleepLinearSpeed: Float = 0.004        // m/s
-    public var sleepAngularSpeed: Float = 0.04        // rad/s
+    public var sleepLinearSpeed: Float = 0.004  // m/s
+    public var sleepAngularSpeed: Float = 0.04  // rad/s
     /// Consecutive quiet steps before a body sleeps. At 240 Hz this is a
     /// quarter second, long enough that a settling pile is genuinely done.
     public var sleepSteps: Int = 60
     // Metal controls kinetic integration error internally. Contact substeps
     // still follow the caller's timestep; no joint-speed cap is applied.
-    public var beta: Float = 0.1               // Baumgarte ERP
+    public var beta: Float = 0.1  // Baumgarte ERP
     public var cfm: Float = 1.0e-6
-    public var omega: Float = 1.0              // SOR relaxation
+    public var omega: Float = 1.0  // SOR relaxation
     /// Angular body drag for a free articulation's root body [1/s]. Scene
     /// authored angular damping is compiled separately and covers every body.
     public var angularDamping: Float = 0.05
@@ -521,8 +541,8 @@ public struct SteelOptions: Sendable {
     /// Per-row closure compliance: alpha = γ·effectiveInverseMass plus a
     /// floor blended in near singular directions. The relative term keeps
     /// sag mass-independent; the floor prevents null modes from pumping.
-    public var closureCompliance: Float = 0.02          // relative γ [–]
-    public var closureComplianceSoft: Float = 2.0e-5    // singular floor [m/N] (proven for slack ropes)
+    public var closureCompliance: Float = 0.02  // relative γ [–]
+    public var closureComplianceSoft: Float = 2.0e-5  // singular floor [m/N] (proven for slack ropes)
     /// Blend scale τ [1/kg] separating singular from load-bearing rows.
     public var closureSingularDiag: Float = 3.0e-5
     /// Additional closure-BLOCK iterations after EACH position or velocity
@@ -683,7 +703,7 @@ public struct SteelModel: Sendable {
     public var maxWorldDofs: Int
 
     // Per articulation
-    public var articulationJointStart: [Int32]   // count+1 CSR over joints
+    public var articulationJointStart: [Int32]  // count+1 CSR over joints
     public var articulationDofStart: [Int32]
     public var articulationWorld: [Int32]
     public var articulationDofCount: [Int32]
@@ -691,11 +711,11 @@ public struct SteelModel: Sendable {
 
     // Per joint
     public var jointType: [Int32]
-    public var jointParent: [Int32]              // parent BODY (global), -1 root
-    public var jointChild: [Int32]               // child BODY (global)
-    public var jointAncestor: [Int32]            // parent JOINT (global), -1
-    public var jointQStart: [Int32]              // count+1
-    public var jointQdStart: [Int32]             // count+1
+    public var jointParent: [Int32]  // parent BODY (global), -1 root
+    public var jointChild: [Int32]  // child BODY (global)
+    public var jointAncestor: [Int32]  // parent JOINT (global), -1
+    public var jointQStart: [Int32]  // count+1
+    public var jointQdStart: [Int32]  // count+1
     public var jointArticulation: [Int32]
     public var jointXp: [Transform]
     public var jointXc: [Transform]
@@ -799,9 +819,11 @@ public struct SteelModel: Sendable {
 
     /// Build a batched model: `worlds` replicas of the given articulations
     /// (all instanced into every world).
-    public init(articulations: [SteelArticulation], worlds: Int,
-                gravity: F3 = F3(0, 0, -9.81),
-                closures: [SteelLoopClosure] = []) {
+    public init(
+        articulations: [SteelArticulation], worlds: Int,
+        gravity: F3 = F3(0, 0, -9.81),
+        closures: [SteelLoopClosure] = []
+    ) {
         precondition(worlds > 0)
         worldCount = worlds
         self.gravity = gravity
@@ -811,16 +833,38 @@ public struct SteelModel: Sendable {
         articulationWorld = []
         articulationDofCount = []
         articulationRootIsFree = []
-        jointType = []; jointParent = []; jointChild = []; jointAncestor = []
-        jointQStart = [0]; jointQdStart = [0]; jointArticulation = []
-        jointXp = []; jointXc = []; jointAxis = []
-        armature = []; targetKe = []; targetKd = []; effortLimit = []
-        passiveStiffness = []; passiveDamping = []; jointFriction = []
-        limitLower = []; limitUpper = []; velocityLimit = []
-        bodyMass = []; bodyGravityScale = []; bodyInertia = []; bodyCom = []; bodyShape = []
-        bodyFriction = []; bodyRestitution = []; bodyWorld = []
-        initialQ = []; initialQd = []
-        initialTargetPos = []; initialTargetVel = []
+        jointType = []
+        jointParent = []
+        jointChild = []
+        jointAncestor = []
+        jointQStart = [0]
+        jointQdStart = [0]
+        jointArticulation = []
+        jointXp = []
+        jointXc = []
+        jointAxis = []
+        armature = []
+        targetKe = []
+        targetKd = []
+        effortLimit = []
+        passiveStiffness = []
+        passiveDamping = []
+        jointFriction = []
+        limitLower = []
+        limitUpper = []
+        velocityLimit = []
+        bodyMass = []
+        bodyGravityScale = []
+        bodyInertia = []
+        bodyCom = []
+        bodyShape = []
+        bodyFriction = []
+        bodyRestitution = []
+        bodyWorld = []
+        initialQ = []
+        initialQd = []
+        initialTargetPos = []
+        initialTargetVel = []
 
         var q = 0, qd = 0, joints = 0, bodies = 0, arts = 0
         var maxWorldDofsAcc = 0
@@ -834,18 +878,21 @@ public struct SteelModel: Sendable {
                 var artDofs = 0
                 // Validate topological order and root shape.
                 for (j, joint) in art.joints.enumerated() {
-                    precondition(joint.child == Int32(j),
+                    precondition(
+                        joint.child == Int32(j),
                         "joints must be topologically sorted with child == joint index")
                     if j == 0 {
                         precondition(joint.parent == -1, "first joint must root the tree")
                     } else {
-                        precondition(joint.parent >= 0 && joint.parent < Int32(j),
+                        precondition(
+                            joint.parent >= 0 && joint.parent < Int32(j),
                             "parents must precede children")
                         // The free-joint S basis, transport pair, and
                         // COM-reconstructed integration are derived for
                         // world-rooted joints only; a descendant free joint
                         // would spawn double-transformed and leak momentum.
-                        precondition(joint.type != .free,
+                        precondition(
+                            joint.type != .free,
                             "free joints are only supported at articulation roots")
                     }
                 }
@@ -869,7 +916,9 @@ public struct SteelModel: Sendable {
 
                     let nq = joint.type.coordCount
                     let nqd = joint.type.dofCount
-                    q += nq; qd += nqd; artDofs += nqd
+                    q += nq
+                    qd += nqd
+                    artDofs += nqd
                     jointQStart.append(Int32(q))
                     jointQdStart.append(Int32(qd))
                     for _ in 0..<nqd {
@@ -893,15 +942,18 @@ public struct SteelModel: Sendable {
                     case .ball: initialQ.append(contentsOf: [0, 0, 0, 1])
                     case .free:
                         let t = joint.parentAnchor
-                        initialQ.append(contentsOf: [t.position.x, t.position.y, t.position.z,
-                                                     t.rotation.imag.x, t.rotation.imag.y,
-                                                     t.rotation.imag.z, t.rotation.real])
+                        initialQ.append(contentsOf: [
+                            t.position.x, t.position.y, t.position.z,
+                            t.rotation.imag.x, t.rotation.imag.y,
+                            t.rotation.imag.z, t.rotation.real,
+                        ])
                     }
                     initialQd.append(contentsOf: Array(repeating: 0, count: nqd))
                     joints += 1
                 }
                 for body in art.bodies {
-                    precondition(body.gravityScale.isFinite && body.gravityScale >= 0,
+                    precondition(
+                        body.gravityScale.isFinite && body.gravityScale >= 0,
                         "body gravity scale must be finite and nonnegative")
                     bodyMass.append(body.mass)
                     bodyGravityScale.append(body.gravityScale)
@@ -983,8 +1035,10 @@ extension SteelModel {
 }
 
 @inline(__always)
-func steelContactCanRespond(_ bodyA: Int, _ bodyB: Int,
-                           _ bodyHasResponseDof: [Bool]) -> Bool {
+func steelContactCanRespond(
+    _ bodyA: Int, _ bodyB: Int,
+    _ bodyHasResponseDof: [Bool]
+) -> Bool {
     (bodyA >= 0 && bodyHasResponseDof[bodyA])
         || (bodyB >= 0 && bodyHasResponseDof[bodyB])
 }

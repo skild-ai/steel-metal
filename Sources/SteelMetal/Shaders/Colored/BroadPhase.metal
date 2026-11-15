@@ -40,18 +40,28 @@ constant uint grid_shapes = grid_large + NS;
 
 // A shape in the grid: the lowest level's cells of its box's corners, counted from the grid's
 // centre, and its level (grid_levels when it is large).
-struct GridShape { int3 low, high; uint level; };
+struct GridShape {
+    int3 low, high;
+    uint level;
+};
 
 static inline GridShape grid_shape(device atomic_uint* grid, uint shape) {
     const uint o = grid_shapes + shape * 7u;
     return GridShape{int3(int(load(&grid[o])), int(load(&grid[o + 1u])), int(load(&grid[o + 2u]))),
-                     int3(int(load(&grid[o + 3u])), int(load(&grid[o + 4u])), int(load(&grid[o + 5u]))), load(&grid[o + 6u])};
+                     int3(int(load(&grid[o + 3u])), int(load(&grid[o + 4u])), int(load(&grid[o + 5u]))),
+                     load(&grid[o + 6u])};
 }
 // The cell of a lowest-level cell at a level. A level has 512 cells an axis around the grid's
 // centre; what lies outside lands in its outermost cells.
-static inline uint3 cell_at(int3 lowest, uint level) { return uint3(clamp((lowest >> int(level)) + 256, int3(0), int3(511))); }
-static inline uint cell_key(uint3 cell, uint level) { return cell.x | (cell.y << 9) | (cell.z << 18) | (level << 27); }
-static inline uint bucket_of(uint key) { return hash(key) & (GRID_BUCKETS - 1u); }
+static inline uint3 cell_at(int3 lowest, uint level) {
+    return uint3(clamp((lowest >> int(level)) + 256, int3(0), int3(511)));
+}
+static inline uint cell_key(uint3 cell, uint level) {
+    return cell.x | (cell.y << 9) | (cell.z << 18) | (level << 27);
+}
+static inline uint bucket_of(uint key) {
+    return hash(key) & (GRID_BUCKETS - 1u);
+}
 
 kernel void grid_count(const device float4* scene_f [[buffer(0)]],
                        const device float4* poses [[buffer(2)]],
@@ -61,20 +71,32 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
                        constant StepParams& params [[buffer(15)]],
                        uint3 cell [[thread_position_in_grid]]) {
     const uint shape = cell.x;
-    if (shape >= NS || load(&counters[3]) == 0u) { return; }
+    if (shape >= NS || load(&counters[3]) == 0u) {
+        return;
+    }
     // The box the shape can be in before the next detection, in lowest-level cells.
     const int body = int(scene_f[SF_SHAPE + shape * 7u].x);
     const Bodies bodies{scene_f};
-    const float3 travel = body < 0 || bodies.kind(body) == body_immovable ? float3(0) : twists[uint(body) * 2u].xyz * params.frame_dt;
+    const float3 travel =
+        body < 0 || bodies.kind(body) == body_immovable ? float3(0) : twists[uint(body) * 2u].xyz * params.frame_dt;
     const float3 centre = float3(F_GRID_X, F_GRID_Y, F_GRID_Z);
-    const int3 low = int3(clamp(floor((poses[P_AABB + shape * 2u].xyz + min(travel, float3(0)) - centre) / F_GRID_CELL), float3(-1e9f), float3(1e9f)));
-    const int3 high = int3(clamp(floor((poses[P_AABB + shape * 2u + 1u].xyz + max(travel, float3(0)) - centre) / F_GRID_CELL), float3(-1e9f), float3(1e9f)));
+    const int3 low = int3(clamp(floor((poses[P_AABB + shape * 2u].xyz + min(travel, float3(0)) - centre) / F_GRID_CELL),
+                                float3(-1e9f), float3(1e9f)));
+    const int3 high =
+        int3(clamp(floor((poses[P_AABB + shape * 2u + 1u].xyz + max(travel, float3(0)) - centre) / F_GRID_CELL),
+                   float3(-1e9f), float3(1e9f)));
     // The lowest level at which the box touches two cells an axis at most.
     uint level = 0u;
-    while (level < grid_levels && any((high >> int(level)) - (low >> int(level)) > int3(1))) { level++; }
+    while (level < grid_levels && any((high >> int(level)) - (low >> int(level)) > int3(1))) {
+        level++;
+    }
     const uint o = grid_shapes + shape * 7u;
-    store(&grid[o], uint(low.x)); store(&grid[o + 1u], uint(low.y)); store(&grid[o + 2u], uint(low.z));
-    store(&grid[o + 3u], uint(high.x)); store(&grid[o + 4u], uint(high.y)); store(&grid[o + 5u], uint(high.z));
+    store(&grid[o], uint(low.x));
+    store(&grid[o + 1u], uint(low.y));
+    store(&grid[o + 2u], uint(low.z));
+    store(&grid[o + 3u], uint(high.x));
+    store(&grid[o + 4u], uint(high.y));
+    store(&grid[o + 5u], uint(high.z));
     store(&grid[o + 6u], level);
     if (level == grid_levels) {
         store(&grid[grid_large + fetch_add(&counters[2], 1u)], shape);
@@ -83,42 +105,57 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
     const uint3 first = cell_at(low, level), last = cell_at(high, level);
     for (uint z = first.z; z <= last.z; z++) {
         for (uint y = first.y; y <= last.y; y++) {
-            for (uint x = first.x; x <= last.x; x++) { fetch_add(&grid[bucket_of(cell_key(uint3(x, y, z), level))], 1u); }
+            for (uint x = first.x; x <= last.x; x++) {
+                fetch_add(&grid[bucket_of(cell_key(uint3(x, y, z), level))], 1u);
+            }
         }
     }
 }
-
 
 // Each bucket's first entry: the running sum of the counts, over one threadgroup.
 kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],
                          device atomic_uint* grid [[buffer(5)]],
                          uint worker [[thread_index_in_threadgroup]]) {
     threadgroup uint group_sums[offset_threads / 32u];
-    if (load(&counters[3]) == 0u) { return; }
+    if (load(&counters[3]) == 0u) {
+        return;
+    }
     const uint per_thread = GRID_BUCKETS / offset_threads;
     const uint first = worker * per_thread;
     uint sum = 0u;
-    for (uint b = first; b < first + per_thread; b++) { sum += load(&grid[b]); }
+    for (uint b = first; b < first + per_thread; b++) {
+        sum += load(&grid[b]);
+    }
     const uint inclusive = simd_prefix_inclusive_sum(sum);
-    if (worker % 32u == 31u) { group_sums[worker / 32u] = inclusive; }
+    if (worker % 32u == 31u) {
+        group_sums[worker / 32u] = inclusive;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (worker < 32u) { group_sums[worker] = simd_prefix_exclusive_sum(group_sums[worker]); }
+    if (worker < 32u) {
+        group_sums[worker] = simd_prefix_exclusive_sum(group_sums[worker]);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint running = inclusive - sum + group_sums[worker / 32u];
     for (uint b = first; b < first + per_thread; b++) {
         store(&grid[grid_starts + b], running);
         running += load(&grid[b]);
     }
-    if (worker == offset_threads - 1u) { store(&grid[grid_starts + GRID_BUCKETS], running); }
+    if (worker == offset_threads - 1u) {
+        store(&grid[grid_starts + GRID_BUCKETS], running);
+    }
 }
 
 kernel void grid_fill(device atomic_uint* counters [[buffer(4)]],
                       device atomic_uint* grid [[buffer(5)]],
                       uint3 cell [[thread_position_in_grid]]) {
     const uint shape = cell.x;
-    if (shape >= NS || load(&counters[3]) == 0u) { return; }
+    if (shape >= NS || load(&counters[3]) == 0u) {
+        return;
+    }
     const GridShape own = grid_shape(grid, shape);
-    if (own.level == grid_levels) { return; }
+    if (own.level == grid_levels) {
+        return;
+    }
     const uint3 first = cell_at(own.low, own.level), last = cell_at(own.high, own.level);
     for (uint z = first.z; z <= last.z; z++) {
         for (uint y = first.y; y <= last.y; y++) {
@@ -127,7 +164,10 @@ kernel void grid_fill(device atomic_uint* counters [[buffer(4)]],
                 const uint b = bucket_of(key);
                 // The bucket's entries are filled from its end; its count is back at zero when
                 // every shape has written.
-                const uint entry = grid_entries + (load(&grid[grid_starts + b]) + atomic_fetch_sub_explicit(&grid[b], 1u, memory_order_relaxed) - 1u) * 2u;
+                const uint entry = grid_entries
+                                   + (load(&grid[grid_starts + b])
+                                      + atomic_fetch_sub_explicit(&grid[b], 1u, memory_order_relaxed) - 1u)
+                                         * 2u;
                 store(&grid[entry], shape);
                 store(&grid[entry + 1u], key);
             }
@@ -155,32 +195,48 @@ struct BroadPhase {
         const Bodies bodies{scene_f};
         const int body_i = int(scene_f[SF_SHAPE + i * 7u].x);
         const int body_j = int(scene_f[SF_SHAPE + j * 7u].x);
-        if (body_i == body_j) { return; }
-        if (bodies.is_fixed(body_i) && bodies.is_fixed(body_j)) { return; }
+        if (body_i == body_j) {
+            return;
+        }
+        if (bodies.is_fixed(body_i) && bodies.is_fixed(body_j)) {
+            return;
+        }
         const uint bit = i * NS + j;
-        if ((scene_u[SU_FILTER + (bit >> 5)] & (1u << (bit & 31u))) != 0u) { return; }
+        if ((scene_u[SU_FILTER + (bit >> 5)] & (1u << (bit & 31u))) != 0u) {
+            return;
+        }
         const float3 min_i = poses[P_AABB + i * 2u].xyz, max_i = poses[P_AABB + i * 2u + 1u].xyz;
         const float3 min_j = poses[P_AABB + j * 2u].xyz, max_j = poses[P_AABB + j * 2u + 1u].xyz;
         const float3 travel = (body_velocity(body_i) - body_velocity(body_j)) * frame_dt;
-        if (any(min_i + min(travel, float3(0)) > max_j) || any(min_j > max_i + max(travel, float3(0)))) { return; }
+        if (any(min_i + min(travel, float3(0)) > max_j) || any(min_j > max_i + max(travel, float3(0)))) {
+            return;
+        }
         const uint slot = fetch_add(&counters[0], 1u);
-        if (slot < MAXP) { pairs[slot] = uint2(i, j); }
+        if (slot < MAXP) {
+            pairs[slot] = uint2(i, j);
+        }
     }
 
     // The pairs of a shape with the shapes of one level.
     void run(uint shape, uint level) const {
         const GridShape own = grid_shape(grid, shape);
-        if (level < own.level) { return; }
+        if (level < own.level) {
+            return;
+        }
         const uint large_count = load(&counters[2]);
         if (own.level == grid_levels) {
             for (uint k = 0; k < large_count; k++) {
                 const uint other = load(&grid[grid_large + k]);
-                if (other > shape) { test(shape, other); }
+                if (other > shape) {
+                    test(shape, other);
+                }
             }
             return;
         }
         if (level == grid_levels) {
-            for (uint k = 0; k < large_count; k++) { test(shape, load(&grid[grid_large + k])); }
+            for (uint k = 0; k < large_count; k++) {
+                test(shape, load(&grid[grid_large + k]));
+            }
             return;
         }
         const uint3 first = cell_at(own.low, level), last = cell_at(own.high, level);
@@ -193,12 +249,18 @@ struct BroadPhase {
                     const uint end = load(&grid[grid_starts + b + 1u]);
                     for (uint e = load(&grid[grid_starts + b]); e < end; e++) {
                         const uint entry = grid_entries + e * 2u;
-                        if (load(&grid[entry + 1u]) != key) { continue; }
+                        if (load(&grid[entry + 1u]) != key) {
+                            continue;
+                        }
                         const uint other = load(&grid[entry]);
                         // At its own level a shape meets the shapes after it.
-                        if (level == own.level && other <= shape) { continue; }
+                        if (level == own.level && other <= shape) {
+                            continue;
+                        }
                         // Each pair in one cell: that of the boxes' lowest common corner.
-                        if (any(max(first, cell_at(grid_shape(grid, other).low, level)) != at)) { continue; }
+                        if (any(max(first, cell_at(grid_shape(grid, other).low, level)) != at)) {
+                            continue;
+                        }
                         test(shape, other);
                     }
                 }
@@ -219,7 +281,9 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
                         uint3 cell [[thread_position_in_grid]]) {
     // counters[3] says whether contacts are detected this substep (Solve.metal); a host that
     // dispatches the detection stages in every substep relies on this.
-    if (cell.x >= NS || cell.y > grid_levels || load(&counters[3]) == 0u) { return; }
+    if (cell.x >= NS || cell.y > grid_levels || load(&counters[3]) == 0u) {
+        return;
+    }
     const BroadPhase stage{scene_f, scene_u, poses, counters, grid, pairs, twists, params.frame_dt};
     stage.run(cell.x, cell.y);
 }

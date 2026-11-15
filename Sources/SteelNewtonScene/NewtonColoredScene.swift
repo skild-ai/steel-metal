@@ -14,10 +14,16 @@ extension ColoredSceneInput {
         substeps = document.substeps
         iterations = document.iterations
 
-        func pose(_ transform: SceneTransform) -> Pose { Pose(position: transform.position, rotation: transform.rotation) }
+        func pose(_ transform: SceneTransform) -> Pose {
+            Pose(position: transform.position, rotation: transform.rotation)
+        }
         self.bodies = (0..<bodies.count).map { b in
-            var body = Body(mass: bodies.mass[b], inertia: bodies.inertia[b].m, centreOfMass: bodies.com[b].simd, pose: pose(bodies.q[b]))
-            if let twists = bodies.twist, twists.indices.contains(b) { body.twist = (twists[b].linear, twists[b].angular) }
+            var body = Body(
+                mass: bodies.mass[b], inertia: bodies.inertia[b].m, centreOfMass: bodies.com[b].simd,
+                pose: pose(bodies.q[b]))
+            if let twists = bodies.twist, twists.indices.contains(b) {
+                body.twist = (twists[b].linear, twists[b].angular)
+            }
             body.kinematic = bodies.isKinematic(b)
             body.gravityDisabled = !bodies.hasGravity(b)
             body.angularDamping = (element(bodies.angularDamping, b) ?? nil) ?? 0.05
@@ -31,8 +37,9 @@ extension ColoredSceneInput {
             guard let kind = JointKind(rawValue: joints.type[j]) else {
                 throw ColoredSceneError.unsupported("joint type \(joints.kind(j).newtonName)")
             }
-            var joint = Joint(kind: kind, parent: joints.parent[j], child: joints.child[j], articulation: joints.articulation[j],
-                              parentFrame: pose(joints.xP[j]), childFrame: pose(joints.xC[j]))
+            var joint = Joint(
+                kind: kind, parent: joints.parent[j], child: joints.child[j], articulation: joints.articulation[j],
+                parentFrame: pose(joints.xP[j]), childFrame: pose(joints.xC[j]))
             joint.linearDofs = element(joints.dofDim, j)?.linear ?? 0
             joint.dofs = joints.dofRange(j).map { d in
                 var dof = Dof(axis: joints.axis[d].simd)
@@ -53,15 +60,19 @@ extension ColoredSceneInput {
         }
         // Mimics come per joint and as equality constraints.
         for j in 0..<joints.count {
-            if let (leader, coefficients) = joints.mimic(of: j) { mimics.append(Mimic(follower: j, leader: leader, offset: coefficients.c0, ratio: coefficients.c1)) }
+            if let (leader, coefficients) = joints.mimic(of: j) {
+                mimics.append(Mimic(follower: j, leader: leader, offset: coefficients.c0, ratio: coefficients.c1))
+            }
         }
         for mimic in document.mimics ?? [] where mimic.enabled {
             mimics.append(Mimic(follower: mimic.follower, leader: mimic.leader, offset: mimic.c0, ratio: mimic.c1))
         }
 
         hulls = scene.hulls.map { hull in
-            Hull(vertices: hull.vertices.flatMap { [$0.x, $0.y, $0.z] }, facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
-                 faceStart: hull.faceStart, faceVertices: hull.faceVertices)
+            Hull(
+                vertices: hull.vertices.flatMap { [$0.x, $0.y, $0.z] },
+                facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
+                faceStart: hull.faceStart, faceVertices: hull.faceVertices)
         }
         // The shapes that collide: planes, and everything with a hull.
         var collisionIndex: [Int: Int] = [:]
@@ -86,8 +97,10 @@ extension ColoredSceneInput {
             shape.group = source.resolvedGroup
             shape.world = source.resolvedWorld
             // A value the export leaves out is not the same material as one it writes as zero.
-            shape.reductionKey = [source.mu, source.restitution, source.muTorsional, source.muRolling, source.ke, source.kd,
-                                  source.condim.map(Double.init), source.torsionRadius]
+            shape.reductionKey = [
+                source.mu, source.restitution, source.muTorsional, source.muRolling, source.ke, source.kd,
+                source.condim.map(Double.init), source.torsionRadius,
+            ]
             shapes.append(shape)
         }
         for pair in document.filters {
@@ -97,14 +110,16 @@ extension ColoredSceneInput {
         options = try Options(newtonSolver: scene.solver)
         let held = document.targetsHeld ?? false
         if document.targetFrames != 0 || document.driven != 0 || document.integralCount != 0 || held {
-            var targets = BakedTargets(frames: document.targetFrames, driven: document.driven, values: scene.targets.values)
+            var targets = BakedTargets(
+                frames: document.targetFrames, driven: document.driven, values: scene.targets.values)
             targets.held = held
             targets.integralCount = document.integralCount
             bakedTargets = targets
         }
         if let control = document.control, control["type"]?.stringValue == "fader" {
-            self.control = FaderControl(faderCoordinate: control["fader_q"]?.intValue ?? -1, wheelDof: control["wheel_v"]?.intValue ?? -1,
-                                        travel: control["travel"]?.doubleValue ?? .nan, maxSpeed: control["max_speed"]?.doubleValue ?? .nan)
+            self.control = FaderControl(
+                faderCoordinate: control["fader_q"]?.intValue ?? -1, wheelDof: control["wheel_v"]?.intValue ?? -1,
+                travel: control["travel"]?.doubleValue ?? .nan, maxSpeed: control["max_speed"]?.doubleValue ?? .nan)
         }
         switch scene.rendering.document.mouseDrag {
         case .some(.none): dragging = .none
@@ -141,7 +156,8 @@ extension ColoredSceneInput.Options {
             default: throw ColoredSceneError.unsupported("solver.\(key), which is not a number")
             }
         }
-        func choice<Rule: RawRepresentable>(_ key: String, _ names: [String], default fallback: Rule) throws -> Rule where Rule.RawValue == Int {
+        func choice<Rule: RawRepresentable>(_ key: String, _ names: [String], default fallback: Rule) throws -> Rule
+        where Rule.RawValue == Int {
             guard let given = value(key) else { return fallback }
             guard let index = names.firstIndex(of: given.stringValue ?? ""), let rule = Rule(rawValue: index) else {
                 throw ColoredSceneError.unsupported("solver.\(key) = \(given.stringValue ?? "\(given)")")
@@ -162,8 +178,13 @@ extension ColoredSceneInput.Options {
         if let order = value("propagation_color_order"), order.stringValue != "contact" {
             throw ColoredSceneError.unsupported("solver.propagation_color_order = \(order.stringValue ?? "\(order)")")
         }
-        for (key, standard) in [("enable_bilateral_preelimination", 0.0), ("propagation_same_articulation_rows", 0.0), ("update_mass_matrix_interval", 1.0)] {
-            if value(key) != nil, try number(key, or: standard) != standard { throw ColoredSceneError.unsupported("solver.\(key) = \(value(key)!)") }
+        for (key, standard) in [
+            ("enable_bilateral_preelimination", 0.0), ("propagation_same_articulation_rows", 0.0),
+            ("update_mass_matrix_interval", 1.0),
+        ] {
+            if value(key) != nil, try number(key, or: standard) != standard {
+                throw ColoredSceneError.unsupported("solver.\(key) = \(value(key)!)")
+            }
         }
 
         jointLimits = isOn("enable_joint_limits")
@@ -171,11 +192,14 @@ extension ColoredSceneInput.Options {
         jointVelocityLimits = isOn("enable_joint_velocity_limits")
         fusedVelocityLimits = value("fuse_joint_velocity_limits") == nil || isOn("fuse_joint_velocity_limits")
         velocityLimitActivationFraction = try number("velocity_limit_activation_fraction", or: 0)
-        jointLimitActivationGap = value("joint_limit_activation_gap") == nil ? nil : try number("joint_limit_activation_gap", or: 0)
+        jointLimitActivationGap =
+            value("joint_limit_activation_gap") == nil ? nil : try number("joint_limit_activation_gap", or: 0)
         driveRows = value("drive_mode")?.stringValue == "rows"
         activeVelocityDrives = value("velocity_drive_mode")?.stringValue == "active"
 
-        frictionMode = try choice("friction_mode", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"], default: .fixedNormal)
+        frictionMode = try choice(
+            "friction_mode", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"], default: .fixedNormal
+        )
         let combineRules = ["average", "min", "multiply", "max"]
         frictionCombine = try choice("friction_combine", combineRules, default: .average)
         restitutionCombine = try choice("restitution_combine", combineRules, default: .average)

@@ -23,10 +23,12 @@ public final class BakedTargetPlayback: Controller {
         let name = "baked target playback"
         guard !targets.isEmpty else { throw ControlError.invalid(controller: name, "the scene has no baked targets") }
         guard dofs.count == targets.driven else {
-            throw ControlError.invalid(controller: name, "needs one dof per driven column (\(targets.driven)), got \(dofs.count)")
+            throw ControlError.invalid(
+                controller: name, "needs one dof per driven column (\(targets.driven)), got \(dofs.count)")
         }
         guard targets.values.count == targets.frames * targets.driven else {
-            throw ControlError.invalid(controller: name, "holds \(targets.values.count) values for \(targets.frames) x \(targets.driven)")
+            throw ControlError.invalid(
+                controller: name, "holds \(targets.values.count) values for \(targets.frames) x \(targets.driven)")
         }
         guard Set(dofs).count == dofs.count else { throw ControlError.invalid(controller: name, "dofs repeat") }
         self.targets = targets
@@ -51,13 +53,15 @@ public final class BakedTargetPlayback: Controller {
         var sceneDofs: [Int] = []
         for articulation in byArticulation.keys.sorted() {
             let members = byArticulation[articulation, default: []]
-            let loneBody = members.count == 1
+            let loneBody =
+                members.count == 1
                 && [SceneJointType.free.rawValue, SceneJointType.distance.rawValue].contains(joints.type[members[0]])
             if loneBody { continue }
             for j in members { sceneDofs += Array(joints.qdStart[j]..<joints.qdStart[j + 1]) }
         }
         guard sceneDofs.count >= scene.targets.driven else {
-            throw ControlError.invalid(controller: name, "\(scene.targets.driven) driven columns but only \(sceneDofs.count) articulated dofs")
+            throw ControlError.invalid(
+                controller: name, "\(scene.targets.driven) driven columns but only \(sceneDofs.count) articulated dofs")
         }
         let dofsPerWorld = compiled.model.dofCount / max(compiled.worldCount, 1)
         return try sceneDofs.prefix(scene.targets.driven).map { sceneDof in
@@ -75,8 +79,10 @@ public final class BakedTargetPlayback: Controller {
 
     public func control(_ time: ControlTime, state: ControlState, commands: ControlCommands) {
         let last = Double(targets.frames - 1)
-        let index = targets.held ? (time.time * SceneTargets.sampleRate).rounded(.down)
-                                 : time.midpoint * SceneTargets.sampleRate - 0.5
+        let index =
+            targets.held
+            ? (time.time * SceneTargets.sampleRate).rounded(.down)
+            : time.midpoint * SceneTargets.sampleRate - 0.5
         let f = min(max(index, 0), last)
         let a = Int(f), b = min(a + 1, targets.frames - 1)
         let t = Float(f - Double(a))

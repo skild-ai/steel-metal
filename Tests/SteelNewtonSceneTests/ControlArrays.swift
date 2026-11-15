@@ -23,10 +23,12 @@ final class Arrays {
                 position.withUnsafeMutableBufferPointer { p in
                     velocity.withUnsafeMutableBufferPointer { v in
                         force.withUnsafeMutableBufferPointer { f in
-                            controller.control(ControlTime(time: time, step: step, period: period),
-                                               state: ControlState(layout: layout, jointQ: q, jointQd: qd),
-                                               commands: ControlCommands(layout: layout, targetPosition: p,
-                                                                         targetVelocity: v, jointForce: f))
+                            controller.control(
+                                ControlTime(time: time, step: step, period: period),
+                                state: ControlState(layout: layout, jointQ: q, jointQd: qd),
+                                commands: ControlCommands(
+                                    layout: layout, targetPosition: p,
+                                    targetVelocity: v, jointForce: f))
                         }
                     }
                 }

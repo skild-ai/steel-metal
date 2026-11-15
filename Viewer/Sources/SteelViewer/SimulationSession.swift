@@ -46,17 +46,22 @@ public final class SimulationSession {
         state = content.initialState
         capacity = content.capacity
         settings = SimulationSettings(content: content, backend: backend)
-        guard content.substeps >= 1, content.controlSubsteps >= 1, content.substeps % content.controlSubsteps == 0 else {
-            throw ViewerError.invalidArgument("substeps (\(content.substeps)) must be a positive multiple of the control substeps (\(content.controlSubsteps))")
+        guard content.substeps >= 1, content.controlSubsteps >= 1, content.substeps % content.controlSubsteps == 0
+        else {
+            throw ViewerError.invalidArgument(
+                "substeps (\(content.substeps)) must be a positive multiple of the control substeps (\(content.controlSubsteps))"
+            )
         }
         do {
             try content.controller?.prepare(for: layout)
         } catch {
             throw ViewerError.simulation("controller: \(error)")
         }
-        solver = try Self.makeSolver(content, settings: settings, state: content.initialState, capacity: content.capacity)
-        kinematics = SteelCPUSolver(model: content.model, options: content.options,
-                                   capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        solver = try Self.makeSolver(
+            content, settings: settings, state: content.initialState, capacity: content.capacity)
+        kinematics = SteelCPUSolver(
+            model: content.model, options: content.options,
+            capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
     }
 
     /// Simulated seconds since creation or the last reset.
@@ -129,7 +134,9 @@ public final class SimulationSession {
     /// regrowth rebuilds the solver from the frame's start state and clears its history.
     public var notices: [String] {
         guard statistics.rowCapacityRegrowths > 0 else { return [] }
-        return ["row capacity grew \(statistics.rowCapacityRegrowths)x to \(capacity.maxRowsPerWorld) rows per world (solver rebuilt from the frame's start state, history cleared)"]
+        return [
+            "row capacity grew \(statistics.rowCapacityRegrowths)x to \(capacity.maxRowsPerWorld) rows per world (solver rebuilt from the frame's start state, history cleared)"
+        ]
     }
 
     /// What the last `apply(_:)` did, in words (nil before any change).
@@ -148,7 +155,8 @@ public final class SimulationSession {
         if rebuilds || !solver.setOptions(new.options(loaded: content.options)) {
             solver.download(into: &state)
             solver = try Self.makeSolver(content, settings: new, state: state, capacity: capacity)
-            lastApplied = rebuilds
+            lastApplied =
+                rebuilds
                 ? "solver rebuilt from the current state (history cleared)"
                 : "the resident solver fixes its options at creation: rebuilt from the current state (history cleared)"
         } else {
@@ -163,8 +171,10 @@ public final class SimulationSession {
     public func publishPoses(into poses: PoseBuffers, fromSolver: Bool) throws {
         guard fromSolver else { return poses.write(bodyPoses()) }
         do {
-            try solver.publishPoses(into: DemoPoseTarget(positions: poses.positions, rotations: poses.rotations,
-                                                         posesPerWorld: poses.posesPerWorld))
+            try solver.publishPoses(
+                into: DemoPoseTarget(
+                    positions: poses.positions, rotations: poses.rotations,
+                    posesPerWorld: poses.posesPerWorld))
         } catch {
             throw stop("publishing body poses: \(error)")
         }
@@ -181,9 +191,11 @@ public final class SimulationSession {
             let count = spring != nil ? 1 : content.controlSubsteps - done % content.controlSubsteps
             var controlsChanged = removeSpringForces()
             if let controller = content.controller, done % content.controlSubsteps == 0 {
-                controller.control(ControlTime(time: state.time, step: controlStep,
-                                               period: Double(content.controlSubsteps) * Double(solverDt)),
-                                   state: &state, layout: layout)
+                controller.control(
+                    ControlTime(
+                        time: state.time, step: controlStep,
+                        period: Double(content.controlSubsteps) * Double(solverDt)),
+                    state: &state, layout: layout)
                 controlStep += 1
                 controlsChanged = true
             }
@@ -201,9 +213,10 @@ public final class SimulationSession {
         frame += 1
         FrameProfile.shared?.simulated(seconds: Double(content.frameDt))
         let wall = clock.now - start
-        statistics.record(wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
-                          substeps: substeps, simulatedSeconds: Double(content.frameDt),
-                          gpuSeconds: gpuSeconds)
+        statistics.record(
+            wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
+            substeps: substeps, simulatedSeconds: Double(content.frameDt),
+            gpuSeconds: gpuSeconds)
     }
 
     /// Takes the spring's last forces out of the applied forces; true when there were any.
@@ -219,8 +232,9 @@ public final class SimulationSession {
         guard let spring else { return false }
         let before = state.appliedTau
         let gains = MouseSpring.gains(mass: content.model.bodyMass[spring.body], dt: solverDt)
-        kinematics.applyPointSpring(body: spring.body, localAnchor: spring.localAnchor, worldTarget: spring.target,
-                                    stiffness: gains.stiffness, damping: gains.damping, state: &state)
+        kinematics.applyPointSpring(
+            body: spring.body, localAnchor: spring.localAnchor, worldTarget: spring.target,
+            stiffness: gains.stiffness, damping: gains.damping, state: &state)
         springForces = zip(state.appliedTau, before).map { $0 - $1 }
         return true
     }
@@ -248,13 +262,16 @@ public final class SimulationSession {
         return error
     }
 
-    private static func makeSolver(_ content: SimulationContent, settings: SimulationSettings, state: SteelState,
-                                   capacity: SteelCapacity) throws -> DemoSolver {
+    private static func makeSolver(
+        _ content: SimulationContent, settings: SimulationSettings, state: SteelState,
+        capacity: SteelCapacity
+    ) throws -> DemoSolver {
         do {
-            return try DemoSolver(model: settings.model(content.model), state: state,
-                                  options: settings.options(loaded: content.options), capacity: capacity,
-                                  backend: settings.backend, contacts: content.contacts,
-                                  articulatedContactResponse: settings.articulatedContactResponse)
+            return try DemoSolver(
+                model: settings.model(content.model), state: state,
+                options: settings.options(loaded: content.options), capacity: capacity,
+                backend: settings.backend, contacts: content.contacts,
+                articulatedContactResponse: settings.articulatedContactResponse)
         } catch {
             throw ViewerError.simulation("cannot create the \(settings.backend) solver: \(error)")
         }

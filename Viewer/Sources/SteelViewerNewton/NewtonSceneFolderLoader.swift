@@ -10,8 +10,10 @@ import SteelViewer
 /// interop; `steel-viewer` registers it at start-up.
 public enum NewtonSceneFolderLoader {
     public static func register() {
-        ContentLoaders.register("scene", summary: "a Newton scene folder (scene.json + scene.bin)",
-                                coloredLoader: { try loadColored($0) }) { request in
+        ContentLoaders.register(
+            "scene", summary: "a Newton scene folder (scene.json + scene.bin)",
+            coloredLoader: { try loadColored($0) }
+        ) { request in
             try load(request)
         }
     }
@@ -58,7 +60,8 @@ public enum NewtonSceneFolderLoader {
             let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
             var notes: [String] = []
             if let control = scene.document.control, control != .null, control["type"]?.stringValue != "fader" {
-                notes.append("the scene's demo controller (`control`) is not one the colored step knows and does not run")
+                notes.append(
+                    "the scene's demo controller (`control`) is not one the colored step knows and does not run")
             }
             let images = try textures(of: scene, folder: request.url.standardizedFileURL)
             var visuals = VisualScene(description: description, textures: images)
@@ -66,9 +69,10 @@ public enum NewtonSceneFolderLoader {
             var collisionVisuals = VisualScene(description: description, collisionOnly: true)
             visuals.camera = camera(authored: visuals.camera)
             collisionVisuals.camera = visuals.camera
-            return ColoredSceneContent(name: name, scene: try ColoredSceneInput(newtonScene: scene), visuals: visuals,
-                                       collisionVisuals: collisionVisuals, notes: notes,
-                                       playsBakedTargets: request.runsController)
+            return ColoredSceneContent(
+                name: name, scene: try ColoredSceneInput(newtonScene: scene), visuals: visuals,
+                collisionVisuals: collisionVisuals, notes: notes,
+                playsBakedTargets: request.runsController)
         } catch let error as ViewerError {
             throw error
         } catch {
@@ -93,10 +97,13 @@ public enum NewtonSceneFolderLoader {
             guard let mesh = try scene.rendering.mesh(ofVisual: index), let path = mesh.texture else { continue }
             let vertices = mesh.positions.count / 3
             guard let uvs = mesh.uvs, uvs.count == 2 * vertices else {
-                throw ViewerError.load("visuals[\(index)]: the texture \(path) needs one UV pair for each of the mesh's \(vertices) vertices")
+                throw ViewerError.load(
+                    "visuals[\(index)]: the texture \(path) needs one UV pair for each of the mesh's \(vertices) vertices"
+                )
             }
-            textures["visual\(index)"] = VisualTexture(image: folder.appendingPathComponent(path).standardizedFileURL,
-                                                       coordinates: (0..<vertices).map { SIMD2(uvs[2 * $0], uvs[2 * $0 + 1]) })
+            textures["visual\(index)"] = VisualTexture(
+                image: folder.appendingPathComponent(path).standardizedFileURL,
+                coordinates: (0..<vertices).map { SIMD2(uvs[2 * $0], uvs[2 * $0 + 1]) })
         }
         return textures
     }

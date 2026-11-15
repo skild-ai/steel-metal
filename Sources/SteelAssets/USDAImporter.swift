@@ -49,8 +49,9 @@ public struct USDAImporter {
 
     public func load(_ url: URL) throws -> ImportedAsset {
         guard url.pathExtension.lowercased() == "usda" else {
-            throw AssetImportError.unreadableFile(path: url.path,
-                                                  reason: "only text USD (.usda) is read; convert binary layers with `usdcat -o file.usda file.usdc`")
+            throw AssetImportError.unreadableFile(
+                path: url.path,
+                reason: "only text USD (.usda) is read; convert binary layers with `usdcat -o file.usda file.usdc`")
         }
         let text: String
         do { text = try String(contentsOf: url, encoding: .utf8) } catch {
@@ -82,7 +83,8 @@ struct USDABuilder {
     /// World pose (rigid part, metres) of every body.
     var bodyPose: [Int: ScenePose] = [:]
     var shapesOfBody: [Int: [Int]] = [:]
-    var collisionParts: [Int: [(mass: Double?, density: Double?, geometry: SceneDescription.Geometry, pose: ScenePose)]] = [:]
+    var collisionParts:
+        [Int: [(mass: Double?, density: Double?, geometry: SceneDescription.Geometry, pose: ScenePose)]] = [:]
 
     init(layer: USDALayer, file: String, options: USDAImporter.Options) {
         self.layer = layer
@@ -91,14 +93,19 @@ struct USDABuilder {
     }
 
     mutating func build() throws -> ImportedAsset {
-        if let m = layer.metadata["metersPerUnit"]?.number { unit = m } else {
+        if let m = layer.metadata["metersPerUnit"]?.number {
+            unit = m
+        } else {
             report.convert("stage", "metersPerUnit", "absent: UsdGeom's fallback 0.01 (centimetres) applies")
         }
         if let k = layer.metadata["kilogramsPerUnit"]?.number { kilograms = k }
         let upAxis = layer.metadata["upAxis"]?.string ?? "Y"
         if upAxis == "Y" {
             up = ScenePose(rotation: simd_quatd(angle: .pi / 2, axis: SIMD3(1, 0, 0)))
-            report.convert("stage", "upAxis", "Y up rotated to Z up (+90 degrees about X)\(layer.metadata["upAxis"] == nil ? "; absent, UsdGeom's fallback Y" : "")")
+            report.convert(
+                "stage", "upAxis",
+                "Y up rotated to Z up (+90 degrees about X)\(layer.metadata["upAxis"] == nil ? "; absent, UsdGeom's fallback Y" : "")"
+            )
         }
         for (path, key) in layer.unsupportedMetadata { report.ignore(path, key, "composition arcs are not composed") }
         for root in layer.roots { index(root) }
@@ -110,7 +117,8 @@ struct USDABuilder {
         // Bodies no joint holds float.
         let held = Set(scene.joints.filter { !$0.isLoopClosure }.map(\.child))
         for b in scene.bodies.indices where !held.contains(b) {
-            var joint = SceneDescription.Joint.free("\(scene.bodies[b].name)_free", child: b, pose: bodyPose[b] ?? .identity)
+            var joint = SceneDescription.Joint.free(
+                "\(scene.bodies[b].name)_free", child: b, pose: bodyPose[b] ?? .identity)
             joint.velocity = initialVelocity[b]
             scene.joints.append(joint)
         }
@@ -130,8 +138,10 @@ struct USDABuilder {
         return ImportedAsset(scene: scene, report: report)
     }
 
-    static let knownSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI",
-                               "PhysicsMaterialAPI", "PhysicsDriveAPI", "PhysicsArticulationRootAPI", "MaterialBindingAPI"]
+    static let knownSchemas = [
+        "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI",
+        "PhysicsMaterialAPI", "PhysicsDriveAPI", "PhysicsArticulationRootAPI", "MaterialBindingAPI",
+    ]
 
     /// Physics attributes are reported when unread; plain display and authoring metadata is not.
     static func reportable(_ key: String) -> Bool {
@@ -177,7 +187,9 @@ struct USDABuilder {
                 default:
                     guard r.count == 3 else { throw invalid(prim, op, "a rotation has 3 angles") }
                     // rotateXYZ: X first, then Y, then Z (fixed axes).
-                    q = Rotations.euler(SIMD3(r[0], r[1], r[2]), sequence: name == "rotateXYZ" ? "XYZ" : "ZYX") ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+                    q =
+                        Rotations.euler(SIMD3(r[0], r[1], r[2]), sequence: name == "rotateXYZ" ? "XYZ" : "ZYX")
+                        ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
                 }
                 pose = pose * ScenePose(rotation: q)
             case "scale":
@@ -199,12 +211,16 @@ struct USDABuilder {
     }
 
     func invalid(_ prim: USDPrim, _ attribute: String, _ reason: String) -> AssetImportError {
-        .invalidValue(file: file, element: prim.path, attribute: attribute, value: "\(prim.attributes[attribute] ?? .none)", reason: reason)
+        .invalidValue(
+            file: file, element: prim.path, attribute: attribute, value: "\(prim.attributes[attribute] ?? .none)",
+            reason: reason)
     }
 
     /// Walks the tree: rigid bodies, collision shapes and visuals. `world` is the prim's parent's
     /// world pose with positions in metres; `scale` turns local lengths into metres.
-    mutating func visit(_ prim: USDPrim, world parentWorld: ScenePose, scale parentScale: SIMD3<Double>, body: Int?) throws {
+    mutating func visit(
+        _ prim: USDPrim, world parentWorld: ScenePose, scale parentScale: SIMD3<Double>, body: Int?
+    ) throws {
         let local = try localTransform(prim)
         let world = parentWorld * ScenePose(position: local.pose.position * parentScale, rotation: local.pose.rotation)
         let scale = parentScale * local.scale
@@ -217,7 +233,9 @@ struct USDABuilder {
             return
         }
         if prim.has("PhysicsRigidBodyAPI"), prim.attribute("physics:rigidBodyEnabled")?.number != 0 {
-            if body != nil { report.convert(prim.path, nil, "a rigid body inside another rigid body is simulated as its own body") }
+            if body != nil {
+                report.convert(prim.path, nil, "a rigid body inside another rigid body is simulated as its own body")
+            }
             body = try addBody(prim, pose: world, scale: scale)
         }
         if ["Cube", "Sphere", "Capsule", "Cylinder", "Cone", "Mesh", "Plane"].contains(prim.typeName) {
@@ -230,7 +248,8 @@ struct USDABuilder {
         var body = SceneDescription.Body(name: prim.name, mass: 0, inertia: [Double](repeating: 0, count: 9))
         body.kinematic = prim.attribute("physics:kinematicEnabled")?.number == 1
         if let v = prim.attribute("physics:velocity")?.numbers, v.count == 3,
-           let w = prim.attribute("physics:angularVelocity")?.numbers, w.count == 3 {
+            let w = prim.attribute("physics:angularVelocity")?.numbers, w.count == 3
+        {
             let lin = up.rotation.act(SIMD3(v[0], v[1], v[2]) * unit)
             let ang = up.rotation.act(SIMD3(w[0], w[1], w[2]) * .pi / 180)
             initialVelocity[scene.bodies.count] = [lin.x, lin.y, lin.z, ang.x, ang.y, ang.z]
@@ -239,24 +258,33 @@ struct USDABuilder {
         let index = scene.bodies.count - 1
         bodyOfPath[prim.path] = index
         bodyPose[index] = pose
-        massSpecs[index] = (prim.attribute("physics:mass")?.number, prim.attribute("physics:density")?.number,
-                            prim.attribute("physics:centerOfMass")?.numbers, prim.attribute("physics:diagonalInertia")?.numbers,
-                            prim.attribute("physics:principalAxes")?.numbers, scale)
+        massSpecs[index] = (
+            prim.attribute("physics:mass")?.number, prim.attribute("physics:density")?.number,
+            prim.attribute("physics:centerOfMass")?.numbers, prim.attribute("physics:diagonalInertia")?.numbers,
+            prim.attribute("physics:principalAxes")?.numbers, scale
+        )
         return index
     }
 
-    var massSpecs: [Int: (mass: Double?, density: Double?, com: [Double]?, inertia: [Double]?, axes: [Double]?, scale: SIMD3<Double>)] = [:]
+    var massSpecs:
+        [Int: (
+            mass: Double?, density: Double?, com: [Double]?, inertia: [Double]?, axes: [Double]?, scale: SIMD3<Double>
+        )] = [:]
 
     /// Mass properties from `PhysicsMassAPI`, completed from the collision shapes.
     mutating func finishBodies() throws {
         for b in scene.bodies.indices {
             guard let spec = massSpecs[b] else { continue }
             let path = bodyOfPath.first { $0.value == b }?.key ?? scene.bodies[b].name
-            let parts = (collisionParts[b] ?? []).compactMap { part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
+            let parts = (collisionParts[b] ?? []).compactMap {
+                part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
                 guard let props = MassProperties.of(part.geometry), props.volume > 0 else { return nil }
                 let m = part.mass ?? (part.density ?? spec.density ?? 1000) * props.volume
                 let s = m / props.volume
-                return (m, part.pose.act(props.centroid), AssetGeometry.rotate(inertia: props.inertia.map { $0 * s }, by: part.pose.rotation))
+                return (
+                    m, part.pose.act(props.centroid),
+                    AssetGeometry.rotate(inertia: props.inertia.map { $0 * s }, by: part.pose.rotation)
+                )
             }
             var total = AssetGeometry.combine(parts)
             if let mass = spec.mass, mass > 0 {
@@ -266,9 +294,12 @@ struct USDABuilder {
             }
             if let c = spec.com, c.count == 3 { total.com = SIMD3(c[0], c[1], c[2]) * spec.scale }
             if let d = spec.inertia, d.count == 3, d.contains(where: { $0 > 0 }) {
-                let axes = spec.axes.map { simd_quatd(ix: $0[1], iy: $0[2], iz: $0[3], r: $0[0]) } ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+                let axes =
+                    spec.axes.map { simd_quatd(ix: $0[1], iy: $0[2], iz: $0[3], r: $0[0]) }
+                    ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
                 let s = kilograms * unit * unit
-                total.inertia = AssetGeometry.rotate(inertia: [d[0] * s, 0, 0, 0, d[1] * s, 0, 0, 0, d[2] * s], by: axes)
+                total.inertia = AssetGeometry.rotate(
+                    inertia: [d[0] * s, 0, 0, 0, d[1] * s, 0, 0, 0, d[2] * s], by: axes)
             }
             if total.mass <= 0 {
                 report.convert(path, "physics:mass", "no mass and no collision volume: 1 kg, unit inertia 1e-3")
@@ -312,14 +343,17 @@ struct USDABuilder {
             let r = (prim.attribute("radius")?.number ?? (prim.typeName == "Capsule" ? 0.5 : 1)) * k
             let h = (prim.attribute("height")?.number ?? (prim.typeName == "Capsule" ? 1 : 2)) * k / 2
             pose = ScenePose(position: pose.position, rotation: pose.rotation * axisRotation)
-            geometry = prim.typeName == "Capsule" ? .capsule(radius: r, halfLength: h)
+            geometry =
+                prim.typeName == "Capsule"
+                ? .capsule(radius: r, halfLength: h)
                 : prim.typeName == "Cylinder" ? .cylinder(radius: r, halfLength: h) : .cone(radius: r, halfLength: h)
         case "Plane":
             pose = ScenePose(position: pose.position, rotation: pose.rotation * axisRotation)
             geometry = .plane
-        default:   // Mesh
+        default:  // Mesh
             guard let points = prim.attribute("points")?.items.compactMap({ $0.numbers }), !points.isEmpty,
-                  points.allSatisfy({ $0.count == 3 }) else {
+                points.allSatisfy({ $0.count == 3 })
+            else {
                 throw AssetImportError.missingAttribute(file: file, element: prim.path, attribute: "points")
             }
             let counts = prim.attribute("faceVertexCounts")?.numbers?.map(Int.init) ?? []
@@ -327,32 +361,42 @@ struct USDABuilder {
             var triangles: [SIMD3<UInt32>] = []
             var at = 0
             for n in counts {
-                guard n >= 3, at + n <= indices.count else { throw invalid(prim, "faceVertexCounts", "faces do not match faceVertexIndices") }
+                guard n >= 3, at + n <= indices.count else {
+                    throw invalid(prim, "faceVertexCounts", "faces do not match faceVertexIndices")
+                }
                 for i in 1..<(n - 1) { triangles.append(SIMD3(indices[at], indices[at + i], indices[at + i + 1])) }
                 at += n
             }
             guard triangles.allSatisfy({ Int(max($0.x, $0.y, $0.z)) < points.count }) else {
                 throw invalid(prim, "faceVertexIndices", "an index is out of range")
             }
-            let m = TriangleMesh(positions: points.map { SIMD3<Float>(Float($0[0] * s.x), Float($0[1] * s.y), Float($0[2] * s.z)) },
-                                 triangles: triangles)
+            let m = TriangleMesh(
+                positions: points.map { SIMD3<Float>(Float($0[0] * s.x), Float($0[1] * s.y), Float($0[2] * s.z)) },
+                triangles: triangles)
             mesh = m
             if prim.has("PhysicsCollisionAPI") {
-                geometry = .convexHull(try AssetGeometry.collisionHull(m, maxVertices: options.maxHullVertices, element: prim.path,
-                                                                       report: &report, file: file, path: prim.path))
+                geometry = .convexHull(
+                    try AssetGeometry.collisionHull(
+                        m, maxVertices: options.maxHullVertices, element: prim.path,
+                        report: &report, file: file, path: prim.path))
                 if let approx = prim.attribute("physics:approximation")?.string, approx != "convexHull" {
                     report.convert(prim.path, "physics:approximation", "\"\(approx)\" collides as the convex hull")
                 }
             } else {
-                geometry = .plane   // unused: drawn as its mesh
+                geometry = .plane  // unused: drawn as its mesh
             }
         }
         let local = body.map { (bodyPose[$0] ?? .identity).inverse * pose } ?? pose
-        let color = prim.attribute("primvars:displayColor")?.items.first?.numbers.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
+        let color = prim.attribute("primvars:displayColor")?.items.first?.numbers.flatMap {
+            $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil
+        }
         guard prim.has("PhysicsCollisionAPI"), prim.attribute("physics:collisionEnabled")?.number != 0 else {
             let visual: SceneDescription.Visual.Geometry = mesh.map { .mesh($0) } ?? .shape(geometry)
             if geometry != .plane || mesh != nil {
-                scene.visuals.append(.init(name: prim.path, body: body, pose: local, geometry: visual, color: color ?? SIMD3(0.7, 0.7, 0.7)))
+                scene.visuals.append(
+                    .init(
+                        name: prim.path, body: body, pose: local, geometry: visual, color: color ?? SIMD3(0.7, 0.7, 0.7)
+                    ))
             }
             return
         }
@@ -362,17 +406,24 @@ struct USDABuilder {
             if let mu = material.attribute("physics:dynamicFriction")?.number { shape.material.friction = mu }
             if let e = material.attribute("physics:restitution")?.number { shape.material.restitution = e }
             if material.attribute("physics:staticFriction") != nil {
-                report.ignore(material.path, "physics:staticFriction", "one friction coefficient: the dynamic one is used")
+                report.ignore(
+                    material.path, "physics:staticFriction", "one friction coefficient: the dynamic one is used")
             }
         }
         if let mesh {
             shape.visible = false
-            scene.visuals.append(.init(name: prim.path, body: body, pose: local, geometry: .mesh(mesh), color: color ?? SIMD3(0.7, 0.7, 0.7)))
+            scene.visuals.append(
+                .init(
+                    name: prim.path, body: body, pose: local, geometry: .mesh(mesh),
+                    color: color ?? SIMD3(0.7, 0.7, 0.7)))
         }
         if let body {
             shapesOfBody[body, default: []].append(scene.shapes.count)
-            collisionParts[body, default: []].append((prim.attribute("physics:mass")?.number, prim.attribute("physics:density")?.number,
-                                                      geometry, local))
+            collisionParts[body, default: []].append(
+                (
+                    prim.attribute("physics:mass")?.number, prim.attribute("physics:density")?.number,
+                    geometry, local
+                ))
         }
         scene.shapes.append(shape)
     }
@@ -390,7 +441,10 @@ struct USDABuilder {
             report.ignore(prim.path, nil, "\(prim.typeName) is not read (generic D6 joints, distance joints)")
             return
         }
-        if prim.attribute("physics:jointEnabled")?.number == 0 { report.ignore(prim.path, nil, "disabled joint"); return }
+        if prim.attribute("physics:jointEnabled")?.number == 0 {
+            report.ignore(prim.path, nil, "disabled joint")
+            return
+        }
         func body(_ key: String) throws -> Int? {
             guard let target = prim.relationship(key)?.first else { return nil }
             // A joint may name a prim below the rigid body: its nearest rigid-body ancestor.
@@ -399,7 +453,8 @@ struct USDABuilder {
                 if let b = bodyOfPath[path] { return b }
                 path = String(path[..<(path.lastIndex(of: "/") ?? path.startIndex)])
             }
-            throw AssetImportError.structure(file: file, element: prim.path, reason: "\(key) \(target) is not a rigid body")
+            throw AssetImportError.structure(
+                file: file, element: prim.path, reason: "\(key) \(target) is not a rigid body")
         }
         let b0 = try body("physics:body0"), b1 = try body("physics:body1")
         func frame(_ i: Int, _ b: Int?) -> ScenePose {
@@ -407,34 +462,47 @@ struct USDABuilder {
             let r = prim.attribute("physics:localRot\(i)")?.numbers ?? [1, 0, 0, 0]
             let scale = b.flatMap { massSpecs[$0]?.scale } ?? SIMD3(repeating: unit)
             let position = p.count == 3 ? SIMD3(p[0], p[1], p[2]) * scale : .zero
-            let rotation = r.count == 4 ? simd_quatd(ix: r[1], iy: r[2], iz: r[3], r: r[0]).normalized : simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+            let rotation =
+                r.count == 4
+                ? simd_quatd(ix: r[1], iy: r[2], iz: r[3], r: r[0]).normalized : simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
             // A world-side frame is in stage coordinates: apply the up-axis correction.
-            return b == nil ? up * ScenePose(position: position, rotation: rotation) : ScenePose(position: position, rotation: rotation)
+            return b == nil
+                ? up * ScenePose(position: position, rotation: rotation)
+                : ScenePose(position: position, rotation: rotation)
         }
         // The child is body1; with only body0 named, the roles swap.
         var (parent, child, parentFrame, childFrame) = (b0, b1, frame(0, b0), frame(1, b1))
         if child == nil { (parent, child, parentFrame, childFrame) = (nil, b0, frame(1, nil), frame(0, b0)) }
-        guard let child else { throw AssetImportError.structure(file: file, element: prim.path, reason: "a joint needs physics:body0 or physics:body1") }
+        guard let child else {
+            throw AssetImportError.structure(
+                file: file, element: prim.path, reason: "a joint needs physics:body0 or physics:body1")
+        }
         let axisName = prim.attribute("physics:axis")?.string ?? "X"
         let axis: SIMD3<Double> = axisName == "Y" ? SIMD3(0, 1, 0) : axisName == "Z" ? SIMD3(0, 0, 1) : SIMD3(1, 0, 0)
-        var joint = SceneDescription.Joint(name: prim.name, kind: kind, parent: parent, child: child,
-                                           parentFrame: parentFrame, childFrame: childFrame)
+        var joint = SceneDescription.Joint(
+            name: prim.name, kind: kind, parent: parent, child: child,
+            parentFrame: parentFrame, childFrame: childFrame)
         let alreadyHeld = scene.joints.contains { !$0.isLoopClosure && $0.child == child }
         joint.isLoopClosure = prim.attribute("physics:excludeFromArticulation")?.number == 1 || alreadyHeld
         if kind == .revolute || kind == .prismatic {
             let angular = kind == .revolute
             let toSI = angular ? Double.pi / 180 : unit
             var dof = SceneDescription.Dof(axis: axis)
-            if let lo = prim.attribute("physics:lowerLimit")?.number, lo.isFinite, abs(lo) < 1e30 { dof.lower = lo * toSI }
-            if let hi = prim.attribute("physics:upperLimit")?.number, hi.isFinite, abs(hi) < 1e30 { dof.upper = hi * toSI }
+            if let lo = prim.attribute("physics:lowerLimit")?.number, lo.isFinite, abs(lo) < 1e30 {
+                dof.lower = lo * toSI
+            }
+            if let hi = prim.attribute("physics:upperLimit")?.number, hi.isFinite, abs(hi) < 1e30 {
+                dof.upper = hi * toSI
+            }
             let ns = "drive:\(angular ? "angular" : "linear"):physics:"
             if prim.has("PhysicsDriveAPI") {
                 // Gains per degree (angular) or per stage unit (linear) to SI.
                 let k = prim.attribute(ns + "stiffness")?.number ?? 0, c = prim.attribute(ns + "damping")?.number ?? 0
                 let gain = angular ? 180 / Double.pi : 1 / unit
-                var drive = SceneDescription.Drive(stiffness: k * gain, damping: c * gain,
-                                                   targetPosition: (prim.attribute(ns + "targetPosition")?.number ?? 0) * toSI,
-                                                   targetVelocity: (prim.attribute(ns + "targetVelocity")?.number ?? 0) * toSI)
+                var drive = SceneDescription.Drive(
+                    stiffness: k * gain, damping: c * gain,
+                    targetPosition: (prim.attribute(ns + "targetPosition")?.number ?? 0) * toSI,
+                    targetVelocity: (prim.attribute(ns + "targetVelocity")?.number ?? 0) * toSI)
                 if let f = prim.attribute(ns + "maxForce")?.number, f.isFinite, f > 0, f < 1e30 { drive.maxForce = f }
                 if prim.attribute(ns + "type")?.string == "acceleration" {
                     report.convert(prim.path, ns + "type", "an acceleration drive is applied as a force drive")
@@ -443,21 +511,28 @@ struct USDABuilder {
                 scene.actuators.append(.init(name: prim.name, joint: scene.joints.count, kind: .position))
             }
             joint.dofs = [dof]
-            joint.position = [initialCoordinate(kind: kind, parent: parent, child: child, parentFrame: parentFrame,
-                                                childFrame: childFrame, axis: axis)]
+            joint.position = [
+                initialCoordinate(
+                    kind: kind, parent: parent, child: child, parentFrame: parentFrame,
+                    childFrame: childFrame, axis: axis)
+            ]
         }
         if prim.attribute("physics:collisionEnabled")?.number != 1 {
-            for a in parent.flatMap({ shapesOfBody[$0] }) ?? [] { for b in shapesOfBody[child] ?? [] {
-                scene.excludedShapePairs.append(.init(a, b))
-            } }
+            for a in parent.flatMap({ shapesOfBody[$0] }) ?? [] {
+                for b in shapesOfBody[child] ?? [] {
+                    scene.excludedShapePairs.append(.init(a, b))
+                }
+            }
         }
         scene.joints.append(joint)
     }
 
     /// The joint coordinate that reproduces the authored body poses: the angle about (or the
     /// distance along) the axis between the two joint frames.
-    func initialCoordinate(kind: SceneDescription.Joint.Kind, parent: Int?, child: Int, parentFrame: ScenePose,
-                           childFrame: ScenePose, axis: SIMD3<Double>) -> Double {
+    func initialCoordinate(
+        kind: SceneDescription.Joint.Kind, parent: Int?, child: Int, parentFrame: ScenePose,
+        childFrame: ScenePose, axis: SIMD3<Double>
+    ) -> Double {
         let wp = parent.map { bodyPose[$0] ?? .identity } ?? .identity
         let wc = bodyPose[child] ?? .identity
         let relative = (wp * parentFrame).inverse * (wc * childFrame)

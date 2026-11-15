@@ -17,7 +17,10 @@ public final class SetPointController: Controller {
         let name = "set-point controller"
         let velocities = velocities ?? Array(repeating: 0, count: dofs.count)
         guard positions.count == dofs.count, velocities.count == dofs.count else {
-            throw ControlError.invalid(controller: name, "needs one position and velocity per dof (\(dofs.count) dofs, \(positions.count) positions, \(velocities.count) velocities)")
+            throw ControlError.invalid(
+                controller: name,
+                "needs one position and velocity per dof (\(dofs.count) dofs, \(positions.count) positions, \(velocities.count) velocities)"
+            )
         }
         guard Set(dofs).count == dofs.count else { throw ControlError.invalid(controller: name, "dofs repeat") }
         guard (positions + velocities).allSatisfy(\.isFinite) else {

@@ -9,15 +9,17 @@ import SteelCore
 final class SteelRestitutionTests: XCTestCase {
     func testReboundTargetAndThreshold() {
         // Touching, closing at 2 m/s: rebound 1.2 m/s with e = 0.6.
-        XCTAssertEqual(steelSteelRebound(gap: 0, start: -2, incident: -2, restitution: 0.6, dt: 0.01, threshold: 0.5)!,
-                       1.2, accuracy: 1e-6)
+        XCTAssertEqual(
+            steelSteelRebound(gap: 0, start: -2, incident: -2, restitution: 0.6, dt: 0.01, threshold: 0.5)!,
+            1.2, accuracy: 1e-6)
         // Below the threshold, or without restitution: none.
         XCTAssertNil(steelSteelRebound(gap: 0, start: -0.4, incident: -0.4, restitution: 0.6, dt: 0.01, threshold: 0.5))
         XCTAssertNil(steelSteelRebound(gap: 0, start: -2, incident: -2, restitution: 0, dt: 0.01, threshold: 0.5))
         // Separated and not reaching the surface within the step: none yet.
         XCTAssertNil(steelSteelRebound(gap: 0.05, start: -2, incident: -2, restitution: 0.6, dt: 0.01, threshold: 0.5))
         // Predicted to arrive within the step: fires.
-        XCTAssertNotNil(steelSteelRebound(gap: 0.01, start: -2, incident: -2, restitution: 0.6, dt: 0.01, threshold: 0.5))
+        XCTAssertNotNil(
+            steelSteelRebound(gap: 0.01, start: -2, incident: -2, restitution: 0.6, dt: 0.01, threshold: 0.5))
     }
 
     /// A sphere dropped onto the ground rebounds with e times its impact speed, on the CPU oracle and
@@ -25,8 +27,11 @@ final class SteelRestitutionTests: XCTestCase {
     func testDroppedSphereReboundsWithTheCoefficient() throws {
         let e: Float = 0.5
         let art = SteelArticulation(
-            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.004), shape: .sphere(radius: 0.1),
-                              friction: 0.5, restitution: e)],
+            bodies: [
+                SteelBody(
+                    mass: 1, inertia: F3(repeating: 0.004), shape: .sphere(radius: 0.1),
+                    friction: 0.5, restitution: e)
+            ],
             joints: [SteelJoint(type: .free, parent: -1, child: 0)])
         var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -9.81))
         model.groundRestitution = e
@@ -43,8 +48,12 @@ final class SteelRestitutionTests: XCTestCase {
             let gpu = metal ? try SteelMetalSolver(model: model, options: options) : nil
             gpu?.upload(state)
             for _ in 0..<12 {
-                if let gpu { try gpu.run(steps: 1, dt: dt); gpu.download(into: &state) }
-                else { try cpu.stepChecked(&state, dt: dt) }
+                if let gpu {
+                    try gpu.run(steps: 1, dt: dt)
+                    gpu.download(into: &state)
+                } else {
+                    try cpu.stepChecked(&state, dt: dt)
+                }
                 peak = max(peak, state.qd[2])
             }
             // Impact speed about 2 m/s (one step of gravity at most): rebound e * u.

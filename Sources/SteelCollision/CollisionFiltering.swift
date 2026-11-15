@@ -36,8 +36,10 @@ public struct RigidCollisionFilter: Sendable, Equatable {
     /// `shape_collision_filter_pairs`), by producer collider index.
     public var excludedShapePairs: [SIMD2<Int32>]
 
-    public init(groupRule: CollisionGroupRule = .scene,
-                excludedShapePairs: [SIMD2<Int32>] = []) {
+    public init(
+        groupRule: CollisionGroupRule = .scene,
+        excludedShapePairs: [SIMD2<Int32>] = []
+    ) {
         self.groupRule = groupRule
         self.excludedShapePairs = excludedShapePairs
     }
@@ -105,7 +107,8 @@ struct CollisionPairPolicy {
         var shapes: [UInt64] = []
         for pair in filter.excludedShapePairs {
             guard scene.colliders.indices.contains(Int(pair.x)),
-                  scene.colliders.indices.contains(Int(pair.y)), pair.x != pair.y else {
+                scene.colliders.indices.contains(Int(pair.y)), pair.x != pair.y
+            else {
                 throw CollisionConfigurationError.invalidLayout("shape filter pair \(pair) is out of range")
             }
             shapes.append(key(Int(pair.x), Int(pair.y)))
@@ -180,7 +183,8 @@ struct ContactExportLayout {
     /// The checks of avbd-metal's `configureRigidContactExport`.
     init(identities shapes: [RigidContactShapeIdentity], worldOrigins: [F3], scene: PhysicsScene) throws {
         guard shapes.count == scene.colliders.count, !worldOrigins.isEmpty,
-              worldOrigins.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+            worldOrigins.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
+        else {
             throw CollisionConfigurationError.invalidLayout("supply every collider and finite world origins")
         }
         var seen = Set<RigidContactShapeIdentity>()
@@ -191,7 +195,8 @@ struct ContactExportLayout {
             // (the disabled copies of geometry shared by every world).
             let disabled = !scene.colliders[collider].collisionEnabled
             guard identity.shape >= 0, identity.world >= -1,
-                  identity.world < worldOrigins.count, seen.insert(identity).inserted || disabled else {
+                identity.world < worldOrigins.count, seen.insert(identity).inserted || disabled
+            else {
                 throw CollisionConfigurationError.invalidLayout("invalid or duplicate identity at collider \(collider)")
             }
             let owner = scene.colliders[collider].body

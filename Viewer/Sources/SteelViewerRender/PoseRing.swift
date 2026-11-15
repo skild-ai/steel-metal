@@ -20,8 +20,9 @@ public final class PoseRing: @unchecked Sendable {
     @MainActor
     public init(scene: RenderScene) throws {
         slots = try (0..<3).map { _ in
-            try PoseBuffers(device: scene.scene.renderDevice, worlds: scene.worlds,
-                            bodiesPerWorld: scene.visuals.bodiesPerWorld, posesPerWorld: scene.renderBodiesPerWorld)
+            try PoseBuffers(
+                device: scene.scene.renderDevice, worlds: scene.worlds,
+                bodiesPerWorld: scene.visuals.bodiesPerWorld, posesPerWorld: scene.renderBodiesPerWorld)
         }
     }
 

@@ -33,7 +33,8 @@ func run(_ arguments: ViewerArguments) throws {
         return
     case .gallery(let directory):
         guard let viewer = Bundle.main.executableURL else {
-            throw ViewerError.rendering("cannot find the steel-viewer executable, which renders the gallery's thumbnails")
+            throw ViewerError.rendering(
+                "cannot find the steel-viewer executable, which renders the gallery's thumbnails")
         }
         let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
             .colored(try NewtonSceneFolderLoader.loadColored(ContentLoadRequest(url: folder)))
@@ -46,7 +47,9 @@ func run(_ arguments: ViewerArguments) throws {
         return
     case .demo(let name):
         guard arguments.mode == .serial else {
-            throw ViewerError.invalidArgument("the demos are built as solver models and have no scene description for the colored step to pack; open a file or a scene folder with --mode colored")
+            throw ViewerError.invalidArgument(
+                "the demos are built as solver models and have no scene description for the colored step to pack; open a file or a scene folder with --mode colored"
+            )
         }
         content = .model(try SimulationContent.demo(named: name, configuration: arguments.configuration))
     case .load(let command, _):
@@ -74,30 +77,42 @@ func run(_ arguments: ViewerArguments) throws {
             let v = value.split(separator: ",").compactMap { Float($0) }
             guard v.count == 6 else { throw ViewerError.invalidArgument("STEEL_VIEWER_CAMERA needs six numbers") }
             let scene = stage.player.renderScene
-            OrbitCamera(VisualCamera(eye: SIMD3(v[0], v[1], v[2]) + scene.floorOffset, target: SIMD3(v[3], v[4], v[5]) + scene.floorOffset,
-                                     fieldOfView: scene.camera.fieldOfView)).apply(to: stage.renderer)
+            OrbitCamera(
+                VisualCamera(
+                    eye: SIMD3(v[0], v[1], v[2]) + scene.floorOffset,
+                    target: SIMD3(v[3], v[4], v[5]) + scene.floorOffset,
+                    fieldOfView: scene.camera.fieldOfView)
+            ).apply(to: stage.renderer)
         }
         let capture = HeadlessCapture(stage: stage, width: headless.width, height: headless.height)
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
-        print("\(content.name) on \(content.mode == .colored ? "colored" : "\(backend)"): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
-              + (status.millisecondsPerFrame.map { ms in
-                  String(format: ", %.3f ms/frame", ms)
-                      + (status.substeps.map { $0 > 1 ? String(format: " (%d substeps of %.3f ms)", $0, ms / Double($0)) : "" } ?? "")
-              } ?? ""))
+        print(
+            "\(content.name) on \(content.mode == .colored ? "colored" : "\(backend)"): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
+                + (status.millisecondsPerFrame.map { ms in
+                    String(format: ", %.3f ms/frame", ms)
+                        + (status.substeps.map {
+                            $0 > 1 ? String(format: " (%d substeps of %.3f ms)", $0, ms / Double($0)) : ""
+                        } ?? "")
+                } ?? ""))
         print(files.count == 1 ? "wrote \(files[0].path)" : "wrote \(files.count) images to \(headless.output.path)")
         if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_BENCH"], let frames = Int(value), frames > 0 {
             stage.quality = RenderQuality.fromEnvironment()
-            let ms = try RenderBenchmark.millisecondsPerFrame(stage: stage, width: headless.width, height: headless.height,
-                                                              frames: frames)
-            print(String(format: "render benchmark: %.3f ms/frame at %dx%d (%@)", ms, headless.width, headless.height,
-                         ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
+            let ms = try RenderBenchmark.millisecondsPerFrame(
+                stage: stage, width: headless.width, height: headless.height,
+                frames: frames)
+            print(
+                String(
+                    format: "render benchmark: %.3f ms/frame at %dx%d (%@)", ms, headless.width, headless.height,
+                    ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
         }
     } else {
         // GPU trace documents need Metal's capture layer, enabled before the first device exists.
         if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
         let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused, concurrent: true)
-        if let failure = ViewerWindow.run(stage: stage, title: "\(content.name) — steel-viewer", options: arguments.window) {
+        if let failure = ViewerWindow.run(
+            stage: stage, title: "\(content.name) — steel-viewer", options: arguments.window)
+        {
             throw ViewerError.rendering("GPU capture: \(failure)")
         }
         if let trace = arguments.window.gpuTrace { print("wrote \(trace.path)") }

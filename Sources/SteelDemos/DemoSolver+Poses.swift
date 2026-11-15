@@ -12,7 +12,8 @@ extension DemoSolver {
         let bodies = model.bodyCount / max(worlds, 1)
         precondition(target.posesPerWorld >= bodies, "the pose target has fewer poses per world than bodies")
         let needed = worlds * target.posesPerWorld * 16
-        precondition(target.positions.length >= needed && target.rotations.length >= needed, "the pose target is too small")
+        precondition(
+            target.positions.length >= needed && target.rotations.length >= needed, "the pose target is too small")
         if let resident {
             let state = resident.state
             copy(state.bodyPositions, state.bodyRotations, into: target, bodies: bodies)
@@ -34,15 +35,20 @@ extension DemoSolver {
         }
     }
 
-    private func metalPosePublisher(_ metal: SteelMetalSolver) throws -> (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer) {
+    private func metalPosePublisher(
+        _ metal: SteelMetalSolver
+    ) throws -> (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer) {
         if let posePublisher { return posePublisher }
         let bytes = max(model.bodyCount * 16, 16)
         guard let device = MTLCreateSystemDefaultDevice(),
-              let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
-              let rotations = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
+            let rotations = device.makeBuffer(length: bytes, options: .storageModeShared)
+        else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "published body poses", bytes: bytes)
         }
-        let made = (try SteelBodyPosePublisher(solver: metal, positions: positions, rotations: rotations), positions, rotations)
+        let made = (
+            try SteelBodyPosePublisher(solver: metal, positions: positions, rotations: rotations), positions, rotations
+        )
         posePublisher = made
         return made
     }
@@ -52,8 +58,10 @@ extension DemoSolver {
         let bytes = bodies * 16
         for world in 0..<model.worldCount {
             let source = world * bodies * 16, destination = world * target.posesPerWorld * 16
-            (target.positions.contents() + destination).copyMemory(from: positions.contents() + source, byteCount: bytes)
-            (target.rotations.contents() + destination).copyMemory(from: rotations.contents() + source, byteCount: bytes)
+            (target.positions.contents() + destination).copyMemory(
+                from: positions.contents() + source, byteCount: bytes)
+            (target.rotations.contents() + destination).copyMemory(
+                from: rotations.contents() + source, byteCount: bytes)
         }
     }
 }

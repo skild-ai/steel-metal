@@ -11,35 +11,35 @@ import SteelSceneIO
 // the viewer and steel-demo share. See Documentation/Performance.md.
 
 let usage = """
-usage: steel-bench <demo name | Newton scene folder> [options]
-       steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
-  --mode <m>         serial (default): the solver for batches of worlds, through `DemoSolver`;
-                     colored: the single-world step for scene folders
-  --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
-  --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
-                     contact feed, since the resident loop does not sleep)
-  --frames <n>       timed frames per repeat (default 120)
-  --warmup <n>       untimed frames before the first repeat (default 30)
-  --repeats <n>      timed repeats; medians are over every timed frame (default 3)
-  --worlds <n>       batched copies of the scene (default 1)
-  --cadence <c>      frame: one advance per frame (default);
-                     substep: one advance per substep with a state download after each,
-                     as the viewer does for a scene with baked targets
-  --profile <n>      print the GPU time per dispatch, the median over n profiled frames
-                     (instrumented: ranks kernels, does not measure the step)
-  --idle <ms>        sleep this long before every timed frame (the GPU clocks down when idle)
-  --pipelined        resident path: submit every frame without waiting (run(waitUntilCompleted:
-                     false)) and synchronize once per repeat; reports throughput per frame
-  --capture-gputrace <path>  capture exactly one frame step into a .gputrace document with an
-                     MTLCaptureScope on the solver's queue (needs METAL_CAPTURE_ENABLED=1);
-                     command buffers, encoders, pipelines and per-stage debug groups are
-                     labelled. Runs instead of the timing.
-  --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
-  --iterations <n>   override the position iterations of the scene
-  --contacts-every-substep   collide before every substep (the historical cadence) instead of
-                     once per frame
-  --json             one JSON line instead of text
-"""
+    usage: steel-bench <demo name | Newton scene folder> [options]
+           steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
+      --mode <m>         serial (default): the solver for batches of worlds, through `DemoSolver`;
+                         colored: the single-world step for scene folders
+      --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
+      --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
+                         contact feed, since the resident loop does not sleep)
+      --frames <n>       timed frames per repeat (default 120)
+      --warmup <n>       untimed frames before the first repeat (default 30)
+      --repeats <n>      timed repeats; medians are over every timed frame (default 3)
+      --worlds <n>       batched copies of the scene (default 1)
+      --cadence <c>      frame: one advance per frame (default);
+                         substep: one advance per substep with a state download after each,
+                         as the viewer does for a scene with baked targets
+      --profile <n>      print the GPU time per dispatch, the median over n profiled frames
+                         (instrumented: ranks kernels, does not measure the step)
+      --idle <ms>        sleep this long before every timed frame (the GPU clocks down when idle)
+      --pipelined        resident path: submit every frame without waiting (run(waitUntilCompleted:
+                         false)) and synchronize once per repeat; reports throughput per frame
+      --capture-gputrace <path>  capture exactly one frame step into a .gputrace document with an
+                         MTLCaptureScope on the solver's queue (needs METAL_CAPTURE_ENABLED=1);
+                         command buffers, encoders, pipelines and per-stage debug groups are
+                         labelled. Runs instead of the timing.
+      --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
+      --iterations <n>   override the position iterations of the scene
+      --contacts-every-substep   collide before every substep (the historical cadence) instead of
+                         once per frame
+      --json             one JSON line instead of text
+    """
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -102,7 +102,9 @@ while !arguments.isEmpty {
         case "substep": perSubstep = true
         default: fail("--cadence: frame or substep")
         }
-    case "--profile": profileFrames = max(1, int()); profile = true
+    case "--profile":
+        profileFrames = max(1, int())
+        profile = true
     case "--json": json = true
     default: fail("unknown option \(flag)\n\(usage)")
     }
@@ -128,12 +130,14 @@ func load() throws -> Workload {
         let scene = try SteelScene.load(from: url)
         let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
         let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
-        let compiled = try SceneCompiler.compile(replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource))
-        return Workload(name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
-                        options: compiled.options, capacity: compiled.capacity,
-                        contacts: compiled.contacts.map(DemoContacts.init(binding:)),
-                        substeps: compiled.substeps, dt: Float(compiled.dt),
-                        iterations: "\(compiled.options.iterations)+\(compiled.options.velocityIterations)")
+        let compiled = try SceneCompiler.compile(
+            replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource))
+        return Workload(
+            name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
+            options: compiled.options, capacity: compiled.capacity,
+            contacts: compiled.contacts.map(DemoContacts.init(binding:)),
+            substeps: compiled.substeps, dt: Float(compiled.dt),
+            iterations: "\(compiled.options.iterations)+\(compiled.options.velocityIterations)")
     }
     guard let entry = DemoCatalog.entry(named: target) else { fail("no demo or scene folder named \(target)") }
     var configuration = DemoRunConfiguration()
@@ -142,16 +146,18 @@ func load() throws -> Workload {
     let setup = try DemoSetup(entry: entry, configuration: configuration)
     let compiled = try setup.compile()
     let options = configuration.options()
-    return Workload(name: entry.name, model: compiled.model, state: compiled.initialState, options: options,
-                    capacity: setup.initialCapacity(for: compiled), contacts: try setup.contacts(for: compiled),
-                    substeps: configuration.substeps, dt: setup.solverDt,
-                    iterations: "\(options.iterations)+\(options.velocityIterations)")
+    return Workload(
+        name: entry.name, model: compiled.model, state: compiled.initialState, options: options,
+        capacity: setup.initialCapacity(for: compiled), contacts: try setup.contacts(for: compiled),
+        substeps: configuration.substeps, dt: setup.solverDt,
+        iterations: "\(options.iterations)+\(options.velocityIterations)")
 }
 
 func median(_ values: [Double]) -> Double {
     guard !values.isEmpty else { return .nan }
     let sorted = values.sorted()
-    return sorted.count % 2 == 1 ? sorted[sorted.count / 2] : 0.5 * (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2])
+    return sorted.count % 2 == 1
+        ? sorted[sorted.count / 2] : 0.5 * (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2])
 }
 
 func percentile(_ values: [Double], _ p: Double) -> Double {
@@ -185,7 +191,8 @@ func makeSolver() throws -> Stepper {
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
-        let resident = try SteelResidentSolver(model: workload.model, initialState: hostState, producer: producer,
+        let resident = try SteelResidentSolver(
+            model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
             capacity: capacity)
         if everySubstep { resident.contactCadence = .everySubstep }
@@ -197,8 +204,10 @@ func makeSolver() throws -> Stepper {
         try solver.uploadChecked(hostState, resetSolverHistory: true)
         return .metal(solver)
     }
-    return .demo(try DemoSolver(model: workload.model, state: hostState, options: options, capacity: capacity,
-                                backend: backend, contacts: workload.contacts))
+    return .demo(
+        try DemoSolver(
+            model: workload.model, state: hostState, options: options, capacity: capacity,
+            backend: backend, contacts: workload.contacts))
 }
 var solver: Stepper
 do { solver = try makeSolver() } catch { fail("solver: \(error)") }
@@ -279,8 +288,10 @@ if let capturePath {
         scope.end()
         manager.stopCapture()
         SteelGPUDebugLabels.enabled = false
-        print(String(format: "capture     frame %d of %@ -> %@ (wall %.3f ms, GPU %.3f ms under capture)",
-                     captureStep, workload.name, capturePath, wallSeconds * 1e3, gpuSeconds * 1e3))
+        print(
+            String(
+                format: "capture     frame %d of %@ -> %@ (wall %.3f ms, GPU %.3f ms under capture)",
+                captureStep, workload.name, capturePath, wallSeconds * 1e3, gpuSeconds * 1e3))
         var rows = 0, pairs = "n/a"
         switch solver {
         case .resident(let r):
@@ -290,9 +301,10 @@ if let capturePath {
             rows = m.rowCapacityUsage.map(\.demanded).max() ?? 0
         case .demo: break
         }
-        print("step stats  substeps \(workload.substeps), iterations \(options.iterations)+\(options.velocityIterations), "
-              + "bodies \(workload.model.bodyCount / workload.model.worldCount), dofs \(workload.model.dofCount / workload.model.worldCount), "
-              + "rows used \(rows) of \(capacity.maxRowsPerWorld), contact pairs \(pairs)")
+        print(
+            "step stats  substeps \(workload.substeps), iterations \(options.iterations)+\(options.velocityIterations), "
+                + "bodies \(workload.model.bodyCount / workload.model.worldCount), dofs \(workload.model.dofCount / workload.model.worldCount), "
+                + "rows used \(rows) of \(capacity.maxRowsPerWorld), contact pairs \(pairs)")
     } catch { fail("capture: \(error)") }
     exit(0)
 }
@@ -361,15 +373,25 @@ if json {
 } else {
     print("scene       \(workload.name)  backend \(backend)  worlds \(worlds)  path \(path)")
     let cadence: String
-    if case .resident(let r) = solver { cadence = "\(r.contactCadence)" }
-    else if case .metal(let m) = solver { cadence = "\(m.contactCadence)" } else { cadence = "every substep (host feed)" }
-    print("contacts    \(workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
-          + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
-          + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
-    print("schedule    \(workload.substeps) substeps of \(workload.dt) s, iterations \(workload.iterations), "
-          + "cadence \(perSubstep ? "one advance per substep" : "one advance per frame"), rows/world \(capacity.maxRowsPerWorld)")
-    print(String(format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
-                 wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
+    if case .resident(let r) = solver {
+        cadence = "\(r.contactCadence)"
+    } else if case .metal(let m) = solver {
+        cadence = "\(m.contactCadence)"
+    } else {
+        cadence = "every substep (host feed)"
+    }
+    print(
+        "contacts    \(workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
+            + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
+            + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
+    print(
+        "schedule    \(workload.substeps) substeps of \(workload.dt) s, iterations \(workload.iterations), "
+            + "cadence \(perSubstep ? "one advance per substep" : "one advance per frame"), rows/world \(capacity.maxRowsPerWorld)"
+    )
+    print(
+        String(
+            format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
+            wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
     print("state       hash \(finalHash) after \(warmup + repeats * frames) frames")
 }
@@ -402,7 +424,9 @@ if profile {
             if f == 0 {
                 calls[t.kernel, default: 0] += 1
                 if order[t.kernel] == nil { order[t.kernel] = i }
-                shape[t.kernel] = t.indirect ? "indirect x \(t.threadsPerThreadgroup)"
+                shape[t.kernel] =
+                    t.indirect
+                    ? "indirect x \(t.threadsPerThreadgroup)"
                     : "\(t.threadgroups ?? 0) x \(t.threadsPerThreadgroup)"
             }
         }
@@ -411,12 +435,16 @@ if profile {
     let medians = perFrame.mapValues { median($0) * 1e3 }
     let total = medians.values.reduce(0, +)
     let encoders = Set(frames.first?.map(\.encoder) ?? []).count
-    print(String(format: "profile     %d dispatches per frame (%d labelled encoders), %.3f ms GPU summed over dispatches, median of %d instrumented frames",
-                 frames.first?.count ?? 0, encoders, total, frames.count))
+    print(
+        String(
+            format:
+                "profile     %d dispatches per frame (%d labelled encoders), %.3f ms GPU summed over dispatches, median of %d instrumented frames",
+            frames.first?.count ?? 0, encoders, total, frames.count))
     print("  kernel                                   calls   ms/frame  share  groups x threads (first call)")
     for (kernel, ms) in medians.sorted(by: { $0.value > $1.value }) {
-        print("  " + kernel.padding(toLength: 40, withPad: " ", startingAt: 0)
-              + String(format: " %5d %10.3f %5.1f%%  ", calls[kernel] ?? 0, ms, 100 * ms / max(total, 1e-12)) + (shape[kernel] ?? ""))
+        print(
+            "  " + kernel.padding(toLength: 40, withPad: " ", startingAt: 0)
+                + String(format: " %5d %10.3f %5.1f%%  ", calls[kernel] ?? 0, ms, 100 * ms / max(total, 1e-12))
+                + (shape[kernel] ?? ""))
     }
 }
-

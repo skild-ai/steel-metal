@@ -84,9 +84,10 @@ public struct ControlState {
     public let jointQd: UnsafeBufferPointer<Float>
 
     public init(layout: ControlLayout, jointQ: UnsafeBufferPointer<Float>, jointQd: UnsafeBufferPointer<Float>) {
-        precondition(jointQ.count == layout.worlds * layout.coordinatesPerWorld
-                     && jointQd.count == layout.worlds * layout.dofsPerWorld,
-                     "control state does not match its layout")
+        precondition(
+            jointQ.count == layout.worlds * layout.coordinatesPerWorld
+                && jointQd.count == layout.worlds * layout.dofsPerWorld,
+            "control state does not match its layout")
         self.layout = layout
         self.jointQ = jointQ
         self.jointQd = jointQd
@@ -110,11 +111,14 @@ public struct ControlCommands {
     public let targetVelocity: UnsafeMutableBufferPointer<Float>
     public let jointForce: UnsafeMutableBufferPointer<Float>
 
-    public init(layout: ControlLayout, targetPosition: UnsafeMutableBufferPointer<Float>,
-                targetVelocity: UnsafeMutableBufferPointer<Float>, jointForce: UnsafeMutableBufferPointer<Float>) {
+    public init(
+        layout: ControlLayout, targetPosition: UnsafeMutableBufferPointer<Float>,
+        targetVelocity: UnsafeMutableBufferPointer<Float>, jointForce: UnsafeMutableBufferPointer<Float>
+    ) {
         let count = layout.worlds * layout.dofsPerWorld
-        precondition(targetPosition.count == count && targetVelocity.count == count && jointForce.count == count,
-                     "control commands do not match their layout")
+        precondition(
+            targetPosition.count == count && targetVelocity.count == count && jointForce.count == count,
+            "control commands do not match their layout")
         self.layout = layout
         self.targetPosition = targetPosition
         self.targetVelocity = targetVelocity

@@ -26,20 +26,23 @@ asset.scene.shapes.append(.init(name: "box", body: box, geometry: .box(halfExten
 let content = try SimulationContent.asset(asset, name: "arm-push-box") { compiled in
     let names = ["yaw", "shoulder", "elbow"]
     let dofs = names.compactMap { compiled.dof(ofJoint: $0) }
-    return try KeyframeController(dofs: dofs, keyframes: [
-        JointKeyframe(time: 0.0, positions: [0.0, 0.0, 0.0]),
-        JointKeyframe(time: 1.0, positions: [0.3, 0.6, 1.2]),
-        JointKeyframe(time: 2.0, positions: [0.3, 1.0, 1.5]),
-        JointKeyframe(time: 4.0, positions: [-1.0, 1.0, 1.5]),
-        JointKeyframe(time: 5.0, positions: [-1.0, 0.3, 0.6]),
-    ])
+    return try KeyframeController(
+        dofs: dofs,
+        keyframes: [
+            JointKeyframe(time: 0.0, positions: [0.0, 0.0, 0.0]),
+            JointKeyframe(time: 1.0, positions: [0.3, 0.6, 1.2]),
+            JointKeyframe(time: 2.0, positions: [0.3, 1.0, 1.5]),
+            JointKeyframe(time: 4.0, positions: [-1.0, 1.0, 1.5]),
+            JointKeyframe(time: 5.0, positions: [-1.0, 0.3, 0.6]),
+        ])
 }
 
 let arguments = CommandLine.arguments.dropFirst()
 if arguments.first == "--headless", let output = arguments.dropFirst().first {
     try MainActor.assumeIsolated {
         let stage = try ViewerStage.session(content, backend: .metal, playing: false)
-        let files = try HeadlessCapture(stage: stage, width: 1280, height: 720).capture(frames: 300, to: URL(fileURLWithPath: output))
+        let files = try HeadlessCapture(stage: stage, width: 1280, height: 720).capture(
+            frames: 300, to: URL(fileURLWithPath: output))
         print("wrote \(files.map(\.path).joined(separator: ", "))")
     }
 } else {

@@ -40,7 +40,7 @@ final class URDFImporterTests: XCTestCase {
         XCTAssertEqual(d.visuals.map(\.color.x), [0.2, 0.9])
 
         let c = try SceneCompiler.compile(d)
-        XCTAssertEqual(c.contactSource, .producer)   // a cylinder and an offset capsule
+        XCTAssertEqual(c.contactSource, .producer)  // a cylinder and an offset capsule
         XCTAssertEqual(c.dof(ofJoint: "shoulder"), 0)
         XCTAssertEqual(c.dof(ofJoint: "elbow"), 1)
     }
@@ -48,17 +48,33 @@ final class URDFImporterTests: XCTestCase {
     /// The imported arm against the same arm written by hand: equal compiled models and equal
     /// trajectories on the CPU oracle.
     func testImportMatchesAHandBuiltModel() throws {
-        let imported = try importArm { $0.drive = nil; $0.ground = false }.scene
+        let imported = try importArm {
+            $0.drive = nil
+            $0.ground = false
+        }.scene
         var d = SceneDescription(name: "hand-built")
         let tilt = simd_quatd(angle: 0.3, axis: SIMD3(0, 1, 0))
-        d.bodies = [.init(name: "base", mass: 2, principalInertia: SIMD3(repeating: 0.01), centerOfMass: SIMD3(0, 0, 0.05)),
-                    .init(name: "upper_arm", mass: 1, principalInertia: SIMD3(0.0135, 0.0135, 0.0005), centerOfMass: SIMD3(0, 0, 0.2)),
-                    .init(name: "forearm", mass: 0.5, inertia: Self.rotated([0.004, 0.004, 0.0002], tilt), centerOfMass: SIMD3(0, 0, 0.15))]
-        var shoulder = SceneDescription.Joint.revolute("shoulder", parent: 0, child: 1, parentFrame: .translation(0, 0, 0.1), axis: SIMD3(0, 1, 0))
-        shoulder.dofs[0].lower = -2; shoulder.dofs[0].upper = 2; shoulder.dofs[0].velocityLimit = 5; shoulder.dofs[0].passiveDamping = 0.1
+        d.bodies = [
+            .init(name: "base", mass: 2, principalInertia: SIMD3(repeating: 0.01), centerOfMass: SIMD3(0, 0, 0.05)),
+            .init(
+                name: "upper_arm", mass: 1, principalInertia: SIMD3(0.0135, 0.0135, 0.0005),
+                centerOfMass: SIMD3(0, 0, 0.2)),
+            .init(
+                name: "forearm", mass: 0.5, inertia: Self.rotated([0.004, 0.004, 0.0002], tilt),
+                centerOfMass: SIMD3(0, 0, 0.15)),
+        ]
+        var shoulder = SceneDescription.Joint.revolute(
+            "shoulder", parent: 0, child: 1, parentFrame: .translation(0, 0, 0.1), axis: SIMD3(0, 1, 0))
+        shoulder.dofs[0].lower = -2
+        shoulder.dofs[0].upper = 2
+        shoulder.dofs[0].velocityLimit = 5
+        shoulder.dofs[0].passiveDamping = 0.1
         shoulder.dofs[0].friction = 0.2
-        var elbow = SceneDescription.Joint.revolute("elbow", parent: 1, child: 2, parentFrame: .translation(0, 0, 0.4), axis: SIMD3(0, 1, 0))
-        elbow.dofs[0].lower = -2.5; elbow.dofs[0].upper = 2.5; elbow.dofs[0].velocityLimit = 5
+        var elbow = SceneDescription.Joint.revolute(
+            "elbow", parent: 1, child: 2, parentFrame: .translation(0, 0, 0.4), axis: SIMD3(0, 1, 0))
+        elbow.dofs[0].lower = -2.5
+        elbow.dofs[0].upper = 2.5
+        elbow.dofs[0].velocityLimit = 5
         d.joints = [.fixed("world_to_base", parent: nil, child: 0, parentFrame: .identity), shoulder, elbow]
         // Built-in contacts (no shapes on the hand-built arm); the imported arm's shapes do not change
         // its dynamics without a ground.
@@ -79,7 +95,7 @@ final class URDFImporterTests: XCTestCase {
             return state.q + state.qd
         }
         let ta = try trajectory(a), tb = try trajectory(b)
-        XCTAssertGreaterThan(abs(ta[0] - 0.5), 0.1)   // it moved
+        XCTAssertGreaterThan(abs(ta[0] - 0.5), 0.1)  // it moved
         for (x, y) in zip(ta, tb) { XCTAssertEqual(x, y, accuracy: 1e-6) }
     }
 
@@ -90,12 +106,15 @@ final class URDFImporterTests: XCTestCase {
     }
 
     func testFloatingBaseAndSteppingWithContacts() throws {
-        let asset = try importArm { $0.base = .floating; $0.basePose = .translation(0, 0, 0.3) }
+        let asset = try importArm {
+            $0.base = .floating
+            $0.basePose = .translation(0, 0, 0.3)
+        }
         XCTAssertEqual(asset.scene.joints[0].kind, .free)
         let c = try SceneCompiler.compile(asset.scene, options: SceneCompileOptions(lenient: true))
         let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 120)
         XCTAssertTrue(out.finite)
-        XCTAssertEqual(out.state.q[2], 0, accuracy: 0.02)   // the base box rests on the ground
+        XCTAssertEqual(out.state.q[2], 0, accuracy: 0.02)  // the base box rests on the ground
     }
 
     // MARK: errors
@@ -110,21 +129,27 @@ final class URDFImporterTests: XCTestCase {
     }
 
     func testUnknownJointTypeNamesTheJoint() {
-        let xml = Data("""
-        <robot name="x"><link name="a"/><link name="b"/>
-        <joint name="spin" type="screw"><parent link="a"/><child link="b"/></joint></robot>
-        """.utf8)
+        let xml = Data(
+            """
+            <robot name="x"><link name="a"/><link name="b"/>
+            <joint name="spin" type="screw"><parent link="a"/><child link="b"/></joint></robot>
+            """.utf8)
         XCTAssertThrowsError(try URDFImporter().load(xml: xml, file: "x.urdf", base: fixtures)) {
-            XCTAssertEqual($0 as? AssetImportError, .unknownJointType(file: "x.urdf", element: "robot/joint[@name='spin']", type: "screw"))
+            XCTAssertEqual(
+                $0 as? AssetImportError,
+                .unknownJointType(file: "x.urdf", element: "robot/joint[@name='spin']", type: "screw"))
         }
     }
 
     func testMissingMeshNamesTheElementAndPath() {
-        let xml = Data("""
-        <robot name="x"><link name="a"><collision><geometry><mesh filename="package://nowhere/meshes/missing.stl"/></geometry></collision></link></robot>
-        """.utf8)
+        let xml = Data(
+            """
+            <robot name="x"><link name="a"><collision><geometry><mesh filename="package://nowhere/meshes/missing.stl"/></geometry></collision></link></robot>
+            """.utf8)
         XCTAssertThrowsError(try URDFImporter().load(xml: xml, file: "x.urdf", base: fixtures)) { error in
-            guard case let .missingMesh(file, element, path) = error as? AssetImportError else { return XCTFail("\(error)") }
+            guard case let .missingMesh(file, element, path) = error as? AssetImportError else {
+                return XCTFail("\(error)")
+            }
             XCTAssertEqual(file, "x.urdf")
             XCTAssertEqual(element, "robot/link[@name='a']/collision[0]/geometry/mesh")
             XCTAssertTrue(path.hasSuffix("meshes/missing.stl"))

@@ -37,10 +37,12 @@ public struct SimulationContent {
     /// the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
 
-    public init(name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
-                capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
-                controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
-                contacts: DemoContacts? = nil) {
+    public init(
+        name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
+        capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
+        controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
+        contacts: DemoContacts? = nil
+    ) {
         self.name = name
         self.model = model
         self.initialState = initialState

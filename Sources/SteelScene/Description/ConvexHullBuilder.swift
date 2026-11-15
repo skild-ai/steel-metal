@@ -55,8 +55,11 @@ public enum ConvexHullBuilder {
     ///
     /// `deviation` is the largest distance by which a vertex of the original hull lies outside the
     /// reduced one (0 when nothing was removed).
-    public static func reduced(_ hull: ConvexHull, maxVertices: Int) throws
-        -> (hull: ConvexHull, deviation: Double) {
+    public static func reduced(
+        _ hull: ConvexHull, maxVertices: Int
+    ) throws
+        -> (hull: ConvexHull, deviation: Double)
+    {
         precondition(maxVertices >= 8, "a reduced hull keeps at least 8 vertices")
         guard hull.vertices.count > maxVertices else { return (hull, 0) }
         let points = hull.vertices.map { SIMD3<Double>($0) }
@@ -89,8 +92,10 @@ public enum ConvexHullBuilder {
     /// Indices of the points extreme along `directionCount` directions spread over the sphere
     /// (a Fibonacci lattice) and the six axis directions, in first-found order without repeats.
     static func supportPoints(_ points: [SIMD3<Double>], directionCount: Int) -> [Int] {
-        var directions: [SIMD3<Double>] = [SIMD3(1, 0, 0), SIMD3(-1, 0, 0), SIMD3(0, 1, 0),
-                                           SIMD3(0, -1, 0), SIMD3(0, 0, 1), SIMD3(0, 0, -1)]
+        var directions: [SIMD3<Double>] = [
+            SIMD3(1, 0, 0), SIMD3(-1, 0, 0), SIMD3(0, 1, 0),
+            SIMD3(0, -1, 0), SIMD3(0, 0, 1), SIMD3(0, 0, -1),
+        ]
         let golden = Double.pi * (3 - 5.0.squareRoot())
         for i in 0..<directionCount {
             let z = 1 - 2 * (Double(i) + 0.5) / Double(directionCount)
@@ -105,7 +110,10 @@ public enum ConvexHullBuilder {
             var bestValue = -Double.infinity
             for (i, p) in points.enumerated() {
                 let v = simd_dot(p, d)
-                if v > bestValue { bestValue = v; best = i }
+                if v > bestValue {
+                    bestValue = v
+                    best = i
+                }
             }
             if seen.insert(best).inserted { out.append(best) }
         }
@@ -137,7 +145,10 @@ private struct Quickhull {
     init(points: [SIMD3<Double>], tolerance: Double?) {
         self.points = points
         var lo = points[0], hi = points[0]
-        for p in points { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        for p in points {
+            lo = simd_min(lo, p)
+            hi = simd_max(hi, p)
+        }
         let scale = max(simd_length(hi - lo), 1e-300)
         self.tolerance = tolerance ?? 1e-7 * scale
     }
@@ -176,7 +187,10 @@ private struct Quickhull {
             var bestDistance = tolerance
             for f in targets where faces[f].alive {
                 let d = faces[f].distance(points[p])
-                if d > bestDistance { bestDistance = d; best = f }
+                if d > bestDistance {
+                    bestDistance = d
+                    best = f
+                }
             }
             if best >= 0 { faces[best].outside.append(p) }
         }
@@ -201,7 +215,9 @@ private struct Quickhull {
         var orphans: [Int] = []
         for f in visible {
             for (u, v) in faces[f].edges {
-                if let g = faceOfEdge[Edge(from: v, to: u)], !visible.contains(g) { horizon.append(Edge(from: u, to: v)) }
+                if let g = faceOfEdge[Edge(from: v, to: u)], !visible.contains(g) {
+                    horizon.append(Edge(from: u, to: v))
+                }
             }
             orphans += faces[f].outside.filter { $0 != eye }
         }
@@ -228,17 +244,26 @@ private struct Quickhull {
             extremes += [lo, hi]
         }
         var i0 = extremes[0], i1 = extremes[1], best = -1.0
-        for a in extremes { for b in extremes {
-            let d = simd_length_squared(points[a] - points[b])
-            if d > best { best = d; i0 = a; i1 = b }
-        } }
+        for a in extremes {
+            for b in extremes {
+                let d = simd_length_squared(points[a] - points[b])
+                if d > best {
+                    best = d
+                    i0 = a
+                    i1 = b
+                }
+            }
+        }
         guard best.squareRoot() > tolerance else { throw ConvexHullError.degenerate("all at one point") }
         let axis = simd_normalize(points[i1] - points[i0])
         var i2 = -1, far = tolerance
         for (i, p) in points.enumerated() {
             let r = p - points[i0]
             let d = simd_length(r - simd_dot(r, axis) * axis)
-            if d > far { far = d; i2 = i }
+            if d > far {
+                far = d
+                i2 = i
+            }
         }
         guard i2 >= 0 else { throw ConvexHullError.degenerate("collinear") }
         let normal = simd_normalize(simd_cross(points[i1] - points[i0], points[i2] - points[i0]))
@@ -246,7 +271,10 @@ private struct Quickhull {
         far = tolerance
         for (i, p) in points.enumerated() {
             let d = abs(simd_dot(normal, p - points[i0]))
-            if d > far { far = d; i3 = i }
+            if d > far {
+                far = d
+                i3 = i
+            }
         }
         guard i3 >= 0 else { throw ConvexHullError.degenerate("coplanar") }
         return (i0, i1, i2, i3)
@@ -265,7 +293,8 @@ private struct Quickhull {
         for f in live {
             for (u, v) in faces[f].edges {
                 guard let g = faceOfEdge[Edge(from: v, to: u)], g > f else { continue }
-                let coplanar = simd_dot(faces[f].normal, faces[g].normal) > 1 - 1e-6
+                let coplanar =
+                    simd_dot(faces[f].normal, faces[g].normal) > 1 - 1e-6
                     && abs(faces[f].distance(points[faces[g].a])) <= tolerance
                     && abs(faces[f].distance(points[faces[g].b])) <= tolerance
                     && abs(faces[f].distance(points[faces[g].c])) <= tolerance

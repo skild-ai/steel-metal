@@ -46,15 +46,18 @@ public final class DemoSolver {
     ///
     /// `articulatedContactResponse` is Newton's `articulated_contact_response` (default
     /// `.immediate`); `.propagation` throws `SteelConfigurationError` for models it does not support.
-    public init(model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
-                backend: DemoBackend, contacts: DemoContacts? = nil,
-                articulatedContactResponse: SteelArticulatedContactResponse = .immediate) throws {
+    public init(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        backend: DemoBackend, contacts: DemoContacts? = nil,
+        articulatedContactResponse: SteelArticulatedContactResponse = .immediate
+    ) throws {
         self.backend = backend
         self.model = model
         cpuState = state
         if backend == .metal, let contacts, Self.residentEligible(model: model, options: options) {
             let producer = try contacts.makeGPUProducer()
-            resident = try SteelResidentSolver(model: model, initialState: state, producer: producer,
+            resident = try SteelResidentSolver(
+                model: model, initialState: state, producer: producer,
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
                 capacity: capacity, articulatedContactResponse: articulatedContactResponse)
             residentTime = state.time
@@ -69,17 +72,20 @@ public final class DemoSolver {
         }
         switch backend {
         case .cpu:
-            cpu = articulatedContactResponse == .immediate
+            cpu =
+                articulatedContactResponse == .immediate
                 ? SteelCPUSolver(model: model, options: options, capacity: capacity)
-                : try SteelCPUSolver(model: model, options: options,
-                                    configuration: SteelSolverConfiguration(
-                                        articulatedContactResponse: articulatedContactResponse),
-                                    capacity: capacity)
+                : try SteelCPUSolver(
+                    model: model, options: options,
+                    configuration: SteelSolverConfiguration(
+                        articulatedContactResponse: articulatedContactResponse),
+                    capacity: capacity)
             metal = nil
         case .metal:
             cpu = nil
-            let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity,
-                                             articulatedContactResponse: articulatedContactResponse)
+            let solver = try SteelMetalSolver(
+                model: model, options: options, capacity: capacity,
+                articulatedContactResponse: articulatedContactResponse)
             try solver.uploadChecked(state, resetSolverHistory: true)
             metal = solver
         }
@@ -142,10 +148,14 @@ public final class DemoSolver {
         if let resident {
             // Every run is blocking, so the shared state buffers are complete.
             let buffers = resident.state
-            state.q = Array(UnsafeBufferPointer(start: buffers.coordinates.contents().assumingMemoryBound(to: Float.self),
-                                                count: model.coordCount))
-            state.qd = Array(UnsafeBufferPointer(start: buffers.velocities.contents().assumingMemoryBound(to: Float.self),
-                                                 count: model.dofCount))
+            state.q = Array(
+                UnsafeBufferPointer(
+                    start: buffers.coordinates.contents().assumingMemoryBound(to: Float.self),
+                    count: model.coordCount))
+            state.qd = Array(
+                UnsafeBufferPointer(
+                    start: buffers.velocities.contents().assumingMemoryBound(to: Float.self),
+                    count: model.dofCount))
             state.time = residentTime
         } else if let metal {
             metal.download(into: &state)
@@ -163,7 +173,9 @@ public final class DemoSolver {
             for (block, values) in [state.targetPos, state.targetVel, state.appliedTau].enumerated() {
                 precondition(values.count == model.dofCount, "control block has the wrong size")
                 values.withUnsafeBufferPointer { source in
-                    if let base = source.baseAddress { (controls + block * model.dofCount).update(from: base, count: values.count) }
+                    if let base = source.baseAddress {
+                        (controls + block * model.dofCount).update(from: base, count: values.count)
+                    }
                 }
             }
         } else if let metal {

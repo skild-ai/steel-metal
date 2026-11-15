@@ -63,6 +63,17 @@ SteelSceneIO + SteelNewtonScene interop). See [Documentation/Assets.md](Document
 | `Conformance/` | golden replays against Newton |
 | `Documentation/` | one document per subject |
 
+## Formatting
+
+Every Swift, Metal and C source is formatted by tool: Swift with `swift format` (`.swift-format`),
+shaders and the C ABI with `clang-format` (`.clang-format`), at 120 columns with one statement per
+line.
+
+```bash
+Tools/format.sh           # format in place
+Tools/format.sh --check   # list what is not formatted, and fail if anything is
+```
+
 ## Build and test
 
 ```bash

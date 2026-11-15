@@ -85,27 +85,27 @@ enum {
     STEEL_ERROR_METAL = 5,            /* device, allocation, shader or command failure */
     STEEL_ERROR_SIM_FAILED = 6,       /* failed worlds must be restored before stepping */
     STEEL_ERROR_INTERNAL = 7,
-    STEEL_ERROR_NOT_AVAILABLE = 8,    /* a component this build does not include (e.g. an importer for a file type) */
-    STEEL_ERROR_ASSET = 9,            /* an asset file is unreadable, malformed or inconsistent */
+    STEEL_ERROR_NOT_AVAILABLE = 8, /* a component this build does not include (e.g. an importer for a file type) */
+    STEEL_ERROR_ASSET = 9,         /* an asset file is unreadable, malformed or inconsistent */
     STEEL_ERROR_UNSUPPORTED_FEATURE = 10 /* the model uses a feature the solver cannot represent */
 };
 
 /* Library version, e.g. "0.2.0". Static storage. */
-const char *steel_version_string(void);
+const char* steel_version_string(void);
 /* STEEL_ABI_VERSION the library was built with. */
 uint32_t steel_abi_version(void);
 /* Message for the last failing call on this thread, or "" if none. */
-const char *steel_last_error_message(void);
+const char* steel_last_error_message(void);
 /* The model element the last error names (STEEL_ERROR_ASSET: a file element
    such as "robot/joint[@name='elbow']" or "file.urdf:12"; STEEL_ERROR_UNSUPPORTED_FEATURE:
    a description path such as "joints[3] (elbow).mimic"), or "" if none. */
-const char *steel_last_error_element(void);
+const char* steel_last_error_element(void);
 /* Directory holding the Metal shader sources this library compiles, searched
    in order: $STEEL_METAL_RESOURCES (must be valid if set),
    steel-metal_SteelMetal.bundle next to this library, the main bundle, the
    source checkout it was built from. *out has static storage. Fails with
    STEEL_ERROR_METAL, listing the searched paths. */
-steel_status steel_shader_directory(const char **out);
+steel_status steel_shader_directory(const char** out);
 
 typedef struct steel_model steel_model;
 typedef struct steel_sim steel_sim;
@@ -126,10 +126,10 @@ enum {
 typedef int32_t steel_shape_type;
 enum {
     STEEL_SHAPE_NONE = 0,
-    STEEL_SHAPE_SPHERE = 1,  /* size[0] = radius */
-    STEEL_SHAPE_BOX = 2,     /* size = half extents */
-    STEEL_SHAPE_CAPSULE = 3, /* size[0] = radius, [1] = half length along local z, caps excluded */
-    STEEL_SHAPE_TORUS = 4,   /* size[0] = major radius, [1] = minor radius; axis local z.
+    STEEL_SHAPE_SPHERE = 1,     /* size[0] = radius */
+    STEEL_SHAPE_BOX = 2,        /* size = half extents */
+    STEEL_SHAPE_CAPSULE = 3,    /* size[0] = radius, [1] = half length along local z, caps excluded */
+    STEEL_SHAPE_TORUS = 4,      /* size[0] = major radius, [1] = minor radius; axis local z.
                                 steel_model_add_shape only */
     STEEL_SHAPE_CONVEX_HULL = 5 /* the convex hull of `vertices` (4 to 256 points, shape frame).
                                    steel_model_add_shape only */
@@ -153,57 +153,55 @@ typedef struct steel_link_desc {
     float com[3];                  /* COM offset in the body frame */
     float gravity_scale;
     float armature;
-    float target_ke, target_kd;    /* implicit PD drive gains, 0 = undriven */
+    float target_ke, target_kd; /* implicit PD drive gains, 0 = undriven */
     float passive_stiffness, passive_damping;
-    float effort_limit;            /* INFINITY = unbounded drive */
-    float limit_lower, limit_upper;/* -INFINITY / INFINITY = unlimited */
-    float velocity_limit;          /* INFINITY = unlimited */
-    steel_shape_type shape_type;   /* one primitive centred on the body frame (SPHERE, BOX,
+    float effort_limit;             /* INFINITY = unbounded drive */
+    float limit_lower, limit_upper; /* -INFINITY / INFINITY = unlimited */
+    float velocity_limit;           /* INFINITY = unlimited */
+    steel_shape_type shape_type;    /* one primitive centred on the body frame (SPHERE, BOX,
                                       CAPSULE), or NONE; more with steel_model_add_shape.
                                       A link never collides with its parent. */
     float shape_size[3];
-    float friction;                /* Coulomb coefficient, >= 0 */
-    float restitution;             /* in [0, 1] */
-    const char *name;              /* link (body) name, NULL or "" = none; copied. Unique when set */
-    const char *joint_name;        /* name of the joint to the parent, NULL or "" = none; copied */
+    float friction;         /* Coulomb coefficient, >= 0 */
+    float restitution;      /* in [0, 1] */
+    const char* name;       /* link (body) name, NULL or "" = none; copied. Unique when set */
+    const char* joint_name; /* name of the joint to the parent, NULL or "" = none; copied */
 } steel_link_desc;
 
 /* Defaults: revolute about z, parent -1, identity anchors, unit mass and
    inertia, no drive, no limits, gravity scale 1, no shape, friction 0.8,
    restitution 0, no names. */
-void steel_link_desc_init(steel_link_desc *desc);
+void steel_link_desc_init(steel_link_desc* desc);
 
 /* One collision shape on a link, placed by `pose` in the link's body frame. */
 typedef struct steel_shape_desc {
     uint32_t struct_size;
-    steel_shape_type type;     /* SPHERE, BOX, CAPSULE, TORUS or CONVEX_HULL */
-    float size[3];             /* as steel_shape_type; unused for CONVEX_HULL */
-    steel_transform pose;      /* shape frame in the link's body frame */
-    float friction;            /* >= 0 */
-    float restitution;         /* in [0, 1] */
+    steel_shape_type type; /* SPHERE, BOX, CAPSULE, TORUS or CONVEX_HULL */
+    float size[3];         /* as steel_shape_type; unused for CONVEX_HULL */
+    steel_transform pose;  /* shape frame in the link's body frame */
+    float friction;        /* >= 0 */
+    float restitution;     /* in [0, 1] */
     /* 0 collides with every shape; two shapes with nonzero groups collide
        only when the groups are equal (SteelCore's rule). */
     uint32_t collision_group;
-    const float *vertices;     /* CONVEX_HULL: vertex_count * 3 floats, copied */
+    const float* vertices; /* CONVEX_HULL: vertex_count * 3 floats, copied */
     uint32_t vertex_count;
 } steel_shape_desc;
 
 /* Defaults: sphere of radius 0.05 at the identity pose, friction 0.8,
    restitution 0, group 0, no vertices. */
-void steel_shape_desc_init(steel_shape_desc *desc);
+void steel_shape_desc_init(steel_shape_desc* desc);
 
-steel_status steel_model_create(steel_model **out);
-void steel_model_destroy(steel_model *model);
-steel_status steel_model_set_gravity(steel_model *model, const float gravity[3]);
+steel_status steel_model_create(steel_model** out);
+void steel_model_destroy(steel_model* model);
+steel_status steel_model_set_gravity(steel_model* model, const float gravity[3]);
 /* The analytic ground plane z = 0 of every world. Off by default. */
-steel_status steel_model_set_ground(steel_model *model, int32_t enabled, float friction,
-                                    float restitution);
+steel_status steel_model_set_ground(steel_model* model, int32_t enabled, float friction, float restitution);
 /* Starts a new articulation (a joint tree). Links are added to the last one. */
-steel_status steel_model_begin_articulation(steel_model *model);
+steel_status steel_model_begin_articulation(steel_model* model);
 /* Links must be added parents first; the first link's parent is -1.
    *out_link receives the link index within the articulation. */
-steel_status steel_model_add_link(steel_model *model, const steel_link_desc *desc,
-                                  int32_t *out_link);
+steel_status steel_model_add_link(steel_model* model, const steel_link_desc* desc, int32_t* out_link);
 /* Add a collision shape to `link` (a model-wide link index: links are counted
    across articulations in the order they were added). *out_shape receives
    the model-wide shape index. Shapes are numbered in the order they were
@@ -211,25 +209,24 @@ steel_status steel_model_add_link(steel_model *model, const steel_link_desc *des
    A model whose shapes go beyond one centred sphere, box or capsule per link
    (several shapes, a pose, a torus or a hull, a nonzero group) or that has
    shape-pair filters needs the collision pipeline (steel_sim_desc.contacts). */
-steel_status steel_model_add_shape(steel_model *model, int32_t link, const steel_shape_desc *desc,
-                                   int32_t *out_shape);
+steel_status steel_model_add_shape(steel_model* model, int32_t link, const steel_shape_desc* desc, int32_t* out_shape);
 /* Shapes `a` and `b` (model-wide shape indices) never collide. */
-steel_status steel_model_filter_shape_pair(steel_model *model, int32_t a, int32_t b);
+steel_status steel_model_filter_shape_pair(steel_model* model, int32_t a, int32_t b);
 /* Number of links (model-wide) and shapes added so far. */
-uint32_t steel_model_link_count(const steel_model *model);
-uint32_t steel_model_shape_count(const steel_model *model);
+uint32_t steel_model_link_count(const steel_model* model);
+uint32_t steel_model_shape_count(const steel_model* model);
 
 /* Asset import options. */
 typedef struct steel_load_options {
     uint32_t struct_size;
-    int32_t fixed_base;  /* URDF: nonzero welds the root link to the world (else a free joint);
+    int32_t fixed_base; /* URDF: nonzero welds the root link to the world (else a free joint);
                             MJCF: nonzero welds the first body (else as authored); USD: no effect */
-    float scale;         /* uniform length scale applied to the asset, > 0 (masses kept) */
-    int32_t lenient;     /* nonzero: approximate what the solver cannot represent exactly
+    float scale;        /* uniform length scale applied to the asset, > 0 (masses kept) */
+    int32_t lenient;    /* nonzero: approximate what the solver cannot represent exactly
                             (listed in the import report) instead of failing */
 } steel_load_options;
 /* Defaults: floating base, scale 1, strict. */
-void steel_load_options_init(steel_load_options *options);
+void steel_load_options_init(steel_load_options* options);
 /* Load a robot or scene description into a new model, by extension: URDF
    (.urdf), MJCF (.xml, .mjcf), USD text (.usda; the UsdPhysics subset, see
    Documentation/Assets.md). Link, joint and actuator names are kept; links are
@@ -239,12 +236,12 @@ void steel_load_options_init(steel_load_options *options);
    names the element), STEEL_ERROR_UNSUPPORTED_FEATURE (strict mode: a feature
    the solver cannot represent; the element is the description path),
    STEEL_ERROR_NOT_AVAILABLE (no importer for the extension). */
-steel_status steel_model_load(const char *path, const steel_load_options *options, steel_model **out);
+steel_status steel_model_load(const char* path, const steel_load_options* options, steel_model** out);
 /* What the import did not carry or approximated, one entry per line:
    kind TAB element TAB attribute TAB reason, kind being "ignored",
    "converted" or "approximated" (lenient compilation). "" for models not
    loaded from a file. *out lives as long as the model. */
-steel_status steel_model_get_import_report(const steel_model *model, const char **out);
+steel_status steel_model_get_import_report(const steel_model* model, const char** out);
 
 /* ------------------------------------------------------------------ sim --- */
 
@@ -289,51 +286,50 @@ enum { STEEL_CONTACTS_AUTO = 0, STEEL_CONTACTS_BUILT_IN = 1, STEEL_CONTACTS_PIPE
 
 typedef struct steel_sim_desc {
     uint32_t struct_size;
-    uint32_t worlds;                     /* independent replicas of the model */
-    float dt;                            /* seconds per solver substep */
-    uint32_t iterations;                 /* position iterations */
+    uint32_t worlds;     /* independent replicas of the model */
+    float dt;            /* seconds per solver substep */
+    uint32_t iterations; /* position iterations */
     uint32_t velocity_iterations;
-    uint32_t max_rows_per_world;         /* constraint row capacity */
-    uint32_t max_contact_pairs_per_world;/* collision pipeline only */
+    uint32_t max_rows_per_world;          /* constraint row capacity */
+    uint32_t max_contact_pairs_per_world; /* collision pipeline only */
     steel_contact_response contact_response;
     steel_options_preset options_preset;
     steel_failure_policy failure_policy;
-    steel_contacts contacts;             /* contact pipeline, see steel_contacts */
+    steel_contacts contacts; /* contact pipeline, see steel_contacts */
     /* Per-world model parameters (domain randomization), each NULL for the
        model's own values. Arrays are world-major. */
-    const float *link_mass_scale;   /* [worlds * links_per_world], > 0: scales mass and inertia */
-    const float *link_friction;     /* [worlds * links_per_world], >= 0: replaces the link's friction */
-    const float *drive_gain_scale;  /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
+    const float* link_mass_scale;  /* [worlds * links_per_world], > 0: scales mass and inertia */
+    const float* link_friction;    /* [worlds * links_per_world], >= 0: replaces the link's friction */
+    const float* drive_gain_scale; /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, immediate contact response, default options, 12
    iterations, 0 velocity iterations, 64 rows, 16 contact pairs per world,
    strict failures, automatic contacts, no per-world parameters. */
-void steel_sim_desc_init(steel_sim_desc *desc);
+void steel_sim_desc_init(steel_sim_desc* desc);
 
 /* Copies the model; the model handle may be destroyed afterwards. Compiles
    Metal shaders (cached per process), so the first sim takes a moment.
    Contacts come from the pipeline desc->contacts selects (the ground plane
    and the link shapes). link_friction replaces the friction of every shape
    of a link. */
-steel_status steel_sim_create(const steel_model *model, const steel_sim_desc *desc,
-                              steel_sim **out);
-void steel_sim_destroy(steel_sim *sim);
+steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+void steel_sim_destroy(steel_sim* sim);
 
 typedef struct steel_sim_info {
     uint32_t struct_size;
     uint32_t worlds;
-    uint32_t coords_per_world;  /* joint_q width */
-    uint32_t dofs_per_world;    /* joint_qd and control width */
+    uint32_t coords_per_world; /* joint_q width */
+    uint32_t dofs_per_world;   /* joint_qd and control width */
     uint32_t links_per_world;
     float dt;
-    double time;                /* simulated seconds since create/set_state */
-    uint64_t substep_count;     /* substeps since create/set_state */
-    uint32_t shapes_per_world;  /* collision shapes of the links */
+    double time;                     /* simulated seconds since create/set_state */
+    uint64_t substep_count;          /* substeps since create/set_state */
+    uint32_t shapes_per_world;       /* collision shapes of the links */
     steel_contacts contact_pipeline; /* BUILT_IN or PIPELINE: what the sim runs */
 } steel_sim_info;
 
-steel_status steel_sim_get_info(const steel_sim *sim, steel_sim_info *out);
+steel_status steel_sim_get_info(const steel_sim* sim, steel_sim_info* out);
 
 /* Names and layout of one link (model-wide index) and its joint. Name
    pointers belong to the model or sim and live as long as it does; ""
@@ -341,21 +337,21 @@ steel_status steel_sim_get_info(const steel_sim *sim, steel_sim_info *out);
    JOINT_Q and JOINT_QD / the inputs. */
 typedef struct steel_link_info {
     uint32_t struct_size;
-    const char *name;
-    const char *joint_name;
+    const char* name;
+    const char* joint_name;
     steel_joint_type joint_type;
-    int32_t parent;             /* model-wide link index, -1 = world */
+    int32_t parent; /* model-wide link index, -1 = world */
     uint32_t articulation;
     uint32_t coord_start, coord_count;
     uint32_t dof_start, dof_count;
-    uint32_t shape_count;       /* collision shapes on this link */
-    int32_t driven;             /* nonzero when target_ke or target_kd is nonzero */
+    uint32_t shape_count; /* collision shapes on this link */
+    int32_t driven;       /* nonzero when target_ke or target_kd is nonzero */
     float limit_lower, limit_upper;
     float effort_limit;
 } steel_link_info;
 
-steel_status steel_model_get_link_info(const steel_model *model, uint32_t link, steel_link_info *out);
-steel_status steel_sim_get_link_info(const steel_sim *sim, uint32_t link, steel_link_info *out);
+steel_status steel_model_get_link_info(const steel_model* model, uint32_t link, steel_link_info* out);
+steel_status steel_sim_get_link_info(const steel_sim* sim, uint32_t link, steel_link_info* out);
 
 typedef int32_t steel_buffer_id;
 enum {
@@ -380,18 +376,18 @@ enum { STEEL_DTYPE_FLOAT32 = 0 };
 #define STEEL_MAX_DIMS 4
 
 typedef struct steel_buffer {
-    void *data;                       /* CPU address of element 0 (includes byte_offset) */
-    uint64_t byte_length;             /* bytes covered by the view */
-    void *mtl_buffer;                 /* id<MTLBuffer>, unretained, valid for the sim's lifetime */
-    uint64_t byte_offset;             /* offset of element 0 in mtl_buffer */
+    void* data;           /* CPU address of element 0 (includes byte_offset) */
+    uint64_t byte_length; /* bytes covered by the view */
+    void* mtl_buffer;     /* id<MTLBuffer>, unretained, valid for the sim's lifetime */
+    uint64_t byte_offset; /* offset of element 0 in mtl_buffer */
     steel_dtype dtype;
     int32_t ndim;
     int64_t shape[STEEL_MAX_DIMS];
-    int64_t strides[STEEL_MAX_DIMS];  /* in elements, C-contiguous */
-    int32_t writable;                 /* 1 for inputs, 0 for outputs */
+    int64_t strides[STEEL_MAX_DIMS]; /* in elements, C-contiguous */
+    int32_t writable;                /* 1 for inputs, 0 for outputs */
 } steel_buffer;
 
-steel_status steel_sim_get_buffer(steel_sim *sim, steel_buffer_id id, steel_buffer *out);
+steel_status steel_sim_get_buffer(steel_sim* sim, steel_buffer_id id, steel_buffer* out);
 
 /* Use a caller-owned device buffer as the source of one input for the next
    steel_sim_step only. That step copies [byte_offset, byte_offset + byte_length)
@@ -401,14 +397,14 @@ steel_status steel_sim_get_buffer(steel_sim *sim, steel_buffer_id id, steel_buff
    retains the MTLBuffer until the binding is consumed or the sim is destroyed.
    The caller must finish all writes to that memory before calling step.
    A NULL mtl_buffer drops a pending binding for `id`. */
-steel_status steel_sim_bind_device_input(steel_sim *sim, steel_buffer_id id, void *mtl_buffer,
-                                         uint64_t byte_offset, uint64_t byte_length);
+steel_status steel_sim_bind_device_input(
+    steel_sim* sim, steel_buffer_id id, void* mtl_buffer, uint64_t byte_offset, uint64_t byte_length);
 
 /* Advance every world by `substeps` solver substeps of dt, with inputs held
    constant, in one GPU submission. Blocks until the GPU has finished. World
    failures follow the failure policy; outputs show the state the step
    produced, failed worlds included. */
-steel_status steel_sim_step(steel_sim *sim, uint32_t substeps);
+steel_status steel_sim_step(steel_sim* sim, uint32_t substeps);
 
 /* steel_sim_step without waiting: the step is committed to the GPU and the
    call returns at once (pipelined submission; at most two steps are queued,
@@ -417,36 +413,35 @@ steel_status steel_sim_step(steel_sim *sim, uint32_t substeps);
    execute. Per-step inputs therefore go through steel_sim_bind_device_input,
    whose copy is part of the step. Time and substep count advance at once;
    world failures are reported by the synchronization. */
-steel_status steel_sim_step_async(steel_sim *sim, uint32_t substeps);
+steel_status steel_sim_step_async(steel_sim* sim, uint32_t substeps);
 
 /* Wait for queued steps and report their outcome as steel_sim_step would
    (CAPACITY / NON_FINITE under the strict policy). Returns at once with
    STEEL_OK when nothing is queued. */
-steel_status steel_sim_synchronize(steel_sim *sim);
+steel_status steel_sim_synchronize(steel_sim* sim);
 
 /* Restore the masked worlds (mask; NULL = every world) to their reset state
    now, without advancing physics: joint_q and joint_qd from their reset
    templates, all solver history cleared, failure flags dropped. Outputs show
    the reset state when this returns. Time keeps counting. */
-steel_status steel_sim_reset(steel_sim *sim, const uint8_t *mask, uint64_t count);
+steel_status steel_sim_reset(steel_sim* sim, const uint8_t* mask, uint64_t count);
 
 /* Newton's SolverSteel.reset(state, world_mask): clear the solver history of
    the masked worlds (mask; NULL = every world) and leave their state alone. */
-steel_status steel_sim_reset_history(steel_sim *sim, const uint8_t *mask, uint64_t count);
+steel_status steel_sim_reset_history(steel_sim* sim, const uint8_t* mask, uint64_t count);
 
 /* Replace the state of every world, make it every world's reset template,
    and clear all solver history, failures, time and substep count. q has
    worlds*coords_per_world floats, qd worlds*dofs_per_world; qd may be NULL
    for zero velocity. */
-steel_status steel_sim_set_state(steel_sim *sim, const float *q, uint64_t q_count,
-                                 const float *qd, uint64_t qd_count);
+steel_status steel_sim_set_state(steel_sim* sim, const float* q, uint64_t q_count, const float* qd, uint64_t qd_count);
 
 /* Floats from the host, or from a Metal buffer on the sim's device. */
 typedef struct steel_source {
-    const float *host;       /* host floats, or NULL to read mtl_buffer */
-    void *mtl_buffer;        /* id<MTLBuffer> when host is NULL; read on the GPU */
-    uint64_t byte_offset;    /* into mtl_buffer, a multiple of 4 */
-    uint64_t count;          /* floats */
+    const float* host;    /* host floats, or NULL to read mtl_buffer */
+    void* mtl_buffer;     /* id<MTLBuffer> when host is NULL; read on the GPU */
+    uint64_t byte_offset; /* into mtl_buffer, a multiple of 4 */
+    uint64_t count;       /* floats */
 } steel_source;
 
 typedef int32_t steel_state_slot;
@@ -460,9 +455,12 @@ enum {
    so q->count = world_count * coords_per_world. Rows are validated on the GPU
    first (finite, unit quaternions for free and ball joints); a rejected write
    changes nothing. Time and substep count are not changed. */
-steel_status steel_sim_write_state(steel_sim *sim, steel_state_slot slot, const uint32_t *worlds,
-                                   uint64_t world_count, const steel_source *q,
-                                   const steel_source *qd);
+steel_status steel_sim_write_state(steel_sim* sim,
+                                   steel_state_slot slot,
+                                   const uint32_t* worlds,
+                                   uint64_t world_count,
+                                   const steel_source* q,
+                                   const steel_source* qd);
 
 /* Copy the complete state of world `source` (joint_q, joint_qd and all solver
    history: warm starts, friction anchors, staged contacts, row impulses,
@@ -470,22 +468,19 @@ steel_status steel_sim_write_state(steel_sim *sim, steel_state_slot slot, const 
    worlds on the GPU. Under identical inputs they then step bitwise as the
    source does. A target equal to the source is ignored. Inputs and reset
    templates are not copied; a failed source makes its targets failed. */
-steel_status steel_sim_branch(steel_sim *sim, uint32_t source, const uint32_t *targets,
-                              uint64_t count);
+steel_status steel_sim_branch(steel_sim* sim, uint32_t source, const uint32_t* targets, uint64_t count);
 
 /* Capture the complete state (what branch copies) of the listed worlds
    (NULL = every world) into GPU memory owned by the returned handle. */
-steel_status steel_sim_snapshot(steel_sim *sim, const uint32_t *worlds, uint64_t count,
-                                steel_snapshot **out);
+steel_status steel_sim_snapshot(steel_sim* sim, const uint32_t* worlds, uint64_t count, steel_snapshot** out);
 /* Write a snapshot back: row i into worlds[i] (NULL = the worlds it was taken
    from). A one-world snapshot may be restored into any number of worlds.
    A restored world replays bitwise what followed the capture. The snapshot
    must come from this sim. Time keeps counting. */
-steel_status steel_sim_restore(steel_sim *sim, const steel_snapshot *snapshot,
-                               const uint32_t *worlds, uint64_t count);
+steel_status steel_sim_restore(steel_sim* sim, const steel_snapshot* snapshot, const uint32_t* worlds, uint64_t count);
 /* Number of worlds held by a snapshot (0 for NULL). */
-uint64_t steel_snapshot_world_count(const steel_snapshot *snapshot);
-void steel_snapshot_destroy(steel_snapshot *snapshot);
+uint64_t steel_snapshot_world_count(const steel_snapshot* snapshot);
+void steel_snapshot_destroy(steel_snapshot* snapshot);
 
 /* Per-world status bits. */
 enum {
@@ -497,7 +492,7 @@ enum {
                                         were dropped in that substep */
 };
 /* out receives one status byte per world; count must equal worlds. */
-steel_status steel_sim_get_world_status(const steel_sim *sim, uint8_t *out, uint64_t count);
+steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);
 
 #ifdef __cplusplus
 }

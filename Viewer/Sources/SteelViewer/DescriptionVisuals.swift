@@ -18,37 +18,52 @@ extension VisualScene {
     ///
     /// With `collisionOnly`, the visuals are left out and every collision shape is drawn, visible
     /// or not, in its color: what the solver collides.
-    public init(description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false,
-                textures: [String: VisualTexture] = [:]) {
+    public init(
+        description d: SceneDescription, compiled: CompiledScene, collisionOnly: Bool = false,
+        textures: [String: VisualTexture] = [:]
+    ) {
         let bodiesPerWorld = compiled.sceneBodyOfSteelBody.count / max(compiled.worldCount, 1)
         let model = compiled.model
-        self.init(description: d, bodiesPerWorld: bodiesPerWorld, collisionOnly: collisionOnly, textures: textures, frame: { body in
-            let steel = compiled.steelBodyOfSceneBody[body]
-            guard steel >= 0, steel < bodiesPerWorld else { return nil }
-            return (steel, Transform(position: .zero, rotation: compiled.principalRotation[steel].inverse))
-        }, undrawn: { drawn in
-            (0..<bodiesPerWorld).filter { !drawn.contains(compiled.sceneBodyOfSteelBody[$0]) && model.bodyMass[$0] > 0 }.map { steel in
-                VisualShape(attachment: .body(steel), geometry: .inertiaBox(mass: model.bodyMass[steel], inertia: model.bodyInertia[steel]),
-                            transform: Transform(position: model.bodyCom[steel], rotation: Quat(real: 1, imag: .zero)),
-                            color: Self.palette(compiled.sceneBodyOfSteelBody[steel]))
-            }
-        })
+        self.init(
+            description: d, bodiesPerWorld: bodiesPerWorld, collisionOnly: collisionOnly, textures: textures,
+            frame: { body in
+                let steel = compiled.steelBodyOfSceneBody[body]
+                guard steel >= 0, steel < bodiesPerWorld else { return nil }
+                return (steel, Transform(position: .zero, rotation: compiled.principalRotation[steel].inverse))
+            },
+            undrawn: { drawn in
+                (0..<bodiesPerWorld).filter {
+                    !drawn.contains(compiled.sceneBodyOfSteelBody[$0]) && model.bodyMass[$0] > 0
+                }.map { steel in
+                    VisualShape(
+                        attachment: .body(steel),
+                        geometry: .inertiaBox(mass: model.bodyMass[steel], inertia: model.bodyInertia[steel]),
+                        transform: Transform(position: model.bodyCom[steel], rotation: Quat(real: 1, imag: .zero)),
+                        color: Self.palette(compiled.sceneBodyOfSteelBody[steel]))
+                }
+            })
     }
 
     /// The visuals of a scene description whose bodies are drawn as they are described: body `b`
     /// of the description is pose `b`, in the description's own body frame. This is what the
     /// colored step publishes, since it runs the described bodies directly.
     public init(description d: SceneDescription, collisionOnly: Bool = false, textures: [String: VisualTexture] = [:]) {
-        self.init(description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, textures: textures,
-                  frame: { ($0, .identity) }, undrawn: { drawn in
-            d.bodies.indices.filter { !drawn.contains($0) && d.bodies[$0].mass > 0 }.map { body in
-                let inertia = d.bodies[body].inertia
-                return VisualShape(attachment: .body(body),
-                                   geometry: .inertiaBox(mass: Float(d.bodies[body].mass), inertia: SIMD3(Float(inertia[0]), Float(inertia[4]), Float(inertia[8]))),
-                                   transform: Transform(position: SIMD3<Float>(d.bodies[body].centerOfMass), rotation: Quat(real: 1, imag: .zero)),
-                                   color: Self.palette(body))
-            }
-        })
+        self.init(
+            description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, textures: textures,
+            frame: { ($0, .identity) },
+            undrawn: { drawn in
+                d.bodies.indices.filter { !drawn.contains($0) && d.bodies[$0].mass > 0 }.map { body in
+                    let inertia = d.bodies[body].inertia
+                    return VisualShape(
+                        attachment: .body(body),
+                        geometry: .inertiaBox(
+                            mass: Float(d.bodies[body].mass),
+                            inertia: SIMD3(Float(inertia[0]), Float(inertia[4]), Float(inertia[8]))),
+                        transform: Transform(
+                            position: SIMD3<Float>(d.bodies[body].centerOfMass), rotation: Quat(real: 1, imag: .zero)),
+                        color: Self.palette(body))
+                }
+            })
     }
 
     /// - Parameters:
@@ -57,8 +72,10 @@ extension VisualScene {
     ///     the description's body frame to that pose's frame; nil for a body that is not drawn.
     ///   - undrawn: shapes for the bodies left with nothing to draw, given the description bodies
     ///     that have something.
-    private init(description d: SceneDescription, bodiesPerWorld: Int, collisionOnly: Bool, textures: [String: VisualTexture],
-                 frame: (Int) -> (index: Int, toPose: Transform)?, undrawn: (Set<Int?>) -> [VisualShape]) {
+    private init(
+        description d: SceneDescription, bodiesPerWorld: Int, collisionOnly: Bool, textures: [String: VisualTexture],
+        frame: (Int) -> (index: Int, toPose: Transform)?, undrawn: (Set<Int?>) -> [VisualShape]
+    ) {
         var shapes: [VisualShape] = []
         var ground: Float?
 
@@ -74,11 +91,14 @@ extension VisualScene {
             guard let (attachment, transform) = place(visual.body, visual.pose) else { continue }
             let geometry: VisualGeometry
             switch visual.geometry {
-            case .mesh(let mesh): geometry = .mesh(vertices: mesh.positions, triangles: mesh.triangles, flat: mesh.flatShaded)
+            case .mesh(let mesh):
+                geometry = .mesh(vertices: mesh.positions, triangles: mesh.triangles, flat: mesh.flatShaded)
             case .shape(let g): geometry = Self.geometry(g)
             }
-            shapes.append(VisualShape(attachment: attachment, geometry: geometry, transform: transform,
-                                      color: SIMD3<Float>(visual.color), texture: textures[visual.name]))
+            shapes.append(
+                VisualShape(
+                    attachment: attachment, geometry: geometry, transform: transform,
+                    color: SIMD3<Float>(visual.color), texture: textures[visual.name]))
             bodiesWithVisuals.insert(visual.body)
         }
 
@@ -97,15 +117,18 @@ extension VisualScene {
             if shape.geometry == .plane {
                 frame = transform * Transform(position: F3(0, 0, -0.01), rotation: Quat(real: 1, imag: .zero))
             }
-            shapes.append(VisualShape(attachment: attachment, geometry: Self.geometry(shape.geometry), transform: frame,
-                                      color: shape.color.map { SIMD3<Float>($0) } ?? Self.palette(index)))
+            shapes.append(
+                VisualShape(
+                    attachment: attachment, geometry: Self.geometry(shape.geometry), transform: frame,
+                    color: shape.color.map { SIMD3<Float>($0) } ?? Self.palette(index)))
             drawnBodies.insert(shape.body)
         }
 
         shapes.append(contentsOf: undrawn(drawnBodies))
         let camera = d.camera.map { VisualCamera(eye: SIMD3<Float>($0.eye), target: SIMD3<Float>($0.target)) }
-        self.init(bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: ground != nil,
-                  groundHeight: ground ?? 0)
+        self.init(
+            bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: ground != nil,
+            groundHeight: ground ?? 0)
     }
 
     /// The renderer's form of a description geometry: primitives analytically, cylinders and cones

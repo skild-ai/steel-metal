@@ -30,11 +30,15 @@ constant uint candidate_records = 8u;
 constant float never = -1e30f;
 
 static inline float3 to_local(const device float4* poses, int body, float3 p) {
-    if (body < 0) { return p; }
+    if (body < 0) {
+        return p;
+    }
     return rotate_inverse(poses[P_BODY + uint(body) * 2u + 1u], p - poses[P_BODY + uint(body) * 2u].xyz);
 }
 static inline float3 to_world(const device float4* poses, int body, float3 p) {
-    if (body < 0) { return p; }
+    if (body < 0) {
+        return p;
+    }
     return poses[P_BODY + uint(body) * 2u].xyz + rotate(poses[P_BODY + uint(body) * 2u + 1u], p);
 }
 
@@ -44,13 +48,23 @@ static inline float3 to_world(const device float4* poses, int body, float3 p) {
 static inline uint first_free_color(BODY_SCRATCH uint* body_colors, int a, int b, uint palette) {
     for (uint w = 0; w * 32u < palette; w++) {
         uint used = 0u;
-        if (a >= 0) { used |= body_colors[uint(a) * NCOLW + w]; }
-        if (b >= 0) { used |= body_colors[uint(b) * NCOLW + w]; }
-        if (palette < w * 32u + 32u) { used |= 0xffffffffu << (palette - w * 32u); }
+        if (a >= 0) {
+            used |= body_colors[uint(a) * NCOLW + w];
+        }
+        if (b >= 0) {
+            used |= body_colors[uint(b) * NCOLW + w];
+        }
+        if (palette < w * 32u + 32u) {
+            used |= 0xffffffffu << (palette - w * 32u);
+        }
         if (used != 0xffffffffu) {
             const uint k = ctz(~used);
-            if (a >= 0) { body_colors[uint(a) * NCOLW + w] |= 1u << k; }
-            if (b >= 0) { body_colors[uint(b) * NCOLW + w] |= 1u << k; }
+            if (a >= 0) {
+                body_colors[uint(a) * NCOLW + w] |= 1u << k;
+            }
+            if (b >= 0) {
+                body_colors[uint(b) * NCOLW + w] |= 1u << k;
+            }
             return w * 32u + k;
         }
     }
@@ -61,7 +75,9 @@ static inline uint first_free_color(BODY_SCRATCH uint* body_colors, int a, int b
 static inline bool holds_every_color(BODY_SCRATCH uint* body_colors, int body, uint palette) {
     for (uint w = 0; w * 32u < palette; w++) {
         const uint all = palette < w * 32u + 32u ? ~(0xffffffffu << (palette - w * 32u)) : 0xffffffffu;
-        if ((body_colors[uint(body) * NCOLW + w] & all) != all) { return false; }
+        if ((body_colors[uint(body) * NCOLW + w] & all) != all) {
+            return false;
+        }
     }
     return true;
 }
@@ -75,7 +91,8 @@ static inline bool holds_every_color(BODY_SCRATCH uint* body_colors, int body, u
 // shares it. Among equals the bids are hashed, which keeps the chains of contacts waiting on
 // each other short.
 static inline uint priority(Bodies bodies, uint contact, int a, int b, bool within_gap) {
-    const float compliance = (bodies.is_fixed(a) ? 0.0f : bodies.inverse_mass(a)) + (bodies.is_fixed(b) ? 0.0f : bodies.inverse_mass(b));
+    const float compliance =
+        (bodies.is_fixed(a) ? 0.0f : bodies.inverse_mass(a)) + (bodies.is_fixed(b) ? 0.0f : bodies.inverse_mass(b));
     const uint heaviness = compliance > 0 ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
     return (within_gap ? 0x80000000u : 0u) | (heaviness << 25) | ((contact * 0x9e3779b1u) & 0x1ffffffu);
 }
@@ -94,14 +111,20 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
     for (uint n = 1u; n <= NCOL; n++) {
         const uint bodies = atomic_load_explicit(&bodies_carrying[n], memory_order_relaxed);
         carrying += bodies;
-        if (bodies != 0u) { largest = n; }
+        if (bodies != 0u) {
+            largest = n;
+        }
     }
     const uint outliers = max(carrying / 50u, 1u);
     // Walking down from the top bucket, bodies_over is the number of bodies carrying more than k.
     uint palette = min(largest, limit), bodies_over = 0u;
     for (uint k = NCOL; k >= 1u; k--) {
-        if (bodies_over > outliers) { break; }
-        if (k <= limit && k + NBATCH < largest) { palette = k; }
+        if (bodies_over > outliers) {
+            break;
+        }
+        if (k <= limit && k + NBATCH < largest) {
+            palette = k;
+        }
         bodies_over += atomic_load_explicit(&bodies_carrying[k], memory_order_relaxed);
     }
     return max(palette, 1u);
@@ -128,7 +151,9 @@ struct Refresh {
     void store_candidates(uint first, uint stride, uint found) const {
         for (uint c = first; c < found; c += stride) {
             const uint o = 1u + c * candidate_records;
-            for (uint q = 0; q < 5u; q++) { candidates[o + q] = contacts[c * 5u + q]; }
+            for (uint q = 0; q < 5u; q++) {
+                candidates[o + q] = contacts[c * 5u + q];
+            }
             // A contact the reduction dropped (Prepare.metal, reduce_pass) stays in its place, so
             // the order holds, with a gap it can never be within.
             const bool kept = atomic_load_explicit(&schedule[S_ROWOF + c], memory_order_relaxed) != 0u;
@@ -141,8 +166,12 @@ struct Refresh {
         }
     }
     void clear_bodies(uint first, uint stride) const {
-        for (uint i = first; i < NBP * NCOLW; i += stride) { body_colors[i] = 0u; }
-        for (uint i = first; i < NBP; i += stride) { atomic_store_explicit(&contacts_of_body[i], 0u, memory_order_relaxed); }
+        for (uint i = first; i < NBP * NCOLW; i += stride) {
+            body_colors[i] = 0u;
+        }
+        for (uint i = first; i < NBP; i += stride) {
+            atomic_store_explicit(&contacts_of_body[i], 0u, memory_order_relaxed);
+        }
     }
     // The palette is sized by the contacts that are within their gaps now: the others are
     // candidates only, and most never become rows. Contacts inside one articulation become dense
@@ -153,9 +182,15 @@ struct Refresh {
             const uint o = 1u + c * candidate_records;
             const float4 ids = candidates[o + 2u];
             const int a = int(ids.x), b = int(ids.y);
-            if (bodies.same_articulation(a, b) || candidates[o].w > candidates[o + 5u].z) { continue; }  // also the dropped ones
-            if (a >= 0) { atomic_fetch_add_explicit(&contacts_of_body[uint(a)], 1u, memory_order_relaxed); }
-            if (b >= 0) { atomic_fetch_add_explicit(&contacts_of_body[uint(b)], 1u, memory_order_relaxed); }
+            if (bodies.same_articulation(a, b) || candidates[o].w > candidates[o + 5u].z) {
+                continue;
+            } // also the dropped ones
+            if (a >= 0) {
+                atomic_fetch_add_explicit(&contacts_of_body[uint(a)], 1u, memory_order_relaxed);
+            }
+            if (b >= 0) {
+                atomic_fetch_add_explicit(&contacts_of_body[uint(b)], 1u, memory_order_relaxed);
+            }
         }
     }
     // The coloring works on one small record per candidate, so that a round reads little: its two
@@ -169,7 +204,9 @@ struct Refresh {
             const float4 ids = candidates[o + 2u];
             const int a = int(ids.x), b = int(ids.y);
             const bool colored = candidates[o + 5u].z != never && !bodies.same_articulation(a, b);
-            work[c] = uint4(uint(a + 1), uint(b + 1), priority(bodies, c, a, b, candidates[o].w <= candidates[o + 5u].z), colored ? uint(uncolored) : uint(no_color));
+            work[c] =
+                uint4(uint(a + 1), uint(b + 1), priority(bodies, c, a, b, candidates[o].w <= candidates[o + 5u].z),
+                      colored ? uint(uncolored) : uint(no_color));
         }
     }
     // A coloring round, in three loops. Each uncolored contact bids its priority on its two bodies;
@@ -180,25 +217,36 @@ struct Refresh {
     // waiting, as does one whose two bodies hold them all between them: that deals a body's
     // surplus evenly and keeps a pair's points in different batches.
     void reset_bids(uint first, uint stride) const {
-        for (uint body = first; body < NB; body += stride) { atomic_store_explicit(&contacts_of_body[body], 0u, memory_order_relaxed); }
+        for (uint body = first; body < NB; body += stride) {
+            atomic_store_explicit(&contacts_of_body[body], 0u, memory_order_relaxed);
+        }
     }
     void bid(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
             const uint4 w = work[c];
-            if (w.w != uncolored) { continue; }
+            if (w.w != uncolored) {
+                continue;
+            }
             const int a = int(w.x) - 1, b = int(w.y) - 1;
-            if ((a >= 0 && holds_every_color(body_colors, a, exact)) || (b >= 0 && holds_every_color(body_colors, b, exact))) {
+            if ((a >= 0 && holds_every_color(body_colors, a, exact))
+                || (b >= 0 && holds_every_color(body_colors, b, exact))) {
                 work[c].w = exact + c % NBATCH;
                 continue;
             }
-            if (a >= 0) { atomic_fetch_max_explicit(&contacts_of_body[uint(a)], w.z, memory_order_relaxed); }
-            if (b >= 0) { atomic_fetch_max_explicit(&contacts_of_body[uint(b)], w.z, memory_order_relaxed); }
+            if (a >= 0) {
+                atomic_fetch_max_explicit(&contacts_of_body[uint(a)], w.z, memory_order_relaxed);
+            }
+            if (b >= 0) {
+                atomic_fetch_max_explicit(&contacts_of_body[uint(b)], w.z, memory_order_relaxed);
+            }
         }
     }
     void take_colors(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
             const uint4 w = work[c];
-            if (w.w != uncolored) { continue; }
+            if (w.w != uncolored) {
+                continue;
+            }
             const int a = int(w.x) - 1, b = int(w.y) - 1;
             if ((a >= 0 && atomic_load_explicit(&contacts_of_body[uint(a)], memory_order_relaxed) != w.z)
                 || (b >= 0 && atomic_load_explicit(&contacts_of_body[uint(b)], memory_order_relaxed) != w.z)) {
@@ -220,25 +268,38 @@ struct Refresh {
     void color_remaining(uint worker, uint found, uint exact) const {
         while (true) {
             reset_bids(worker, refresh_threads);
-            if (worker == 0u) { atomic_store_explicit(&waiting[0], 0u, memory_order_relaxed); }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (worker == 0u) {
+                atomic_store_explicit(&waiting[0], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             bid(worker, refresh_threads, found, exact);
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             take_colors(worker, refresh_threads, found, exact);
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             // Every thread reads the count before the next round clears it.
             const uint left = atomic_load_explicit(&waiting[0], memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (left == 0u) { break; }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (left == 0u) {
+                break;
+            }
         }
     }
     // The palette, from the number of bodies carrying each number of touching contacts.
     uint size_palette(uint worker, threadgroup atomic_uint* bodies_carrying, threadgroup uint& palette) const {
-        for (uint i = worker; i <= NCOL; i += refresh_threads) { atomic_store_explicit(&bodies_carrying[i], 0u, memory_order_relaxed); }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = worker; i <= NCOL; i += refresh_threads) {
+            atomic_store_explicit(&bodies_carrying[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint body = worker; body < NB; body += refresh_threads) {
             const uint n = atomic_load_explicit(&contacts_of_body[body], memory_order_relaxed);
-            if (n != 0u) { atomic_fetch_add_explicit(&bodies_carrying[min(n, uint(NCOL))], 1u, memory_order_relaxed); }
+            if (n != 0u) {
+                atomic_fetch_add_explicit(&bodies_carrying[min(n, uint(NCOL))], 1u, memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker == 0u) {
@@ -247,29 +308,28 @@ struct Refresh {
             atomic_store_explicit(&waiting[0], 0u, memory_order_relaxed);
             atomic_store_explicit(&waiting[1], 0u, memory_order_relaxed);
         }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         return palette;
     }
 };
 
-#define REFRESH_ARGUMENTS \
-    const device float4* scene_f [[buffer(0)]], \
-    const device float4* poses [[buffer(2)]], \
-    device atomic_uint* counters [[buffer(4)]], \
-    device float4* contacts [[buffer(6)]], \
-    device atomic_uint* schedule [[buffer(7)]], \
-    device atomic_uint* stats [[buffer(11)]], \
-    device float4* candidates [[buffer(12)]], \
-    device uint* color_scratch [[buffer(13)]], \
-    device atomic_uint* count_scratch [[buffer(14)]], \
-    device uint4* coloring_work [[buffer(5)]], \
-    constant StepParams& params [[buffer(15)]]
+#define REFRESH_ARGUMENTS                                                                                              \
+    const device float4 *scene_f [[buffer(0)]], const device float4 *poses [[buffer(2)]],                              \
+        device atomic_uint *counters [[buffer(4)]], device float4 *contacts [[buffer(6)]],                             \
+        device atomic_uint *schedule [[buffer(7)]], device atomic_uint *stats [[buffer(11)]],                          \
+        device float4 *candidates [[buffer(12)]], device uint *color_scratch [[buffer(13)]],                           \
+        device atomic_uint *count_scratch [[buffer(14)]], device uint4 *coloring_work [[buffer(5)]],                   \
+        constant StepParams &params [[buffer(15)]]
 
 // What every substep needs from this stage, by one thread: whether this substep detected (the
 // solve set counters[3]; prepare reads schedule[S_META + 4]), and the length of the contact list,
 // which the solve cleared. After a detection the header record takes the candidate count, and
 // what the narrow phase emitted, which is more when the capacity was exceeded.
-static inline void open_refresh(device atomic_uint* counters, device atomic_uint* schedule, device atomic_uint* stats, device float4* candidates) {
+static inline void open_refresh(device atomic_uint* counters,
+                                device atomic_uint* schedule,
+                                device atomic_uint* stats,
+                                device float4* candidates) {
     const uint detected = atomic_exchange_explicit(&counters[3], 0u, memory_order_relaxed);
     if (detected != 0u) {
         const uint emitted = load(&counters[1]);
@@ -289,14 +349,20 @@ static inline void open_refresh(device atomic_uint* counters, device atomic_uint
 kernel void contact_refresh(REFRESH_ARGUMENTS,
                             constant PrepareStep& step [[buffer(16)]],
                             uint worker [[thread_index_in_threadgroup]]) {
-    threadgroup atomic_uint bodies_carrying[NCOL + 1u];  // bodies by the contacts they carry
+    threadgroup atomic_uint bodies_carrying[NCOL + 1u]; // bodies by the contacts they carry
     threadgroup uint palette;
-    const Refresh stage{scene_f, poses, contacts, schedule, candidates, color_scratch, count_scratch, count_scratch + NBP, coloring_work};
+    const Refresh stage{scene_f,      poses,         contacts,      schedule,
+                        candidates,   color_scratch, count_scratch, count_scratch + NBP,
+                        coloring_work};
     if (step.part == refresh_open) {
-        if (worker == 0u) { open_refresh(counters, schedule, stats, candidates); }
+        if (worker == 0u) {
+            open_refresh(counters, schedule, stats, candidates);
+        }
         return;
     }
-    if (load(&schedule[S_META + 4u]) == 0u) { return; }
+    if (load(&schedule[S_META + 4u]) == 0u) {
+        return;
+    }
     if (step.part == refresh_palette) {
         stage.size_palette(worker, bodies_carrying, palette);
     } else {
@@ -311,8 +377,12 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
                          constant PrepareStep& step [[buffer(16)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint worker [[thread_index_in_threadgroup]]) {
-    if (load(&schedule[S_META + 4u]) == 0u) { return; }
-    const Refresh stage{scene_f, poses, contacts, schedule, candidates, color_scratch, count_scratch, count_scratch + NBP, coloring_work};
+    if (load(&schedule[S_META + 4u]) == 0u) {
+        return;
+    }
+    const Refresh stage{scene_f,      poses,         contacts,      schedule,
+                        candidates,   color_scratch, count_scratch, count_scratch + NBP,
+                        coloring_work};
     const uint first = group.x * wide_threads + worker, stride = step.groups * wide_threads;
     const uint found = uint(candidates[0].x), exact = load(&schedule[S_META + 7u]);
     device atomic_uint* finished = count_scratch + NBP + 1u;
@@ -329,19 +399,24 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
         // One thread closes the round before: nothing left waiting means the coloring is finished.
         if (first == 0u) {
             const uint left = atomic_exchange_explicit(&count_scratch[NBP], 0u, memory_order_relaxed);
-            if (step.part == refresh_reset && left == 0u) { atomic_store_explicit(finished, 1u, memory_order_relaxed); }
+            if (step.part == refresh_reset && left == 0u) {
+                atomic_store_explicit(finished, 1u, memory_order_relaxed);
+            }
         }
         stage.reset_bids(first, stride);
     } else if (atomic_load_explicit(finished, memory_order_relaxed) == 0u) {
-        if (step.part == refresh_bid) { stage.bid(first, stride, found, exact); } else { stage.take_colors(first, stride, found, exact); }
+        if (step.part == refresh_bid) {
+            stage.bid(first, stride, found, exact);
+        } else {
+            stage.take_colors(first, stride, found, exact);
+        }
     }
 }
 
 #else
 
 // One threadgroup of refresh_threads threads.
-kernel void contact_refresh(REFRESH_ARGUMENTS,
-                            uint worker [[thread_index_in_threadgroup]]) {
+kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_threadgroup]]) {
 #if BIG
     device uint* body_colors = color_scratch;
     device atomic_uint* contacts_of_body = count_scratch;
@@ -349,20 +424,29 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
     threadgroup uint body_colors[NBP * NCOLW];
     threadgroup atomic_uint contacts_of_body[NBP];
 #endif
-    threadgroup atomic_uint bodies_carrying[NCOL + 1u];  // bodies by the contacts they carry
+    threadgroup atomic_uint bodies_carrying[NCOL + 1u]; // bodies by the contacts they carry
     threadgroup uint palette;
-    if (worker == 0u) { open_refresh(counters, schedule, stats, candidates); }
-    threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (load(&schedule[S_META + 4u]) == 0u) { return; }
-    const Refresh stage{scene_f, poses, contacts, schedule, candidates, body_colors, contacts_of_body, count_scratch + NBP, coloring_work};
+    if (worker == 0u) {
+        open_refresh(counters, schedule, stats, candidates);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (load(&schedule[S_META + 4u]) == 0u) {
+        return;
+    }
+    const Refresh stage{scene_f,      poses,       contacts,         schedule,
+                        candidates,   body_colors, contacts_of_body, count_scratch + NBP,
+                        coloring_work};
     const uint found = uint(candidates[0].x);
     stage.store_candidates(worker, refresh_threads, found);
     stage.clear_bodies(worker, refresh_threads);
-    threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     stage.count_touching(worker, refresh_threads, found);
     const uint exact = stage.size_palette(worker, bodies_carrying, palette);
     stage.mark_uncolored(worker, refresh_threads, found);
-    threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     stage.color_remaining(worker, found, exact);
     stage.store_colors(worker, refresh_threads, found);
 }

@@ -30,7 +30,8 @@ final class SteelResidentContactGuard {
 
     init(solver: SteelMetalSolver, producerFailures: MTLBuffer?) throws {
         let device = solver.device, model = solver.model
-        let library = try SteelShaderResources.library(device: device, source: SteelShaderResources.source("steel_resident"), options: nil)
+        let library = try SteelShaderResources.library(
+            device: device, source: SteelShaderResources.source("steel_resident"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw SteelMetalRunError.invalidContactBuffers("missing resident kernel \(name)")
@@ -63,12 +64,14 @@ final class SteelResidentContactGuard {
         bodyMap = try filled(model.contactBodyOfShape, "contact body map")
         responds = try filled(model.bodyHasResponseDof.map { $0 ? UInt32(1) : 0 }, "contact responds")
         if let producerFailures {
-            guard producerFailures.device.registryID == device.registryID, producerFailures.length >= worldCount * 4 else {
+            guard producerFailures.device.registryID == device.registryID, producerFailures.length >= worldCount * 4
+            else {
                 throw SteelMetalRunError.invalidContactBuffers("producer world-failure buffer device or size mismatch")
             }
         }
         self.producerFailures = producerFailures
-        parameters = Parameters(worlds: UInt32(worldCount), capacity: UInt32(solver.capacity.maxContactPairsPerWorld),
+        parameters = Parameters(
+            worlds: UInt32(worldCount), capacity: UInt32(solver.capacity.maxContactPairsPerWorld),
             sourceCapacity: 0, shapes: UInt32(model.contactBodyOfShape.count),
             bodiesPerWorld: UInt32(model.bodyCount / max(worldCount, 1)),
             producerFailures: producerFailures == nil ? 0 : 1, pad0: 0, pad1: 0)
@@ -90,11 +93,15 @@ final class SteelResidentContactGuard {
         func dispatch(_ pipeline: MTLComputePipelineState, _ threads: Int) {
             encoder.setComputePipelineState(pipeline)
             encoder.setBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
-            encoder.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, 64), height: 1, depth: 1))
+            encoder.dispatchThreads(
+                MTLSize(width: threads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: min(pipeline.maxTotalThreadsPerThreadgroup, 64), height: 1, depth: 1))
         }
-        for (index, buffer) in [batch.header, storage.pairContactCounts, worlds, storage.pairShapes, bodyMap,
-                                responds, counts].enumerated() {
+        for (index, buffer) in [
+            batch.header, storage.pairContactCounts, worlds, storage.pairShapes, bodyMap,
+            responds, counts,
+        ].enumerated() {
             encoder.setBuffer(buffer, offset: 0, index: index + 1)
         }
         dispatch(count, sources)

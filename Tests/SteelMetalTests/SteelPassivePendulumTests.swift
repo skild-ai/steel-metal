@@ -50,43 +50,61 @@ final class SteelPassivePendulumTests: XCTestCase {
         XCTAssertEqual(overlap(a, rotated), sqrt(0.5) - 0.5, accuracy: 1e-12)
     }
 
-    private func penetrationSampler(scene: PhysicsScene, compiled: SteelCompiledScene)
-        -> ([Transform]) -> Double {
+    private func penetrationSampler(
+        scene: PhysicsScene, compiled: SteelCompiledScene
+    )
+        -> ([Transform]) -> Double
+    {
         let model = compiled.model
         let shapes = scene.colliders.compactMap { c -> (body: Int, local: Transform, half: D3)? in
             guard let body = compiled.bodyMap.steelBodyOfSceneBody[c.body] else { return nil }
-            return (body, Transform(position: c.localPosition, rotation: c.localRotation),
-                    D3(Double(c.size.x), Double(c.size.y), Double(c.size.z)) * 0.5)
+            return (
+                body, Transform(position: c.localPosition, rotation: c.localRotation),
+                D3(Double(c.size.x), Double(c.size.y), Double(c.size.z)) * 0.5
+            )
         }
         return { poses in
             let boxes = shapes.map { shape -> Box in
                 let pose = poses[shape.body] * shape.local
                 func d(_ v: F3) -> D3 { D3(Double(v.x), Double(v.y), Double(v.z)) }
-                return Box(center: d(pose.position), axes: [d(pose.rotation.act(F3(1, 0, 0))),
-                    d(pose.rotation.act(F3(0, 1, 0))), d(pose.rotation.act(F3(0, 0, 1)))], half: shape.half)
+                return Box(
+                    center: d(pose.position),
+                    axes: [
+                        d(pose.rotation.act(F3(1, 0, 0))),
+                        d(pose.rotation.act(F3(0, 1, 0))), d(pose.rotation.act(F3(0, 0, 1))),
+                    ], half: shape.half)
             }
             var peak = 0.0
-            for a in boxes.indices { for b in (a + 1)..<boxes.count {
-                let lo = min(shapes[a].body, shapes[b].body), hi = max(shapes[a].body, shapes[b].body)
-                let key = UInt64(UInt32(lo)) << 32 | UInt64(UInt32(hi))
-                if lo != hi && !model.collisionExcluded.contains(key) { peak = max(peak, self.overlap(boxes[a], boxes[b])) }
-            } }
+            for a in boxes.indices {
+                for b in (a + 1)..<boxes.count {
+                    let lo = min(shapes[a].body, shapes[b].body), hi = max(shapes[a].body, shapes[b].body)
+                    let key = UInt64(UInt32(lo)) << 32 | UInt64(UInt32(hi))
+                    if lo != hi && !model.collisionExcluded.contains(key) {
+                        peak = max(peak, self.overlap(boxes[a], boxes[b]))
+                    }
+                }
+            }
             return peak
         }
 
     }
 
     func testCPUProductionPendulumEnergy() throws {
-        try checkCPUProductionPendulum(scale:1)
+        try checkCPUProductionPendulum(scale: 1)
     }
 
-    private func checkCPUProductionPendulum(scale:Int) throws {
+    private func checkCPUProductionPendulum(scale: Int) throws {
         let duration = 60.0
         let scene = try XCTUnwrap(Demos.make("pendulum", scale: scale, params: [:]))
-        let compiled = try SteelSceneCompiler.compile(from: scene, gravity: F3(0,0,scene.settings.gravity), budget: .cpu)
-        var options = SteelOptions(); options.iterations = 4; options.velocityIterations = 1
+        let compiled = try SteelSceneCompiler.compile(
+            from: scene, gravity: F3(0, 0, scene.settings.gravity), budget: .cpu)
+        var options = SteelOptions()
+        options.iterations = 4
+        options.velocityIterations = 1
         options.patchWrenchContacts = false
-        let cpu = SteelCPUSolver(model: compiled.model, options: options, capacity: SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld), contactStorage: .externalOnly)
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld), contactStorage: .externalOnly)
         let producer = try RigidContactCPUProducer(scene: scene)
         var state = compiled.initialState
         let audit = SteelIntegrationAuditTests()
@@ -101,40 +119,46 @@ final class SteelPassivePendulumTests: XCTestCase {
         let completedPenetration = penetrationSampler(scene: scene, compiled: compiled)
         var peak = initial, peakPenetration = 0.0
         var timings: [Double] = []
-        let interval = Double(Float(1.0/240))
+        let interval = Double(Float(1.0 / 240))
         var remaining = interval
         var elapsed = 0.0, nextAudit = 0.5, nextPenetration = 0.1
         var step = 0
         while elapsed < duration {
             let start = DispatchTime.now().uptimeNanoseconds
-            let poses = cpu.bodyPoseStream(state,sceneBodyOfSteelBody:compiled.bodyMap.sceneBodyOfSteelBody)
-            let maximum = min(Float(remaining),Float(duration-elapsed))
-            let (contacts,h) = try producer.detect(poses:poses,capacity:compiled.recommendedRowsPerWorld*8,
-                maximumTimeStep:maximum)
-            do { try cpu.step(&state,contacts:contacts,dt:h) }
-            catch { return XCTFail("CPU pendulum scale \(scale) failed at \(elapsed) seconds: \(error)") }
-            elapsed += Double(h); step += 1
+            let poses = cpu.bodyPoseStream(state, sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
+            let maximum = min(Float(remaining), Float(duration - elapsed))
+            let (contacts, h) = try producer.detect(
+                poses: poses, capacity: compiled.recommendedRowsPerWorld * 8,
+                maximumTimeStep: maximum)
+            do { try cpu.step(&state, contacts: contacts, dt: h) } catch {
+                return XCTFail("CPU pendulum scale \(scale) failed at \(elapsed) seconds: \(error)")
+            }
+            elapsed += Double(h)
+            step += 1
             remaining -= Double(h)
             if remaining <= 0 { remaining = interval }
-            timings.append(Double(DispatchTime.now().uptimeNanoseconds-start)*1e-6)
+            timings.append(Double(DispatchTime.now().uptimeNanoseconds - start) * 1e-6)
             if elapsed >= nextPenetration {
-                peakPenetration = max(peakPenetration,completedPenetration(cpu.worldPoses(state)))
+                peakPenetration = max(peakPenetration, completedPenetration(cpu.worldPoses(state)))
                 nextPenetration += 0.1
             }
             if elapsed >= nextAudit {
-                let energy = audit.measure(cpu,state).energy
-                peak = max(peak,energy)
+                let energy = audit.measure(cpu, state).energy
+                peak = max(peak, energy)
                 XCTAssertTrue(energy.isFinite)
-                if !energy.isFinite || energy > initial + energyScale*0.02 {
-                    return XCTFail("CPU pendulum generated excessive energy at substep \(step): \(energy) vs \(initial)")
+                if !energy.isFinite || energy > initial + energyScale * 0.02 {
+                    return XCTFail(
+                        "CPU pendulum generated excessive energy at substep \(step): \(energy) vs \(initial)")
                 }
                 nextAudit += 0.5
             }
         }
         timings.sort()
-        print("CPU_PENDULUM_COST_MS", scale, "mean", timings.reduce(0,+)/Double(timings.count),
-              "p99", timings[Int(Double(timings.count-1)*0.99)], "max", timings.last!,
-              "penetration", peakPenetration,"peakEnergy",peak,"initialEnergy",initial,"steps",step,"frameMs",timings.reduce(0,+)/(duration*60))
+        print(
+            "CPU_PENDULUM_COST_MS", scale, "mean", timings.reduce(0, +) / Double(timings.count),
+            "p99", timings[Int(Double(timings.count - 1) * 0.99)], "max", timings.last!,
+            "penetration", peakPenetration, "peakEnergy", peak, "initialEnergy", initial, "steps", step, "frameMs",
+            timings.reduce(0, +) / (duration * 60))
         XCTAssertLessThanOrEqual(peakPenetration, 0.01, "completed-pose self penetration")
     }
 
@@ -157,17 +181,20 @@ final class SteelPassivePendulumTests: XCTestCase {
         // Available gravitational swing energy about the fixed anchor, not
         // absolute potential energy (which depends on the coordinate origin).
         let anchor = scene.joints[0].rA
-        let energyScale = initial.kinetic + model.bodyMass.indices.reduce(0.0) { sum, b in
-            let p = initial.positions[b]
-            let radius = length(F3(Float(p[0]), Float(p[1]), Float(p[2])) - anchor)
-            return sum + Double(model.bodyMass[b] * length(model.gravity) * radius)
-        }
+        let energyScale =
+            initial.kinetic
+            + model.bodyMass.indices.reduce(0.0) { sum, b in
+                let p = initial.positions[b]
+                let radius = length(F3(Float(p[0]), Float(p[1]), Float(p[2])) - anchor)
+                return sum + Double(model.bodyMass[b] * length(model.gravity) * radius)
+            }
         let thickness = scene.colliders.map { min($0.size.x, min($0.size.y, $0.size.z)) }.min()!
         let penetrationBound = min(0.01, Double(thickness) * 0.1)
         let energyBound = energyScale * 0.02
         let rate = 240, steps = 20 * rate
         var records: [[String: Any]] = []
-        let gpu = try SteelMetalSolver(model: model, options: options,
+        let gpu = try SteelMetalSolver(
+            model: model, options: options,
             capacity: capacity)
         let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
         var state = compiled.initialState
@@ -180,16 +207,21 @@ final class SteelPassivePendulumTests: XCTestCase {
         var checkpoints: [[String: Any]] = []
         for step in 1...steps {
             let before = reader.worldPoses(state)
-            collision.setDrivenBodyStates(reader.bodyPoseStream(state,
-                sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody).records)
+            collision.setDrivenBodyStates(
+                reader.bodyPoseStream(
+                    state,
+                    sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody
+                ).records)
             try collision.synchronize()
             let contacts = try collision.detectRigidContactsMetal()
-            try gpu.run(steps: 1, dt: 1 / Float(rate), metalContacts: SteelMetalContactStream(
-                records: contacts.records, materials: contacts.materials,
-                pairContactCounts: contacts.pairContactCounts, pairShapes: contacts.pairShapes,
-                pairFeatures: contacts.pairFeatures, pairWorlds: contacts.pairWorlds,
-                pairCount: contacts.pairCount, candidatePairCount: contacts.candidatePairCount,
-                pairCapacity: contacts.pairCapacity))
+            try gpu.run(
+                steps: 1, dt: 1 / Float(rate),
+                metalContacts: SteelMetalContactStream(
+                    records: contacts.records, materials: contacts.materials,
+                    pairContactCounts: contacts.pairContactCounts, pairShapes: contacts.pairShapes,
+                    pairFeatures: contacts.pairFeatures, pairWorlds: contacts.pairWorlds,
+                    pairCount: contacts.pairCount, candidatePairCount: contacts.candidatePairCount,
+                    pairCapacity: contacts.pairCapacity))
             gpu.download(into: &state)
             XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite))
             let sample = audit.measure(reader, state)
@@ -203,7 +235,7 @@ final class SteelPassivePendulumTests: XCTestCase {
             let witnesses = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
             func point(_ shape: Int32, _ local: F3, _ poses: [Transform]) -> F3 {
                 guard shape >= 0,
-                      let body = compiled.bodyMap.steelBodyOfSceneBody[scene.colliders[Int(shape)].body]
+                    let body = compiled.bodyMap.steelBodyOfSceneBody[scene.colliders[Int(shape)].body]
                 else { return local }
                 return poses[body].point(local)
             }
@@ -218,18 +250,24 @@ final class SteelPassivePendulumTests: XCTestCase {
                     peakCarried = max(peakCarried, depth(after))
                 }
             }
-            if peakCarried > priorCarried { overlapAtWorstTransport = completedDepth; worstTransportStep = step }
+            if peakCarried > priorCarried {
+                overlapAtWorstTransport = completedDepth
+                worstTransportStep = step
+            }
             completed = step
             if step.isMultiple(of: rate) {
-                checkpoints.append(["step": step, "energy": sample.energy,
+                checkpoints.append([
+                    "step": step, "energy": sample.energy,
                     "peakEnergy": peakEnergy, "peakFreshPenetration": peakFresh,
-                    "peakCarriedPenetration": peakCarried, "peakCompletedPenetration": peakCompleted])
+                    "peakCarriedPenetration": peakCarried, "peakCompletedPenetration": peakCompleted,
+                ])
             }
             // Abort an obviously failed experiment without producing
             // thousands of duplicate assertions or an oversized trace.
             if peakEnergy - initial.energy > 10 * energyBound || peakFresh > thickness { break }
         }
-        let record: [String: Any] = ["steps": completed,
+        let record: [String: Any] = [
+            "steps": completed,
             "expectedSteps": steps, "rate": rate, "iterations": options.iterations,
             "velocityIterations": options.velocityIterations,
             "contactRegularization": options.contactRegularization,
@@ -239,7 +277,8 @@ final class SteelPassivePendulumTests: XCTestCase {
             "peakCompletedPenetration": peakCompleted, "overlapAtWorstTransport": overlapAtWorstTransport,
             "worstTransportStep": worstTransportStep,
             "penetrationBound": penetrationBound, "peakJointSpeed": peakSpeed,
-            "checkpoints": checkpoints]
+            "checkpoints": checkpoints,
+        ]
         records.append(record)
         try JSONSerialization.data(withJSONObject: records, options: [.sortedKeys])
             .write(to: URL(fileURLWithPath: output), options: .atomic)

@@ -21,8 +21,9 @@ public struct OrbitCamera: Equatable {
 
     /// Reads the renderer's current orbit.
     @MainActor public init(renderer: GPUSimRenderer) {
-        orbit = VisualCamera(target: renderer.target, distance: renderer.distance, azimuth: renderer.azimuth,
-                             elevation: renderer.elevation, fieldOfView: renderer.verticalFieldOfView)
+        orbit = VisualCamera(
+            target: renderer.target, distance: renderer.distance, azimuth: renderer.azimuth,
+            elevation: renderer.elevation, fieldOfView: renderer.verticalFieldOfView)
     }
 
     /// Turns around the target by a pointer move of (`dx`, `dy`) points (right and down positive)

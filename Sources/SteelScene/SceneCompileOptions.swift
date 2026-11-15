@@ -28,8 +28,10 @@ public struct SceneCompileOptions: Sendable {
     /// accept; a Metal-only run can raise it to 256.
     public var maxHullVertices: Int
 
-    public init(lenient: Bool = false, contacts: SceneContactSource = .automatic,
-                maxHullVertices: Int = SceneCompiler.defaultMaxHullVertices) {
+    public init(
+        lenient: Bool = false, contacts: SceneContactSource = .automatic,
+        maxHullVertices: Int = SceneCompiler.defaultMaxHullVertices
+    ) {
         self.lenient = lenient
         self.contacts = contacts
         self.maxHullVertices = max(8, maxHullVertices)

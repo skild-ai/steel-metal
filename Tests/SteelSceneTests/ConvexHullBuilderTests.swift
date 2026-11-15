@@ -5,9 +5,11 @@ import XCTest
 final class ConvexHullBuilderTests: XCTestCase {
     func testCubeHasSixQuadFaces() throws {
         var points: [SIMD3<Float>] = []
-        for x in [-1, 1] { for y in [-1, 1] { for z in [-1, 1] { points.append(SIMD3(Float(x), Float(y), Float(z))) } } }
-        points.append(.zero)                      // interior
-        points.append(SIMD3(1, 0, 0))             // on a face
+        for x in [-1, 1] {
+            for y in [-1, 1] { for z in [-1, 1] { points.append(SIMD3(Float(x), Float(y), Float(z))) } }
+        }
+        points.append(.zero)  // interior
+        points.append(SIMD3(1, 0, 0))  // on a face
         let hull = try ConvexHullBuilder.hull(of: points)
         XCTAssertEqual(hull.vertices.count, 8)
         XCTAssertEqual(hull.faceCount, 6)
@@ -24,8 +26,11 @@ final class ConvexHullBuilderTests: XCTestCase {
 
     func testRandomPointsLieInsideTheirHull() throws {
         var rng = SystemRandomNumberGenerator()
-        let points = (0..<500).map { _ in SIMD3<Float>(Float.random(in: -1...1, using: &rng), Float.random(in: -2...2, using: &rng),
-                                                       Float.random(in: -0.5...0.5, using: &rng)) }
+        let points = (0..<500).map { _ in
+            SIMD3<Float>(
+                Float.random(in: -1...1, using: &rng), Float.random(in: -2...2, using: &rng),
+                Float.random(in: -0.5...0.5, using: &rng))
+        }
         let hull = try ConvexHullBuilder.hull(of: points)
         for p in points {
             for plane in hull.facePlanes {
@@ -38,7 +43,9 @@ final class ConvexHullBuilderTests: XCTestCase {
     }
 
     func testDegenerateInputThrows() {
-        XCTAssertThrowsError(try ConvexHullBuilder.hull(of: [SIMD3<Float>(0, 0, 0), SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(1, 1, 0)])) {
+        XCTAssertThrowsError(
+            try ConvexHullBuilder.hull(of: [SIMD3<Float>(0, 0, 0), SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(1, 1, 0)])
+        ) {
             XCTAssertEqual($0 as? ConvexHullError, .degenerate("coplanar"))
         }
         XCTAssertThrowsError(try ConvexHullBuilder.hull(of: [SIMD3<Float>(0, 0, 0), SIMD3(1, 0, 0)]))
@@ -57,7 +64,7 @@ final class ConvexHullBuilderTests: XCTestCase {
         XCTAssertLessThanOrEqual(reduced.vertices.count, 64)
         XCTAssertGreaterThan(deviation, 0)
         XCTAssertLessThan(deviation, 0.15)
-        for v in reduced.vertices { XCTAssertEqual(simd_length(v), 1, accuracy: 1e-5) }   // support points of the original
+        for v in reduced.vertices { XCTAssertEqual(simd_length(v), 1, accuracy: 1e-5) }  // support points of the original
     }
 
     func testPrimitiveMassProperties() throws {

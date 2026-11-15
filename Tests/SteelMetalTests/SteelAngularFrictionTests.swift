@@ -70,7 +70,8 @@ final class SteelAngularFrictionTests: XCTestCase {
     /// A sphere rolling without slip decelerates at mu_r g / (r (1 + I / (m r^2))).
     func testRollingSphereDeceleratesAtThePredictedRate() throws {
         let rolling: Float = 0.002, speed: Float = 1
-        let deceleration = rolling * Self.g / (Self.radius * (1 + Self.inertia / (Self.mass * Self.radius * Self.radius)))
+        let deceleration =
+            rolling * Self.g / (Self.radius * (1 + Self.inertia / (Self.mass * Self.radius * Self.radius)))
         let model = Self.sphere(torsional: 0, rolling: rolling)
         var initial = SteelState(model: model)
         initial.q[2] = Self.radius

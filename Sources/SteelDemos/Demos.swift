@@ -13,7 +13,10 @@ public struct DemoParam: Identifiable {
     public let range: ClosedRange<Float>
     public let def: Float
     public init(_ key: String, _ label: String, _ range: ClosedRange<Float>, _ def: Float) {
-        self.key = key; self.label = label; self.range = range; self.def = def
+        self.key = key
+        self.label = label
+        self.range = range
+        self.def = def
     }
 }
 
@@ -22,15 +25,18 @@ public enum Demos {
         // steel-metal: the rigid-body subset of the avbd-metal catalogue, in its
         // original order. Cable, cloth, soft-body, skinning and asset-backed
         // demos were left behind (see Documentation/Demos.md).
-        ["gaudifunicular", "boxofboxes", "stack", "ratiostack", "wall", "pyramid", "pendulum", "boxpile",
-         "cardhouse", "fracture", "bridge", "tensegrity", "chainmail",
-         "treadmill", "jenga", "dominoes", "car", "marblerun",
-         "wreckingball", "trebuchet", "rubegoldberg",
-         "cargo", "robotdrop", "spinflight", "gyroflight", "precisionfall", "dragpayload", "actuatorload", "fourbar", "restitution",
-         "slopefriction", "patchfriction", "stickslip", "seamslide", "loadedslide",
-         "android",
-         // steel-metal additions.
-         "armsweep"]
+        [
+            "gaudifunicular", "boxofboxes", "stack", "ratiostack", "wall", "pyramid", "pendulum", "boxpile",
+            "cardhouse", "fracture", "bridge", "tensegrity", "chainmail",
+            "treadmill", "jenga", "dominoes", "car", "marblerun",
+            "wreckingball", "trebuchet", "rubegoldberg",
+            "cargo", "robotdrop", "spinflight", "gyroflight", "precisionfall", "dragpayload", "actuatorload", "fourbar",
+            "restitution",
+            "slopefriction", "patchfriction", "stickslip", "seamslide", "loadedslide",
+            "android",
+            // steel-metal additions.
+            "armsweep",
+        ]
     }
 
     /// Focused physical qualification fixtures stay in `all` for headless
@@ -55,12 +61,13 @@ public enum Demos {
     /// `make(_:scale:res:params:)`.
     public static func tunables(_ name: String) -> [DemoParam] {
         switch name {
-        case "gaudifunicular": return [
-            DemoParam("loadScale", "Stone load", 0.25...2, 1),
-            DemoParam("slack", "Cord slack", 1.02...1.30, 1.12),
-            DemoParam("linearDamping", "Linear damping /s", 0...4, 1.8),
-            DemoParam("angularDamping", "Angular damping /s", 0...6, 2.6)
-        ]
+        case "gaudifunicular":
+            return [
+                DemoParam("loadScale", "Stone load", 0.25...2, 1),
+                DemoParam("slack", "Cord slack", 1.02...1.30, 1.12),
+                DemoParam("linearDamping", "Linear damping /s", 0...4, 1.8),
+                DemoParam("angularDamping", "Angular damping /s", 0...6, 2.6),
+            ]
         default: return []
         }
     }
@@ -70,20 +77,23 @@ public enum Demos {
     /// showcases report `supportsScale(_:) == false` and ignore `scale`.
     /// `params` carries the per-demo tunables (missing key or a value of
     /// -1 = scale-derived default).
-    public static func make(_ name: String, scale: Int = 1, res: Int? = nil,
-                            params: [String: Float] = [:]) -> PhysicsScene? {
+    public static func make(
+        _ name: String, scale: Int = 1, res: Int? = nil,
+        params: [String: Float] = [:]
+    ) -> PhysicsScene? {
         let s = max(1, scale)
         func p(_ key: String, _ def: Float) -> Float {
             let v = params[key] ?? -1
             return v < 0 ? def : v
         }
         switch name {
-        case "gaudifunicular": return gaudiFunicular(
-            segmentsPerCable: min(9, 5 + s / 4),
-            loadScale: p("loadScale", 1),
-            slack: p("slack", 1.12),
-            linearDamping: p("linearDamping", 1.8),
-            angularDamping: p("angularDamping", 2.6))
+        case "gaudifunicular":
+            return gaudiFunicular(
+                segmentsPerCable: min(9, 5 + s / 4),
+                loadScale: p("loadScale", 1),
+                slack: p("slack", 1.12),
+                linearDamping: p("linearDamping", 1.8),
+                angularDamping: p("angularDamping", 2.6))
         case "boxofboxes": return boxOfBoxes(scale: s)
         case "stack": return stack(height: 10 * s)
         case "ratiostack": return ratiostack(levels: min(8, 3 + s))
@@ -125,10 +135,13 @@ public enum Demos {
     }
 
     @discardableResult
-    public static func addGround(_ s: inout PhysicsScene,
-                                 friction: Float = 0.7) -> Int {
-        s.addBody(size: F3(200, 200, 2), density: 0, friction: friction,
-                  position: F3(0, 0, -1))
+    public static func addGround(
+        _ s: inout PhysicsScene,
+        friction: Float = 0.7
+    ) -> Int {
+        s.addBody(
+            size: F3(200, 200, 2), density: 0, friction: friction,
+            position: F3(0, 0, -1))
     }
 
     public static func ground(count: Int = 1) -> PhysicsScene {
@@ -138,9 +151,11 @@ public enum Demos {
         var placed = 0
         for j in 0..<side {
             for i in 0..<side where placed < count {
-                _ = s.addBody(size: F3(1, 1, 1), density: 1, friction: 0.5,
-                              position: F3(Float(i - side / 2) * 1.5,
-                                           Float(j - side / 2) * 1.5, 3))
+                _ = s.addBody(
+                    size: F3(1, 1, 1), density: 1, friction: 0.5,
+                    position: F3(
+                        Float(i - side / 2) * 1.5,
+                        Float(j - side / 2) * 1.5, 3))
                 placed += 1
             }
         }
@@ -151,8 +166,9 @@ public enum Demos {
         var s = PhysicsScene(name: "stack")
         addGround(&s)
         for i in 0..<height {
-            _ = s.addBody(size: F3(1, 1, 1), density: 1, friction: 0.7,
-                          position: F3(0, 0, 0.5 + Float(i)))
+            _ = s.addBody(
+                size: F3(1, 1, 1), density: 1, friction: 0.7,
+                position: F3(0, 0, 0.5 + Float(i)))
         }
         return s
     }
@@ -207,9 +223,11 @@ public enum Demos {
         for j in 0..<height {
             let offset: Float = (j % 2 == 0) ? 0 : bw / 2
             for i in 0..<width {
-                _ = s.addBody(size: F3(bw * 0.98, bd, bh * 0.98), density: 1, friction: 0.7,
-                              position: F3(Float(i) * bw + offset - Float(width) * bw / 2,
-                                           0, bh / 2 + Float(j) * bh))
+                _ = s.addBody(
+                    size: F3(bw * 0.98, bd, bh * 0.98), density: 1, friction: 0.7,
+                    position: F3(
+                        Float(i) * bw + offset - Float(width) * bw / 2,
+                        0, bh / 2 + Float(j) * bh))
             }
         }
         return s
@@ -225,14 +243,15 @@ public enum Demos {
         var s = PhysicsScene(name: "slopefriction")
         s.settings.iterations = 10
         addGround(&s, friction: 0.8)
-        let tilt: Float = .pi / 6                       // 30 degrees
+        let tilt: Float = .pi / 6  // 30 degrees
         let rot = Quat(angle: tilt, axis: F3(0, 1, 0))
         let slopeT: Float = 0.4
         let slopeLen: Float = 32
-        let centerZ = slopeLen / 2 * sin(tilt) + 0.4    // bottom edge near floor
-        _ = s.addBody(size: F3(slopeLen, Float(count) * 1.3 + 1.5, slopeT),
-                      density: 0, friction: 1.0,
-                      position: F3(0, 0, centerZ), rotation: rot)
+        let centerZ = slopeLen / 2 * sin(tilt) + 0.4  // bottom edge near floor
+        _ = s.addBody(
+            size: F3(slopeLen, Float(count) * 1.3 + 1.5, slopeT),
+            density: 0, friction: 1.0,
+            position: F3(0, 0, centerZ), rotation: rot)
         let n = max(2, count)
         let boxSide: Float = 0.8
         let lift = rot.act(F3(0, 0, slopeT / 2 + boxSide / 2 + 0.01))
@@ -240,12 +259,13 @@ public enum Demos {
             let pair = 0.30 + 0.48 * Float(k) / Float(n - 1)
             let mu = pair * pair
             let y = (Float(k) - Float(n - 1) / 2) * 1.3
-            _ = s.addBody(size: F3(repeating: boxSide), density: 1,
-                          friction: mu,
-                          position: F3(0, 0, centerZ)
-                                    + rot.act(F3(-slopeLen * 0.32, y, 0))
-                                    + lift,
-                          rotation: rot)
+            _ = s.addBody(
+                size: F3(repeating: boxSide), density: 1,
+                friction: mu,
+                position: F3(0, 0, centerZ)
+                    + rot.act(F3(-slopeLen * 0.32, y, 0))
+                    + lift,
+                rotation: rot)
         }
         s.settings.cameraDistance = 38
         s.settings.cameraTargetZ = 5.5
@@ -265,8 +285,9 @@ public enum Demos {
         var z: Float = 0
         for _ in 0..<max(2, levels) {
             z += side / 2
-            _ = s.addBody(size: F3(repeating: side * 0.98), density: 1,
-                          friction: 0.8, position: F3(0, 0, z))
+            _ = s.addBody(
+                size: F3(repeating: side * 0.98), density: 1,
+                friction: 0.8, position: F3(0, 0, z))
             z += side / 2
             side *= growth
         }
@@ -281,9 +302,11 @@ public enum Demos {
         let b: Float = 1.0
         for j in 0..<base {
             for i in 0..<(base - j) {
-                _ = s.addBody(size: F3(b * 0.95, b * 0.95, b * 0.95), density: 1, friction: 0.8,
-                              position: F3(Float(i) * b + Float(j) * b / 2 - Float(base) * b / 2,
-                                           0, b / 2 + Float(j) * b))
+                _ = s.addBody(
+                    size: F3(b * 0.95, b * 0.95, b * 0.95), density: 1, friction: 0.8,
+                    position: F3(
+                        Float(i) * b + Float(j) * b / 2 - Float(base) * b / 2,
+                        0, b / 2 + Float(j) * b))
             }
         }
         return s
@@ -303,25 +326,31 @@ public enum Demos {
         var prev = -1
         for i in 0..<links {
             let x = Float(i + 1) * linkLen
-            let idx = s.addBody(size: F3(linkLen, 0.1, 0.1), density: 1, friction: 0.5,
-                                position: F3(x - linkLen / 2, 0, anchorZ))
-            s.addJoint(SceneJoint(bodyA: prev, bodyB: idx,
-                                  rA: prev < 0 ? F3(0, 0, anchorZ) : F3(linkLen / 2, 0, 0),
-                                  rB: F3(-linkLen / 2, 0, 0),
-                                  stiffnessAng: .infinity,
-                                  hingeAxis: F3(0, 1, 0)))
+            let idx = s.addBody(
+                size: F3(linkLen, 0.1, 0.1), density: 1, friction: 0.5,
+                position: F3(x - linkLen / 2, 0, anchorZ))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: prev, bodyB: idx,
+                    rA: prev < 0 ? F3(0, 0, anchorZ) : F3(linkLen / 2, 0, 0),
+                    rB: F3(-linkLen / 2, 0, 0),
+                    stiffnessAng: .infinity,
+                    hingeAxis: F3(0, 1, 0)))
             prev = idx
         }
         // heavy bob
         let bobSize: Float = 1.0
         let density = massRatio * (linkLen * 0.1 * 0.1) / (bobSize * bobSize * bobSize)
         let x = Float(links) * linkLen + bobSize / 2
-        let bob = s.addBody(size: F3(repeating: bobSize), density: density, friction: 0.5,
-                            position: F3(x, 0, anchorZ))
-        s.addJoint(SceneJoint(bodyA: prev, bodyB: bob,
-                              rA: F3(linkLen / 2, 0, 0), rB: F3(-bobSize / 2, 0, 0),
-                              stiffnessAng: .infinity,
-                              hingeAxis: F3(0, 1, 0)))
+        let bob = s.addBody(
+            size: F3(repeating: bobSize), density: density, friction: 0.5,
+            position: F3(x, 0, anchorZ))
+        s.addJoint(
+            SceneJoint(
+                bodyA: prev, bodyB: bob,
+                rA: F3(linkLen / 2, 0, 0), rB: F3(-bobSize / 2, 0, 0),
+                stiffnessAng: .infinity,
+                hingeAxis: F3(0, 1, 0)))
         s.settings.cameraDistance = Float(links) * linkLen * 2.4 + 4
         s.settings.cameraTargetZ = anchorZ * 0.55
         return s
@@ -335,12 +364,15 @@ public enum Demos {
         var prev = -1
         for i in 0..<links {
             let z = 20 - Float(i) * linkLen
-            let idx = s.addBody(size: F3(0.15, 0.15, linkLen), density: 1, friction: 0.5,
-                                position: F3(0, 0, z - linkLen / 2))
-            s.addJoint(SceneJoint(bodyA: prev, bodyB: idx,
-                                  rA: prev < 0 ? F3(0, 0, 20) : F3(0, 0, -linkLen / 2),
-                                  rB: F3(0, 0, linkLen / 2),
-                                  passiveDamping: 1e-4))
+            let idx = s.addBody(
+                size: F3(0.15, 0.15, linkLen), density: 1, friction: 0.5,
+                position: F3(0, 0, z - linkLen / 2))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: prev, bodyB: idx,
+                    rA: prev < 0 ? F3(0, 0, 20) : F3(0, 0, -linkLen / 2),
+                    rB: F3(0, 0, linkLen / 2),
+                    passiveDamping: 1e-4))
             prev = idx
         }
         return s
@@ -360,8 +392,9 @@ public enum Demos {
                 let y = (rng.nextFloat() - 0.5) * 12
                 let z = 1.0 + Float(layer) * 1.2 + rng.nextFloat() * 0.3
                 let sz = 0.4 + rng.nextFloat() * 0.6
-                _ = s.addBody(size: F3(repeating: sz), density: 1, friction: 0.6,
-                              position: F3(x, y, z))
+                _ = s.addBody(
+                    size: F3(repeating: sz), density: 1, friction: 0.6,
+                    position: F3(x, y, z))
                 placed += 1
             }
             layer += 1
@@ -374,14 +407,18 @@ public enum Demos {
     public static func springRatio(blocks: Int = 3) -> PhysicsScene {
         var s = PhysicsScene(name: "spring")
         let zTop = Float(4 + 2 * blocks)
-        var prev = s.addBody(size: F3(1, 1, 0.5), density: 0, friction: 0.5,
-                             position: F3(0, 0, zTop))
+        var prev = s.addBody(
+            size: F3(1, 1, 0.5), density: 0, friction: 0.5,
+            position: F3(0, 0, zTop))
         for i in 1..<blocks {
-            let b = s.addBody(size: F3(1, 1, 0.5), density: 1, friction: 0.5,
-                              position: F3(0, 0, zTop - Float(i) * 2))
+            let b = s.addBody(
+                size: F3(1, 1, 0.5), density: 1, friction: 0.5,
+                position: F3(0, 0, zTop - Float(i) * 2))
             let stiff: Float = i % 2 == 1 ? 1e6 : 1e2
-            s.addSpring(SceneSpring(bodyA: prev, bodyB: b, rA: .zero, rB: .zero,
-                                    stiffness: stiff))
+            s.addSpring(
+                SceneSpring(
+                    bodyA: prev, bodyB: b, rA: .zero, rB: .zero,
+                    stiffness: stiff))
             prev = b
         }
         return s
@@ -394,34 +431,37 @@ public enum Demos {
         var s = PhysicsScene(name: "cardhouse")
         addGround(&s, friction: 0.9)
         let cardW: Float = 1.2, cardT: Float = 0.05, depth: Float = 1.0
-        let theta: Float = 1.22                     // ~70° from the ground
-        let footSpan = cardW * cos(theta)           // horizontal span per card
-        let H = cardW * sin(theta)                  // apex height
-        let pitch = 2 * footSpan + 0.15             // distance between apexes
+        let theta: Float = 1.22  // ~70° from the ground
+        let footSpan = cardW * cos(theta)  // horizontal span per card
+        let H = cardW * sin(theta)  // apex height
+        let pitch = 2 * footSpan + 0.15  // distance between apexes
         let yAxis = F3(0, 1, 0)
 
         for level in 0..<levels {
             let n = levels - level
             let z0 = Float(level) * (H + cardT)
-            let x0 = -Float(n - 1) * pitch / 2      // first apex x
+            let x0 = -Float(n - 1) * pitch / 2  // first apex x
             for i in 0..<n {
                 let cx = x0 + Float(i) * pitch
                 // left card: foot at cx-footSpan, apex at cx (local +x runs up-slope)
-                _ = s.addBody(size: F3(cardW, depth, cardT), density: 0.2, friction: 0.9,
-                              position: F3(cx - footSpan / 2, 0, z0 + H / 2),
-                              rotation: Quat(angle: -theta, axis: yAxis))
+                _ = s.addBody(
+                    size: F3(cardW, depth, cardT), density: 0.2, friction: 0.9,
+                    position: F3(cx - footSpan / 2, 0, z0 + H / 2),
+                    rotation: Quat(angle: -theta, axis: yAxis))
                 // right card: foot at cx+footSpan, apex at cx
-                _ = s.addBody(size: F3(cardW, depth, cardT), density: 0.2, friction: 0.9,
-                              position: F3(cx + footSpan / 2, 0, z0 + H / 2),
-                              rotation: Quat(angle: theta, axis: yAxis))
+                _ = s.addBody(
+                    size: F3(cardW, depth, cardT), density: 0.2, friction: 0.9,
+                    position: F3(cx + footSpan / 2, 0, z0 + H / 2),
+                    rotation: Quat(angle: theta, axis: yAxis))
             }
             // flat separators spanning adjacent apexes
             if level < levels - 1 {
                 for i in 0..<(n - 1) {
                     let cx = x0 + (Float(i) + 0.5) * pitch
-                    _ = s.addBody(size: F3(pitch * 1.05, depth, cardT), density: 0.2,
-                                  friction: 0.9,
-                                  position: F3(cx, 0, z0 + H + cardT / 2))
+                    _ = s.addBody(
+                        size: F3(pitch * 1.05, depth, cardT), density: 0.2,
+                        friction: 0.9,
+                        position: F3(cx, 0, z0 + H + cardT / 2))
                 }
             }
         }
@@ -437,9 +477,11 @@ public enum Demos {
         for j in 0..<height {
             var row: [Int] = []
             for i in 0..<width {
-                let idx = s.addBody(size: F3(bw, bd, bh), density: 1, friction: 0.6,
-                                    position: F3(Float(i) * bw - Float(width) * bw / 2,
-                                                 0, bh / 2 + Float(j) * bh))
+                let idx = s.addBody(
+                    size: F3(bw, bd, bh), density: 1, friction: 0.6,
+                    position: F3(
+                        Float(i) * bw - Float(width) * bw / 2,
+                        0, bh / 2 + Float(j) * bh))
                 row.append(idx)
             }
             grid.append(row)
@@ -450,24 +492,29 @@ public enum Demos {
         for j in 0..<height {
             for i in 0..<width {
                 if i + 1 < width {
-                    s.addJoint(SceneJoint(bodyA: grid[j][i], bodyB: grid[j][i + 1],
-                                          rA: F3(bw / 2, 0, 0), rB: F3(-bw / 2, 0, 0),
-                                          stiffnessLin: .infinity, stiffnessAng: .infinity,
-                                          fracture: fractureForce))
+                    s.addJoint(
+                        SceneJoint(
+                            bodyA: grid[j][i], bodyB: grid[j][i + 1],
+                            rA: F3(bw / 2, 0, 0), rB: F3(-bw / 2, 0, 0),
+                            stiffnessLin: .infinity, stiffnessAng: .infinity,
+                            fracture: fractureForce))
                 }
                 if j + 1 < height {
-                    s.addJoint(SceneJoint(bodyA: grid[j][i], bodyB: grid[j + 1][i],
-                                          rA: F3(0, 0, bh / 2), rB: F3(0, 0, -bh / 2),
-                                          stiffnessLin: .infinity, stiffnessAng: .infinity,
-                                          fracture: fractureForce))
+                    s.addJoint(
+                        SceneJoint(
+                            bodyA: grid[j][i], bodyB: grid[j + 1][i],
+                            rA: F3(0, 0, bh / 2), rB: F3(0, 0, -bh / 2),
+                            stiffnessLin: .infinity, stiffnessAng: .infinity,
+                            fracture: fractureForce))
                 }
             }
         }
         // heavy ball with momentum, sized with the wall
         let ballSize = 2 * Float(width) / 10
-        _ = s.addBody(size: F3(repeating: ballSize), density: 4, friction: 0.5,
-                      position: F3(0, -15, Float(height) * bh * 0.4),
-                      velocity: F3(0, 30, 0))
+        _ = s.addBody(
+            size: F3(repeating: ballSize), density: 4, friction: 0.5,
+            position: F3(0, -15, Float(height) * bh * 0.4),
+            velocity: F3(0, 30, 0))
         return s
     }
 }

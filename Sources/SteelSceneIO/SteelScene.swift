@@ -59,7 +59,10 @@ public struct SteelScene: Sendable {
         var hullOfRef: [SceneHullRef: Int] = [:]
         var shapeHull: [Int?] = []
         for (i, shape) in document.shapes.enumerated() {
-            guard let ref = shape.hull else { shapeHull.append(nil); continue }
+            guard let ref = shape.hull else {
+                shapeHull.append(nil)
+                continue
+            }
             if let known = hullOfRef[ref] {
                 shapeHull.append(known)
                 continue
@@ -68,19 +71,22 @@ public struct SteelScene: Sendable {
             hullOfRef[ref] = hulls.count - 1
             shapeHull.append(hulls.count - 1)
         }
-        let targets = SceneTargets(frames: document.targetFrames, driven: document.driven,
-                                   held: document.targetsHeld ?? false, integralCount: document.integralCount,
-                                   values: try binary.floats(document.targets, field: "targets"))
+        let targets = SceneTargets(
+            frames: document.targetFrames, driven: document.driven,
+            held: document.targetsHeld ?? false, integralCount: document.integralCount,
+            values: try binary.floats(document.targets, field: "targets"))
         try SceneValidator.validate(render: render, bodyCount: document.bodies.count, binary: binary)
-        return SteelScene(folder: folder, document: document, binary: binary, hulls: hulls, shapeHull: shapeHull,
-                          targets: targets, rendering: SceneRendering(document: render, folder: folder, binary: binary))
+        return SteelScene(
+            folder: folder, document: document, binary: binary, hulls: hulls, shapeHull: shapeHull,
+            targets: targets, rendering: SceneRendering(document: render, folder: folder, binary: binary))
     }
 
     private static func read(_ url: URL, name: String) throws -> Data {
         do {
             return try Data(contentsOf: url)
         } catch {
-            throw SteelSceneError(.unreadableFile, file: name, field: "", "cannot read \(url.path) (\(error.localizedDescription))")
+            throw SteelSceneError(
+                .unreadableFile, file: name, field: "", "cannot read \(url.path) (\(error.localizedDescription))")
         }
     }
 }

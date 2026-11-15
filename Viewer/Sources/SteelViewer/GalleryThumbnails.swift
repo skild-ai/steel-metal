@@ -36,10 +36,12 @@ final class GalleryThumbnails: ObservableObject {
         self.index = index
         self.viewer = viewer
         let manager = FileManager.default
-        let digest = SHA256.hash(data: Data(index.directory.path.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(index.directory.path.utf8)).prefix(6).map { String(format: "%02x", $0) }
+            .joined()
         do {
             cache = try manager.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                .appendingPathComponent("steel-viewer/thumbnails/\(index.directory.lastPathComponent)-\(digest)", isDirectory: true)
+                .appendingPathComponent(
+                    "steel-viewer/thumbnails/\(index.directory.lastPathComponent)-\(digest)", isDirectory: true)
             try manager.createDirectory(at: cache, withIntermediateDirectories: true)
         } catch {
             throw ViewerError.rendering("cannot create the thumbnail cache: \(error.localizedDescription)")
@@ -78,7 +80,9 @@ final class GalleryThumbnails: ObservableObject {
 
     /// Whether the cached image is newer than the scene's files.
     private func isCurrent(_ entry: SceneIndex.Entry) -> Bool {
-        func modified(_ url: URL) -> Date? { try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        func modified(_ url: URL) -> Date? {
+            try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
         guard let rendered = modified(file(of: entry)) else { return false }
         let folder = index.folder(of: entry)
         return ["scene.json", "scene.bin"].allSatisfy { name in
@@ -94,8 +98,10 @@ final class GalleryThumbnails: ObservableObject {
         let partial = cache.appendingPathComponent("\(entry.name).partial.png")
         let process = Process()
         process.executableURL = viewer
-        process.arguments = ["scene", index.folder(of: entry).path, "--mode", "colored", "--headless", "--frames", "0",
-                             "--size", "\(Self.width)x\(Self.height)", "--output", partial.path]
+        process.arguments = [
+            "scene", index.folder(of: entry).path, "--mode", "colored", "--headless", "--frames", "0",
+            "--size", "\(Self.width)x\(Self.height)", "--output", partial.path,
+        ]
         process.standardOutput = FileHandle.nullDevice
         let errors = Pipe()
         process.standardError = errors
@@ -136,7 +142,8 @@ final class GalleryThumbnails: ObservableObject {
             let message = output.components(separatedBy: "\n\n")[0]
                 .replacingOccurrences(of: "steel-viewer: ", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let reason = process.terminationReason == .uncaughtSignal
+            let reason =
+                process.terminationReason == .uncaughtSignal
                 ? "the render process stopped on signal \(process.terminationStatus)"
                 : "the render process exited with status \(process.terminationStatus)"
             return message.isEmpty ? reason : "\(reason): \(message)"

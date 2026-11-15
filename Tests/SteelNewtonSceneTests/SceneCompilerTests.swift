@@ -16,7 +16,9 @@ final class SceneCompilerTests: XCTestCase {
     /// A golden scene with `edit` applied to its scene.json.
     func scene(_ name: String, _ edit: (inout JSON) -> Void = { _ in }) throws -> SteelScene {
         let folder = goldenRoot.appendingPathComponent(name)
-        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("scene.json"))) as! JSON
+        var json =
+            try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("scene.json")))
+            as! JSON
         edit(&json)
         let data = try JSONSerialization.data(withJSONObject: json)
         let bin = try Data(contentsOf: folder.appendingPathComponent("scene.bin"))
@@ -25,12 +27,16 @@ final class SceneCompilerTests: XCTestCase {
 
     /// Compiles for the built-in narrow phase: these tests pin its mapping and rejections
     /// (the producer path is covered by SceneProducerContactTests).
-    func compile(_ name: String, lenient: Bool = false, _ edit: (inout JSON) -> Void = { _ in }) throws -> CompiledScene {
-        try SceneCompiler.compile(try scene(name, edit), options: SceneCompileOptions(lenient: lenient, contacts: .builtIn))
+    func compile(_ name: String, lenient: Bool = false, _ edit: (inout JSON) -> Void = { _ in }) throws -> CompiledScene
+    {
+        try SceneCompiler.compile(
+            try scene(name, edit), options: SceneCompileOptions(lenient: lenient, contacts: .builtIn))
     }
 
-    func assertRejects(_ name: String, _ feature: SceneFeature, file: StaticString = #filePath, line: UInt = #line,
-                       _ edit: (inout JSON) -> Void) throws {
+    func assertRejects(
+        _ name: String, _ feature: SceneFeature, file: StaticString = #filePath, line: UInt = #line,
+        _ edit: (inout JSON) -> Void
+    ) throws {
         XCTAssertThrowsError(try compile(name, edit), file: file, line: line) { error in
             guard let error = error as? SceneCompileError else {
                 return XCTFail("unexpected error \(error)", file: file, line: line)
@@ -61,8 +67,10 @@ final class SceneCompilerTests: XCTestCase {
 
     // MARK: Goldens
 
-    let goldens = ["box_drop", "incline_stick", "incline_slip", "chain", "chain_limits_drive", "floating_base",
-                   "multi_world", "reset_worlds"]
+    let goldens = [
+        "box_drop", "incline_stick", "incline_slip", "chain", "chain_limits_drive", "floating_base",
+        "multi_world", "reset_worlds",
+    ]
 
     /// Every golden compiles, and Steel forward kinematics of the compiled initial state reproduces the
     /// scene's body poses and COM twists (scene `bodies.q`/`twist`, Newton's own FK).
@@ -77,10 +85,20 @@ final class SceneCompilerTests: XCTestCase {
             let ref = golden.trajectory()
             for b in 0..<s.bodies.count {
                 let q = s.bodies.q[b]
-                XCTAssertLessThan(simd_length(bodies[b].position - F3(Float(q.position.x), Float(q.position.y), Float(q.position.z))), 2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(rotationAngle(bodies[b].rotation, Quat(ix: Float(q.rotation.x), iy: Float(q.rotation.y), iz: Float(q.rotation.z), r: Float(q.rotation.w))), 2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(simd_length(bodies[b].linearVelocity - ref.bodies[0][b].linearVelocity), 2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(simd_length(bodies[b].angularVelocity - ref.bodies[0][b].angularVelocity), 2e-6, "\(name) body \(b)")
+                XCTAssertLessThan(
+                    simd_length(bodies[b].position - F3(Float(q.position.x), Float(q.position.y), Float(q.position.z))),
+                    2e-6, "\(name) body \(b)")
+                XCTAssertLessThan(
+                    rotationAngle(
+                        bodies[b].rotation,
+                        Quat(
+                            ix: Float(q.rotation.x), iy: Float(q.rotation.y), iz: Float(q.rotation.z),
+                            r: Float(q.rotation.w))), 2e-6, "\(name) body \(b)")
+                XCTAssertLessThan(
+                    simd_length(bodies[b].linearVelocity - ref.bodies[0][b].linearVelocity), 2e-6, "\(name) body \(b)")
+                XCTAssertLessThan(
+                    simd_length(bodies[b].angularVelocity - ref.bodies[0][b].angularVelocity), 2e-6, "\(name) body \(b)"
+                )
             }
             XCTAssertEqual(c.newtonJointQ(c.initialState), ref.jointQ[0], "\(name) joint_q row 0")
             XCTAssertEqual(c.newtonJointQd(c.initialState), ref.jointQd[0], "\(name) joint_qd row 0")
@@ -93,18 +111,18 @@ final class SceneCompilerTests: XCTestCase {
         let o = c.options
         XCTAssertEqual(o.iterations, 12)
         XCTAssertEqual(o.velocityIterations, 0)
-        XCTAssertEqual(o.beta, 0.2)                          // Steel 0.1
-        XCTAssertEqual(o.contactRegularization, 0)           // Steel 0.01
-        XCTAssertEqual(o.contactSpeculativeScale, 1)         // Steel 1.5
-        XCTAssertEqual(o.velocityLimitActivationFraction, 0) // Steel 0.9
+        XCTAssertEqual(o.beta, 0.2)  // Steel 0.1
+        XCTAssertEqual(o.contactRegularization, 0)  // Steel 0.01
+        XCTAssertEqual(o.contactSpeculativeScale, 1)  // Steel 1.5
+        XCTAssertEqual(o.velocityLimitActivationFraction, 0)  // Steel 0.9
         XCTAssertEqual(o.cfm, 1e-6)
         XCTAssertEqual(o.omega, 1)
         XCTAssertEqual(o.restitutionVelocityThreshold, 0.5)
         XCTAssertEqual(o.massMatrixInterval, 1)
         XCTAssertFalse(o.sleepEnabled)
-        XCTAssertEqual(o.sleepLinearSpeed, 0.05)             // Steel 0.004
-        XCTAssertEqual(o.sleepAngularSpeed, 0.15)            // Steel 0.04
-        XCTAssertEqual(o.sleepSteps, 120)                    // 0.5 s at 240 Hz
+        XCTAssertEqual(o.sleepLinearSpeed, 0.05)  // Steel 0.004
+        XCTAssertEqual(o.sleepAngularSpeed, 0.15)  // Steel 0.04
+        XCTAssertEqual(o.sleepSteps, 120)  // 0.5 s at 240 Hz
         XCTAssertEqual(o.angularDamping, 0.05)
         XCTAssertEqual(o.maxDepenetrationVelocity, SceneCompiler.unboundedDepenetrationVelocity)  // Steel 1
         XCTAssertEqual(o.contactMargin, 0.02, accuracy: 1e-9)  // two shape gaps of 0.01
@@ -116,8 +134,12 @@ final class SceneCompilerTests: XCTestCase {
     func testMappedSolverOptions() throws {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in
-                s["baumgarte"] = 0.3; s["contact_regularization"] = 0.02; s["velocity_iterations"] = 2
-                s["enable_sleeping"] = true; s["sleep_quiet_time"] = 0.25; s["update_mass_matrix_interval"] = 4
+                s["baumgarte"] = 0.3
+                s["contact_regularization"] = 0.02
+                s["velocity_iterations"] = 2
+                s["enable_sleeping"] = true
+                s["sleep_quiet_time"] = 0.25
+                s["update_mass_matrix_interval"] = 4
             }
         }
         XCTAssertEqual(c.options.beta, 0.3)
@@ -168,7 +190,9 @@ final class SceneCompilerTests: XCTestCase {
     func testFloatingBaseLayoutAndFilters() throws {
         let c = try compile("floating_base")
         let m = c.model
-        XCTAssertEqual(m.jointType, [SteelJointType.free.rawValue, SteelJointType.revolute.rawValue, SteelJointType.revolute.rawValue])
+        XCTAssertEqual(
+            m.jointType,
+            [SteelJointType.free.rawValue, SteelJointType.revolute.rawValue, SteelJointType.revolute.rawValue])
         let unlimited = [Float](repeating: -.infinity, count: 6)
         XCTAssertEqual(m.limitLower, unlimited + [Float(-1.2), Float(-1.2)])
         XCTAssertEqual(m.bodyShape[0], .box(F3(0.15, 0.08, 0.05)))
@@ -212,27 +236,37 @@ final class SceneCompilerTests: XCTestCase {
             let keepBodies = bodyWorld.indices.filter { bodyWorld[$0] == 0 }
             Self.edit(&json, "bodies") { b in
                 b["count"] = keepBodies.count
-                for (k, v) in b where k != "count" { if let a = v as? [Any], a.count == bodyWorld.count { b[k] = keepBodies.map { a[$0] } } }
+                for (k, v) in b where k != "count" {
+                    if let a = v as? [Any], a.count == bodyWorld.count { b[k] = keepBodies.map { a[$0] } }
+                }
             }
             Self.edit(&json, "joints") { j in
                 let qs = j["q_start"] as! [Int], ds = j["qd_start"] as! [Int]
-                let keep = keepBodies   // joint i has child i here
+                let keep = keepBodies  // joint i has child i here
                 for (k, v) in j {
                     guard let a = v as? [Any] else { continue }
-                    if a.count == bodyWorld.count { j[k] = keep.map { a[$0] } }
-                    else if a.count == qs.last! { j[k] = Array(a[0..<qs[keep.count]]) }
-                    else if a.count == ds.last! { j[k] = Array(a[0..<ds[keep.count]]) }
+                    if a.count == bodyWorld.count {
+                        j[k] = keep.map { a[$0] }
+                    } else if a.count == qs.last! {
+                        j[k] = Array(a[0..<qs[keep.count]])
+                    } else if a.count == ds.last! {
+                        j[k] = Array(a[0..<ds[keep.count]])
+                    }
                 }
                 j["count"] = keep.count
-                j["q_start"] = Array(qs[0...keep.count]); j["qd_start"] = Array(ds[0...keep.count])
+                j["q_start"] = Array(qs[0...keep.count])
+                j["qd_start"] = Array(ds[0...keep.count])
                 j["articulation_start"] = [0, 1, 3]
             }
             var shapes = json["shapes"] as! [JSON]
             shapes = shapes.filter { ($0["world"] as! Int) <= 0 }
             json["shapes"] = shapes
             json["filters"] = [[Int]]()
-            json["worlds"] = ["count": 1, "body": Array(repeating: 0, count: 3), "joint": Array(repeating: 0, count: 3),
-                              "articulation": [0, 0], "shape": [0, 0, 0, -1]] as JSON
+            json["worlds"] =
+                [
+                    "count": 1, "body": Array(repeating: 0, count: 3), "joint": Array(repeating: 0, count: 3),
+                    "articulation": [0, 0], "shape": [0, 0, 0, -1],
+                ] as JSON
         }
         XCTAssertEqual(single.worldCount, 1)
         let dt = Float(batch.dt)
@@ -242,11 +276,15 @@ final class SceneCompilerTests: XCTestCase {
         ms.upload(single.initialState, resetSolverHistory: true)
         var sb = batch.initialState, ss = single.initialState
         for _ in 0..<240 {
-            try mb.run(steps: 1, dt: dt); try ms.run(steps: 1, dt: dt)
+            try mb.run(steps: 1, dt: dt)
+            try ms.run(steps: 1, dt: dt)
         }
-        mb.download(into: &sb); ms.download(into: &ss)
+        mb.download(into: &sb)
+        ms.download(into: &ss)
         let n = single.model.coordCount
-        XCTAssertEqual(Array(sb.q[0..<n]).map(\.bitPattern), ss.q.map(\.bitPattern), "world 0 of the batch differs from the single world")
+        XCTAssertEqual(
+            Array(sb.q[0..<n]).map(\.bitPattern), ss.q.map(\.bitPattern),
+            "world 0 of the batch differs from the single world")
     }
 
     /// Inertia with off-diagonal terms: the body frame is rotated onto the principal axes, every frame
@@ -261,7 +299,10 @@ final class SceneCompilerTests: XCTestCase {
                 b["inertia"] = [rowMajor]
                 b["com"] = [[0.01, -0.02, 0.005]]
             }
-            Self.editShape(&json, 1) { s in s["type"] = 3; s["prim"] = ["kind": 1, "r": 0.1, "h": 0.0] }
+            Self.editShape(&json, 1) { s in
+                s["type"] = 3
+                s["prim"] = ["kind": 1, "r": 0.1, "h": 0.0]
+            }
         }
         let m = c.model
         let moments = [m.bodyInertia[0].x, m.bodyInertia[0].y, m.bodyInertia[0].z].sorted()
@@ -277,7 +318,9 @@ final class SceneCompilerTests: XCTestCase {
         let s = try scene("box_drop")
         let q = s.bodies.q[0].rotation
         let rb = simd_float3x3(Quat(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w)))
-        let authored = rb * simd_float3x3((0..<3).map { j in SIMD3<Float>((0..<3).map { i in Float(tensor[j][i]) }) }) * rb.transpose
+        let authored =
+            rb * simd_float3x3((0..<3).map { j in SIMD3<Float>((0..<3).map { i in Float(tensor[j][i]) }) })
+            * rb.transpose
         for i in 0..<3 { XCTAssertLessThan(simd_length(world[i] - authored[i]), 1e-6) }
         // The Newton body frame and COM velocity are recovered.
         let newton = c.newtonBodyStates(states)[0]
@@ -316,16 +359,24 @@ final class SceneCompilerTests: XCTestCase {
                 let dofs = ds.last!
                 for (key, value) in j {
                     guard var a = value as? [Any], !a.isEmpty else { continue }
-                    if key == "q" || key == "target_q" { a.insert(a[qs[1]], at: qs[1]); j[key] = a }
-                    else if a.count == dofs && key != "type" && key != "parent" && key != "child" && key != "X_p"
-                                && key != "X_c" && key != "articulation" && key != "label" && key != "dof_dim" {
-                        a.insert(a[ds[1]], at: ds[1]); j[key] = a
+                    if key == "q" || key == "target_q" {
+                        a.insert(a[qs[1]], at: qs[1])
+                        j[key] = a
+                    } else if a.count == dofs && key != "type" && key != "parent" && key != "child" && key != "X_p"
+                        && key != "X_c" && key != "articulation" && key != "label" && key != "dof_dim"
+                    {
+                        a.insert(a[ds[1]], at: ds[1])
+                        j[key] = a
                     }
                 }
                 j["q_start"] = qs.enumerated().map { $0.offset >= 2 ? $0.element + 1 : $0.element }
                 j["qd_start"] = ds.enumerated().map { $0.offset >= 2 ? $0.element + 1 : $0.element }
-                var t = j["type"] as! [Any]; t[1] = 6; j["type"] = t
-                var dd = j["dof_dim"] as! [Any]; dd[1] = [1, 1]; j["dof_dim"] = dd
+                var t = j["type"] as! [Any]
+                t[1] = 6
+                j["type"] = t
+                var dd = j["dof_dim"] as! [Any]
+                dd[1] = [1, 1]
+                j["dof_dim"] = dd
             }
         }
     }
@@ -353,15 +404,26 @@ final class SceneCompilerTests: XCTestCase {
     // MARK: Rejections
 
     func testRejectsUnsupportedFeatures() throws {
-        try assertRejects("box_drop", .kinematicBody) { json in Self.edit(&json, "bodies") { $0["kinematic"] = [true] } }
-        try assertRejects("box_drop", .speedCap) { json in Self.edit(&json, "bodies") { $0["max_linear_velocity"] = [3.0] } }
-        try assertRejects("box_drop", .linearDamping) { json in Self.edit(&json, "bodies") { $0["linear_damping"] = [0.1] } }
-        try assertRejects("multi_world", .angularDamping) { json in Self.setArray(&json, "bodies", "angular_damping", 3, 0.2) }
+        try assertRejects("box_drop", .kinematicBody) { json in Self.edit(&json, "bodies") { $0["kinematic"] = [true] }
+        }
+        try assertRejects("box_drop", .speedCap) { json in
+            Self.edit(&json, "bodies") { $0["max_linear_velocity"] = [3.0] }
+        }
+        try assertRejects("box_drop", .linearDamping) { json in
+            Self.edit(&json, "bodies") { $0["linear_damping"] = [0.1] }
+        }
+        try assertRejects("multi_world", .angularDamping) { json in
+            Self.setArray(&json, "bodies", "angular_damping", 3, 0.2)
+        }
         try assertRejects("box_drop", .shapeType) { json in Self.editShape(&json, 1) { $0["type"] = 6 } }
         try assertRejects("box_drop", .contactGap) { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
-        try assertRejects("box_drop", .plane) { json in Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] } }
+        try assertRejects("box_drop", .plane) { json in
+            Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] }
+        }
         try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 5 } }
-        try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 } }
+        try assertRejects("box_drop", .contactMaterial) { json in
+            Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 }
+        }
         try assertRejects("box_drop", .collisionFilter) { json in json["filters"] = [[0, 1]] }
         try assertRejects("box_drop", .shapeOffset) { json in
             Self.editShape(&json, 1) { $0["xf"] = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
@@ -374,15 +436,25 @@ final class SceneCompilerTests: XCTestCase {
             shapes.append(extra)
             json["shapes"] = shapes
         }
-        try assertRejects("chain_limits_drive", .driveEffortLimit) { json in Self.setArray(&json, "joints", "effort", 0, 5.0) }
+        try assertRejects("chain_limits_drive", .driveEffortLimit) { json in
+            Self.setArray(&json, "joints", "effort", 0, 5.0)
+        }
         try assertRejects("chain", .passiveSpring) { json in
-            Self.edit(&json, "joints") { $0["spring_stiffness"] = [1.0, 0.0, 0.0, 0.0]; $0["spring_ref"] = [0.2, 0.0, 0.0, 0.0] }
+            Self.edit(&json, "joints") {
+                $0["spring_stiffness"] = [1.0, 0.0, 0.0, 0.0]
+                $0["spring_ref"] = [0.2, 0.0, 0.0, 0.0]
+            }
         }
         try assertRejects("floating_base", .multiDofDrive) { json in Self.setArray(&json, "joints", "ke", 3, 10.0) }
         try assertRejects("floating_base", .multiDofLimit) { json in Self.setArray(&json, "joints", "upper", 3, 1.0) }
-        try assertRejects("floating_base", .passiveDamping) { json in Self.setArray(&json, "joints", "passive_damping", 0, 1.0) }
+        try assertRejects("floating_base", .passiveDamping) { json in
+            Self.setArray(&json, "joints", "passive_damping", 0, 1.0)
+        }
         try assertRejects("chain", .mimic) { json in
-            Self.edit(&json, "joints") { $0["mimic_joint"] = [-1, 0, -1, -1]; $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]] }
+            Self.edit(&json, "joints") {
+                $0["mimic_joint"] = [-1, 0, -1, -1]
+                $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
+            }
         }
         try assertRejects("chain", .articulationTopology) { json in
             // Body 3 becomes the child of two tree joints.
@@ -393,7 +465,11 @@ final class SceneCompilerTests: XCTestCase {
             Self.setArray(&json, "joints", "articulation", 3, -1)
         }
         try assertRejects("multi_world", .worlds) { json in
-            Self.edit(&json, "worlds") { w in var b = w["body"] as! [Int]; b[3] = -1; w["body"] = b }
+            Self.edit(&json, "worlds") { w in
+                var b = w["body"] as! [Int]
+                b[3] = -1
+                w["body"] = b
+            }
         }
         try assertRejects("multi_world", .worlds) { json in
             // World 2's chain splits into two world-rooted trees: worlds no longer replicate one template.
@@ -404,7 +480,8 @@ final class SceneCompilerTests: XCTestCase {
 
     func testRejectsSolverOptions() throws {
         func rejects(_ key: String, _ value: Any, _ feature: SceneFeature = .solverOption, line: UInt = #line) throws {
-            try assertRejects("box_drop", feature, line: line) { json in Self.edit(&json, "solver") { $0[key] = value } }
+            try assertRejects("box_drop", feature, line: line) { json in Self.edit(&json, "solver") { $0[key] = value }
+            }
         }
         try rejects("friction_mode", "bisection")
         try rejects("contact_warmstart", true)
@@ -415,7 +492,11 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         _ = try compile("box_drop") { json in
-            Self.edit(&json, "solver") { $0["friction_mode"] = "fixed_normal"; $0["deterministic"] = 1; $0["row_watermark"] = true }
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "fixed_normal"
+                $0["deterministic"] = 1
+                $0["row_watermark"] = true
+            }
         }
     }
 
@@ -445,11 +526,16 @@ final class SceneCompilerTests: XCTestCase {
             Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
         }
         XCTAssertEqual(chain.model.jointFriction, [0.5, 0.25, 0, 1])
-        let ignored = try compile("chain") { json in Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] } }
+        let ignored = try compile("chain") { json in
+            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
+        }
         XCTAssertEqual(ignored.model.jointFriction, [0, 0, 0, 0], "friction needs enable_joint_friction")
         try assertRejects("chain", .jointFriction) { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
-            Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0]; $0["friction_load_coefficient"] = [0.1, 0.0, 0.0, 0.0] }
+            Self.edit(&json, "joints") {
+                $0["friction"] = [0.5, 0.25, 0.0, 1.0]
+                $0["friction_load_coefficient"] = [0.1, 0.0, 0.0, 0.0]
+            }
         }
         try assertRejects("chain", .jointFriction) { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
@@ -457,8 +543,16 @@ final class SceneCompilerTests: XCTestCase {
         }
         // steel:condim gates the free-rigid coefficients: 4 torsional, 6 also rolling.
         let angular = try compile("box_drop") { json in
-            Self.editShape(&json, 1) { $0["condim"] = 6; $0["mu_torsional"] = 0.01; $0["mu_rolling"] = 0.002 }
-            Self.editShape(&json, 0) { $0["condim"] = 4; $0["mu_torsional"] = 0.02; $0["mu_rolling"] = 0.5 }
+            Self.editShape(&json, 1) {
+                $0["condim"] = 6
+                $0["mu_torsional"] = 0.01
+                $0["mu_rolling"] = 0.002
+            }
+            Self.editShape(&json, 0) {
+                $0["condim"] = 4
+                $0["mu_torsional"] = 0.02
+                $0["mu_rolling"] = 0.5
+            }
             Self.edit(&json, "solver") { $0["free_rigid_rolling_friction"] = 0.003 }
         }
         XCTAssertEqual(angular.model.bodyAngularFriction[0], SIMD2(0.01, 0.002))
@@ -485,17 +579,26 @@ final class SceneCompilerTests: XCTestCase {
     func testPrincipalAxesOfRandomTensors() throws {
         var rng = SystemRandomNumberGenerator()
         for _ in 0..<50 {
-            let axis = simd_normalize(SIMD3(Double.random(in: -1...1, using: &rng), Double.random(in: -1...1, using: &rng), Double.random(in: -1...1, using: &rng)))
+            let axis = simd_normalize(
+                SIMD3(
+                    Double.random(in: -1...1, using: &rng), Double.random(in: -1...1, using: &rng),
+                    Double.random(in: -1...1, using: &rng)))
             let r = simd_double3x3(simd_quatd(angle: Double.random(in: 0...3, using: &rng), axis: axis))
-            let d = SIMD3(Double.random(in: 0.1...2, using: &rng), Double.random(in: 0.1...2, using: &rng), Double.random(in: 0.1...2, using: &rng))
+            let d = SIMD3(
+                Double.random(in: 0.1...2, using: &rng), Double.random(in: 0.1...2, using: &rng),
+                Double.random(in: 0.1...2, using: &rng))
             let t = r * simd_double3x3(diagonal: d) * r.transpose
             let rowMajor = (0..<3).flatMap { i in (0..<3).map { j in t[j][i] } }
             let c = try compile("box_drop") { json in
                 Self.edit(&json, "bodies") { $0["inertia"] = [rowMajor] }
-                Self.editShape(&json, 1) { s in s["type"] = 3; s["prim"] = ["kind": 1, "r": 0.1, "h": 0.0] }
+                Self.editShape(&json, 1) { s in
+                    s["type"] = 3
+                    s["prim"] = ["kind": 1, "r": 0.1, "h": 0.0]
+                }
             }
             let q = c.principalRotation[0]
-            let rp = simd_double3x3(simd_quatd(ix: Double(q.imag.x), iy: Double(q.imag.y), iz: Double(q.imag.z), r: Double(q.real)))
+            let rp = simd_double3x3(
+                simd_quatd(ix: Double(q.imag.x), iy: Double(q.imag.y), iz: Double(q.imag.z), r: Double(q.real)))
             let i = c.model.bodyInertia[0]
             let rebuilt = rp * simd_double3x3(diagonal: SIMD3(Double(i.x), Double(i.y), Double(i.z))) * rp.transpose
             for k in 0..<3 { XCTAssertLessThan(simd_length(rebuilt[k] - t[k]), 1e-6) }

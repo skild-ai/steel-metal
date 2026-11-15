@@ -36,8 +36,10 @@ public struct ScenePose: Sendable, Equatable {
 
     /// The solver's single-precision transform.
     public var transform: Transform {
-        Transform(position: SIMD3<Float>(position),
-                  rotation: Quat(ix: Float(rotation.imag.x), iy: Float(rotation.imag.y), iz: Float(rotation.imag.z),
-                                 r: Float(rotation.real)))
+        Transform(
+            position: SIMD3<Float>(position),
+            rotation: Quat(
+                ix: Float(rotation.imag.x), iy: Float(rotation.imag.y), iz: Float(rotation.imag.z),
+                r: Float(rotation.real)))
     }
 }

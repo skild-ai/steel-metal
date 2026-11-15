@@ -12,14 +12,19 @@ final class SteelBatchedContactTests: XCTestCase {
         }
     }
 
-    private func stream(_ pairs: [(Int32, Int32)], _ device: MTLDevice,
-                        includeWorlds: Bool = true) -> SteelMetalContactStream {
+    private func stream(
+        _ pairs: [(Int32, Int32)], _ device: MTLDevice,
+        includeWorlds: Bool = true
+    ) -> SteelMetalContactStream {
         let records = pairs.flatMap { world, shape in
-            Array(repeating: RigidContactRecord(shapeA: shape, shapeB: -1,
-                worldIndex: world, feature: 7, pointA: .zero, thicknessA: 0,
-                pointB: .zero, thicknessB: 0, normal: F3(0, 0, -1), friction: 0.5), count: 8)
+            Array(
+                repeating: RigidContactRecord(
+                    shapeA: shape, shapeB: -1,
+                    worldIndex: world, feature: 7, pointA: .zero, thicknessA: 0,
+                    pointB: .zero, thicknessB: 0, normal: F3(0, 0, -1), friction: 0.5), count: 8)
         }
-        return SteelMetalContactStream(records: buffer(records, device),
+        return SteelMetalContactStream(
+            records: buffer(records, device),
             materials: buffer(Array(repeating: RigidContactMaterial(restitution: 0), count: records.count), device),
             pairContactCounts: buffer(pairs.map { _ in UInt32(1) }, device),
             pairShapes: buffer(pairs.map { SIMD2($0.1, -1) }, device),
@@ -31,11 +36,13 @@ final class SteelBatchedContactTests: XCTestCase {
     func testInterleavedWorldsPreserveHistoryAndRejectInvalidFramesTransactionally() throws {
         var scene = PhysicsScene(name: "world-contact-isolation")
         for i in 0..<3 {
-            _ = scene.addBody(size: F3(repeating: 0.2), density: 1, friction: 0.5,
-                              position: F3(Float(i), 0, 1))
+            _ = scene.addBody(
+                size: F3(repeating: 0.2), density: 1, friction: 0.5,
+                position: F3(Float(i), 0, 1))
         }
         let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 3)
-        let solver = try SteelMetalSolver(model: compiled.model,
+        let solver = try SteelMetalSolver(
+            model: compiled.model,
             capacity: SteelCapacity(maxRowsPerWorld: 64, maxContactPairsPerWorld: 2), contactStorage: .externalOnly)
         let device = solver.device
         func prepare(_ pairs: [(Int32, Int32)]) throws {
@@ -66,10 +73,12 @@ final class SteelBatchedContactTests: XCTestCase {
         let identities = solver.externalPairIdentities
         let savedWarm = Data(bytes: solver.bWarmStore.contents(), count: solver.bWarmStore.length)
         let savedStarts = ints(solver.bExternalWorldPairStart, 4)
-        var invalid = [stream([(0, 0), (3, 1)], device), // bad late world
-                       stream([(0, 0), (0, 1), (0, 2)], device), // one world over capacity
-                       stream([(0, 0), (2, 1), (0, 0)], device), // late duplicate
-                       stream([(0, 0)], device, includeWorlds: false)]
+        var invalid = [
+            stream([(0, 0), (3, 1)], device),  // bad late world
+            stream([(0, 0), (0, 1), (0, 2)], device),  // one world over capacity
+            stream([(0, 0), (2, 1), (0, 0)], device),  // late duplicate
+            stream([(0, 0)], device, includeWorlds: false),
+        ]
         let tooMany = stream([(0, 0)], device)
         tooMany.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)[0] = 9
         invalid.append(tooMany)
@@ -77,10 +86,12 @@ final class SteelBatchedContactTests: XCTestCase {
         badFeature.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)[0] = 2
         invalid.append(badFeature)
         let small = stream([(0, 0)], device)
-        invalid.append(SteelMetalContactStream(records: small.records, materials: small.materials,
-            pairContactCounts: small.pairContactCounts, pairShapes: small.pairShapes,
-            pairFeatures: small.pairFeatures, pairWorlds: small.pairWorlds,
-            pairCount: Int.max, candidatePairCount: Int.max, pairCapacity: Int.max))
+        invalid.append(
+            SteelMetalContactStream(
+                records: small.records, materials: small.materials,
+                pairContactCounts: small.pairContactCounts, pairShapes: small.pairShapes,
+                pairFeatures: small.pairFeatures, pairWorlds: small.pairWorlds,
+                pairCount: Int.max, candidatePairCount: Int.max, pairCapacity: Int.max))
         for bad in invalid {
             XCTAssertThrowsError(try solver.prepareExternalContacts(bad))
             XCTAssertEqual(solver.externalPairIdentities, identities)

@@ -117,12 +117,16 @@ struct ContactManifoldGPU {
     var colliders: SIMD4<UInt32> = .zero
     var normalFriction: SIMD4<Float> = .zero
     var material: SIMD4<Float> = .zero
-    var anchorA: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-                  SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
-        = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
-    var anchorB: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-                  SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
-        = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    var anchorA:
+        (
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    var anchorB:
+        (
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
 }
 
 /// Counter slots (`CTR_*` in 00_collision_types.metal).

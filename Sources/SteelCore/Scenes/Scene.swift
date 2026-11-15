@@ -5,9 +5,9 @@ import simd
 
 public enum BodyShape: Equatable {
     case box
-    case sphere     // size.x = diameter (size.y/z ignored)
-    case torus      // size.x = major (spine) radius, size.y = minor (tube) radius
-    case capsule    // size.x = cylinder length (along local z), size.y = radius
+    case sphere  // size.x = diameter (size.y/z ignored)
+    case torus  // size.x = major (spine) radius, size.y = minor (tube) radius
+    case capsule  // size.x = cylinder length (along local z), size.y = radius
 }
 
 /// Contact-material coefficient combination. The legacy AVBD demos use the
@@ -57,7 +57,7 @@ public enum RestitutionCombineMode: UInt32, Equatable, Sendable {
 
 public struct SceneBody {
     public var size: F3
-    public var density: Float       // 0 = static
+    public var density: Float  // 0 = static
     /// Static friction coefficient. `dynamicFriction` defaults to this value
     /// for legacy scenes that author one Coulomb coefficient.
     public var friction: Float
@@ -94,27 +94,36 @@ public struct SceneBody {
     public var isDynamic: Bool { (mass ?? (density > 0 ? 1 : 0)) > 0 }
 
     @_disfavoredOverload
-    public init(size: F3, density: Float, friction: Float,
-                dynamicFriction: Float? = nil,
-                torsionalFriction: Float = 0, position: F3,
-                rotation: Quat = Quat(real: 1, imag: .zero), velocity: F3 = .zero,
-                shape: BodyShape = .box, mass: Float? = nil,
-                diagonalInertia: F3? = nil, gravityScale: Float = 1,
-                restitution: Float = 0) {
-        precondition(restitution >= 0 && restitution <= 1,
-                     "restitution must lie in [0, 1]")
-        precondition(gravityScale >= 0 && gravityScale.isFinite,
-                     "gravity scale must be finite and nonnegative")
-        precondition(torsionalFriction >= 0 && torsionalFriction.isFinite,
-                     "torsional friction must be finite and nonnegative")
-        precondition((mass == nil) == (diagonalInertia == nil),
-                     "explicit mass and diagonal inertia must be supplied together")
+    public init(
+        size: F3, density: Float, friction: Float,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float = 0, position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero), velocity: F3 = .zero,
+        shape: BodyShape = .box, mass: Float? = nil,
+        diagonalInertia: F3? = nil, gravityScale: Float = 1,
+        restitution: Float = 0
+    ) {
+        precondition(
+            restitution >= 0 && restitution <= 1,
+            "restitution must lie in [0, 1]")
+        precondition(
+            gravityScale >= 0 && gravityScale.isFinite,
+            "gravity scale must be finite and nonnegative")
+        precondition(
+            torsionalFriction >= 0 && torsionalFriction.isFinite,
+            "torsional friction must be finite and nonnegative")
+        precondition(
+            (mass == nil) == (diagonalInertia == nil),
+            "explicit mass and diagonal inertia must be supplied together")
         if let mass, let diagonalInertia {
-            precondition(mass >= 0 && diagonalInertia.x >= 0
-                && diagonalInertia.y >= 0 && diagonalInertia.z >= 0,
+            precondition(
+                mass >= 0 && diagonalInertia.x >= 0
+                    && diagonalInertia.y >= 0 && diagonalInertia.z >= 0,
                 "inertial properties must be nonnegative")
-            precondition(mass == 0 || (diagonalInertia.x > 0
-                && diagonalInertia.y > 0 && diagonalInertia.z > 0),
+            precondition(
+                mass == 0
+                    || (diagonalInertia.x > 0
+                        && diagonalInertia.y > 0 && diagonalInertia.z > 0),
                 "dynamic bodies require positive principal inertia")
         }
         switch shape {
@@ -137,14 +146,17 @@ public struct SceneBody {
 
     /// Source-compatible initializer for scenes authored before separate
     /// dynamic friction and explicit inertial properties were introduced.
-    public init(size: F3, density: Float, friction: Float, position: F3,
-                rotation: Quat = Quat(real: 1, imag: .zero),
-                velocity: F3 = .zero, shape: BodyShape = .box) {
-        self.init(size: size, density: density, friction: friction,
-                  dynamicFriction: friction, torsionalFriction: 0,
-                  position: position,
-                  rotation: rotation, velocity: velocity, shape: shape,
-                  mass: nil, diagonalInertia: nil, gravityScale: 1)
+    public init(
+        size: F3, density: Float, friction: Float, position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero),
+        velocity: F3 = .zero, shape: BodyShape = .box
+    ) {
+        self.init(
+            size: size, density: density, friction: friction,
+            dynamicFriction: friction, torsionalFriction: 0,
+            position: position,
+            rotation: rotation, velocity: velocity, shape: shape,
+            mass: nil, diagonalInertia: nil, gravityScale: 1)
     }
 }
 
@@ -206,26 +218,30 @@ public struct SceneCollider {
     /// anchors so their centers rotate correctly with the link.
     public var usesWorldSpaceRoundAnchor: Bool
 
-    public init(body: Int, size: F3, friction: Float,
-                dynamicFriction: Float? = nil,
-                torsionalFriction: Float = 0,
-                restitution: Float = 0,
-                localPosition: F3 = .zero,
-                localRotation: Quat = Quat(real: 1, imag: .zero),
-                shape: BodyShape = .box,
-                convexHullVertices: [F3] = [],
-                convexAssetID: Int?,
-                collisionGroup: UInt32 = 0,
-                collidesWithSharedGeometry: Bool = true,
-                collisionEnabled: Bool = true,
-                usesWorldSpaceRoundAnchor: Bool = false,
-                isRendered: Bool = true,
-                renderColor: F3? = nil) {
+    public init(
+        body: Int, size: F3, friction: Float,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float = 0,
+        restitution: Float = 0,
+        localPosition: F3 = .zero,
+        localRotation: Quat = Quat(real: 1, imag: .zero),
+        shape: BodyShape = .box,
+        convexHullVertices: [F3] = [],
+        convexAssetID: Int?,
+        collisionGroup: UInt32 = 0,
+        collidesWithSharedGeometry: Bool = true,
+        collisionEnabled: Bool = true,
+        usesWorldSpaceRoundAnchor: Bool = false,
+        isRendered: Bool = true,
+        renderColor: F3? = nil
+    ) {
         precondition(body >= 0, "collider requires a valid body owner")
-        precondition(restitution >= 0 && restitution <= 1,
-                     "restitution must lie in [0, 1]")
-        precondition(torsionalFriction >= 0 && torsionalFriction.isFinite,
-                     "torsional friction must be finite and nonnegative")
+        precondition(
+            restitution >= 0 && restitution <= 1,
+            "restitution must lie in [0, 1]")
+        precondition(
+            torsionalFriction >= 0 && torsionalFriction.isFinite,
+            "torsional friction must be finite and nonnegative")
         switch shape {
         case .sphere: self.size = F3(repeating: size.x)
         default: self.size = size
@@ -251,20 +267,22 @@ public struct SceneCollider {
     /// Source- and ABI-compatible initializer from before shared convex
     /// assets were introduced. Asset-backed callers use the overload above
     /// and pass an explicit scene-table index.
-    public init(body: Int, size: F3, friction: Float,
-                dynamicFriction: Float? = nil,
-                torsionalFriction: Float = 0,
-                restitution: Float = 0,
-                localPosition: F3 = .zero,
-                localRotation: Quat = Quat(real: 1, imag: .zero),
-                shape: BodyShape = .box,
-                convexHullVertices: [F3] = [],
-                collisionGroup: UInt32 = 0,
-                collidesWithSharedGeometry: Bool = true,
-                collisionEnabled: Bool = true,
-                usesWorldSpaceRoundAnchor: Bool = false,
-                isRendered: Bool = true,
-                renderColor: F3? = nil) {
+    public init(
+        body: Int, size: F3, friction: Float,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float = 0,
+        restitution: Float = 0,
+        localPosition: F3 = .zero,
+        localRotation: Quat = Quat(real: 1, imag: .zero),
+        shape: BodyShape = .box,
+        convexHullVertices: [F3] = [],
+        collisionGroup: UInt32 = 0,
+        collidesWithSharedGeometry: Bool = true,
+        collisionEnabled: Bool = true,
+        usesWorldSpaceRoundAnchor: Bool = false,
+        isRendered: Bool = true,
+        renderColor: F3? = nil
+    ) {
         self.init(
             body: body, size: size, friction: friction,
             dynamicFriction: dynamicFriction,
@@ -302,7 +320,7 @@ public struct SceneJoint {
     /// Elastic rod constitutive law. Mutually exclusive with hinge/motor,
     /// prismatic, fracture, and adaptive joint stiffness parameters.
     public var cable: CableJointMaterial? = nil
-    public var bodyA: Int           // -1 = world
+    public var bodyA: Int  // -1 = world
     public var bodyB: Int
     public var rA: F3
     public var rB: F3
@@ -361,32 +379,39 @@ public struct SceneJoint {
     public var collideConnected: Bool = false
 
     @_disfavoredOverload
-    public init(bodyA: Int, bodyB: Int, rA: F3, rB: F3,
-                stiffnessLin: Float = .infinity, stiffnessAng: Float = 0,
-                fracture: Float = .infinity, fractureLinear: Bool = false,
-                hingeAxis: F3? = nil, prismaticAxis: F3? = nil,
-                translationLimits: ClosedRange<Float>? = nil, motorTarget: Float = 0,
-                motorTorque: Float = 0, motorStiffness: Float = 0,
-                motorDamping: Float = 0,
-                motorMode: JointMotorMode = .implicitPositionPD,
-                armature: Float = 0, passiveDamping: Float = 0,
-                limitLo: Float = 1, limitHi: Float = -1) {
-        precondition(motorTarget.isFinite && motorTorque.isFinite
-            && motorStiffness.isFinite && motorDamping.isFinite
-            && armature.isFinite,
+    public init(
+        bodyA: Int, bodyB: Int, rA: F3, rB: F3,
+        stiffnessLin: Float = .infinity, stiffnessAng: Float = 0,
+        fracture: Float = .infinity, fractureLinear: Bool = false,
+        hingeAxis: F3? = nil, prismaticAxis: F3? = nil,
+        translationLimits: ClosedRange<Float>? = nil, motorTarget: Float = 0,
+        motorTorque: Float = 0, motorStiffness: Float = 0,
+        motorDamping: Float = 0,
+        motorMode: JointMotorMode = .implicitPositionPD,
+        armature: Float = 0, passiveDamping: Float = 0,
+        limitLo: Float = 1, limitHi: Float = -1
+    ) {
+        precondition(
+            motorTarget.isFinite && motorTorque.isFinite
+                && motorStiffness.isFinite && motorDamping.isFinite
+                && armature.isFinite,
             "motor parameters and armature must be finite")
-        precondition(motorTorque >= 0 && motorStiffness >= 0
-            && motorDamping >= 0 && armature >= 0,
+        precondition(
+            motorTorque >= 0 && motorStiffness >= 0
+                && motorDamping >= 0 && armature >= 0,
             "motor parameters and armature must be nonnegative")
         if motorTorque > 0 {
-            precondition(hingeAxis != nil || prismaticAxis != nil,
-                         "a powered joint must define a hinge or prismatic axis")
+            precondition(
+                hingeAxis != nil || prismaticAxis != nil,
+                "a powered joint must define a hinge or prismatic axis")
             switch motorMode {
             case .implicitPositionPD, .explicitTorquePD:
-                precondition(motorStiffness > 0,
-                             "position PD requires positive stiffness")
+                precondition(
+                    motorStiffness > 0,
+                    "position PD requires positive stiffness")
             case .velocity:
-                precondition(motorStiffness == 0 && motorDamping > 0,
+                precondition(
+                    motorStiffness == 0 && motorDamping > 0,
                     "velocity control requires zero stiffness and positive damping")
             }
         }
@@ -408,8 +433,10 @@ public struct SceneJoint {
         self.motorDamping = motorDamping
         self.motorMode = motorMode
         precondition(passiveDamping.isFinite && passiveDamping >= 0)
-        precondition(passiveDamping == 0 || (hingeAxis == nil && prismaticAxis == nil
-            && stiffnessLin == .infinity && stiffnessAng == 0),
+        precondition(
+            passiveDamping == 0
+                || (hingeAxis == nil && prismaticAxis == nil
+                    && stiffnessLin == .infinity && stiffnessAng == 0),
             "scene passive damping currently requires a ball joint")
         self.passiveDamping = passiveDamping
         self.armature = armature
@@ -420,22 +447,25 @@ public struct SceneJoint {
     /// Source-compatible motor initializer. The original motor was a
     /// bounded position servo with a fixed gain of 400; a nonzero rate
     /// continuously advanced that servo's wrapped target.
-    public init(bodyA: Int, bodyB: Int, rA: F3, rB: F3,
-                stiffnessLin: Float = .infinity, stiffnessAng: Float = 0,
-                fracture: Float = .infinity, fractureLinear: Bool = false,
-                hingeAxis: F3? = nil, motorTarget: Float = 0,
-                motorTorque: Float = 0, motorRate: Float = 0,
-                limitLo: Float = 1, limitHi: Float = -1) {
+    public init(
+        bodyA: Int, bodyB: Int, rA: F3, rB: F3,
+        stiffnessLin: Float = .infinity, stiffnessAng: Float = 0,
+        fracture: Float = .infinity, fractureLinear: Bool = false,
+        hingeAxis: F3? = nil, motorTarget: Float = 0,
+        motorTorque: Float = 0, motorRate: Float = 0,
+        limitLo: Float = 1, limitHi: Float = -1
+    ) {
         precondition(motorRate.isFinite, "motor rate must be finite")
-        self.init(bodyA: bodyA, bodyB: bodyB, rA: rA, rB: rB,
-                  stiffnessLin: stiffnessLin, stiffnessAng: stiffnessAng,
-                  fracture: fracture, fractureLinear: fractureLinear,
-                  hingeAxis: hingeAxis, motorTarget: motorTarget,
-                  motorTorque: motorTorque,
-                  motorStiffness: motorTorque > 0 ? 400 : 0,
-                  motorDamping: 0,
-                  motorMode: .implicitPositionPD,
-                  armature: 0, limitLo: limitLo, limitHi: limitHi)
+        self.init(
+            bodyA: bodyA, bodyB: bodyB, rA: rA, rB: rB,
+            stiffnessLin: stiffnessLin, stiffnessAng: stiffnessAng,
+            fracture: fracture, fractureLinear: fractureLinear,
+            hingeAxis: hingeAxis, motorTarget: motorTarget,
+            motorTorque: motorTorque,
+            motorStiffness: motorTorque > 0 ? 400 : 0,
+            motorDamping: 0,
+            motorMode: .implicitPositionPD,
+            armature: 0, limitLo: limitLo, limitHi: limitHi)
         self.motorRate = motorRate
     }
 }
@@ -446,15 +476,17 @@ public struct SceneJoint {
 /// with quadratic bending across shared edges (bend > 0).
 public struct SceneTri {
     public var ids: (Int, Int, Int)
-    public var mu: Float        // membrane shear/stretch stiffness (0 = contact only)
-    public var lambda: Float    // membrane area-preservation stiffness
-    public var bend: Float      // bending stiffness across shared edges
+    public var mu: Float  // membrane shear/stretch stiffness (0 = contact only)
+    public var lambda: Float  // membrane area-preservation stiffness
+    public var bend: Float  // bending stiffness across shared edges
     /// Enables self-contact for this connected soft surface. Inter-component
     /// contact remains enabled. Thin shells default to self-contact.
     public var selfCollisionEnabled: Bool
 
-    public init(ids: (Int, Int, Int), mu: Float = 0, lambda: Float = 0,
-                bend: Float = 0, selfCollisionEnabled: Bool = true) {
+    public init(
+        ids: (Int, Int, Int), mu: Float = 0, lambda: Float = 0,
+        bend: Float = 0, selfCollisionEnabled: Bool = true
+    ) {
         self.ids = ids
         self.mu = mu
         self.lambda = lambda
@@ -476,12 +508,15 @@ public struct SceneTet {
     public var selfCollisionEnabled: Bool
 
     public init(ids: (Int, Int, Int, Int), mu: Float, lambda: Float) {
-        self.init(ids: ids, mu: mu, lambda: lambda,
-                  selfCollisionEnabled: false)
+        self.init(
+            ids: ids, mu: mu, lambda: lambda,
+            selfCollisionEnabled: false)
     }
 
-    public init(ids: (Int, Int, Int, Int), mu: Float, lambda: Float,
-                selfCollisionEnabled: Bool) {
+    public init(
+        ids: (Int, Int, Int, Int), mu: Float, lambda: Float,
+        selfCollisionEnabled: Bool
+    ) {
         self.ids = ids
         self.mu = mu
         self.lambda = lambda
@@ -503,11 +538,13 @@ public struct SceneSkinnedVertex {
     public var restInv1: F3
     public var restInv2: F3
 
-    public init(ids: (Int, Int, Int, Int), weights: SIMD4<Float>,
-                restNormal: F3,
-                restInv0: F3 = .zero,
-                restInv1: F3 = .zero,
-                restInv2: F3 = .zero, color: F3? = nil) {
+    public init(
+        ids: (Int, Int, Int, Int), weights: SIMD4<Float>,
+        restNormal: F3,
+        restInv0: F3 = .zero,
+        restInv1: F3 = .zero,
+        restInv2: F3 = .zero, color: F3? = nil
+    ) {
         self.color = color
         self.ids = ids
         self.weights = weights
@@ -525,9 +562,11 @@ public struct SceneSkinnedMesh {
     public var triangles: [(Int, Int, Int)]
     public var bodyIDs: [Int]
 
-    public init(vertices: [SceneSkinnedVertex],
-                triangles: [(Int, Int, Int)],
-                bodyIDs: [Int] = []) {
+    public init(
+        vertices: [SceneSkinnedVertex],
+        triangles: [(Int, Int, Int)],
+        bodyIDs: [Int] = []
+    ) {
         self.vertices = vertices
         self.triangles = triangles
         self.bodyIDs = bodyIDs
@@ -551,15 +590,18 @@ public struct SceneRigidMesh {
     public var textureCoordinates: [SIMD2<Float>]
     public var materialID: UInt32
 
-    public init(body: Int, mesh: SurfaceMesh,
-                localPosition: F3 = .zero,
-                localRotation: Quat = Quat(real: 1, imag: .zero),
-                color: F3 = F3(0.24, 0.28, 0.34),
-                roughness: Float = 0.45, metallic: Float = 0,
-                textureCoordinates: [SIMD2<Float>] = [], materialID: UInt32 = 0) {
+    public init(
+        body: Int, mesh: SurfaceMesh,
+        localPosition: F3 = .zero,
+        localRotation: Quat = Quat(real: 1, imag: .zero),
+        color: F3 = F3(0.24, 0.28, 0.34),
+        roughness: Float = 0.45, metallic: Float = 0,
+        textureCoordinates: [SIMD2<Float>] = [], materialID: UInt32 = 0
+    ) {
         precondition(body >= 0)
-        precondition(roughness.isFinite && metallic.isFinite
-            && (0...1).contains(roughness) && (0...1).contains(metallic),
+        precondition(
+            roughness.isFinite && metallic.isFinite
+                && (0...1).contains(roughness) && (0...1).contains(metallic),
             "PBR roughness and metallic must be in 0...1")
         self.body = body
         vertices = mesh.vertices
@@ -583,13 +625,15 @@ public struct SceneSpring {
     public var rA: F3
     public var rB: F3
     public var stiffness: Float
-    public var rest: Float          // < 0: use current distance
+    public var rest: Float  // < 0: use current distance
     /// Hard rod: inextensible distance element handled with the augmented
     /// Lagrangian dual machinery (paper's hard constraints).
     public var hard: Bool
 
-    public init(bodyA: Int, bodyB: Int, rA: F3, rB: F3, stiffness: Float,
-                rest: Float = -1, hard: Bool = false) {
+    public init(
+        bodyA: Int, bodyB: Int, rA: F3, rB: F3, stiffness: Float,
+        rest: Float = -1, hard: Bool = false
+    ) {
         self.bodyA = bodyA
         self.bodyB = bodyB
         self.rA = rA
@@ -606,7 +650,7 @@ public struct SceneSpring {
 public struct SceneSpinner {
     public var body: Int
     public var axis: F3
-    public var omega: Float   // rad/s
+    public var omega: Float  // rad/s
 
     public init(body: Int, axis: F3, omega: Float) {
         self.body = body
@@ -757,27 +801,32 @@ public struct PhysicsScene {
         colliderA aIndex: Int, colliderB bIndex: Int
     ) -> Bool {
         guard colliders.indices.contains(aIndex),
-              colliders.indices.contains(bIndex), aIndex != bIndex else {
+            colliders.indices.contains(bIndex), aIndex != bIndex
+        else {
             return false
         }
         let a = colliders[aIndex]
         let b = colliders[bIndex]
         guard a.collisionEnabled, b.collisionEnabled,
-              bodies.indices.contains(a.body), bodies.indices.contains(b.body),
-              a.body != b.body,
-              bodies[a.body].isDynamic || bodies[b.body].isDynamic else {
+            bodies.indices.contains(a.body), bodies.indices.contains(b.body),
+            a.body != b.body,
+            bodies[a.body].isDynamic || bodies[b.body].isDynamic
+        else {
             return false
         }
         if a.collisionGroup != 0 && b.collisionGroup != 0
-            && a.collisionGroup != b.collisionGroup {
+            && a.collisionGroup != b.collisionGroup
+        {
             return false
         }
         if a.collisionGroup == 0 && b.collisionGroup != 0
-            && !b.collidesWithSharedGeometry {
+            && !b.collidesWithSharedGeometry
+        {
             return false
         }
         if b.collisionGroup == 0 && a.collisionGroup != 0
-            && !a.collidesWithSharedGeometry {
+            && !a.collidesWithSharedGeometry
+        {
             return false
         }
 
@@ -807,61 +856,69 @@ public struct PhysicsScene {
 
     @discardableResult
     @_disfavoredOverload
-    public mutating func addBody(size: F3, density: Float, friction: Float,
-                                 dynamicFriction: Float? = nil,
-                                 torsionalFriction: Float = 0,
-                                 restitution: Float = 0, position: F3,
-                                 rotation: Quat = Quat(real: 1, imag: .zero),
-                                 velocity: F3 = .zero, shape: BodyShape = .box,
-                                 mass: Float? = nil,
-                                 diagonalInertia: F3? = nil,
-                                 gravityScale: Float = 1,
-                                 collisionGroup: UInt32 = 0,
-                                 collisionEnabled: Bool = true) -> Int {
-        bodies.append(SceneBody(size: size, density: density, friction: friction,
-                                dynamicFriction: dynamicFriction,
-                                torsionalFriction: torsionalFriction,
-                                position: position, rotation: rotation, velocity: velocity,
-                                shape: shape, mass: mass,
-                                diagonalInertia: diagonalInertia,
-                                gravityScale: gravityScale,
-                                restitution: restitution))
-        let body = bodies.count - 1
-        if collisionEnabled {
-            colliders.append(SceneCollider(
-                body: body, size: size, friction: friction,
+    public mutating func addBody(
+        size: F3, density: Float, friction: Float,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float = 0,
+        restitution: Float = 0, position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero),
+        velocity: F3 = .zero, shape: BodyShape = .box,
+        mass: Float? = nil,
+        diagonalInertia: F3? = nil,
+        gravityScale: Float = 1,
+        collisionGroup: UInt32 = 0,
+        collisionEnabled: Bool = true
+    ) -> Int {
+        bodies.append(
+            SceneBody(
+                size: size, density: density, friction: friction,
                 dynamicFriction: dynamicFriction,
                 torsionalFriction: torsionalFriction,
-                restitution: restitution, shape: shape,
-                convexAssetID: nil,
-                collisionGroup: collisionGroup,
-                // Only shapes whose closest point is rotation-invariant about
-                // their centre keep a world-space contact anchor. A dynamic
-                // capsule is a long link: its contact point is a material
-                // point that must rotate with the body, and the narrowphase
-                // only restores static-friction anchors for body-local
-                // anchors. A static capsule never rotates, so both forms are
-                // identical and the world offset keeps existing rail scenes
-                // on their exact float trajectory.
-                usesWorldSpaceRoundAnchor: shape == .sphere || shape == .torus
-                    || (shape == .capsule && !bodies[body].isDynamic)))
+                position: position, rotation: rotation, velocity: velocity,
+                shape: shape, mass: mass,
+                diagonalInertia: diagonalInertia,
+                gravityScale: gravityScale,
+                restitution: restitution))
+        let body = bodies.count - 1
+        if collisionEnabled {
+            colliders.append(
+                SceneCollider(
+                    body: body, size: size, friction: friction,
+                    dynamicFriction: dynamicFriction,
+                    torsionalFriction: torsionalFriction,
+                    restitution: restitution, shape: shape,
+                    convexAssetID: nil,
+                    collisionGroup: collisionGroup,
+                    // Only shapes whose closest point is rotation-invariant about
+                    // their centre keep a world-space contact anchor. A dynamic
+                    // capsule is a long link: its contact point is a material
+                    // point that must rotate with the body, and the narrowphase
+                    // only restores static-friction anchors for body-local
+                    // anchors. A static capsule never rotates, so both forms are
+                    // identical and the world offset keeps existing rail scenes
+                    // on their exact float trajectory.
+                    usesWorldSpaceRoundAnchor: shape == .sphere || shape == .torus
+                        || (shape == .capsule && !bodies[body].isDynamic)))
         }
         return body
     }
 
     /// Source-compatible body insertion using the original material model.
     @discardableResult
-    public mutating func addBody(size: F3, density: Float, friction: Float,
-                                 position: F3,
-                                 rotation: Quat = Quat(real: 1, imag: .zero),
-                                 velocity: F3 = .zero,
-                                 shape: BodyShape = .box) -> Int {
-        addBody(size: size, density: density, friction: friction,
-                dynamicFriction: friction, torsionalFriction: 0,
-                position: position,
-                rotation: rotation, velocity: velocity, shape: shape,
-                mass: nil, diagonalInertia: nil, gravityScale: 1,
-                collisionGroup: 0, collisionEnabled: true)
+    public mutating func addBody(
+        size: F3, density: Float, friction: Float,
+        position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero),
+        velocity: F3 = .zero,
+        shape: BodyShape = .box
+    ) -> Int {
+        addBody(
+            size: size, density: density, friction: friction,
+            dynamicFriction: friction, torsionalFriction: 0,
+            position: position,
+            rotation: rotation, velocity: velocity, shape: shape,
+            mass: nil, diagonalInertia: nil, gravityScale: 1,
+            collisionGroup: 0, collisionEnabled: true)
     }
 
     /// Attach an additional collision primitive without changing body mass or
@@ -871,62 +928,69 @@ public struct PhysicsScene {
     /// supplies both Coulomb coefficients unless `dynamicFriction` is also set,
     /// matching SceneBody and SceneCollider's single-coefficient constructors.
     @discardableResult
-    public mutating func addCollider(body: Int, size: F3,
-                                     friction: Float? = nil,
-                                     dynamicFriction: Float? = nil,
-                                     torsionalFriction: Float? = nil,
-                                     restitution: Float? = nil,
-                                     localPosition: F3 = .zero,
-                                     localRotation: Quat = Quat(real: 1, imag: .zero),
-                                     shape: BodyShape = .box,
-                                     convexHullVertices: [F3] = [],
-                                     convexAssetID: Int?,
-                                     collisionGroup: UInt32 = 0,
-                                     collidesWithSharedGeometry: Bool = true,
-                                     collisionEnabled: Bool = true,
-                                     isRendered: Bool = true,
-                                     renderColor: F3? = nil) -> Int {
+    public mutating func addCollider(
+        body: Int, size: F3,
+        friction: Float? = nil,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float? = nil,
+        restitution: Float? = nil,
+        localPosition: F3 = .zero,
+        localRotation: Quat = Quat(real: 1, imag: .zero),
+        shape: BodyShape = .box,
+        convexHullVertices: [F3] = [],
+        convexAssetID: Int?,
+        collisionGroup: UInt32 = 0,
+        collidesWithSharedGeometry: Bool = true,
+        collisionEnabled: Bool = true,
+        isRendered: Bool = true,
+        renderColor: F3? = nil
+    ) -> Int {
         precondition(bodies.indices.contains(body), "collider owner out of range")
-        precondition(convexAssetID == nil
-            || convexAssets.indices.contains(convexAssetID!),
+        precondition(
+            convexAssetID == nil
+                || convexAssets.indices.contains(convexAssetID!),
             "convex collider asset out of range")
-        precondition(convexAssetID == nil || convexHullVertices.isEmpty,
+        precondition(
+            convexAssetID == nil || convexHullVertices.isEmpty,
             "a collider cannot use both inline and shared convex geometry")
-        colliders.append(SceneCollider(
-            body: body, size: size, friction: friction ?? bodies[body].friction,
-            dynamicFriction: dynamicFriction
-                ?? friction ?? bodies[body].dynamicFriction,
-            torsionalFriction: torsionalFriction
-                ?? bodies[body].torsionalFriction,
-            restitution: restitution ?? bodies[body].restitution,
-            localPosition: localPosition, localRotation: localRotation,
-            shape: shape, convexHullVertices: convexHullVertices,
-            convexAssetID: convexAssetID,
-            collisionGroup: collisionGroup,
-            collidesWithSharedGeometry: collidesWithSharedGeometry,
-            collisionEnabled: collisionEnabled,
-            usesWorldSpaceRoundAnchor: false,
-            isRendered: isRendered,
-            renderColor: renderColor))
+        colliders.append(
+            SceneCollider(
+                body: body, size: size, friction: friction ?? bodies[body].friction,
+                dynamicFriction: dynamicFriction
+                    ?? friction ?? bodies[body].dynamicFriction,
+                torsionalFriction: torsionalFriction
+                    ?? bodies[body].torsionalFriction,
+                restitution: restitution ?? bodies[body].restitution,
+                localPosition: localPosition, localRotation: localRotation,
+                shape: shape, convexHullVertices: convexHullVertices,
+                convexAssetID: convexAssetID,
+                collisionGroup: collisionGroup,
+                collidesWithSharedGeometry: collidesWithSharedGeometry,
+                collisionEnabled: collisionEnabled,
+                usesWorldSpaceRoundAnchor: false,
+                isRendered: isRendered,
+                renderColor: renderColor))
         return colliders.count - 1
     }
 
     /// Compatibility overload retaining the original public function type.
     @discardableResult
-    public mutating func addCollider(body: Int, size: F3,
-                                     friction: Float? = nil,
-                                     dynamicFriction: Float? = nil,
-                                     torsionalFriction: Float? = nil,
-                                     restitution: Float? = nil,
-                                     localPosition: F3 = .zero,
-                                     localRotation: Quat = Quat(real: 1, imag: .zero),
-                                     shape: BodyShape = .box,
-                                     convexHullVertices: [F3] = [],
-                                     collisionGroup: UInt32 = 0,
-                                     collidesWithSharedGeometry: Bool = true,
-                                     collisionEnabled: Bool = true,
-                                     isRendered: Bool = true,
-                                     renderColor: F3? = nil) -> Int {
+    public mutating func addCollider(
+        body: Int, size: F3,
+        friction: Float? = nil,
+        dynamicFriction: Float? = nil,
+        torsionalFriction: Float? = nil,
+        restitution: Float? = nil,
+        localPosition: F3 = .zero,
+        localRotation: Quat = Quat(real: 1, imag: .zero),
+        shape: BodyShape = .box,
+        convexHullVertices: [F3] = [],
+        collisionGroup: UInt32 = 0,
+        collidesWithSharedGeometry: Bool = true,
+        collisionEnabled: Bool = true,
+        isRendered: Bool = true,
+        renderColor: F3? = nil
+    ) -> Int {
         addCollider(
             body: body, size: size, friction: friction,
             dynamicFriction: dynamicFriction,
@@ -945,7 +1009,8 @@ public struct PhysicsScene {
     @discardableResult
     public mutating func registerConvexAsset(_ asset: ConvexHullAsset) -> Int {
         if let existing = convexAssetIndexByDigest[asset.digest] {
-            precondition(convexAssets[existing].hasSameDigestGeometry(as: asset),
+            precondition(
+                convexAssets[existing].hasSameDigestGeometry(as: asset),
                 "convex asset digest collision")
             return existing
         }
@@ -1039,13 +1104,15 @@ public struct PhysicsScene {
         isRendered: Bool = false
     ) -> Int {
         precondition(bodies.indices.contains(body), "collider owner out of range")
-        precondition(vertices.count >= 4 && vertices.count <= ConvexAssetLimits.maximumVerticesPerHull,
-                     "convex collider requires 4...\(ConvexAssetLimits.maximumVerticesPerHull) cooked hull vertices")
+        precondition(
+            vertices.count >= 4 && vertices.count <= ConvexAssetLimits.maximumVerticesPerHull,
+            "convex collider requires 4...\(ConvexAssetLimits.maximumVerticesPerHull) cooked hull vertices")
         var lo = F3(repeating: .greatestFiniteMagnitude)
         var hi = F3(repeating: -.greatestFiniteMagnitude)
         for vertex in vertices {
-            precondition(vertex.x.isFinite && vertex.y.isFinite && vertex.z.isFinite,
-                         "convex collider vertices must be finite")
+            precondition(
+                vertex.x.isFinite && vertex.y.isFinite && vertex.z.isFinite,
+                "convex collider vertices must be finite")
             lo = simd_min(lo, vertex)
             hi = simd_max(hi, vertex)
         }
@@ -1067,48 +1134,58 @@ public struct PhysicsScene {
     }
 
     @discardableResult
-    public mutating func addSphere(diameter: Float, density: Float, friction: Float,
-                                   torsionalFriction: Float = 0,
-                                   position: F3, velocity: F3 = .zero,
-                                   restitution: Float = 0) -> Int {
-        addBody(size: F3(repeating: diameter), density: density, friction: friction,
-                torsionalFriction: torsionalFriction,
-                restitution: restitution, position: position,
-                velocity: velocity, shape: .sphere)
+    public mutating func addSphere(
+        diameter: Float, density: Float, friction: Float,
+        torsionalFriction: Float = 0,
+        position: F3, velocity: F3 = .zero,
+        restitution: Float = 0
+    ) -> Int {
+        addBody(
+            size: F3(repeating: diameter), density: density, friction: friction,
+            torsionalFriction: torsionalFriction,
+            restitution: restitution, position: position,
+            velocity: velocity, shape: .sphere)
     }
 
     @discardableResult
-    public mutating func addCapsule(length: Float, radius: Float, density: Float,
-                                    friction: Float,
-                                    torsionalFriction: Float = 0, position: F3,
-                                    rotation: Quat = Quat(real: 1, imag: .zero),
-                                    velocity: F3 = .zero,
-                                    restitution: Float = 0) -> Int {
-        addBody(size: F3(length, radius, 0), density: density, friction: friction,
-                torsionalFriction: torsionalFriction,
-                restitution: restitution, position: position,
-                rotation: rotation, velocity: velocity, shape: .capsule)
+    public mutating func addCapsule(
+        length: Float, radius: Float, density: Float,
+        friction: Float,
+        torsionalFriction: Float = 0, position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero),
+        velocity: F3 = .zero,
+        restitution: Float = 0
+    ) -> Int {
+        addBody(
+            size: F3(length, radius, 0), density: density, friction: friction,
+            torsionalFriction: torsionalFriction,
+            restitution: restitution, position: position,
+            rotation: rotation, velocity: velocity, shape: .capsule)
     }
 
     @discardableResult
-    public mutating func addTorus(major: Float, minor: Float, density: Float,
-                                  friction: Float,
-                                  torsionalFriction: Float = 0, position: F3,
-                                  rotation: Quat = Quat(real: 1, imag: .zero),
-                                  velocity: F3 = .zero,
-                                  restitution: Float = 0) -> Int {
-        addBody(size: F3(major, minor, 0), density: density, friction: friction,
-                torsionalFriction: torsionalFriction,
-                restitution: restitution,
-                position: position, rotation: rotation, velocity: velocity,
-                shape: .torus)
+    public mutating func addTorus(
+        major: Float, minor: Float, density: Float,
+        friction: Float,
+        torsionalFriction: Float = 0, position: F3,
+        rotation: Quat = Quat(real: 1, imag: .zero),
+        velocity: F3 = .zero,
+        restitution: Float = 0
+    ) -> Int {
+        addBody(
+            size: F3(major, minor, 0), density: density, friction: friction,
+            torsionalFriction: torsionalFriction,
+            restitution: restitution,
+            position: position, rotation: rotation, velocity: velocity,
+            shape: .torus)
     }
 
     public mutating func addJoint(_ j: SceneJoint) { joints.append(j) }
     public mutating func addSpinner(_ sp: SceneSpinner) { spinners.append(sp) }
     public mutating func addCollisionExclusion(bodyA: Int, bodyB: Int) {
-        precondition(bodies.indices.contains(bodyA) && bodies.indices.contains(bodyB),
-                     "collision exclusion body out of range")
+        precondition(
+            bodies.indices.contains(bodyA) && bodies.indices.contains(bodyB),
+            "collision exclusion body out of range")
         collisionExclusions.append(.init(bodyA: bodyA, bodyB: bodyB))
     }
 
@@ -1116,27 +1193,33 @@ public struct PhysicsScene {
     /// it disabled until a physics backend activates it). Returns its index.
     @discardableResult
     public mutating func addDragSlot() -> Int {
-        joints.append(SceneJoint(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero,
-                                 stiffnessLin: 0, stiffnessAng: 0))
+        joints.append(
+            SceneJoint(
+                bodyA: -1, bodyB: 0, rA: .zero, rB: .zero,
+                stiffnessLin: 0, stiffnessAng: 0))
         return joints.count - 1
     }
     /// Add a 3-DOF particle (soft-body vertex). `mass` is explicit since
     /// particles represent lumped vertex mass, not volume.
     @discardableResult
-    public mutating func addParticle(radius: Float, mass: Float, friction: Float = 0.5,
-                                     position: F3, velocity: F3 = .zero) -> Int {
+    public mutating func addParticle(
+        radius: Float, mass: Float, friction: Float = 0.5,
+        position: F3, velocity: F3 = .zero
+    ) -> Int {
         // density chosen so the sphere volume formula reproduces `mass`
         let vol = 4.0 / 3.0 * Float.pi * radius * radius * radius
-        var b = SceneBody(size: F3(repeating: radius * 2), density: mass / vol,
-                          friction: friction, position: position,
-                          velocity: velocity, shape: .sphere)
+        var b = SceneBody(
+            size: F3(repeating: radius * 2), density: mass / vol,
+            friction: friction, position: position,
+            velocity: velocity, shape: .sphere)
         b.isParticle = true
         bodies.append(b)
         let body = bodies.count - 1
-        colliders.append(SceneCollider(
-            body: body, size: b.size, friction: friction, shape: .sphere,
-            convexAssetID: nil,
-            usesWorldSpaceRoundAnchor: true))
+        colliders.append(
+            SceneCollider(
+                body: body, size: b.size, friction: friction, shape: .sphere,
+                convexAssetID: nil,
+                usesWorldSpaceRoundAnchor: true))
         return body
     }
 
@@ -1148,13 +1231,13 @@ public struct PhysicsScene {
     /// Attach detailed rendering geometry without adding mass or collision.
     public mutating func addRigidMesh(_ mesh: SceneRigidMesh) {
         precondition(bodies.indices.contains(mesh.body), "rigid mesh owner out of range")
-        precondition(mesh.vertices.count == mesh.normals.count,
-                     "rigid mesh needs one normal per vertex")
+        precondition(
+            mesh.vertices.count == mesh.normals.count,
+            "rigid mesh needs one normal per vertex")
         rigidMeshes.append(mesh)
     }
 
 }
-
 
 /// Physics features a scene actually uses, so multi-backend hosts can ask
 /// "which engines can run this scene?" instead of hard-coding pairings.
@@ -1188,7 +1271,10 @@ extension PhysicsScene {
     public var requiredFeatures: SceneFeatures {
         var f: SceneFeatures = []
         for body in bodies {
-            if body.isParticle { f.insert(.particles); continue }
+            if body.isParticle {
+                f.insert(.particles)
+                continue
+            }
             if body.isDynamic {
                 f.insert(.rigidBodies)
                 if body.restitution > 0 { f.insert(.restitution) }
@@ -1218,9 +1304,13 @@ extension PhysicsScene {
             }
         }
         for joint in joints {
-            if joint.hingeAxis != nil { f.insert(.hingeJoints) }
-            else if joint.stiffnessAng > 0 { f.insert(.weldJoints) }
-            else { f.insert(.sphericalJoints) }
+            if joint.hingeAxis != nil {
+                f.insert(.hingeJoints)
+            } else if joint.stiffnessAng > 0 {
+                f.insert(.weldJoints)
+            } else {
+                f.insert(.sphericalJoints)
+            }
         }
         if !springs.isEmpty { f.insert(.springs) }
         if !spinners.isEmpty { f.insert(.kinematicSurfaces) }

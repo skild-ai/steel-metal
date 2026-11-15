@@ -15,9 +15,12 @@ public enum SteelContactStorage: Sendable {
 /// Shared deterministic pair enumeration prevents CPU/Metal fixture drift.
 /// Bucket bodies once: scanning all replicas separately for each world made
 /// even one-body environment construction quadratic in environment count.
-func steelInternalPairs(model: SteelModel, response: [Bool],
-                       storage: SteelContactStorage)
-    -> (a: [Int32], b: [Int32], worldStart: [Int32]) {
+func steelInternalPairs(
+    model: SteelModel, response: [Bool],
+    storage: SteelContactStorage
+)
+    -> (a: [Int32], b: [Int32], worldStart: [Int32])
+{
     var a: [Int32] = [], b: [Int32] = []
     var starts = [Int32](repeating: 0, count: model.worldCount + 1)
     guard storage == .compatible else { return (a, b, starts) }
@@ -31,15 +34,18 @@ func steelInternalPairs(model: SteelModel, response: [Bool],
         let bodies = worldBodies[world]
         if model.groundEnabled {
             for body in bodies where response[body] {
-                a.append(Int32(body)); b.append(-1)
+                a.append(Int32(body))
+                b.append(-1)
             }
         }
         for body in bodies where response[body] {
             let local = UInt64(UInt32(body % perWorld))
             for shape in model.staticShapes.indices
-                where !model.collisionExcludedStatic.contains(
-                    local << 32 | UInt64(UInt32(shape))) {
-                a.append(Int32(body)); b.append(Int32(-2 - shape))
+            where !model.collisionExcludedStatic.contains(
+                local << 32 | UInt64(UInt32(shape)))
+            {
+                a.append(Int32(body))
+                b.append(Int32(-2 - shape))
             }
         }
         for i in bodies.indices {
@@ -49,7 +55,8 @@ func steelInternalPairs(model: SteelModel, response: [Bool],
                 let lj = UInt64(UInt32(bodies[j] % perWorld))
                 let key = min(li, lj) << 32 | max(li, lj)
                 guard !model.collisionExcluded.contains(key) else { continue }
-                a.append(Int32(bodies[i])); b.append(Int32(bodies[j]))
+                a.append(Int32(bodies[i]))
+                b.append(Int32(bodies[j]))
             }
         }
     }

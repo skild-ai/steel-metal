@@ -8,10 +8,11 @@ final class SceneReplicationTests: XCTestCase {
         let body = source.addBody(
             size: F3(repeating: 0.2), density: 1, friction: 1,
             position: F3(0.25, -0.5, 0.75))
-        source.addJoint(SceneJoint(
-            bodyA: -1, bodyB: body, rA: F3(0.25, -0.5, 0.75),
-            rB: .zero, stiffnessLin: .infinity,
-            stiffnessAng: .infinity))
+        source.addJoint(
+            SceneJoint(
+                bodyA: -1, bodyB: body, rA: F3(0.25, -0.5, 0.75),
+                rB: .zero, stiffnessLin: .infinity,
+                stiffnessAng: .infinity))
 
         let result = source.replicated(
             count: 96, spacing: F3(10, 10, 0), columns: 10)
@@ -51,20 +52,22 @@ final class SceneReplicationTests: XCTestCase {
             radius: 0.02, mass: 0.01, friction: 2,
             position: F3(0.25, 0, 0.55))
         for collider in source.colliders.indices
-            where [p0, p1, p2].contains(source.colliders[collider].body) {
+        where [p0, p1, p2].contains(source.colliders[collider].body) {
             source.colliders[collider].collisionGroup = 2
         }
         source.addTri(SceneTri(ids: (p0, p1, p2)))
-        source.addJoint(SceneJoint(
-            bodyA: -1, bodyB: robot, rA: F3(0, 0, 0.5), rB: .zero,
-            stiffnessLin: .infinity, stiffnessAng: .infinity))
+        source.addJoint(
+            SceneJoint(
+                bodyA: -1, bodyB: robot, rA: F3(0, 0, 0.5), rB: .zero,
+                stiffnessLin: .infinity, stiffnessAng: .infinity))
         source.addCollisionExclusion(bodyA: robot, bodyB: mouth)
-        source.rigidMeshes.append(SceneRigidMesh(
-            body: mouth,
-            mesh: SurfaceMesh(
-                vertices: [.zero, F3(1, 0, 0), F3(0, 1, 0)],
-                normals: [F3(0, 0, 1), F3(0, 0, 1), F3(0, 0, 1)],
-                triangles: [(0, 1, 2)])))
+        source.rigidMeshes.append(
+            SceneRigidMesh(
+                body: mouth,
+                mesh: SurfaceMesh(
+                    vertices: [.zero, F3(1, 0, 0), F3(0, 1, 0)],
+                    normals: [F3(0, 0, 1), F3(0, 0, 1), F3(0, 0, 1)],
+                    triangles: [(0, 1, 2)])))
 
         let result = source.replicated(
             count: 3, spacing: F3(0, 10, 0), includeVisuals: false)
@@ -87,7 +90,8 @@ final class SceneReplicationTests: XCTestCase {
             let groups = source.colliders.indices.map {
                 result.scene.colliders[replica.collider($0)].collisionGroup
             }
-            XCTAssertEqual(groups, source.colliders.map(\.collisionGroup),
+            XCTAssertEqual(
+                groups, source.colliders.map(\.collisionGroup),
                 "replication must not flatten robot/mouth/shared domains")
         }
     }

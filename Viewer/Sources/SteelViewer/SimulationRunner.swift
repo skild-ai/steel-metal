@@ -69,8 +69,9 @@ public final class SimulationRunner: @unchecked Sendable {
         self.session = session
         self.ring = ring
         self.posesFromSolver = posesFromSolver
-        shared = Snapshot(time: session.time, frame: session.frame, statistics: session.statistics,
-                          settings: session.settings, isPlaying: playing, speed: 1)
+        shared = Snapshot(
+            time: session.time, frame: session.frame, statistics: session.statistics,
+            settings: session.settings, isPlaying: playing, speed: 1)
         shared.solverPath = session.solverPath
         commands = [.setPlaying(playing)]
     }
@@ -149,7 +150,11 @@ public final class SimulationRunner: @unchecked Sendable {
             for command in pending {
                 switch command {
                 case .setPlaying(let value):
-                    if value != playing { lastTick = .now; owed = 0; window = (.now, 0) }
+                    if value != playing {
+                        lastTick = .now
+                        owed = 0
+                        window = (.now, 0)
+                    }
                     playing = value
                 case .setSpeed(let value):
                     speed = value

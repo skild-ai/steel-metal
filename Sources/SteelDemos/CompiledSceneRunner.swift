@@ -31,8 +31,9 @@ public struct CompiledSceneRunner {
         var state = compiled.initialState
         let contacts = compiled.contacts.map(DemoContacts.init(binding:))
         func makeSolver() throws -> DemoSolver {
-            try DemoSolver(model: compiled.model, state: state, options: compiled.options, capacity: capacity,
-                           backend: backend, contacts: contacts)
+            try DemoSolver(
+                model: compiled.model, state: state, options: compiled.options, capacity: capacity,
+                backend: backend, contacts: contacts)
         }
         var solver = try makeSolver()
         for frame in 0..<frames {

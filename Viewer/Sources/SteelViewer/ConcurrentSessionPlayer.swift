@@ -93,10 +93,11 @@ public final class ConcurrentSessionPlayer: Player {
         let snapshot = runner.snapshot
         let stats = snapshot.statistics
         func known(_ value: Double) -> Double? { value.isFinite ? value : nil }
-        var status = PlayerStatus(title: content.name, backend: snapshot.settings.solverName,
-                                  worlds: content.worlds, time: snapshot.time, frame: snapshot.frame,
-                                  isPlaying: playing, speed: requestedSpeed,
-                                  error: snapshot.error ?? drawError, notes: content.notes)
+        var status = PlayerStatus(
+            title: content.name, backend: snapshot.settings.solverName,
+            worlds: content.worlds, time: snapshot.time, frame: snapshot.frame,
+            isPlaying: playing, speed: requestedSpeed,
+            error: snapshot.error ?? drawError, notes: content.notes)
         status.substeps = snapshot.settings.substeps
         status.solverPath = snapshot.solverPath
         status.notices = snapshot.notices
@@ -148,17 +149,21 @@ extension ConcurrentSessionPlayer {
     /// A player for `content` with a fresh session and render scene and `settings` applied, its
     /// meshes showing `textures` (those of the renderer that will draw it); throws when the
     /// settings do not fit the content (nothing is substituted).
-    public static func make(_ content: ViewerContent, settings: SimulationSettings, playing: Bool, speed: Double,
-                            textures: SceneTextures) throws -> ConcurrentSessionPlayer {
+    public static func make(
+        _ content: ViewerContent, settings: SimulationSettings, playing: Bool, speed: Double,
+        textures: SceneTextures
+    ) throws -> ConcurrentSessionPlayer {
         let session = try content.makeSession(backend: settings.backend)
         do {
             try session.apply(settings)
         } catch {
             throw ViewerError.invalidArgument("the current solver settings do not fit the rebuilt scene: \(error)")
         }
-        let scene = try RenderScene(device: textures.device, visuals: content.visuals, worlds: content.worlds,
-                                    poses: session.bodyPoses(), textures: textures)
-        let player = try ConcurrentSessionPlayer(session: session, content: content, renderScene: scene, playing: playing)
+        let scene = try RenderScene(
+            device: textures.device, visuals: content.visuals, worlds: content.worlds,
+            poses: session.bodyPoses(), textures: textures)
+        let player = try ConcurrentSessionPlayer(
+            session: session, content: content, renderScene: scene, playing: playing)
         player.speed = speed
         return player
     }

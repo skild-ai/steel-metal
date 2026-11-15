@@ -37,10 +37,12 @@ public final class HeadlessCapture {
         let pixels = try render()
         let size = CGSize(width: pixels.width, height: pixels.height)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: pixels.width, height: pixels.height, bitsPerComponent: 8,
-                                      bytesPerRow: pixels.bytesPerRow, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-              let data = context.data else {
+            let context = CGContext(
+                data: nil, width: pixels.width, height: pixels.height, bitsPerComponent: 8,
+                bytesPerRow: pixels.bytesPerRow, space: space,
+                bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+            let data = context.data
+        else {
             throw ViewerError.rendering("cannot make a \(pixels.width)x\(pixels.height) image context")
         }
         // Both are BGRA rows, top row first.
@@ -57,7 +59,8 @@ public final class HeadlessCapture {
     /// Writes `image()` as a PNG.
     public func writePNG(to url: URL) throws {
         let image = try image()
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else {
             throw ViewerError.rendering("cannot write \(url.path)")
         }
         CGImageDestinationAddImage(destination, image, nil)

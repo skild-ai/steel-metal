@@ -34,15 +34,17 @@ final class SteelDemoSceneTests: XCTestCase {
         guard let scene = Demos.make("dominoes", scale: 1, params: [:]) else {
             return XCTFail("missing dominoes demo")
         }
-        guard let sceneBody = scene.bodies.firstIndex(where: {
-            simd_length($0.velocity) > 0
-        }) else {
+        guard
+            let sceneBody = scene.bodies.firstIndex(where: {
+                simd_length($0.velocity) > 0
+            })
+        else {
             return XCTFail("dominoes has no authored starter velocity")
         }
         let compiled = try SteelSceneCompiler.compile(
             from: scene, budget: .cpu)
         guard let body = compiled.bodyMap.steelBodyOfSceneBody[sceneBody],
-              let joint = compiled.model.jointChild.firstIndex(of: Int32(body))
+            let joint = compiled.model.jointChild.firstIndex(of: Int32(body))
         else { return XCTFail("starter body missing from Steel mapping") }
         let ds = Int(compiled.model.jointQdStart[joint])
         let expected = scene.bodies[sceneBody].velocity
@@ -57,23 +59,27 @@ final class SteelDemoSceneTests: XCTestCase {
             cargo.bodies[$0].isDynamic
         }
         XCTAssertEqual(cargoBodies.count, 8)
-        XCTAssertTrue(cargo.joints.isEmpty,
-                      "ordinary cargo stacks must not use joints")
-        XCTAssertEqual(Set(cargoBodies.map { cargo.bodies[$0].size }).count,
-                       1, "cargo totes must share one stackable design")
+        XCTAssertTrue(
+            cargo.joints.isEmpty,
+            "ordinary cargo stacks must not use joints")
+        XCTAssertEqual(
+            Set(cargoBodies.map { cargo.bodies[$0].size }).count,
+            1, "cargo totes must share one stackable design")
         let colliderGroups = Dictionary(grouping: cargo.colliders, by: \.body)
         for body in cargoBodies {
             let colliders = colliderGroups[body] ?? []
-            XCTAssertEqual(colliders.count, 9,
-                           "each open tote is floor + four walls + four rims")
+            XCTAssertEqual(
+                colliders.count, 9,
+                "each open tote is floor + four walls + four rims")
         }
 
         let robot = try XCTUnwrap(Demos.make("robotdrop"))
         XCTAssertGreaterThanOrEqual(robot.joints.count, 10)
         let jointed = Set(robot.joints.flatMap { [$0.bodyA, $0.bodyB] })
-        XCTAssertTrue(robot.bodies.indices.contains { index in
-            robot.bodies[index].isDynamic && !jointed.contains(index)
-        }, "robotdrop needs a free body colliding with the articulation")
+        XCTAssertTrue(
+            robot.bodies.indices.contains { index in
+                robot.bodies[index].isDynamic && !jointed.contains(index)
+            }, "robotdrop needs a free body colliding with the articulation")
 
     }
 
@@ -109,18 +115,23 @@ final class SteelDemoSceneTests: XCTestCase {
                 peakContacts = max(peakContacts, contacts.count)
                 try solver.step(&state, contacts: contacts, dt: 1.0 / 240.0)
                 if step.isMultiple(of: 30) {
-                    XCTAssertTrue(state.q.allSatisfy(\.isFinite),
-                                  "\(name): non-finite coordinates")
-                    XCTAssertTrue(state.qd.allSatisfy(\.isFinite),
-                                  "\(name): non-finite velocity")
+                    XCTAssertTrue(
+                        state.q.allSatisfy(\.isFinite),
+                        "\(name): non-finite coordinates")
+                    XCTAssertTrue(
+                        state.qd.allSatisfy(\.isFinite),
+                        "\(name): non-finite velocity")
                 }
             }
-            XCTAssertGreaterThan(peakContacts, 0,
-                                 "\(name): scenario never made contact")
-            XCTAssertFalse(solver.rowCapacityUsage[0].overflowed,
-                           "\(name): row capacity overflow")
-            XCTAssertTrue(state.qd.allSatisfy(\.isFinite),
-                          "\(name): non-finite final velocity")
+            XCTAssertGreaterThan(
+                peakContacts, 0,
+                "\(name): scenario never made contact")
+            XCTAssertFalse(
+                solver.rowCapacityUsage[0].overflowed,
+                "\(name): row capacity overflow")
+            XCTAssertTrue(
+                state.qd.allSatisfy(\.isFinite),
+                "\(name): non-finite final velocity")
         }
     }
 
@@ -128,8 +139,9 @@ final class SteelDemoSceneTests: XCTestCase {
         let rate = Int(ProcessInfo.processInfo.environment["STEEL_ROBOT_DROP_RATE"] ?? "240") ?? 240
         precondition(rate > 0)
         let scene = Demos.robotDrop(scale: 2)
-        XCTAssertTrue(scene.collisionExclusions.isEmpty,
-                      "robot limbs must use self-collision, not blanket exclusions")
+        XCTAssertTrue(
+            scene.collisionExclusions.isEmpty,
+            "robot limbs must use self-collision, not blanket exclusions")
         let compiled = try SteelSceneCompiler.compile(
             from: scene, gravity: F3(0, 0, scene.settings.gravity),
             budget: .cpu)
@@ -154,13 +166,14 @@ final class SteelDemoSceneTests: XCTestCase {
         var peakStepEnergyGain: Double = 0
         var energyAtPeak = initialEnergy
         var sawSelfContact = false
-        let directlyJointed = Set(scene.joints.map { joint -> UInt64 in
-            let lo = UInt64(UInt32(min(joint.bodyA, joint.bodyB)))
-            let hi = UInt64(UInt32(max(joint.bodyA, joint.bodyB)))
-            return lo << 32 | hi
-        })
+        let directlyJointed = Set(
+            scene.joints.map { joint -> UInt64 in
+                let lo = UInt64(UInt32(min(joint.bodyA, joint.bodyB)))
+                let hi = UInt64(UInt32(max(joint.bodyA, joint.bodyB)))
+                return lo << 32 | hi
+            })
 
-        for step in 0..<10*rate {
+        for step in 0..<10 * rate {
             let poses = solver.bodyPoseStream(
                 state,
                 sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
@@ -168,11 +181,13 @@ final class SteelDemoSceneTests: XCTestCase {
                 poses: poses,
                 capacity: capacity.maxContactPairsPerWorld * 8)
             if step == 0 {
-                XCTAssertEqual(contacts.count, 0,
+                XCTAssertEqual(
+                    contacts.count, 0,
                     "robotdrop must not start with overlapping geometry")
             }
             for (index, contact) in contacts.records
-                .prefix(contacts.count).enumerated() {
+                .prefix(contacts.count).enumerated()
+            {
                 let lengthSquared = simd_length_squared(contact.normal)
                 guard lengthSquared.isFinite, lengthSquared > 1e-12 else {
                     return XCTFail(
@@ -185,29 +200,37 @@ final class SteelDemoSceneTests: XCTestCase {
                 let bodyB = scene.colliders[Int(contact.shapeB)].body
                 let lo = UInt64(UInt32(min(bodyA, bodyB)))
                 let hi = UInt64(UInt32(max(bodyA, bodyB)))
-                XCTAssertFalse(directlyJointed.contains(lo << 32 | hi),
+                XCTAssertFalse(
+                    directlyJointed.contains(lo << 32 | hi),
                     "directly jointed links should be filtered from contact")
-                let inFirstRobot = (1...15).contains(bodyA)
+                let inFirstRobot =
+                    (1...15).contains(bodyA)
                     && (1...15).contains(bodyB)
-                let inSecondRobot = (16...30).contains(bodyA)
+                let inSecondRobot =
+                    (16...30).contains(bodyA)
                     && (16...30).contains(bodyB)
                 sawSelfContact = sawSelfContact || inFirstRobot || inSecondRobot
             }
             try solver.step(&state, contacts: contacts, dt: 1.0 / Float(rate))
-            XCTAssertTrue(state.q.allSatisfy(\.isFinite),
-                          "robotdrop produced a non-finite pose at step \(step)")
-            XCTAssertTrue(state.qd.allSatisfy(\.isFinite),
-                          "robotdrop produced a non-finite velocity at step \(step)")
+            XCTAssertTrue(
+                state.q.allSatisfy(\.isFinite),
+                "robotdrop produced a non-finite pose at step \(step)")
+            XCTAssertTrue(
+                state.qd.allSatisfy(\.isFinite),
+                "robotdrop produced a non-finite velocity at step \(step)")
             let sample = audit.measure(solver, state)
             peakEnergy = max(peakEnergy, sample.energy)
-            peakStepEnergyGain = max(peakStepEnergyGain, sample.energy-previousEnergy)
+            peakStepEnergyGain = max(peakStepEnergyGain, sample.energy - previousEnergy)
             previousEnergy = sample.energy
-            if step >= 9*rate {
+            if step >= 9 * rate {
                 for body in 0..<compiled.model.bodyCount {
                     let art = Int(compiled.model.jointArticulation[body])
                     let v = solver.bodyV[body]
-                    let comV = v.lin + simd_cross(v.ang,
-                        solver.bodyComWorld[body]-solver.articulationOrigin[art])
+                    let comV =
+                        v.lin
+                        + simd_cross(
+                            v.ang,
+                            solver.bodyComWorld[body] - solver.articulationOrigin[art])
                     finalSecondMaxCOMSpeed = max(finalSecondMaxCOMSpeed, simd_length(comV))
                 }
             }
@@ -220,29 +243,38 @@ final class SteelDemoSceneTests: XCTestCase {
             }
         }
         print("robotdrop rate=\(rate) Hz")
-        print(String(format: "robotdrop peak generalized speed %.3f at step %d; final %.3f",
-                     peakSpeed, peakStep,
-                     state.qd.reduce(Float(0)) { max($0, abs($1)) }))
-        print("robotdrop impact audit: peak DOF=\(peakDof), energy at speed peak/initial=\(energyAtPeak/initialEnergy), largest step energy gain/initial=\(peakStepEnergyGain/initialEnergy)")
-        XCTAssertTrue(sawSelfContact,
-                      "non-neighboring links never exercised self-collision")
+        print(
+            String(
+                format: "robotdrop peak generalized speed %.3f at step %d; final %.3f",
+                peakSpeed, peakStep,
+                state.qd.reduce(Float(0)) { max($0, abs($1)) }))
+        print(
+            "robotdrop impact audit: peak DOF=\(peakDof), energy at speed peak/initial=\(energyAtPeak/initialEnergy), largest step energy gain/initial=\(peakStepEnergyGain/initialEnergy)"
+        )
+        XCTAssertTrue(
+            sawSelfContact,
+            "non-neighboring links never exercised self-collision")
         XCTAssertFalse(solver.rowCapacityUsage[0].overflowed)
         // A common ceiling on generalized speeds mixes translation, body
         // rotation and relative joint rotation. The pre-change solver already
         // reaches 102.8 rad/s at 960 Hz without exceeding its initial energy.
         // Keep speed diagnostic; additionally reject energy re-created after
         // impact dissipation, even if it stays below the initial-energy bound.
-        XCTAssertLessThanOrEqual(peakStepEnergyGain, 0.01 * initialEnergy,
-                                 "robotdrop injected excessive mechanical energy in one step")
+        XCTAssertLessThanOrEqual(
+            peakStepEnergyGain, 0.01 * initialEnergy,
+            "robotdrop injected excessive mechanical energy in one step")
         // This scene also contains free rolling and undamped joint modes.
         // Neither mixed qd nor every COM has a prescribed finite rest time.
         // Keep both historical diagnostics visible. Independent capsule,
         // rotor and pendulum tests check these motions analytically; sustained
         // loaded-support tests retain explicit slip/tilt/penetration gates.
         let finalMixedSpeed = state.qd.map(abs).max() ?? 0
-        print("robotdrop physical gates: final-second max COM speed \(finalSecondMaxCOMSpeed) m/s; peak/initial energy \(peakEnergy/initialEnergy); legacy endpoint <25: \(finalMixedSpeed < 25); legacy COM <0.01: \(finalSecondMaxCOMSpeed < 0.01)")
-        XCTAssertLessThanOrEqual(peakEnergy, 1.01*initialEnergy,
-                                "robotdrop generated excess mechanical energy")
+        print(
+            "robotdrop physical gates: final-second max COM speed \(finalSecondMaxCOMSpeed) m/s; peak/initial energy \(peakEnergy/initialEnergy); legacy endpoint <25: \(finalMixedSpeed < 25); legacy COM <0.01: \(finalSecondMaxCOMSpeed < 0.01)"
+        )
+        XCTAssertLessThanOrEqual(
+            peakEnergy, 1.01 * initialEnergy,
+            "robotdrop generated excess mechanical energy")
     }
 
     func testCargoOpenTotesNestInTwoStacks() throws {
@@ -273,8 +305,9 @@ final class SteelDemoSceneTests: XCTestCase {
         let final = solver.bodyPoseStream(
             state,
             sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
-        let positionByBody = Dictionary(uniqueKeysWithValues:
-            final.records.map { ($0.body, $0.position) })
+        let positionByBody = Dictionary(
+            uniqueKeysWithValues:
+                final.records.map { ($0.body, $0.position) })
         let caseBodies = scene.bodies.indices.filter { scene.bodies[$0].isDynamic }
         let leftZ = caseBodies.filter { scene.bodies[$0].position.x < 0 }
             .compactMap { positionByBody[$0]?.z }
@@ -295,8 +328,9 @@ final class SteelDemoSceneTests: XCTestCase {
         for collider in scene.colliders where scene.bodies[collider.body].isDynamic {
             let angle = 2 * acos(min(abs(collider.localRotation.real), 1))
             if angle > 0.01 {
-                XCTAssertGreaterThan(tan(angle), collider.friction,
-                                     "nesting taper is statically self-locking")
+                XCTAssertGreaterThan(
+                    tan(angle), collider.friction,
+                    "nesting taper is statically self-locking")
             }
         }
         let compiled = try SteelSceneCompiler.compile(
@@ -345,17 +379,22 @@ final class SteelDemoSceneTests: XCTestCase {
         let final = solver.bodyPoseStream(
             state,
             sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
-        let finalByBody = Dictionary(uniqueKeysWithValues:
-            final.records.map { ($0.body, $0.position) })
-        let selectedRise = try XCTUnwrap(finalByBody[selected.body]).z
+        let finalByBody = Dictionary(
+            uniqueKeysWithValues:
+                final.records.map { ($0.body, $0.position) })
+        let selectedRise =
+            try XCTUnwrap(finalByBody[selected.body]).z
             - selected.position.z
-        let carriedRise = left.filter { $0.body != selected.body }.map {
-            (finalByBody[$0.body]?.z ?? $0.position.z) - $0.position.z
-        }.max() ?? 0
-        XCTAssertGreaterThan(selectedRise, 0.5,
-                             "dragged tote did not release upward")
-        XCTAssertLessThan(carriedRise, 0.15,
-                          "dragged tote carried the nested stack with it")
+        let carriedRise =
+            left.filter { $0.body != selected.body }.map {
+                (finalByBody[$0.body]?.z ?? $0.position.z) - $0.position.z
+            }.max() ?? 0
+        XCTAssertGreaterThan(
+            selectedRise, 0.5,
+            "dragged tote did not release upward")
+        XCTAssertLessThan(
+            carriedRise, 0.15,
+            "dragged tote carried the nested stack with it")
     }
 
     func testCargoStackStartsWithoutInterTotePenetration() throws {
@@ -367,10 +406,15 @@ final class SteelDemoSceneTests: XCTestCase {
         let poses = solver.bodyPoseStream(
             compiled.initialState,
             sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
-        let poseByBody = Dictionary(uniqueKeysWithValues: poses.records.map {
-            ($0.body, Transform(position: $0.position,
-                                rotation: $0.rotation))
-        })
+        let poseByBody = Dictionary(
+            uniqueKeysWithValues: poses.records.map {
+                (
+                    $0.body,
+                    Transform(
+                        position: $0.position,
+                        rotation: $0.rotation)
+                )
+            })
         let producer = try RigidContactCPUProducer(scene: scene)
         let contacts = try producer.detect(poses: poses, capacity: 1024)
 
@@ -383,18 +427,22 @@ final class SteelDemoSceneTests: XCTestCase {
             let bodyA = colliderA.body
             let bodyB = colliderB.body
             guard bodyA != bodyB,
-                  scene.bodies[bodyA].isDynamic,
-                  scene.bodies[bodyB].isDynamic,
-                  let poseA = poseByBody[bodyA],
-                  let poseB = poseByBody[bodyB] else { continue }
-            let pointA = poseA.point(record.pointA)
+                scene.bodies[bodyA].isDynamic,
+                scene.bodies[bodyB].isDynamic,
+                let poseA = poseByBody[bodyA],
+                let poseB = poseByBody[bodyB]
+            else { continue }
+            let pointA =
+                poseA.point(record.pointA)
                 + record.thicknessA * record.normal
-            let pointB = poseB.point(record.pointB)
+            let pointB =
+                poseB.point(record.pointB)
                 - record.thicknessB * record.normal
             let penetration = simd_dot(record.normal, pointA - pointB)
             if penetration > deepestInterTotePenetration {
                 deepestInterTotePenetration = penetration
-                deepestPair = "bodies \(bodyA)/\(bodyB), colliders "
+                deepestPair =
+                    "bodies \(bodyA)/\(bodyB), colliders "
                     + "\(record.shapeA)/\(record.shapeB)"
             }
         }
@@ -406,8 +454,9 @@ final class SteelDemoSceneTests: XCTestCase {
     func stepScene(_ name: String, _ scene: PhysicsScene, gpu: Bool) throws {
         // Mirror the app's backend choice: big scenes run the CPU solver
         // with the relaxed tree budget (whole welded assemblies).
-        let forceMetalBudget = ProcessInfo.processInfo.environment[
-            "STEEL_SCENE_TREE_BUDGET"] == "metal"
+        let forceMetalBudget =
+            ProcessInfo.processInfo.environment[
+                "STEEL_SCENE_TREE_BUDGET"] == "metal"
         let compiled = try SteelSceneCompiler.compile(
             from: scene, worlds: 1,
             gravity: F3(0, 0, scene.settings.gravity),
@@ -416,27 +465,32 @@ final class SteelDemoSceneTests: XCTestCase {
         var options = SteelOptions()
         // Row demand scales with the scene: 3 rows per contact, up to
         // 8 corner contacts per touching pair plus ground contacts.
-        let capacity = SteelCapacity(maxRowsPerWorld: max(
-            compiled.recommendedRowsPerWorld,
-            model.bodyCount * 60))
+        let capacity = SteelCapacity(
+            maxRowsPerWorld: max(
+                compiled.recommendedRowsPerWorld,
+                model.bodyCount * 60))
         let contactProducer = try RigidContactCPUProducer(scene: scene)
         let environment = ProcessInfo.processInfo.environment
         // Default to the app's production preset. Environment overrides let
         // focused diagnostics exercise a different explicit public budget.
         options.iterations = Int(environment["STEEL_SCENE_ITERATIONS"] ?? "") ?? 2
-        options.velocityIterations = Int(
-            environment["STEEL_SCENE_VELOCITY_ITERATIONS"] ?? "") ?? 1
-        options.closureExtraIterations = Int(
-            environment["STEEL_SCENE_CLOSURE_ITERATIONS"] ?? "") ?? 0
-        options.angularDamping = Float(
-            environment["STEEL_SCENE_ANGULAR_DAMPING"] ?? "")
+        options.velocityIterations =
+            Int(
+                environment["STEEL_SCENE_VELOCITY_ITERATIONS"] ?? "") ?? 1
+        options.closureExtraIterations =
+            Int(
+                environment["STEEL_SCENE_CLOSURE_ITERATIONS"] ?? "") ?? 0
+        options.angularDamping =
+            Float(
+                environment["STEEL_SCENE_ANGULAR_DAMPING"] ?? "")
             ?? options.angularDamping
         var state = compiled.initialState
         let explicitSubsteps = Int(
             environment["STEEL_SCENE_SUBSTEPS"] ?? "")
-        let dt: Float = explicitSubsteps.map {
-            Float(scene.settings.dt) / Float(max($0, 1))
-        } ?? (1.0 / 240.0)
+        let dt: Float =
+            explicitSubsteps.map {
+                Float(scene.settings.dt) / Float(max($0, 1))
+            } ?? (1.0 / 240.0)
 
         // Long horizon, sampled in chunks. The gate is a velocity envelope:
         // chaotic piles reshuffle and pendulums swing forever (both are
@@ -446,7 +500,8 @@ final class SteelDemoSceneTests: XCTestCase {
         // proved chaos-brittle — see the release-build gauntlet history.
         let big = model.bodyCount > 1000
         let chunk = 120
-        let totalSteps = Int(environment["STEEL_SCENE_STEPS"] ?? "")
+        let totalSteps =
+            Int(environment["STEEL_SCENE_STEPS"] ?? "")
             ?? (big ? 720 : 1200)
         let chunks = max(1, totalSteps / chunk)
         // Preserve the original gate for ordinary scenes while allowing
@@ -457,24 +512,32 @@ final class SteelDemoSceneTests: XCTestCase {
         }
 
         func checkChunk(_ done: Int) {
-            XCTAssertTrue(state.q.allSatisfy { $0.isFinite },
-                          "\(name): non-finite state after \(done) steps")
-            XCTAssertTrue(state.qd.allSatisfy(\.isFinite),
-                          "\(name): non-finite velocity after \(done) steps")
-            guard let worst = state.qd.enumerated().max(by: {
-                abs($0.element) / velocityCaps[$0.offset]
-                    < abs($1.element) / velocityCaps[$1.offset]
-            }), abs(worst.element) >= velocityCaps[worst.offset] else { return }
-            let joint = (0..<model.jointCount).first {
-                Int(model.jointQdStart[$0]) <= worst.offset
-                    && worst.offset < Int(model.jointQdStart[$0 + 1])
-            } ?? -1
+            XCTAssertTrue(
+                state.q.allSatisfy { $0.isFinite },
+                "\(name): non-finite state after \(done) steps")
+            XCTAssertTrue(
+                state.qd.allSatisfy(\.isFinite),
+                "\(name): non-finite velocity after \(done) steps")
+            guard
+                let worst = state.qd.enumerated().max(by: {
+                    abs($0.element) / velocityCaps[$0.offset]
+                        < abs($1.element) / velocityCaps[$1.offset]
+                }), abs(worst.element) >= velocityCaps[worst.offset]
+            else { return }
+            let joint =
+                (0..<model.jointCount).first {
+                    Int(model.jointQdStart[$0]) <= worst.offset
+                        && worst.offset < Int(model.jointQdStart[$0 + 1])
+                } ?? -1
             let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
-            let sceneBody = body >= 0
+            let sceneBody =
+                body >= 0
                 ? compiled.bodyMap.sceneBodyOfSteelBody[body] : -1
             let art = joint >= 0 ? Int(model.jointArticulation[joint]) : -1
             let type = joint >= 0 ? model.jointType[joint] : -1
-            XCTFail("\(name): max|qd|=\(abs(worst.element)) after \(done) steps, dof \(worst.offset), joint \(joint), type \(type), body \(body)/scene \(sceneBody), articulation \(art) (explosion)")
+            XCTFail(
+                "\(name): max|qd|=\(abs(worst.element)) after \(done) steps, dof \(worst.offset), joint \(joint), type \(type), body \(body)/scene \(sceneBody), articulation \(art) (explosion)"
+            )
         }
         if gpu {
             guard MTLCreateSystemDefaultDevice() != nil else {
@@ -489,14 +552,17 @@ final class SteelDemoSceneTests: XCTestCase {
             // scenes without changing RigidContactGPUProducer's global AVBD default.
             let collisionProducer = try RigidContactGPUProducer(
                 scene: scene, maxPairsPerBody: 48)
-            let useCPUContacts = environment["STEEL_SCENE_GPU_CONTACTS"]
+            let useCPUContacts =
+                environment["STEEL_SCENE_GPU_CONTACTS"]
                 == "cpu"
             solver.upload(state)
             var peakSpeed: Float = 0
             var peakSpeedStep = 0
             var peakRows: Int32 = 0
             defer {
-                print("gauntlet GPU metrics \(name): peak|qd|=\(peakSpeed) at step \(peakSpeedStep), final|qd|=\(state.qd.map(abs).max() ?? 0), peak rows=\(peakRows)")
+                print(
+                    "gauntlet GPU metrics \(name): peak|qd|=\(peakSpeed) at step \(peakSpeedStep), final|qd|=\(state.qd.map(abs).max() ?? 0), peak rows=\(peakRows)"
+                )
             }
             for c in 1...chunks {
                 for local in 0..<chunk {
@@ -509,12 +575,14 @@ final class SteelDemoSceneTests: XCTestCase {
                             poses: poses,
                             capacity:
                                 capacity.maxContactPairsPerWorld * 8)
-                        try solver.run(steps: 1, dt: dt,
-                                       contacts: contacts)
+                        try solver.run(
+                            steps: 1, dt: dt,
+                            contacts: contacts)
                     } else {
                         collisionProducer.setDrivenBodyStates(poses.records)
                         try collisionProducer.synchronize()
-                        let contacts = try collisionProducer
+                        let contacts =
+                            try collisionProducer
                             .detectRigidContactsMetal()
                         try solver.run(
                             steps: 1, dt: dt,
@@ -535,46 +603,60 @@ final class SteelDemoSceneTests: XCTestCase {
                         peakSpeed = speed
                         peakSpeedStep = (c - 1) * chunk + local + 1
                     }
-                    peakRows = max(peakRows, solver.bRowCount.contents()
-                        .assumingMemoryBound(to: Int32.self).pointee)
+                    peakRows = max(
+                        peakRows,
+                        solver.bRowCount.contents()
+                            .assumingMemoryBound(to: Int32.self).pointee)
                     if let bad = state.qd.firstIndex(where: { !$0.isFinite }) {
-                        let joint = (0..<model.jointCount).first {
-                            Int(model.jointQdStart[$0]) <= bad
-                                && bad < Int(model.jointQdStart[$0 + 1])
-                        } ?? -1
+                        let joint =
+                            (0..<model.jointCount).first {
+                                Int(model.jointQdStart[$0]) <= bad
+                                    && bad < Int(model.jointQdStart[$0 + 1])
+                            } ?? -1
                         let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
-                        XCTFail("\(name): Metal non-finite qd[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body)")
+                        XCTFail(
+                            "\(name): Metal non-finite qd[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body)"
+                        )
                         return
                     }
                     if let bad = state.q.firstIndex(where: { !$0.isFinite }) {
-                        let joint = (0..<model.jointCount).first {
-                            Int(model.jointQStart[$0]) <= bad
-                                && bad < Int(model.jointQStart[$0 + 1])
-                        } ?? -1
+                        let joint =
+                            (0..<model.jointCount).first {
+                                Int(model.jointQStart[$0]) <= bad
+                                    && bad < Int(model.jointQStart[$0 + 1])
+                            } ?? -1
                         let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
                         let ds = joint >= 0 ? Int(model.jointQdStart[joint]) : 0
                         let de = joint >= 0 ? Int(model.jointQdStart[joint + 1]) : 0
-                        let jointSpeed = ds < de
+                        let jointSpeed =
+                            ds < de
                             ? state.qd[ds..<de].map(abs).max() ?? 0 : 0
-                        XCTFail("\(name): Metal non-finite q[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body), speed \(jointSpeed)")
+                        XCTFail(
+                            "\(name): Metal non-finite q[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body), speed \(jointSpeed)"
+                        )
                         return
                     }
                     if let worst = state.qd.enumerated().max(by: {
                         abs($0.element) / velocityCaps[$0.offset]
                             < abs($1.element) / velocityCaps[$1.offset]
                     }), abs(worst.element) >= velocityCaps[worst.offset] {
-                        let joint = (0..<model.jointCount).first {
-                            Int(model.jointQdStart[$0]) <= worst.offset
-                                && worst.offset < Int(model.jointQdStart[$0 + 1])
-                        } ?? -1
+                        let joint =
+                            (0..<model.jointCount).first {
+                                Int(model.jointQdStart[$0]) <= worst.offset
+                                    && worst.offset < Int(model.jointQdStart[$0 + 1])
+                            } ?? -1
                         let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
-                        let art = joint >= 0
+                        let art =
+                            joint >= 0
                             ? Int(model.jointArticulation[joint]) : -1
                         let type = joint >= 0 ? model.jointType[joint] : -1
-                        let dofs = art >= 0
+                        let dofs =
+                            art >= 0
                             ? model.articulationDofCount[art] : -1
                         let armature = model.armature[worst.offset]
-                        XCTFail("\(name): Metal max|qd|=\(abs(worst.element)) at step \((c - 1) * chunk + local + 1), dof \(worst.offset), joint \(joint), type \(type), body \(body)/scene \(body >= 0 ? compiled.bodyMap.sceneBodyOfSteelBody[body] : -1), articulation \(art) (\(dofs) dofs), armature \(armature), dt \(dt)")
+                        XCTFail(
+                            "\(name): Metal max|qd|=\(abs(worst.element)) at step \((c - 1) * chunk + local + 1), dof \(worst.offset), joint \(joint), type \(type), body \(body)/scene \(body >= 0 ? compiled.bodyMap.sceneBodyOfSteelBody[body] : -1), articulation \(art) (\(dofs) dofs), armature \(armature), dt \(dt)"
+                        )
                         return
                     }
                 }
@@ -582,8 +664,9 @@ final class SteelDemoSceneTests: XCTestCase {
                 if !state.q.allSatisfy({ $0.isFinite }) { return }
             }
         } else {
-            let solver = SteelCPUSolver(model: model, options: options,
-                                       capacity: capacity)
+            let solver = SteelCPUSolver(
+                model: model, options: options,
+                capacity: capacity)
             for c in 1...chunks {
                 for local in 0..<chunk {
                     let poses = solver.bodyPoseStream(
@@ -595,27 +678,35 @@ final class SteelDemoSceneTests: XCTestCase {
                         capacity: capacity.maxContactPairsPerWorld * 8)
                     try solver.step(&state, contacts: contacts, dt: dt)
                     if let bad = state.qd.firstIndex(where: { !$0.isFinite }) {
-                        let joint = (0..<model.jointCount).first {
-                            Int(model.jointQdStart[$0]) <= bad
-                                && bad < Int(model.jointQdStart[$0 + 1])
-                        } ?? -1
+                        let joint =
+                            (0..<model.jointCount).first {
+                                Int(model.jointQdStart[$0]) <= bad
+                                    && bad < Int(model.jointQdStart[$0 + 1])
+                            } ?? -1
                         let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
-                        XCTFail("\(name): non-finite qd[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body)")
+                        XCTFail(
+                            "\(name): non-finite qd[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body)"
+                        )
                         return
                     }
                     if let bad = state.q.firstIndex(where: { !$0.isFinite }) {
-                        let joint = (0..<model.jointCount).first {
-                            Int(model.jointQStart[$0]) <= bad
-                                && bad < Int(model.jointQStart[$0 + 1])
-                        } ?? -1
+                        let joint =
+                            (0..<model.jointCount).first {
+                                Int(model.jointQStart[$0]) <= bad
+                                    && bad < Int(model.jointQStart[$0 + 1])
+                            } ?? -1
                         let body = joint >= 0 ? Int(model.jointChild[joint]) : -1
                         let ds = joint >= 0 ? Int(model.jointQdStart[joint]) : 0
                         let de = joint >= 0 ? Int(model.jointQdStart[joint + 1]) : 0
-                        let jointSpeed = ds < de
+                        let jointSpeed =
+                            ds < de
                             ? state.qd[ds..<de].map(abs).max() ?? 0 : 0
-                        let armature = ds < model.armature.count
+                        let armature =
+                            ds < model.armature.count
                             ? model.armature[ds] : 0
-                        XCTFail("\(name): non-finite q[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body), speed \(jointSpeed), armature \(armature)")
+                        XCTFail(
+                            "\(name): non-finite q[\(bad)] at step \((c - 1) * chunk + local + 1), joint \(joint), body \(body), speed \(jointSpeed), armature \(armature)"
+                        )
                         return
                     }
                 }
@@ -628,7 +719,7 @@ final class SteelDemoSceneTests: XCTestCase {
         // and mapping information needed to diagnose a missed contact.
         var lowest: (z: Float, startZ: Float, articulation: Int, body: Int)?
         for art in 0..<model.articulationCount
-            where model.articulationRootIsFree[art] != 0 {
+        where model.articulationRootIsFree[art] != 0 {
             let firstJoint = Int(model.articulationJointStart[art])
             let cs = Int(model.jointQStart[firstJoint])
             let joint = Int(model.articulationJointStart[art])
@@ -636,7 +727,8 @@ final class SteelDemoSceneTests: XCTestCase {
                 z: state.q[cs + 2],
                 startZ: compiled.initialState.q[cs + 2],
                 articulation: art,
-                body: Int(model.jointChild[joint]))
+                body: Int(model.jointChild[joint])
+            )
             if lowest == nil || candidate.z < lowest!.z { lowest = candidate }
         }
         if let lowest {
@@ -650,18 +742,22 @@ final class SteelDemoSceneTests: XCTestCase {
         // a severed chain is meters. Velocity gates cannot see this failure
         // (the pieces fall, settle, and read as calm).
         if !model.closureBodyA.isEmpty {
-            let fk = SteelCPUSolver(model: model, options: options,
-                                   capacity: capacity)
+            let fk = SteelCPUSolver(
+                model: model, options: options,
+                capacity: capacity)
             let poses = fk.worldPoses(state)
             for c in 0..<model.closureBodyA.count
-                where !model.closureFracture[c].isFinite {
+            where !model.closureFracture[c].isFinite {
                 let a = Int(model.closureBodyA[c])
                 let b = Int(model.closureBodyB[c])
-                let pA = a >= 0 ? poses[a].point(model.closureRA[c])
-                                : model.closureRA[c]
+                let pA =
+                    a >= 0
+                    ? poses[a].point(model.closureRA[c])
+                    : model.closureRA[c]
                 let pB = poses[b].point(model.closureRB[c])
-                XCTAssertLessThan(simd_length(pA - pB), 0.2,
-                                  "\(name): closure \(c) gap \(simd_length(pA - pB)) m (chain severed)")
+                XCTAssertLessThan(
+                    simd_length(pA - pB), 0.2,
+                    "\(name): closure \(c) gap \(simd_length(pA - pB)) m (chain severed)")
             }
         }
     }
@@ -670,7 +766,8 @@ final class SteelDemoSceneTests: XCTestCase {
         try skipUnlessHeavy()
         for name in selectedDemoNames() {
             guard let scene = Demos.make(name, scale: 1, params: [:]),
-                  SteelSceneCompiler.supportReport(for: scene, budget: .cpu).supported else { continue }
+                SteelSceneCompiler.supportReport(for: scene, budget: .cpu).supported
+            else { continue }
             let t0 = Date()
             FileHandle.standardError.write("gauntlet cpu start \(name)\n".data(using: .utf8)!)
             try stepScene(name, scene, gpu: false)
@@ -689,8 +786,10 @@ final class SteelDemoSceneTests: XCTestCase {
                 continue
             }
             // This gauntlet remains a bounded Metal smoke matrix.
-            let bodyLimit = Int(ProcessInfo.processInfo.environment[
-                "STEEL_SCENE_GPU_BODY_LIMIT"] ?? "") ?? 96
+            let bodyLimit =
+                Int(
+                    ProcessInfo.processInfo.environment[
+                        "STEEL_SCENE_GPU_BODY_LIMIT"] ?? "") ?? 96
             let bodies = scene.bodies.filter(\.isDynamic).count
             guard bodies < bodyLimit else {
                 print("gauntlet gpu skipped \(name): \(bodies) bodies exceeds smoke limit \(bodyLimit - 1)")

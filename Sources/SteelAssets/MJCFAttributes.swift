@@ -15,7 +15,8 @@ struct MJCFAttributes {
         var out: [Double] = []
         for p in text.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }) {
             guard let v = Double(p), v.isFinite else {
-                throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: text, reason: "not a list of finite numbers")
+                throw AssetImportError.invalidValue(
+                    file: file, element: path, attribute: key, value: text, reason: "not a list of finite numbers")
             }
             out.append(v)
         }
@@ -25,8 +26,9 @@ struct MJCFAttributes {
     func numbers(_ key: String, count: Int) throws -> [Double]? {
         guard let v = try numbers(key) else { return nil }
         guard v.count == count else {
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: values[key] ?? "",
-                                                reason: "expected \(count) numbers, found \(v.count)")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: key, value: values[key] ?? "",
+                reason: "expected \(count) numbers, found \(v.count)")
         }
         return v
     }
@@ -35,8 +37,9 @@ struct MJCFAttributes {
     func leading(_ key: String, count: Int) throws -> [Double]? {
         guard let v = try numbers(key) else { return nil }
         guard v.count >= count else {
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: values[key] ?? "",
-                                                reason: "expected at least \(count) numbers, found \(v.count)")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: key, value: values[key] ?? "",
+                reason: "expected at least \(count) numbers, found \(v.count)")
         }
         return Array(v.prefix(count))
     }
@@ -54,7 +57,8 @@ struct MJCFAttributes {
         case "false": return false
         case "auto": return nil
         default:
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: text, reason: "expected true, false or auto")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: key, value: text, reason: "expected true, false or auto")
         }
     }
 

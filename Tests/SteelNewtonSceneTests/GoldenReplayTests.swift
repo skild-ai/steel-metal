@@ -24,8 +24,9 @@ final class GoldenReplayTests: XCTestCase {
         let reference = golden.trajectory()
         let trajectory = try replay(compiled, steps: golden.meta.steps, events: golden.meta.events, backend: backend)
         trajectory.dumpIfRequested(name, backend)
-        let result = compare(trajectory, reference, tolerance: tolerance.accumulated, horizon: tolerance.horizon,
-                             quaternionStarts: compiled.sceneQuaternionStarts, name: name, backend: backend.rawValue)
+        let result = compare(
+            trajectory, reference, tolerance: tolerance.accumulated, horizon: tolerance.horizon,
+            quaternionStarts: compiled.sceneQuaternionStarts, name: name, backend: backend.rawValue)
         print("GOLDEN \(result)")
         if let expectedFailure {
             XCTExpectFailure(expectedFailure, strict: true)
@@ -87,9 +88,10 @@ final class GoldenOneStepTests: XCTestCase {
         let tolerance = try Tolerance.load(name)
         let reference = golden.trajectory()
         let trajectory = try oneStepReplay(compiled, golden: reference, steps: golden.meta.steps, backend: backend)
-        let result = compare(trajectory, reference, tolerance: tolerance.oneStep, horizon: golden.meta.steps,
-                             quaternionStarts: compiled.sceneQuaternionStarts, name: name + " one-step",
-                             backend: backend.rawValue)
+        let result = compare(
+            trajectory, reference, tolerance: tolerance.oneStep, horizon: golden.meta.steps,
+            quaternionStarts: compiled.sceneQuaternionStarts, name: name + " one-step",
+            backend: backend.rawValue)
         print("GOLDEN \(result)")
         if let expectedFailure {
             XCTExpectFailure(expectedFailure, strict: true)
@@ -97,10 +99,28 @@ final class GoldenOneStepTests: XCTestCase {
         XCTAssertTrue(result.passed, "\(result)")
     }
 
-    func testChainCPU() throws { try run("chain", .cpu, expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)")) }
-    func testChainMetal() throws { try run("chain", .metal, expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)")) }
-    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu, expectedFailure: Known.oneStep("chain_limits_drive: joint_qd 5.9e-5 > 1e-5 at step 1 (two violated limits, implicit drives)")) }
-    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal, expectedFailure: Known.oneStep("chain_limits_drive: joint_qd 3.7e-5 > 1e-5 at step 1 (two violated limits, implicit drives)")) }
+    func testChainCPU() throws {
+        try run(
+            "chain", .cpu,
+            expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)"))
+    }
+    func testChainMetal() throws {
+        try run(
+            "chain", .metal,
+            expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)"))
+    }
+    func testChainLimitsDriveCPU() throws {
+        try run(
+            "chain_limits_drive", .cpu,
+            expectedFailure: Known.oneStep(
+                "chain_limits_drive: joint_qd 5.9e-5 > 1e-5 at step 1 (two violated limits, implicit drives)"))
+    }
+    func testChainLimitsDriveMetal() throws {
+        try run(
+            "chain_limits_drive", .metal,
+            expectedFailure: Known.oneStep(
+                "chain_limits_drive: joint_qd 3.7e-5 > 1e-5 at step 1 (two violated limits, implicit drives)"))
+    }
 }
 
 /// Diagnosed solver differences (Documentation/Conformance.md, "Diagnosed differences"). Each

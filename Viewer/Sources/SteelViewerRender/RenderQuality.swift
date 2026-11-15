@@ -22,8 +22,10 @@ public struct RenderQuality: Equatable, Sendable {
     /// The render path as running, for the HUD: "Fast raster, 100%, edge AA, shadow map; GTAO off,
     /// contact shadows off".
     public var summary: String {
-        var on = ["Fast raster", "\(Int((resolutionScale * 100).rounded()))%",
-                  edgeAntialiasing ? "edge AA" : "4x MSAA", "shadow map"]
+        var on = [
+            "Fast raster", "\(Int((resolutionScale * 100).rounded()))%",
+            edgeAntialiasing ? "edge AA" : "4x MSAA", "shadow map",
+        ]
         var off: [String] = []
         if ambientOcclusion { on.append("GTAO") } else { off.append("GTAO") }
         if contactShadows { on.append("contact shadows") } else { off.append("contact shadows") }
@@ -46,8 +48,10 @@ public struct RenderQuality: Equatable, Sendable {
 
     /// The quality given by `STEEL_VIEWER_RENDER` (`ao=1,contact=1,aa=0,scale=1,ground=0`), on top of
     /// the defaults; for measurements.
-    public static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment,
-                                       base: RenderQuality = RenderQuality()) -> RenderQuality {
+    public static func fromEnvironment(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment,
+        base: RenderQuality = RenderQuality()
+    ) -> RenderQuality {
         var quality = base
         guard let value = environment["STEEL_VIEWER_RENDER"] else { return quality }
         for item in value.split(separator: ",") {
@@ -58,7 +62,8 @@ public struct RenderQuality: Equatable, Sendable {
             case "contact": quality.contactShadows = number != 0
             case "aa": quality.edgeAntialiasing = number != 0
             case "ground": quality.groundPlane = number != 0
-            case "scale": quality.resolutionScale = min(max(number, resolutionScales.lowerBound), resolutionScales.upperBound)
+            case "scale":
+                quality.resolutionScale = min(max(number, resolutionScales.lowerBound), resolutionScales.upperBound)
             default: continue
             }
         }

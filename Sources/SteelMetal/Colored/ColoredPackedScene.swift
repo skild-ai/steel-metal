@@ -38,8 +38,10 @@ public struct ColoredStepSettings: Equatable, Sendable {
     public var integralCount: UInt32
     public var regularization: Float
 
-    public init(baumgarte: Float, maxDepenetration: Float, warmStartScale: Float, targetFrames: UInt32,
-                drivenDofs: UInt32, integralCount: UInt32, regularization: Float) {
+    public init(
+        baumgarte: Float, maxDepenetration: Float, warmStartScale: Float, targetFrames: UInt32,
+        drivenDofs: UInt32, integralCount: UInt32, regularization: Float
+    ) {
         self.baumgarte = baumgarte
         self.maxDepenetration = maxDepenetration
         self.warmStartScale = warmStartScale
@@ -82,8 +84,11 @@ public struct ColoredPackedScene: Sendable {
     /// (`ColoredSolver.requireCapacity`).
     public var capacity: ColoredScenePacker.Capacities
 
-    public init(name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,
-                gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool], capacity: ColoredScenePacker.Capacities) {
+    public init(
+        name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,
+        gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool],
+        capacity: ColoredScenePacker.Capacities
+    ) {
         self.name = name
         self.constants = constants
         self.buffers = buffers

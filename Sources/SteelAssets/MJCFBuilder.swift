@@ -45,10 +45,13 @@ struct MJCFBuilder {
         // A static body holding the world's own geoms is not needed: they are static shapes.
         for child in world.children {
             switch child.name {
-            case "body": try addBody(child, parent: nil, parentPose: .identity, childclass: world.attributes["childclass"],
-                                     path: "worldbody/\(child.label)")
+            case "body":
+                try addBody(
+                    child, parent: nil, parentPose: .identity, childclass: world.attributes["childclass"],
+                    path: "worldbody/\(child.label)")
             case "geom": try addGeom(child, body: nil, childclass: nil, path: "worldbody/\(child.label)")
-            default: report.ignore("worldbody/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
+            default:
+                report.ignore("worldbody/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
             }
         }
         try readActuators()
@@ -56,17 +59,23 @@ struct MJCFBuilder {
         try readContact()
         // Parent and child bodies never collide (MuJoCo's default parent filter).
         for (child, parent) in parentOf {
-            for a in shapesOfBody[parent] ?? [] { for b in shapesOfBody[child] ?? [] {
-                scene.excludedShapePairs.append(.init(a, b))
-            } }
+            for a in shapesOfBody[parent] ?? [] {
+                for b in shapesOfBody[child] ?? [] {
+                    scene.excludedShapePairs.append(.init(a, b))
+                }
+            }
         }
         if options.groundIfMissing, !scene.shapes.contains(where: { $0.geometry == .plane }) {
             scene.shapes.append(.ground())
             report.convert("worldbody", nil, "no plane in the model: a ground plane at z = 0 was added")
         }
-        let known: Set<String> = ["compiler", "option", "default", "asset", "worldbody", "actuator", "equality", "contact"]
+        let known: Set<String> = [
+            "compiler", "option", "default", "asset", "worldbody", "actuator", "equality", "contact",
+        ]
         for e in root.children where !known.contains(e.name) {
-            report.ignore("mujoco/\(e.name)", nil, "<\(e.name)> is not read (sensors, tendons, keyframes, visual and size settings have no counterpart)")
+            report.ignore(
+                "mujoco/\(e.name)", nil,
+                "<\(e.name)> is not read (sensors, tendons, keyframes, visual and size settings have no counterpart)")
         }
         scene.hideShapesUnderVisuals()
         return ImportedAsset(scene: scene, report: report)
@@ -78,18 +87,25 @@ struct MJCFBuilder {
         for c in root.children("compiler") {
             let a = MJCFAttributes(values: c.attributes, path: "compiler", file: file)
             if let angle = a.string("angle") {
-                guard angle == "degree" || angle == "radian" else { throw a.invalid("angle", "expected degree or radian") }
+                guard angle == "degree" || angle == "radian" else {
+                    throw a.invalid("angle", "expected degree or radian")
+                }
                 compiler.degrees = angle == "degree"
             }
             if let seq = a.string("eulerseq") { compiler.eulerSequence = seq }
-            if let dir = a.string("meshdir") ?? a.string("assetdir") { compiler.meshDirectory = base.appendingPathComponent(dir) }
+            if let dir = a.string("meshdir") ?? a.string("assetdir") {
+                compiler.meshDirectory = base.appendingPathComponent(dir)
+            }
             if let auto = try a.bool("autolimits") { compiler.autoLimits = auto }
             if a.string("inertiafromgeom") != nil { compiler.inertiaFromGeoms = try a.bool("inertiafromgeom") }
             if a.string("coordinate") == "global" {
-                throw AssetImportError.invalidValue(file: file, element: "compiler", attribute: "coordinate", value: "global",
-                                                    reason: "global coordinates were removed from MuJoCo and are not read")
+                throw AssetImportError.invalidValue(
+                    file: file, element: "compiler", attribute: "coordinate", value: "global",
+                    reason: "global coordinates were removed from MuJoCo and are not read")
             }
-            let known: Set<String> = ["angle", "eulerseq", "meshdir", "assetdir", "autolimits", "inertiafromgeom", "coordinate", "texturedir"]
+            let known: Set<String> = [
+                "angle", "eulerseq", "meshdir", "assetdir", "autolimits", "inertiafromgeom", "coordinate", "texturedir",
+            ]
             for key in a.unknown(known) { report.ignore("compiler", key, "compiler setting not read") }
         }
     }
@@ -102,9 +118,14 @@ struct MJCFBuilder {
                 guard dt > 0 else { throw a.invalid("timestep", "must be positive") }
                 let substeps = max(1, Int((scene.timing.frameDuration / dt).rounded()))
                 scene.timing.substeps = substeps
-                report.convert("option", "timestep", "solver step \(dt) s as \(substeps) substeps of a 1/60 s frame (step \(scene.timing.stepDuration) s)")
+                report.convert(
+                    "option", "timestep",
+                    "solver step \(dt) s as \(substeps) substeps of a 1/60 s frame (step \(scene.timing.stepDuration) s)"
+                )
             }
-            for key in a.unknown(["gravity", "timestep"]) { report.ignore("option", key, "MuJoCo solver option without a counterpart") }
+            for key in a.unknown(["gravity", "timestep"]) {
+                report.ignore("option", key, "MuJoCo solver option without a counterpart")
+            }
             for child in o.children { report.ignore("option/\(child.name)", nil, "not read") }
         }
     }
@@ -116,13 +137,23 @@ struct MJCFBuilder {
             let a = MJCFAttributes(values: defaults.resolved(e, childclass: nil), path: path, file: file)
             switch e.name {
             case "mesh":
-                guard let f = a.string("file") else { throw AssetImportError.missingAttribute(file: file, element: path, attribute: "file") }
+                guard let f = a.string("file") else {
+                    throw AssetImportError.missingAttribute(file: file, element: path, attribute: "file")
+                }
                 let name = a.string("name") ?? URL(fileURLWithPath: f).deletingPathExtension().lastPathComponent
-                meshes[name] = (compiler.meshDirectory.appendingPathComponent(f), try a.vector("scale") ?? SIMD3(1, 1, 1))
-                for key in a.unknown(["name", "file", "scale", "class"]) { report.ignore(path, key, "mesh attribute not read") }
+                meshes[name] = (
+                    compiler.meshDirectory.appendingPathComponent(f), try a.vector("scale") ?? SIMD3(1, 1, 1)
+                )
+                for key in a.unknown(["name", "file", "scale", "class"]) {
+                    report.ignore(path, key, "mesh attribute not read")
+                }
             case "material":
-                if let name = a.string("name"), let rgba = try a.numbers("rgba", count: 4) { materials[name] = SIMD3(rgba[0], rgba[1], rgba[2]) }
-                for key in a.unknown(["name", "rgba", "class"]) { report.ignore(path, key, "material attribute not drawn") }
+                if let name = a.string("name"), let rgba = try a.numbers("rgba", count: 4) {
+                    materials[name] = SIMD3(rgba[0], rgba[1], rgba[2])
+                }
+                for key in a.unknown(["name", "rgba", "class"]) {
+                    report.ignore(path, key, "material attribute not drawn")
+                }
             default:
                 report.ignore(path, nil, "<\(e.name)> assets are not read (textures, height fields, skins)")
             }
@@ -131,7 +162,9 @@ struct MJCFBuilder {
 
     // MARK: body tree
 
-    mutating func addBody(_ e: XMLElement, parent: Int?, parentPose: ScenePose, childclass: String?, path: String) throws {
+    mutating func addBody(
+        _ e: XMLElement, parent: Int?, parentPose: ScenePose, childclass: String?, path: String
+    ) throws {
         let a = MJCFAttributes(values: e.attributes, path: path, file: file)
         let childclass = a.string("childclass") ?? childclass
         if let cls = a.string("childclass"), !defaults.has(cls) {
@@ -140,10 +173,14 @@ struct MJCFBuilder {
         let local = ScenePose(position: try a.vector("pos") ?? .zero, rotation: try compiler.orientation(a))
         let pose = parentPose * local
         let name = a.string("name") ?? "body\(scene.bodies.count)"
-        for key in a.unknown(["name", "pos", "quat", "axisangle", "euler", "xyaxes", "zaxis", "childclass", "mocap", "gravcomp"]) {
+        for key in a.unknown([
+            "name", "pos", "quat", "axisangle", "euler", "xyaxes", "zaxis", "childclass", "mocap", "gravcomp",
+        ]) {
             report.ignore(path, key, "body attribute not read")
         }
-        if a.string("mocap") == "true" { report.ignore(path, "mocap", "mocap bodies are not supported; simulated as an ordinary body") }
+        if a.string("mocap") == "true" {
+            report.ignore(path, "mocap", "mocap bodies are not supported; simulated as an ordinary body")
+        }
 
         // Geoms first: they give the body's inertia when <inertial> is absent.
         var parts: [(mass: Double, com: SIMD3<Double>, inertia: [Double])] = []
@@ -155,28 +192,36 @@ struct MJCFBuilder {
         }
         let body = try bodyMass(e, name: name, geoms: parts, path: path)
         let joints = e.children.filter { $0.name == "joint" || $0.name == "freejoint" }
-        let index = try addJoints(joints, body: body, parent: parent, local: local, pose: pose, childclass: childclass, path: path)
+        let index = try addJoints(
+            joints, body: body, parent: parent, local: local, pose: pose, childclass: childclass, path: path)
         bodyOfName[name] = index
         worldPose[index] = pose
         if let parent { parentOf[index] = parent }
         for (g, gpath) in pendingGeoms { try addGeom(g, body: index, childclass: childclass, path: gpath) }
         for child in e.children {
             switch child.name {
-            case "body": try addBody(child, parent: index, parentPose: pose, childclass: childclass, path: path + "/\(child.label)")
+            case "body":
+                try addBody(
+                    child, parent: index, parentPose: pose, childclass: childclass, path: path + "/\(child.label)")
             case "geom", "joint", "freejoint", "inertial": continue
-            default: report.ignore(path + "/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
+            default:
+                report.ignore(path + "/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
             }
         }
     }
 
     /// The body's mass properties: `<inertial>`, or the sum of its geoms' (MuJoCo's
     /// `inertiafromgeom`).
-    mutating func bodyMass(_ e: XMLElement, name: String,
-                           geoms: [(mass: Double, com: SIMD3<Double>, inertia: [Double])], path: String) throws -> SceneDescription.Body {
+    mutating func bodyMass(
+        _ e: XMLElement, name: String,
+        geoms: [(mass: Double, com: SIMD3<Double>, inertia: [Double])], path: String
+    ) throws -> SceneDescription.Body {
         if let inertial = e.child("inertial"), compiler.inertiaFromGeoms != true {
             let ipath = path + "/inertial"
             let a = MJCFAttributes(values: inertial.attributes, path: ipath, file: file)
-            guard let mass = try a.number("mass") else { throw AssetImportError.missingAttribute(file: file, element: ipath, attribute: "mass") }
+            guard let mass = try a.number("mass") else {
+                throw AssetImportError.missingAttribute(file: file, element: ipath, attribute: "mass")
+            }
             let frame = ScenePose(position: try a.vector("pos") ?? .zero, rotation: try compiler.orientation(a))
             var tensor: [Double]
             if let d = try a.vector("diaginertia") {
@@ -191,15 +236,18 @@ struct MJCFBuilder {
         }
         let total = AssetGeometry.combine(geoms)
         if total.mass <= 0 {
-            report.convert(path, nil, "no <inertial> and no massive geoms: massless (a moving body needs mass from its children)")
+            report.convert(
+                path, nil, "no <inertial> and no massive geoms: massless (a moving body needs mass from its children)")
         }
         return SceneDescription.Body(name: name, mass: total.mass, inertia: total.inertia, centerOfMass: total.com)
     }
 
     /// Joints of one body. None: welded to the parent; one: that joint; several: a chain through
     /// massless frames, the last moving the body. Returns the body's index.
-    mutating func addJoints(_ joints: [XMLElement], body: SceneDescription.Body, parent: Int?, local: ScenePose,
-                            pose: ScenePose, childclass: String?, path: String) throws -> Int {
+    mutating func addJoints(
+        _ joints: [XMLElement], body: SceneDescription.Body, parent: Int?, local: ScenePose,
+        pose: ScenePose, childclass: String?, path: String
+    ) throws -> Int {
         let isTopLevel = parent == nil
         let firstTop = isTopLevel && firstTopLevel
         if isTopLevel { firstTopLevel = false }
@@ -213,7 +261,8 @@ struct MJCFBuilder {
             report.convert(path, nil, "free joint added (base option floating)")
         }
         if hasFree && specs.count > 1 {
-            throw AssetImportError.structure(file: file, element: path, reason: "a free joint must be the body's only joint")
+            throw AssetImportError.structure(
+                file: file, element: path, reason: "a free joint must be the body's only joint")
         }
         if specs.isEmpty {
             let index = append(body)
@@ -223,24 +272,28 @@ struct MJCFBuilder {
         if let spec = specs.first, spec.kind == .free {
             let index = append(body)
             var joint = SceneDescription.Joint.free(spec.name, child: index, pose: pose)
-            joint.parent = parent   // a nested free joint: the compiler rejects it
+            joint.parent = parent  // a nested free joint: the compiler rejects it
             jointOfName[spec.name] = scene.joints.count
             scene.joints.append(joint)
             return index
         }
         if specs.count > 1 {
-            report.convert(path, nil, "\(specs.count) joints in one body: a chain through \(specs.count - 1) massless frames")
+            report.convert(
+                path, nil, "\(specs.count) joints in one body: a chain through \(specs.count - 1) massless frames")
         }
         var parentBody = parent
         var parentFrameBase = local
         var index = -1
         for (k, spec) in specs.enumerated() {
             let last = k == specs.count - 1
-            index = last ? append(body)
-                         : append(SceneDescription.Body(name: "\(body.name)_frame\(k)", mass: 0, principalInertia: .zero))
+            index =
+                last
+                ? append(body)
+                : append(SceneDescription.Body(name: "\(body.name)_frame\(k)", mass: 0, principalInertia: .zero))
             let at = ScenePose(position: spec.position)
-            var joint = SceneDescription.Joint(name: spec.name, kind: spec.kind, parent: parentBody, child: index,
-                                               parentFrame: parentFrameBase * at, childFrame: at)
+            var joint = SceneDescription.Joint(
+                name: spec.name, kind: spec.kind, parent: parentBody, child: index,
+                parentFrame: parentFrameBase * at, childFrame: at)
             if let dofs = spec.dofs { joint.dofs = dofs }
             if let ref = spec.reference { joint.position = [ref] }
             jointOfName[spec.name] = scene.joints.count
@@ -267,10 +320,14 @@ struct MJCFBuilder {
     mutating func jointSpec(_ e: XMLElement, childclass: String?, path: String) throws -> JointSpec {
         let a = MJCFAttributes(values: defaults.resolved(e, childclass: childclass), path: path, file: file)
         let name = a.string("name") ?? "joint\(scene.joints.count)"
-        if e.name == "freejoint" { return JointSpec(name: name, kind: .free, position: .zero, dofs: nil, reference: nil) }
+        if e.name == "freejoint" {
+            return JointSpec(name: name, kind: .free, position: .zero, dofs: nil, reference: nil)
+        }
         let type = a.string("type") ?? "hinge"
-        let known: Set<String> = ["name", "type", "pos", "axis", "range", "limited", "damping", "armature", "stiffness",
-                                  "springref", "ref", "class", "frictionloss"]
+        let known: Set<String> = [
+            "name", "type", "pos", "axis", "range", "limited", "damping", "armature", "stiffness",
+            "springref", "ref", "class", "frictionloss",
+        ]
         for key in a.unknown(known) { report.ignore(path, key, "joint attribute not read") }
         let frictionLoss = try a.number("frictionloss") ?? 0
         let position = try a.vector("pos") ?? .zero
@@ -283,14 +340,18 @@ struct MJCFBuilder {
             var dof = SceneDescription.Dof(axis: simd_normalize(axis))
             let hinge = type == "hinge"
             func value(_ v: Double) -> Double { hinge ? compiler.angle(v) : v }
-            if limited, let r = range { dof.lower = value(r[0]); dof.upper = value(r[1]) }
+            if limited, let r = range {
+                dof.lower = value(r[0])
+                dof.upper = value(r[1])
+            }
             dof.passiveDamping = try a.number("damping") ?? 0
             dof.armature = try a.number("armature") ?? 0
             dof.friction = frictionLoss
             dof.passiveStiffness = try a.number("stiffness") ?? 0
             dof.springReference = value(try a.number("springref") ?? 0)
             let ref = try a.number("ref").map(value)
-            return JointSpec(name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof], reference: ref)
+            return JointSpec(
+                name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof], reference: ref)
         case "ball":
             if limited { report.ignore(path, "range", "a ball joint's cone limit is not in the solver") }
             let damping = try a.number("damping") ?? 0, armature = try a.number("armature") ?? 0

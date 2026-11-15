@@ -95,18 +95,21 @@ public final class RigidContactCPUProducer {
         contacts.reserveCapacity(8)
 
         for (shapeIndex, collider) in scene.colliders.enumerated()
-            where collider.collisionEnabled && policy.participates(shapeIndex) {
-            proxies.append(Proxy(
-                shapeIndex: shapeIndex, collider: collider,
-                geometry: CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)))
+        where collider.collisionEnabled && policy.participates(shapeIndex) {
+            proxies.append(
+                Proxy(
+                    shapeIndex: shapeIndex, collider: collider,
+                    geometry: CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)))
         }
     }
 
     /// Map producer colliders to the solver's replica-local shapes and worlds,
     /// as `RigidContactGPUProducer.configureRigidContactExport` does. Worlds
     /// also filter pairs: colliders of two different worlds never meet.
-    public func configureRigidContactExport(shapes: [RigidContactShapeIdentity],
-                                            worldOrigins: [F3]) throws {
+    public func configureRigidContactExport(
+        shapes: [RigidContactShapeIdentity],
+        worldOrigins: [F3]
+    ) throws {
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: worldOrigins, scene: scene)
         var policy = self.policy
         policy.worlds = layout.identities.map(\.world)
@@ -119,8 +122,10 @@ public final class RigidContactCPUProducer {
     /// Produce current contacts and bound the next refresh using pair
     /// clearance and relative surface motion. The bound uses current velocity;
     /// it is an adaptive discrete-contact policy, not swept collision detection.
-    public func detect(poses: BodyPoseStream, capacity: Int, maximumTimeStep: Float,
-                       margin: Float? = nil) throws -> (contacts: RigidContactStream, timeStep: Float) {
+    public func detect(
+        poses: BodyPoseStream, capacity: Int, maximumTimeStep: Float,
+        margin: Float? = nil
+    ) throws -> (contacts: RigidContactStream, timeStep: Float) {
         guard maximumTimeStep.isFinite, maximumTimeStep > 0 else {
             throw ProducerError.invalidTimeStep(maximumTimeStep)
         }
@@ -136,9 +141,11 @@ public final class RigidContactCPUProducer {
             angular[pose.body] = length(pose.angularVelocity)
         }
         let rotationSpeed = proxies.map { proxy in
-            angular[proxy.collider.body] * (length(proxy.geometry.localPosition
-                + proxy.geometry.localRotation.act(proxy.geometry.localBoundsCenter))
-                + proxy.geometry.boundingRadius)
+            angular[proxy.collider.body]
+                * (length(
+                    proxy.geometry.localPosition
+                        + proxy.geometry.localRotation.act(proxy.geometry.localBoundsCenter))
+                    + proxy.geometry.boundingRadius)
         }
         let speed = proxies.indices.map { length(linear[proxies[$0].collider.body]) + rotationSpeed[$0] }
         let maximumSpeed = speed.max() ?? 0
@@ -151,9 +158,14 @@ public final class RigidContactCPUProducer {
                 if b.minimum.x > a.maximum.x + reach { break }
                 let pb = proxies[b.proxy], bodyB = pb.collider.body
                 if bodyA == bodyB || (!scene.bodies[bodyA].isDynamic && !scene.bodies[bodyB].isDynamic)
-                    || !policy.pairAllowed(colliderA: pa.shapeIndex, colliderB: pb.shapeIndex,
-                                           bodyA: bodyA, bodyB: bodyB) { continue }
-                let closingBound = length(linear[bodyA] - linear[bodyB])
+                    || !policy.pairAllowed(
+                        colliderA: pa.shapeIndex, colliderB: pb.shapeIndex,
+                        bodyA: bodyA, bodyB: bodyB)
+                {
+                    continue
+                }
+                let closingBound =
+                    length(linear[bodyA] - linear[bodyB])
                     + rotationSpeed[a.proxy] + rotationSpeed[b.proxy]
                 guard closingBound > 0 else { continue }
                 let gap = length(simd_max(F3.zero, simd_max(a.minimum - b.maximum, b.minimum - a.maximum)))
@@ -169,8 +181,10 @@ public final class RigidContactCPUProducer {
     /// unless a record moves them. Witnesses are in owner-body local
     /// coordinates (static owners: replica-local world coordinates) and
     /// normals are evaluated in world space for this exact pose.
-    public func detect(poses: BodyPoseStream, capacity: Int,
-                       margin: Float? = nil) throws -> RigidContactStream {
+    public func detect(
+        poses: BodyPoseStream, capacity: Int,
+        margin: Float? = nil
+    ) throws -> RigidContactStream {
         guard capacity >= 0 else { throw ProducerError.invalidCapacity(capacity) }
         if !torusHullPairsChecked {
             try scene.validateTorusHullPairs(policy: policy)
@@ -196,8 +210,9 @@ public final class RigidContactCPUProducer {
             let q = record.rotation
             let normSquared = q.real * q.real + simd_length_squared(q.imag)
             guard record.position.x.isFinite, record.position.y.isFinite,
-                  record.position.z.isFinite, normSquared.isFinite,
-                  normSquared > 1e-12 else {
+                record.position.z.isFinite, normSquared.isFinite,
+                normSquared > 1e-12
+            else {
                 throw ProducerError.invalidBodyPose(index: record.body)
             }
             poseSeenGeneration[record.body] = poseGeneration
@@ -229,9 +244,9 @@ public final class RigidContactCPUProducer {
                 let endpointB = endpoints[right]
                 if endpointB.minimum.x > endpointA.maximum.x + contactMargin { break }
                 guard endpointA.minimum.y <= endpointB.maximum.y + contactMargin,
-                      endpointB.minimum.y <= endpointA.maximum.y + contactMargin,
-                      endpointA.minimum.z <= endpointB.maximum.z + contactMargin,
-                      endpointB.minimum.z <= endpointA.maximum.z + contactMargin
+                    endpointB.minimum.y <= endpointA.maximum.y + contactMargin,
+                    endpointA.minimum.z <= endpointB.maximum.z + contactMargin,
+                    endpointB.minimum.z <= endpointA.maximum.z + contactMargin
                 else { continue }
                 let rawA = proxies[endpointA.proxy]
                 let rawB = proxies[endpointB.proxy]
@@ -239,8 +254,11 @@ public final class RigidContactCPUProducer {
                 let bodyBIndex = rawB.collider.body
                 if bodyAIndex == bodyBIndex { continue }
                 if !scene.bodies[bodyAIndex].isDynamic && !scene.bodies[bodyBIndex].isDynamic { continue }
-                guard policy.pairAllowed(colliderA: rawA.shapeIndex, colliderB: rawB.shapeIndex,
-                                         bodyA: bodyAIndex, bodyB: bodyBIndex) else { continue }
+                guard
+                    policy.pairAllowed(
+                        colliderA: rawA.shapeIndex, colliderB: rawB.shapeIndex,
+                        bodyA: bodyAIndex, bodyB: bodyBIndex)
+                else { continue }
 
                 // Canonical collider order makes contact runs deterministic
                 // independent of sweep ordering.
@@ -254,12 +272,14 @@ public final class RigidContactCPUProducer {
                     assets: scene.convexAssets,
                     bodyA: owner(ownerA), colliderA: a.geometry,
                     bodyB: owner(ownerB), colliderB: b.geometry,
-                    margin: contactMargin, &contacts, &basis) {
+                    margin: contactMargin, &contacts, &basis)
+                {
                 case .success(let value):
                     count = value
                 case .failure(let failure):
-                    throw ProducerError.convexQuery(colliderA: a.shapeIndex, colliderB: b.shapeIndex,
-                                                    failure: failure)
+                    throw ProducerError.convexQuery(
+                        colliderA: a.shapeIndex, colliderB: b.shapeIndex,
+                        failure: failure)
                 }
                 guard count > 0 else { continue }
                 let normal = -basis.0
@@ -281,17 +301,19 @@ public final class RigidContactCPUProducer {
                 for contact in contacts.prefix(count) {
                     let worldA = witnessWorld(contact.rA, proxy: a)
                     let worldB = witnessWorld(contact.rB, proxy: b)
-                    exported.append(ExportedContact(
-                        record: RigidContactRecord(
-                            shapeA: identity.shapeA, shapeB: identity.shapeB,
-                            worldIndex: identity.world, feature: contact.featureKey,
-                            pointA: witnessStorage(worldA, owner: ownerA, origin: identity.origin),
-                            thicknessA: 0,
-                            pointB: witnessStorage(worldB, owner: ownerB, origin: identity.origin),
-                            thicknessB: 0,
-                            normal: normal, friction: friction),
-                        material: RigidContactMaterial(restitution: restitution,
-                                                       staticFriction: staticFriction)))
+                    exported.append(
+                        ExportedContact(
+                            record: RigidContactRecord(
+                                shapeA: identity.shapeA, shapeB: identity.shapeB,
+                                worldIndex: identity.world, feature: contact.featureKey,
+                                pointA: witnessStorage(worldA, owner: ownerA, origin: identity.origin),
+                                thicknessA: 0,
+                                pointB: witnessStorage(worldB, owner: ownerB, origin: identity.origin),
+                                thicknessB: 0,
+                                normal: normal, friction: friction),
+                            material: RigidContactMaterial(
+                                restitution: restitution,
+                                staticFriction: staticFriction)))
                 }
             }
         }
@@ -317,14 +339,16 @@ public final class RigidContactCPUProducer {
     }
 
     private func owner(_ body: Int) -> CollisionProxy {
-        CollisionProxy(position: bodyPoses[body].position, rotation: bodyPoses[body].rotation,
-                       velocity: bodyVelocities[body].linear, angularVelocity: bodyVelocities[body].angular)
+        CollisionProxy(
+            position: bodyPoses[body].position, rotation: bodyPoses[body].rotation,
+            velocity: bodyVelocities[body].linear, angularVelocity: bodyVelocities[body].angular)
     }
 
     private func witnessWorld(_ stored: F3, proxy: Proxy) -> F3 {
         let pose = bodyPoses[proxy.collider.body]
-        return pose.position + (proxy.geometry.usesWorldSpaceRoundAnchor
-            ? stored : pose.rotation.act(stored))
+        return pose.position
+            + (proxy.geometry.usesWorldSpaceRoundAnchor
+                ? stored : pose.rotation.act(stored))
     }
 
     private func witnessStorage(_ world: F3, owner: Int, origin: F3) -> F3 {

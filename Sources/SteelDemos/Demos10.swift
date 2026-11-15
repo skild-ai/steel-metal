@@ -87,17 +87,21 @@ extension Demos {
         }
 
         let lanes = max(1, min(scale, 3))
-        let colors = [F3(0.45, 0.48, 0.52), F3(0.18, 0.43, 0.72),
-                      F3(0.80, 0.42, 0.12), F3(0.20, 0.55, 0.38)]
+        let colors = [
+            F3(0.45, 0.48, 0.52), F3(0.18, 0.43, 0.72),
+            F3(0.80, 0.42, 0.12), F3(0.20, 0.55, 0.38),
+        ]
 
         for lane in 0..<lanes {
             let y = (Float(lane) - Float(lanes - 1) / 2) * 2.25
             for level in 0..<4 {
                 let z = height / 2 + Float(level) * 0.62
-                _ = tote(position: F3(-1.35, y, z),
-                         color: colors[level])
-                _ = tote(position: F3(1.35, y, z),
-                         color: colors[(level + 1) % colors.count])
+                _ = tote(
+                    position: F3(-1.35, y, z),
+                    color: colors[level])
+                _ = tote(
+                    position: F3(1.35, y, z),
+                    color: colors[(level + 1) % colors.count])
             }
         }
 
@@ -116,14 +120,17 @@ extension Demos {
         addGround(&scene, friction: 0.8)
 
         @discardableResult
-        func part(size: F3, at position: F3, shape: BodyShape = .box,
-                  density: Float, color: F3) -> Int {
+        func part(
+            size: F3, at position: F3, shape: BodyShape = .box,
+            density: Float, color: F3
+        ) -> Int {
             let body = scene.addBody(
                 size: size, density: density, friction: 0.65,
                 position: position, shape: shape,
                 collisionEnabled: false)
-            _ = scene.addCollider(body: body, size: size, shape: shape,
-                                  renderColor: color)
+            _ = scene.addCollider(
+                body: body, size: size, shape: shape,
+                renderColor: color)
             return body
         }
 
@@ -135,105 +142,129 @@ extension Demos {
             // Keep every other link collidable, and author a pose with real
             // clearance so enabling self-collision does not begin with a
             // thigh/arm depenetration impulse.
-            let pelvis = part(size: F3(0.48, 0.34, 0.27),
-                              at: o + F3(0, 0, 4.25),
-                              density: 620, color: shell)
-            let torso = part(size: F3(0.56, 0.38, 0.66),
-                             at: o + F3(0, 0, 4.70),
-                             density: 310, color: shell)
-            let head = part(size: F3(repeating: 0.36),
-                            at: o + F3(0, 0, 5.21), shape: .sphere,
-                            density: 460, color: F3(0.82, 0.64, 0.42))
-            scene.addJoint(SceneJoint(
-                bodyA: pelvis, bodyB: torso,
-                rA: F3(0, 0, 0.135), rB: F3(0, 0, -0.33),
-                stiffnessAng: .infinity,
-                hingeAxis: F3(0, 1, 0), armature: 0.02,
-                limitLo: -0.55, limitHi: 0.55))
-            scene.addJoint(SceneJoint(
-                bodyA: torso, bodyB: head,
-                rA: F3(0, 0, 0.33), rB: F3(0, 0, -0.18),
-                stiffnessAng: .infinity))
+            let pelvis = part(
+                size: F3(0.48, 0.34, 0.27),
+                at: o + F3(0, 0, 4.25),
+                density: 620, color: shell)
+            let torso = part(
+                size: F3(0.56, 0.38, 0.66),
+                at: o + F3(0, 0, 4.70),
+                density: 310, color: shell)
+            let head = part(
+                size: F3(repeating: 0.36),
+                at: o + F3(0, 0, 5.21), shape: .sphere,
+                density: 460, color: F3(0.82, 0.64, 0.42))
+            scene.addJoint(
+                SceneJoint(
+                    bodyA: pelvis, bodyB: torso,
+                    rA: F3(0, 0, 0.135), rB: F3(0, 0, -0.33),
+                    stiffnessAng: .infinity,
+                    hingeAxis: F3(0, 1, 0), armature: 0.02,
+                    limitLo: -0.55, limitHi: 0.55))
+            scene.addJoint(
+                SceneJoint(
+                    bodyA: torso, bodyB: head,
+                    rA: F3(0, 0, 0.33), rB: F3(0, 0, -0.18),
+                    stiffnessAng: .infinity))
 
             for sy in [Float(-1), 1] {
                 let side = sy * 0.18
                 let armSide = sy * 0.40
-                let thigh = part(size: F3(0.55, 0.105, 0),
-                                 at: o + F3(0, side, 3.77), shape: .capsule,
-                                 density: 760, color: limb)
-                let shin = part(size: F3(0.54, 0.09, 0),
-                                at: o + F3(0, side, 3.03), shape: .capsule,
-                                density: 700, color: limb)
-                let foot = part(size: F3(0.40, 0.22, 0.14),
-                                at: o + F3(0.11, side, 2.62),
-                                density: 520, color: F3(0.16, 0.20, 0.25))
-                scene.addJoint(SceneJoint(
-                    bodyA: pelvis, bodyB: thigh,
-                    rA: F3(0, side, -0.10), rB: F3(0, 0, 0.38)))
-                scene.addJoint(SceneJoint(
-                    bodyA: thigh, bodyB: shin,
-                    rA: F3(0, 0, -0.38), rB: F3(0, 0, 0.36),
-                    stiffnessAng: .infinity,
-                    hingeAxis: F3(0, 1, 0), armature: 0.015,
-                    limitLo: -2.5, limitHi: 0.15))
-                scene.addJoint(SceneJoint(
-                    bodyA: shin, bodyB: foot,
-                    rA: F3(0, 0, -0.36), rB: F3(-0.11, 0, 0.07),
-                    stiffnessAng: .infinity,
-                    hingeAxis: F3(0, 1, 0), armature: 0.01,
-                    limitLo: -0.65, limitHi: 0.65))
+                let thigh = part(
+                    size: F3(0.55, 0.105, 0),
+                    at: o + F3(0, side, 3.77), shape: .capsule,
+                    density: 760, color: limb)
+                let shin = part(
+                    size: F3(0.54, 0.09, 0),
+                    at: o + F3(0, side, 3.03), shape: .capsule,
+                    density: 700, color: limb)
+                let foot = part(
+                    size: F3(0.40, 0.22, 0.14),
+                    at: o + F3(0.11, side, 2.62),
+                    density: 520, color: F3(0.16, 0.20, 0.25))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: pelvis, bodyB: thigh,
+                        rA: F3(0, side, -0.10), rB: F3(0, 0, 0.38)))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: thigh, bodyB: shin,
+                        rA: F3(0, 0, -0.38), rB: F3(0, 0, 0.36),
+                        stiffnessAng: .infinity,
+                        hingeAxis: F3(0, 1, 0), armature: 0.015,
+                        limitLo: -2.5, limitHi: 0.15))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: shin, bodyB: foot,
+                        rA: F3(0, 0, -0.36), rB: F3(-0.11, 0, 0.07),
+                        stiffnessAng: .infinity,
+                        hingeAxis: F3(0, 1, 0), armature: 0.01,
+                        limitLo: -0.65, limitHi: 0.65))
 
-                let upperArm = part(size: F3(0.44, 0.085, 0),
-                                    at: o + F3(0, armSide, 4.62),
-                                    shape: .capsule, density: 620, color: limb)
-                let forearm = part(size: F3(0.42, 0.075, 0),
-                                   at: o + F3(0, armSide, 4.05),
-                                   shape: .capsule, density: 610, color: limb)
-                let hand = part(size: F3(repeating: 0.18),
-                                at: o + F3(0, armSide, 3.74),
-                                shape: .sphere, density: 520,
-                                color: F3(0.82, 0.64, 0.42))
-                scene.addJoint(SceneJoint(
-                    bodyA: torso, bodyB: upperArm,
-                    rA: F3(0, sy * 0.19, 0.245),
-                    rB: F3(0, -sy * 0.21, 0.305)))
-                scene.addJoint(SceneJoint(
-                    bodyA: upperArm, bodyB: forearm,
-                    rA: F3(0, 0, -0.305), rB: F3(0, 0, 0.285),
-                    stiffnessAng: .infinity,
-                    hingeAxis: F3(0, 1, 0), armature: 0.006,
-                    limitLo: -2.6, limitHi: 0.1))
-                scene.addJoint(SceneJoint(
-                    bodyA: forearm, bodyB: hand,
-                    rA: F3(0, 0, -0.285), rB: .zero,
-                    // The light spherical hand otherwise gives this 3-DOF
-                    // wrist almost zero reflected inertia at impact.
-                    armature: 0.02))
+                let upperArm = part(
+                    size: F3(0.44, 0.085, 0),
+                    at: o + F3(0, armSide, 4.62),
+                    shape: .capsule, density: 620, color: limb)
+                let forearm = part(
+                    size: F3(0.42, 0.075, 0),
+                    at: o + F3(0, armSide, 4.05),
+                    shape: .capsule, density: 610, color: limb)
+                let hand = part(
+                    size: F3(repeating: 0.18),
+                    at: o + F3(0, armSide, 3.74),
+                    shape: .sphere, density: 520,
+                    color: F3(0.82, 0.64, 0.42))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: torso, bodyB: upperArm,
+                        rA: F3(0, sy * 0.19, 0.245),
+                        rB: F3(0, -sy * 0.21, 0.305)))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: upperArm, bodyB: forearm,
+                        rA: F3(0, 0, -0.305), rB: F3(0, 0, 0.285),
+                        stiffnessAng: .infinity,
+                        hingeAxis: F3(0, 1, 0), armature: 0.006,
+                        limitLo: -2.6, limitHi: 0.1))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: forearm, bodyB: hand,
+                        rA: F3(0, 0, -0.285), rB: .zero,
+                        // The light spherical hand otherwise gives this 3-DOF
+                        // wrist almost zero reflected inertia at impact.
+                        armature: 0.02))
             }
         }
 
         let robots = max(1, min(scale, 2))
         for index in 0..<robots {
-            addDummy(x: Float(index) * 2.2 - Float(robots - 1) * 1.1,
-                     y: 0)
+            addDummy(
+                x: Float(index) * 2.2 - Float(robots - 1) * 1.1,
+                y: 0)
         }
 
         // Mixed clutter catches different links at different moments.
-        _ = scene.addBody(size: F3(1.25, 1.4, 0.48), density: 0,
-                          friction: 0.75, position: F3(-0.55, 0, 0.24),
-                          rotation: Quat(angle: 0.18, axis: F3(0, 1, 0)))
-        _ = scene.addBody(size: F3(0.55, 1.0, 0.8), density: 80,
-                          friction: 0.65, position: F3(0.65, 0.3, 1.05),
-                          rotation: Quat(angle: 0.25, axis: normalize(F3(1, 0, 1))))
-        _ = scene.addCapsule(length: 0.75, radius: 0.16, density: 120,
-                             friction: 0.5, position: F3(-0.9, -0.65, 1.4),
-                             rotation: Quat(angle: .pi / 2,
-                                            axis: F3(1, 0, 0)))
-        _ = scene.addBody(size: F3(0.72, 0.72, 0.72), density: 95,
-                          friction: 0.6, position: F3(-3.2, 0, 3.6),
-                          rotation: Quat(angle: 0.2,
-                                         axis: normalize(F3(1, 1, 0))),
-                          velocity: F3(5.2, 0, 0))
+        _ = scene.addBody(
+            size: F3(1.25, 1.4, 0.48), density: 0,
+            friction: 0.75, position: F3(-0.55, 0, 0.24),
+            rotation: Quat(angle: 0.18, axis: F3(0, 1, 0)))
+        _ = scene.addBody(
+            size: F3(0.55, 1.0, 0.8), density: 80,
+            friction: 0.65, position: F3(0.65, 0.3, 1.05),
+            rotation: Quat(angle: 0.25, axis: normalize(F3(1, 0, 1))))
+        _ = scene.addCapsule(
+            length: 0.75, radius: 0.16, density: 120,
+            friction: 0.5, position: F3(-0.9, -0.65, 1.4),
+            rotation: Quat(
+                angle: .pi / 2,
+                axis: F3(1, 0, 0)))
+        _ = scene.addBody(
+            size: F3(0.72, 0.72, 0.72), density: 95,
+            friction: 0.6, position: F3(-3.2, 0, 3.6),
+            rotation: Quat(
+                angle: 0.2,
+                axis: normalize(F3(1, 1, 0))),
+            velocity: F3(5.2, 0, 0))
 
         scene.settings.cameraDistance = 10 + Float(robots - 1) * 2
         scene.settings.cameraTargetZ = 2.7

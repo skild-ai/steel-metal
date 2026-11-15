@@ -9,18 +9,22 @@ final class SceneMaterialTests: XCTestCase {
         let cases: [(Float?, Float?, Float, Float)] = [
             (nil, nil, 0.8, 0.2), (0.5, nil, 0.5, 0.5),
             (nil, 0.1, 0.8, 0.1), (0.5, 0.1, 0.5, 0.1),
-            (0, nil, 0, 0), (0.5, 0, 0.5, 0)
+            (0, nil, 0, 0), (0.5, 0, 0.5, 0),
         ]
         for explicitAsset in [false, true] {
             for (friction, dynamic, expectedStatic, expectedDynamic) in cases {
                 var scene = PhysicsScene(name: "material-defaults")
-                let body = scene.addBody(size: F3(repeating: 1), density: 1,
+                let body = scene.addBody(
+                    size: F3(repeating: 1), density: 1,
                     friction: 0.8, dynamicFriction: 0.2, position: .zero,
                     collisionEnabled: false)
-                let collider = explicitAsset
-                    ? scene.addCollider(body: body, size: F3(repeating: 1),
+                let collider =
+                    explicitAsset
+                    ? scene.addCollider(
+                        body: body, size: F3(repeating: 1),
                         friction: friction, dynamicFriction: dynamic, convexAssetID: nil)
-                    : scene.addCollider(body: body, size: F3(repeating: 1),
+                    : scene.addCollider(
+                        body: body, size: F3(repeating: 1),
                         friction: friction, dynamicFriction: dynamic)
                 XCTAssertEqual(scene.colliders[collider].friction, expectedStatic)
                 XCTAssertEqual(scene.colliders[collider].dynamicFriction, expectedDynamic)

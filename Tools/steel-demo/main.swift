@@ -8,34 +8,34 @@ import SteelDemos
 let backendNames = DemoBackend.all.map(\.description).joined(separator: ", ")
 
 let usage = """
-usage:
-  steel-demo list [--verbose]
-  steel-demo run <name> [options]
+    usage:
+      steel-demo list [--verbose]
+      steel-demo run <name> [options]
 
-run options:
-  --backend <b>       \(backendNames) (default metal)
-  --worlds <n>        batched copies of the scene in one model (default 1)
-  --steps <n>         scene frames to simulate (default 120)
-  --dt <s>            frame length in seconds (default: the scene's authored dt)
-  --substeps <n>      solver steps per frame (default 4)
-  --iterations <n>    position iterations (default 6)
-  --velocity-iterations <n>   velocity iterations (default 1)
-  --scale <n>         avbd-metal size picker: 1 (original), 2, 4, 8, 16 (default 1)
-  --param key=value   demo tunable (repeatable)
-  --rows <n>          constraint rows per world (default: compiler recommendation,
-                      grown automatically after an overflow)
-  --contacts <c>      automatic, built-in or producer (default automatic: SteelCollision's
-                      producer wherever the built-in narrow phase is inexact)
-  --submit <n>        frames per Metal command buffer when not recording (default 60)
-  --record <dir>      write trajectory.json + trajectory.bin into <dir>
-  --record-every <n>  record every n-th frame (default 1)
-  --no-controller     do not run the demo's default controller (the drives hold
-                      the targets authored in the scene)
-  --json              print the result as JSON instead of text
+    run options:
+      --backend <b>       \(backendNames) (default metal)
+      --worlds <n>        batched copies of the scene in one model (default 1)
+      --steps <n>         scene frames to simulate (default 120)
+      --dt <s>            frame length in seconds (default: the scene's authored dt)
+      --substeps <n>      solver steps per frame (default 4)
+      --iterations <n>    position iterations (default 6)
+      --velocity-iterations <n>   velocity iterations (default 1)
+      --scale <n>         avbd-metal size picker: 1 (original), 2, 4, 8, 16 (default 1)
+      --param key=value   demo tunable (repeatable)
+      --rows <n>          constraint rows per world (default: compiler recommendation,
+                          grown automatically after an overflow)
+      --contacts <c>      automatic, built-in or producer (default automatic: SteelCollision's
+                          producer wherever the built-in narrow phase is inexact)
+      --submit <n>        frames per Metal command buffer when not recording (default 60)
+      --record <dir>      write trajectory.json + trajectory.bin into <dir>
+      --record-every <n>  record every n-th frame (default 1)
+      --no-controller     do not run the demo's default controller (the drives hold
+                          the targets authored in the scene)
+      --json              print the result as JSON instead of text
 
-Timing covers stepping only: compilation, solver setup, state download and
-trajectory writing are excluded. world-steps/s counts solver steps x worlds.
-"""
+    Timing covers stepping only: compilation, solver setup, state download and
+    trajectory writing are excluded. world-steps/s counts solver steps x worlds.
+    """
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -52,8 +52,10 @@ func listDemos(verbose: Bool) {
         print("\(name)  \(entry.summary)\(contacts)")
         if verbose {
             let dynamic = scene.bodies.filter(\.isDynamic).count
-            print(String(repeating: " ", count: width + 2)
-                + "tags: \(entry.tags.joined(separator: ", ")); bodies \(scene.bodies.count) (\(dynamic) dynamic), joints \(scene.joints.count), dt \(scene.settings.dt)")
+            print(
+                String(repeating: " ", count: width + 2)
+                    + "tags: \(entry.tags.joined(separator: ", ")); bodies \(scene.bodies.count) (\(dynamic) dynamic), joints \(scene.joints.count), dt \(scene.settings.dt)"
+            )
             if let detail = support.detail {
                 print(String(repeating: " ", count: width + 2) + "contacts: \(detail)")
             }
@@ -71,8 +73,11 @@ func format(_ value: Double, _ digits: Int = 3) -> String {
 func printResult(_ r: DemoRunResult) {
     let c = r.configuration
     print("demo        \(r.demo) (scale \(c.scale))")
-    print("backend     \(c.backend)  worlds \(c.worlds)  bodies/world \(r.bodiesPerWorld)  dofs/world \(r.dofsPerWorld)")
-    print("schedule    \(r.framesCompleted)/\(c.frames) frames x \(c.substeps) substeps, frame dt \(format(Double(r.frameDt), 5)) s, iterations \(c.iterations)+\(c.velocityIterations)")
+    print(
+        "backend     \(c.backend)  worlds \(c.worlds)  bodies/world \(r.bodiesPerWorld)  dofs/world \(r.dofsPerWorld)")
+    print(
+        "schedule    \(r.framesCompleted)/\(c.frames) frames x \(c.substeps) substeps, frame dt \(format(Double(r.frameDt), 5)) s, iterations \(c.iterations)+\(c.velocityIterations)"
+    )
     if r.usesContactProducer {
         print("contacts    SteelCollision producer (built-in coverage: \(r.contactSupport.label))")
     } else if r.contactSupport != .builtIn, let detail = r.contactSupport.detail {
@@ -86,12 +91,16 @@ func printResult(_ r: DemoRunResult) {
     if let gpu = r.gpuSeconds, r.framesCompleted > 0 {
         timing += ", GPU \(format(gpu * 1000 / Double(r.framesCompleted))) ms/frame"
     }
-    timing += ", \(format(r.worldStepsPerSecond, 0)) world-steps/s, could run at \(format(r.realTimeFactor, 2))x real time"
+    timing +=
+        ", \(format(r.worldStepsPerSecond, 0)) world-steps/s, could run at \(format(r.realTimeFactor, 2))x real time"
     print(timing)
     if let s = r.summary {
-        print("state       t=\(format(s.time, 3)) s, \(s.dynamicBodies) bodies, finite \(s.finite), z [\(format(Double(s.lowestZ))), \(format(Double(s.highestZ)))], mean (\(format(Double(s.meanPosition.x))), \(format(Double(s.meanPosition.y))), \(format(Double(s.meanPosition.z))))")
-        print("            max |v| \(format(Double(s.maxLinearSpeed))) m/s, max |w| \(format(Double(s.maxAngularSpeed))) rad/s, broken closures \(s.brokenClosures), peak rows \(s.peakRowUsage)/\(s.rowCapacity)"
-              + (r.rowCapacityRegrowths > 0 ? " (grown \(r.rowCapacityRegrowths)x after overflow)" : ""))
+        print(
+            "state       t=\(format(s.time, 3)) s, \(s.dynamicBodies) bodies, finite \(s.finite), z [\(format(Double(s.lowestZ))), \(format(Double(s.highestZ)))], mean (\(format(Double(s.meanPosition.x))), \(format(Double(s.meanPosition.y))), \(format(Double(s.meanPosition.z))))"
+        )
+        print(
+            "            max |v| \(format(Double(s.maxLinearSpeed))) m/s, max |w| \(format(Double(s.maxAngularSpeed))) rad/s, broken closures \(s.brokenClosures), peak rows \(s.peakRowUsage)/\(s.rowCapacity)"
+                + (r.rowCapacityRegrowths > 0 ? " (grown \(r.rowCapacityRegrowths)x after overflow)" : ""))
     }
     print("errors      \(r.error ?? "none")")
 }
@@ -112,18 +121,22 @@ func jsonResult(_ r: DemoRunResult) -> [String: Any] {
     ]
     if let gpu = r.gpuSeconds { out["gpuSeconds"] = gpu }
     if let s = r.summary {
-        out["state"] = [
-            "time": s.time, "bodies": s.dynamicBodies, "finite": s.finite,
-            "lowestZ": num(Double(s.lowestZ)), "highestZ": num(Double(s.highestZ)),
-            "maxLinearSpeed": num(Double(s.maxLinearSpeed)), "maxAngularSpeed": num(Double(s.maxAngularSpeed)),
-            "brokenClosures": s.brokenClosures, "peakRows": s.peakRowUsage, "rowCapacity": s.rowCapacity,
-        ] as [String: Any]
+        out["state"] =
+            [
+                "time": s.time, "bodies": s.dynamicBodies, "finite": s.finite,
+                "lowestZ": num(Double(s.lowestZ)), "highestZ": num(Double(s.highestZ)),
+                "maxLinearSpeed": num(Double(s.maxLinearSpeed)), "maxAngularSpeed": num(Double(s.maxAngularSpeed)),
+                "brokenClosures": s.brokenClosures, "peakRows": s.peakRowUsage, "rowCapacity": s.rowCapacity,
+            ] as [String: Any]
     }
     return out
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
-guard let command = arguments.first else { print(usage); exit(0) }
+guard let command = arguments.first else {
+    print(usage)
+    exit(0)
+}
 arguments.removeFirst()
 
 switch command {
@@ -151,7 +164,9 @@ case "run":
         switch flag {
         case "--backend":
             let text = value(flag)
-            guard let backend = DemoBackend(name: text) else { fail("unknown backend \(text); use one of: \(backendNames)") }
+            guard let backend = DemoBackend(name: text) else {
+                fail("unknown backend \(text); use one of: \(backendNames)")
+            }
             config.backend = backend
         case "--worlds": config.worlds = int(flag)
         case "--steps", "--frames": config.frames = int(flag)
@@ -168,7 +183,9 @@ case "run":
         case "--contacts":
             let text = value(flag)
             guard let source = DemoContactSource(rawValue: text) else {
-                fail("unknown contact source \(text); use one of: \(DemoContactSource.allCases.map(\.rawValue).joined(separator: ", "))")
+                fail(
+                    "unknown contact source \(text); use one of: \(DemoContactSource.allCases.map(\.rawValue).joined(separator: ", "))"
+                )
             }
             config.contacts = source
         case "--param":
@@ -196,8 +213,9 @@ case "run":
     do {
         let result = try DemoRunner.run(entry, configuration: config, recorder: recorder)
         if json {
-            let data = try JSONSerialization.data(withJSONObject: jsonResult(result),
-                                                  options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(
+                withJSONObject: jsonResult(result),
+                options: [.prettyPrinted, .sortedKeys])
             print(String(decoding: data, as: UTF8.self))
         } else {
             printResult(result)

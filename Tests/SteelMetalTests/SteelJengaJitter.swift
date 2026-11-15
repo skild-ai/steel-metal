@@ -17,17 +17,20 @@ final class SteelJengaJitter: XCTestCase {
             from: scene, worlds: 1, gravity: F3(0, 0, scene.settings.gravity),
             budget: .cpu)
 
-        func measure(iters: Int, vel: Int, dt: Float, steps: Int,
-                     betaOffAfterSettle: Bool = false) throws -> (Float, Float) {
+        func measure(
+            iters: Int, vel: Int, dt: Float, steps: Int,
+            betaOffAfterSettle: Bool = false
+        ) throws -> (Float, Float) {
             var o = SteelOptions()
             let capacity = SteelCapacity(
                 maxRowsPerWorld: max(64, model.bodyCount * 60))
             o.iterations = iters
             o.velocityIterations = vel
-            let cpu = SteelCPUSolver(model: model, options: o,
-                                    capacity: capacity)
+            let cpu = SteelCPUSolver(
+                model: model, options: o,
+                capacity: capacity)
             var st = SteelState(model: model)
-            for _ in 0..<steps { cpu.step(&st, dt: dt) }          // settle
+            for _ in 0..<steps { cpu.step(&st, dt: dt) }  // settle
             if betaOffAfterSettle { cpu.options.beta = 0 }
             // Measure jitter over one second: max and mean body point speed.
             var peak: Float = 0
@@ -50,8 +53,10 @@ final class SteelJengaJitter: XCTestCase {
                 maxR = max(maxR, simd_length(F3(p.position.x, p.position.y, 0)))
                 topZ = max(topZ, p.position.z)
             }
-            print(String(format: "    end: maxHorizR=%.2f m  topZ=%.2f m (authored top ~10.5)",
-                         maxR, topZ))
+            print(
+                String(
+                    format: "    end: maxHorizR=%.2f m  topZ=%.2f m (authored top ~10.5)",
+                    maxR, topZ))
             return (peak * 1000, mean / Float(window) * 1000)
         }
 
@@ -65,11 +70,14 @@ final class SteelJengaJitter: XCTestCase {
         ]
         for (label, it, vel, dt, betaOff) in cases {
             let steps = dt < 1.0 / 100 ? 1200 : 300
-            let (peak, mean) = try measure(iters: it, vel: vel, dt: dt,
-                                           steps: steps,
-                                           betaOffAfterSettle: betaOff)
-            print(String(format: "%@ peak=%8.2f mm/s  mean=%8.2f mm/s",
-                         label, peak, mean))
+            let (peak, mean) = try measure(
+                iters: it, vel: vel, dt: dt,
+                steps: steps,
+                betaOffAfterSettle: betaOff)
+            print(
+                String(
+                    format: "%@ peak=%8.2f mm/s  mean=%8.2f mm/s",
+                    label, peak, mean))
         }
     }
 
@@ -84,9 +92,12 @@ final class SteelJengaJitter: XCTestCase {
         let capacity = SteelCapacity(
             maxRowsPerWorld: compiled.recommendedRowsPerWorld)
 
-        func measure(substeps: Int, iterations: Int,
-                     authoredFrames: Int = 600) throws
-            -> (topZ: Float, drift: Float) {
+        func measure(
+            substeps: Int, iterations: Int,
+            authoredFrames: Int = 600
+        ) throws
+            -> (topZ: Float, drift: Float)
+        {
             var options = SteelOptions()
             options.iterations = iterations
             options.velocityIterations = 1
@@ -112,13 +123,17 @@ final class SteelJengaJitter: XCTestCase {
                     peakContacts = max(peakContacts, stream.count)
                     var current: [UInt64: Set<Int32>] = [:]
                     for record in stream.records.prefix(stream.count) {
-                        let key = UInt64(UInt32(bitPattern: record.shapeA)) << 32
+                        let key =
+                            UInt64(UInt32(bitPattern: record.shapeA)) << 32
                             | UInt64(UInt32(bitPattern: record.shapeB))
                         current[key, default: []].insert(record.feature)
                     }
                     changedPairFrames += current.reduce(into: 0) { count, pair in
                         if let previous = lastContactFeatures[pair.key],
-                           previous != pair.value { count += 1 }
+                            previous != pair.value
+                        {
+                            count += 1
+                        }
                     }
                     lastContactFeatures = current
                     try solver.step(&state, contacts: stream, dt: dt)
@@ -141,14 +156,17 @@ final class SteelJengaJitter: XCTestCase {
                 let authored = scene.bodies[pose.body].position
                 maxHorizontalDrift = max(
                     maxHorizontalDrift,
-                    simd_length(SIMD2<Float>(
-                        pose.position.x - authored.x,
-                        pose.position.y - authored.y)))
+                    simd_length(
+                        SIMD2<Float>(
+                            pose.position.x - authored.x,
+                            pose.position.y - authored.y)))
             }
-            print(String(format:
-                "production jenga %dx%d: topZ=%.3f drift=%.3f peakSpeed=%.3f contacts=%d changedPairFrames=%d",
-                substeps, iterations, topZ, maxHorizontalDrift, peakSpeed,
-                peakContacts, changedPairFrames))
+            print(
+                String(
+                    format:
+                        "production jenga %dx%d: topZ=%.3f drift=%.3f peakSpeed=%.3f contacts=%d changedPairFrames=%d",
+                    substeps, iterations, topZ, maxHorizontalDrift, peakSpeed,
+                    peakContacts, changedPairFrames))
             XCTAssertTrue(state.q.allSatisfy(\.isFinite))
             XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
             return (topZ, maxHorizontalDrift)

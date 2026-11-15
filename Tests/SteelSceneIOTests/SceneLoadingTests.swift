@@ -18,7 +18,9 @@ final class SceneLoadingTests: XCTestCase {
 
         XCTAssertEqual(scene.bodies.count, 4)
         XCTAssertEqual(scene.bodies.mass[1], 0.3272492587566376)
-        XCTAssertEqual(scene.bodies.inertia[1].diagonal, SIMD3(0.0030914831440895796, 0.0030914831440895796, 0.00010022008791565895))
+        XCTAssertEqual(
+            scene.bodies.inertia[1].diagonal,
+            SIMD3(0.0030914831440895796, 0.0030914831440895796, 0.00010022008791565895))
         XCTAssertTrue(scene.bodies.inertia[1].isDiagonal)
         XCTAssertEqual(scene.bodies.q[2].position, SIMD3(0.24089597165584564, 0.33310768008232117, 0.6279540061950684))
         XCTAssertEqual(scene.bodies.q[2].rotation.w, 0.9638482332229614)
@@ -39,17 +41,17 @@ final class SceneLoadingTests: XCTestCase {
         XCTAssertEqual(Array(j.q[3..<7]), [0, 0, 0, 1])
         XCTAssertEqual(j.lower[6], -0.15000000596046448)
         XCTAssertTrue(j.isLimited(dof: 6))
-        XCTAssertFalse(j.isLimited(dof: 3))     // ball dofs carry +-1e10
+        XCTAssertFalse(j.isLimited(dof: 3))  // ball dofs carry +-1e10
         XCTAssertNil(j.velocityLimit(dof: 0))  // 1e6 is unlimited
-        XCTAssertEqual(j.targetQ?[0], 0.25)     // coordinate layout
-        XCTAssertEqual(j.targetMode?[0 ..< 4], [1, 1, 1, 0])
+        XCTAssertEqual(j.targetQ?[0], 0.25)  // coordinate layout
+        XCTAssertEqual(j.targetMode?[0..<4], [1, 1, 1, 0])
         XCTAssertEqual(j.xP[3].position, SIMD3(0.30000001192092896, -0.25, 0.800000011920929))
         XCTAssertEqual(j.articulationGroups().articulations, [[0, 1], [2], [3]])
 
         XCTAssertEqual(scene.shapes.count, 6)
         XCTAssertTrue(scene.shapes[0].isPlane)
         XCTAssertEqual(scene.shapes[0].geoType, .plane)
-        XCTAssertNil(scene.shapes[0].group)       // older export: no group key on the plane
+        XCTAssertNil(scene.shapes[0].group)  // older export: no group key on the plane
         XCTAssertEqual(scene.shapes[0].resolvedGroup, -1)
         XCTAssertEqual(scene.shapes[0].resolvedCondim, 3)
         XCTAssertEqual(scene.shapes[1].geoType, .box)
@@ -119,8 +121,12 @@ final class SceneLoadingTests: XCTestCase {
         XCTAssertEqual(j.dofDim?[1], SceneDofDim(linear: 0, angular: 3))
         XCTAssertEqual(j.kind(3), .revolute)
         // Free joint coordinates: the torso origin's world pose (px py pz qx qy qz qw).
-        XCTAssertEqual(Array(j.q[0..<7]), [-0.05000000074505806, 0, 0.949999988079071, 0.19249318540096283,
-                                           0.24247236549854279, -0.04915158078074455, 0.9495987296104431])
+        XCTAssertEqual(
+            Array(j.q[0..<7]),
+            [
+                -0.05000000074505806, 0, 0.949999988079071, 0.19249318540096283,
+                0.24247236549854279, -0.04915158078074455, 0.9495987296104431,
+            ])
         XCTAssertEqual(scene.bodies.mass[0], 5.13126802444458)
         XCTAssertEqual(scene.bodies.initialTwist(0), SceneTwist(linear: SIMD3(2, 0, 0.3), angular: SIMD3(0, 4, 0)))
         XCTAssertEqual(scene.document.filters.count, 9)
@@ -244,7 +250,10 @@ final class SceneLoadingTests: XCTestCase {
         let root = URL(fileURLWithPath: path)
         let names = try FileManager.default.contentsOfDirectory(atPath: path).sorted()
         var loaded = 0
-        for name in names where FileManager.default.fileExists(atPath: root.appendingPathComponent(name).appendingPathComponent("scene.json").path) {
+        for name in names
+        where FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(name).appendingPathComponent("scene.json").path)
+        {
             let scene = try SteelScene.load(from: root.appendingPathComponent(name))
             for i in scene.rendering.document.visuals.indices {
                 _ = try scene.rendering.mesh(ofVisual: i)

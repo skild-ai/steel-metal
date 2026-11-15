@@ -19,7 +19,8 @@ extension SimulationContent {
         do {
             let setup = try DemoSetup(entry: entry, configuration: configuration)
             let compiled = try setup.compile()
-            let controller = configuration.usesDefaultController
+            let controller =
+                configuration.usesDefaultController
                 ? try entry.makeDefaultController(scene: setup.scene, compiled: compiled) : nil
             var notes = compiled.support.warnings.map(\.message)
             if setup.usesContactProducer {
@@ -52,11 +53,13 @@ extension SimulationContent {
     /// the compiled scene (dof names resolve through `CompiledScene.dof(ofJoint:)`); it runs every
     /// `controlSubsteps` substeps (default: once per frame). Visuals named in `textures` carry
     /// those images.
-    public static func description(_ d: SceneDescription, name: String? = nil, worlds: Int = 1,
-                                   extraNotes: [String] = [], draggable: DragPolicy = .all,
-                                   textures: [String: VisualTexture] = [:],
-                                   controlSubsteps: Int? = nil,
-                                   controller: ((CompiledScene) throws -> Controller?)? = nil) throws -> SimulationContent {
+    public static func description(
+        _ d: SceneDescription, name: String? = nil, worlds: Int = 1,
+        extraNotes: [String] = [], draggable: DragPolicy = .all,
+        textures: [String: VisualTexture] = [:],
+        controlSubsteps: Int? = nil,
+        controller: ((CompiledScene) throws -> Controller?)? = nil
+    ) throws -> SimulationContent {
         do {
             let replicated = worlds > 1 ? try d.replicated(worlds: worlds) : d
             let compiled = try SceneCompiler.compile(replicated, options: SceneCompileOptions(lenient: true))
@@ -70,7 +73,8 @@ extension SimulationContent {
                 options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
                 controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
-                controller: control, visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
+                controller: control,
+                visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts.map(DemoContacts.init(binding:)))
             content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
             return content
@@ -82,8 +86,10 @@ extension SimulationContent {
     }
 
     /// An imported asset (`SteelAssets`): its description, with the import report in the notes.
-    public static func asset(_ asset: ImportedAsset, name: String, worlds: Int = 1,
-                             controller: ((CompiledScene) throws -> Controller?)? = nil) throws -> SimulationContent {
+    public static func asset(
+        _ asset: ImportedAsset, name: String, worlds: Int = 1,
+        controller: ((CompiledScene) throws -> Controller?)? = nil
+    ) throws -> SimulationContent {
         let report = asset.report.ignored.map { "ignored: \($0)" } + asset.report.conversions.map { "converted: \($0)" }
         return try description(asset.scene, name: name, worlds: worlds, extraNotes: report, controller: controller)
     }

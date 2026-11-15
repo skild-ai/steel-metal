@@ -19,21 +19,27 @@ final class SteelResidentProducerTests: XCTestCase {
         _ = scene.addBody(size: F3(6, 6, 0.2), density: 0, friction: 0.6, position: F3(0, 0, -0.1))
         for i in 0..<4 {
             let x = Float(i % 2) * 0.25 - 0.12, y = Float(i / 2) * 0.25 - 0.12
-            _ = scene.addBody(size: F3(0.2, 0.2, 0.2), density: 200, friction: 0.6,
-                              position: F3(x, y, 0.11 + raised + Float(i) * 0.21),
-                              rotation: Quat(angle: 0.2 * Float(i), axis: simd_normalize(F3(1, 1, 0))))
+            _ = scene.addBody(
+                size: F3(0.2, 0.2, 0.2), density: 200, friction: 0.6,
+                position: F3(x, y, 0.11 + raised + Float(i) * 0.21),
+                rotation: Quat(angle: 0.2 * Float(i), axis: simd_normalize(F3(1, 1, 0))))
         }
         for i in 0..<spheres {
-            _ = scene.addSphere(diameter: 0.16, density: 300, friction: 0.5,
-                                position: F3(0.5, Float(i) * 0.2 - 0.1, 0.1 + raised + Float(i) * 0.3))
+            _ = scene.addSphere(
+                diameter: 0.16, density: 300, friction: 0.5,
+                position: F3(0.5, Float(i) * 0.2 - 0.1, 0.1 + raised + Float(i) * 0.3))
         }
-        let hull = scene.addBody(size: F3(0.2, 0.2, 0.2), density: 200, friction: 0.6,
-                                 position: F3(-0.5, 0, 0.3 + raised), collisionEnabled: false)
-        let tetra: [F3] = [F3(0.12, 0, -0.08), F3(-0.08, 0.1, -0.08), F3(-0.08, -0.1, -0.08), F3(0, 0, 0.12),
-                           F3(0.05, 0.05, 0.05)]
+        let hull = scene.addBody(
+            size: F3(0.2, 0.2, 0.2), density: 200, friction: 0.6,
+            position: F3(-0.5, 0, 0.3 + raised), collisionEnabled: false)
+        let tetra: [F3] = [
+            F3(0.12, 0, -0.08), F3(-0.08, 0.1, -0.08), F3(-0.08, -0.1, -0.08), F3(0, 0, 0.12),
+            F3(0.05, 0.05, 0.05),
+        ]
         _ = scene.addConvexCollider(body: hull, vertices: tetra)
-        let torus = scene.addTorus(major: 0.15, minor: 0.04, density: 300, friction: 0.5,
-                                   position: F3(0, 0.55, 0.3 + raised))
+        let torus = scene.addTorus(
+            major: 0.15, minor: 0.04, density: 300, friction: 0.5,
+            position: F3(0, 0.55, 0.3 + raised))
         // A torus has no support map: hull-torus pairs must be filtered.
         scene.addCollisionExclusion(bodyA: hull, bodyB: torus)
         return scene
@@ -54,25 +60,35 @@ final class SteelResidentProducerTests: XCTestCase {
             scene = replicated
             bodyTargets = replicas.flatMap { replica in local.map { replica.body($0) } }
             identities = replicas.flatMap { replica in
-                authored.colliders.indices.map { RigidContactShapeIdentity(shape: Int32($0), world: Int32(replica.index)) }
+                authored.colliders.indices.map {
+                    RigidContactShapeIdentity(shape: Int32($0), world: Int32(replica.index))
+                }
             }
         }
 
         func producer(worldPairCapacity: Int? = nil) throws -> RigidContactGPUProducer {
             let producer = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 32)
-            try producer.configureRigidContactExport(shapes: identities,
+            try producer.configureRigidContactExport(
+                shapes: identities,
                 worldOrigins: Array(repeating: .zero, count: compiled.model.worldCount))
             producer.worldPairCapacity = worldPairCapacity
             return producer
         }
 
-        func resident(capacity: SteelCapacity? = nil, policy: SteelResidentFailurePolicy = .strict,
-                      worldPairCapacity: Int? = nil) throws
-            -> (SteelResidentSolver, RigidContactGPUProducer) {
+        func resident(
+            capacity: SteelCapacity? = nil, policy: SteelResidentFailurePolicy = .strict,
+            worldPairCapacity: Int? = nil
+        ) throws
+            -> (SteelResidentSolver, RigidContactGPUProducer)
+        {
             let producer = try producer(worldPairCapacity: worldPairCapacity)
-            let capacity = capacity ?? SteelCapacity(maxRowsPerWorld: max(compiled.recommendedRowsPerWorld, 256),
-                                                    maxContactPairsPerWorld: 64)
-            let resident = try SteelResidentSolver(model: compiled.model, initialState: compiled.initialState,
+            let capacity =
+                capacity
+                ?? SteelCapacity(
+                    maxRowsPerWorld: max(compiled.recommendedRowsPerWorld, 256),
+                    maxContactPairsPerWorld: 64)
+            let resident = try SteelResidentSolver(
+                model: compiled.model, initialState: compiled.initialState,
                 producer: producer, bodyTargets: bodyTargets,
                 worldOrigins: Array(repeating: .zero, count: compiled.model.worldCount),
                 capacity: capacity, failurePolicy: policy)
@@ -118,7 +134,8 @@ final class SteelResidentProducerTests: XCTestCase {
         try resident.run(steps: 20, dt: Self.dt)
         var raised = try state(resident, setup.compiled)
         let row = world(raised.q, 0, nq)
-        try resident.writeState(worlds: [2], coordinates: .host(row), velocities: .host(world(raised.qd, 1, nd).map { $0 * 0.5 }))
+        try resident.writeState(
+            worlds: [2], coordinates: .host(row), velocities: .host(world(raised.qd, 1, nd).map { $0 * 0.5 }))
         try resident.run(steps: 30, dt: Self.dt)
         raised = try state(resident, setup.compiled)
         XCTAssertNotEqual(world(raised.q, 2, nq), world(raised.q, 0, nq))
@@ -168,13 +185,18 @@ final class SteelResidentProducerTests: XCTestCase {
             for i in 0..<nd { state.qd[w * nd + i] = 0 }
             guard w != 1 else { continue }
             var k = 0
-            for j in 0..<(model.jointCount / model.worldCount) where model.jointType[j] == SteelJointType.free.rawValue {
+            for j in 0..<(model.jointCount / model.worldCount) where model.jointType[j] == SteelJointType.free.rawValue
+            {
                 let start = w * nq + Int(model.jointQStart[j])
                 state.q[start] = Float(k % 4) * 0.6 - 0.9
                 state.q[start + 1] = Float(k / 4) * 0.6 - 0.6
                 // Two bodies keep their settled height (resting on the
                 // ground, as in world 1); the rest are far above it.
-                if k >= 2 { state.q[start + 2] = 5 } else { state.q[start + 2] = state.q[nq + Int(model.jointQStart[j]) + 2] }
+                if k >= 2 {
+                    state.q[start + 2] = 5
+                } else {
+                    state.q[start + 2] = state.q[nq + Int(model.jointQStart[j]) + 2]
+                }
                 k += 1
             }
         }
@@ -262,8 +284,9 @@ final class SteelResidentProducerTests: XCTestCase {
         let setup = try Setup(Self.pile(), worlds: 3)
         let initial = try splitStart(setup)
         let rows = max(setup.compiled.recommendedRowsPerWorld, 256)
-        let (resident, _) = try setup.resident(capacity: SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: 4),
-                                               policy: .isolate)
+        let (resident, _) = try setup.resident(
+            capacity: SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: 4),
+            policy: .isolate)
         try resident.upload(initial)
         try resident.run(steps: 2, dt: Self.dt, waitUntilCompleted: false)
         try resident.run(steps: 2, dt: Self.dt, waitUntilCompleted: false)

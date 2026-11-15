@@ -71,16 +71,19 @@ private func steelWorldDofRange(_ model: SteelModel, world: Int) -> Range<Int> {
         return 0..<0
     }
     let lower = Int(model.articulationDofStart[first])
-    let upper = Int(model.articulationDofStart[last]
-        + model.articulationDofCount[last])
+    let upper = Int(
+        model.articulationDofStart[last]
+            + model.articulationDofCount[last])
     return lower..<upper
 }
 
 extension SteelCPUSolver {
     /// Snapshot after `step` returns. Intended for focused parity tests and
     /// diagnostics, not the simulation hot path.
-    public func debugSnapshot(state: SteelState,
-                              world: Int = 0) -> SteelDebugSnapshot {
+    public func debugSnapshot(
+        state: SteelState,
+        world: Int = 0
+    ) -> SteelDebugSnapshot {
         state.preconditionLayout(for: model)
         let range = steelWorldDofRange(model, world: world)
         let dofs = range.count
@@ -104,8 +107,10 @@ extension SteelCPUSolver {
                 guard width > 0 else { continue }
                 let sourceBase = row * rowStride + slot * blockDofs
                 let targetBase = row * dofs + start - range.lowerBound
-                for k in 0..<width where targetBase + k >= row * dofs
-                    && targetBase + k < (row + 1) * dofs {
+                for k in 0..<width
+                where targetBase + k >= row * dofs
+                    && targetBase + k < (row + 1) * dofs
+                {
                     j[targetBase + k] = source.J[sourceBase + k]
                     y[targetBase + k] = source.Y[sourceBase + k]
                 }
@@ -168,8 +173,10 @@ extension SteelMetalSolver {
                 guard width > 0 else { continue }
                 let sourceBase = global * rowStride + slot * rowBlockDofs
                 let targetBase = row * dofs + start - range.lowerBound
-                for k in 0..<width where targetBase + k >= row * dofs
-                    && targetBase + k < (row + 1) * dofs {
+                for k in 0..<width
+                where targetBase + k >= row * dofs
+                    && targetBase + k < (row + 1) * dofs
+                {
                     j[targetBase + k] = rowJ[sourceBase + k]
                     y[targetBase + k] = rowY[sourceBase + k]
                 }

@@ -11,10 +11,12 @@ public struct SteelKinematicRotation: Sendable {
     public func pose(at time: Double) -> BodyPoseRecord {
         let speed = simd_length(angularVelocity)
         let angle = Float((Double(speed) * time).truncatingRemainder(dividingBy: 2 * .pi))
-        let rotation = speed > 0
+        let rotation =
+            speed > 0
             ? (Quat(angle: angle, axis: angularVelocity / speed) * initialPose.rotation).normalized
             : initialPose.rotation
-        return BodyPoseRecord(body: sceneBody, position: initialPose.position,
+        return BodyPoseRecord(
+            body: sceneBody, position: initialPose.position,
             rotation: rotation, linearVelocity: .zero, angularVelocity: angularVelocity)
     }
 }
@@ -25,8 +27,9 @@ struct SteelSurfaceRotation {
     var angular = SIMD4<Float>.zero
 
     func velocity(at point: F3) -> F3 {
-        simd_cross(F3(angular.x, angular.y, angular.z),
-                   point - F3(origin.x, origin.y, origin.z))
+        simd_cross(
+            F3(angular.x, angular.y, angular.z),
+            point - F3(origin.x, origin.y, origin.z))
     }
 
     func advance(_ point: F3, dt: Float) -> F3 {
@@ -41,9 +44,11 @@ struct SteelSurfaceRotation {
 extension SteelModel {
     func surfaceRotation(shape: Int) -> SteelSurfaceRotation {
         guard kinematicRotationOfShape.indices.contains(shape),
-              kinematicRotationOfShape[shape] >= 0 else { return SteelSurfaceRotation() }
+            kinematicRotationOfShape[shape] >= 0
+        else { return SteelSurfaceRotation() }
         let rotation = kinematicRotations[Int(kinematicRotationOfShape[shape])]
-        return SteelSurfaceRotation(origin: SIMD4(rotation.initialPose.position, 0),
-                                  angular: SIMD4(rotation.angularVelocity, 0))
+        return SteelSurfaceRotation(
+            origin: SIMD4(rotation.initialPose.position, 0),
+            angular: SIMD4(rotation.angularVelocity, 0))
     }
 }

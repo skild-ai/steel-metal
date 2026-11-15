@@ -28,7 +28,8 @@ extension VisualScene {
                 frame = poses[body] * shape.transform
             }
             let radius = shape.geometry.boundingRadius
-            guard frame.position.x.isFinite, frame.position.y.isFinite, frame.position.z.isFinite, radius.isFinite else { continue }
+            guard frame.position.x.isFinite, frame.position.y.isFinite, frame.position.z.isFinite, radius.isFinite
+            else { continue }
             lower = simd_min(lower, frame.position - radius)
             upper = simd_max(upper, frame.position + radius)
         }

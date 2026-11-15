@@ -54,8 +54,10 @@ public struct SceneDescription: Sendable {
         public var options: SteelOptions
         public var articulatedContactResponse: SteelArticulatedContactResponse
 
-        public init(options: SteelOptions = Solver.defaultOptions,
-                    articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
+        public init(
+            options: SteelOptions = Solver.defaultOptions,
+            articulatedContactResponse: SteelArticulatedContactResponse = .immediate
+        ) {
             self.options = options
             self.articulatedContactResponse = articulatedContactResponse
         }
@@ -106,8 +108,10 @@ public struct SceneDescription: Sendable {
         public var gear: Double
         /// Allowed command range, when the source gives one.
         public var controlRange: ClosedRange<Double>?
-        public init(name: String, joint: Int, dof: Int = 0, kind: Kind, gear: Double = 1,
-                    controlRange: ClosedRange<Double>? = nil) {
+        public init(
+            name: String, joint: Int, dof: Int = 0, kind: Kind, gear: Double = 1,
+            controlRange: ClosedRange<Double>? = nil
+        ) {
             self.name = name
             self.joint = joint
             self.dof = dof

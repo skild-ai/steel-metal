@@ -16,7 +16,8 @@ let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
 /// `STEEL_GOLDEN_ROOT` points the replays at another export (`export_golden.py --out DIR`), for
 /// experiments against Newton runs with changed options; the tolerances stay those of the goldens.
-let goldenRoot = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"].map { URL(fileURLWithPath: $0) }
+let goldenRoot =
+    ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"].map { URL(fileURLWithPath: $0) }
     ?? packageRoot.appendingPathComponent("Conformance/golden")
 
 struct GoldenMeta: Decodable {
@@ -52,8 +53,9 @@ struct Golden {
     init(_ name: String) throws {
         self.name = name
         folder = goldenRoot.appendingPathComponent(name)
-        meta = try JSONDecoder().decode(GoldenMeta.self,
-                                        from: Data(contentsOf: folder.appendingPathComponent("golden.json")))
+        meta = try JSONDecoder().decode(
+            GoldenMeta.self,
+            from: Data(contentsOf: folder.appendingPathComponent("golden.json")))
         data = try Data(contentsOf: folder.appendingPathComponent(meta.trajectory.file))
     }
 
@@ -82,14 +84,16 @@ struct Golden {
         for r in 0..<rows {
             t.jointQ.append(Array(q.values[(r * nq)..<((r + 1) * nq)]))
             t.jointQd.append(Array(qd.values[(r * nd)..<((r + 1) * nd)]))
-            t.bodies.append((0..<nb).map { b in
-                let p = (r * nb + b) * 7, v = (r * nb + b) * 6
-                return NewtonBodyState(
-                    position: F3(bq.values[p], bq.values[p + 1], bq.values[p + 2]),
-                    rotation: Quat(ix: bq.values[p + 3], iy: bq.values[p + 4], iz: bq.values[p + 5], r: bq.values[p + 6]),
-                    linearVelocity: F3(bqd.values[v], bqd.values[v + 1], bqd.values[v + 2]),
-                    angularVelocity: F3(bqd.values[v + 3], bqd.values[v + 4], bqd.values[v + 5]))
-            })
+            t.bodies.append(
+                (0..<nb).map { b in
+                    let p = (r * nb + b) * 7, v = (r * nb + b) * 6
+                    return NewtonBodyState(
+                        position: F3(bq.values[p], bq.values[p + 1], bq.values[p + 2]),
+                        rotation: Quat(
+                            ix: bq.values[p + 3], iy: bq.values[p + 4], iz: bq.values[p + 5], r: bq.values[p + 6]),
+                        linearVelocity: F3(bqd.values[v], bqd.values[v + 1], bqd.values[v + 2]),
+                        angularVelocity: F3(bqd.values[v + 3], bqd.values[v + 4], bqd.values[v + 5]))
+                })
         }
         return t
     }
@@ -109,9 +113,11 @@ struct Trajectory {
         var values: [Float] = []
         for row in bodies {
             for b in row {
-                values += [b.position.x, b.position.y, b.position.z, b.rotation.imag.x, b.rotation.imag.y,
-                           b.rotation.imag.z, b.rotation.real, b.linearVelocity.x, b.linearVelocity.y,
-                           b.linearVelocity.z, b.angularVelocity.x, b.angularVelocity.y, b.angularVelocity.z]
+                values += [
+                    b.position.x, b.position.y, b.position.z, b.rotation.imag.x, b.rotation.imag.y,
+                    b.rotation.imag.z, b.rotation.real, b.linearVelocity.x, b.linearVelocity.y,
+                    b.linearVelocity.z, b.angularVelocity.x, b.angularVelocity.y, b.angularVelocity.z,
+                ]
             }
         }
         let url = URL(fileURLWithPath: dir).appendingPathComponent("\(name).\(backend == .cpu ? "cpu" : "metal").bin")
@@ -189,17 +195,23 @@ struct Comparison: CustomStringConvertible {
     var description: String {
         var s = "\(golden) [\(backend)] rows 0...\(horizon): " + (passed ? "PASS" : "FAIL")
         if let f = first {
-            s += String(format: "; first out of tolerance: %@ at step %d (%.3g > %.3g)", f.metric.rawValue, f.row, f.value, f.tolerance)
+            s += String(
+                format: "; first out of tolerance: %@ at step %d (%.3g > %.3g)", f.metric.rawValue, f.row, f.value,
+                f.tolerance)
         }
-        s += "; max " + Metric.allCases.map { m in
-            String(format: "%@ %.3g@%d", m.rawValue, maxima[m]?.value ?? 0, maxima[m]?.row ?? 0)
-        }.joined(separator: ", ")
+        s +=
+            "; max "
+            + Metric.allCases.map { m in
+                String(format: "%@ %.3g@%d", m.rawValue, maxima[m]?.value ?? 0, maxima[m]?.row ?? 0)
+            }.joined(separator: ", ")
         return s
     }
 }
 
-func compare(_ replay: Trajectory, _ golden: Trajectory, tolerance: [Metric: Double], horizon: Int,
-             quaternionStarts: [Int], name: String, backend: String) -> Comparison {
+func compare(
+    _ replay: Trajectory, _ golden: Trajectory, tolerance: [Metric: Double], horizon: Int,
+    quaternionStarts: [Int], name: String, backend: String
+) -> Comparison {
     var c = Comparison(golden: name, backend: backend, horizon: horizon)
     for r in 0...min(horizon, replay.rows - 1, golden.rows - 1) {
         let d = deviation(replay, golden, row: r, quaternionStarts: quaternionStarts)
@@ -241,8 +253,9 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
     record()
     switch backend {
     case .cpu:
-        let solver = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity,
-                                   articulatedContactResponse: compiled.articulatedContactResponse)
+        let solver = SteelCPUSolver(
+            model: model, options: compiled.options, capacity: compiled.capacity,
+            articulatedContactResponse: compiled.articulatedContactResponse)
         for k in 1...steps {
             try solver.stepChecked(&state, dt: dt)
             for e in events where e.after_step == k && e.type == "reset" {
@@ -251,9 +264,10 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
             record()
         }
     case .metal:
-        let solver = try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity,
-                                         
-                                         articulatedContactResponse: compiled.articulatedContactResponse)
+        let solver = try SteelMetalSolver(
+            model: model, options: compiled.options, capacity: compiled.capacity,
+
+            articulatedContactResponse: compiled.articulatedContactResponse)
         solver.upload(state, resetSolverHistory: true)
         for k in 1...steps {
             try solver.run(steps: 1, dt: dt)
@@ -277,7 +291,8 @@ func oneStepReplay(_ compiled: CompiledScene, golden: Trajectory, steps: Int, ba
     var state = compiled.initialState
     let dt = Float(compiled.dt)
     let cpu = SteelCPUSolver(model: model, options: compiled.options, capacity: compiled.capacity)
-    let metal = backend == .metal
+    let metal =
+        backend == .metal
         ? try SteelMetalSolver(model: model, options: compiled.options, capacity: compiled.capacity)
         : nil
     func record() {

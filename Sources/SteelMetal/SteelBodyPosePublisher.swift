@@ -20,7 +20,8 @@ public final class SteelBodyPosePublisher {
     /// and live on the solver's device.
     public init(solver: SteelMetalSolver, positions: MTLBuffer, rotations: MTLBuffer) throws {
         let bodies = solver.model.bodyCount
-        guard let velocities = solver.device.makeBuffer(length: max(bodies * 16, 16), options: .storageModePrivate) else {
+        guard let velocities = solver.device.makeBuffer(length: max(bodies * 16, 16), options: .storageModePrivate)
+        else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "pose publication velocities", bytes: bodies * 16)
         }
         guard positions.length >= bodies * 16, rotations.length >= bodies * 16 else {
@@ -29,7 +30,8 @@ public final class SteelBodyPosePublisher {
         self.solver = solver
         self.positions = positions
         self.rotations = rotations
-        publication = try SteelDeviceMotionPublication(solver: solver, bodyTargets: Array(0..<bodies),
+        publication = try SteelDeviceMotionPublication(
+            solver: solver, bodyTargets: Array(0..<bodies),
             worldOrigins: Array(repeating: .zero, count: solver.model.worldCount),
             positions: positions, rotations: rotations, linear: velocities, angular: velocities)
     }
@@ -42,13 +44,16 @@ public final class SteelBodyPosePublisher {
     /// Publish now in a command of its own and wait for it.
     public func publish() throws {
         guard let command = solver.queue.makeCommandBuffer() else { throw SteelMetalRunError.commandBufferUnavailable }
-        guard let encoder = command.makeComputeCommandEncoder() else { throw SteelMetalRunError.commandEncoderUnavailable }
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw SteelMetalRunError.commandEncoderUnavailable
+        }
         encode(into: encoder)
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
-            throw SteelMetalRunError.executionFailed(status: Int(command.status.rawValue),
+            throw SteelMetalRunError.executionFailed(
+                status: Int(command.status.rawValue),
                 message: command.error?.localizedDescription ?? "command did not complete")
         }
     }

@@ -9,8 +9,9 @@ final class CapacityAndDeterminismTests: XCTestCase {
     static func clump(_ count: Int) -> PhysicsScene {
         var scene = PhysicsScene(name: "clump")
         for index in 0..<count {
-            scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                          position: F3(Float(index) * 1e-3, 0, 0), shape: .sphere)
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                position: F3(Float(index) * 1e-3, 0, 0), shape: .sphere)
         }
         return scene
     }
@@ -22,8 +23,9 @@ final class CapacityAndDeterminismTests: XCTestCase {
         let gpu = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 1)
         XCTAssertEqual(gpu.pairCapacity, 4096)
         XCTAssertThrowsError(try gpu.detectRigidContactsMetal()) { error in
-            XCTAssertEqual(error as? RigidContactGPUProducer.ProducerError,
-                           .pairCapacity(required: 4950, capacity: 4096))
+            XCTAssertEqual(
+                error as? RigidContactGPUProducer.ProducerError,
+                .pairCapacity(required: 4950, capacity: 4096))
         }
         // The device header carries the same facts for a resident consumer,
         // which rejects demanded > kept.
@@ -70,15 +72,22 @@ final class CapacityAndDeterminismTests: XCTestCase {
             let position = F3(next() - 0.5, next() - 0.5, 0.05 + 0.5 * next())
             let rotation = CollisionTestSupport.rotation(next() * 6, F3(next(), next(), next() + 0.1))
             switch index % 4 {
-            case 0: scene.addBody(size: F3(repeating: 0.15), density: 100, friction: 0.5,
-                                  position: position, rotation: rotation)
-            case 1: scene.addBody(size: F3(repeating: 0.15), density: 100, friction: 0.5,
-                                  position: position, shape: .sphere)
-            case 2: scene.addBody(size: F3(0.15, 0.05, 0.05), density: 100, friction: 0.5,
-                                  position: position, rotation: rotation, shape: .capsule)
+            case 0:
+                scene.addBody(
+                    size: F3(repeating: 0.15), density: 100, friction: 0.5,
+                    position: position, rotation: rotation)
+            case 1:
+                scene.addBody(
+                    size: F3(repeating: 0.15), density: 100, friction: 0.5,
+                    position: position, shape: .sphere)
+            case 2:
+                scene.addBody(
+                    size: F3(0.15, 0.05, 0.05), density: 100, friction: 0.5,
+                    position: position, rotation: rotation, shape: .capsule)
             default:
-                let body = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                                         position: position, rotation: rotation, collisionEnabled: false)
+                let body = scene.addBody(
+                    size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                    position: position, rotation: rotation, collisionEnabled: false)
                 scene.addConvexCollider(body: body, vertices: hull)
             }
         }
@@ -102,15 +111,18 @@ final class CapacityAndDeterminismTests: XCTestCase {
         XCTAssertEqual(bytes(try second.detectRigidContacts(capacity: 8192)), bytes(reference))
         // The device stream itself is in deterministic pair order.
         let a = try first.detectRigidContactsMetal()
-        let shapesA = Array(UnsafeBufferPointer(
-            start: a.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self), count: a.pairCount))
+        let shapesA = Array(
+            UnsafeBufferPointer(
+                start: a.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self), count: a.pairCount))
         let b = try second.detectRigidContactsMetal()
-        let shapesB = Array(UnsafeBufferPointer(
-            start: b.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self), count: b.pairCount))
+        let shapesB = Array(
+            UnsafeBufferPointer(
+                start: b.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self), count: b.pairCount))
         XCTAssertEqual(shapesA, shapesB)
         let cpu = try RigidContactCPUProducer(scene: scene)
         let poses = CollisionTestSupport.poses(scene)
-        XCTAssertEqual(bytes(try cpu.detect(poses: poses, capacity: 8192)),
-                       bytes(try cpu.detect(poses: poses, capacity: 8192)))
+        XCTAssertEqual(
+            bytes(try cpu.detect(poses: poses, capacity: 8192)),
+            bytes(try cpu.detect(poses: poses, capacity: 8192)))
     }
 }

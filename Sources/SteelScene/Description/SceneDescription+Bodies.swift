@@ -36,15 +36,17 @@ extension SceneDescription {
         }
 
         /// A body with a diagonal inertia tensor.
-        public init(name: String, mass: Double, principalInertia d: SIMD3<Double>, centerOfMass: SIMD3<Double> = .zero) {
+        public init(name: String, mass: Double, principalInertia d: SIMD3<Double>, centerOfMass: SIMD3<Double> = .zero)
+        {
             self.init(name: name, mass: mass, inertia: [d.x, 0, 0, 0, d.y, 0, 0, 0, d.z], centerOfMass: centerOfMass)
         }
 
         /// A solid box of the given half extents and mass, centred on the body origin.
         public static func box(name: String, mass: Double, halfExtents h: SIMD3<Double>) -> Body {
             let s = 4 * h * h
-            return Body(name: name, mass: mass,
-                        principalInertia: mass / 12 * SIMD3(s.y + s.z, s.x + s.z, s.x + s.y))
+            return Body(
+                name: name, mass: mass,
+                principalInertia: mass / 12 * SIMD3(s.y + s.z, s.x + s.z, s.x + s.y))
         }
     }
 }

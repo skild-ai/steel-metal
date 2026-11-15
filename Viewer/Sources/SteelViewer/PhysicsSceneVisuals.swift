@@ -26,28 +26,39 @@ extension VisualScene {
         }
         for collider in scene.colliders where collider.isRendered && scene.bodies.indices.contains(collider.body) {
             let owner = scene.bodies[collider.body]
-            guard !Self.isGroundSlab(owner), let (attachment, transform) = attach(
-                collider.body, Transform(position: collider.localPosition, rotation: collider.localRotation)) else { continue }
-            shapes.append(VisualShape(attachment: attachment, geometry: Self.geometry(collider.shape, size: collider.size),
-                                      transform: transform, color: collider.renderColor ?? Self.palette(collider.body)))
+            guard !Self.isGroundSlab(owner),
+                let (attachment, transform) = attach(
+                    collider.body, Transform(position: collider.localPosition, rotation: collider.localRotation))
+            else { continue }
+            shapes.append(
+                VisualShape(
+                    attachment: attachment, geometry: Self.geometry(collider.shape, size: collider.size),
+                    transform: transform, color: collider.renderColor ?? Self.palette(collider.body)))
             drawn.insert(collider.body)
         }
         for mesh in scene.rigidMeshes where scene.bodies.indices.contains(mesh.body) {
-            guard let (attachment, transform) = attach(
-                mesh.body, Transform(position: mesh.localPosition, rotation: mesh.localRotation)) else { continue }
+            guard
+                let (attachment, transform) = attach(
+                    mesh.body, Transform(position: mesh.localPosition, rotation: mesh.localRotation))
+            else { continue }
             let triangles = mesh.triangles.map { SIMD3(UInt32($0.0), UInt32($0.1), UInt32($0.2)) }
-            shapes.append(VisualShape(attachment: attachment,
-                                      geometry: .mesh(vertices: mesh.vertices, triangles: triangles, flat: false),
-                                      transform: transform, color: mesh.color))
+            shapes.append(
+                VisualShape(
+                    attachment: attachment,
+                    geometry: .mesh(vertices: mesh.vertices, triangles: triangles, flat: false),
+                    transform: transform, color: mesh.color))
             drawn.insert(mesh.body)
         }
         for (index, body) in scene.bodies.enumerated() where !drawn.contains(index) && !Self.isGroundSlab(body) {
             guard let (attachment, transform) = attach(index, .identity) else { continue }
-            shapes.append(VisualShape(attachment: attachment, geometry: Self.geometry(body.shape, size: body.size),
-                                      transform: transform, color: Self.palette(index)))
+            shapes.append(
+                VisualShape(
+                    attachment: attachment, geometry: Self.geometry(body.shape, size: body.size),
+                    transform: transform, color: Self.palette(index)))
         }
-        self.init(bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: Self.camera(scene.settings),
-                  showsGround: true)
+        self.init(
+            bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: Self.camera(scene.settings),
+            showsGround: true)
     }
 
     static func geometry(_ shape: BodyShape, size: F3) -> VisualGeometry {
@@ -68,10 +79,11 @@ extension VisualScene {
     static func camera(_ settings: SimSettings) -> VisualCamera? {
         guard settings.cameraDistance > 0 else { return nil }
         func or(_ value: Float, _ fallback: Float) -> Float { value.isNaN ? fallback : value }
-        return VisualCamera(target: SIMD3(or(settings.cameraTargetX, 0), or(settings.cameraTargetY, 0), settings.cameraTargetZ),
-                            distance: settings.cameraDistance,
-                            azimuth: or(settings.cameraAzimuth, VisualCamera.defaultAzimuth),
-                            elevation: or(settings.cameraElevation, VisualCamera.defaultElevation))
+        return VisualCamera(
+            target: SIMD3(or(settings.cameraTargetX, 0), or(settings.cameraTargetY, 0), settings.cameraTargetZ),
+            distance: settings.cameraDistance,
+            azimuth: or(settings.cameraAzimuth, VisualCamera.defaultAzimuth),
+            elevation: or(settings.cameraElevation, VisualCamera.defaultElevation))
     }
 
     /// A stable color per body for shapes without an authored one.

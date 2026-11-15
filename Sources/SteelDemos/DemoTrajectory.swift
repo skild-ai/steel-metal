@@ -28,8 +28,10 @@ public final class DemoTrajectoryRecorder {
         self.directory = directory
     }
 
-    func begin(scene: PhysicsScene, compiled: SteelCompiledScene,
-               configuration config: DemoRunConfiguration, frameDt: Float) {
+    func begin(
+        scene: PhysicsScene, compiled: SteelCompiledScene,
+        configuration config: DemoRunConfiguration, frameDt: Float
+    ) {
         // A run may restart (row-capacity growth): start the files afresh.
         try? handle?.close()
         handle = nil
@@ -110,7 +112,10 @@ public final class DemoTrajectoryRecorder {
             floats += [pose.position.x, pose.position.y, pose.position.z, q.x, q.y, q.z, q.w]
         }
         let data = floats.withUnsafeBytes { Data($0) }
-        do { try handle.write(contentsOf: data) } catch { writeError = error; return }
+        do { try handle.write(contentsOf: data) } catch {
+            writeError = error
+            return
+        }
         frameIndices.append(frame.index)
         frameTimes.append(frame.time)
     }
@@ -124,8 +129,9 @@ public final class DemoTrajectoryRecorder {
         index["frameTimes"] = frameTimes
         index["framesSimulated"] = result.framesCompleted
         if let error = result.error { index["error"] = error }
-        let json = try JSONSerialization.data(withJSONObject: index,
-                                              options: [.prettyPrinted, .sortedKeys])
+        let json = try JSONSerialization.data(
+            withJSONObject: index,
+            options: [.prettyPrinted, .sortedKeys])
         try json.write(to: directory.appendingPathComponent(Self.indexName))
     }
 

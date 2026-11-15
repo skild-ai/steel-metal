@@ -56,7 +56,8 @@ public struct MJCFImporter {
 
     func load(_ root: XMLElement, file: String, base: URL) throws -> ImportedAsset {
         guard root.name == "mujoco" else {
-            throw AssetImportError.structure(file: file, element: root.name, reason: "the root element of an MJCF file is <mujoco>")
+            throw AssetImportError.structure(
+                file: file, element: root.name, reason: "the root element of an MJCF file is <mujoco>")
         }
         try MJCFIncludes.expand(root, base: base, file: file)
         var builder = MJCFBuilder(options: options, file: file, base: base, root: root)

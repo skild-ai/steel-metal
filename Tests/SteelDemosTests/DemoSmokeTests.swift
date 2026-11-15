@@ -56,8 +56,10 @@ final class DemoSmokeTests: XCTestCase {
             guard case .requiresExternalContacts = DemoContactSupport.classify(scene) else {
                 return XCTFail("\(name) should need external contacts")
             }
-            XCTAssertThrowsError(try DemoRunner.run(scene: scene, name: name,
-                                                    configuration: Self.configuration(.cpu)))
+            XCTAssertThrowsError(
+                try DemoRunner.run(
+                    scene: scene, name: name,
+                    configuration: Self.configuration(.cpu)))
         }
     }
 
@@ -108,8 +110,9 @@ final class DemoSmokeTests: XCTestCase {
             .appendingPathComponent("steel-demo-worlds-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         config.recordEvery = 10
-        let result = try DemoRunner.run(entry, configuration: config,
-                                        recorder: DemoTrajectoryRecorder(directory: directory))
+        let result = try DemoRunner.run(
+            entry, configuration: config,
+            recorder: DemoTrajectoryRecorder(directory: directory))
         XCTAssertNil(result.error)
         let poses = try readPoses(directory)
         let perWorld = result.bodiesPerWorld * 7
@@ -129,11 +132,15 @@ final class DemoSmokeTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("steel-demo-trajectory-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let result = try DemoRunner.run(entry, configuration: config,
-                                        recorder: DemoTrajectoryRecorder(directory: directory))
+        let result = try DemoRunner.run(
+            entry, configuration: config,
+            recorder: DemoTrajectoryRecorder(directory: directory))
         XCTAssertNil(result.error)
-        let index = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
-            directory.appendingPathComponent(DemoTrajectoryRecorder.indexName))) as? [String: Any])
+        let index = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: Data(
+                    contentsOf:
+                        directory.appendingPathComponent(DemoTrajectoryRecorder.indexName))) as? [String: Any])
         XCTAssertEqual(index["format"] as? String, DemoTrajectoryRecorder.format)
         XCTAssertEqual(index["version"] as? Int, DemoTrajectoryRecorder.version)
         XCTAssertEqual(index["frameIndices"] as? [Int], [0, 2, 4, 6])

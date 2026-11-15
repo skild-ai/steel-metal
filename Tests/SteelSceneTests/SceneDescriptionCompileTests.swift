@@ -30,7 +30,8 @@ final class SceneDescriptionCompileTests: XCTestCase {
     func testOffsetShapesUseTheProducerAndLand() throws {
         var a = SceneDescription.Shape(body: 0, pose: .translation(0.15, 0, 0), geometry: .sphere(radius: 0.05))
         var b = SceneDescription.Shape(body: 0, pose: .translation(-0.15, 0, 0), geometry: .sphere(radius: 0.05))
-        a.name = "left"; b.name = "right"
+        a.name = "left"
+        b.name = "right"
         let d = droppedBox([a, b], height: 0.3)
         XCTAssertThrowsError(try SceneCompiler.compile(d, options: SceneCompileOptions(contacts: .builtIn))) {
             XCTAssertEqual(($0 as? SceneCompileError)?.feature, .shapeOffset)
@@ -38,11 +39,11 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let c = try SceneCompiler.compile(d)
         XCTAssertEqual(c.contactSource, .producer)
         XCTAssertFalse(c.model.groundEnabled)
-        XCTAssertEqual(c.model.contactBodyOfShape, [-1, 0, 0])   // ground (static), then the two spheres
+        XCTAssertEqual(c.model.contactBodyOfShape, [-1, 0, 0])  // ground (static), then the two spheres
         for backend in [DemoBackend.cpu, .metal] {
             let out = try CompiledSceneRunner(compiled: c, backend: backend).run(frames: 90)
             XCTAssertTrue(out.finite)
-            let z = out.state.q[2]   // free joint position z of the body origin
+            let z = out.state.q[2]  // free joint position z of the body origin
             XCTAssertEqual(z, 0.05, accuracy: 0.01, "\(backend)")
             XCTAssertLessThan(out.peakSpeed, 0.05, "\(backend) at rest")
         }
@@ -70,11 +71,15 @@ final class SceneDescriptionCompileTests: XCTestCase {
 
     func testNamesResolveToDofsAndBodies() throws {
         var d = SceneDescription(name: "arm")
-        d.bodies = [.box(name: "upper", mass: 1, halfExtents: SIMD3(0.05, 0.05, 0.2)),
-                    .box(name: "lower", mass: 1, halfExtents: SIMD3(0.05, 0.05, 0.2))]
+        d.bodies = [
+            .box(name: "upper", mass: 1, halfExtents: SIMD3(0.05, 0.05, 0.2)),
+            .box(name: "lower", mass: 1, halfExtents: SIMD3(0.05, 0.05, 0.2)),
+        ]
         // Listed child first: the compiler orders trees itself.
-        d.joints = [.revolute("elbow", parent: 0, child: 1, parentFrame: .translation(0, 0, 0.4), axis: SIMD3(0, 1, 0)),
-                    .revolute("shoulder", parent: nil, child: 0, parentFrame: .translation(0, 0, 1), axis: SIMD3(0, 1, 0))]
+        d.joints = [
+            .revolute("elbow", parent: 0, child: 1, parentFrame: .translation(0, 0, 0.4), axis: SIMD3(0, 1, 0)),
+            .revolute("shoulder", parent: nil, child: 0, parentFrame: .translation(0, 0, 1), axis: SIMD3(0, 1, 0)),
+        ]
         let c = try SceneCompiler.compile(d)
         XCTAssertEqual(c.dof(ofJoint: "shoulder"), 0)
         XCTAssertEqual(c.dof(ofJoint: "elbow"), 1)
@@ -87,7 +92,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let d = droppedBox([.init(body: 0, pose: .translation(0.1, 0, 0), geometry: .sphere(radius: 0.1))])
         let r = try d.replicated(worlds: 3)
         XCTAssertEqual(r.bodies.count, 3)
-        XCTAssertEqual(r.shapes.count, 4)           // one shared ground, three spheres
+        XCTAssertEqual(r.shapes.count, 4)  // one shared ground, three spheres
         XCTAssertEqual(r.bodies.map(\.world), [0, 1, 2])
         let c = try SceneCompiler.compile(r)
         XCTAssertEqual(c.worldCount, 3)
@@ -112,7 +117,9 @@ final class SceneDescriptionCompileTests: XCTestCase {
     func testUnsupportedFeaturesAreNamed() throws {
         var d = droppedBox([])
         d.bodies[0].kinematic = true
-        XCTAssertThrowsError(try SceneCompiler.compile(d)) { XCTAssertEqual(($0 as? SceneCompileError)?.feature, .kinematicBody) }
+        XCTAssertThrowsError(try SceneCompiler.compile(d)) {
+            XCTAssertEqual(($0 as? SceneCompileError)?.feature, .kinematicBody)
+        }
         let lenient = try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: true))
         XCTAssertEqual(lenient.issues.map(\.feature), [.kinematicBody])
     }

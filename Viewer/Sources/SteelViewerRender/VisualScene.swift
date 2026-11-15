@@ -20,7 +20,9 @@ public struct VisualScene {
     /// `RenderScene` draws everything, camera included, `groundHeight` lower.
     public var groundHeight: Float
 
-    public init(bodiesPerWorld: Int, shapes: [VisualShape], camera: VisualCamera?, showsGround: Bool, groundHeight: Float = 0) {
+    public init(
+        bodiesPerWorld: Int, shapes: [VisualShape], camera: VisualCamera?, showsGround: Bool, groundHeight: Float = 0
+    ) {
         self.bodiesPerWorld = bodiesPerWorld
         self.shapes = shapes
         self.camera = camera
@@ -58,8 +60,10 @@ public struct VisualShape {
     /// An image over a mesh shape.
     public var texture: VisualTexture?
 
-    public init(attachment: Attachment, geometry: VisualGeometry, transform: Transform = .identity,
-                color: SIMD3<Float>, texture: VisualTexture? = nil) {
+    public init(
+        attachment: Attachment, geometry: VisualGeometry, transform: Transform = .identity,
+        color: SIMD3<Float>, texture: VisualTexture? = nil
+    ) {
         self.attachment = attachment
         self.geometry = geometry
         self.transform = transform
@@ -120,8 +124,10 @@ public struct VisualCamera: Equatable {
     /// The renderer's own lens.
     public static let defaultFieldOfView: Float = 50
 
-    public init(target: SIMD3<Float>, distance: Float, azimuth: Float = VisualCamera.defaultAzimuth,
-                elevation: Float = VisualCamera.defaultElevation, fieldOfView: Float = VisualCamera.defaultFieldOfView) {
+    public init(
+        target: SIMD3<Float>, distance: Float, azimuth: Float = VisualCamera.defaultAzimuth,
+        elevation: Float = VisualCamera.defaultElevation, fieldOfView: Float = VisualCamera.defaultFieldOfView
+    ) {
         self.target = target
         self.distance = distance
         self.azimuth = azimuth
@@ -133,8 +139,9 @@ public struct VisualCamera: Equatable {
     public init(eye: SIMD3<Float>, target: SIMD3<Float>, fieldOfView: Float = VisualCamera.defaultFieldOfView) {
         let offset = eye - target
         let distance = max(simd_length(offset), 1e-3)
-        self.init(target: target, distance: distance, azimuth: atan2(offset.y, offset.x),
-                  elevation: asin(max(-1, min(1, offset.z / distance))), fieldOfView: fieldOfView)
+        self.init(
+            target: target, distance: distance, azimuth: atan2(offset.y, offset.x),
+            elevation: asin(max(-1, min(1, offset.z / distance))), fieldOfView: fieldOfView)
     }
 
     /// The eye position of this orbit.

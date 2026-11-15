@@ -74,8 +74,10 @@ public struct SteelResidentWorldFailure: Hashable, Sendable, CustomStringConvert
     /// The world's pairs were dropped in at least one substep.
     public var contactsIncomplete: Bool { contactPairCapacityExceeded || producerFailure }
 
-    public init(world: Int, rowsDemanded: Int, rowsEmitted: Int, nonFinite: Bool, contactPairsDemanded: Int = 0,
-                contactPairCapacityExceeded: Bool = false, producerFailure: Bool = false) {
+    public init(
+        world: Int, rowsDemanded: Int, rowsEmitted: Int, nonFinite: Bool, contactPairsDemanded: Int = 0,
+        contactPairCapacityExceeded: Bool = false, producerFailure: Bool = false
+    ) {
         self.world = world
         self.rowsDemanded = rowsDemanded
         self.rowsEmitted = rowsEmitted
@@ -89,7 +91,9 @@ public struct SteelResidentWorldFailure: Hashable, Sendable, CustomStringConvert
         var parts: [String] = []
         if rowCapacityExceeded { parts.append("row capacity \(rowsEmitted)/\(rowsDemanded)") }
         if nonFinite { parts.append("non-finite state") }
-        if contactPairCapacityExceeded { parts.append("contact pair capacity exceeded (\(contactPairsDemanded) pairs)") }
+        if contactPairCapacityExceeded {
+            parts.append("contact pair capacity exceeded (\(contactPairsDemanded) pairs)")
+        }
         if producerFailure { parts.append("contacts flagged incomplete by the producer") }
         return "world \(world): " + parts.joined(separator: ", ")
     }
@@ -174,10 +178,13 @@ final class SteelResidentWorldOps {
     /// Local start of every quaternion in a world's coordinates.
     let quaternionStarts: [UInt32]
 
-    init(solver: SteelMetalSolver, preparation: SteelDeviceContactPreparation?,
-         resetQ: MTLBuffer, resetQd: MTLBuffer) throws {
+    init(
+        solver: SteelMetalSolver, preparation: SteelDeviceContactPreparation?,
+        resetQ: MTLBuffer, resetQd: MTLBuffer
+    ) throws {
         let device = solver.device
-        let library = try SteelShaderResources.library(device: device, source: SteelShaderResources.source("steel_resident"), options: nil)
+        let library = try SteelShaderResources.library(
+            device: device, source: SteelShaderResources.source("steel_resident"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw SteelMetalRunError.invalidContactBuffers("missing resident kernel \(name)")
@@ -207,7 +214,8 @@ final class SteelResidentWorldOps {
             pairs = solver.pairCount / worlds
             let starts = solver.bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
             guard solver.pairCount % worlds == 0,
-                  (0...worlds).allSatisfy({ Int(starts[$0]) == $0 * pairs }) else {
+                (0...worlds).allSatisfy({ Int(starts[$0]) == $0 * pairs })
+            else {
                 throw SteelResidentError.unsupported("contact pairs are not replicated uniformly across worlds")
             }
         }
@@ -215,40 +223,54 @@ final class SteelResidentWorldOps {
         for a in 0..<arts { lPerWorld += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
 
         typealias S = SteelResidentSegment
-        state = [S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq),
-                 S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd)].filter { $0.width > 0 }
-        templates = [S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq, kind: .template, source: resetQ),
-                     S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd, kind: .template, source: resetQd)]
-            .filter { $0.width > 0 }
+        state = [
+            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq),
+            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd),
+        ].filter { $0.width > 0 }
+        templates = [
+            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq, kind: .template, source: resetQ),
+            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd, kind: .template, source: resetQd),
+        ]
+        .filter { $0.width > 0 }
 
-        let warmPairs = S(name: "warm pairs", buffer: solver.bWarmStore, base: 0,
-                          stride: pairs * warmRows, width: pairs * warmRows)
-        let warmClosures = S(name: "warm closures", buffer: solver.bWarmStore,
-                             base: solver.warmPairCapacity * warmRows, stride: closures * 6, width: closures * 6)
-        let anchors = S(name: "friction anchors", buffer: solver.bPatchFrictionAnchor, base: 0,
-                        stride: pairs * anchorWords, width: pairs * anchorWords,
-                        kind: .anchor, record: anchorWords, field: 16)
+        let warmPairs = S(
+            name: "warm pairs", buffer: solver.bWarmStore, base: 0,
+            stride: pairs * warmRows, width: pairs * warmRows)
+        let warmClosures = S(
+            name: "warm closures", buffer: solver.bWarmStore,
+            base: solver.warmPairCapacity * warmRows, stride: closures * 6, width: closures * 6)
+        let anchors = S(
+            name: "friction anchors", buffer: solver.bPatchFrictionAnchor, base: 0,
+            stride: pairs * anchorWords, width: pairs * anchorWords,
+            kind: .anchor, record: anchorWords, field: 16)
         let rowLambda = S(name: "row impulses", buffer: solver.bRowLambda, base: 0, stride: rows, width: rows)
-        let positionLambda = S(name: "position impulses", buffer: solver.bPositionLambda, base: 0,
-                               stride: rows, width: rows)
+        let positionLambda = S(
+            name: "position impulses", buffer: solver.bPositionLambda, base: 0,
+            stride: rows, width: rows)
         let stagedWords = solver.bStaged.length / max(solver.warmPairCapacity, 1) / 4
-        let staged = S(name: "staged contacts", buffer: solver.bStaged, base: 0,
-                       stride: pairs * stagedWords, width: pairs * stagedWords)
+        let staged = S(
+            name: "staged contacts", buffer: solver.bStaged, base: 0,
+            stride: pairs * stagedWords, width: pairs * stagedWords)
         let closureRecords = solver.bModel["closures"]!
         // Word 4 of a closure: threshold, include-linear, broken, armature;
         // word 5's w is the compiled "starts released" flag.
-        let rearm = S(name: "closure fracture", buffer: closureRecords, base: 0,
-                      stride: closures * closureWords, width: closures * closureWords,
-                      kind: .rearm, record: closureWords, field: 18, aux: 23)
+        let rearm = S(
+            name: "closure fracture", buffer: closureRecords, base: 0,
+            stride: closures * closureWords, width: closures * closureWords,
+            kind: .rearm, record: closureWords, field: 18, aux: 23)
         var linked: [S] = []
         if let flow = solver.linkedFlow {
-            linked = [S(name: "kinetic failure", buffer: flow.failed, base: 0, stride: arts, width: arts),
-                      S(name: "kinetic interval", buffer: flow.suggested, base: 0, stride: arts, width: arts)]
+            linked = [
+                S(name: "kinetic failure", buffer: flow.failed, base: 0, stride: arts, width: arts),
+                S(name: "kinetic interval", buffer: flow.suggested, base: 0, stride: arts, width: arts),
+            ]
         }
         var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + linked
         if let preparation {
-            clearList.append(S(name: "occupied pair slots", buffer: preparation.occupied, base: 0,
-                               stride: pairs, width: pairs))
+            clearList.append(
+                S(
+                    name: "occupied pair slots", buffer: preparation.occupied, base: 0,
+                    stride: pairs, width: pairs))
         } else {
             clearList.append(staged)
         }
@@ -258,25 +280,32 @@ final class SteelResidentWorldOps {
         broken.kind = .field
         var extra = [broken, S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld)]
         if let flow = solver.linkedFlow {
-            extra.append(S(name: "projected curvature", buffer: flow.previousProjection, base: 0,
-                           stride: rows, width: rows))
+            extra.append(
+                S(
+                    name: "projected curvature", buffer: flow.previousProjection, base: 0,
+                    stride: rows, width: rows))
         }
         if let preparation {
             // Pair slots are world-local (identity = world * pairs + slot):
             // staged contacts and patch support are indexed by the compacted
             // pair of the current step and rewritten before they are read.
-            extra += [S(name: "occupied pair slots", buffer: preparation.occupied, base: 0, stride: pairs, width: pairs),
-                      S(name: "pair keys", buffer: preparation.keys, base: 0, stride: pairs * 2, width: pairs * 2),
-                      S(name: "pair features", buffer: preparation.features, base: 0, stride: pairs * 8, width: pairs * 8),
-                      S(name: "reserved pair slots", buffer: preparation.reserved, base: 0, stride: pairs, width: pairs),
-                      // Word 1 of each world's (lookup epoch, high-water mark): the
-                      // epoch tags that world's own scratch table and stays.
-                      S(name: "pair high-water mark", buffer: preparation.historyState, base: 1, stride: 2, width: 1)]
+            extra += [
+                S(name: "occupied pair slots", buffer: preparation.occupied, base: 0, stride: pairs, width: pairs),
+                S(name: "pair keys", buffer: preparation.keys, base: 0, stride: pairs * 2, width: pairs * 2),
+                S(name: "pair features", buffer: preparation.features, base: 0, stride: pairs * 8, width: pairs * 8),
+                S(name: "reserved pair slots", buffer: preparation.reserved, base: 0, stride: pairs, width: pairs),
+                // Word 1 of each world's (lookup epoch, high-water mark): the
+                // epoch tags that world's own scratch table and stays.
+                S(name: "pair high-water mark", buffer: preparation.historyState, base: 1, stride: 2, width: 1),
+            ]
         } else {
-            extra += [staged,
-                      S(name: "patch support", buffer: solver.bPatchSupport, base: 0,
-                        stride: pairs * SteelMetalSolver.slotsPerPair * 2,
-                        width: pairs * SteelMetalSolver.slotsPerPair * 2)]
+            extra += [
+                staged,
+                S(
+                    name: "patch support", buffer: solver.bPatchSupport, base: 0,
+                    stride: pairs * SteelMetalSolver.slotsPerPair * 2,
+                    width: pairs * SteelMetalSolver.slotsPerPair * 2),
+            ]
         }
         carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + linked + extra)
             .filter { $0.width > 0 }
@@ -290,11 +319,14 @@ final class SteelResidentWorldOps {
         quaternionStarts = starts
     }
 
-    private static func gpu(_ s: SteelResidentSegment, target: MTLBuffer? = nil, targetBase: Int? = nil,
-                            targetStride: Int? = nil, source: MTLBuffer? = nil, sourceBase: Int? = nil,
-                            sourceStride: Int? = nil) -> SteelResidentSegmentGPU {
+    private static func gpu(
+        _ s: SteelResidentSegment, target: MTLBuffer? = nil, targetBase: Int? = nil,
+        targetStride: Int? = nil, source: MTLBuffer? = nil, sourceBase: Int? = nil,
+        sourceStride: Int? = nil
+    ) -> SteelResidentSegmentGPU {
         let t = target ?? s.buffer, src = source ?? s.source ?? s.buffer
-        return SteelResidentSegmentGPU(target: t.gpuAddress, source: src.gpuAddress,
+        return SteelResidentSegmentGPU(
+            target: t.gpuAddress, source: src.gpuAddress,
             targetBase: UInt32(targetBase ?? s.base), targetStride: UInt32(targetStride ?? s.stride),
             sourceBase: UInt32(sourceBase ?? s.base), sourceStride: UInt32(sourceStride ?? s.stride),
             width: UInt32(s.width), kind: s.kind.rawValue, record: UInt32(s.record),
@@ -304,8 +336,10 @@ final class SteelResidentWorldOps {
     /// Clear `segments` of every world whose `mask` entry (UInt32) is nonzero,
     /// then optionally zero the mask. Anchors are stamped with `stamp`, the
     /// step counter before the next step.
-    func encodeClear(_ segments: [SteelResidentSegment], mask: MTLBuffer, worlds: Int, stamp: Int,
-                     consumeMask: Bool, into encoder: MTLComputeCommandEncoder) {
+    func encodeClear(
+        _ segments: [SteelResidentSegment], mask: MTLBuffer, worlds: Int, stamp: Int,
+        consumeMask: Bool, into encoder: MTLComputeCommandEncoder
+    ) {
         var table = segments.map { Self.gpu($0) }
         var header = SIMD4<UInt32>(UInt32(worlds), UInt32(table.count), UInt32(truncatingIfNeeded: stamp), 0)
         for s in segments {
@@ -317,28 +351,39 @@ final class SteelResidentWorldOps {
             encoder.setBytes(&header, length: 16, index: 0)
             encoder.setBytes(&table, length: table.count * MemoryLayout<SteelResidentSegmentGPU>.stride, index: 1)
             encoder.setBuffer(mask, offset: 0, index: 2)
-            encoder.dispatchThreads(MTLSize(width: worlds, height: table.count, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(64, clear.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+            encoder.dispatchThreads(
+                MTLSize(width: worlds, height: table.count, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(64, clear.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
+            )
         }
         if consumeMask {
             encoder.setComputePipelineState(consume)
             encoder.setBytes(&header, length: 16, index: 0)
             encoder.setBuffer(mask, offset: 0, index: 2)
-            encoder.dispatchThreads(MTLSize(width: worlds, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(64, consume.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+            encoder.dispatchThreads(
+                MTLSize(width: worlds, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: min(64, consume.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         }
     }
 
     /// Row r: world `sourceWorlds[r]` of each source -> world `targetWorlds[r]`
     /// of each target. `segments` pairs a target layout with a source layout.
-    func encodeCopy(_ table: [SteelResidentSegmentGPU], buffers: [MTLBuffer], rows: Int,
-                    sourceWorlds: MTLBuffer, targetWorlds: MTLBuffer, delta: Int,
-                    abort: MTLBuffer? = nil, into encoder: MTLComputeCommandEncoder) {
+    func encodeCopy(
+        _ table: [SteelResidentSegmentGPU], buffers: [MTLBuffer], rows: Int,
+        sourceWorlds: MTLBuffer, targetWorlds: MTLBuffer, delta: Int,
+        abort: MTLBuffer? = nil, into encoder: MTLComputeCommandEncoder
+    ) {
         guard !table.isEmpty, rows > 0 else { return }
         var table = table
-        struct Header { var rows, segments: UInt32; var delta: Int32; var guarded: UInt32 }
-        var header = Header(rows: UInt32(rows), segments: UInt32(table.count),
-                            delta: Int32(truncatingIfNeeded: delta), guarded: abort == nil ? 0 : 1)
+        struct Header {
+            var rows, segments: UInt32
+            var delta: Int32
+            var guarded: UInt32
+        }
+        var header = Header(
+            rows: UInt32(rows), segments: UInt32(table.count),
+            delta: Int32(truncatingIfNeeded: delta), guarded: abort == nil ? 0 : 1)
         for buffer in buffers { encoder.useResource(buffer, usage: [.read, .write]) }
         encoder.setComputePipelineState(copy)
         encoder.setBytes(&header, length: MemoryLayout<Header>.stride, index: 0)
@@ -346,7 +391,8 @@ final class SteelResidentWorldOps {
         encoder.setBuffer(sourceWorlds, offset: 0, index: 2)
         encoder.setBuffer(targetWorlds, offset: 0, index: 3)
         encoder.setBuffer(abort ?? sourceWorlds, offset: 0, index: 4)
-        encoder.dispatchThreads(MTLSize(width: rows, height: table.count, depth: 1),
+        encoder.dispatchThreads(
+            MTLSize(width: rows, height: table.count, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(64, copy.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 
@@ -361,26 +407,33 @@ final class SteelResidentWorldOps {
     }
 
     /// Compact rows of `buffers[i]` -> solver worlds.
-    func fromCompact(_ segments: [SteelResidentSegment], _ buffers: [MTLBuffer],
-                     sourceStride: Int? = nil, sourceBase: [Int]? = nil) -> [SteelResidentSegmentGPU] {
+    func fromCompact(
+        _ segments: [SteelResidentSegment], _ buffers: [MTLBuffer],
+        sourceStride: Int? = nil, sourceBase: [Int]? = nil
+    ) -> [SteelResidentSegmentGPU] {
         zip(segments, buffers).enumerated().map { index, pair in
-            Self.gpu(pair.0, source: pair.1, sourceBase: sourceBase?[index] ?? 0,
-                     sourceStride: sourceStride ?? pair.0.width)
+            Self.gpu(
+                pair.0, source: pair.1, sourceBase: sourceBase?[index] ?? 0,
+                sourceStride: sourceStride ?? pair.0.width)
         }
     }
 
     /// Validate compact q/qd rows on the GPU; error = [bits, first bad row].
-    func encodeValidate(rows: Int, coords: Int, dofs: Int, q: (MTLBuffer, Int), qd: (MTLBuffer, Int)?,
-                        quaternions: MTLBuffer, error: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
-        var header = SIMD8<UInt32>(UInt32(rows), UInt32(coords), UInt32(dofs), UInt32(quaternionStarts.count),
-                                   qd == nil ? 0 : 1, 0, 0, 0)
+    func encodeValidate(
+        rows: Int, coords: Int, dofs: Int, q: (MTLBuffer, Int), qd: (MTLBuffer, Int)?,
+        quaternions: MTLBuffer, error: MTLBuffer, into encoder: MTLComputeCommandEncoder
+    ) {
+        var header = SIMD8<UInt32>(
+            UInt32(rows), UInt32(coords), UInt32(dofs), UInt32(quaternionStarts.count),
+            qd == nil ? 0 : 1, 0, 0, 0)
         encoder.setComputePipelineState(validate)
         encoder.setBytes(&header, length: 32, index: 0)
         encoder.setBuffer(q.0, offset: q.1, index: 1)
         encoder.setBuffer(qd?.0 ?? q.0, offset: qd?.1 ?? q.1, index: 2)
         encoder.setBuffer(quaternions, offset: 0, index: 3)
         encoder.setBuffer(error, offset: 0, index: 4)
-        encoder.dispatchThreads(MTLSize(width: max(rows, 1), height: 1, depth: 1),
+        encoder.dispatchThreads(
+            MTLSize(width: max(rows, 1), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(64, validate.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 }

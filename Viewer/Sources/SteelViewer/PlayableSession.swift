@@ -89,8 +89,12 @@ public enum ViewerContent {
         }
         set {
             switch self {
-            case .model(var content): content.visuals = newValue; self = .model(content)
-            case .colored(var content): content.visuals = newValue; self = .colored(content)
+            case .model(var content):
+                content.visuals = newValue
+                self = .model(content)
+            case .colored(var content):
+                content.visuals = newValue
+                self = .colored(content)
             }
         }
     }
@@ -136,7 +140,8 @@ public enum ViewerContent {
             return try SimulationSession(content: content, backend: backend)
         case .colored(let content):
             guard backend == .metal else {
-                throw ViewerError.invalidArgument("the colored step runs on Metal; \(content.name) cannot run it on the \(backend) backend")
+                throw ViewerError.invalidArgument(
+                    "the colored step runs on Metal; \(content.name) cannot run it on the \(backend) backend")
             }
             return try ColoredSession(content: content)
         }

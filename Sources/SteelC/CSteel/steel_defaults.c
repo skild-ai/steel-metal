@@ -5,8 +5,9 @@
 #include <math.h>
 #include <string.h>
 
-void steel_link_desc_init(steel_link_desc *desc) {
-    if (!desc) return;
+void steel_link_desc_init(steel_link_desc* desc) {
+    if (!desc)
+        return;
     memset(desc, 0, sizeof *desc);
     desc->struct_size = (uint32_t)sizeof *desc;
     desc->joint_type = STEEL_JOINT_REVOLUTE;
@@ -26,8 +27,9 @@ void steel_link_desc_init(steel_link_desc *desc) {
     desc->restitution = 0.0f;
 }
 
-void steel_sim_desc_init(steel_sim_desc *desc) {
-    if (!desc) return;
+void steel_sim_desc_init(steel_sim_desc* desc) {
+    if (!desc)
+        return;
     memset(desc, 0, sizeof *desc);
     desc->struct_size = (uint32_t)sizeof *desc;
     desc->worlds = 1;
@@ -42,8 +44,9 @@ void steel_sim_desc_init(steel_sim_desc *desc) {
     desc->contacts = STEEL_CONTACTS_AUTO;
 }
 
-void steel_shape_desc_init(steel_shape_desc *desc) {
-    if (!desc) return;
+void steel_shape_desc_init(steel_shape_desc* desc) {
+    if (!desc)
+        return;
     memset(desc, 0, sizeof *desc);
     desc->struct_size = (uint32_t)sizeof *desc;
     desc->type = STEEL_SHAPE_SPHERE;
@@ -53,8 +56,9 @@ void steel_shape_desc_init(steel_shape_desc *desc) {
     desc->restitution = 0.0f;
 }
 
-void steel_load_options_init(steel_load_options *options) {
-    if (!options) return;
+void steel_load_options_init(steel_load_options* options) {
+    if (!options)
+        return;
     memset(options, 0, sizeof *options);
     options->struct_size = (uint32_t)sizeof *options;
     options->scale = 1.0f;

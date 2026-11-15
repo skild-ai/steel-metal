@@ -59,9 +59,10 @@ struct RigidBroadphaseHierarchy {
 
         var groups: [GroupKey: [Int]] = [:]
         for (index, collider) in scene.colliders.enumerated()
-            where collider.collisionEnabled && policy.participates(index) {
-            let key = GroupKey(body: collider.body, group: policy.groups[index],
-                               shared: policy.sharedGeometry[index])
+        where collider.collisionEnabled && policy.participates(index) {
+            let key = GroupKey(
+                body: collider.body, group: policy.groups[index],
+                shared: policy.sharedGeometry[index])
             groups[key, default: []].append(index)
         }
         guard groups.values.contains(where: { $0.count > 1 }) else { return nil }
@@ -73,8 +74,9 @@ struct RigidBroadphaseHierarchy {
                 if leaves.count == 1 {
                     let collider = leaves[0]
                     var node = ColliderBVHNodeGPU()
-                    node.centerRadius = SIMD4(convex.colliderLocalPositions[collider],
-                                              radius(collider: collider))
+                    node.centerRadius = SIMD4(
+                        convex.colliderLocalPositions[collider],
+                        radius(collider: collider))
                     let hull = convex.colliderAssetIDs[collider] != UInt32.max
                     let source = scene.colliders[collider]
                     var extent = F3(repeating: radius(collider: collider))
@@ -87,13 +89,15 @@ struct RigidBroadphaseHierarchy {
                         }
                     } else if source.shape == .box {
                         let h = source.size * 0.5, q = source.localRotation
-                        extent = abs(q.act(F3(h.x, 0, 0))) + abs(q.act(F3(0, h.y, 0)))
+                        extent =
+                            abs(q.act(F3(h.x, 0, 0))) + abs(q.act(F3(0, h.y, 0)))
                             + abs(q.act(F3(0, 0, h.z)))
                     }
                     // Pad the leaf box by a rounding allowance.
                     node.halfExtent = SIMD4(extent + F3(repeating: 1e-6), 0)
-                    node.links = SIMD4(UInt32.max, UInt32.max, UInt32(collider),
-                                       ColliderBVHNodeGPU.leaf | (hull ? ColliderBVHNodeGPU.hull : 0))
+                    node.links = SIMD4(
+                        UInt32.max, UInt32.max, UInt32(collider),
+                        ColliderBVHNodeGPU.leaf | (hull ? ColliderBVHNodeGPU.hull : 0))
                     nodes.append(node)
                     return UInt32(nodes.count - 1)
                 }
@@ -106,7 +110,9 @@ struct RigidBroadphaseHierarchy {
                     hi = simd_max(hi, center)
                 }
                 let extent = hi - lo
-                let axis = extent.x >= extent.y && extent.x >= extent.z ? 0
+                let axis =
+                    extent.x >= extent.y && extent.x >= extent.z
+                    ? 0
                     : (extent.y >= extent.z ? 1 : 2)
                 let ordered = leaves.sorted {
                     let a = convex.colliderLocalPositions[$0][axis]
@@ -122,20 +128,26 @@ struct RigidBroadphaseHierarchy {
                 let rightCenter = F3(rightNode.centerRadius.x, rightNode.centerRadius.y, rightNode.centerRadius.z)
                 let leftRadius = leftNode.centerRadius.w
                 let rightRadius = rightNode.centerRadius.w
-                let boundsLo = simd_min(leftCenter - F3(repeating: leftRadius),
-                                        rightCenter - F3(repeating: rightRadius))
-                let boundsHi = simd_max(leftCenter + F3(repeating: leftRadius),
-                                        rightCenter + F3(repeating: rightRadius))
+                let boundsLo = simd_min(
+                    leftCenter - F3(repeating: leftRadius),
+                    rightCenter - F3(repeating: rightRadius))
+                let boundsHi = simd_max(
+                    leftCenter + F3(repeating: leftRadius),
+                    rightCenter + F3(repeating: rightRadius))
                 let center = (boundsLo + boundsHi) * 0.5
-                let combinedRadius = max(simd_length(leftCenter - center) + leftRadius,
-                                         simd_length(rightCenter - center) + rightRadius)
+                let combinedRadius = max(
+                    simd_length(leftCenter - center) + leftRadius,
+                    simd_length(rightCenter - center) + rightRadius)
                 var node = ColliderBVHNodeGPU()
                 node.centerRadius = SIMD4(center, combinedRadius)
                 let le = leftNode.halfExtent, re = rightNode.halfExtent
-                node.halfExtent = SIMD4(simd_max(abs(leftCenter - center) + F3(le.x, le.y, le.z),
-                                                 abs(rightCenter - center) + F3(re.x, re.y, re.z)), 0)
-                node.links = SIMD4(left, right, UInt32.max,
-                                   (leftNode.links.w | rightNode.links.w) & ColliderBVHNodeGPU.hull)
+                node.halfExtent = SIMD4(
+                    simd_max(
+                        abs(leftCenter - center) + F3(le.x, le.y, le.z),
+                        abs(rightCenter - center) + F3(re.x, re.y, re.z)), 0)
+                node.links = SIMD4(
+                    left, right, UInt32.max,
+                    (leftNode.links.w | rightNode.links.w) & ColliderBVHNodeGPU.hull)
                 nodes.append(node)
                 return UInt32(nodes.count - 1)
             }
@@ -148,12 +160,13 @@ struct RigidBroadphaseHierarchy {
                     appendProxies(node.links.y, leafCount: leafCount - leftCount)
                     return
                 }
-                proxies.append(Proxy(
-                    owner: key.body,
-                    localCenter: F3(node.centerRadius.x, node.centerRadius.y, node.centerRadius.z),
-                    radius: node.centerRadius.w,
-                    containsHull: (node.links.w & ColliderBVHNodeGPU.hull) != 0,
-                    group: key.group, sharedGeometry: key.shared, root: nodeIndex))
+                proxies.append(
+                    Proxy(
+                        owner: key.body,
+                        localCenter: F3(node.centerRadius.x, node.centerRadius.y, node.centerRadius.z),
+                        radius: node.centerRadius.w,
+                        containsHull: (node.links.w & ColliderBVHNodeGPU.hull) != 0,
+                        group: key.group, sharedGeometry: key.shared, root: nodeIndex))
                 let leafBase = leaves.count
                 func appendLeaves(_ index: UInt32) {
                     let leafNode = nodes[Int(index)]
@@ -167,8 +180,10 @@ struct RigidBroadphaseHierarchy {
                     }
                 }
                 appendLeaves(nodeIndex)
-                leaves.append(contentsOf: repeatElement(UInt32.max,
-                    count: Self.maxLeavesPerProxy - leafCount))
+                leaves.append(
+                    contentsOf: repeatElement(
+                        UInt32.max,
+                        count: Self.maxLeavesPerProxy - leafCount))
             }
 
             appendProxies(build(colliders), leafCount: colliders.count)

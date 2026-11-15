@@ -32,8 +32,9 @@ public extension PhysicsScene {
     ) -> (scene: PhysicsScene, replicas: [PhysicsSceneReplica]) {
         precondition(count > 0, "scene replication count must be positive")
         precondition(columns > 0, "scene replication columns must be positive")
-        precondition(spacing.x.isFinite && spacing.y.isFinite
-            && spacing.z.isFinite, "scene replication spacing must be finite")
+        precondition(
+            spacing.x.isFinite && spacing.y.isFinite
+                && spacing.z.isFinite, "scene replication spacing must be finite")
 
         let source = self
         var output = PhysicsScene(name: source.name + "-batch-\(count)")
@@ -71,7 +72,8 @@ public extension PhysicsScene {
             for var collider in source.colliders {
                 collider.body = mapping.body(collider.body)
                 if let sourceAsset = collider.convexAssetID {
-                    precondition(assetMap.indices.contains(sourceAsset),
+                    precondition(
+                        assetMap.indices.contains(sourceAsset),
                         "collider references an invalid convex asset")
                     collider.convexAssetID = assetMap[sourceAsset]
                 }
@@ -106,44 +108,51 @@ public extension PhysicsScene {
                 output.cables.append(cable.remapped(body: mapping.body, joint: mapping.joint))
             }
             for tet in source.tets {
-                output.tets.append(SceneTet(
-                    ids: (
-                        mapping.body(tet.ids.0), mapping.body(tet.ids.1),
-                        mapping.body(tet.ids.2), mapping.body(tet.ids.3)),
-                    mu: tet.mu, lambda: tet.lambda,
-                    selfCollisionEnabled: tet.selfCollisionEnabled))
+                output.tets.append(
+                    SceneTet(
+                        ids: (
+                            mapping.body(tet.ids.0), mapping.body(tet.ids.1),
+                            mapping.body(tet.ids.2), mapping.body(tet.ids.3)
+                        ),
+                        mu: tet.mu, lambda: tet.lambda,
+                        selfCollisionEnabled: tet.selfCollisionEnabled))
             }
             for triangle in source.tris {
-                output.tris.append(SceneTri(
-                    ids: (
-                        mapping.body(triangle.ids.0),
-                        mapping.body(triangle.ids.1),
-                        mapping.body(triangle.ids.2)),
-                    mu: triangle.mu, lambda: triangle.lambda,
-                    bend: triangle.bend, selfCollisionEnabled: triangle.selfCollisionEnabled))
+                output.tris.append(
+                    SceneTri(
+                        ids: (
+                            mapping.body(triangle.ids.0),
+                            mapping.body(triangle.ids.1),
+                            mapping.body(triangle.ids.2)
+                        ),
+                        mu: triangle.mu, lambda: triangle.lambda,
+                        bend: triangle.bend, selfCollisionEnabled: triangle.selfCollisionEnabled))
             }
             for spinner in source.spinners {
-                output.spinners.append(SceneSpinner(
-                    body: mapping.body(spinner.body),
-                    axis: spinner.axis, omega: spinner.omega))
+                output.spinners.append(
+                    SceneSpinner(
+                        body: mapping.body(spinner.body),
+                        axis: spinner.axis, omega: spinner.omega))
             }
             for exclusion in source.collisionExclusions {
-                output.collisionExclusions.append(SceneCollisionExclusion(
-                    bodyA: mapping.body(exclusion.bodyA),
-                    bodyB: mapping.body(exclusion.bodyB)))
+                output.collisionExclusions.append(
+                    SceneCollisionExclusion(
+                        bodyA: mapping.body(exclusion.bodyA),
+                        bodyB: mapping.body(exclusion.bodyB)))
             }
 
             guard includeVisuals else { continue }
             for mesh in source.rigidMeshes {
-                output.rigidMeshes.append(SceneRigidMesh(
-                    body: mapping.body(mesh.body),
-                    mesh: SurfaceMesh(
-                        vertices: mesh.vertices, normals: mesh.normals,
-                        triangles: mesh.triangles),
-                    localPosition: mesh.localPosition,
-                    localRotation: mesh.localRotation, color: mesh.color,
-                    roughness: mesh.roughness, metallic: mesh.metallic,
-                    textureCoordinates: mesh.textureCoordinates, materialID: mesh.materialID))
+                output.rigidMeshes.append(
+                    SceneRigidMesh(
+                        body: mapping.body(mesh.body),
+                        mesh: SurfaceMesh(
+                            vertices: mesh.vertices, normals: mesh.normals,
+                            triangles: mesh.triangles),
+                        localPosition: mesh.localPosition,
+                        localRotation: mesh.localRotation, color: mesh.color,
+                        roughness: mesh.roughness, metallic: mesh.metallic,
+                        textureCoordinates: mesh.textureCoordinates, materialID: mesh.materialID))
             }
             for mesh in source.skinnedMeshes {
                 let vertices = mesh.vertices.map { vertex in
@@ -152,16 +161,18 @@ public extension PhysicsScene {
                             mapping.body(vertex.ids.0),
                             mapping.body(vertex.ids.1),
                             mapping.body(vertex.ids.2),
-                            mapping.body(vertex.ids.3)),
+                            mapping.body(vertex.ids.3)
+                        ),
                         weights: vertex.weights,
                         restNormal: vertex.restNormal,
                         restInv0: vertex.restInv0,
                         restInv1: vertex.restInv1,
                         restInv2: vertex.restInv2, color: vertex.color)
                 }
-                output.skinnedMeshes.append(SceneSkinnedMesh(
-                    vertices: vertices, triangles: mesh.triangles,
-                    bodyIDs: mesh.bodyIDs.map(mapping.body)))
+                output.skinnedMeshes.append(
+                    SceneSkinnedMesh(
+                        vertices: vertices, triangles: mesh.triangles,
+                        bodyIDs: mesh.bodyIDs.map(mapping.body)))
             }
         }
         return (output, replicas)

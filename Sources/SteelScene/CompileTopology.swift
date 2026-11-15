@@ -19,20 +19,24 @@ extension CompileBuilder {
         for (j, joint) in d.joints.enumerated() {
             if joint.isLoopClosure {
                 guard joint.kind == .ball || joint.kind == .fixed else {
-                    throw fail(.loopJoint, "joints[\(j)] (\(joint.name))", "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+                    throw fail(
+                        .loopJoint, "joints[\(j)] (\(joint.name))",
+                        "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
                 }
                 loops.append(j)
                 continue
             }
             if let other = jointOfChild[joint.child] {
-                throw fail(.articulationTopology, "joints[\(j)] (\(joint.name))",
-                           "body \(joint.child) is already the child of joints[\(other)]; close loops with isLoopClosure")
+                throw fail(
+                    .articulationTopology, "joints[\(j)] (\(joint.name))",
+                    "body \(joint.child) is already the child of joints[\(other)]; close loops with isLoopClosure")
             }
             jointOfChild[joint.child] = j
         }
         if let orphan = d.bodies.indices.first(where: { jointOfChild[$0] == nil }) {
-            throw fail(.articulationTopology, "bodies[\(orphan)] (\(d.bodies[orphan].name))",
-                       "body is the child of no joint; attach it with a free joint (floating) or a fixed one")
+            throw fail(
+                .articulationTopology, "bodies[\(orphan)] (\(d.bodies[orphan].name))",
+                "body is the child of no joint; attach it with a free joint (floating) or a fixed one")
         }
         // Root joint of every tree joint, with cycle detection.
         var rootOf: [Int: Int] = [:]
@@ -40,15 +44,20 @@ extension CompileBuilder {
             var chain: [Int] = []
             var current = j
             while true {
-                if let r = rootOf[current] { chain.forEach { rootOf[$0] = r }; return r }
+                if let r = rootOf[current] {
+                    chain.forEach { rootOf[$0] = r }
+                    return r
+                }
                 chain.append(current)
                 guard let parent = d.joints[current].parent else {
                     chain.forEach { rootOf[$0] = current }
                     return current
                 }
-                guard let next = jointOfChild[parent] else { return current }   // unreachable: every body has a joint
+                guard let next = jointOfChild[parent] else { return current }  // unreachable: every body has a joint
                 if chain.contains(next) {
-                    throw fail(.articulationTopology, "joints[\(j)] (\(d.joints[j].name))", "the joints form a cycle without a world-rooted joint")
+                    throw fail(
+                        .articulationTopology, "joints[\(j)] (\(d.joints[j].name))",
+                        "the joints form a cycle without a world-rooted joint")
                 }
                 current = next
             }
@@ -68,7 +77,10 @@ extension CompileBuilder {
                 guard !ready.isEmpty else {
                     throw fail(.articulationTopology, "joints[\(pending[0])]", "joint order cannot be resolved")
                 }
-                for j in ready { ordered.append(j); placed.insert(d.joints[j].child) }
+                for j in ready {
+                    ordered.append(j)
+                    placed.insert(d.joints[j].child)
+                }
                 pending.removeAll { ready.contains($0) }
             }
             let w = bodyWorld(d.joints[rootJoint].child)
@@ -93,7 +105,8 @@ extension CompileBuilder {
             let parentLocal: Int32
             if let parent = joint.parent {
                 guard let p = local[parent] else {
-                    throw fail(.articulationTopology, loc, "parent body \(parent) is not an earlier body of the same tree")
+                    throw fail(
+                        .articulationTopology, loc, "parent body \(parent) is not an earlier body of the same tree")
                 }
                 parentLocal = p
             } else {
@@ -102,33 +115,38 @@ extension CompileBuilder {
             }
             let type = try jointType(j, isRoot: k == 0)
             if type == .free && !joint.parentFrame.isIdentity {
-                throw fail(.freeJoint, "\(loc).parentFrame", "free root with a non-identity parent frame; the solver keeps the world pose in q")
+                throw fail(
+                    .freeJoint, "\(loc).parentFrame",
+                    "free root with a non-identity parent frame; the solver keeps the world pose in q")
             }
             local[joint.child] = Int32(k)
             let scalar = type == .revolute || type == .prismatic
-            let parentAnchor = joint.parent.map { frames[$0].toPrincipal(joint.parentFrame) } ?? joint.parentFrame.transform
+            let parentAnchor =
+                joint.parent.map { frames[$0].toPrincipal(joint.parentFrame) } ?? joint.parentFrame.transform
             let childAnchor = frames[joint.child].toPrincipal(joint.childFrame)
             let axis: F3 = scalar ? SIMD3<Float>(joint.dofs[0].axis) : F3(0, 0, 1)
             let passive = try passiveMaterial(j, type: type)
-            fjoints.append(SteelJoint(
-                type: type, parent: parentLocal, child: Int32(k),
-                parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
-                armature: Float(joint.dofs.first?.armature ?? 0),
-                passiveStiffness: passive.stiffness, passiveDamping: passive.damping))
+            fjoints.append(
+                SteelJoint(
+                    type: type, parent: parentLocal, child: Int32(k),
+                    parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
+                    armature: Float(joint.dofs.first?.armature ?? 0),
+                    passiveStiffness: passive.stiffness, passiveDamping: passive.damping))
             signature += [type.rawValue, parentLocal]
 
             let b = joint.child
             let body = d.bodies[b]
             let axes = frames[b].axes
             let shape = plan.bodyShape[b]
-            fbodies.append(SteelBody(
-                mass: Float(body.mass),
-                inertia: F3(Float(axes.moments.x), Float(axes.moments.y), Float(axes.moments.z)),
-                com: frames[b].toPrincipal(point: body.centerOfMass),
-                shape: shape?.shape ?? .none,
-                friction: shape?.friction ?? 0.8,
-                restitution: shape?.restitution ?? 0,
-                gravityScale: body.affectedByGravity ? 1 : 0))
+            fbodies.append(
+                SteelBody(
+                    mass: Float(body.mass),
+                    inertia: F3(Float(axes.moments.x), Float(axes.moments.y), Float(axes.moments.z)),
+                    com: frames[b].toPrincipal(point: body.centerOfMass),
+                    shape: shape?.shape ?? .none,
+                    friction: shape?.friction ?? 0.8,
+                    restitution: shape?.restitution ?? 0,
+                    gravityScale: body.affectedByGravity ? 1 : 0))
             let angular = plan.angularFriction[b] ?? .zero
             fbodies[fbodies.count - 1].torsionalFriction = angular.x
             fbodies[fbodies.count - 1].rollingFriction = angular.y
@@ -159,13 +177,17 @@ extension CompileBuilder {
             case (1, 0): type = .prismatic
             case (0, 1): type = .revolute
             default:
-                throw fail(.jointType, loc, "D6 joint with \(linear) linear and \(angular) angular dofs has no solver equivalent (only single-dof D6 joints compile)")
+                throw fail(
+                    .jointType, loc,
+                    "D6 joint with \(linear) linear and \(angular) angular dofs has no solver equivalent (only single-dof D6 joints compile)"
+                )
             }
         case .cable:
             throw fail(.jointType, loc, "cable joints have no solver equivalent")
         }
         if type == .free && !isRoot {
-            throw fail(.freeJoint, loc, "free joint below the root of its tree; free joints are supported at roots only")
+            throw fail(
+                .freeJoint, loc, "free joint below the root of its tree; free joints are supported at roots only")
         }
         return type
     }
@@ -176,15 +198,23 @@ extension CompileBuilder {
         let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
         let loc = "joints[\(j)] (\(d.joints[j].name))"
         if type == .free || type == .fixed {
-            if k.contains(where: { $0 != 0 }) { try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint") }
-            if c.contains(where: { $0 != 0 }) { try report(.passiveDamping, "\(loc).passiveDamping", "passive damping on a \(type) joint") }
+            if k.contains(where: { $0 != 0 }) {
+                try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint")
+            }
+            if c.contains(where: { $0 != 0 }) {
+                try report(.passiveDamping, "\(loc).passiveDamping", "passive damping on a \(type) joint")
+            }
             return (0, 0)
         }
         if zip(k, ref).contains(where: { $0 != 0 && $1 != 0 }) {
-            try report(.passiveSpring, "\(loc).springReference", "spring with a nonzero rest coordinate; the solver's springs rest at q = 0")
+            try report(
+                .passiveSpring, "\(loc).springReference",
+                "spring with a nonzero rest coordinate; the solver's springs rest at q = 0")
         }
         if Set(k).count > 1 || Set(c).count > 1 {
-            try report(.passiveSpring, loc, "anisotropic passive spring/damping on a ball joint; the solver's ball material is isotropic")
+            try report(
+                .passiveSpring, loc,
+                "anisotropic passive spring/damping on a ball joint; the solver's ball material is isotropic")
         }
         return (Float(k[0]), Float(c[0]))
     }
@@ -200,18 +230,26 @@ extension CompileBuilder {
             // Dry (Coulomb) joint friction: rows on prismatic, revolute and ball dofs.
             if dof.friction != 0 {
                 guard dof.friction.isFinite, dof.friction > 0, type != .free, type != .fixed else {
-                    throw fail(.jointFriction, "\(loc).dofs[\(k)].friction", "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute and ball dofs")
+                    throw fail(
+                        .jointFriction, "\(loc).dofs[\(k)].friction",
+                        "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute and ball dofs"
+                    )
                 }
             }
             model.jointFriction[fd] = Float(max(dof.friction, 0))
             if !scalar {
                 if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
-                    try report(.multiDofDrive, "\(loc).dofs[\(k)].drive", "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")
+                    try report(
+                        .multiDofDrive, "\(loc).dofs[\(k)].drive",
+                        "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")
                 }
                 if dof.isLimited && type != .fixed {
-                    try report(.multiDofLimit, "\(loc).dofs[\(k)]", "finite limit on a \(type) dof; the solver limits single-dof joints only")
+                    try report(
+                        .multiDofLimit, "\(loc).dofs[\(k)]",
+                        "finite limit on a \(type) dof; the solver limits single-dof joints only")
                 }
-                model.targetKe[fd] = 0; model.targetKd[fd] = 0
+                model.targetKe[fd] = 0
+                model.targetKd[fd] = 0
                 model.effortLimit[fd] = .infinity
                 continue
             }
@@ -222,7 +260,8 @@ extension CompileBuilder {
             model.initialTargetVel[fd] = Float(drive?.targetVelocity ?? 0)
             if let bound = drive?.maxForce {
                 guard bound > 0 else {
-                    throw fail(.driveEffortLimit, "\(loc).dofs[\(k)].drive.maxForce", "must be positive, found \(bound)")
+                    throw fail(
+                        .driveEffortLimit, "\(loc).dofs[\(k)].drive.maxForce", "must be positive, found \(bound)")
                 }
                 model.effortLimit[fd] = Float(bound)
             } else {
@@ -230,7 +269,8 @@ extension CompileBuilder {
             }
             model.limitLower[fd] = dof.lower.isFinite ? Float(dof.lower) : -.infinity
             model.limitUpper[fd] = dof.upper.isFinite ? Float(dof.upper) : .infinity
-            model.velocityLimit[fd] = dof.velocityLimit.map { $0 > 0 && $0.isFinite ? Float($0) : .infinity } ?? .infinity
+            model.velocityLimit[fd] =
+                dof.velocityLimit.map { $0 > 0 && $0.isFinite ? Float($0) : .infinity } ?? .infinity
         }
     }
 
@@ -240,7 +280,9 @@ extension CompileBuilder {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name))"
         guard joint.kind == .ball || joint.kind == .fixed else {
-            throw fail(.loopJoint, loc, "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+            throw fail(
+                .loopJoint, loc,
+                "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
         }
         for (k, dof) in joint.dofs.enumerated() {
             if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
@@ -266,12 +308,13 @@ extension CompileBuilder {
         }
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
         let lock = joint.kind == .fixed
-        world.closures.append(SteelLoopClosure(
-            bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position, lockRotation: lock,
-            armature: lock ? 0 : Float(armature.first ?? 0),
-            passiveDamping: lock ? 0 : Float(damping.first ?? 0),
-            // The weld holds the joint frames together: R_A X_p.q == R_B X_c.q.
-            restRotation: (xp.rotation * xc.rotation.inverse).normalized))
+        world.closures.append(
+            SteelLoopClosure(
+                bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position, lockRotation: lock,
+                armature: lock ? 0 : Float(armature.first ?? 0),
+                passiveDamping: lock ? 0 : Float(damping.first ?? 0),
+                // The weld holds the joint frames together: R_A X_p.q == R_B X_c.q.
+                restRotation: (xp.rotation * xc.rotation.inverse).normalized))
         world.closureSignature.append([aLocal, Int32(bLocal), lock ? 1 : 0])
     }
 }

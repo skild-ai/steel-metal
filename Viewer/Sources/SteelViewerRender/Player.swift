@@ -76,8 +76,10 @@ public struct PlayerStatus: Equatable {
     /// Whether the mouse spring may pull any body (the HUD then says how).
     public var canPull = false
 
-    public init(title: String, backend: String, worlds: Int, time: Double, frame: Int,
-                isPlaying: Bool, speed: Double, error: String?, notes: [String]) {
+    public init(
+        title: String, backend: String, worlds: Int, time: Double, frame: Int,
+        isPlaying: Bool, speed: Double, error: String?, notes: [String]
+    ) {
         self.title = title
         self.backend = backend
         self.worlds = worlds

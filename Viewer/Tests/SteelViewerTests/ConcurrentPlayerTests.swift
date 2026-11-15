@@ -11,7 +11,9 @@ import XCTest
 /// The window's player: the session steps on its own thread, the main thread only draws.
 @MainActor
 final class ConcurrentPlayerTests: XCTestCase {
-    private func player(_ content: SimulationContent, backend: DemoBackend, playing: Bool = false) throws -> ConcurrentSessionPlayer {
+    private func player(
+        _ content: SimulationContent, backend: DemoBackend, playing: Bool = false
+    ) throws -> ConcurrentSessionPlayer {
         let stage = try ViewerStage.session(content, backend: backend, playing: playing, concurrent: true)
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
         addTeardownBlock { await MainActor.run { player.stop() } }
@@ -19,8 +21,10 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     /// Polls the runner's snapshot (its thread does not need the main run loop).
-    private func wait(_ player: ConcurrentSessionPlayer, timeout: Double = 20,
-                      until done: (SimulationRunner.Snapshot) -> Bool) throws {
+    private func wait(
+        _ player: ConcurrentSessionPlayer, timeout: Double = 20,
+        until done: (SimulationRunner.Snapshot) -> Bool
+    ) throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !done(player.snapshot) {
             guard Date() < deadline else { return XCTFail("timed out; frame \(player.snapshot.frame)") }
@@ -108,8 +112,9 @@ final class ConcurrentPlayerTests: XCTestCase {
         for backend in DemoBackend.all {
             let session = try SimulationSession(content: content, backend: backend)
             try session.step(frames: 5)
-            let scene = try RenderScene(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), visuals: content.visuals,
-                                        worlds: content.worlds, poses: session.bodyPoses())
+            let scene = try RenderScene(
+                device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), visuals: content.visuals,
+                worlds: content.worlds, poses: session.bodyPoses())
             let poses = try PoseRing(scene: scene).slots[0]
             try session.publishPoses(into: poses, fromSolver: true)
             XCTAssertLessThan(maxDistance(poses.poses(), session.bodyPoses()), 1e-4, "\(backend)")

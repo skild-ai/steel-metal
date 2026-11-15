@@ -42,17 +42,20 @@ struct MJCFDefaults {
 enum MJCFIncludes {
     static func expand(_ root: XMLElement, base: URL, file: String, depth: Int = 0) throws {
         guard depth < 16 else {
-            throw AssetImportError.structure(file: file, element: "include", reason: "includes nest more than 16 deep (a cycle?)")
+            throw AssetImportError.structure(
+                file: file, element: "include", reason: "includes nest more than 16 deep (a cycle?)")
         }
         var expanded: [XMLElement] = []
         for child in root.children {
             if child.name == "include" {
                 guard let path = child.attributes["file"] else {
-                    throw AssetImportError.missingAttribute(file: file, element: "include(line \(child.line))", attribute: "file")
+                    throw AssetImportError.missingAttribute(
+                        file: file, element: "include(line \(child.line))", attribute: "file")
                 }
                 let url = base.appendingPathComponent(path)
                 let included = try XMLTree.parse(contentsOf: url)
-                try expand(included, base: url.deletingLastPathComponent(), file: url.lastPathComponent, depth: depth + 1)
+                try expand(
+                    included, base: url.deletingLastPathComponent(), file: url.lastPathComponent, depth: depth + 1)
                 // An included file has its own <mujoco> root whose children are spliced in.
                 expanded += included.name == "mujoco" ? included.children : [included]
             } else {

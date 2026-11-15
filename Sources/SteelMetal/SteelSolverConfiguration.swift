@@ -97,7 +97,10 @@ extension SteelModel {
                 var parentDof = -1
                 while ancestor >= 0 {
                     let aEnd = Int(jointQdStart[ancestor + 1])
-                    if aEnd > Int(jointQdStart[ancestor]) { parentDof = aEnd - 1 - base; break }
+                    if aEnd > Int(jointQdStart[ancestor]) {
+                        parentDof = aEnd - 1 - base
+                        break
+                    }
                     ancestor = Int(jointAncestor[ancestor])
                 }
                 result[start] = Int32(parentDof)

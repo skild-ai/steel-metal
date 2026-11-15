@@ -25,29 +25,38 @@ final class ExporterKeysTests: XCTestCase {
         func load(_ edit: (inout [String: Any]) -> Void) throws {
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             edit(&json)
-            _ = try SteelScene.load(json: JSONSerialization.data(withJSONObject: json), bin: bin, folder: Self.multiWorld)
+            _ = try SteelScene.load(
+                json: JSONSerialization.data(withJSONObject: json), bin: bin, folder: Self.multiWorld)
         }
-        XCTAssertThrowsError(try load { json in
-            var w = json["worlds"] as? [String: Any] ?? [:]
-            w["body"] = [0]
-            json["worlds"] = w
-        }) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "worlds.body") }
-        XCTAssertThrowsError(try load { json in
-            var w = json["worlds"] as? [String: Any] ?? [:]
-            var bodies = w["body"] as? [Int] ?? []
-            bodies[0] = 9
-            w["body"] = bodies
-            json["worlds"] = w
-        }) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "worlds.body[0]") }
-        XCTAssertThrowsError(try load { json in
-            var j = json["joints"] as? [String: Any] ?? [:]
-            j["qd"] = [0.0]
-            json["joints"] = j
-        }) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "joints.qd") }
-        XCTAssertThrowsError(try load { json in
-            var shapes = json["shapes"] as? [[String: Any]] ?? []
-            shapes[0]["box"] = [0.1, -0.1, 0.1]
-            json["shapes"] = shapes
-        }) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "shapes[0].box") }
+        XCTAssertThrowsError(
+            try load { json in
+                var w = json["worlds"] as? [String: Any] ?? [:]
+                w["body"] = [0]
+                json["worlds"] = w
+            }
+        ) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "worlds.body") }
+        XCTAssertThrowsError(
+            try load { json in
+                var w = json["worlds"] as? [String: Any] ?? [:]
+                var bodies = w["body"] as? [Int] ?? []
+                bodies[0] = 9
+                w["body"] = bodies
+                json["worlds"] = w
+            }
+        ) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "worlds.body[0]") }
+        XCTAssertThrowsError(
+            try load { json in
+                var j = json["joints"] as? [String: Any] ?? [:]
+                j["qd"] = [0.0]
+                json["joints"] = j
+            }
+        ) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "joints.qd") }
+        XCTAssertThrowsError(
+            try load { json in
+                var shapes = json["shapes"] as? [[String: Any]] ?? []
+                shapes[0]["box"] = [0.1, -0.1, 0.1]
+                json["shapes"] = shapes
+            }
+        ) { XCTAssertEqual(($0 as? SteelSceneError)?.field, "shapes[0].box") }
     }
 }

@@ -9,8 +9,10 @@ import QuartzCore
 @MainActor
 public enum RenderBenchmark {
     /// Milliseconds per frame over `frames` pipelined draws, after `warmUp` draws.
-    public static func millisecondsPerFrame(stage: ViewerStage, width: Int, height: Int, frames: Int,
-                                            warmUp: Int = 30) throws -> Double {
+    public static func millisecondsPerFrame(
+        stage: ViewerStage, width: Int, height: Int, frames: Int,
+        warmUp: Int = 30
+    ) throws -> Double {
         let previous = stage.renderer.frameCompletionHandler
         let headless = GPUSimHeadlessRenderer(renderer: stage.renderer, width: width, height: height)
         let readback = stage.renderer.frameCompletionHandler

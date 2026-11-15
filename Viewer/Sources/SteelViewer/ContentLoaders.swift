@@ -49,14 +49,18 @@ public enum ContentLoaders {
     nonisolated(unsafe) private static var registered: [Entry] = builtIn
 
     /// Adds (or replaces) the loader for `command`.
-    public static func register(_ command: String, summary: String, coloredLoader: ColoredLoader? = nil, loader: @escaping Loader) {
-        lock.lock(); defer { lock.unlock() }
+    public static func register(
+        _ command: String, summary: String, coloredLoader: ColoredLoader? = nil, loader: @escaping Loader
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
         registered.removeAll { $0.command == command }
         registered.append(Entry(command: command, summary: summary, loader: loader, coloredLoader: coloredLoader))
     }
 
     public static var entries: [Entry] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return registered
     }
 
@@ -64,23 +68,32 @@ public enum ContentLoaders {
 
     /// An importer's command: its asset compiles to a model for the serial solvers, and its scene
     /// description packs for the colored step.
-    private static func importer(_ command: String, summary: String, load: @escaping (ContentLoadRequest) throws -> ImportedAsset) -> Entry {
-        Entry(command: command, summary: summary, loader: { request in
-            try SimulationContent.asset(try load(request), name: request.url.lastPathComponent, worlds: request.worlds)
-        }, coloredLoader: { request in
-            guard request.worlds == 1 else {
-                throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
-            }
-            let asset = try load(request)
-            do {
-                return ColoredSceneContent(name: request.url.lastPathComponent, scene: try SceneCompiler.coloredInput(asset.scene),
-                                           visuals: VisualScene(description: asset.scene),
-                                           collisionVisuals: VisualScene(description: asset.scene, collisionOnly: true),
-                                           notes: asset.report.ignored.map { "ignored: \($0)" } + asset.report.conversions.map { "converted: \($0)" })
-            } catch {
-                throw ViewerError.load("\(request.url.path): \(error)")
-            }
-        })
+    private static func importer(
+        _ command: String, summary: String, load: @escaping (ContentLoadRequest) throws -> ImportedAsset
+    ) -> Entry {
+        Entry(
+            command: command, summary: summary,
+            loader: { request in
+                try SimulationContent.asset(
+                    try load(request), name: request.url.lastPathComponent, worlds: request.worlds)
+            },
+            coloredLoader: { request in
+                guard request.worlds == 1 else {
+                    throw ViewerError.invalidArgument(
+                        "the colored step runs one world; \(request.worlds) were asked for")
+                }
+                let asset = try load(request)
+                do {
+                    return ColoredSceneContent(
+                        name: request.url.lastPathComponent, scene: try SceneCompiler.coloredInput(asset.scene),
+                        visuals: VisualScene(description: asset.scene),
+                        collisionVisuals: VisualScene(description: asset.scene, collisionOnly: true),
+                        notes: asset.report.ignored.map { "ignored: \($0)" }
+                            + asset.report.conversions.map { "converted: \($0)" })
+                } catch {
+                    throw ViewerError.load("\(request.url.path): \(error)")
+                }
+            })
     }
 
     static let builtIn: [Entry] = [

@@ -52,8 +52,10 @@ public func steelModelBeginArticulation(_ model: OpaquePointer?) -> steel_status
 }
 
 @_cdecl("steel_model_add_link")
-public func steelModelAddLink(_ model: OpaquePointer?, _ desc: UnsafePointer<steel_link_desc>?,
-                              _ outLink: UnsafeMutablePointer<Int32>?) -> steel_status {
+public func steelModelAddLink(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_link_desc>?,
+    _ outLink: UnsafeMutablePointer<Int32>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc else { throw SteelCError.invalid("desc is null") }
@@ -65,8 +67,10 @@ public func steelModelAddLink(_ model: OpaquePointer?, _ desc: UnsafePointer<ste
 // MARK: - Sim
 
 @_cdecl("steel_sim_create")
-public func steelSimCreate(_ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
-                           _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
+public func steelSimCreate(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
@@ -95,15 +99,19 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.time = simulation.time
         info.substep_count = simulation.substepCount
         info.shapes_per_world = UInt32(simulation.shapeLinks.count)
-        info.contact_pipeline = simulation.pipeline == nil ? steel_contacts(STEEL_CONTACTS_BUILT_IN)
-                                                            : steel_contacts(STEEL_CONTACTS_PIPELINE)
+        info.contact_pipeline =
+            simulation.pipeline == nil
+            ? steel_contacts(STEEL_CONTACTS_BUILT_IN)
+            : steel_contacts(STEEL_CONTACTS_PIPELINE)
         out.pointee = info
     }
 }
 
 @_cdecl("steel_sim_get_buffer")
-public func steelSimGetBuffer(_ sim: OpaquePointer?, _ id: steel_buffer_id,
-                              _ out: UnsafeMutablePointer<steel_buffer>?) -> steel_status {
+public func steelSimGetBuffer(
+    _ sim: OpaquePointer?, _ id: steel_buffer_id,
+    _ out: UnsafeMutablePointer<steel_buffer>?
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
@@ -132,8 +140,10 @@ public func steelSimGetBuffer(_ sim: OpaquePointer?, _ id: steel_buffer_id,
 }
 
 @_cdecl("steel_sim_bind_device_input")
-public func steelSimBindDeviceInput(_ sim: OpaquePointer?, _ id: steel_buffer_id, _ mtlBuffer: UnsafeMutableRawPointer?,
-                                    _ byteOffset: UInt64, _ byteLength: UInt64) -> steel_status {
+public func steelSimBindDeviceInput(
+    _ sim: OpaquePointer?, _ id: steel_buffer_id, _ mtlBuffer: UnsafeMutableRawPointer?,
+    _ byteOffset: UInt64, _ byteLength: UInt64
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let mtlBuffer else { return try simulation.unbind(Int(id)) }
@@ -158,7 +168,8 @@ public func steelSimReset(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, 
 }
 
 @_cdecl("steel_sim_reset_history")
-public func steelSimResetHistory(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status {
+public func steelSimResetHistory(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status
+{
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         try simulation.resident.resetHistory(worldMask: try simulation.mask(mask, count))
@@ -166,22 +177,27 @@ public func steelSimResetHistory(_ sim: OpaquePointer?, _ mask: UnsafePointer<UI
 }
 
 @_cdecl("steel_sim_set_state")
-public func steelSimSetState(_ sim: OpaquePointer?, _ q: UnsafePointer<Float>?, _ qCount: UInt64,
-                             _ qd: UnsafePointer<Float>?, _ qdCount: UInt64) -> steel_status {
+public func steelSimSetState(
+    _ sim: OpaquePointer?, _ q: UnsafePointer<Float>?, _ qCount: UInt64,
+    _ qd: UnsafePointer<Float>?, _ qdCount: UInt64
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let q else { throw SteelCError.invalid("q is null") }
         let qValues = Array(UnsafeBufferPointer(start: q, count: Int(qCount)))
-        let qdValues = qd.map { Array(UnsafeBufferPointer(start: $0, count: Int(qdCount))) }
+        let qdValues =
+            qd.map { Array(UnsafeBufferPointer(start: $0, count: Int(qdCount))) }
             ?? Array(repeating: 0, count: simulation.worlds * simulation.dofsPerWorld)
         try simulation.setState(q: qValues, qd: qdValues)
     }
 }
 
 @_cdecl("steel_sim_write_state")
-public func steelSimWriteState(_ sim: OpaquePointer?, _ slot: steel_state_slot, _ worlds: UnsafePointer<UInt32>?,
-                               _ worldCount: UInt64, _ q: UnsafePointer<steel_source>?,
-                               _ qd: UnsafePointer<steel_source>?) -> steel_status {
+public func steelSimWriteState(
+    _ sim: OpaquePointer?, _ slot: steel_state_slot, _ worlds: UnsafePointer<UInt32>?,
+    _ worldCount: UInt64, _ q: UnsafePointer<steel_source>?,
+    _ qd: UnsafePointer<steel_source>?
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let q else { throw SteelCError.invalid("q is null") }
@@ -190,8 +206,10 @@ public func steelSimWriteState(_ sim: OpaquePointer?, _ slot: steel_state_slot, 
 }
 
 @_cdecl("steel_sim_branch")
-public func steelSimBranch(_ sim: OpaquePointer?, _ source: UInt32, _ targets: UnsafePointer<UInt32>?,
-                           _ count: UInt64) -> steel_status {
+public func steelSimBranch(
+    _ sim: OpaquePointer?, _ source: UInt32, _ targets: UnsafePointer<UInt32>?,
+    _ count: UInt64
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         try simulation.resident.branch(from: Int(source), to: try simulation.indices(targets, count))
@@ -199,8 +217,10 @@ public func steelSimBranch(_ sim: OpaquePointer?, _ source: UInt32, _ targets: U
 }
 
 @_cdecl("steel_sim_snapshot")
-public func steelSimSnapshot(_ sim: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?, _ count: UInt64,
-                             _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
+public func steelSimSnapshot(
+    _ sim: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?, _ count: UInt64,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
@@ -211,8 +231,10 @@ public func steelSimSnapshot(_ sim: OpaquePointer?, _ worlds: UnsafePointer<UInt
 }
 
 @_cdecl("steel_sim_restore")
-public func steelSimRestore(_ sim: OpaquePointer?, _ snapshot: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?,
-                            _ count: UInt64) -> steel_status {
+public func steelSimRestore(
+    _ sim: OpaquePointer?, _ snapshot: OpaquePointer?, _ worlds: UnsafePointer<UInt32>?,
+    _ count: UInt64
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         let held = try unbox(snapshot, SteelSnapshot.self)
@@ -233,8 +255,10 @@ public func steelSnapshotDestroy(_ snapshot: OpaquePointer?) {
 }
 
 @_cdecl("steel_sim_get_world_status")
-public func steelSimGetWorldStatus(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?,
-                                   _ count: UInt64) -> steel_status {
+public func steelSimGetWorldStatus(
+    _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?,
+    _ count: UInt64
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
@@ -246,18 +270,24 @@ public func steelSimGetWorldStatus(_ sim: OpaquePointer?, _ out: UnsafeMutablePo
 }
 
 @_cdecl("steel_model_set_ground")
-public func steelModelSetGround(_ model: OpaquePointer?, _ enabled: Int32, _ friction: Float,
-                                _ restitution: Float) -> steel_status {
+public func steelModelSetGround(
+    _ model: OpaquePointer?, _ enabled: Int32, _ friction: Float,
+    _ restitution: Float
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
-        guard friction.isFinite, friction >= 0 else { throw SteelCError.invalid("ground friction must be finite and nonnegative") }
+        guard friction.isFinite, friction >= 0 else {
+            throw SteelCError.invalid("ground friction must be finite and nonnegative")
+        }
         guard restitution.isFinite, restitution >= 0, restitution <= 1 else {
             throw SteelCError.invalid("ground restitution must be in [0, 1]")
         }
         builder.ground = (enabled != 0, friction, restitution)
         // A loaded model's ground is a plane shape of its description (named "ground").
         try builder.imported?.edit { d in
-            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) { d.removeShape(at: g) }
+            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) {
+                d.removeShape(at: g)
+            }
             if enabled != 0 {
                 var ground = SceneDescription.Shape.ground(friction: Double(friction))
                 ground.material.restitution = Double(restitution)
@@ -288,8 +318,10 @@ public func steelSimSynchronize(_ sim: OpaquePointer?) -> steel_status {
 // MARK: - Shapes, names, layout, loading
 
 @_cdecl("steel_model_add_shape")
-public func steelModelAddShape(_ model: OpaquePointer?, _ link: Int32, _ desc: UnsafePointer<steel_shape_desc>?,
-                               _ outShape: UnsafeMutablePointer<Int32>?) -> steel_status {
+public func steelModelAddShape(
+    _ model: OpaquePointer?, _ link: Int32, _ desc: UnsafePointer<steel_shape_desc>?,
+    _ outShape: UnsafeMutablePointer<Int32>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc else { throw SteelCError.invalid("desc is null") }
@@ -316,8 +348,10 @@ public func steelModelShapeCount(_ model: OpaquePointer?) -> UInt32 {
 }
 
 @_cdecl("steel_model_get_link_info")
-public func steelModelGetLinkInfo(_ model: OpaquePointer?, _ link: UInt32,
-                                  _ out: UnsafeMutablePointer<steel_link_info>?) -> steel_status {
+public func steelModelGetLinkInfo(
+    _ model: OpaquePointer?, _ link: UInt32,
+    _ out: UnsafeMutablePointer<steel_link_info>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let out else { throw SteelCError.invalid("out is null") }
@@ -326,8 +360,10 @@ public func steelModelGetLinkInfo(_ model: OpaquePointer?, _ link: UInt32,
 }
 
 @_cdecl("steel_sim_get_link_info")
-public func steelSimGetLinkInfo(_ sim: OpaquePointer?, _ link: UInt32,
-                                _ out: UnsafeMutablePointer<steel_link_info>?) -> steel_status {
+public func steelSimGetLinkInfo(
+    _ sim: OpaquePointer?, _ link: UInt32,
+    _ out: UnsafeMutablePointer<steel_link_info>?
+) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
@@ -338,8 +374,10 @@ public func steelSimGetLinkInfo(_ sim: OpaquePointer?, _ link: UInt32,
 /// A robot or scene file through SteelAssets' importers (by extension) into a SceneDescription;
 /// sims compile it with SceneCompiler (Documentation/Assets.md).
 @_cdecl("steel_model_load")
-public func steelModelLoad(_ path: UnsafePointer<CChar>?, _ options: UnsafePointer<steel_load_options>?,
-                           _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
+public func steelModelLoad(
+    _ path: UnsafePointer<CChar>?, _ options: UnsafePointer<steel_load_options>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
     steelCall {
         guard let path, let out else { throw SteelCError.invalid("path or out is null") }
         out.pointee = nil
@@ -356,14 +394,17 @@ public func steelModelLoad(_ path: UnsafePointer<CChar>?, _ options: UnsafePoint
             scale = options.pointee.scale
             lenient = size == full && options.pointee.lenient != 0
         }
-        let model = try SteelImportedModel.load(path: String(cString: path), fixedBase: fixedBase, scale: scale,
-                                                lenient: lenient)
+        let model = try SteelImportedModel.load(
+            path: String(cString: path), fixedBase: fixedBase, scale: scale,
+            lenient: lenient)
         out.pointee = box(SteelModelBuilder(imported: model))
     }
 }
 
 @_cdecl("steel_model_get_import_report")
-public func steelModelGetImportReport(_ model: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> steel_status {
+public func steelModelGetImportReport(
+    _ model: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafePointer<CChar>?>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let out else { throw SteelCError.invalid("out is null") }

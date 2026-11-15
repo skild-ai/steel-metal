@@ -19,8 +19,10 @@ struct CollisionProxy {
     var velocityLin: F3 = .zero
     var velocityAng: F3 = .zero
 
-    init(position: F3, rotation: Quat, size: F3 = .zero, shape: BodyShape = .box,
-         velocity: F3 = .zero, angularVelocity: F3 = .zero) {
+    init(
+        position: F3, rotation: Quat, size: F3 = .zero, shape: BodyShape = .box,
+        velocity: F3 = .zero, angularVelocity: F3 = .zero
+    ) {
         positionLin = position
         positionAng = rotation
         self.size = size
@@ -123,12 +125,14 @@ struct CPUCollider {
                 localBoundsHalf = F3(repeating: collider.size.x * 0.5)
                 boundingRadius = collider.size.x * 0.5
             case .torus:
-                localBoundsHalf = F3(collider.size.x + collider.size.y,
-                                     collider.size.x + collider.size.y, collider.size.y)
+                localBoundsHalf = F3(
+                    collider.size.x + collider.size.y,
+                    collider.size.x + collider.size.y, collider.size.y)
                 boundingRadius = collider.size.x + collider.size.y
             case .capsule:
-                localBoundsHalf = F3(collider.size.y, collider.size.y,
-                                     collider.size.x * 0.5 + collider.size.y)
+                localBoundsHalf = F3(
+                    collider.size.y, collider.size.y,
+                    collider.size.x * 0.5 + collider.size.y)
                 boundingRadius = collider.size.x * 0.5 + collider.size.y
             }
         }
@@ -146,7 +150,8 @@ struct CPUCollider {
         let axisX = simd_abs(pose.orientation.act(F3(1, 0, 0)))
         let axisY = simd_abs(pose.orientation.act(F3(0, 1, 0)))
         let axisZ = simd_abs(pose.orientation.act(F3(0, 0, 1)))
-        let half = axisX * localBoundsHalf.x
+        let half =
+            axisX * localBoundsHalf.x
             + axisY * localBoundsHalf.y
             + axisZ * localBoundsHalf.z
         return (center - half, center + half)
@@ -187,9 +192,12 @@ extension PhysicsScene {
                 && colliders[$0].convexAssetID == nil && colliders[$0].convexHullVertices.isEmpty
         }
         for hull in hulls {
-            for torus in tori where canPotentiallyCollide(colliderA: hull, colliderB: torus)
-                && policy.pairAllowed(colliderA: hull, colliderB: torus,
-                                      bodyA: colliders[hull].body, bodyB: colliders[torus].body) {
+            for torus in tori
+            where canPotentiallyCollide(colliderA: hull, colliderB: torus)
+                && policy.pairAllowed(
+                    colliderA: hull, colliderB: torus,
+                    bodyA: colliders[hull].body, bodyB: colliders[torus].body)
+            {
                 throw CollisionSceneError.unsupportedTorusHull(colliderA: hull, colliderB: torus)
             }
         }

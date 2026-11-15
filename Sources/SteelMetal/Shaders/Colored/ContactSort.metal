@@ -18,17 +18,25 @@ static inline uint4 sort_key(const device float4* raw, uint contact) {
     const uint pair = uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
     const uint feature = uint(ids.z) | (uint(ids.w) << 16);
     const uint bits = hash(hash(hash(as_type<uint>(point.x)) ^ as_type<uint>(point.y)) ^ as_type<uint>(point.z))
-        ^ as_type<uint>(point.w);
+                      ^ as_type<uint>(point.w);
     return uint4(pair, feature, bits, contact);
 }
 static inline bool key_greater(uint4 a, uint4 b) {
-    if (a.x != b.x) { return a.x > b.x; }
-    if (a.y != b.y) { return a.y > b.y; }
-    if (a.z != b.z) { return a.z > b.z; }
+    if (a.x != b.x) {
+        return a.x > b.x;
+    }
+    if (a.y != b.y) {
+        return a.y > b.y;
+    }
+    if (a.z != b.z) {
+        return a.z > b.z;
+    }
     return a.w > b.w;
 }
 static inline void place(device float4* contacts, const device float4* raw, uint slot, uint contact) {
-    for (uint q = 0; q < 5u; q++) { contacts[slot * 5u + q] = raw[contact * 5u + q]; }
+    for (uint q = 0; q < 5u; q++) {
+        contacts[slot * 5u + q] = raw[contact * 5u + q];
+    }
     contacts[MAXC * 5u + slot] = raw[MAXC * 5u + contact];
 }
 
@@ -43,11 +51,17 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
     const uint stride = CSB / 2u;
     const uint count = min(load(&counters[1]), uint(MAXC));
     const uint base = block.x * CSB;
-    if (base >= count) { return; }
+    if (base >= count) {
+        return;
+    }
     const uint in_block = min(uint(CSB), count - base);
     uint padded = 2u;
-    for (uint r = 0; r < 12u && padded < in_block; r++) { padded <<= 1; }
-    for (uint q = t; q < padded; q += stride) { keys[q] = q < in_block ? sort_key(raw, base + q) : uint4(0xffffffffu); }
+    for (uint r = 0; r < 12u && padded < in_block; r++) {
+        padded <<= 1;
+    }
+    for (uint q = t; q < padded; q += stride) {
+        keys[q] = q < in_block ? sort_key(raw, base + q) : uint4(0xffffffffu);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (count <= small_count) {
@@ -55,7 +69,11 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
         for (uint q = t; q < count; q += stride) {
             const uint4 key = keys[q];
             uint rank = 0;
-            for (uint j = 0; j < count; j++) { if (key_greater(key, keys[j])) { rank++; } }
+            for (uint j = 0; j < count; j++) {
+                if (key_greater(key, keys[j])) {
+                    rank++;
+                }
+            }
             place(contacts, raw, rank, key.w);
         }
         return;
@@ -65,16 +83,23 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
             for (uint q = t; q < padded / 2u; q += stride) {
                 const uint i = 2u * j * (q / j) + q % j, l = i + j;
                 const uint4 a = keys[i], b = keys[l];
-                if (key_greater(a, b) == ((i & k) == 0u)) { keys[i] = b; keys[l] = a; }
+                if (key_greater(a, b) == ((i & k) == 0u)) {
+                    keys[i] = b;
+                    keys[l] = a;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     if (count <= CSB) {
-        for (uint q = t; q < in_block; q += stride) { place(contacts, raw, q, keys[q].w); }
+        for (uint q = t; q < in_block; q += stride) {
+            place(contacts, raw, q, keys[q].w);
+        }
         return;
     }
-    for (uint q = t; q < in_block; q += stride) { sorted_keys[base + q] = keys[q]; }
+    for (uint q = t; q < in_block; q += stride) {
+        sorted_keys[base + q] = keys[q];
+    }
 }
 
 // Number of keys below `key` in the sorted block of `n` keys at `base`.
@@ -82,7 +107,11 @@ static inline uint keys_below(const device uint4* sorted_keys, uint base, uint n
     uint lo = 0, hi = n;
     for (uint r = 0; r < 16u && lo < hi; r++) {
         const uint mid = (lo + hi) / 2u;
-        if (key_greater(key, sorted_keys[base + mid])) { lo = mid + 1u; } else { hi = mid; }
+        if (key_greater(key, sorted_keys[base + mid])) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
     return lo;
 }
@@ -93,13 +122,17 @@ kernel void contact_sort_merge(device atomic_uint* counters [[buffer(4)]],
                                const device float4* raw [[buffer(14)]],
                                uint3 cell [[thread_position_in_grid]]) {
     const uint count = min(load(&counters[1]), uint(MAXC));
-    if (count <= CSB) { return; }
+    if (count <= CSB) {
+        return;
+    }
     for (uint i = cell.x; i < count; i += merge_threads) {
         const uint4 key = sorted_keys[i];
         const uint own = i / CSB;
         uint slot = i - own * CSB;
         for (uint b = 0; b * CSB < count; b++) {
-            if (b != own) { slot += keys_below(sorted_keys, b * CSB, min(uint(CSB), count - b * CSB), key); }
+            if (b != own) {
+                slot += keys_below(sorted_keys, b * CSB, min(uint(CSB), count - b * CSB), key);
+            }
         }
         place(contacts, raw, slot, key.w);
     }

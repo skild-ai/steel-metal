@@ -10,9 +10,10 @@ extension SceneDescription {
         let s = factor
         func pose(_ p: ScenePose) -> ScenePose { ScenePose(position: p.position * s, rotation: p.rotation) }
         func hull(_ h: ConvexHull) -> ConvexHull {
-            ConvexHull(vertices: h.vertices.map { $0 * Float(s) },
-                       facePlanes: h.facePlanes.map { SIMD4($0.x, $0.y, $0.z, $0.w * Float(s)) },
-                       faceStart: h.faceStart, faceVertices: h.faceVertices)
+            ConvexHull(
+                vertices: h.vertices.map { $0 * Float(s) },
+                facePlanes: h.facePlanes.map { SIMD4($0.x, $0.y, $0.z, $0.w * Float(s)) },
+                faceStart: h.faceStart, faceVertices: h.faceVertices)
         }
         func geometry(_ g: Geometry) -> Geometry {
             switch g {
@@ -44,8 +45,14 @@ extension SceneDescription {
             default: linear = 0..<0
             }
             for k in linear {
-                if var p = c.position, p.indices.contains(k) { p[k] *= s; c.position = p }
-                if var v = c.velocity, v.indices.contains(k) { v[k] *= s; c.velocity = v }
+                if var p = c.position, p.indices.contains(k) {
+                    p[k] *= s
+                    c.position = p
+                }
+                if var v = c.velocity, v.indices.contains(k) {
+                    v[k] *= s
+                    c.velocity = v
+                }
                 if c.dofs.indices.contains(k) {
                     c.dofs[k].lower *= s
                     c.dofs[k].upper *= s

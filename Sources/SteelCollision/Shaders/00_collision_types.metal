@@ -30,14 +30,15 @@ using namespace metal;
 // Quaternions on float4 (xyz imaginary, w real)
 // ----------------------------------------------------------------------------
 inline float4 q_mul(float4 a, float4 b) {
-    return float4(
-        a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
-        a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
-        a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w,
-        a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z);
+    return float4(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                  a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
 }
-inline float4 q_conj(float4 q) { return float4(-q.xyz, q.w); }
-inline float4 q_inv(float4 q) { return q_conj(q) / dot(q, q); }
+inline float4 q_conj(float4 q) {
+    return float4(-q.xyz, q.w);
+}
+inline float4 q_inv(float4 q) {
+    return q_conj(q) / dot(q, q);
+}
 inline float3 q_rotate(float4 q, float3 v) {
     float3 t = 2.0f * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
@@ -52,7 +53,7 @@ inline bool finite3(float3 v) {
 }
 
 // Orthonormal basis (n, t1, t2); matches SteelCore's orthonormalBasis.
-inline void orthonormal(float3 n, thread float3 &t1, thread float3 &t2) {
+inline void orthonormal(float3 n, thread float3& t1, thread float3& t2) {
     t1 = fabs(n.x) > fabs(n.z) ? float3(-n.y, n.x, 0) : float3(0, -n.z, n.y);
     t1 = normalize(t1);
     t2 = cross(n, t1);
@@ -60,21 +61,30 @@ inline void orthonormal(float3 n, thread float3 &t1, thread float3 &t2) {
 
 // Coefficient combination, numbered like SteelCore's FrictionCombineMode.
 inline float combine_friction(float a, float b, uint mode) {
-    if (mode == 1u) return a * b;
-    if (mode == 2u) return min(a, b);
-    if (mode == 3u) return max(a, b);
-    if (mode == 4u) return 0.5f * (a + b);
+    if (mode == 1u)
+        return a * b;
+    if (mode == 2u)
+        return min(a, b);
+    if (mode == 3u)
+        return max(a, b);
+    if (mode == 4u)
+        return 0.5f * (a + b);
     return sqrt(max(a * b, 0.0f));
 }
 
 // Numbered like SteelCore's RestitutionCombineMode.
 inline float combine_restitution(float a, float b, uint mode) {
     switch (mode) {
-        case 1u: return a * b;
-        case 2u: return min(a, b);
-        case 3u: return max(a, b);
-        case 4u: return sqrt(max(a * b, 0.0f));
-        default: return 0.5f * (a + b);
+    case 1u:
+        return a * b;
+    case 2u:
+        return min(a, b);
+    case 3u:
+        return max(a, b);
+    case 4u:
+        return sqrt(max(a * b, 0.0f));
+    default:
+        return 0.5f * (a + b);
     }
 }
 
@@ -82,22 +92,22 @@ inline float combine_restitution(float a, float b, uint mode) {
 // Parameters (mirrored by CollisionParamsGPU in Swift)
 // ----------------------------------------------------------------------------
 struct CollisionParams {
-    float dt;                  // speculative look-ahead of the query, seconds
-    float collisionMargin;     // scene contact margin, metres
-    float queryMargin;         // extra resting band kept for the solver, metres
-    float cellSize;            // spatial-hash cell edge
-    uint gridHashSize;         // pow2
-    uint numHashed;            // broad-phase items in the spatial hash
-    uint numGlobals;           // oversized/shared items tested against all
-    uint maxPairs;             // pair and manifold capacity
+    float dt;              // speculative look-ahead of the query, seconds
+    float collisionMargin; // scene contact margin, metres
+    float queryMargin;     // extra resting band kept for the solver, metres
+    float cellSize;        // spatial-hash cell edge
+    uint gridHashSize;     // pow2
+    uint numHashed;        // broad-phase items in the spatial hash
+    uint numGlobals;       // oversized/shared items tested against all
+    uint maxPairs;         // pair and manifold capacity
     uint frictionCombineMode;
     uint restitutionCombineMode;
-    uint newtonGroups;         // 1: Newton's group rule, 0: SteelCore's
+    uint newtonGroups; // 1: Newton's group rule, 0: SteelCore's
     uint numExcludedBodyPairs;
     uint numExcludedShapePairs;
     uint worldCount;
-    uint worldPairCapacity;    // per-world pair budget; 0 = unlimited
-    uint worldFailureMode;     // 1: over-budget worlds are flagged per world, not in the header
+    uint worldPairCapacity; // per-world pair budget; 0 = unlimited
+    uint worldFailureMode;  // 1: over-budget worlds are flagged per world, not in the header
 };
 
 // ----------------------------------------------------------------------------
@@ -106,11 +116,11 @@ struct CollisionParams {
 // offset from the body origin when the MANIFOLD_ROUND_* flag is set.
 // ----------------------------------------------------------------------------
 struct ContactManifold {
-    uint4 header;              // bodyA, bodyB, contact count, anchor flags
-    uint4 colliders;           // colliderA, colliderB, 0, 0
-    float4 normalFriction;     // world normal A -> B, dynamic friction
-    float4 material;           // static friction, 0, 0, 0
-    float4 anchorA[MAX_CONTACTS];  // xyz anchor, w = feature id bits
+    uint4 header;                 // bodyA, bodyB, contact count, anchor flags
+    uint4 colliders;              // colliderA, colliderB, 0, 0
+    float4 normalFriction;        // world normal A -> B, dynamic friction
+    float4 material;              // static friction, 0, 0, 0
+    float4 anchorA[MAX_CONTACTS]; // xyz anchor, w = feature id bits
     float4 anchorB[MAX_CONTACTS];
 };
 
@@ -118,19 +128,19 @@ struct ContactManifold {
 // Cooked convex hulls (one record per unique asset)
 // ----------------------------------------------------------------------------
 struct ConvexHullGPU {
-    uint4 verticesFaces;       // vertexStart, vertexCount, faceStart, faceCount
-    uint4 edgesLoops;          // edgeStart, edgeCount, loopStart, loopCount
-    float4 boundsMinRadius;    // centered local min.xyz, support radius
-    float4 boundsMaxVolume;    // centered local max.xyz, positive volume
+    uint4 verticesFaces;    // vertexStart, vertexCount, faceStart, faceCount
+    uint4 edgesLoops;       // edgeStart, edgeCount, loopStart, loopCount
+    float4 boundsMinRadius; // centered local min.xyz, support radius
+    float4 boundsMaxVolume; // centered local max.xyz, positive volume
 };
 
 struct ConvexFaceGPU {
-    float4 plane;              // outward n.xyz, d: dot(n,p) <= d
-    uint4 loop;                // loopStart, loopCount, stable face id, reserved
+    float4 plane; // outward n.xyz, d: dot(n,p) <= d
+    uint4 loop;   // loopStart, loopCount, stable face id, reserved
 };
 
 struct ConvexEdgeGPU {
-    uint4 endpointsFaces;      // vertex0, vertex1, adjacent face0, face1
+    uint4 endpointsFaces; // vertex0, vertex1, adjacent face0, face1
 };
 
 // ----------------------------------------------------------------------------
@@ -141,7 +151,7 @@ struct NPCShape {
     uint kind;
     float3 center;
     float4 rotation;
-    float4 dimensions;             // xyz authored size, w support radius
+    float4 dimensions; // xyz authored size, w support radius
 };
 
 struct NPCShapePoint {
@@ -152,7 +162,7 @@ struct NPCShapePoint {
 struct NPCVertex {
     float3 pointA;
     float3 pointB;
-    float3 w;                       // A - B Minkowski point
+    float3 w; // A - B Minkowski point
     uint featureA;
     uint featureB;
 };
@@ -162,8 +172,8 @@ struct NPCResult {
     bool valid;
     float3 pointA;
     float3 pointB;
-    float3 normalAB;                // A -> B
-    float signedDistance;           // negative inside, positive outside
+    float3 normalAB;      // A -> B
+    float signedDistance; // negative inside, positive outside
     uint featureA;
     uint featureB;
 };
@@ -180,29 +190,25 @@ struct NPCResult {
 // ----------------------------------------------------------------------------
 // Counters (one uint buffer, cleared at the start of every detection)
 // ----------------------------------------------------------------------------
-#define CTR_PAIRS 0                     // pairs kept (clipped to maxPairs)
-#define CTR_PAIR_CANDIDATES 1           // pair demand before clipping
-#define CTR_CONVEX_QUERY_FAILURE 2      // uncertifiable support-map queries
-#define CTR_CONVEX_EDGE_PAIRS 3         // supporting edge pairs tested
-#define CTR_CONVEX_MPR_ACCEPTED 4       // how support-mapped pairs resolved
+#define CTR_PAIRS 0                // pairs kept (clipped to maxPairs)
+#define CTR_PAIR_CANDIDATES 1      // pair demand before clipping
+#define CTR_CONVEX_QUERY_FAILURE 2 // uncertifiable support-map queries
+#define CTR_CONVEX_EDGE_PAIRS 3    // supporting edge pairs tested
+#define CTR_CONVEX_MPR_ACCEPTED 4  // how support-mapped pairs resolved
 #define CTR_CONVEX_GJK_SEPARATED 5
 #define CTR_CONVEX_RECOVERED_SWAPPED 6
 #define CTR_CONVEX_RECOVERED_ENLARGED 7
 #define CTR_CONVEX_RECOVERED_FACE 8
 #define CTR_CONVEX_RECOVERED_SAT 9
 #define CTR_CONVEX_SAT_QUERIES 10
-#define CTR_CONVEX_SAT_EDGE_AXES 11     // edge/edge axes tested
-#define CTR_CONVEX_SAT_EDGE_PRUNED 12   // edge pairs skipped by the Gauss map
+#define CTR_CONVEX_SAT_EDGE_AXES 11   // edge/edge axes tested
+#define CTR_CONVEX_SAT_EDGE_PRUNED 12 // edge pairs skipped by the Gauss map
 #define CTR_CONVEX_BOUNDS_SEPARATED 13
 #define CTR_TOTAL 14
 
 // The poison buffer keeps word 0 as a sticky failure flag and records the
 // first failing pair's shapes in words 2..27 (npcCaptureFailure).
-inline void latchConvexQueryFailure(
-    device atomic_uint* counters,
-    device atomic_uint* poison)
-{
-    atomic_fetch_add_explicit(
-        &counters[CTR_CONVEX_QUERY_FAILURE], 1u, memory_order_relaxed);
+inline void latchConvexQueryFailure(device atomic_uint* counters, device atomic_uint* poison) {
+    atomic_fetch_add_explicit(&counters[CTR_CONVEX_QUERY_FAILURE], 1u, memory_order_relaxed);
     atomic_store_explicit(poison, 1u, memory_order_relaxed);
 }

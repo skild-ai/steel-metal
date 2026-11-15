@@ -29,9 +29,11 @@ struct SceneValidator {
         guard d.substeps >= 1 else { throw fail("substeps", "must be at least 1, found \(d.substeps)") }
         guard d.iterations >= 0 else { throw fail("iterations", "must not be negative, found \(d.iterations)") }
         if let (key, expected) = d.solver?.firstTypeMismatch() {
-            throw SteelSceneError(.typeMismatch, file: "scene.json", field: "solver.\(key)", "expected a \(expected) value")
+            throw SteelSceneError(
+                .typeMismatch, file: "scene.json", field: "solver.\(key)", "expected a \(expected) value")
         }
-        try checkTypeNames(d.jointTypeNames, "joint_type_names", SceneJointType.allCases.map { ($0.newtonName, $0.rawValue) })
+        try checkTypeNames(
+            d.jointTypeNames, "joint_type_names", SceneJointType.allCases.map { ($0.newtonName, $0.rawValue) })
         try checkTypeNames(d.geoTypeNames, "geo_type_names", SceneGeoType.allCases.map { ($0.newtonName, $0.rawValue) })
         try validateBodies()
         try validateJoints()
@@ -94,7 +96,9 @@ struct SceneValidator {
         let n = j.count
         let nb = document.bodies.count
         guard n >= 0 else { throw fail("joints.count", "is negative") }
-        for (array, name) in [(j.type, "type"), (j.parent, "parent"), (j.child, "child"), (j.articulation, "articulation")] {
+        for (array, name) in [
+            (j.type, "type"), (j.parent, "parent"), (j.child, "child"), (j.articulation, "articulation"),
+        ] {
             try length(array, n, "joints.\(name)", "one per joint")
         }
         try length(j.xP, n, "joints.X_p", "one per joint")
@@ -120,21 +124,30 @@ struct SceneValidator {
                 throw fail("joints.child[\(k)]", "body \(j.child[k]) is out of range (0..<\(nb))")
             }
             guard j.parent[k] != j.child[k] else { throw fail("joints.parent[\(k)]", "equals the child body") }
-            guard j.articulation[k] >= -1 else { throw fail("joints.articulation[\(k)]", "must be -1 or an articulation index") }
+            guard j.articulation[k] >= -1 else {
+                throw fail("joints.articulation[\(k)]", "must be -1 or an articulation index")
+            }
             let nq = j.qStart[k + 1] - j.qStart[k]
             let nd = j.qdStart[k + 1] - j.qdStart[k]
             guard nq >= 0 else { throw fail("joints.q_start[\(k + 1)]", "decreases") }
             guard nd >= 0 else { throw fail("joints.qd_start[\(k + 1)]", "decreases") }
             if let fixed = type.fixedLayout {
                 guard nq == fixed.coords, nd == fixed.dofs else {
-                    throw fail("joints.q_start[\(k)]", "a \(type.newtonName) joint has \(fixed.coords) coordinates and \(fixed.dofs) dofs; the starts give \(nq) and \(nd)")
+                    throw fail(
+                        "joints.q_start[\(k)]",
+                        "a \(type.newtonName) joint has \(fixed.coords) coordinates and \(fixed.dofs) dofs; the starts give \(nq) and \(nd)"
+                    )
                 }
             } else if type == .d6, nq != nd {
-                throw fail("joints.q_start[\(k)]", "a D6 joint has one coordinate per dof; the starts give \(nq) coordinates and \(nd) dofs")
+                throw fail(
+                    "joints.q_start[\(k)]",
+                    "a D6 joint has one coordinate per dof; the starts give \(nq) coordinates and \(nd) dofs")
             }
             if let dims = j.dofDim, !dims.isEmpty {
                 guard dims[k].linear >= 0, dims[k].angular >= 0, dims[k].linear + dims[k].angular == nd else {
-                    throw fail("joints.dof_dim[\(k)]", "(\(dims[k].linear), \(dims[k].angular)) does not add up to the joint's \(nd) dofs")
+                    throw fail(
+                        "joints.dof_dim[\(k)]",
+                        "(\(dims[k].linear), \(dims[k].angular)) does not add up to the joint's \(nd) dofs")
                 }
             }
             if let leaders = j.mimicJoint, !leaders.isEmpty, !(leaders[k] >= -1 && leaders[k] < n) {
@@ -146,18 +159,24 @@ struct SceneValidator {
         try length(j.q, nq, "joints.q", "q_start[count] coordinates")
         try optionalLength(j.targetQ, nq, "joints.target_q", "one per coordinate")
         try length(j.axis, nd, "joints.axis", "qd_start[count] dofs")
-        for (array, name) in [(j.armature, "armature"), (j.ke, "ke"), (j.kd, "kd"), (j.effort, "effort"),
-                              (j.lower, "lower"), (j.upper, "upper"), (j.velLimit, "vel_limit"), (j.friction, "friction")] {
+        for (array, name) in [
+            (j.armature, "armature"), (j.ke, "ke"), (j.kd, "kd"), (j.effort, "effort"),
+            (j.lower, "lower"), (j.upper, "upper"), (j.velLimit, "vel_limit"), (j.friction, "friction"),
+        ] {
             try length(array, nd, "joints.\(name)", "one per dof")
         }
-        for (array, name) in [(j.frictionLoadCoefficient, "friction_load_coefficient"), (j.springStiffness, "spring_stiffness"),
-                              (j.springRef, "spring_ref"), (j.passiveDamping, "passive_damping"), (j.targetQd, "target_qd"),
-                              (j.damping, "damping")] {
+        for (array, name) in [
+            (j.frictionLoadCoefficient, "friction_load_coefficient"), (j.springStiffness, "spring_stiffness"),
+            (j.springRef, "spring_ref"), (j.passiveDamping, "passive_damping"), (j.targetQd, "target_qd"),
+            (j.damping, "damping"),
+        ] {
             try optionalLength(array, nd, "joints.\(name)", "one per dof")
         }
         try optionalLength(j.targetMode, nd, "joints.target_mode", "one per dof")
         try optionalLength(j.qd, nd, "joints.qd", "one per dof")
-        if let modes = j.targetMode, let (i, bad) = modes.enumerated().first(where: { SceneTargetMode(rawValue: $0.element) == nil }) {
+        if let modes = j.targetMode,
+            let (i, bad) = modes.enumerated().first(where: { SceneTargetMode(rawValue: $0.element) == nil })
+        {
             throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad) (0-3)")
         }
         if let starts = j.articulationStart, !starts.isEmpty {
@@ -182,8 +201,9 @@ struct SceneValidator {
             }
             if let hull = s.hull {
                 guard hull.facePlanes != nil else {
-                    throw SteelSceneError(.missingKey, file: "scene.json", field: field + ".hull.face_planes",
-                                          "required key \"face_planes\" is missing (collision hulls carry face planes)")
+                    throw SteelSceneError(
+                        .missingKey, file: "scene.json", field: field + ".hull.face_planes",
+                        "required key \"face_planes\" is missing (collision hulls carry face planes)")
                 }
             }
             if let prim = s.prim {
@@ -228,7 +248,10 @@ struct SceneValidator {
         // The exporter writes `target_frames` rows of max(driven, 1) columns.
         let columns = max(d.driven, 1)
         guard d.targets.n == d.targetFrames * columns else {
-            throw fail("targets.n", "is \(d.targets.n); target_frames (\(d.targetFrames)) x driven (\(columns)) = \(d.targetFrames * columns) expected")
+            throw fail(
+                "targets.n",
+                "is \(d.targets.n); target_frames (\(d.targetFrames)) x driven (\(columns)) = \(d.targetFrames * columns) expected"
+            )
         }
     }
 

@@ -11,7 +11,8 @@ struct AttributeReader {
         var out: [Double] = []
         for p in parts {
             guard let v = Double(p), v.isFinite else {
-                throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: text, reason: "not a list of finite numbers")
+                throw AssetImportError.invalidValue(
+                    file: file, element: path, attribute: key, value: text, reason: "not a list of finite numbers")
             }
             out.append(v)
         }
@@ -21,8 +22,9 @@ struct AttributeReader {
     func numbers(_ e: XMLElement, _ key: String, count: Int, path: String) throws -> [Double]? {
         guard let v = try numbers(e, key, path: path) else { return nil }
         guard v.count == count else {
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: e.attributes[key] ?? "",
-                                                reason: "expected \(count) numbers, found \(v.count)")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: key, value: e.attributes[key] ?? "",
+                reason: "expected \(count) numbers, found \(v.count)")
         }
         return v
     }
@@ -42,7 +44,8 @@ struct AttributeReader {
 
     func positive(_ value: Double, _ e: XMLElement, _ key: String, path: String) throws -> Double {
         guard value > 0 else {
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: key, value: "\(value)", reason: "must be positive")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: key, value: "\(value)", reason: "must be positive")
         }
         return value
     }

@@ -20,38 +20,54 @@ struct StepParams {
     float beta;
     float max_depenetration;
     float4 gravity;
-    uint substeps;       // substeps in the frame
+    uint substeps; // substeps in the frame
     float warm_scale;
     uint path_frames;
     uint driven;
     uint integral_count;
     float regularization;
-    float detection_slack;  // see request_detection in Solve.metal; 0 or less: never
-    uint narrow_groups;  // threadgroups the narrow phase is dispatched with
-    float4 pick_local;   // grab point in the body's centre-of-mass frame, w = body index
-    float4 pick_target;  // world target, w = 1 while dragging
+    float detection_slack; // see request_detection in Solve.metal; 0 or less: never
+    uint narrow_groups;    // threadgroups the narrow phase is dispatched with
+    float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index
+    float4 pick_target;    // world target, w = 1 while dragging
 };
 
-static inline uint load(device atomic_uint* word) { return atomic_load_explicit(word, memory_order_relaxed); }
-static inline void store(device atomic_uint* word, uint value) { atomic_store_explicit(word, value, memory_order_relaxed); }
-static inline uint fetch_add(device atomic_uint* word, uint value) { return atomic_fetch_add_explicit(word, value, memory_order_relaxed); }
+static inline uint load(device atomic_uint* word) {
+    return atomic_load_explicit(word, memory_order_relaxed);
+}
+static inline void store(device atomic_uint* word, uint value) {
+    atomic_store_explicit(word, value, memory_order_relaxed);
+}
+static inline uint fetch_add(device atomic_uint* word, uint value) {
+    return atomic_fetch_add_explicit(word, value, memory_order_relaxed);
+}
 
 static inline float3 rotate(float4 q, float3 v) {
     const float3 u = q.xyz;
     const float s = q.w;
     return 2.0f * dot(u, v) * u + (s * s - dot(u, u)) * v + 2.0f * s * cross(u, v);
 }
-static inline float4 conjugate(float4 q) { return float4(-q.xyz, q.w); }
-static inline float3 rotate_inverse(float4 q, float3 v) { return rotate(conjugate(q), v); }
+static inline float4 conjugate(float4 q) {
+    return float4(-q.xyz, q.w);
+}
+static inline float3 rotate_inverse(float4 q, float3 v) {
+    return rotate(conjugate(q), v);
+}
 static inline float4 multiply(float4 a, float4 b) {
     return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
 }
-static inline float4 axis_angle(float3 axis, float angle) { return float4(axis * sin(0.5f * angle), cos(0.5f * angle)); }
+static inline float4 axis_angle(float3 axis, float angle) {
+    return float4(axis * sin(0.5f * angle), cos(0.5f * angle));
+}
 static inline float3x3 rotation_matrix(float4 q) {
     return float3x3(rotate(q, float3(1, 0, 0)), rotate(q, float3(0, 1, 0)), rotate(q, float3(0, 0, 1)));
 }
 static inline uint hash(uint x) {
-    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
     return x;
 }
 
@@ -61,7 +77,9 @@ static inline uint hash(uint x) {
 constant uint AK = 10u * WH;
 constant uint AV = 10u * WH + 2u * AH;
 constant uint AVN = 14u;
-static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + k), 1u); }
+static inline uint anchor_hash(uint pair, uint k) {
+    return max(hash(pair * 2u + k), 1u);
+}
 
 // The body table: eight float4 per body.
 //   0: inverse mass, kind (1 free, 2 articulation link, 3 immovable link), articulation, link
@@ -89,19 +107,23 @@ static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + 
 // sweep's word (sweep_*, phase_*) and the threadgroup sizes (*_threads) are compiled in as
 // constants from ColoredStepCode in ColoredStage.swift, which describes them.
 struct SolveStep {
-    uint previous;    // the sweep to finish; 0 at the start of the solve
-    uint next;        // the sweep to start, or whose color is solved; 0 at the end of the solve
-    uint dispatched;  // the exact colors of a sweep whose rows the host dispatches
-    uint color;       // solve_wide: the color, or one of the wide_* loops; solve: one of the part_*
-    uint groups;      // solve_wide: the threadgroups dispatched
+    uint previous;   // the sweep to finish; 0 at the start of the solve
+    uint next;       // the sweep to start, or whose color is solved; 0 at the end of the solve
+    uint dispatched; // the exact colors of a sweep whose rows the host dispatches
+    uint color;      // solve_wide: the color, or one of the wide_* loops; solve: one of the part_*
+    uint groups;     // solve_wide: the threadgroups dispatched
 };
 // One step of a prepare, a detection's grouping or a refresh the host sequences.
 struct PrepareStep {
-    uint part;    // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
-    uint groups;  // the threadgroups dispatched
+    uint part;   // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
+    uint groups; // the threadgroups dispatched
 };
-static inline uint sweep_mode(uint sweep) { return (sweep & sweep_rows) != 0u ? 1u : 0u; }
-static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift) & 3u; }
+static inline uint sweep_mode(uint sweep) {
+    return (sweep & sweep_rows) != 0u ? 1u : 0u;
+}
+static inline uint sweep_phase(uint sweep) {
+    return (sweep >> sweep_phase_shift) & 3u;
+}
 
 // A row's record in `rows` (Prepare.metal, build_row) holds what every sweep reads. How a body's
 // twist answers the row's impulses is kept out of it. A free body's answer is its inverse mass
@@ -110,8 +132,12 @@ static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift)
 // which goes through its whole tree, is stored, in `responses`: RSP records per row, four (a's
 // linear and angular change, then b's) for each of the directions below.
 enum ResponseBase : uint {
-    response_normal = 0, response_tangent1 = 4, response_tangent2 = 8,
-    response_spin = 12, response_roll1 = 16, response_roll2 = 20,
+    response_normal = 0,
+    response_tangent1 = 4,
+    response_tangent2 = 8,
+    response_spin = 12,
+    response_roll1 = 16,
+    response_roll2 = 20,
 };
 // The bias of a row that does nothing: the row of a contact candidate that is not within its gap
 // in this substep (Prepare.metal, build_row). It keeps its place among the rows for the frame.
@@ -141,8 +167,18 @@ struct Bodies {
     }
     float depenetration_cap(int a, int b) const {
         float cap = 1e20f;
-        if (a >= 0) { const float l = limits(a).w; if (l > 0) { cap = min(cap, l); } }
-        if (b >= 0) { const float l = limits(b).w; if (l > 0) { cap = min(cap, l); } }
+        if (a >= 0) {
+            const float l = limits(a).w;
+            if (l > 0) {
+                cap = min(cap, l);
+            }
+        }
+        if (b >= 0) {
+            const float l = limits(b).w;
+            if (l > 0) {
+                cap = min(cap, l);
+            }
+        }
         return cap;
     }
     float3x3 inertia(int body) const {

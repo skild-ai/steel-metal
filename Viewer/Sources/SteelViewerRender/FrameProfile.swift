@@ -97,11 +97,14 @@ public final class FrameProfile: @unchecked Sendable {
         lock.withLock {
             guard let measuring, let lastFrame, frames > 0 else { return "profile: no frames measured" }
             let wall = Self.seconds(lastFrame - measuring)
-            var parts = [String(format: "frames %d in %.2f s", frames, wall),
-                         String(format: "display %.2f ms (%.1f fps; p50 %.1f, p95 %.1f, p99 %.1f, max %.1f ms)",
-                                wall * 1000 / Double(frames), Double(frames) / wall, percentile(0.5) * 1000,
-                                percentile(0.95) * 1000, percentile(0.99) * 1000, (intervals.max() ?? 0) * 1000),
-                         String(format: "real-time factor %.3f", simulated / wall)]
+            var parts = [
+                String(format: "frames %d in %.2f s", frames, wall),
+                String(
+                    format: "display %.2f ms (%.1f fps; p50 %.1f, p95 %.1f, p99 %.1f, max %.1f ms)",
+                    wall * 1000 / Double(frames), Double(frames) / wall, percentile(0.5) * 1000,
+                    percentile(0.95) * 1000, percentile(0.99) * 1000, (intervals.max() ?? 0) * 1000),
+                String(format: "real-time factor %.3f", simulated / wall),
+            ]
             for phase in Phase.allCases {
                 guard let total = totals[phase] else { continue }
                 parts.append(String(format: "%@ %.2f ms", phase.rawValue, total * 1000 / Double(frames)))

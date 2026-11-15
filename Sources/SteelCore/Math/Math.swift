@@ -8,11 +8,12 @@ public typealias Quat = simd_quatf
 
 @inlinable public func skew(_ r: F3) -> simd_float3x3 {
     // Row-major semantic: result * v == cross(r, v)
-    simd_float3x3(columns: (
-        F3(0, r.z, -r.y),
-        F3(-r.z, 0, r.x),
-        F3(r.y, -r.x, 0)
-    ))
+    simd_float3x3(
+        columns: (
+            F3(0, r.z, -r.y),
+            F3(-r.z, 0, r.x),
+            F3(r.y, -r.x, 0)
+        ))
 }
 
 @inlinable public func outer(_ a: F3, _ b: F3) -> simd_float3x3 {
@@ -67,7 +68,8 @@ public typealias Quat = simd_quatf
     let c0 = q.act(F3(1, 0, 0))
     let c1 = q.act(F3(0, 1, 0))
     let c2 = q.act(F3(0, 0, 1))
-    let matrix = outer(c0, c0) * principal.x
+    let matrix =
+        outer(c0, c0) * principal.x
         + outer(c1, c1) * principal.y
         + outer(c2, c2) * principal.z
     return Mat3Rows(rowMajor: matrix)
@@ -84,14 +86,24 @@ public typealias Quat = simd_quatf
 /// We pass them as tuples of rows to keep this exact.
 public struct Mat3Rows {
     public var r0: F3, r1: F3, r2: F3
-    @inlinable public init() { r0 = .zero; r1 = .zero; r2 = .zero }
-    @inlinable public init(_ r0: F3, _ r1: F3, _ r2: F3) { self.r0 = r0; self.r1 = r1; self.r2 = r2 }
+    @inlinable public init() {
+        r0 = .zero
+        r1 = .zero
+        r2 = .zero
+    }
+    @inlinable public init(_ r0: F3, _ r1: F3, _ r2: F3) {
+        self.r0 = r0
+        self.r1 = r1
+        self.r2 = r2
+    }
     @inlinable public subscript(i: Int) -> F3 {
         get { i == 0 ? r0 : (i == 1 ? r1 : r2) }
         set { if i == 0 { r0 = newValue } else if i == 1 { r1 = newValue } else { r2 = newValue } }
     }
     @inlinable public static func += (a: inout Mat3Rows, b: Mat3Rows) {
-        a.r0 += b.r0; a.r1 += b.r1; a.r2 += b.r2
+        a.r0 += b.r0
+        a.r1 += b.r1
+        a.r2 += b.r2
     }
     @inlinable public static func diagonal(_ v: F3) -> Mat3Rows {
         Mat3Rows(F3(v.x, 0, 0), F3(0, v.y, 0), F3(0, 0, v.z))
@@ -205,15 +217,15 @@ public func solve6x6(
     xLin[0] = z1 - L21 * xLin[1] - L31 * xLin[2] - L41 * xAng[0] - L51 * xAng[1] - L61 * xAng[2]
 }
 
-
 /// World-aligned rigid transform (position + quaternion) shared by every
 /// rigid-body backend and the scene layer.
 public struct Transform: Sendable, Equatable {
     public var position: F3
     public var rotation: Quat
 
-    public static let identity = Transform(position: .zero,
-                                           rotation: Quat(real: 1, imag: .zero))
+    public static let identity = Transform(
+        position: .zero,
+        rotation: Quat(real: 1, imag: .zero))
 
     public init(position: F3, rotation: Quat) {
         self.position = position
@@ -227,7 +239,8 @@ public struct Transform: Sendable, Equatable {
         return Transform(position: ri.act(-position), rotation: ri)
     }
     @inlinable public static func * (a: Transform, b: Transform) -> Transform {
-        Transform(position: a.rotation.act(b.position) + a.position,
-                  rotation: (a.rotation * b.rotation).normalized)
+        Transform(
+            position: a.rotation.act(b.position) + a.position,
+            rotation: (a.rotation * b.rotation).normalized)
     }
 }

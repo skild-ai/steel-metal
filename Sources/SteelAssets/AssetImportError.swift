@@ -25,7 +25,8 @@ public enum AssetImportError: Error, Equatable, Sendable, CustomStringConvertibl
         switch self {
         case let .unreadableFile(path, reason): return "\(path): cannot read (\(reason))"
         case let .malformed(file, line, column, reason): return "\(file):\(line):\(column): malformed: \(reason)"
-        case let .missingAttribute(file, element, attribute): return "\(file): \(element): missing attribute \"\(attribute)\""
+        case let .missingAttribute(file, element, attribute):
+            return "\(file): \(element): missing attribute \"\(attribute)\""
         case let .invalidValue(file, element, attribute, value, reason):
             return "\(file): \(element): attribute \"\(attribute)\" = \"\(value)\": \(reason)"
         case let .unknownJointType(file, element, type): return "\(file): \(element): unknown joint type \"\(type)\""

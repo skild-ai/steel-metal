@@ -23,7 +23,10 @@ final class CapturedNarrowPhaseTests: XCTestCase {
 
     // MARK: - Fail-closed hull pairs (narrowphase-regression-pairs.json)
 
-    private struct Outcome { var failure: Error?; var contacts: Int }
+    private struct Outcome {
+        var failure: Error?
+        var contacts: Int
+    }
 
     /// `approach` gives shape B a velocity towards shape A, opening the
     /// detection band from the bare 4 mm margin towards margin + cap.
@@ -38,10 +41,11 @@ final class CapturedNarrowPhaseTests: XCTestCase {
             let lo = vertices.reduce(F3(repeating: .greatestFiniteMagnitude), simd.min)
             let hi = vertices.reduce(F3(repeating: -.greatestFiniteMagnitude), simd.max)
             let velocity = index == 1 && approach > 0 ? -simd_normalize(axis) * approach : F3.zero
-            let body = scene.addBody(size: simd.max(hi - lo, F3(repeating: 1e-3)), density: 1, friction: 0.5,
-                                     position: xyz(floats(shape, "center")) + (index == 1 ? translateB : .zero),
-                                     rotation: Quat(vector: SIMD4(q[0], q[1], q[2], q[3])),
-                                     velocity: velocity, collisionEnabled: false)
+            let body = scene.addBody(
+                size: simd.max(hi - lo, F3(repeating: 1e-3)), density: 1, friction: 0.5,
+                position: xyz(floats(shape, "center")) + (index == 1 ? translateB : .zero),
+                rotation: Quat(vector: SIMD4(q[0], q[1], q[2], q[3])),
+                velocity: velocity, collisionEnabled: false)
             _ = scene.addConvexCollider(body: body, vertices: vertices)
         }
         let producer = try RigidContactGPUProducer(scene: scene)
@@ -71,7 +75,8 @@ final class CapturedNarrowPhaseTests: XCTestCase {
 
     func testCertifiedSeparationBeyondBandIsAnAnswerAndBandEdgeIsSharp() throws {
         try CollisionTestSupport.requireMetal()
-        for pair in try regressionPairs() where (pair["name"] as! String).hasPrefix("certified_separation_beyond_band") {
+        for pair in try regressionPairs() where (pair["name"] as! String).hasPrefix("certified_separation_beyond_band")
+        {
             let outcome = try run(pair)
             XCTAssertNil(outcome.failure, "\(pair["name"]!): \(String(describing: outcome.failure))")
             XCTAssertEqual(outcome.contacts, 0, "\(pair["name"]!) is separated beyond the band")
@@ -106,17 +111,19 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         func addFloor() {
             let qb = floats(b, "rotation")
             let isHull = floats(b, "center_kind")[3] == 4
-            let body = scene.addBody(size: xyz(floats(b, "dimensions")), density: 0, friction: 0.5,
-                                     position: xyz(floats(b, "center_kind")) + offset,
-                                     rotation: Quat(vector: SIMD4(qb[0], qb[1], qb[2], qb[3])),
-                                     collisionEnabled: !isHull)
+            let body = scene.addBody(
+                size: xyz(floats(b, "dimensions")), density: 0, friction: 0.5,
+                position: xyz(floats(b, "center_kind")) + offset,
+                rotation: Quat(vector: SIMD4(qb[0], qb[1], qb[2], qb[3])),
+                collisionEnabled: !isHull)
             if isHull { _ = scene.addConvexCollider(body: body, vertices: points(b)) }
         }
         if reversed { addFloor() }
         let q = floats(a, "rotation")
-        let owner = scene.addBody(size: F3(repeating: 1), density: 1, friction: 0.5,
-                                  position: xyz(floats(a, "center_kind")) + offset,
-                                  rotation: Quat(vector: SIMD4(q[0], q[1], q[2], q[3])), collisionEnabled: false)
+        let owner = scene.addBody(
+            size: F3(repeating: 1), density: 1, friction: 0.5,
+            position: xyz(floats(a, "center_kind")) + offset,
+            rotation: Quat(vector: SIMD4(q[0], q[1], q[2], q[3])), collisionEnabled: false)
         _ = scene.addConvexCollider(body: owner, vertices: points(a))
         if !reversed { addFloor() }
         return scene
@@ -131,31 +138,34 @@ final class CapturedNarrowPhaseTests: XCTestCase {
             let vertexCounts = pair.map { ($0["vertices"] as! [[NSNumber]]).count }
             // Like avbd-metal, pairs above the runtime hull limit are skipped.
             if vertexCounts.contains(where: { $0 > ConvexAssetLimits.maximumVerticesPerHull }) { continue }
-            for shifted in [false, true] { for reversed in [false, true] {
-                let scene = floorScene(pair, shifted: shifted, reversed: reversed)
-                let producer = try RigidContactGPUProducer(scene: scene)
-                let contacts: RigidContactStream
-                do { contacts = try producer.detectRigidContacts(capacity: 64) } catch {
-                    XCTFail("captured pair \(index), shifted \(shifted), reversed \(reversed): \(error)")
-                    continue
+            for shifted in [false, true] {
+                for reversed in [false, true] {
+                    let scene = floorScene(pair, shifted: shifted, reversed: reversed)
+                    let producer = try RigidContactGPUProducer(scene: scene)
+                    let contacts: RigidContactStream
+                    do { contacts = try producer.detectRigidContacts(capacity: 64) } catch {
+                        XCTFail("captured pair \(index), shifted \(shifted), reversed \(reversed): \(error)")
+                        continue
+                    }
+                    XCTAssertGreaterThan(contacts.count, 0, "captured pair \(index) lost its contact")
+                    guard contacts.count > 0 else { continue }
+                    // Normal from the floor to the hull (floor is shape A when reversed).
+                    let n = contacts.records[0].normal * (reversed ? 1 : -1)
+                    if index < 3 { XCTAssertGreaterThan(n.z, 0.6, "the floor pushes the hull upward") }
+                    XCTAssertEqual(length(n), 1, accuracy: 1e-4)
+                    let stats = producer.lastConvexQueryStatistics
+                    XCTAssertEqual(stats.failures, 0, "captured pair \(index)")
+                    XCTAssertEqual(
+                        stats.mprAccepted + stats.gjkSeparated + stats.boundsSeparated + stats.recovered,
+                        1, "the single hull pair resolves at exactly one stage: \(stats)")
+                    if !shifted && !reversed {
+                        searched += stats.satQueries
+                        pruned += stats.satEdgePairsPruned
+                        tested += stats.satEdgeAxesTested
+                    }
+                    checked += 1
                 }
-                XCTAssertGreaterThan(contacts.count, 0, "captured pair \(index) lost its contact")
-                guard contacts.count > 0 else { continue }
-                // Normal from the floor to the hull (floor is shape A when reversed).
-                let n = contacts.records[0].normal * (reversed ? 1 : -1)
-                if index < 3 { XCTAssertGreaterThan(n.z, 0.6, "the floor pushes the hull upward") }
-                XCTAssertEqual(length(n), 1, accuracy: 1e-4)
-                let stats = producer.lastConvexQueryStatistics
-                XCTAssertEqual(stats.failures, 0, "captured pair \(index)")
-                XCTAssertEqual(stats.mprAccepted + stats.gjkSeparated + stats.boundsSeparated + stats.recovered,
-                               1, "the single hull pair resolves at exactly one stage: \(stats)")
-                if !shifted && !reversed {
-                    searched += stats.satQueries
-                    pruned += stats.satEdgePairsPruned
-                    tested += stats.satEdgeAxesTested
-                }
-                checked += 1
-            }}
+            }
         }
         XCTAssertGreaterThan(checked, 0)
         // Gauss-map pruning removes most edge pairs of the complete search.
@@ -170,13 +180,18 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         try CollisionTestSupport.requireMetal()
         var scene = PhysicsScene(name: "parallel separated thin hulls")
         var vertices: [F3] = []
-        for x: Float in [-0.5, 0.5] { for y: Float in [-0.005, 0.005] { for z: Float in [-0.005, 0.005] {
-            vertices.append(F3(x, y, z))
-        }}}
+        for x: Float in [-0.5, 0.5] {
+            for y: Float in [-0.005, 0.005] {
+                for z: Float in [-0.005, 0.005] {
+                    vertices.append(F3(x, y, z))
+                }
+            }
+        }
         for i in 0..<2 {
-            let body = scene.addBody(size: F3(1, 0.01, 0.01), density: i == 0 ? 1 : 0, friction: 0,
-                                     position: F3(-0.05, 0.05, 0) * Float(i),
-                                     rotation: Quat(angle: .pi / 4, axis: F3(0, 0, 1)), collisionEnabled: false)
+            let body = scene.addBody(
+                size: F3(1, 0.01, 0.01), density: i == 0 ? 1 : 0, friction: 0,
+                position: F3(-0.05, 0.05, 0) * Float(i),
+                rotation: Quat(angle: .pi / 4, axis: F3(0, 0, 1)), collisionEnabled: false)
             scene.addConvexCollider(body: body, vertices: vertices)
         }
         let producer = try RigidContactGPUProducer(scene: scene)
@@ -199,24 +214,32 @@ final class CapturedNarrowPhaseTests: XCTestCase {
     /// Cells whose only defect was the coplanar-face seeding order must
     /// upload; the three with a sub-Float32 step stay refused as degenerate.
     func testCapturedCellsUploadUnlessDegenerate() throws {
-        let cells = try JSONDecoder().decode([Cell].self, from: try CollisionTestSupport.fixture("convex-seed-order-cells"))
+        let cells = try JSONDecoder().decode(
+            [Cell].self, from: try CollisionTestSupport.fixture("convex-seed-order-cells"))
         XCTAssertEqual(cells.count, 408, "keep every captured cell")
         var uploaded = 0, refusedDegenerate = 0
         var wrong: [String] = []
         for (index, cell) in cells.enumerated() {
             var scene = PhysicsScene(name: "seed-order-\(index)")
-            let body = scene.addBody(size: F3(repeating: 1), density: 1, friction: 0.5,
-                                     position: .zero, collisionEnabled: false)
+            let body = scene.addBody(
+                size: F3(repeating: 1), density: 1, friction: 0.5,
+                position: .zero, collisionEnabled: false)
             _ = scene.addConvexCollider(body: body, vertices: cell.points.map { F3($0[0], $0[1], $0[2]) })
             let expectsDegenerate = cell.error.contains("degenerate")
             do {
                 _ = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
-                if expectsDegenerate { wrong.append("\(index) \(cell.owner): degenerate cell was accepted") }
-                else { uploaded += 1 }
+                if expectsDegenerate {
+                    wrong.append("\(index) \(cell.owner): degenerate cell was accepted")
+                } else {
+                    uploaded += 1
+                }
             } catch {
                 let text = String(describing: error)
-                if expectsDegenerate, text.contains("degenerate") { refusedDegenerate += 1 }
-                else { wrong.append("\(index) \(cell.owner): \(text.prefix(90))") }
+                if expectsDegenerate, text.contains("degenerate") {
+                    refusedDegenerate += 1
+                } else {
+                    wrong.append("\(index) \(cell.owner): \(text.prefix(90))")
+                }
             }
         }
         XCTAssertEqual(uploaded, 405, "cells rescued by largest-first seeding")
@@ -229,10 +252,13 @@ final class CapturedNarrowPhaseTests: XCTestCase {
     func testMergedFaceLimitIsEvaluatedOnMergedFaces() throws {
         for (sides, shouldUpload) in [(60, true), (64, true), (65, false), (70, false)] {
             var scene = PhysicsScene(name: "prism-\(sides)")
-            let body = scene.addBody(size: F3(repeating: 1), density: 1, friction: 0.5,
-                                     position: .zero, collisionEnabled: false)
-            _ = scene.addConvexCollider(body: body, vertices: CollisionTestSupport.prismHull(
-                sides: sides, radius: 1, halfHeight: 0.1))
+            let body = scene.addBody(
+                size: F3(repeating: 1), density: 1, friction: 0.5,
+                position: .zero, collisionEnabled: false)
+            _ = scene.addConvexCollider(
+                body: body,
+                vertices: CollisionTestSupport.prismHull(
+                    sides: sides, radius: 1, halfHeight: 0.1))
             let uploaded = (try? ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)) != nil
             XCTAssertEqual(uploaded, shouldUpload, "\(sides)-gon prism")
         }

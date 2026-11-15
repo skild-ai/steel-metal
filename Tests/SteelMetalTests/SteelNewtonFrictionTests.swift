@@ -42,14 +42,19 @@ final class SteelNewtonFrictionTests: XCTestCase {
     enum Backend: CaseIterable { case cpu, immediate, propagation }
 
     /// Steps every world for `steps` steps and returns each step's state.
-    static func run(_ model: SteelModel, _ initial: SteelState, _ options: SteelOptions, _ backend: Backend,
-                    steps: Int) throws -> [SteelState] {
+    static func run(
+        _ model: SteelModel, _ initial: SteelState, _ options: SteelOptions, _ backend: Backend,
+        steps: Int
+    ) throws -> [SteelState] {
         var state = initial
         var out: [SteelState] = []
         switch backend {
         case .cpu:
             let solver = SteelCPUSolver(model: model, options: options)
-            for _ in 0..<steps { try solver.stepChecked(&state, dt: dt); out.append(state) }
+            for _ in 0..<steps {
+                try solver.stepChecked(&state, dt: dt)
+                out.append(state)
+            }
         case .immediate, .propagation:
             let configuration: SteelSolverConfiguration = backend == .immediate ? .immediate : .propagation
             let solver = try SteelMetalSolver(model: model, options: options, configuration: configuration)
@@ -67,8 +72,9 @@ final class SteelNewtonFrictionTests: XCTestCase {
 
     func testSquareFootprintKeepsItsCanonicalDiagonal() {
         let corners = [F3(-0.1, -0.1, 0), F3(0.1, -0.1, 0), F3(-0.1, 0.1, 0), F3(0.1, 0.1, 0)]
-        let regions = steelFrictionRegions(centers: corners, normals: Array(repeating: F3(0, 0, 1), count: 4),
-                                          mu: Array(repeating: 0.5, count: 4), radius: 0.17)
+        let regions = steelFrictionRegions(
+            centers: corners, normals: Array(repeating: F3(0, 0, 1), count: 4),
+            mu: Array(repeating: 0.5, count: 4), radius: 0.17)
         XCTAssertEqual(regions.count, 1)
         XCTAssertEqual(regions[0].members, [0, 1, 2, 3])
         // Isotropic: the lexicographically first corner and the corner farthest from it.
@@ -80,8 +86,9 @@ final class SteelNewtonFrictionTests: XCTestCase {
     func testRectangularFootprintAnchorsAtItsShortEdges() {
         // A 0.4 x 0.1 footprint: the anchors sit at the centers of the two short edges.
         let corners = [F3(-0.2, -0.05, 0), F3(0.2, -0.05, 0), F3(-0.2, 0.05, 0), F3(0.2, 0.05, 0)]
-        let regions = steelFrictionRegions(centers: corners, normals: Array(repeating: F3(0, 0, 1), count: 4),
-                                          mu: Array(repeating: 0.5, count: 4), radius: 0.3)
+        let regions = steelFrictionRegions(
+            centers: corners, normals: Array(repeating: F3(0, 0, 1), count: 4),
+            mu: Array(repeating: 0.5, count: 4), radius: 0.3)
         XCTAssertEqual(regions.count, 1)
         let locations = regions[0].anchors.map(\.location).sorted { $0.x < $1.x }
         XCTAssertEqual(locations.count, 2)
@@ -120,8 +127,9 @@ final class SteelNewtonFrictionTests: XCTestCase {
                 XCTAssertLessThan(abs(end.q[0]), hold, "beta \(beta) \(backend): held box moved \(end.q[0]) m")
                 let a = (forces[1] - limit) / Self.mass
                 XCTAssertEqual(end.qd[6], a * t, accuracy: 0.01 * a * t, "beta \(beta) \(backend): sliding speed")
-                XCTAssertEqual(end.q[7], 0.5 * a * t * t, accuracy: 0.02 * 0.5 * a * t * t,
-                               "beta \(beta) \(backend): sliding distance")
+                XCTAssertEqual(
+                    end.q[7], 0.5 * a * t * t, accuracy: 0.02 * 0.5 * a * t * t,
+                    "beta \(beta) \(backend): sliding distance")
                 // The box stays on the ground and upright.
                 for w in 0..<2 { XCTAssertEqual(end.q[w * 7 + 2], Self.half, accuracy: 1e-3) }
             }

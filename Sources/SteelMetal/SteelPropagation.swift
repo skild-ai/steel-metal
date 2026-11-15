@@ -72,7 +72,10 @@ extension SteelCPUSolver {
                     var shared = false
                     var joint = jointOfBody(body)
                     while joint >= 0 {
-                        if sharing[joint] > 1 { shared = true; break }
+                        if sharing[joint] > 1 {
+                            shared = true
+                            break
+                        }
                         joint = Int(model.jointAncestor[joint])
                     }
                     guard shared else { continue }

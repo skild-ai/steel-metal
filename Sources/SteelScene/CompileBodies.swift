@@ -6,7 +6,9 @@ extension CompileBuilder {
     mutating func checkBodies(_ options: inout SteelOptions) throws {
         for (b, body) in d.bodies.enumerated() {
             let loc = "bodies[\(b)] (\(body.name))"
-            if body.kinematic { try report(.kinematicBody, "\(loc).kinematic", "the solver has no prescribed-motion bodies") }
+            if body.kinematic {
+                try report(.kinematicBody, "\(loc).kinematic", "the solver has no prescribed-motion bodies")
+            }
             if let v = body.maxLinearSpeed, v.isFinite {
                 try report(.speedCap, "\(loc).maxLinearSpeed", "the solver has no per-body speed caps")
             }
@@ -14,7 +16,9 @@ extension CompileBuilder {
                 try report(.speedCap, "\(loc).maxAngularSpeed", "the solver has no per-body speed caps")
             }
             if body.linearDamping != 0 {
-                try report(.linearDamping, "\(loc).linearDamping", "the solver applies its linear drag to every body of an articulation, not to free bodies alone")
+                try report(
+                    .linearDamping, "\(loc).linearDamping",
+                    "the solver applies its linear drag to every body of an articulation, not to free bodies alone")
             }
         }
         let caps = d.bodies.map(\.maxDepenetrationSpeed)
@@ -22,7 +26,9 @@ extension CompileBuilder {
         if finiteCaps.count == 1, caps.allSatisfy({ $0 != nil }), let cap = finiteCaps.first {
             options.maxDepenetrationVelocity = Float(cap)
         } else if !finiteCaps.isEmpty {
-            try report(.depenetrationCap, "bodies[].maxDepenetrationSpeed", "per-body caps differ; the solver has one global cap")
+            try report(
+                .depenetrationCap, "bodies[].maxDepenetrationSpeed",
+                "per-body caps differ; the solver has one global cap")
         }
         for (j, joint) in d.joints.enumerated() {
             if joint.mimic != nil {
@@ -35,7 +41,10 @@ extension CompileBuilder {
             if let damping = d.bodies[joint.child].angularDamping { angular.insert(damping) }
         }
         if angular.count > 1 {
-            try report(.angularDamping, "bodies[].angularDamping", "free bodies have different angular damping \(angular.sorted()); the solver has one value (lenient: the largest)")
+            try report(
+                .angularDamping, "bodies[].angularDamping",
+                "free bodies have different angular damping \(angular.sorted()); the solver has one value (lenient: the largest)"
+            )
         }
         if let damping = angular.max() { options.angularDamping = Float(damping) }
     }

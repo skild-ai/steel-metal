@@ -23,18 +23,20 @@ final class SteelUnequalGapPatchTests: XCTestCase {
             let rotation = Quat(angle: tilt, axis: F3(0, 1, 0))
             var contacts = RigidContactStream(capacity: 12)
             for world in 0..<3 {
-                let base = world*14
-                initial.q[base+3] = rotation.imag.x
-                initial.q[base+4] = rotation.imag.y
-                initial.q[base+5] = rotation.imag.z
-                initial.q[base+6] = rotation.real
-                initial.qd[world*12+2] = -0.1
+                let base = world * 14
+                initial.q[base + 3] = rotation.imag.x
+                initial.q[base + 4] = rotation.imag.y
+                initial.q[base + 5] = rotation.imag.z
+                initial.q[base + 6] = rotation.real
+                initial.qd[world * 12 + 2] = -0.1
                 for k in 0..<4 {
-                    let local = F3(k&1 == 0 ? -0.1 : 0.1, k&2 == 0 ? -0.1 : 0.1, -0.2)
+                    let local = F3(k & 1 == 0 ? -0.1 : 0.1, k & 2 == 0 ? -0.1 : 0.1, -0.2)
                     let p = F3(0, 0, 0.2) + rotation.act(local)
-                    contacts.append(RigidContactRecord(shapeA: 0, shapeB: 1,
-                        worldIndex: Int32(world), feature: Int32(k), pointA: local, thicknessA: 0,
-                        pointB: F3(p.x, p.y, 0), thicknessB: 0, normal: F3(0, 0, -1), friction: 0.5),
+                    contacts.append(
+                        RigidContactRecord(
+                            shapeA: 0, shapeB: 1,
+                            worldIndex: Int32(world), feature: Int32(k), pointA: local, thicknessA: 0,
+                            pointB: F3(p.x, p.y, 0), thicknessB: 0, normal: F3(0, 0, -1), friction: 0.5),
                         material: RigidContactMaterial(restitution: 0, staticFriction: 0.5))
                 }
             }

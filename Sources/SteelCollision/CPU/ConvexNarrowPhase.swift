@@ -92,8 +92,10 @@ public enum ConvexNarrowPhase {
         public var position: F3
         public var orientation: Quat
 
-        public init(position: F3 = .zero,
-                    orientation: Quat = Quat(real: 1, imag: .zero)) {
+        public init(
+            position: F3 = .zero,
+            orientation: Quat = Quat(real: 1, imag: .zero)
+        ) {
             self.position = position
             self.orientation = orientation
         }
@@ -135,10 +137,12 @@ public enum ConvexNarrowPhase {
         public var contactThreshold: Float
         public var maximumIterations: Int
 
-        public init(marginA: Float = 0,
-                    marginB: Float = 0,
-                    contactThreshold: Float = 0.02,
-                    maximumIterations: Int = 30) {
+        public init(
+            marginA: Float = 0,
+            marginB: Float = 0,
+            contactThreshold: Float = 0.02,
+            maximumIterations: Int = 30
+        ) {
             self.marginA = marginA
             self.marginB = marginB
             self.contactThreshold = contactThreshold
@@ -183,9 +187,10 @@ public enum ConvexNarrowPhase {
                 poseB: poseB, sourceCenterB: b.sourceCenter)
             try validate(options)
 
-            let context = SupportContext(a: a, b: b,
-                                         orientationB: transforms.relativeOrientationB,
-                                         positionB: transforms.relativePositionB)
+            let context = SupportContext(
+                a: a, b: b,
+                orientationB: transforms.relativeOrientationB,
+                positionB: transforms.relativePositionB)
             let marginSum = options.marginA + options.marginB
             let enlarge: Float
             if marginSum <= 0 {
@@ -205,7 +210,8 @@ public enum ConvexNarrowPhase {
                 maximumIterations: options.maximumIterations
             ) {
                 let corrected = correctedMPRQuery(overlap, enlarge: enlarge)
-                standardMPRQuery = isConsistentCorrectedMPR(corrected)
+                standardMPRQuery =
+                    isConsistentCorrectedMPR(corrected)
                     ? corrected : nil
             } else {
                 standardMPRQuery = nil
@@ -215,8 +221,10 @@ public enum ConvexNarrowPhase {
             if let standardMPRQuery {
                 localQuery = standardMPRQuery
             } else {
-                switch solveGJK(context: context,
-                                maximumIterations: options.maximumIterations) {
+                switch solveGJK(
+                    context: context,
+                    maximumIterations: options.maximumIterations)
+                {
                 case .separated(let separated):
                     localQuery = LocalQuery(
                         algorithm: .gjk,
@@ -236,7 +244,8 @@ public enum ConvexNarrowPhase {
                         context: context,
                         maximumIterations: options.maximumIterations,
                         failedGJKUpperBound: 0,
-                        maximumDilation: adaptiveDilationCap) {
+                        maximumDilation: adaptiveDilationCap)
+                    {
                         localQuery = retry
                     } else {
                         throw Failure.didNotConverge(stage: .mpr)
@@ -246,7 +255,8 @@ public enum ConvexNarrowPhase {
                         context: context,
                         maximumIterations: options.maximumIterations,
                         failedGJKUpperBound: upperBound,
-                        maximumDilation: adaptiveDilationCap) {
+                        maximumDilation: adaptiveDilationCap)
+                    {
                         localQuery = retry
                     } else {
                         throw Failure.didNotConverge(stage: .gjk)
@@ -268,8 +278,9 @@ public enum ConvexNarrowPhase {
                 query: normalizedQuery,
                 threshold: options.contactThreshold)
             guard !localContacts.isEmpty,
-                  localContacts.count <= maximumContacts,
-                  localContacts.allSatisfy(\.isFinite) else {
+                localContacts.count <= maximumContacts,
+                localContacts.allSatisfy(\.isFinite)
+            else {
                 throw Failure.nonFiniteComputation(stage: .manifold)
             }
 
@@ -287,18 +298,21 @@ public enum ConvexNarrowPhase {
                 contacts[index].sortKey = UInt8(index)
             }
 
-            guard isFinite(worldNormal), contacts.allSatisfy({
-                isFinite($0.pointA) && isFinite($0.pointB)
-                    && isFinite($0.normalAtoB) && $0.signedDistance.isFinite
-            }) else {
+            guard isFinite(worldNormal),
+                contacts.allSatisfy({
+                    isFinite($0.pointA) && isFinite($0.pointB)
+                        && isFinite($0.normalAtoB) && $0.signedDistance.isFinite
+                })
+            else {
                 throw Failure.nonFiniteComputation(stage: .manifold)
             }
 
-            return .success(Manifold(
-                algorithm: normalizedQuery.algorithm,
-                signedDistance: normalizedQuery.signedDistance,
-                normalAtoB: worldNormal,
-                contacts: contacts))
+            return .success(
+                Manifold(
+                    algorithm: normalizedQuery.algorithm,
+                    signedDistance: normalizedQuery.signedDistance,
+                    normalAtoB: worldNormal,
+                    contacts: contacts))
         } catch let failure as Failure {
             return .failure(failure)
         } catch {
@@ -365,7 +379,8 @@ private extension ConvexNarrowPhase {
                     direction.z >= -threshold ? half.z : -half.z)
                 if centeredBoxTies {
                     let contribution = abs(direction) * half
-                    let tie = ConvexNarrowPhase.centeredBoxTieEpsilon
+                    let tie =
+                        ConvexNarrowPhase.centeredBoxTieEpsilon
                         * (contribution.x + contribution.y + contribution.z)
                     if contribution.x <= tie { result.x = 0 }
                     if contribution.y <= tie { result.y = 0 }
@@ -478,8 +493,9 @@ private extension ConvexNarrowPhase {
             throw Failure.nonFiniteParameter(operand: nil, parameter: .margin)
         }
         guard options.marginA >= 0, options.marginB >= 0 else {
-            throw Failure.negativeParameter(operand: options.marginA < 0 ? .a : .b,
-                                            parameter: .margin)
+            throw Failure.negativeParameter(
+                operand: options.marginA < 0 ? .a : .b,
+                parameter: .margin)
         }
         guard options.contactThreshold.isFinite else {
             throw Failure.nonFiniteParameter(operand: nil, parameter: .contactThreshold)
@@ -504,9 +520,11 @@ private extension ConvexNarrowPhase {
         }
         let orientationA = try normalized(poseA.orientation, operand: .a)
         let orientationB = try normalized(poseB.orientation, operand: .b)
-        let centeredPositionA = poseA.position
+        let centeredPositionA =
+            poseA.position
             + orientationA.act(sourceCenterA)
-        let centeredPositionB = poseB.position
+        let centeredPositionB =
+            poseB.position
             + orientationB.act(sourceCenterB)
         guard isFinite(centeredPositionA), isFinite(centeredPositionB) else {
             throw Failure.nonFiniteComputation(stage: .validation)
@@ -536,15 +554,19 @@ private extension ConvexNarrowPhase {
         let toleranceSquared = tolerance * tolerance
         let p0 = vertices[0]
 
-        guard let p1 = vertices.max(by: {
-            length_squared($0 - p0) < length_squared($1 - p0)
-        }), length_squared(p1 - p0) > toleranceSquared else { return false }
+        guard
+            let p1 = vertices.max(by: {
+                length_squared($0 - p0) < length_squared($1 - p0)
+            }), length_squared(p1 - p0) > toleranceSquared
+        else { return false }
 
         let line = p1 - p0
         let lineSquared = length_squared(line)
-        guard let p2 = vertices.max(by: {
-            length_squared(cross(line, $0 - p0)) < length_squared(cross(line, $1 - p0))
-        }), length_squared(cross(line, p2 - p0)) > toleranceSquared * lineSquared else {
+        guard
+            let p2 = vertices.max(by: {
+                length_squared(cross(line, $0 - p0)) < length_squared(cross(line, $1 - p0))
+            }), length_squared(cross(line, p2 - p0)) > toleranceSquared * lineSquared
+        else {
             return false
         }
 
@@ -573,7 +595,7 @@ private extension ConvexNarrowPhase {
 private extension ConvexNarrowPhase {
     struct SupportVertex {
         var pointB: F3
-        var delta: F3 // pointA - pointB in A-local space
+        var delta: F3  // pointA - pointB in A-local space
 
         var pointA: F3 { pointB + delta }
         static var zero: SupportVertex { SupportVertex(pointB: .zero, delta: .zero) }
@@ -592,13 +614,17 @@ private extension ConvexNarrowPhase {
 
         func supportB(_ directionInA: F3, centeredBoxTies: Bool = false) -> F3 {
             let directionInB = orientationB.inverse.act(directionInA)
-            return orientationB.act(b.support(directionInB,
-                                                centeredBoxTies: centeredBoxTies)) + positionB
+            return orientationB.act(
+                b.support(
+                    directionInB,
+                    centeredBoxTies: centeredBoxTies)) + positionB
         }
 
-        func minkowskiSupport(_ direction: F3,
-                              extend: Float,
-                              centeredBoxTies: Bool) -> SupportVertex {
+        func minkowskiSupport(
+            _ direction: F3,
+            extend: Float,
+            centeredBoxTies: Bool
+        ) -> SupportVertex {
             var pointA = a.support(direction, centeredBoxTies: centeredBoxTies)
             var pointB = supportB(-direction, centeredBoxTies: centeredBoxTies)
             if extend != 0 {
@@ -624,9 +650,11 @@ private extension ConvexNarrowPhase {
         case inconclusive
     }
 
-    static func solveMPR(context: SupportContext,
-                         extend: Float,
-                         maximumIterations: Int) -> MPRResult {
+    static func solveMPR(
+        context: SupportContext,
+        extend: Float,
+        maximumIterations: Int
+    ) -> MPRResult {
         var v0 = context.centerVertex
         if length_squared(v0.delta) < mprNumericEpsilon {
             var bestDot = -Float.greatestFiniteMagnitude
@@ -653,9 +681,10 @@ private extension ConvexNarrowPhase {
             normal = safeNormalize(v1.delta - v0.delta, fallback: F3(1, 0, 0))
             let penetration = dot(v1.delta, normal)
             guard penetration.isFinite else { return .inconclusive }
-            return .overlap(MPROverlap(
-                pointA: v1.pointA, pointB: v1.pointB,
-                normal: normal, penetration: penetration))
+            return .overlap(
+                MPROverlap(
+                    pointA: v1.pointA, pointB: v1.pointB,
+                    normal: normal, penetration: penetration))
         }
 
         var v2 = context.minkowskiSupport(
@@ -715,7 +744,8 @@ private extension ConvexNarrowPhase {
             var penetration = dot(v4.delta, normal)
 
             if delta * delta <= mprEpsilon * mprEpsilon * normalSquared
-                || penetration <= 0 || phase > maximumIterations {
+                || penetration <= 0 || phase > maximumIterations
+            {
                 guard hit else { return .separated }
                 let inverseNormal = 1 / normalSquared.squareRoot()
                 penetration *= inverseNormal
@@ -731,9 +761,10 @@ private extension ConvexNarrowPhase {
                 guard isFinite(pointA), isFinite(pointB), isFinite(normal), penetration.isFinite else {
                     return .inconclusive
                 }
-                return .overlap(MPROverlap(
-                    pointA: pointA, pointB: pointB,
-                    normal: normal, penetration: penetration))
+                return .overlap(
+                    MPROverlap(
+                        pointA: pointA, pointB: pointB,
+                        normal: normal, penetration: penetration))
             }
 
             temp1 = cross(v4.delta, v0.delta)
@@ -773,10 +804,12 @@ private extension ConvexNarrowPhase {
         let tolerance: Float = 5 * mprEpsilon
         let normalSquared = length_squared(query.normal)
         guard normalSquared.isFinite,
-              abs(normalSquared - 1) <= tolerance else { return false }
+            abs(normalSquared - 1) <= tolerance
+        else { return false }
         let delta = query.pointB - query.pointA
-        let projectedResidual = abs(dot(delta, query.normal)
-                                    - query.signedDistance)
+        let projectedResidual = abs(
+            dot(delta, query.normal)
+                - query.signedDistance)
         let tangentResidual = delta - query.normal * query.signedDistance
         return projectedResidual.isFinite && isFinite(tangentResidual)
             && projectedResidual <= tolerance
@@ -816,7 +849,8 @@ private extension ConvexNarrowPhase {
 
         let upper = failedGJKUpperBound ?? 0
         guard upper.isFinite, upper >= 0, maximumDilation.isFinite,
-              maximumDilation > 0 else { return nil }
+            maximumDilation > 0
+        else { return nil }
         // Inflating by twice the failed simplex upper bound puts the origin
         // at least one upper-bound distance inside the dilated CSO, avoiding
         // another near-boundary portal walk. The public query threshold and
@@ -862,8 +896,10 @@ private extension ConvexNarrowPhase {
         case didNotConverge(upperBound: Float?)
     }
 
-    static func solveGJK(context: SupportContext,
-                         maximumIterations: Int) -> GJKResult {
+    static func solveGJK(
+        context: SupportContext,
+        maximumIterations: Int
+    ) -> GJKResult {
         var simplex = [SupportVertex](repeating: .zero, count: 4)
         var barycentric = [Float](repeating: 0, count: 4)
         var usageMask: UInt8 = 0
@@ -884,7 +920,8 @@ private extension ConvexNarrowPhase {
             let supportDelta = support.delta
             let dualityGap = dot(v, v - supportDelta)
             if dualityGap <= 0
-                || dualityGap * dualityGap < gjkEpsilon * gjkEpsilon * distanceSquared {
+                || dualityGap * dualityGap < gjkEpsilon * gjkEpsilon * distanceSquared
+            {
                 converged = true
                 break
             }
@@ -903,7 +940,8 @@ private extension ConvexNarrowPhase {
                 // threshold against which both witness and support-plane
                 // bounds can certify the result, so fail closed and let the
                 // query's bounded MPR retry produce a checked witness.
-                let upper = distanceSquared.isFinite && distanceSquared >= 0
+                let upper =
+                    distanceSquared.isFinite && distanceSquared >= 0
                     ? distanceSquared.squareRoot() : nil
                 return .didNotConverge(upperBound: upper)
             }
@@ -950,7 +988,8 @@ private extension ConvexNarrowPhase {
         }
 
         guard converged else {
-            let upper = distanceSquared.isFinite && distanceSquared >= 0
+            let upper =
+                distanceSquared.isFinite && distanceSquared >= 0
                 ? distanceSquared.squareRoot() : nil
             return .didNotConverge(upperBound: upper)
         }
@@ -971,14 +1010,16 @@ private extension ConvexNarrowPhase {
             }
         }
         guard isFinite(witnesses.pointA), isFinite(witnesses.pointB),
-              isFinite(normal), distance.isFinite else {
+            isFinite(normal), distance.isFinite
+        else {
             return .didNotConverge(upperBound: nil)
         }
-        return .separated(GJKSeparation(
-            pointA: witnesses.pointA,
-            pointB: witnesses.pointB,
-            normal: normal,
-            distance: distance))
+        return .separated(
+            GJKSeparation(
+                pointA: witnesses.pointA,
+                pointB: witnesses.pointB,
+                normal: normal,
+                distance: distance))
     }
 
     static func closestSegment(_ vertices: [SupportVertex], _ i0: Int, _ i1: Int) -> SimplexClosest {
@@ -1003,12 +1044,15 @@ private extension ConvexNarrowPhase {
         var bc = [Float](repeating: 0, count: 4)
         bc[i0] = lambda0
         bc[i1] = lambda1
-        return SimplexClosest(point: lambda0 * a + lambda1 * b,
-                              barycentric: bc, mask: mask)
+        return SimplexClosest(
+            point: lambda0 * a + lambda1 * b,
+            barycentric: bc, mask: mask)
     }
 
-    static func closestTriangle(_ vertices: [SupportVertex],
-                                _ i0: Int, _ i1: Int, _ i2: Int) -> SimplexClosest {
+    static func closestTriangle(
+        _ vertices: [SupportVertex],
+        _ i0: Int, _ i1: Int, _ i2: Int
+    ) -> SimplexClosest {
         let a = vertices[i0].delta
         let b = vertices[i1].delta
         let c = vertices[i2].delta
@@ -1073,8 +1117,10 @@ private extension ConvexNarrowPhase {
             mask: 0b1111)
     }
 
-    static func simplexWitnesses(_ vertices: [SupportVertex],
-                                 _ barycentric: [Float], _ mask: UInt8) -> (pointA: F3, pointB: F3) {
+    static func simplexWitnesses(
+        _ vertices: [SupportVertex],
+        _ barycentric: [Float], _ mask: UInt8
+    ) -> (pointA: F3, pointB: F3) {
         var pointA = F3.zero
         var pointB = F3.zero
         for index in 0..<4 where mask & (1 << UInt8(index)) != 0 {
@@ -1137,15 +1183,18 @@ private extension ConvexNarrowPhase {
         }
     }
 
-    static func buildManifold(context: SupportContext,
-                              query: LocalQuery,
-                              threshold: Float) -> [LocalContact] {
+    static func buildManifold(
+        context: SupportContext,
+        query: LocalQuery,
+        threshold: Float
+    ) -> [LocalContact] {
         let deepest = LocalContact(
             pointA: query.pointA,
             pointB: query.pointB,
             signedDistance: query.signedDistance)
         guard query.signedDistance <= threshold,
-              context.a.isPolytope, context.b.isPolytope else { return [deepest] }
+            context.a.isPolytope, context.b.isPolytope
+        else { return [deepest] }
 
         let basis = orthonormalBasis(query.normal)
         let tangent1 = basis.1
@@ -1174,7 +1223,8 @@ private extension ConvexNarrowPhase {
         let scale = max(context.a.characteristicScale, context.b.characteristicScale)
         let planeTolerance = max(5.0e-5, scale * 1.0e-4)
         guard offsetsA.allSatisfy({ abs($0 - planeA) <= planeTolerance }),
-              offsetsB.allSatisfy({ abs($0 - planeB) <= planeTolerance }) else {
+            offsetsB.allSatisfy({ abs($0 - planeB) <= planeTolerance })
+        else {
             return [deepest]
         }
 
@@ -1185,7 +1235,8 @@ private extension ConvexNarrowPhase {
             polygonA, polygonB, epsilon: planeTolerance)
         intersection = deduplicated(intersection, epsilon: planeTolerance)
         guard intersection.count >= 3,
-              abs(polygonArea(intersection)) > planeTolerance * planeTolerance else {
+            abs(polygonArea(intersection)) > planeTolerance * planeTolerance
+        else {
             return [deepest]
         }
 
@@ -1202,7 +1253,8 @@ private extension ConvexNarrowPhase {
 
         let mergeDistanceSquared = max(1.0e-10, scale * scale * 1.0e-10)
         if contacts.count < maximumContacts,
-           !contacts.contains(where: { length_squared($0.center - deepest.center) <= mergeDistanceSquared }) {
+            !contacts.contains(where: { length_squared($0.center - deepest.center) <= mergeDistanceSquared })
+        {
             contacts.append(deepest)
         }
         return contacts.isEmpty ? [deepest] : contacts
@@ -1214,8 +1266,10 @@ private extension ConvexNarrowPhase {
         var lower: [Point2] = []
         for point in sorted {
             while lower.count >= 2,
-                  cross2(lower[lower.count - 1] - lower[lower.count - 2],
-                         point - lower[lower.count - 1]) <= epsilon {
+                cross2(
+                    lower[lower.count - 1] - lower[lower.count - 2],
+                    point - lower[lower.count - 1]) <= epsilon
+            {
                 lower.removeLast()
             }
             lower.append(point)
@@ -1223,8 +1277,10 @@ private extension ConvexNarrowPhase {
         var upper: [Point2] = []
         for point in sorted.reversed() {
             while upper.count >= 2,
-                  cross2(upper[upper.count - 1] - upper[upper.count - 2],
-                         point - upper[upper.count - 1]) <= epsilon {
+                cross2(
+                    upper[upper.count - 1] - upper[upper.count - 2],
+                    point - upper[upper.count - 1]) <= epsilon
+            {
                 upper.removeLast()
             }
             upper.append(point)
@@ -1234,8 +1290,10 @@ private extension ConvexNarrowPhase {
         return lower + upper
     }
 
-    static func intersectConvexPolygons(_ subject: [Point2], _ clip: [Point2],
-                                        epsilon: Float) -> [Point2] {
+    static func intersectConvexPolygons(
+        _ subject: [Point2], _ clip: [Point2],
+        epsilon: Float
+    ) -> [Point2] {
         var output = subject
         for index in clip.indices {
             guard !output.isEmpty else { break }
@@ -1249,8 +1307,9 @@ private extension ConvexNarrowPhase {
             for current in input {
                 let currentInside = cross2(edge, current - clipA) >= -epsilon
                 if currentInside != previousInside,
-                   let intersection = segmentLineIntersection(
-                    previous, current, clipA, edge, epsilon: epsilon) {
+                    let intersection = segmentLineIntersection(
+                        previous, current, clipA, edge, epsilon: epsilon)
+                {
                     output.append(intersection)
                 }
                 if currentInside { output.append(current) }
@@ -1262,9 +1321,11 @@ private extension ConvexNarrowPhase {
         return output
     }
 
-    static func segmentLineIntersection(_ p0: Point2, _ p1: Point2,
-                                        _ linePoint: Point2, _ lineDirection: Point2,
-                                        epsilon: Float) -> Point2? {
+    static func segmentLineIntersection(
+        _ p0: Point2, _ p1: Point2,
+        _ linePoint: Point2, _ lineDirection: Point2,
+        epsilon: Float
+    ) -> Point2? {
         let segment = p1 - p0
         let denominator = cross2(lineDirection, segment)
         guard abs(denominator) > epsilon * epsilon else { return nil }
@@ -1306,7 +1367,8 @@ private extension ConvexNarrowPhase {
     static func deduplicated(_ points: [Point2], epsilon: Float) -> [Point2] {
         let epsilonSquared = epsilon * epsilon
         var result: [Point2] = []
-        for point in points where !result.contains(where: {
+        for point in points
+        where !result.contains(where: {
             let delta = point - $0
             return delta.x * delta.x + delta.y * delta.y <= epsilonSquared
         }) {

@@ -8,11 +8,12 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
     private func chain() -> PhysicsScene {
         var scene = PhysicsScene(name: "compiler-joint-semantics")
         for i in 0..<3 {
-            scene.addBody(size: F3(repeating: 0.2), density: 500, friction: 0,
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 500, friction: 0,
                 position: F3(0, 0, 1 + Float(i) * 0.3), shape: .sphere)
         }
         scene.joints = (0..<2).map { i in
-            SceneJoint(bodyA: i, bodyB: i+1, rA: F3(0, 0, 0.3), rB: .zero)
+            SceneJoint(bodyA: i, bodyB: i + 1, rA: F3(0, 0, 0.3), rB: .zero)
         }
         return scene
     }
@@ -20,14 +21,15 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
     func testBudgetCutPreservesRelativeRotorInertiaAndTorqueResponse() throws {
         var scene = chain()
         scene.joints[1].armature = 0.02
-        let compiled = try SteelSceneCompiler.compile(from: scene, gravity: .zero,
+        let compiled = try SteelSceneCompiler.compile(
+            from: scene, gravity: .zero,
             budget: .init(jointDofs: 24, joints: 1))
         let model = compiled.model
         let child = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[2])
         let joint = try XCTUnwrap(model.jointChild.firstIndex(of: Int32(child)))
         XCTAssertEqual(model.jointType[joint], SteelJointType.ball.rawValue)
         let ds = Int(model.jointQdStart[joint])
-        XCTAssertEqual(Array(model.armature[ds..<ds+3]), [0.02, 0.02, 0.02])
+        XCTAssertEqual(Array(model.armature[ds..<ds + 3]), [0.02, 0.02, 0.02])
         XCTAssertEqual(model.closureBodyA.count, 1)
         let parent = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[1])
         let ip = model.bodyInertia[parent].z, ic = model.bodyInertia[child].z
@@ -37,20 +39,20 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
         let effectiveInertia = ic + 0.02 - ic * ic / (ip + ic)
         let dt: Float = 0.001
         var state = compiled.initialState
-        state.appliedTau[ds+2] = 1
+        state.appliedTau[ds + 2] = 1
         var options = SteelOptions()
         options.angularDamping = 0
         let cpu = SteelCPUSolver(model: model, options: options)
         let empty = RigidContactStream(capacity: 0)
         var reference = state
         try cpu.step(&reference, contacts: empty, dt: dt)
-        XCTAssertEqual(reference.qd[ds+2], dt / effectiveInertia, accuracy: 1e-6)
+        XCTAssertEqual(reference.qd[ds + 2], dt / effectiveInertia, accuracy: 1e-6)
         let gpu = try SteelMetalSolver(model: model, options: options)
         gpu.upload(state)
         try gpu.run(steps: 1, dt: dt, contacts: empty)
         var result = state
         gpu.download(into: &result)
-        XCTAssertEqual(result.qd[ds+2], dt / effectiveInertia, accuracy: 1e-6)
+        XCTAssertEqual(result.qd[ds + 2], dt / effectiveInertia, accuracy: 1e-6)
     }
 
     func testBudgetCutPreservesHingeAxisLimitsAndDrive() throws {
@@ -62,7 +64,8 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
         scene.joints[1].motorTorque = 3
         scene.joints[1].motorStiffness = 400
         scene.joints[1].motorTarget = 0.2
-        let compiled = try SteelSceneCompiler.compile(from: scene,
+        let compiled = try SteelSceneCompiler.compile(
+            from: scene,
             budget: .init(jointDofs: 24, joints: 1))
         let child = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[2])
         let model = compiled.model
@@ -93,10 +96,12 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
                     scene.joints[1].rA = F3(0, 0, -0.3)
                 }
                 if reversed { scene.joints.reverse() }
-                let budget: SteelSceneCompiler.TreeBudget = secondInbound
+                let budget: SteelSceneCompiler.TreeBudget =
+                    secondInbound
                     ? .metal : .init(jointDofs: 24, joints: 1)
                 let support = SteelSceneCompiler.supportReport(for: scene, budget: budget)
-                XCTAssertTrue(support.supported,
+                XCTAssertTrue(
+                    support.supported,
                     "secondInbound=\(secondInbound), reversed=\(reversed): \(support.summary)")
                 guard support.supported else { continue }
                 let compiled = try SteelSceneCompiler.compile(from: scene, budget: budget)
@@ -156,7 +161,7 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
             let joint = try XCTUnwrap(compiled.model.jointChild.firstIndex(of: Int32(body)))
             XCTAssertEqual(compiled.model.jointType[joint], SteelJointType.ball.rawValue)
             let ds = Int(compiled.model.jointQdStart[joint])
-            XCTAssertEqual(Array(compiled.model.armature[ds..<ds+3]), [0.02, 0.02, 0.02])
+            XCTAssertEqual(Array(compiled.model.armature[ds..<ds + 3]), [0.02, 0.02, 0.02])
         }
     }
 

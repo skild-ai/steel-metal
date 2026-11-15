@@ -32,13 +32,11 @@ inline float3 npSupport(thread const NPBox& box, float3 dir) {
     float sx = dot(dir, box.ax0) >= 0.0f ? 1.0f : -1.0f;
     float sy = dot(dir, box.ax1) >= 0.0f ? 1.0f : -1.0f;
     float sz = dot(dir, box.ax2) >= 0.0f ? 1.0f : -1.0f;
-    return box.center + box.ax0 * (box.half3_.x * sx)
-                      + box.ax1 * (box.half3_.y * sy)
-                      + box.ax2 * (box.half3_.z * sz);
+    return box.center + box.ax0 * (box.half3_.x * sx) + box.ax1 * (box.half3_.y * sy) + box.ax2 * (box.half3_.z * sz);
 }
 
 struct NPAxisBest {
-    int type;       // 0 faceA, 1 faceB, 2 edge
+    int type; // 0 faceA, 1 faceB, 2 edge
     int indexA;
     int indexB;
     float separation;
@@ -46,16 +44,24 @@ struct NPAxisBest {
     bool valid;
 };
 
-inline bool npTestAxis(thread const NPBox& A, thread const NPBox& B, float3 delta,
-                       float3 axis, int type, int ia, int ib,
-                       float3 relVel, float speculativeCap,
+inline bool npTestAxis(thread const NPBox& A,
+                       thread const NPBox& B,
+                       float3 delta,
+                       float3 axis,
+                       int type,
+                       int ia,
+                       int ib,
+                       float3 relVel,
+                       float speculativeCap,
                        constant CollisionParams& P,
                        thread NPAxisBest& best) {
     float lenSq = dot(axis, axis);
-    if (lenSq < SAT_EPS) return true;
+    if (lenSq < SAT_EPS)
+        return true;
 
     float3 n = axis * rsqrt(lenSq);
-    if (dot(n, delta) < 0.0f) n = -n;
+    if (dot(n, delta) < 0.0f)
+        n = -n;
 
     float distance = fabs(dot(delta, n));
     float rA = A.half3_.x * fabs(dot(n, A.ax0)) + A.half3_.y * fabs(dot(n, A.ax1)) + A.half3_.z * fabs(dot(n, A.ax2));
@@ -66,7 +72,8 @@ inline bool npTestAxis(thread const NPBox& A, thread const NPBox& B, float3 delt
     // The resting detection band applies to box SAT too. Without it, a
     // rounding-sized positive gap drops a load-bearing manifold for a frame.
     float allowed = P.queryMargin + min(approach * P.dt, speculativeCap);
-    if (separation > allowed) return false;
+    if (separation > allowed)
+        return false;
 
     // At a corner, several SAT gaps can tie to floating-point precision.
     // The gap is their maximum, so its directional derivative is the largest
@@ -74,8 +81,8 @@ inline bool npTestAxis(thread const NPBox& A, thread const NPBox& B, float3 delt
     // side face instead creates an invisible wall at a coplanar floor seam.
     float tie = 8.0f * FLT_EPSILON * max(distance + rA + rB, 1e-3f);
     bool wider = separation > best.separation + tie;
-    bool leaving = best.valid && fabs(separation - best.separation) <= tie
-        && dot(relVel, n) > dot(relVel, best.normalAB);
+    bool leaving =
+        best.valid && fabs(separation - best.separation) <= tie && dot(relVel, n) > dot(relVel, best.normalAB);
     if (!best.valid || wider || leaving) {
         best.valid = true;
         best.type = type;
@@ -87,31 +94,40 @@ inline bool npTestAxis(thread const NPBox& A, thread const NPBox& B, float3 delt
     return true;
 }
 
-inline float npSpeculativeCap(float radiusA, float radiusB,
-                              float contactMargin) {
+inline float npSpeculativeCap(float radiusA, float radiusB, float contactMargin) {
     float r = min(fabs(radiusA), fabs(radiusB));
     return min(0.25f, max(4.0f * contactMargin, 3.0f * r));
 }
 
-inline float npDetectMargin(float3 n, float3 relVel, constant CollisionParams& P,
-                            float radiusA, float radiusB) {
+inline float npDetectMargin(float3 n, float3 relVel, constant CollisionParams& P, float radiusA, float radiusB) {
     float approach = max(0.0f, -dot(relVel, n));
-    float allowed = min(approach * P.dt,
-                        npSpeculativeCap(radiusA, radiusB,
-                                         P.collisionMargin));
+    float allowed = min(approach * P.dt, npSpeculativeCap(radiusA, radiusB, P.collisionMargin));
     return P.collisionMargin + allowed;
 }
 
-inline void npFaceAxes(thread const NPBox& box, int axisIndex,
-                       thread float3& u, thread float3& v,
-                       thread float& eu, thread float& ev) {
-    if (axisIndex == 0) { u = box.ax1; v = box.ax2; eu = box.half3_.y; ev = box.half3_.z; }
-    else if (axisIndex == 1) { u = box.ax0; v = box.ax2; eu = box.half3_.x; ev = box.half3_.z; }
-    else { u = box.ax0; v = box.ax1; eu = box.half3_.x; ev = box.half3_.y; }
+inline void npFaceAxes(
+    thread const NPBox& box, int axisIndex, thread float3& u, thread float3& v, thread float& eu, thread float& ev) {
+    if (axisIndex == 0) {
+        u = box.ax1;
+        v = box.ax2;
+        eu = box.half3_.y;
+        ev = box.half3_.z;
+    } else if (axisIndex == 1) {
+        u = box.ax0;
+        v = box.ax2;
+        eu = box.half3_.x;
+        ev = box.half3_.z;
+    } else {
+        u = box.ax0;
+        v = box.ax1;
+        eu = box.half3_.x;
+        ev = box.half3_.y;
+    }
 }
 
 inline int npClip(thread float3* inV, int inCount, float3 n, float offset, thread float3* outV) {
-    if (inCount <= 0) return 0;
+    if (inCount <= 0)
+        return 0;
     int outCount = 0;
     float3 a = inV[inCount - 1];
     float da = dot(n, a) - offset;
@@ -123,29 +139,30 @@ inline int npClip(thread float3* inV, int inCount, float3 n, float offset, threa
         if (aIn != bIn) {
             float t = 0.0f;
             float denom = da - db;
-            if (fabs(denom) > SAT_EPS) t = clamp(da / denom, 0.0f, 1.0f);
-            if (outCount < NP_MAX_POLY) outV[outCount++] = a + (b - a) * t;
+            if (fabs(denom) > SAT_EPS)
+                t = clamp(da / denom, 0.0f, 1.0f);
+            if (outCount < NP_MAX_POLY)
+                outV[outCount++] = a + (b - a) * t;
         }
-        if (bIn && outCount < NP_MAX_POLY) outV[outCount++] = b;
-        a = b; da = db;
+        if (bIn && outCount < NP_MAX_POLY)
+            outV[outCount++] = b;
+        a = b;
+        da = db;
     }
     return outCount;
 }
 
-inline void npSupportEdge(thread const NPBox& box, int axisIndex, float3 dir,
-                          thread float3& eA, thread float3& eB) {
+inline void npSupportEdge(thread const NPBox& box, int axisIndex, float3 dir, thread float3& eA, thread float3& eB) {
     int a1 = (axisIndex + 1) % 3;
     int a2 = (axisIndex + 2) % 3;
     float s1 = dot(dir, npAxis(box, a1)) >= 0.0f ? 1.0f : -1.0f;
     float s2 = dot(dir, npAxis(box, a2)) >= 0.0f ? 1.0f : -1.0f;
-    float3 c = box.center + npAxis(box, a1) * (npHalf(box, a1) * s1)
-                          + npAxis(box, a2) * (npHalf(box, a2) * s2);
+    float3 c = box.center + npAxis(box, a1) * (npHalf(box, a1) * s1) + npAxis(box, a2) * (npHalf(box, a2) * s2);
     eA = c - npAxis(box, axisIndex) * npHalf(box, axisIndex);
     eB = c + npAxis(box, axisIndex) * npHalf(box, axisIndex);
 }
 
-inline void npClosestSegSeg(float3 p0, float3 p1, float3 q0, float3 q1,
-                            thread float3& c0, thread float3& c1) {
+inline void npClosestSegSeg(float3 p0, float3 p1, float3 q0, float3 q1, thread float3& c0, thread float3& c1) {
     float3 d1 = p1 - p0;
     float3 d2 = q1 - q0;
     float3 r = p0 - q0;
@@ -154,7 +171,11 @@ inline void npClosestSegSeg(float3 p0, float3 p1, float3 q0, float3 q1,
     float f = dot(d2, r);
     float s = 0.0f, t = 0.0f;
 
-    if (a <= 1e-20f && e <= 1e-20f) { c0 = p0; c1 = q0; return; }
+    if (a <= 1e-20f && e <= 1e-20f) {
+        c0 = p0;
+        c1 = q0;
+        return;
+    }
     if (a <= 1e-20f) {
         t = clamp(f / e, 0.0f, 1.0f);
     } else {
@@ -170,8 +191,13 @@ inline void npClosestSegSeg(float3 p0, float3 p1, float3 q0, float3 q1,
             if (denom > 1e-12f * a * e)
                 s = clamp(dot(cross(d2, r), normal) / denom, 0.0f, 1.0f);
             t = (b * s + f) / e;
-            if (t < 0.0f) { t = 0.0f; s = clamp(-c / a, 0.0f, 1.0f); }
-            else if (t > 1.0f) { t = 1.0f; s = clamp((b - c) / a, 0.0f, 1.0f); }
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = clamp(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = clamp((b - c) / a, 0.0f, 1.0f);
+            }
         }
     }
     c0 = p0 + d1 * s;
@@ -185,15 +211,15 @@ struct NPContact {
     uint feature;
 };
 
-
-inline bool npAddContact(thread NPContact* contacts, thread int& count,
-                         thread float3* midpoints,
-                         float3 xA, float3 xB, uint feature) {
+inline bool npAddContact(
+    thread NPContact* contacts, thread int& count, thread float3* midpoints, float3 xA, float3 xB, uint feature) {
     float3 mid = (xA + xB) * 0.5f;
     for (int i = 0; i < count; i++) {
-        if (distance_squared(mid, midpoints[i]) < MERGE_DIST_SQ) return false;
+        if (distance_squared(mid, midpoints[i]) < MERGE_DIST_SQ)
+            return false;
     }
-    if (count >= MAX_CONTACTS) return false;
+    if (count >= MAX_CONTACTS)
+        return false;
     contacts[count].xA = xA;
     contacts[count].xB = xB;
     contacts[count].feature = feature;

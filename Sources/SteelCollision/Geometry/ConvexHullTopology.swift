@@ -92,11 +92,14 @@ enum ConvexHullTopologyBuilder {
             throw Failure(reason: "requires at least four vertices")
         }
         guard vertices.count <= ConvexAssetLimits.maximumVerticesPerHull else {
-            throw Failure(reason: "has \(vertices.count) vertices; maximum is \(ConvexAssetLimits.maximumVerticesPerHull)")
+            throw Failure(
+                reason: "has \(vertices.count) vertices; maximum is \(ConvexAssetLimits.maximumVerticesPerHull)")
         }
-        guard vertices.allSatisfy({
-            $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
-        }) else {
+        guard
+            vertices.allSatisfy({
+                $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
+            })
+        else {
             throw Failure(reason: "contains a non-finite vertex")
         }
 
@@ -115,9 +118,10 @@ enum ConvexHullTopologyBuilder {
         unique.reserveCapacity(points.count)
         for point in points {
             if let last = unique.last,
-               point.value.x == last.value.x,
-               point.value.y == last.value.y,
-               point.value.z == last.value.z {
+                point.value.x == last.value.x,
+                point.value.y == last.value.y,
+                point.value.z == last.value.z
+            {
                 continue
             }
             unique.append(point)
@@ -129,12 +133,18 @@ enum ConvexHullTopologyBuilder {
 
         let lower = points.reduce(
             SIMD3<Double>(repeating: .infinity)
-        ) { SIMD3(min($0.x, $1.value.x), min($0.y, $1.value.y),
-                  min($0.z, $1.value.z)) }
+        ) {
+            SIMD3(
+                min($0.x, $1.value.x), min($0.y, $1.value.y),
+                min($0.z, $1.value.z))
+        }
         let upper = points.reduce(
             SIMD3<Double>(repeating: -.infinity)
-        ) { SIMD3(max($0.x, $1.value.x), max($0.y, $1.value.y),
-                  max($0.z, $1.value.z)) }
+        ) {
+            SIMD3(
+                max($0.x, $1.value.x), max($0.y, $1.value.y),
+                max($0.z, $1.value.z))
+        }
         let diagonal = sqrt(lengthSquared(upper - lower))
         guard diagonal.isFinite && diagonal > 1.0e-7 else {
             throw Failure(reason: "does not span a finite three-dimensional hull")
@@ -168,8 +178,11 @@ enum ConvexHullTopologyBuilder {
         var c: Int?
         var cScore = -Double.infinity
         for index in points.indices where index != a && index != b {
-            let score = lengthSquared(cross(points[index].value
-                - points[a].value, ab)) / abLengthSquared
+            let score =
+                lengthSquared(
+                    cross(
+                        points[index].value
+                            - points[a].value, ab)) / abLengthSquared
             if score > cScore || score == cScore && index > (c ?? -1) {
                 c = index
                 cScore = score
@@ -178,8 +191,9 @@ enum ConvexHullTopologyBuilder {
         guard let c else {
             throw Failure(reason: "does not contain a third unique vertex")
         }
-        let seedNormal = cross(points[b].value - points[a].value,
-                               points[c].value - points[a].value)
+        let seedNormal = cross(
+            points[b].value - points[a].value,
+            points[c].value - points[a].value)
         let seedNormalLength = sqrt(lengthSquared(seedNormal))
         guard seedNormalLength > tolerance * tolerance else {
             throw Failure(reason: "is collinear")
@@ -188,9 +202,12 @@ enum ConvexHullTopologyBuilder {
         var d: Int?
         var dScore = -Double.infinity
         for index in points.indices
-            where index != a && index != b && index != c {
-            let score = abs(dot(seedNormal,
-                points[index].value - points[a].value)) / seedNormalLength
+        where index != a && index != b && index != c {
+            let score =
+                abs(
+                    dot(
+                        seedNormal,
+                        points[index].value - points[a].value)) / seedNormalLength
             if score > dScore || score == dScore && index > (d ?? -1) {
                 d = index
                 dScore = score
@@ -200,8 +217,9 @@ enum ConvexHullTopologyBuilder {
             throw Failure(reason: "is coplanar")
         }
 
-        let interior = (points[a].value + points[b].value
-            + points[c].value + points[d].value) * 0.25
+        let interior =
+            (points[a].value + points[b].value
+                + points[c].value + points[d].value) * 0.25
         var faces = [
             orientedFace(a, b, c, points: points, interior: interior),
             orientedFace(a, d, b, points: points, interior: interior),
@@ -219,7 +237,8 @@ enum ConvexHullTopologyBuilder {
                 guard normalLength.isFinite && normalLength > 0 else {
                     throw Failure(reason: "generated a degenerate face")
                 }
-                let distance = dot(faceNormal,
+                let distance = dot(
+                    faceNormal,
                     points[pointIndex].value - points[face.a].value)
                 // Exact sign: a tolerance here lets neighbouring faces disagree
                 // about a coplanar point and opens holes in the visible region.
@@ -233,8 +252,10 @@ enum ConvexHullTopologyBuilder {
             var directions: [EdgeKey: (Int, Int)] = [:]
             for faceIndex in visible {
                 let face = faces[faceIndex]
-                for edge in [(face.a, face.b), (face.b, face.c),
-                             (face.c, face.a)] {
+                for edge in [
+                    (face.a, face.b), (face.b, face.c),
+                    (face.c, face.a),
+                ] {
                     let key = EdgeKey(edge.0, edge.1)
                     counts[key, default: 0] += 1
                     directions[key] = edge
@@ -263,7 +284,8 @@ enum ConvexHullTopologyBuilder {
                 horizonAdjacency[edge.1, default: []].append(edge.0)
             }
             guard horizonAdjacency.count == horizon.count,
-                  horizonAdjacency.values.allSatisfy({ $0.count == 2 }) else {
+                horizonAdjacency.values.allSatisfy({ $0.count == 2 })
+            else {
                 throw Failure(reason: "generated hull horizon is not one closed loop")
             }
             let start = horizonAdjacency.keys.min()!
@@ -284,8 +306,9 @@ enum ConvexHullTopologyBuilder {
             }
 
             let replacements = horizon.map { edge in
-                orientedFace(edge.1, edge.0, pointIndex,
-                             points: points, interior: interior)
+                orientedFace(
+                    edge.1, edge.0, pointIndex,
+                    points: points, interior: interior)
             }
             // Adjacent Float extrema can cut a nanometre-sized sliver off
             // an otherwise valid face. The GPU clipping topology rejects
@@ -299,11 +322,15 @@ enum ConvexHullTopologyBuilder {
                 let c = SIMD3<Float>(points[face.c].value)
                 return simd_length(simd_cross(b - a, c - a)) <= 1e-12
             }
-            if createsSliver && faces.allSatisfy({ face in
-                let n = normal(face, points: points)
-                return dot(n, points[pointIndex].value - points[face.a].value)
-                    <= tolerance * sqrt(lengthSquared(n))
-            }) { continue }
+            if createsSliver
+                && faces.allSatisfy({ face in
+                    let n = normal(face, points: points)
+                    return dot(n, points[pointIndex].value - points[face.a].value)
+                        <= tolerance * sqrt(lengthSquared(n))
+                })
+            {
+                continue
+            }
 
             let visibleSet = Set(visible)
             faces = faces.enumerated().compactMap {
@@ -313,8 +340,12 @@ enum ConvexHullTopologyBuilder {
         }
 
         guard faces.count >= 4,
-              faces.count <= ConvexAssetLimits.maximumTrianglesPerHull else {
-            throw Failure(reason: "generated hull has \(faces.count) triangles; runtime supports 4...\(ConvexAssetLimits.maximumTrianglesPerHull)")
+            faces.count <= ConvexAssetLimits.maximumTrianglesPerHull
+        else {
+            throw Failure(
+                reason:
+                    "generated hull has \(faces.count) triangles; runtime supports 4...\(ConvexAssetLimits.maximumTrianglesPerHull)"
+            )
         }
 
         // Keep the legacy reconstruction fail-closed just like cooked asset
@@ -329,18 +360,22 @@ enum ConvexHullTopologyBuilder {
             let faceNormal = normal(face, points: points)
             let normalLength = sqrt(lengthSquared(faceNormal))
             guard normalLength.isFinite,
-                  normalLength > tolerance * tolerance else {
+                normalLength > tolerance * tolerance
+            else {
                 throw Failure(reason: "generated face \(faceIndex) is degenerate")
             }
             for point in points {
-                let distance = dot(faceNormal,
+                let distance = dot(
+                    faceNormal,
                     point.value - points[face.a].value)
                 guard distance <= tolerance * normalLength else {
                     throw Failure(reason: "generated face \(faceIndex) does not contain every support point")
                 }
             }
-            for edge in [(face.a, face.b), (face.b, face.c),
-                         (face.c, face.a)] {
+            for edge in [
+                (face.a, face.b), (face.b, face.c),
+                (face.c, face.a),
+            ] {
                 edgeUses[EdgeKey(edge.0, edge.1), default: 0] += 1
             }
             let pa = points[face.a].value - reference
@@ -355,15 +390,19 @@ enum ConvexHullTopologyBuilder {
             throw Failure(reason: "generated hull edge \(edge.a)-\(edge.b) is not manifold")
         }
         guard volumeTimesSix.isFinite,
-              volumeTimesSix > max(diagonal * diagonal * diagonal * 1.0e-12,
-                                    1.0e-18) else {
+            volumeTimesSix
+                > max(
+                    diagonal * diagonal * diagonal * 1.0e-12,
+                    1.0e-18)
+        else {
             throw Failure(reason: "generated boundary has zero or inconsistent volume")
         }
 
         return faces.map { face in
-            SIMD3(points[face.a].sourceIndex,
-                  points[face.b].sourceIndex,
-                  points[face.c].sourceIndex)
+            SIMD3(
+                points[face.a].sourceIndex,
+                points[face.b].sourceIndex,
+                points[face.c].sourceIndex)
         }
     }
 }

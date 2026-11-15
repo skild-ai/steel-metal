@@ -18,12 +18,13 @@ extension Demos {
                 let body = scene.addBody(
                     size: F3(0.12, 0.12, 1), density: 1000, friction: 0.5,
                     position: F3(x, y, 1.5))
-                scene.addJoint(SceneJoint(
-                    bodyA: -1, bodyB: body,
-                    rA: F3(x, y, 2), rB: F3(0, 0, 0.5),
-                    stiffnessAng: .infinity, hingeAxis: F3(0, 1, 0),
-                    motorTarget: .pi / 3, motorTorque: limit,
-                    motorStiffness: 200, motorDamping: 20))
+                scene.addJoint(
+                    SceneJoint(
+                        bodyA: -1, bodyB: body,
+                        rA: F3(x, y, 2), rB: F3(0, 0, 0.5),
+                        stiffnessAng: .infinity, hingeAxis: F3(0, 1, 0),
+                        motorTarget: .pi / 3, motorTorque: limit,
+                        motorStiffness: 200, motorDamping: 20))
             }
         }
         scene.settings.cameraDistance = 7 + Float(lanes)

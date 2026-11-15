@@ -6,8 +6,10 @@ import Metal
 public struct RigidBodyMetalMotionTarget {
     public let positions, rotations, linearVelocities, angularVelocities: MTLBuffer
     public let bodyCount: Int
-    public init(positions: MTLBuffer, rotations: MTLBuffer,
-                linearVelocities: MTLBuffer, angularVelocities: MTLBuffer, bodyCount: Int) {
+    public init(
+        positions: MTLBuffer, rotations: MTLBuffer,
+        linearVelocities: MTLBuffer, angularVelocities: MTLBuffer, bodyCount: Int
+    ) {
         self.positions = positions
         self.rotations = rotations
         self.linearVelocities = linearVelocities

@@ -19,7 +19,9 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
                         constant StepParams& params [[buffer(15)]],
                         uint3 cell [[thread_position_in_grid]]) {
     const uint shape = cell.x;
-    if (shape >= NS) { return; }
+    if (shape >= NS) {
+        return;
+    }
     const Bodies bodies{scene_f};
     const uint record = SF_SHAPE + shape * 7u;
     const int body = int(scene_f[record].x);
@@ -41,7 +43,7 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     poses[P_SHAPE + shape * 2u] = float4(position, swing);
     poses[P_SHAPE + shape * 2u + 1u] = rotation;
 
-    if (scene_f[record + 3].x == shape_plane) {  // unbounded
+    if (scene_f[record + 3].x == shape_plane) { // unbounded
         poses[P_AABB + shape * 2u] = float4(float3(-1e6f), 0);
         poses[P_AABB + shape * 2u + 1u] = float4(float3(1e6f), 0);
         return;
@@ -51,7 +53,7 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     const float3x3 axes = rotation_matrix(rotation);
     const float3 centre = position + axes * hull_centre;
     const float3 extent = abs(axes[0]) * hull_half.x + abs(axes[1]) * hull_half.y + abs(axes[2]) * hull_half.z
-        + float3(scene_f[record].w + swing);
+                          + float3(scene_f[record].w + swing);
     poses[P_AABB + shape * 2u] = float4(centre - extent, 0);
     poses[P_AABB + shape * 2u + 1u] = float4(centre + extent, 0);
 }

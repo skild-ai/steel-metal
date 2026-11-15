@@ -59,7 +59,6 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(try SimulationContent.demo(named: "armsweep", configuration: config).controller)
     }
 
-
     func testLoadErrorsAreReported() {
         XCTAssertThrowsError(try SimulationContent.demo(named: "nonsense", configuration: Fixtures.configuration())) {
             XCTAssertEqual($0 as? ViewerError, .load("unknown demo \"nonsense\"; run `steel-viewer list`"))
@@ -68,7 +67,8 @@ final class SessionTests: XCTestCase {
         var builtIn = Fixtures.configuration()
         builtIn.contacts = .builtIn
         XCTAssertThrowsError(try SimulationContent.demo(named: "treadmill", configuration: builtIn))
-        XCTAssertNotNil(try SimulationContent.demo(named: "treadmill", configuration: Fixtures.configuration()).contacts)
+        XCTAssertNotNil(
+            try SimulationContent.demo(named: "treadmill", configuration: Fixtures.configuration()).contacts)
     }
 
     func testControllerThatCannotDriveTheModelIsRejected() throws {

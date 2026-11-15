@@ -71,8 +71,10 @@ extension SceneDescription {
         public var color: SIMD3<Double>?
         public var visible = true
 
-        public init(name: String = "", body: Int?, pose: ScenePose = .identity, geometry: Geometry,
-                    material: Material = Material()) {
+        public init(
+            name: String = "", body: Int?, pose: ScenePose = .identity, geometry: Geometry,
+            material: Material = Material()
+        ) {
             self.name = name
             self.body = body
             self.pose = pose
@@ -106,8 +108,10 @@ extension SceneDescription {
         /// RGB in [0, 1].
         public var color: SIMD3<Double>
 
-        public init(name: String = "", body: Int?, pose: ScenePose = .identity, geometry: Geometry,
-                    color: SIMD3<Double> = SIMD3(0.7, 0.7, 0.7)) {
+        public init(
+            name: String = "", body: Int?, pose: ScenePose = .identity, geometry: Geometry,
+            color: SIMD3<Double> = SIMD3(0.7, 0.7, 0.7)
+        ) {
             self.name = name
             self.body = body
             self.pose = pose

@@ -14,12 +14,17 @@ final class SteelMetalPropagation {
     /// Per world: the rows touching each articulation, in row order (prepare kernel).
     let rowsByArticulation: MTLBuffer
 
-    init(library: MTLLibrary, device: MTLDevice, model: SteelModel,
-         maxRows: Int, rowStride: Int, blockDofs: Int, factorFloats: Int) throws {
+    init(
+        library: MTLLibrary, device: MTLDevice, model: SteelModel,
+        maxRows: Int, rowStride: Int, blockDofs: Int, factorFloats: Int
+    ) throws {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
-                throw NSError(domain: "Steel", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "missing propagation kernel \(name)"])
+                throw NSError(
+                    domain: "Steel", code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "missing propagation kernel \(name)"
+                    ])
             }
             return try device.makeLabeledPipeline(function)
         }
@@ -28,7 +33,8 @@ final class SteelMetalPropagation {
         func buffer(_ name: String, bytes: Int) throws -> MTLBuffer {
             let length = max(bytes, 16)
             guard length <= device.maxBufferLength,
-                  let result = device.makeBuffer(length: length, options: .storageModeShared) else {
+                let result = device.makeBuffer(length: length, options: .storageModeShared)
+            else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: name, bytes: length)
             }
             memset(result.contents(), 0, length)
@@ -57,14 +63,17 @@ final class SteelMetalPropagation {
         artMark = try buffer("articulation marks", bytes: model.articulationCount * 4)
         tree = try buffer("tree factors", bytes: factorFloats * 4)
         let worldDofs = model.dofCount / max(model.worldCount, 1)
-        rowsByArticulation = try buffer("rows by articulation",
+        rowsByArticulation = try buffer(
+            "rows by articulation",
             bytes: model.worldCount * (worldDofs + 1 + 2 * maxRows) * 4)
     }
 
     /// Classify the step's rows and form the split responses. Runs once per
     /// step, after the response kernel.
-    func encodePrepare(_ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
-                       bind: () -> Void) {
+    func encodePrepare(
+        _ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
+        bind: () -> Void
+    ) {
         let M = { (n: String) in gpu.bModel[n]! }
         enc.setComputePipelineState(prepare)
         bind()
@@ -73,14 +82,17 @@ final class SteelMetalPropagation {
             M("bodyJoint"), M("jointArticulation"), M("jointAncestor"), M("artLStart"), gpu.bL,
             dofJoint, dofParent, gpu.bRowJ, gpu.bRowY, gpu.bRowDiag,
             slotBody, ySplit, diagSplit, k01Split, bodyList, worldBodyCount,
-            jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount"), rowsByArticulation]
+            jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount"), rowsByArticulation,
+        ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         gpu.dispatch(enc, prepare, threads: gpu.model.worldCount)
     }
 
     /// One position or velocity pass of the propagation sweep.
-    func encodeSolve(_ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
-                     params: inout SteelMetalSolver.Params, rhs: MTLBuffer) {
+    func encodeSolve(
+        _ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
+        params: inout SteelMetalSolver.Params, rhs: MTLBuffer
+    ) {
         enc.setComputePipelineState(solve)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         let buffers: [MTLBuffer] = [
@@ -88,7 +100,8 @@ final class SteelMetalPropagation {
             gpu.bRowType, gpu.bRowParent, gpu.bRowMu, gpu.bRowLambda, gpu.bVOut,
             gpu.bPatchSupport, gpu.bRowSolveAux, gpu.bRowRest, gpu.bPatchFrictionAnchor,
             slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart, bodyVelocity,
-            bodyList, worldBodyCount, rowsByArticulation, gpu.bModel["dofArticulation"]!]
+            bodyList, worldBodyCount, rowsByArticulation, gpu.bModel["dofArticulation"]!,
+        ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         enc.dispatchThreadgroups(
             MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),

@@ -39,7 +39,8 @@ enum XMLTree {
         parser.delegate = delegate
         guard parser.parse(), let root = delegate.root else {
             let error = parser.parserError.map { ($0 as NSError).localizedDescription } ?? "no root element"
-            throw AssetImportError.malformed(file: file, line: parser.lineNumber, column: parser.columnNumber, reason: error)
+            throw AssetImportError.malformed(
+                file: file, line: parser.lineNumber, column: parser.columnNumber, reason: error)
         }
         return root
     }
@@ -56,8 +57,10 @@ enum XMLTree {
         var root: XMLElement?
         var stack: [XMLElement] = []
 
-        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?,
-                    attributes: [String: String]) {
+        func parser(
+            _ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?,
+            attributes: [String: String]
+        ) {
             let element = XMLElement(name: name, attributes: attributes, line: parser.lineNumber)
             if let parent = stack.last { parent.children.append(element) } else { root = element }
             stack.append(element)

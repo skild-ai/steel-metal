@@ -32,9 +32,11 @@ private struct OBB {
     init(_ body: CollisionProxy) {
         center = body.positionLin
         half = body.size * 0.5
-        axis = (rotate(body.positionAng, F3(1, 0, 0)),
-                rotate(body.positionAng, F3(0, 1, 0)),
-                rotate(body.positionAng, F3(0, 0, 1)))
+        axis = (
+            rotate(body.positionAng, F3(1, 0, 0)),
+            rotate(body.positionAng, F3(0, 1, 0)),
+            rotate(body.positionAng, F3(0, 0, 1))
+        )
     }
 
     func ax(_ i: Int) -> F3 { i == 0 ? axis.0 : (i == 1 ? axis.1 : axis.2) }
@@ -67,9 +69,11 @@ private func getFaceAxes(_ box: OBB, _ axisIndex: Int) -> (u: F3, v: F3, eu: Flo
     }
 }
 
-private func testAxis(_ boxA: OBB, _ boxB: OBB, _ delta: F3, _ axis: F3,
-                      _ type: AxisType, _ indexA: Int, _ indexB: Int,
-                      _ best: inout SatAxis) -> Bool {
+private func testAxis(
+    _ boxA: OBB, _ boxB: OBB, _ delta: F3, _ axis: F3,
+    _ type: AxisType, _ indexA: Int, _ indexB: Int,
+    _ best: inout SatAxis
+) -> Bool {
     let lenSq = length_squared(axis)
     if lenSq < SAT_AXIS_EPSILON { return true }
 
@@ -77,10 +81,12 @@ private func testAxis(_ boxA: OBB, _ boxB: OBB, _ delta: F3, _ axis: F3,
     if dot(n, delta) < 0 { n = -n }
 
     let distance = abs(dot(delta, n))
-    let rA = boxA.half.x * abs(dot(n, boxA.axis.0))
+    let rA =
+        boxA.half.x * abs(dot(n, boxA.axis.0))
         + boxA.half.y * abs(dot(n, boxA.axis.1))
         + boxA.half.z * abs(dot(n, boxA.axis.2))
-    let rB = boxB.half.x * abs(dot(n, boxB.axis.0))
+    let rB =
+        boxB.half.x * abs(dot(n, boxB.axis.0))
         + boxB.half.y * abs(dot(n, boxB.axis.1))
         + boxB.half.z * abs(dot(n, boxB.axis.2))
 
@@ -173,17 +179,22 @@ private func supportEdge(_ box: OBB, _ axisIndex: Int, _ dir: F3) -> (F3, F3) {
     let sign1: Float = dot(dir, box.ax(axis1)) >= 0 ? 1 : -1
     let sign2: Float = dot(dir, box.ax(axis2)) >= 0 ? 1 : -1
 
-    let edgeCenter = box.center
+    let edgeCenter =
+        box.center
         + box.ax(axis1) * (box.half[axis1] * sign1)
         + box.ax(axis2) * (box.half[axis2] * sign2)
 
-    return (edgeCenter - box.ax(axisIndex) * box.half[axisIndex],
-            edgeCenter + box.ax(axisIndex) * box.half[axisIndex])
+    return (
+        edgeCenter - box.ax(axisIndex) * box.half[axisIndex],
+        edgeCenter + box.ax(axisIndex) * box.half[axisIndex]
+    )
 }
 
-private func addContact(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
-                        _ contacts: inout [CPUContactPoint], _ midpoints: inout [F3],
-                        _ xA: F3, _ xB: F3, _ featureKey: Int32) {
+private func addContact(
+    _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+    _ contacts: inout [CPUContactPoint], _ midpoints: inout [F3],
+    _ xA: F3, _ xB: F3, _ featureKey: Int32
+) {
     let midpoint = (xA + xB) * 0.5
     for m in midpoints where length_squared(midpoint - m) < CONTACT_MERGE_DIST_SQ {
         return
@@ -198,10 +209,12 @@ private func addContact(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
     midpoints.append(midpoint)
 }
 
-private func buildFaceManifold(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
-                               _ boxA: OBB, _ boxB: OBB,
-                               _ referenceIsA: Bool, _ referenceAxis: Int,
-                               _ normalAB: F3, _ contacts: inout [CPUContactPoint]) {
+private func buildFaceManifold(
+    _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+    _ boxA: OBB, _ boxB: OBB,
+    _ referenceIsA: Bool, _ referenceAxis: Int,
+    _ normalAB: F3, _ contacts: inout [CPUContactPoint]
+) {
     let referenceBox = referenceIsA ? boxA : boxB
     let incidentBox = referenceIsA ? boxB : boxA
     let referenceOutward = referenceIsA ? normalAB : -normalAB
@@ -217,7 +230,10 @@ private func buildFaceManifold(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
     var bestD = -Float.greatestFiniteMagnitude
     for i in 0..<3 {
         let d = abs(dot(incidentBox.ax(i), refNormal))
-        if d > bestD { bestD = d; incidentAxis = i }
+        if d > bestD {
+            bestD = d
+            incidentAxis = i
+        }
     }
 
     let signI: Float = dot(incidentBox.ax(incidentAxis), refNormal) > 0 ? -1 : 1
@@ -263,16 +279,19 @@ private func buildFaceManifold(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
     }
 }
 
-private func buildEdgeContact(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
-                              _ boxA: OBB, _ boxB: OBB,
-                              _ axisA: Int, _ axisB: Int,
-                              _ normalAB: F3, _ contacts: inout [CPUContactPoint]) {
+private func buildEdgeContact(
+    _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+    _ boxA: OBB, _ boxB: OBB,
+    _ axisA: Int, _ axisB: Int,
+    _ normalAB: F3, _ contacts: inout [CPUContactPoint]
+) {
     let (a0, a1) = supportEdge(boxA, axisA, normalAB)
     let (b0, b1) = supportEdge(boxB, axisB, -normalAB)
     var (xA, xB) = closestPointsOnSegments(a0, a1, b0, b1)
 
     var midpoints: [F3] = []
-    let featureKey: Int32 = (Int32(AxisType.edge.rawValue) << 24)
+    let featureKey: Int32 =
+        (Int32(AxisType.edge.rawValue) << 24)
         | (Int32(axisA & 0xFF) << 8) | Int32(axisB & 0xFF)
     addContact(bodyA, bodyB, &contacts, &midpoints, xA, xB, featureKey)
 
@@ -305,11 +324,13 @@ extension CPUNarrowPhase {
             let shapeB = convexShape(colliderB, hullVertices: hullB)
             let result = ConvexNarrowPhase.query(
                 shapeA: shapeA,
-                poseA: .init(position: poseA.position,
-                             orientation: poseA.orientation),
+                poseA: .init(
+                    position: poseA.position,
+                    orientation: poseA.orientation),
                 shapeB: shapeB,
-                poseB: .init(position: poseB.position,
-                             orientation: poseB.orientation),
+                poseB: .init(
+                    position: poseB.position,
+                    orientation: poseB.orientation),
                 options: .init(contactThreshold: margin))
 
             let manifold: ConvexNarrowPhase.Manifold
@@ -362,8 +383,9 @@ extension CPUNarrowPhase {
         assets: [ConvexHullAsset], collider: CPUCollider
     ) -> [F3]? {
         if let assetID = collider.convexAssetID {
-            precondition(assets.indices.contains(assetID),
-                         "CPU convex asset reference is out of range")
+            precondition(
+                assets.indices.contains(assetID),
+                "CPU convex asset reference is out of range")
             return assets[assetID].vertices
         }
         return collider.convexHullVertices.isEmpty
@@ -380,11 +402,13 @@ extension CPUNarrowPhase {
         case .sphere:
             return .sphere(radius: collider.size.x * 0.5)
         case .capsule:
-            return .capsule(radius: collider.size.y,
-                            halfHeight: collider.size.x * 0.5)
+            return .capsule(
+                radius: collider.size.y,
+                halfHeight: collider.size.x * 0.5)
         case .torus:
-            return .torus(majorRadius: collider.size.x,
-                          minorRadius: collider.size.y)
+            return .torus(
+                majorRadius: collider.size.x,
+                minorRadius: collider.size.y)
         }
     }
 
@@ -416,10 +440,12 @@ extension CPUNarrowPhase {
 
     /// Shape-dispatching collision. Returns contact count; fills basis
     /// (rows n, t1, t2) with the normal pointing from B toward A.
-    static func collide(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
-                        margin: Float,
-                        _ contacts: inout [CPUContactPoint],
-                        _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collide(
+        _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+        margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         switch (bodyA.shape, bodyB.shape) {
         case (.sphere, .sphere):
             return collideSphereSphere(
@@ -483,16 +509,18 @@ extension CPUNarrowPhase {
         }
     }
 
-    static func collideSphereSphere(_ a: CollisionProxy, _ b: CollisionProxy,
-                                    margin: Float,
-                                    _ contacts: inout [CPUContactPoint],
-                                    _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideSphereSphere(
+        _ a: CollisionProxy, _ b: CollisionProxy,
+        margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let rA = a.size.x / 2, rB = b.size.x / 2
         let d = a.positionLin - b.positionLin
         let dist = length(d)
         if dist > rA + rB + margin { return 0 }
-        let n = dist > 1e-9 ? d / dist : F3(0, 0, 1)   // B -> A
+        let n = dist > 1e-9 ? d / dist : F3(0, 0, 1)  // B -> A
         basisOut = orthonormalBasis(n)
         var c = CPUContactPoint()
         c.featureKey = 0
@@ -506,10 +534,12 @@ extension CPUNarrowPhase {
     }
 
     /// sphere vs box; `sphereIsA` says whether the sphere is manifold body A.
-    static func collideSphereBox(_ sphere: CollisionProxy, _ box: CollisionProxy,
-                                 sphereIsA: Bool, margin: Float,
-                                 _ contacts: inout [CPUContactPoint],
-                                 _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideSphereBox(
+        _ sphere: CollisionProxy, _ box: CollisionProxy,
+        sphereIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let r = sphere.size.x / 2
         let half = box.size * 0.5
@@ -538,7 +568,7 @@ extension CPUNarrowPhase {
             qLocal = clamped
         }
 
-        let nW = box.positionAng.act(nLocal)        // box -> sphere
+        let nW = box.positionAng.act(nLocal)  // box -> sphere
         let qW = transform(box.positionLin, box.positionAng, qLocal)
         let xSphere = sphere.positionLin - nW * r
         // Manifold normal must point B -> A
@@ -551,18 +581,24 @@ extension CPUNarrowPhase {
         let bodyA = sphereIsA ? sphere : box
         let bodyB = sphereIsA ? box : sphere
         // sphere side: world offset; box side: material (local) anchor
-        c.rA = bodyA.shape == .sphere ? xA - bodyA.positionLin
-                                      : rotate(bodyA.positionAng.conjugate, xA - bodyA.positionLin)
-        c.rB = bodyB.shape == .sphere ? xB - bodyB.positionLin
-                                      : rotate(bodyB.positionAng.conjugate, xB - bodyB.positionLin)
+        c.rA =
+            bodyA.shape == .sphere
+            ? xA - bodyA.positionLin
+            : rotate(bodyA.positionAng.conjugate, xA - bodyA.positionLin)
+        c.rB =
+            bodyB.shape == .sphere
+            ? xB - bodyB.positionLin
+            : rotate(bodyB.positionAng.conjugate, xB - bodyB.positionLin)
         contacts.append(c)
         return 1
     }
 
     /// SAT OBB-OBB collision. Returns contact count; fills basis (rows n, t1, t2).
-    static func collideBoxBox(_ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
-                              _ contacts: inout [CPUContactPoint],
-                              _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideBoxBox(
+        _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         let boxA = OBB(bodyA)
         let boxB = OBB(bodyB)
         let delta = boxB.center - boxA.center
@@ -595,7 +631,8 @@ extension CPUNarrowPhase {
             let fast = length(bodyB.velocityLin - bodyA.velocityLin) > 1
             if fast
                 ? edgeRelTol * bestEdge.separation > bestFace.separation + edgeAbsTol
-                : bestEdge.separation > edgeRelTol * bestFace.separation + edgeAbsTol {
+                : bestEdge.separation > edgeRelTol * bestFace.separation + edgeAbsTol
+            {
                 best = bestEdge
             }
         }
@@ -628,10 +665,12 @@ private func projectToSpine(_ p: F3, _ R: Float) -> F3 {
 
 extension CPUNarrowPhase {
     /// Exact torus-sphere: project sphere center onto spine; tube vs sphere.
-    static func collideTorusSphere(_ torus: CollisionProxy, _ sphere: CollisionProxy,
-                                   torusIsA: Bool, margin: Float,
-                                   _ contacts: inout [CPUContactPoint],
-                                   _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideTorusSphere(
+        _ torus: CollisionProxy, _ sphere: CollisionProxy,
+        torusIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let R = torus.size.x, r = torus.size.y
         let rs = sphere.size.x / 2
@@ -642,11 +681,11 @@ extension CPUNarrowPhase {
         let dist = length(d)
         if dist > r + rs + margin { return 0 }
         let nLocal = dist > 1e-6 ? d / dist : F3(0, 0, 1)
-        let nW = torus.positionAng.act(nLocal)          // torus -> sphere
+        let nW = torus.positionAng.act(nLocal)  // torus -> sphere
         let xTorus = torus.positionLin + torus.positionAng.act(spine + nLocal * r)
         let xSphere = sphere.positionLin - nW * rs
 
-        let n = torusIsA ? -nW : nW                     // B -> A
+        let n = torusIsA ? -nW : nW  // B -> A
         basisOut = orthonormalBasis(n)
         var c = CPUContactPoint()
         c.featureKey = 0
@@ -662,10 +701,12 @@ extension CPUNarrowPhase {
     /// Torus-box via alternating projection: seed points around the spine,
     /// project box<->spine until converged; keep up to 4 distinct contacts
     /// (a torus resting flat on a box needs a multi-point base).
-    static func collideTorusBox(_ torus: CollisionProxy, _ box: CollisionProxy,
-                                torusIsA: Bool, margin: Float,
-                                _ contacts: inout [CPUContactPoint],
-                                _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideTorusBox(
+        _ torus: CollisionProxy, _ box: CollisionProxy,
+        torusIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let R = torus.size.x, r = torus.size.y
         let half = box.size * 0.5
@@ -685,8 +726,11 @@ extension CPUNarrowPhase {
             return len < 1e-6 ? c0 + u * R : c0 + d / len * R
         }
 
-        var found: [(q: F3, b: F3, n: F3, dist: Float,
-                     separation: Float)] = []
+        var found:
+            [(
+                q: F3, b: F3, n: F3, dist: Float,
+                separation: Float
+            )] = []
         for seed in 0..<8 {
             var q = spinePoint(Float(seed) / 8 * 2 * .pi)
             var b = F3.zero
@@ -729,22 +773,27 @@ extension CPUNarrowPhase {
         let reference = found.min { $0.separation < $1.separation }!
         let boxToTorusLocal = reference.n
         let boxToTorus = box.positionAng.act(boxToTorusLocal)
-        let n = torusIsA ? boxToTorus : -boxToTorus      // B -> A
+        let n = torusIsA ? boxToTorus : -boxToTorus  // B -> A
         basisOut = orthonormalBasis(n)
 
         for (i, f) in found.enumerated()
-            where dot(f.n, boxToTorusLocal) > 0.5 {
-            let xTorus = box.positionLin
+        where dot(f.n, boxToTorusLocal) > 0.5 {
+            let xTorus =
+                box.positionLin
                 + box.positionAng.act(f.q - f.n * r)
             let xBox = box.positionLin + box.positionAng.act(f.b)
             var c = CPUContactPoint()
             c.featureKey = Int32(i)
             let (bodyA, xA, xB) = torusIsA ? (torus, xTorus, xBox) : (box, xBox, xTorus)
             let bodyB = torusIsA ? box : torus
-            c.rA = bodyA.shape == .box ? rotate(bodyA.positionAng.conjugate, xA - bodyA.positionLin)
-                                       : xA - bodyA.positionLin
-            c.rB = bodyB.shape == .box ? rotate(bodyB.positionAng.conjugate, xB - bodyB.positionLin)
-                                       : xB - bodyB.positionLin
+            c.rA =
+                bodyA.shape == .box
+                ? rotate(bodyA.positionAng.conjugate, xA - bodyA.positionLin)
+                : xA - bodyA.positionLin
+            c.rB =
+                bodyB.shape == .box
+                ? rotate(bodyB.positionAng.conjugate, xB - bodyB.positionLin)
+                : xB - bodyB.positionLin
             contacts.append(c)
         }
         return contacts.count
@@ -752,10 +801,12 @@ extension CPUNarrowPhase {
 
     /// Torus-torus: alternating projection between the two spine circles
     /// from several seeds; multiple contacts support interlocked rings.
-    static func collideTorusTorus(_ a: CollisionProxy, _ b: CollisionProxy,
-                                  margin: Float,
-                                  _ contacts: inout [CPUContactPoint],
-                                  _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideTorusTorus(
+        _ a: CollisionProxy, _ b: CollisionProxy,
+        margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let Ra = a.size.x, ra = a.size.y
         let Rb = b.size.x, rb = b.size.y
@@ -778,8 +829,9 @@ extension CPUNarrowPhase {
             var d = p - cb
             d -= axb * dot(axb, d)
             let l = length(d)
-            return l < 1e-6 ? cb + normalize(cross(axb, axa + F3(0.01, 0, 0))) * Rb
-                            : cb + d / l * Rb
+            return l < 1e-6
+                ? cb + normalize(cross(axb, axa + F3(0.01, 0, 0))) * Rb
+                : cb + d / l * Rb
         }
 
         var found: [(pa: F3, pb: F3)] = []
@@ -802,7 +854,10 @@ extension CPUNarrowPhase {
         var minD = Float.greatestFiniteMagnitude
         for f in found {
             let d = length(f.pa - f.pb)
-            if d < minD { minD = d; deep = f }
+            if d < minD {
+                minD = d
+                deep = f
+            }
         }
         var n = deep.pa - deep.pb
         let nl = length(n)
@@ -817,7 +872,7 @@ extension CPUNarrowPhase {
             c.featureKey = Int32(i)
             let xA = f.pa - nf * ra
             let xB = f.pb + nf * rb
-            c.rA = xA - a.positionLin     // round: world offsets
+            c.rA = xA - a.positionLin  // round: world offsets
             c.rB = xB - b.positionLin
             contacts.append(c)
         }
@@ -843,14 +898,17 @@ private func closestOnSegment(_ p: F3, _ a: F3, _ b: F3) -> F3 {
 
 extension CPUNarrowPhase {
     static func roundAnchor(_ body: CollisionProxy, _ x: F3) -> F3 {
-        body.shape == .box ? rotate(body.positionAng.conjugate, x - body.positionLin)
-                           : x - body.positionLin
+        body.shape == .box
+            ? rotate(body.positionAng.conjugate, x - body.positionLin)
+            : x - body.positionLin
     }
 
-    static func collideCapsuleSphere(_ cap: CollisionProxy, _ sph: CollisionProxy,
-                                     capsuleIsA: Bool, margin: Float,
-                                     _ contacts: inout [CPUContactPoint],
-                                     _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideCapsuleSphere(
+        _ cap: CollisionProxy, _ sph: CollisionProxy,
+        capsuleIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let (p0, p1, rc) = capsuleSegment(cap)
         let rs = sph.size.x / 2
@@ -858,8 +916,8 @@ extension CPUNarrowPhase {
         let d = sph.positionLin - q
         let dist = length(d)
         if dist > rc + rs + margin { return 0 }
-        let nCS = dist > 1e-6 ? d / dist : F3(0, 0, 1)   // capsule -> sphere
-        let n = capsuleIsA ? -nCS : nCS                   // B -> A
+        let nCS = dist > 1e-6 ? d / dist : F3(0, 0, 1)  // capsule -> sphere
+        let n = capsuleIsA ? -nCS : nCS  // B -> A
         basisOut = orthonormalBasis(n)
         var c = CPUContactPoint()
         let xCap = q + nCS * rc
@@ -872,10 +930,12 @@ extension CPUNarrowPhase {
         return 1
     }
 
-    static func collideCapsuleBox(_ cap: CollisionProxy, _ box: CollisionProxy,
-                                  capsuleIsA: Bool, margin: Float,
-                                  _ contacts: inout [CPUContactPoint],
-                                  _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideCapsuleBox(
+        _ cap: CollisionProxy, _ box: CollisionProxy,
+        capsuleIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let (p0, p1, rc) = capsuleSegment(cap)
         let half = box.size * 0.5
@@ -926,7 +986,7 @@ extension CPUNarrowPhase {
         let n = capsuleIsA ? boxToCapsule : -boxToCapsule
         basisOut = orthonormalBasis(n)
         for (i, f) in found.enumerated()
-            where dot(f.n, boxToCapsule) > 0.5 {
+        where dot(f.n, boxToCapsule) > 0.5 {
             var c = CPUContactPoint()
             c.featureKey = Int32(i)
             let xCap = f.q - boxToCapsule * rc
@@ -939,10 +999,12 @@ extension CPUNarrowPhase {
         return contacts.count
     }
 
-    static func collideCapsuleCapsule(_ a: CollisionProxy, _ b: CollisionProxy,
-                                      margin: Float,
-                                      _ contacts: inout [CPUContactPoint],
-                                      _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideCapsuleCapsule(
+        _ a: CollisionProxy, _ b: CollisionProxy,
+        margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let (a0, a1, ra) = capsuleSegment(a)
         let (b0, b1, rb) = capsuleSegment(b)
@@ -950,7 +1012,7 @@ extension CPUNarrowPhase {
         let d = pa - pb
         let dist = length(d)
         if dist > ra + rb + margin { return 0 }
-        let n = dist > 1e-6 ? d / dist : F3(0, 0, 1)   // B -> A
+        let n = dist > 1e-6 ? d / dist : F3(0, 0, 1)  // B -> A
         basisOut = orthonormalBasis(n)
         var c = CPUContactPoint()
         c.rA = pa - n * ra - a.positionLin
@@ -961,10 +1023,12 @@ extension CPUNarrowPhase {
 
     /// Torus spine sampled against the capsule segment (exact per sample) —
     /// the round-on-round bearing pair.
-    static func collideTorusCapsule(_ torus: CollisionProxy, _ cap: CollisionProxy,
-                                    torusIsA: Bool, margin: Float,
-                                    _ contacts: inout [CPUContactPoint],
-                                    _ basisOut: inout (F3, F3, F3)) -> Int {
+    static func collideTorusCapsule(
+        _ torus: CollisionProxy, _ cap: CollisionProxy,
+        torusIsA: Bool, margin: Float,
+        _ contacts: inout [CPUContactPoint],
+        _ basisOut: inout (F3, F3, F3)
+    ) -> Int {
         contacts.removeAll(keepingCapacity: true)
         let R = torus.size.x, rt = torus.size.y
         let (p0, p1, rc) = capsuleSegment(cap)
@@ -989,8 +1053,8 @@ extension CPUNarrowPhase {
         if found.isEmpty { return 0 }
         var n = best!.q - best!.b
         let l = length(n)
-        n = l > 1e-6 ? n / l : F3(0, 0, 1)               // capsule -> torus
-        let nBA = torusIsA ? n : -n                       // B -> A
+        n = l > 1e-6 ? n / l : F3(0, 0, 1)  // capsule -> torus
+        let nBA = torusIsA ? n : -n  // B -> A
         basisOut = orthonormalBasis(nBA)
         for (i, f) in found.enumerated() {
             var nf = f.q - f.b

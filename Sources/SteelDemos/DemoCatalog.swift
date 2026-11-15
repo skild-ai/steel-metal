@@ -96,115 +96,154 @@ public struct DemoCatalogEntry: Sendable {
 /// cannot run here (see `DemoCatalog.unavailable`).
 public enum DemoCatalog {
     public static let entries: [DemoCatalogEntry] = [
-        DemoCatalogEntry(name: "gaudifunicular",
-            summary: "Gaudí-style hanging funicular model: capsule-link cords carrying stone loads converge to catenary form.",
+        DemoCatalogEntry(
+            name: "gaudifunicular",
+            summary:
+                "Gaudí-style hanging funicular model: capsule-link cords carrying stone loads converge to catenary form.",
             tags: ["rigid", "articulation", "joints", "closures", "large"]),
-        DemoCatalogEntry(name: "boxofboxes",
+        DemoCatalogEntry(
+            name: "boxofboxes",
             summary: "A dense lattice of identical cubes that reads as one larger box.",
             tags: ["rigid", "stack", "contacts"]),
-        DemoCatalogEntry(name: "stack",
+        DemoCatalogEntry(
+            name: "stack",
             summary: "A single column of ten unit cubes on the ground.",
             tags: ["rigid", "stack", "contacts"]),
-        DemoCatalogEntry(name: "ratiostack",
+        DemoCatalogEntry(
+            name: "ratiostack",
             summary: "Mass-ratio stack: each box larger and heavier than the one beneath.",
             tags: ["rigid", "stack", "contacts", "mass-ratio"]),
-        DemoCatalogEntry(name: "wall",
+        DemoCatalogEntry(
+            name: "wall",
             summary: "A running-bond brick wall of 8 x 6 bricks.",
             tags: ["rigid", "stack", "contacts"]),
-        DemoCatalogEntry(name: "pyramid",
+        DemoCatalogEntry(
+            name: "pyramid",
             summary: "A two-dimensional pyramid of cubes, 8 at the base.",
             tags: ["rigid", "stack", "contacts"]),
-        DemoCatalogEntry(name: "pendulum",
+        DemoCatalogEntry(
+            name: "pendulum",
             summary: "A 20-link hinged chain with a heavy bob (100:1 mass ratio) in one exact articulation.",
             tags: ["articulation", "joints", "mass-ratio"]),
-        DemoCatalogEntry(name: "boxpile",
+        DemoCatalogEntry(
+            name: "boxpile",
             summary: "200 random cubes dropped into a pile.",
             tags: ["rigid", "contacts"]),
-        DemoCatalogEntry(name: "cardhouse",
+        DemoCatalogEntry(
+            name: "cardhouse",
             summary: "A house of leaning cards held up by friction alone.",
             tags: ["rigid", "stack", "friction"]),
-        DemoCatalogEntry(name: "fracture",
+        DemoCatalogEntry(
+            name: "fracture",
             summary: "A brick wall glued by breakable welds, struck by a heavy ball.",
             tags: ["rigid", "joints", "closures", "fracture"]),
-        DemoCatalogEntry(name: "bridge",
-            summary: "Suspension bridge: towers, capsule-link catenary cables, hangers and a segmented deck, with drops.",
+        DemoCatalogEntry(
+            name: "bridge",
+            summary:
+                "Suspension bridge: towers, capsule-link catenary cables, hangers and a segmented deck, with drops.",
             tags: ["rigid", "articulation", "joints", "closures"]),
-        DemoCatalogEntry(name: "tensegrity",
+        DemoCatalogEntry(
+            name: "tensegrity",
             summary: "A floating C-frame hanging entirely on chains.",
             tags: ["articulation", "joints", "closures"]),
-        DemoCatalogEntry(name: "chainmail",
+        DemoCatalogEntry(
+            name: "chainmail",
             summary: "Interlocking torus rings hung on flexible posts.",
             tags: ["rigid", "joints", "tori"]),
-        DemoCatalogEntry(name: "treadmill",
+        DemoCatalogEntry(
+            name: "treadmill",
             summary: "A hinged-plank conveyor driven by prescribed rotating paddle wheels, with cargo.",
             tags: ["articulation", "joints", "closures", "kinematic"]),
-        DemoCatalogEntry(name: "jenga",
+        DemoCatalogEntry(
+            name: "jenga",
             summary: "An 18-level Jenga tower of alternating three-block layers.",
             tags: ["rigid", "stack", "friction"]),
-        DemoCatalogEntry(name: "dominoes",
+        DemoCatalogEntry(
+            name: "dominoes",
             summary: "A spiral domino run kicked off by a rolling ball.",
             tags: ["rigid", "contacts", "authored-velocity"]),
-        DemoCatalogEntry(name: "car",
+        DemoCatalogEntry(
+            name: "car",
             summary: "A car with hinged torus wheels rolling down a banked track.",
             tags: ["articulation", "joints", "tori"]),
-        DemoCatalogEntry(name: "marblerun",
+        DemoCatalogEntry(
+            name: "marblerun",
             summary: "Marble roller coaster on capsule rails with a hinged windmill and seesaw.",
             tags: ["rigid", "joints", "contacts"]),
-        DemoCatalogEntry(name: "wreckingball",
+        DemoCatalogEntry(
+            name: "wreckingball",
             summary: "A crane's wrecking ball swings into a furnished open-frame building.",
             tags: ["rigid", "articulation", "joints", "closures", "large"]),
-        DemoCatalogEntry(name: "trebuchet",
+        DemoCatalogEntry(
+            name: "trebuchet",
             summary: "Counterweight trebuchet with a chain sling against a fracture-jointed castle.",
             tags: ["articulation", "joints", "closures", "fracture", "large"]),
-        DemoCatalogEntry(name: "rubegoldberg",
+        DemoCatalogEntry(
+            name: "rubegoldberg",
             summary: "Causal cascade: marble rail, chute, dominoes, seesaw, basin, ramp, tower.",
             tags: ["rigid", "contacts"]),
-        DemoCatalogEntry(name: "cargo",
+        DemoCatalogEntry(
+            name: "cargo",
             summary: "Open plastic storage totes that nest under gravity.",
             tags: ["rigid", "compound"]),
-        DemoCatalogEntry(name: "robotdrop",
+        DemoCatalogEntry(
+            name: "robotdrop",
             summary: "A free-base humanoid dummy drops onto clutter while a moving crate strikes it.",
             tags: ["robot", "articulation", "joints", "contacts", "authored-velocity"]),
-        DemoCatalogEntry(name: "spinflight",
+        DemoCatalogEntry(
+            name: "spinflight",
             summary: "Equal ballistic sphere launches with different spin rates.",
             tags: ["rigid", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "gyroflight",
+        DemoCatalogEntry(
+            name: "gyroflight",
             summary: "Torque-free anisotropic bars tumbling at three spin rates.",
             tags: ["rigid", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "precisionfall",
+        DemoCatalogEntry(
+            name: "precisionfall",
             summary: "Free fall at an altitude where one gravity step is below a Float ULP.",
             tags: ["rigid", "qualification"]),
-        DemoCatalogEntry(name: "dragpayload",
+        DemoCatalogEntry(
+            name: "dragpayload",
             summary: "Floating light links carrying heavy payloads; angular drag must not move the COM.",
             tags: ["articulation", "qualification", "damping"]),
-        DemoCatalogEntry(name: "actuatorload",
+        DemoCatalogEntry(
+            name: "actuatorload",
             summary: "Loaded servos with 5, 40 and 100 N m effort limits.",
             tags: ["robot", "articulation", "drives", "qualification"]),
-        DemoCatalogEntry(name: "fourbar",
+        DemoCatalogEntry(
+            name: "fourbar",
             summary: "Hanging parallelogram linkages with a loop closure.",
             tags: ["articulation", "joints", "closures", "qualification"]),
-        DemoCatalogEntry(name: "restitution",
+        DemoCatalogEntry(
+            name: "restitution",
             summary: "Elastic drops with slightly different impact phases.",
             tags: ["rigid", "restitution", "qualification"]),
-        DemoCatalogEntry(name: "slopefriction",
+        DemoCatalogEntry(
+            name: "slopefriction",
             summary: "Boxes on a 30-degree ramp with friction straddling the stick threshold.",
             tags: ["rigid", "friction", "qualification"]),
-        DemoCatalogEntry(name: "patchfriction",
+        DemoCatalogEntry(
+            name: "patchfriction",
             summary: "Three pads: translation, spin, and both sharing one friction budget.",
             tags: ["rigid", "friction", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "stickslip",
+        DemoCatalogEntry(
+            name: "stickslip",
             summary: "Incline between the static and kinetic friction angles: resting and sliding pads.",
             tags: ["rigid", "friction", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "seamslide",
+        DemoCatalogEntry(
+            name: "seamslide",
             summary: "Equivalent solid and tiled supports must brake identical sliders equally.",
             tags: ["rigid", "friction", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "loadedslide",
+        DemoCatalogEntry(
+            name: "loadedslide",
             summary: "A heavy payload on sliding supports; the assembly must stop without shearing.",
             tags: ["rigid", "friction", "qualification", "authored-velocity"]),
-        DemoCatalogEntry(name: "android",
+        DemoCatalogEntry(
+            name: "android",
             summary: "A destructible brick android statue held by weak breakable mortar.",
             tags: ["rigid", "joints", "closures", "fracture"]),
-        DemoCatalogEntry(name: "armsweep",
+        DemoCatalogEntry(
+            name: "armsweep",
             summary: "A three-joint servo arm sweeps keyframed targets through a row of block towers.",
             tags: ["robot", "articulation", "drives", "controller"]),
     ]

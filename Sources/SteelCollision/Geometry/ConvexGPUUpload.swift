@@ -115,16 +115,19 @@ enum ConvexGPUUploadBuilder {
                     reason: "triangle \(triangleIndex) is degenerate")
             }
             let normal = crossValue / crossLength
-            prepared.append(Prepared(
-                key: Float(crossLength), index: triangleIndex, triangle: triangle,
-                normal: normal, distance: simd_dot(normal, a)))
+            prepared.append(
+                Prepared(
+                    key: Float(crossLength), index: triangleIndex, triangle: triangle,
+                    normal: normal, distance: simd_dot(normal, a)))
         }
         prepared.sort { $0.key == $1.key ? $0.index < $1.index : $0.key > $1.key }
 
         func edgeKeys(_ triangle: SIMD3<UInt32>) -> Set<ConvexEdgeKey> {
-            [ConvexEdgeKey(triangle.x, triangle.y),
-             ConvexEdgeKey(triangle.y, triangle.z),
-             ConvexEdgeKey(triangle.z, triangle.x)]
+            [
+                ConvexEdgeKey(triangle.x, triangle.y),
+                ConvexEdgeKey(triangle.y, triangle.z),
+                ConvexEdgeKey(triangle.z, triangle.x),
+            ]
         }
         func onPlane(_ group: ConvexPlaneGroup, _ triangle: SIMD3<UInt32>) -> Bool {
             [triangle.x, triangle.y, triangle.z].allSatisfy {
@@ -144,9 +147,10 @@ enum ConvexGPUUploadBuilder {
                 groups[groupIndex].triangles.append(item.triangle)
                 groups[groupIndex].edges.formUnion(edges)
             } else {
-                groups.append(ConvexPlaneGroup(
-                    normal: item.normal, distance: item.distance,
-                    triangles: [item.triangle], edges: edges))
+                groups.append(
+                    ConvexPlaneGroup(
+                        normal: item.normal, distance: item.distance,
+                        triangles: [item.triangle], edges: edges))
             }
         }
         var merged = true
@@ -156,9 +160,9 @@ enum ConvexGPUUploadBuilder {
                 for j in (i + 1)..<max(i + 1, groups.count) {
                     let first = groups[i], second = groups[j]
                     guard simd_dot(first.normal, second.normal) > 0,
-                          simd_length(simd_cross(first.normal, second.normal)) <= normalTolerance,
-                          !first.edges.isDisjoint(with: second.edges),
-                          second.triangles.allSatisfy({ onPlane(first, $0) })
+                        simd_length(simd_cross(first.normal, second.normal)) <= normalTolerance,
+                        !first.edges.isDisjoint(with: second.edges),
+                        second.triangles.allSatisfy({ onPlane(first, $0) })
                     else { continue }
                     groups[i].triangles.append(contentsOf: second.triangles)
                     groups[i].edges.formUnion(second.edges)
@@ -174,9 +178,11 @@ enum ConvexGPUUploadBuilder {
         for (groupIndex, group) in groups.enumerated() {
             var counts: [ConvexEdgeKey: Int] = [:]
             for triangle in group.triangles {
-                for (u, v) in [(triangle.x, triangle.y),
-                               (triangle.y, triangle.z),
-                               (triangle.z, triangle.x)] {
+                for (u, v) in [
+                    (triangle.x, triangle.y),
+                    (triangle.y, triangle.z),
+                    (triangle.z, triangle.x),
+                ] {
                     counts[ConvexEdgeKey(u, v), default: 0] += 1
                 }
             }
@@ -203,8 +209,9 @@ enum ConvexGPUUploadBuilder {
                 adjacency[key]!.sort()
             }
             guard adjacency.values.allSatisfy({ $0.count == 2 }),
-                  let start = adjacency.keys.min(),
-                  let first = adjacency[start]?.first else {
+                let start = adjacency.keys.min(),
+                let first = adjacency[start]?.first
+            else {
                 throw CollisionSceneError.invalidAssetGeometry(
                     asset: stableID,
                     reason: "coplanar face \(groupIndex) is not one convex loop")
@@ -217,14 +224,16 @@ enum ConvexGPUUploadBuilder {
             while current != start && loop.count <= boundary.count {
                 loop.append(current)
                 guard let neighbours = adjacency[current],
-                      let next = neighbours.first(where: { $0 != previous }) else {
+                    let next = neighbours.first(where: { $0 != previous })
+                else {
                     break
                 }
                 previous = current
                 current = next
             }
             guard current == start, loop.count == boundary.count,
-                  Set(loop).count == boundary.count else {
+                Set(loop).count == boundary.count
+            else {
                 throw CollisionSceneError.invalidAssetGeometry(
                     asset: stableID,
                     reason: "coplanar face \(groupIndex) boundary is disconnected")
@@ -234,8 +243,9 @@ enum ConvexGPUUploadBuilder {
             var areaNormal = SIMD3<Double>.zero
             for index in loop.indices {
                 let next = loop[(index + 1) % loop.count]
-                areaNormal += simd_cross(SIMD3<Double>(vertices[Int(loop[index])]) - reference,
-                                         SIMD3<Double>(vertices[Int(next)]) - reference)
+                areaNormal += simd_cross(
+                    SIMD3<Double>(vertices[Int(loop[index])]) - reference,
+                    SIMD3<Double>(vertices[Int(next)]) - reference)
             }
             if simd_dot(areaNormal, group.normal) < 0 {
                 loop = [loop[0]] + loop.dropFirst().reversed()
@@ -243,11 +253,15 @@ enum ConvexGPUUploadBuilder {
             guard loop.count <= ConvexHullGPU.maximumSourceFaceVertices else {
                 throw CollisionSceneError.invalidAssetGeometry(
                     asset: stableID,
-                    reason: "coplanar face \(groupIndex) has \(loop.count) vertices; runtime assets support at most \(ConvexHullGPU.maximumSourceFaceVertices)")
+                    reason:
+                        "coplanar face \(groupIndex) has \(loop.count) vertices; runtime assets support at most \(ConvexHullGPU.maximumSourceFaceVertices)"
+                )
             }
-            faces.append(ConvexPolygonFace(
-                normal: F3(group.normal), distance: Float(group.distance - simd_dot(group.normal, SIMD3<Double>(origin))),
-                vertices: loop))
+            faces.append(
+                ConvexPolygonFace(
+                    normal: F3(group.normal),
+                    distance: Float(group.distance - simd_dot(group.normal, SIMD3<Double>(origin))),
+                    vertices: loop))
         }
 
         var incident: [ConvexEdgeKey: [UInt32]] = [:]
@@ -269,9 +283,10 @@ enum ConvexGPUUploadBuilder {
                     asset: stableID,
                     reason: "polygon edge \(edge.a)-\(edge.b) is not manifold")
             }
-            edges.append(ConvexPolygonEdge(
-                endpoints: SIMD2(edge.a, edge.b),
-                faces: SIMD2(adjacent[0], adjacent[1])))
+            edges.append(
+                ConvexPolygonEdge(
+                    endpoints: SIMD2(edge.a, edge.b),
+                    faces: SIMD2(adjacent[0], adjacent[1])))
         }
         return (faces, edges)
     }
@@ -280,8 +295,9 @@ enum ConvexGPUUploadBuilder {
         guard a.count == b.count else { return false }
         for (x, y) in zip(a, b) {
             guard x.x.bitPattern == y.x.bitPattern,
-                  x.y.bitPattern == y.y.bitPattern,
-                  x.z.bitPattern == y.z.bitPattern else { return false }
+                x.y.bitPattern == y.y.bitPattern,
+                x.z.bitPattern == y.z.bitPattern
+            else { return false }
         }
         return true
     }
@@ -308,18 +324,24 @@ enum ConvexGPUUploadBuilder {
         scene: PhysicsScene
     ) throws -> ConvexGPUUpload {
         var upload = ConvexGPUUpload(
-            colliderAssetIDs: [UInt32](repeating: .max,
-                                       count: scene.colliders.count),
-            colliderRanges: [SIMD2<UInt32>](repeating: .zero,
-                                            count: scene.colliders.count),
+            colliderAssetIDs: [UInt32](
+                repeating: .max,
+                count: scene.colliders.count),
+            colliderRanges: [SIMD2<UInt32>](
+                repeating: .zero,
+                count: scene.colliders.count),
             colliderLocalPositions: scene.colliders.map(\.localPosition),
-            colliderRadii: [Float](repeating: 0,
-                                   count: scene.colliders.count))
+            colliderRadii: [Float](
+                repeating: 0,
+                count: scene.colliders.count))
         var recordBySourceAssetID: [Int: Int] = [:]
         var legacyRecordBuckets: [UInt64: [Int]] = [:]
 
-        func checkedBounds(_ vertices: [F3], asset: String) throws
-            -> (F3, F3) {
+        func checkedBounds(
+            _ vertices: [F3], asset: String
+        ) throws
+            -> (F3, F3)
+        {
             guard vertices.count >= 4 else {
                 throw CollisionSceneError.invalidAssetGeometry(
                     asset: asset, reason: "requires at least four vertices")
@@ -327,8 +349,10 @@ enum ConvexGPUUploadBuilder {
             var lo = F3(repeating: Float.greatestFiniteMagnitude)
             var hi = F3(repeating: -Float.greatestFiniteMagnitude)
             for vertex in vertices {
-                guard vertex.x.isFinite && vertex.y.isFinite
-                        && vertex.z.isFinite else {
+                guard
+                    vertex.x.isFinite && vertex.y.isFinite
+                        && vertex.z.isFinite
+                else {
                     throw CollisionSceneError.invalidAssetGeometry(
                         asset: asset, reason: "contains a non-finite vertex")
                 }
@@ -418,7 +442,8 @@ enum ConvexGPUUploadBuilder {
 
         for (colliderIndex, collider) in scene.colliders.enumerated() {
             if collider.convexAssetID != nil
-                && !collider.convexHullVertices.isEmpty {
+                && !collider.convexHullVertices.isEmpty
+            {
                 throw CollisionSceneError.conflictingAssetSources(
                     collider: colliderIndex)
             }
@@ -492,7 +517,8 @@ enum ConvexGPUUploadBuilder {
                 upload.colliderLocalPositions[colliderIndex] +=
                     collider.localRotation.act(record.sourceCenter)
             } else if record.legacyVertices != nil
-                        && simd_length_squared(record.sourceCenter) > 0 {
+                && simd_length_squared(record.sourceCenter) > 0
+            {
                 // Also apply the shift for a deduplicated legacy record.
                 upload.colliderLocalPositions[colliderIndex] =
                     collider.localPosition

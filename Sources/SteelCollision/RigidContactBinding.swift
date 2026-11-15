@@ -33,8 +33,10 @@ public struct RigidContactBinding {
     ///   - worlds: solver worlds; the template is replicated that many times.
     ///   - filter: the template's filter; Newton groups and shape-pair filters are replicated with
     ///     the colliders.
-    public init(template: PhysicsScene, bodyOfSolverBody local: [Int], worlds: Int,
-                filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
+    public init(
+        template: PhysicsScene, bodyOfSolverBody local: [Int], worlds: Int,
+        filter: RigidCollisionFilter = RigidCollisionFilter()
+    ) throws {
         guard worlds >= 1 else { throw CollisionConfigurationError.invalidLayout("a binding needs at least one world") }
         guard local.allSatisfy({ template.bodies.indices.contains($0) }) else {
             throw CollisionConfigurationError.invalidLayout("a solver body maps to no body of the collision template")
@@ -57,9 +59,18 @@ public struct RigidContactBinding {
         // the first replica's copy is shared (world -1) and the others are disabled, so the broad
         // phase tests one ground against every world instead of one ground per world.
         var related = Set<Int>()
-        for joint in template.joints { related.insert(joint.bodyA); related.insert(joint.bodyB) }
-        for spring in template.springs { related.insert(spring.bodyA); related.insert(spring.bodyB) }
-        for pair in template.collisionExclusions { related.insert(pair.bodyA); related.insert(pair.bodyB) }
+        for joint in template.joints {
+            related.insert(joint.bodyA)
+            related.insert(joint.bodyB)
+        }
+        for spring in template.springs {
+            related.insert(spring.bodyA)
+            related.insert(spring.bodyB)
+        }
+        for pair in template.collisionExclusions {
+            related.insert(pair.bodyA)
+            related.insert(pair.bodyB)
+        }
         let shared = template.colliders.map { collider in
             !template.bodies[collider.body].isDynamic && !related.contains(collider.body)
         }
@@ -97,8 +108,9 @@ public struct RigidContactBinding {
 
     /// The Metal producer, configured with the export identities.
     public func makeGPUProducer(maxPairsPerBody: Int, device: MTLDevice? = nil) throws -> RigidContactGPUProducer {
-        let producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
-                                                   filter: filter)
+        let producer = try RigidContactGPUProducer(
+            scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
+            filter: filter)
         if let identities {
             try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
         }

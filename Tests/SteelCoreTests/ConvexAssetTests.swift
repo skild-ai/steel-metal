@@ -22,9 +22,9 @@ final class ConvexAssetTests: XCTestCase {
 
     private var fixtureURL: URL {
         URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // SteelCoreTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // repository
+            .deletingLastPathComponent()  // SteelCoreTests
+            .deletingLastPathComponent()  // Tests
+            .deletingLastPathComponent()  // repository
             .appendingPathComponent(
                 "Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json"
             )
@@ -56,8 +56,9 @@ final class ConvexAssetTests: XCTestCase {
             "1e3cd5db0667603d389b69cdbb3f90d411e1ce752af2964fd8b3b659cf9ff260"
         )
         XCTAssertEqual(compound.cacheKey, try compound.expectedCacheKey())
-        XCTAssertEqual(compound.digest,
-                       ConvexCompoundAsset.contentDigest(parts: compound.parts))
+        XCTAssertEqual(
+            compound.digest,
+            ConvexCompoundAsset.contentDigest(parts: compound.parts))
         XCTAssertEqual(
             compound.parts.reduce(Float.zero) { $0 + $1.volume },
             7.0,
@@ -67,14 +68,17 @@ final class ConvexAssetTests: XCTestCase {
         for part in compound.parts {
             let _: [F3] = part.vertices
             let _: [SIMD3<UInt32>] = part.triangles
-            XCTAssertEqual(part.digest, ConvexHullAsset.geometryDigest(
-                vertices: part.vertices, triangles: part.triangles
-            ))
+            XCTAssertEqual(
+                part.digest,
+                ConvexHullAsset.geometryDigest(
+                    vertices: part.vertices, triangles: part.triangles
+                ))
             XCTAssertEqual(part.stableID, "hull-" + part.digest.prefix(16))
             XCTAssertGreaterThan(part.volume, 0)
             XCTAssertGreaterThan(part.boundingRadius, 0)
-            XCTAssertEqual(part.edges.count,
-                           part.vertices.count + part.triangles.count - 2)
+            XCTAssertEqual(
+                part.edges.count,
+                part.vertices.count + part.triangles.count - 2)
         }
     }
 
@@ -112,9 +116,10 @@ final class ConvexAssetTests: XCTestCase {
         }
 
         let sparse = directory.appendingPathComponent("sparse.json")
-        XCTAssertTrue(FileManager.default.createFile(
-            atPath: sparse.path, contents: Data()
-        ))
+        XCTAssertTrue(
+            FileManager.default.createFile(
+                atPath: sparse.path, contents: Data()
+            ))
         let sparseHandle = try FileHandle(forWritingTo: sparse)
         try sparseHandle.truncate(
             atOffset: UInt64(ConvexAssetLimits.maximumEncodedBytes + 1)
@@ -136,9 +141,11 @@ final class ConvexAssetTests: XCTestCase {
         XCTAssertThrowsError(try ConvexCompoundAsset.load(from: directory)) { error in
             XCTAssertTrue(String(describing: error).contains("regular file"))
         }
-        XCTAssertThrowsError(try ConvexCompoundAsset.load(
-            from: URL(fileURLWithPath: "/dev/null")
-        )) { error in
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.load(
+                from: URL(fileURLWithPath: "/dev/null")
+            )
+        ) { error in
             XCTAssertTrue(String(describing: error).contains("regular file"))
         }
 
@@ -261,12 +268,14 @@ final class ConvexAssetTests: XCTestCase {
     func testRuntimeComplexityLimitsMatchCookerContract() throws {
         let parameters = try ConvexAssetCookerParameters(maxVerticesPerHull: 64)
         XCTAssertEqual(parameters.maxVerticesPerHull, 64)
-        XCTAssertThrowsError(try ConvexAssetCookerParameters(
-            maxVerticesPerHull: 3
-        ))
-        XCTAssertThrowsError(try ConvexAssetCookerParameters(
-            maxVerticesPerHull: ConvexAssetLimits.maximumVerticesPerHull + 1
-        ))
+        XCTAssertThrowsError(
+            try ConvexAssetCookerParameters(
+                maxVerticesPerHull: 3
+            ))
+        XCTAssertThrowsError(
+            try ConvexAssetCookerParameters(
+                maxVerticesPerHull: ConvexAssetLimits.maximumVerticesPerHull + 1
+            ))
         XCTAssertThrowsError(try ConvexAssetCookerParameters(maxHulls: 257))
         XCTAssertThrowsError(try ConvexAssetCookerParameters(seed: UInt32(Int32.max) + 1))
     }
@@ -281,38 +290,42 @@ final class ConvexAssetTests: XCTestCase {
             upAxis: compound.source.upAxis,
             bakedScale: compound.source.bakedScale
         )
-        XCTAssertThrowsError(try ConvexCompoundAsset(
-            source: forgedSource,
-            cooker: compound.cooker,
-            cacheKey: compound.cacheKey,
-            digest: compound.digest,
-            parts: compound.parts
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset(
+                source: forgedSource,
+                cooker: compound.cooker,
+                cacheKey: compound.cacheKey,
+                digest: compound.digest,
+                parts: compound.parts
+            ))
 
-        XCTAssertThrowsError(try ConvexAssetCookerMetadata(
-            algorithm: "hull",
-            backend: "coacd-python",
-            backendVersion: "1.0.11",
-            parameters: compound.cooker.parameters
-        ))
-        XCTAssertThrowsError(try ConvexAssetCookerMetadata(
-            algorithm: "coacd",
-            backend: "coacd-python",
-            backendVersion: "1.0.10",
-            parameters: compound.cooker.parameters
-        ))
+        XCTAssertThrowsError(
+            try ConvexAssetCookerMetadata(
+                algorithm: "hull",
+                backend: "coacd-python",
+                backendVersion: "1.0.11",
+                parameters: compound.cooker.parameters
+            ))
+        XCTAssertThrowsError(
+            try ConvexAssetCookerMetadata(
+                algorithm: "coacd",
+                backend: "coacd-python",
+                backendVersion: "1.0.10",
+                parameters: compound.cooker.parameters
+            ))
     }
 
     func testDuplicatePartsAreRejectedEvenWithMatchingCompoundDigest() throws {
         let compound = try ConvexCompoundAsset.decode(from: fixtureData())
         let parts = [compound.parts[0], compound.parts[0]]
-        XCTAssertThrowsError(try ConvexCompoundAsset(
-            source: compound.source,
-            cooker: compound.cooker,
-            cacheKey: compound.cacheKey,
-            digest: ConvexCompoundAsset.contentDigest(parts: parts),
-            parts: parts
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset(
+                source: compound.source,
+                cooker: compound.cooker,
+                cacheKey: compound.cacheKey,
+                digest: ConvexCompoundAsset.contentDigest(parts: parts),
+                parts: parts
+            ))
     }
 
     func testEncodedAndNestedArrayBoundsFailClosed() throws {
@@ -334,9 +347,10 @@ final class ConvexAssetTests: XCTestCase {
         first["vertices"] = vertices
         parts[0] = first
         root["parts"] = parts
-        XCTAssertThrowsError(try ConvexCompoundAsset.decode(
-            from: JSONSerialization.data(withJSONObject: root)
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.decode(
+                from: JSONSerialization.data(withJSONObject: root)
+            ))
 
         root = try XCTUnwrap(
             JSONSerialization.jsonObject(with: fixtureData()) as? [String: Any]
@@ -346,9 +360,10 @@ final class ConvexAssetTests: XCTestCase {
             parts.append(parts[0])
         }
         root["parts"] = parts
-        XCTAssertThrowsError(try ConvexCompoundAsset.decode(
-            from: JSONSerialization.data(withJSONObject: root)
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.decode(
+                from: JSONSerialization.data(withJSONObject: root)
+            ))
     }
 
     func testJSONBooleansCannotMasqueradeAsIntegersOrFloats() throws {
@@ -356,9 +371,10 @@ final class ConvexAssetTests: XCTestCase {
             JSONSerialization.jsonObject(with: fixtureData()) as? [String: Any]
         )
         root["schemaVersion"] = true
-        XCTAssertThrowsError(try ConvexCompoundAsset.decode(
-            from: JSONSerialization.data(withJSONObject: root)
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.decode(
+                from: JSONSerialization.data(withJSONObject: root)
+            ))
 
         root = try XCTUnwrap(
             JSONSerialization.jsonObject(with: fixtureData()) as? [String: Any]
@@ -370,9 +386,10 @@ final class ConvexAssetTests: XCTestCase {
         first["triangles"] = triangles
         parts[0] = first
         root["parts"] = parts
-        XCTAssertThrowsError(try ConvexCompoundAsset.decode(
-            from: JSONSerialization.data(withJSONObject: root)
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.decode(
+                from: JSONSerialization.data(withJSONObject: root)
+            ))
 
         root = try XCTUnwrap(
             JSONSerialization.jsonObject(with: fixtureData()) as? [String: Any]
@@ -382,20 +399,22 @@ final class ConvexAssetTests: XCTestCase {
         parameters["thresholdMeters"] = true
         cooker["parameters"] = parameters
         root["cooker"] = cooker
-        XCTAssertThrowsError(try ConvexCompoundAsset.decode(
-            from: JSONSerialization.data(withJSONObject: root)
-        ))
+        XCTAssertThrowsError(
+            try ConvexCompoundAsset.decode(
+                from: JSONSerialization.data(withJSONObject: root)
+            ))
     }
 
     func testSourceURIHasABoundedUTF8Representation() {
-        XCTAssertThrowsError(try ConvexAssetSourceMetadata(
-            uri: String(repeating: "a", count: ConvexAssetLimits.maximumSourceURIBytes + 1),
-            byteCount: 1,
-            sha256: String(repeating: "0", count: 64),
-            geometrySHA256: String(repeating: "1", count: 64),
-            upAxis: "z",
-            bakedScale: F3(repeating: 1)
-        ))
+        XCTAssertThrowsError(
+            try ConvexAssetSourceMetadata(
+                uri: String(repeating: "a", count: ConvexAssetLimits.maximumSourceURIBytes + 1),
+                byteCount: 1,
+                sha256: String(repeating: "0", count: 64),
+                geometrySHA256: String(repeating: "1", count: 64),
+                upAxis: "z",
+                bakedScale: F3(repeating: 1)
+            ))
     }
 
     func testSeventeenGonPrismFaceLoopExceedsPerInputClipCap() {
@@ -410,23 +429,28 @@ final class ConvexAssetTests: XCTestCase {
         var triangles: [SIMD3<UInt32>] = []
         for index in 1..<(sides - 1) {
             triangles.append(SIMD3(0, UInt32(index + 1), UInt32(index)))
-            triangles.append(SIMD3(
-                UInt32(sides), UInt32(sides + index), UInt32(sides + index + 1)
-            ))
+            triangles.append(
+                SIMD3(
+                    UInt32(sides), UInt32(sides + index), UInt32(sides + index + 1)
+                ))
         }
         for index in 0..<sides {
             let next = (index + 1) % sides
-            triangles.append(SIMD3(
-                UInt32(index), UInt32(next), UInt32(sides + next)
-            ))
-            triangles.append(SIMD3(
-                UInt32(index), UInt32(sides + next), UInt32(sides + index)
-            ))
+            triangles.append(
+                SIMD3(
+                    UInt32(index), UInt32(next), UInt32(sides + next)
+                ))
+            triangles.append(
+                SIMD3(
+                    UInt32(index), UInt32(sides + next), UInt32(sides + index)
+                ))
         }
 
-        XCTAssertThrowsError(try ConvexHullAsset.validateMergedFaceLoops(
-            vertices: vertices, triangles: triangles
-        )) { error in
+        XCTAssertThrowsError(
+            try ConvexHullAsset.validateMergedFaceLoops(
+                vertices: vertices, triangles: triangles
+            )
+        ) { error in
             XCTAssertTrue(String(describing: error).contains("\(sides) vertices"))
         }
     }
@@ -504,17 +528,18 @@ final class ConvexAssetTests: XCTestCase {
             vertices: vertices, triangles: triangles
         )
 
-        XCTAssertNoThrow(try ConvexHullAsset(
-            vertices: vertices,
-            triangles: triangles,
-            edges: edges,
-            boundsMin: origin,
-            boundsMax: origin + F3(repeating: 1),
-            boundingRadius: sqrt(3) * 0.5,
-            volume: 1.0 / 6.0,
-            centroid: origin + F3(repeating: 0.25),
-            digest: digest,
-            stableID: "hull-" + digest.prefix(16)
-        ))
+        XCTAssertNoThrow(
+            try ConvexHullAsset(
+                vertices: vertices,
+                triangles: triangles,
+                edges: edges,
+                boundsMin: origin,
+                boundsMax: origin + F3(repeating: 1),
+                boundingRadius: sqrt(3) * 0.5,
+                volume: 1.0 / 6.0,
+                centroid: origin + F3(repeating: 0.25),
+                digest: digest,
+                stableID: "hull-" + digest.prefix(16)
+            ))
     }
 }

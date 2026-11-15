@@ -18,8 +18,10 @@ extension FixedLengthJSONArray {
         let container = try decoder.singleValueContainer()
         let values = try container.decode([Scalar].self)
         guard values.count == Self.count else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription:
-                "expected an array of \(Self.count) numbers (\(Self.layout)), found \(values.count)")
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription:
+                    "expected an array of \(Self.count) numbers (\(Self.layout)), found \(values.count)")
         }
         self.init(scalars: values)
     }
@@ -33,7 +35,11 @@ extension FixedLengthJSONArray {
 /// Three numbers: a point, a direction or an RGB color.
 public struct SceneVec3: FixedLengthJSONArray, Equatable, Sendable {
     public var x: Double, y: Double, z: Double
-    public init(_ x: Double, _ y: Double, _ z: Double) { self.x = x; self.y = y; self.z = z }
+    public init(_ x: Double, _ y: Double, _ z: Double) {
+        self.x = x
+        self.y = y
+        self.z = z
+    }
     public var simd: SIMD3<Double> { SIMD3(x, y, z) }
 
     static let count = 3
@@ -68,7 +74,10 @@ public struct SceneTransform: FixedLengthJSONArray, Equatable, Sendable {
 public struct SceneMatrix3: FixedLengthJSONArray, Equatable, Sendable {
     /// Row-major entries: `m[r * 3 + c]`.
     public var m: [Double]
-    public init(rowMajor m: [Double]) { precondition(m.count == 9); self.m = m }
+    public init(rowMajor m: [Double]) {
+        precondition(m.count == 9)
+        self.m = m
+    }
     public subscript(row: Int, column: Int) -> Double { m[row * 3 + column] }
     public var diagonal: SIMD3<Double> { SIMD3(m[0], m[4], m[8]) }
     /// True when every off-diagonal entry is zero (principal axes aligned with the body frame).
@@ -85,7 +94,10 @@ public struct SceneMatrix3: FixedLengthJSONArray, Equatable, Sendable {
 public struct SceneTwist: FixedLengthJSONArray, Equatable, Sendable {
     public var linear: SIMD3<Double>
     public var angular: SIMD3<Double>
-    public init(linear: SIMD3<Double>, angular: SIMD3<Double>) { self.linear = linear; self.angular = angular }
+    public init(linear: SIMD3<Double>, angular: SIMD3<Double>) {
+        self.linear = linear
+        self.angular = angular
+    }
 
     static let count = 6
     static let layout = "vx vy vz wx wy wz"
@@ -98,7 +110,10 @@ public struct SceneTwist: FixedLengthJSONArray, Equatable, Sendable {
 public struct SceneDofDim: FixedLengthJSONArray, Equatable, Sendable {
     public var linear: Int
     public var angular: Int
-    public init(linear: Int, angular: Int) { self.linear = linear; self.angular = angular }
+    public init(linear: Int, angular: Int) {
+        self.linear = linear
+        self.angular = angular
+    }
 
     static let count = 2
     static let layout = "linear angular"
@@ -110,7 +125,10 @@ public struct SceneDofDim: FixedLengthJSONArray, Equatable, Sendable {
 public struct SceneMimicCoefficients: FixedLengthJSONArray, Equatable, Sendable {
     public var c0: Double
     public var c1: Double
-    public init(c0: Double, c1: Double) { self.c0 = c0; self.c1 = c1 }
+    public init(c0: Double, c1: Double) {
+        self.c0 = c0
+        self.c1 = c1
+    }
 
     static let count = 2
     static let layout = "c0 c1"
@@ -122,7 +140,10 @@ public struct SceneMimicCoefficients: FixedLengthJSONArray, Equatable, Sendable 
 public struct SceneShapePair: FixedLengthJSONArray, Equatable, Hashable, Sendable {
     public var a: Int
     public var b: Int
-    public init(_ a: Int, _ b: Int) { self.a = a; self.b = b }
+    public init(_ a: Int, _ b: Int) {
+        self.a = a
+        self.b = b
+    }
 
     static let count = 2
     static let layout = "shape shape"
@@ -135,7 +156,10 @@ public struct SceneShapePair: FixedLengthJSONArray, Equatable, Hashable, Sendabl
 public struct BinRange: Codable, Equatable, Hashable, Sendable {
     public var off: Int
     public var n: Int
-    public init(off: Int, n: Int) { self.off = off; self.n = n }
+    public init(off: Int, n: Int) {
+        self.off = off
+        self.n = n
+    }
 }
 
 /// Newton's `JointType` codes, as the exporter writes them in `joints.type` (and lists in

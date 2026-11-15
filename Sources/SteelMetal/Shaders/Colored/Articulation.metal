@@ -7,23 +7,23 @@
 
 // Offsets inside a link block.
 enum LinkField : uint {
-    link_motion = 0,            // JM motion subspace columns S
-    link_force = 36,            // U = I^A S
-    link_d_inverse = 72,        // D^-1, JM x JM
-    link_inertia = 108,         // articulated inertia blocks A, B, C
+    link_motion = 0,     // JM motion subspace columns S
+    link_force = 36,     // U = I^A S
+    link_d_inverse = 72, // D^-1, JM x JM
+    link_inertia = 108,  // articulated inertia blocks A, B, C
     link_bias_acceleration = 135,
     link_bias_force = 141,
-    link_velocity = 147,        // spatial velocity, also scratch
-    link_response = 153,        // split centre-of-mass response, 6 x 6 row-major
-    link_acceleration = 189,    // spatial acceleration, also scratch
-    link_joint_bias = 195,      // joint bias u, JM
+    link_velocity = 147,     // spatial velocity, also scratch
+    link_response = 153,     // split centre-of-mass response, 6 x 6 row-major
+    link_acceleration = 189, // spatial acceleration, also scratch
+    link_joint_bias = 195,   // joint bias u, JM
     link_force_scratch = 201,
     link_velocity_change = 207,
     link_origin = 213,
     link_rotation = 216,
-    link_centre = 220,          // centre of mass, world
-    link_test_impulse = 223,    // generalized test impulse, JM
-    link_joint_arm = 229,       // centre of mass minus the joint's child origin, world
+    link_centre = 220,       // centre of mass, world
+    link_test_impulse = 223, // generalized test impulse, JM
+    link_joint_arm = 229,    // centre of mass minus the joint's child origin, world
     link_response_unsplit = 232,
     link_block = 268,
 };
@@ -33,38 +33,76 @@ struct Spatial {
     float3 angular;
     float3 linear;
 };
-static inline Spatial spatial_zero() { return Spatial{float3(0), float3(0)}; }
-static inline Spatial operator+(Spatial x, Spatial y) { return Spatial{x.angular + y.angular, x.linear + y.linear}; }
-static inline Spatial operator-(Spatial x, Spatial y) { return Spatial{x.angular - y.angular, x.linear - y.linear}; }
-static inline Spatial operator*(Spatial x, float s) { return Spatial{x.angular * s, x.linear * s}; }
+static inline Spatial spatial_zero() {
+    return Spatial{float3(0), float3(0)};
+}
+static inline Spatial operator+(Spatial x, Spatial y) {
+    return Spatial{x.angular + y.angular, x.linear + y.linear};
+}
+static inline Spatial operator-(Spatial x, Spatial y) {
+    return Spatial{x.angular - y.angular, x.linear - y.linear};
+}
+static inline Spatial operator*(Spatial x, float s) {
+    return Spatial{x.angular * s, x.linear * s};
+}
 // Motion dotted with force.
-static inline float dot(Spatial motion, Spatial force) { return dot(motion.angular, force.angular) + dot(motion.linear, force.linear); }
-static inline Spatial cross_motion(Spatial v, Spatial m) { return Spatial{cross(v.angular, m.angular), cross(v.angular, m.linear) + cross(v.linear, m.angular)}; }
-static inline Spatial cross_force(Spatial v, Spatial f) { return Spatial{cross(v.angular, f.angular) + cross(v.linear, f.linear), cross(v.angular, f.linear)}; }
+static inline float dot(Spatial motion, Spatial force) {
+    return dot(motion.angular, force.angular) + dot(motion.linear, force.linear);
+}
+static inline Spatial cross_motion(Spatial v, Spatial m) {
+    return Spatial{cross(v.angular, m.angular), cross(v.angular, m.linear) + cross(v.linear, m.angular)};
+}
+static inline Spatial cross_force(Spatial v, Spatial f) {
+    return Spatial{cross(v.angular, f.angular) + cross(v.linear, f.linear), cross(v.angular, f.linear)};
+}
 // Point shifts by r = child centre - parent centre: motion parent to child, force child to parent.
-static inline Spatial shift_motion(Spatial m, float3 r) { return Spatial{m.angular, m.linear + cross(m.angular, r)}; }
-static inline Spatial shift_force(Spatial f, float3 r) { return Spatial{f.angular + cross(r, f.linear), f.linear}; }
-static inline float3x3 skew(float3 r) { return float3x3(float3(0, r.z, -r.y), float3(-r.z, 0, r.x), float3(r.y, -r.x, 0)); }
-static inline float3x3 outer(float3 x, float3 y) { return float3x3(x * y.x, x * y.y, x * y.z); }
+static inline Spatial shift_motion(Spatial m, float3 r) {
+    return Spatial{m.angular, m.linear + cross(m.angular, r)};
+}
+static inline Spatial shift_force(Spatial f, float3 r) {
+    return Spatial{f.angular + cross(r, f.linear), f.linear};
+}
+static inline float3x3 skew(float3 r) {
+    return float3x3(float3(0, r.z, -r.y), float3(-r.z, 0, r.x), float3(r.y, -r.x, 0));
+}
+static inline float3x3 outer(float3 x, float3 y) {
+    return float3x3(x * y.x, x * y.y, x * y.z);
+}
 
 // A twist or a wrench at a body's centre of mass.
-struct Twist { float3 linear, angular; };
+struct Twist {
+    float3 linear, angular;
+};
 
-struct Matrix6 { float m[36]; };
+struct Matrix6 {
+    float m[36];
+};
 
 // Inverse of the leading n x n block of a symmetric positive definite JM x JM matrix
 // (Gauss-Jordan, row-major). D is destroyed.
 static inline Matrix6 invert_spd(thread Matrix6& D, uint n) {
     Matrix6 inverse = {};
-    for (uint i = 0; i < n; i++) { inverse.m[i * JM + i] = 1.0f; }
+    for (uint i = 0; i < n; i++) {
+        inverse.m[i * JM + i] = 1.0f;
+    }
     for (uint c = 0; c < n; c++) {
         const float pivot = 1.0f / max(D.m[c * JM + c], 1e-12f);
-        for (uint k = 0; k < n; k++) { D.m[c * JM + k] *= pivot; inverse.m[c * JM + k] *= pivot; }
+        for (uint k = 0; k < n; k++) {
+            D.m[c * JM + k] *= pivot;
+            inverse.m[c * JM + k] *= pivot;
+        }
         for (uint r = 0; r < n; r++) {
-            if (r == c) { continue; }
+            if (r == c) {
+                continue;
+            }
             const float f = D.m[r * JM + c];
-            if (f == 0) { continue; }
-            for (uint k = 0; k < n; k++) { D.m[r * JM + k] -= f * D.m[c * JM + k]; inverse.m[r * JM + k] -= f * inverse.m[c * JM + k]; }
+            if (f == 0) {
+                continue;
+            }
+            for (uint k = 0; k < n; k++) {
+                D.m[r * JM + k] -= f * D.m[c * JM + k];
+                inverse.m[r * JM + k] -= f * inverse.m[c * JM + k];
+            }
         }
     }
     return inverse;
@@ -94,12 +132,14 @@ struct Articulations {
     uint link_coordinate(uint link) const { return uint(scene_f[link_record(link) + 3u].w); }
 
     // Dof table: five float4 per dof.
-    float4 dof_drive(uint dof) const { return scene_f[SF_DOF + dof * 5u]; }           // armature, stiffness, damping, effort
-    float4 dof_limit(uint dof) const { return scene_f[SF_DOF + dof * 5u + 1u]; }      // lower, upper, limited, link
-    float4 dof_passive(uint dof) const { return scene_f[SF_DOF + dof * 5u + 2u]; }    // damping, friction, velocity limit (< 0 none), scalar
+    float4 dof_drive(uint dof) const { return scene_f[SF_DOF + dof * 5u]; }      // armature, stiffness, damping, effort
+    float4 dof_limit(uint dof) const { return scene_f[SF_DOF + dof * 5u + 1u]; } // lower, upper, limited, link
+    float4 dof_passive(uint dof) const {
+        return scene_f[SF_DOF + dof * 5u + 2u];
+    } // damping, friction, velocity limit (< 0 none), scalar
     float3 dof_axis(uint dof) const { return scene_f[SF_DOF + dof * 5u + 3u].xyz; }
     bool dof_is_scalar(uint dof) const { return scene_f[SF_DOF + dof * 5u + 2u].w > 0.5f; }
-    float2 dof_spring(uint dof) const { return scene_f[SF_DOF + dof * 5u + 4u].xy; }  // stiffness, rest position
+    float2 dof_spring(uint dof) const { return scene_f[SF_DOF + dof * 5u + 4u].xy; } // stiffness, rest position
     // A dof whose velocity limit rides the fused drive clamp.
     bool dof_is_fused(uint dof) const {
         const float4 drive = dof_drive(dof);
@@ -108,17 +148,24 @@ struct Articulations {
 
     // Articulation record: first link, link count, first dof, dof count.
     uint4 articulation(uint a) const {
-        return uint4(scene_u[SU_ART + a * 4u], scene_u[SU_ART + a * 4u + 1u], scene_u[SU_ART + a * 4u + 2u], scene_u[SU_ART + a * 4u + 3u]);
+        return uint4(scene_u[SU_ART + a * 4u], scene_u[SU_ART + a * 4u + 1u], scene_u[SU_ART + a * 4u + 2u],
+                     scene_u[SU_ART + a * 4u + 3u]);
     }
     bool has_constraint(uint a) const { return scene_u[SU_ACON + a] != 0u; }
 
     // Sleep state per node (free body b is node b, articulation a is node NB + a): age, asleep,
     // union-find parent, flags.
     int node_of(int body) const {
-        if (body < 0) { return -1; }
+        if (body < 0) {
+            return -1;
+        }
         const uint kind = bodies().kind(body);
-        if (kind == body_free) { return body; }
-        if (kind == body_link || kind == body_immovable) { return int(NB) + bodies().articulation(body); }
+        if (kind == body_free) {
+            return body;
+        }
+        if (kind == body_link || kind == body_immovable) {
+            return int(NB) + bodies().articulation(body);
+        }
         return -1;
     }
     bool node_asleep(int node) const { return SLEEP == 1u && node >= 0 && art[A_SLP + uint(node) * 4u + 1u] > 0.5f; }
@@ -126,15 +173,28 @@ struct Articulations {
     // Link block access.
     uint block(uint link) const { return A_LINK + link * link_block; }
     float3 load3(uint o) const { return float3(art[o], art[o + 1u], art[o + 2u]); }
-    void store3(uint o, float3 v) { art[o] = v.x; art[o + 1u] = v.y; art[o + 2u] = v.z; }
+    void store3(uint o, float3 v) {
+        art[o] = v.x;
+        art[o + 1u] = v.y;
+        art[o + 2u] = v.z;
+    }
     Spatial load_spatial(uint o) const { return Spatial{load3(o), load3(o + 3u)}; }
-    void store_spatial(uint o, Spatial s) { store3(o, s.angular); store3(o + 3u, s.linear); }
+    void store_spatial(uint o, Spatial s) {
+        store3(o, s.angular);
+        store3(o + 3u, s.linear);
+    }
     float3x3 load_matrix(uint o) const { return float3x3(load3(o), load3(o + 3u), load3(o + 6u)); }
-    void store_matrix(uint o, float3x3 m) { store3(o, m[0]); store3(o + 3u, m[1]); store3(o + 6u, m[2]); }
+    void store_matrix(uint o, float3x3 m) {
+        store3(o, m[0]);
+        store3(o + 3u, m[1]);
+        store3(o + 6u, m[2]);
+    }
     Spatial motion_column(uint link, uint k) const { return load_spatial(block(link) + link_motion + k * 6u); }
     Spatial force_column(uint link, uint k) const { return load_spatial(block(link) + link_force + k * 6u); }
     float d_inverse(uint link, uint r, uint c) const { return art[block(link) + link_d_inverse + r * JM + c]; }
-    float4 rotation(uint link) const { return float4(load3(block(link) + link_rotation), art[block(link) + link_rotation + 3u]); }
+    float4 rotation(uint link) const {
+        return float4(load3(block(link) + link_rotation), art[block(link) + link_rotation + 3u]);
+    }
     // The articulated inertia at offset o applied to a motion vector.
     Spatial apply_inertia(uint o, Spatial m) const {
         const float3x3 A = load_matrix(o), B = load_matrix(o + 9u), C = load_matrix(o + 18u);
@@ -143,7 +203,9 @@ struct Articulations {
     // Centre of the link minus centre of its parent.
     float3 arm_from_parent(uint link) const {
         const int parent = link_parent(link);
-        if (parent < 0) { return float3(0); }
+        if (parent < 0) {
+            return float3(0);
+        }
         return load3(block(link) + link_centre) - load3(block(uint(parent)) + link_centre);
     }
     // Add a child's articulated inertia, shifted to the parent's point, into the parent's block.
@@ -174,15 +236,23 @@ struct Articulations {
             float3 p = float3(0);
             const uint type = link_type(link);
             const uint qs = A_Q + link_coordinate(link);
-            if (type == JT_REVOLUTE) { q = axis_angle(axis, art[qs]); }
-            if (type == JT_PRISMATIC) { p = axis * art[qs]; }
-            if (type == JT_BALL) { q = normalize(float4(art[qs], art[qs + 1u], art[qs + 2u], art[qs + 3u])); }
+            if (type == JT_REVOLUTE) {
+                q = axis_angle(axis, art[qs]);
+            }
+            if (type == JT_PRISMATIC) {
+                p = axis * art[qs];
+            }
+            if (type == JT_BALL) {
+                q = normalize(float4(art[qs], art[qs + 1u], art[qs + 2u], art[qs + 3u]));
+            }
             const uint d0 = link_dof(link);
             const uint linear_dofs = uint(scene_f[record + 5u].w);
             const uint angular_dofs = link_dof_count(link) - linear_dofs;
-            float3 angular_axis[3] = {};  // D6 rotation axes in the joint frame, as Newton transports them
+            float3 angular_axis[3] = {}; // D6 rotation axes in the joint frame, as Newton transports them
             if (type == JT_D6) {
-                for (uint c = 0; c < linear_dofs; c++) { p += dof_axis(d0 + c) * art[qs + c]; }
+                for (uint c = 0; c < linear_dofs; c++) {
+                    p += dof_axis(d0 + c) * art[qs + c];
+                }
                 const uint iq = qs + linear_dofs;
                 if (angular_dofs == 1u) {
                     angular_axis[0] = dof_axis(d0 + linear_dofs);
@@ -213,7 +283,8 @@ struct Articulations {
             const float3 child_position = joint_position + rotate(joint_rotation, p);
             const float4 child_frame_inverse = conjugate(scene_f[record + 4u]);
             const float4 link_q = normalize(multiply(child_rotation, child_frame_inverse));
-            const float3 link_p = child_position + rotate(child_rotation, -rotate(child_frame_inverse, scene_f[record + 3u].xyz));
+            const float3 link_p =
+                child_position + rotate(child_rotation, -rotate(child_frame_inverse, scene_f[record + 3u].xyz));
             const uint L = block(link);
             store3(L + link_origin, link_p);
             store3(L + link_rotation, link_q.xyz);
@@ -223,12 +294,19 @@ struct Articulations {
 
             const float3 axis_world = rotate(joint_rotation, axis);
             const float3 from_joint = centre - joint_position;
-            for (uint c = 0; c < JM; c++) { store_spatial(L + link_motion + c * 6u, spatial_zero()); }
-            if (type == JT_REVOLUTE) { store_spatial(L + link_motion, Spatial{axis_world, cross(axis_world, from_joint)}); }
-            if (type == JT_PRISMATIC) { store_spatial(L + link_motion, Spatial{float3(0), axis_world}); }
+            for (uint c = 0; c < JM; c++) {
+                store_spatial(L + link_motion + c * 6u, spatial_zero());
+            }
+            if (type == JT_REVOLUTE) {
+                store_spatial(L + link_motion, Spatial{axis_world, cross(axis_world, from_joint)});
+            }
+            if (type == JT_PRISMATIC) {
+                store_spatial(L + link_motion, Spatial{float3(0), axis_world});
+            }
             if (type == JT_BALL) {
                 for (uint c = 0; c < 3u; c++) {
-                    float3 e = float3(0); e[c] = 1.0f;
+                    float3 e = float3(0);
+                    e[c] = 1.0f;
                     const float3 ew = rotate(joint_rotation, e);
                     store_spatial(L + link_motion + c * 6u, Spatial{ew, cross(ew, from_joint)});
                 }
@@ -237,7 +315,8 @@ struct Articulations {
             store3(L + link_joint_arm, from_child);
             if (type == JT_D6) {
                 for (uint c = 0; c < linear_dofs; c++) {
-                    store_spatial(L + link_motion + c * 6u, Spatial{float3(0), rotate(joint_rotation, dof_axis(d0 + c))});
+                    store_spatial(L + link_motion + c * 6u,
+                                  Spatial{float3(0), rotate(joint_rotation, dof_axis(d0 + c))});
                 }
                 for (uint c = 0; c < angular_dofs; c++) {
                     const float3 ew = rotate(joint_rotation, angular_axis[c]);
@@ -248,7 +327,8 @@ struct Articulations {
                 // Joint velocity is (translation rate, angular velocity) of the joint frame, in the
                 // parent joint frame.
                 for (uint c = 0; c < 3u; c++) {
-                    float3 e = float3(0); e[c] = 1.0f;
+                    float3 e = float3(0);
+                    e[c] = 1.0f;
                     const float3 ew = rotate(joint_rotation, e);
                     store_spatial(L + link_motion + c * 6u, Spatial{float3(0), ew});
                     store_spatial(L + link_motion + (c + 3u) * 6u, Spatial{ew, cross(ew, from_child)});
@@ -272,9 +352,13 @@ struct Articulations {
             const int parent = link_parent(link);
             const uint dofs = link_dof_count(link), d0 = A_QD + link_dof(link);
             Spatial from_parent = spatial_zero();
-            if (parent >= 0) { from_parent = shift_motion(load_spatial(block(uint(parent)) + link_velocity), arm_from_parent(link)); }
+            if (parent >= 0) {
+                from_parent = shift_motion(load_spatial(block(uint(parent)) + link_velocity), arm_from_parent(link));
+            }
             Spatial joint = spatial_zero();
-            for (uint c = 0; c < dofs; c++) { joint = joint + motion_column(link, c) * art[d0 + c]; }
+            for (uint c = 0; c < dofs; c++) {
+                joint = joint + motion_column(link, c) * art[d0 + c];
+            }
             const Spatial v = from_parent + joint;
             store_spatial(L + link_velocity, v);
             Spatial bias = cross_motion(from_parent, joint);
@@ -285,7 +369,8 @@ struct Articulations {
                 float3 ca = float3(0);
                 for (uint j = linear_dofs; j < dofs; j++) {
                     for (uint i = j + 1u; i < dofs; i++) {
-                        ca += cross(motion_column(link, j).angular, motion_column(link, i).angular) * art[d0 + j] * art[d0 + i];
+                        ca += cross(motion_column(link, j).angular, motion_column(link, i).angular) * art[d0 + j]
+                              * art[d0 + i];
                     }
                 }
                 bias = bias + Spatial{ca, cross(ca, load3(L + link_joint_arm))};
@@ -298,7 +383,11 @@ struct Articulations {
                 for (uint c = 0; c < dofs; c++) {
                     const Spatial column = motion_column(link, c);
                     const float rate = art[d0 + c];
-                    if (c < linear_dofs) { vo += column.linear * rate; } else { wj += column.angular * rate; }
+                    if (c < linear_dofs) {
+                        vo += column.linear * rate;
+                    } else {
+                        wj += column.angular * rate;
+                    }
                 }
                 bias = bias + Spatial{float3(0), -cross(wj, vo)};
             }
@@ -312,7 +401,9 @@ struct Articulations {
             store_matrix(L + link_inertia + 18u, float3x3(float3(mass, 0, 0), float3(0, mass, 0), float3(0, 0, mass)));
             Spatial force = cross_force(v, apply_inertia(L + link_inertia, v));
             // A body with gravity disabled cancels its share of the base-acceleration gravity.
-            if ((body_table.flags(b) & 2u) != 0u) { force = force + Spatial{float3(0), mass * gravity}; }
+            if ((body_table.flags(b) & 2u) != 0u) {
+                force = force + Spatial{float3(0), mass * gravity};
+            }
             // Applied wrench at the link's centre of mass.
             force = force + Spatial{-load3(A_BF + uint(b) * 8u + 4u), -load3(A_BF + uint(b) * 8u)};
             // Mouse spring on a grabbed link: the free body's point spring (5 Hz, at most about 6 g)
@@ -322,12 +413,16 @@ struct Articulations {
                 const float3 r = rotate(rotation(link), params.pick_local.xyz);
                 const float3 x = load3(L + link_centre) + r;
                 const float wn = 2.0f * 3.14159265f * 5.0f;
-                float3 acceleration = wn * wn * (params.pick_target.xyz - x) - 2.0f * wn * (v.linear + cross(v.angular, r));
-                if (length(acceleration) > 60.0f) { acceleration *= 60.0f / length(acceleration); }
+                float3 acceleration =
+                    wn * wn * (params.pick_target.xyz - x) - 2.0f * wn * (v.linear + cross(v.angular, r));
+                if (length(acceleration) > 60.0f) {
+                    acceleration *= 60.0f / length(acceleration);
+                }
                 const float3x3 inverse_inertia = R * body_table.inverse_inertia(b) * transpose(R);
                 const float3x3 S = skew(r);
                 const float im = body_table.inverse_mass(b);
-                const float3x3 K = float3x3(float3(im, 0, 0), float3(0, im, 0), float3(0, 0, im)) - S * inverse_inertia * S;
+                const float3x3 K =
+                    float3x3(float3(im, 0, 0), float3(0, im, 0), float3(0, 0, im)) - S * inverse_inertia * S;
                 const float3 c0 = cross(K[1], K[2]), c1 = cross(K[2], K[0]), c2 = cross(K[0], K[1]);
                 const float3 F = transpose(float3x3(c0, c1, c2)) * acceleration / dot(K[0], c0);
                 force = force + Spatial{-cross(r, F), -F};
@@ -343,10 +438,14 @@ struct Articulations {
             const Spatial bias_force = load_spatial(L + link_bias_force);
             Matrix6 D = {};
             float u[6] = {};
-            for (uint c = 0; c < n; c++) { store_spatial(L + link_force + c * 6u, apply_inertia(L + link_inertia, motion_column(link, c))); }
+            for (uint c = 0; c < n; c++) {
+                store_spatial(L + link_force + c * 6u, apply_inertia(L + link_inertia, motion_column(link, c)));
+            }
             for (uint r = 0; r < n; r++) {
                 const uint d = link_dof(link) + r;
-                for (uint c = 0; c < n; c++) { D.m[r * JM + c] = dot(motion_column(link, r), force_column(link, c)); }
+                for (uint c = 0; c < n; c++) {
+                    D.m[r * JM + c] = dot(motion_column(link, r), force_column(link, c));
+                }
                 const float4 drive = dof_drive(d);
                 D.m[r * JM + r] += drive.x;
                 // Passive damping is implicit and never saturates.
@@ -355,7 +454,9 @@ struct Articulations {
                 float tau = -damping * art[A_QD + d] + art[A_JF + d];
                 // The passive spring is explicit, as in Steel.
                 const float2 spring = dof_spring(d);
-                if (spring.x != 0) { tau += spring.x * (spring.y - art[A_Q + link_coordinate(link) + r]); }
+                if (spring.x != 0) {
+                    tau += spring.x * (spring.y - art[A_Q + link_coordinate(link) + r]);
+                }
                 if (DRIVE_ROWS == 0u && (drive.y > 0 || drive.z > 0)) {
                     const float q = art[A_Q + link_coordinate(link) + r], qd = art[A_QD + d];
                     const float error = art[A_TGT + d] - q;
@@ -364,8 +465,10 @@ struct Articulations {
                     // inertia m), not the explicit PD torque: a stiff gain on a light joint overstates
                     // it, and the drive would chatter between the effort bounds.
                     const float m = max(D.m[r * JM + r], 1e-9f);
-                    const float next_rate = (m * qd + dt * (drive.y * error + drive.z * target_rate)) / (m + dt * drive.z + dt * dt * drive.y);
-                    const float implicit_torque = drive.y * (error - dt * next_rate) + drive.z * (target_rate - next_rate);
+                    const float next_rate = (m * qd + dt * (drive.y * error + drive.z * target_rate))
+                                            / (m + dt * drive.z + dt * dt * drive.y);
+                    const float implicit_torque =
+                        drive.y * (error - dt * next_rate) + drive.z * (target_rate - next_rate);
                     if (abs(implicit_torque) <= drive.w || drive.w <= 0) {
                         D.m[r * JM + r] += dt * dt * drive.y + dt * drive.z;
                         tau += drive.y * error - dt * drive.y * qd + drive.z * (target_rate - qd);
@@ -376,11 +479,18 @@ struct Articulations {
                 u[r] = tau - dot(motion_column(link, r), bias_force);
             }
             const Matrix6 inverse = invert_spd(D, n);
-            for (uint i = 0; i < JM * JM; i++) { art[L + link_d_inverse + i] = inverse.m[i]; }
-            for (uint r = 0; r < JM; r++) { art[L + link_joint_bias + r] = u[r]; }
+            for (uint i = 0; i < JM * JM; i++) {
+                art[L + link_d_inverse + i] = inverse.m[i];
+            }
+            for (uint r = 0; r < JM; r++) {
+                art[L + link_joint_bias + r] = u[r];
+            }
             const int parent = link_parent(link);
-            if (parent < 0) { continue; }
-            float3x3 A = load_matrix(L + link_inertia), B = load_matrix(L + link_inertia + 9u), C = load_matrix(L + link_inertia + 18u);
+            if (parent < 0) {
+                continue;
+            }
+            float3x3 A = load_matrix(L + link_inertia), B = load_matrix(L + link_inertia + 9u),
+                     C = load_matrix(L + link_inertia + 18u);
             Spatial through_joint = spatial_zero();
             for (uint r = 0; r < n; r++) {
                 const Spatial Ur = force_column(link, r);
@@ -388,13 +498,18 @@ struct Articulations {
                 for (uint c = 0; c < n; c++) {
                     const Spatial Uc = force_column(link, c);
                     const float w = d_inverse(link, r, c);
-                    A -= w * outer(Ur.angular, Uc.angular); B -= w * outer(Ur.angular, Uc.linear); C -= w * outer(Ur.linear, Uc.linear);
+                    A -= w * outer(Ur.angular, Uc.angular);
+                    B -= w * outer(Ur.angular, Uc.linear);
+                    C -= w * outer(Ur.linear, Uc.linear);
                     du += w * u[c];
                 }
                 through_joint = through_joint + Ur * du;
             }
-            store_matrix(L + link_inertia, A); store_matrix(L + link_inertia + 9u, B); store_matrix(L + link_inertia + 18u, C);
-            const Spatial handed = bias_force + apply_inertia(L + link_inertia, load_spatial(L + link_bias_acceleration)) + through_joint;
+            store_matrix(L + link_inertia, A);
+            store_matrix(L + link_inertia + 9u, B);
+            store_matrix(L + link_inertia + 18u, C);
+            const Spatial handed =
+                bias_force + apply_inertia(L + link_inertia, load_spatial(L + link_bias_acceleration)) + through_joint;
             const uint P0 = block(uint(parent));
             const float3 r = arm_from_parent(link);
             add_shifted_inertia(P0 + link_inertia, A, B, C, r);
@@ -406,13 +521,18 @@ struct Articulations {
             const uint link = info.x + k, L = block(link);
             const int parent = link_parent(link);
             Spatial from_parent = Spatial{float3(0), -gravity};
-            if (parent >= 0) { from_parent = shift_motion(load_spatial(block(uint(parent)) + link_acceleration), arm_from_parent(link)); }
+            if (parent >= 0) {
+                from_parent =
+                    shift_motion(load_spatial(block(uint(parent)) + link_acceleration), arm_from_parent(link));
+            }
             const Spatial a1 = from_parent + load_spatial(L + link_bias_acceleration);
             const uint n = link_dof_count(link);
             Spatial acceleration = a1;
             for (uint r = 0; r < n; r++) {
                 float qdd = 0;
-                for (uint c = 0; c < n; c++) { qdd += d_inverse(link, r, c) * (art[L + link_joint_bias + c] - dot(force_column(link, c), a1)); }
+                for (uint c = 0; c < n; c++) {
+                    qdd += d_inverse(link, r, c) * (art[L + link_joint_bias + c] - dot(force_column(link, c), a1));
+                }
                 const uint d = link_dof(link) + r;
                 art[A_QDH + d] = art[A_QD + d] + dt * qdd;
                 acceleration = acceleration + motion_column(link, r) * qdd;
@@ -421,9 +541,13 @@ struct Articulations {
             if (JFL == 1u) {
                 // Load-dependent joint friction: the force and torque the joint transmits under the
                 // free dynamics raise its friction bound.
-                const Spatial transmitted = apply_inertia(L + link_inertia, acceleration) + load_spatial(L + link_bias_force);
+                const Spatial transmitted =
+                    apply_inertia(L + link_inertia, acceleration) + load_spatial(L + link_bias_force);
                 const float magnitude = length(transmitted.linear) + length(transmitted.angular);
-                for (uint r = 0; r < n; r++) { const uint d = link_dof(link) + r; art[A_JFL + d] = scene_f[SF_DOF + d * 5u + 3u].w * magnitude; }
+                for (uint r = 0; r < n; r++) {
+                    const uint d = link_dof(link) + r;
+                    art[A_JFL + d] = scene_f[SF_DOF + d * 5u + 3u].w * magnitude;
+                }
             }
         }
     }
@@ -433,7 +557,8 @@ struct Articulations {
         uint count = 0;
         int l = int(link);
         while (l >= 0 && count < MAXPATH) {
-            path[count] = uint(l); count++;
+            path[count] = uint(l);
+            count++;
             l = link_parent(uint(l));
         }
         return count;
@@ -443,10 +568,18 @@ struct Articulations {
     // tau at local dof `test_dof` of path link `test_link`. Returns the link's spatial velocity
     // change and the tested dof's rate change, and fills joint_bias (the joint biases u along the
     // path) for the split term. Only the root path moves the link.
-    struct PathResponse { Spatial velocity; float rate; };
-    PathResponse respond_along_path(Spatial F, int test_link, uint test_dof, float tau,
-                                    thread float* joint_bias, thread const uint* path, uint count) const {
-        Spatial p = F * -1.0f;  // articulated bias convention: p = -f_ext
+    struct PathResponse {
+        Spatial velocity;
+        float rate;
+    };
+    PathResponse respond_along_path(Spatial F,
+                                    int test_link,
+                                    uint test_dof,
+                                    float tau,
+                                    thread float* joint_bias,
+                                    thread const uint* path,
+                                    uint count) const {
+        Spatial p = F * -1.0f; // articulated bias convention: p = -f_ext
         for (uint i = 0; i < count; i++) {
             const uint link = path[i];
             const uint n = link_dof_count(link);
@@ -458,7 +591,9 @@ struct Articulations {
             }
             for (uint r = 0; r < n; r++) {
                 float du = 0;
-                for (uint c = 0; c < n; c++) { du += d_inverse(link, r, c) * u[c]; }
+                for (uint c = 0; c < n; c++) {
+                    du += d_inverse(link, r, c) * u[c];
+                }
                 p = p + force_column(link, r) * du;
             }
             p = shift_force(p, arm_from_parent(link));
@@ -472,11 +607,15 @@ struct Articulations {
             dv = shift_motion(dv, arm_from_parent(link));
             float dq[6] = {};
             for (uint r = 0; r < n; r++) {
-                for (uint c = 0; c < n; c++) { dq[r] += d_inverse(link, r, c) * (joint_bias[i * JM + c] - dot(force_column(link, c), dv)); }
+                for (uint c = 0; c < n; c++) {
+                    dq[r] += d_inverse(link, r, c) * (joint_bias[i * JM + c] - dot(force_column(link, c), dv));
+                }
             }
             for (uint r = 0; r < n; r++) {
                 dv = dv + motion_column(link, r) * dq[r];
-                if (int(link) == test_link && r == test_dof) { out.rate = dq[r]; }
+                if (int(link) == test_link && r == test_dof) {
+                    out.rate = dq[r];
+                }
             }
         }
         out.velocity = dv;
@@ -491,82 +630,123 @@ struct Articulations {
     void compute_response(uint link, thread const uint* sharing) {
         uint path[MAXPATH] = {};
         const uint count = path_to_root(link, path);
-        float joint_bias[6 * path_dofs] = {};  // [impulse][path dof]
+        float joint_bias[6 * path_dofs] = {}; // [impulse][path dof]
         Spatial p[6];
         for (uint e = 0; e < 6u; e++) {
             float3 f = float3(0), t = float3(0);
-            if (e < 3u) { f[e] = 1.0f; } else { t[e - 3u] = 1.0f; }
-            p[e] = Spatial{-t, -f};  // articulated bias convention: p = -f_ext
+            if (e < 3u) {
+                f[e] = 1.0f;
+            } else {
+                t[e - 3u] = 1.0f;
+            }
+            p[e] = Spatial{-t, -f}; // articulated bias convention: p = -f_ext
         }
         Spatial S[6], U[6];
         float DI[36] = {};
         for (uint i = 0; i < count; i++) {
             const uint pl = path[i];
             const uint n = link_dof_count(pl);
-            for (uint c = 0; c < n; c++) { S[c] = motion_column(pl, c); U[c] = force_column(pl, c); }
-            for (uint x = 0; x < n * JM; x++) { DI[x] = art[block(pl) + link_d_inverse + x]; }
+            for (uint c = 0; c < n; c++) {
+                S[c] = motion_column(pl, c);
+                U[c] = force_column(pl, c);
+            }
+            for (uint x = 0; x < n * JM; x++) {
+                DI[x] = art[block(pl) + link_d_inverse + x];
+            }
             const float3 r = arm_from_parent(pl);
             for (uint e = 0; e < 6u; e++) {
                 float u[6] = {};
-                for (uint c = 0; c < n; c++) { u[c] = 0.0f - dot(S[c], p[e]); joint_bias[e * path_dofs + i * JM + c] = u[c]; }
+                for (uint c = 0; c < n; c++) {
+                    u[c] = 0.0f - dot(S[c], p[e]);
+                    joint_bias[e * path_dofs + i * JM + c] = u[c];
+                }
                 Spatial pe = p[e];
                 for (uint rr = 0; rr < n; rr++) {
                     float du = 0;
-                    for (uint c = 0; c < n; c++) { du += DI[rr * JM + c] * u[c]; }
+                    for (uint c = 0; c < n; c++) {
+                        du += DI[rr * JM + c] * u[c];
+                    }
                     pe = pe + U[rr] * du;
                 }
                 p[e] = shift_force(pe, r);
             }
         }
         Spatial dv[6];
-        for (uint e = 0; e < 6u; e++) { dv[e] = spatial_zero(); }
+        for (uint e = 0; e < 6u; e++) {
+            dv[e] = spatial_zero();
+        }
         for (uint ii = 0; ii < count; ii++) {
             const uint i = count - 1u - ii;
             const uint pl = path[i];
             const uint n = link_dof_count(pl);
-            for (uint c = 0; c < n; c++) { S[c] = motion_column(pl, c); U[c] = force_column(pl, c); }
-            for (uint x = 0; x < n * JM; x++) { DI[x] = art[block(pl) + link_d_inverse + x]; }
+            for (uint c = 0; c < n; c++) {
+                S[c] = motion_column(pl, c);
+                U[c] = force_column(pl, c);
+            }
+            for (uint x = 0; x < n * JM; x++) {
+                DI[x] = art[block(pl) + link_d_inverse + x];
+            }
             const float3 r = arm_from_parent(pl);
             for (uint e = 0; e < 6u; e++) {
                 Spatial d = shift_motion(dv[e], r);
                 float dq[6] = {};
                 for (uint rr = 0; rr < n; rr++) {
-                    for (uint c = 0; c < n; c++) { dq[rr] += DI[rr * JM + c] * (joint_bias[e * path_dofs + i * JM + c] - dot(U[c], d)); }
+                    for (uint c = 0; c < n; c++) {
+                        dq[rr] += DI[rr * JM + c] * (joint_bias[e * path_dofs + i * JM + c] - dot(U[c], d));
+                    }
                 }
-                for (uint rr = 0; rr < n; rr++) { d = d + S[rr] * dq[rr]; }
+                for (uint rr = 0; rr < n; rr++) {
+                    d = d + S[rr] * dq[rr];
+                }
                 dv[e] = d;
             }
         }
         float W[36] = {};
         for (uint e = 0; e < 6u; e++) {
-            W[0u * 6u + e] = dv[e].linear.x; W[1u * 6u + e] = dv[e].linear.y; W[2u * 6u + e] = dv[e].linear.z;
-            W[3u * 6u + e] = dv[e].angular.x; W[4u * 6u + e] = dv[e].angular.y; W[5u * 6u + e] = dv[e].angular.z;
+            W[0u * 6u + e] = dv[e].linear.x;
+            W[1u * 6u + e] = dv[e].linear.y;
+            W[2u * 6u + e] = dv[e].linear.z;
+            W[3u * 6u + e] = dv[e].angular.x;
+            W[4u * 6u + e] = dv[e].angular.y;
+            W[5u * 6u + e] = dv[e].angular.z;
         }
-        for (uint k = 0; k < 36u; k++) { art[block(link) + link_response_unsplit + k] = W[k]; }
+        for (uint k = 0; k < 36u; k++) {
+            art[block(link) + link_response_unsplit + k] = W[k];
+        }
         for (uint i = 0; i < count; i++) {
             const float extra = float(sharing[i]) - 1.0f;
-            if (extra <= 0) { continue; }
+            if (extra <= 0) {
+                continue;
+            }
             const uint pl = path[i];
             const uint n = link_dof_count(pl);
-            for (uint x = 0; x < n * JM; x++) { DI[x] = art[block(pl) + link_d_inverse + x]; }
+            for (uint x = 0; x < n * JM; x++) {
+                DI[x] = art[block(pl) + link_d_inverse + x];
+            }
             // t[cc] = D^-1 u_cc, then u_r . t[cc].
             float t[36] = {};
             for (uint cc = 0; cc < 6u; cc++) {
                 for (uint x = 0; x < n; x++) {
                     float v = 0;
-                    for (uint y = 0; y < n; y++) { v += DI[x * JM + y] * joint_bias[cc * path_dofs + i * JM + y]; }
+                    for (uint y = 0; y < n; y++) {
+                        v += DI[x * JM + y] * joint_bias[cc * path_dofs + i * JM + y];
+                    }
                     t[cc * 6u + x] = v;
                 }
             }
             for (uint rr = 0; rr < 6u; rr++) {
                 for (uint cc = 0; cc < 6u; cc++) {
                     float sv = 0;
-                    for (uint x = 0; x < n; x++) { sv += joint_bias[rr * path_dofs + i * JM + x] * t[cc * 6u + x]; }
+                    for (uint x = 0; x < n; x++) {
+                        sv += joint_bias[rr * path_dofs + i * JM + x] * t[cc * 6u + x];
+                    }
                     W[rr * 6u + cc] += extra * sv;
                 }
             }
         }
-        for (uint k = 0; k < 36u; k++) { art[block(link) + link_response + k] = W[k]; }
+        for (uint k = 0; k < 36u; k++) {
+            art[block(link) + link_response + k] = W[k];
+        }
     }
 
     // Diagonal of H^-1 for local dof r of a link (for joint-limit rows).
@@ -581,7 +761,8 @@ struct Articulations {
     // rows of NDA entries, and the response is H^-1 J^T.
 
     // Add the Jacobian of the velocity of link `link` at point p along three directions.
-    void add_point_jacobian(uint link, float3 p, float sign, float3 d0, float3 d1, float3 d2, uint first_dof, thread float* J) const {
+    void add_point_jacobian(
+        uint link, float3 p, float sign, float3 d0, float3 d1, float3 d2, uint first_dof, thread float* J) const {
         int l = int(link);
         while (l >= 0) {
             const uint k = uint(l);
@@ -590,7 +771,9 @@ struct Articulations {
                 const Spatial S = motion_column(k, r);
                 const float3 v = S.linear + cross(S.angular, p - c);
                 const uint i = link_dof(k) + r - first_dof;
-                J[i] += sign * dot(d0, v); J[NDA + i] += sign * dot(d1, v); J[2u * NDA + i] += sign * dot(d2, v);
+                J[i] += sign * dot(d0, v);
+                J[NDA + i] += sign * dot(d1, v);
+                J[2u * NDA + i] += sign * dot(d2, v);
             }
             l = link_parent(k);
         }
@@ -603,7 +786,8 @@ struct Articulations {
             for (uint r = 0; r < link_dof_count(k); r++) {
                 const float3 w = motion_column(k, r).angular;
                 const uint i = link_dof(k) + r - first_dof;
-                J[i] += sign * dot(d0, w); J[NDA + i] += sign * dot(d1, w);
+                J[i] += sign * dot(d0, w);
+                J[NDA + i] += sign * dot(d1, w);
             }
             l = link_parent(k);
         }
@@ -615,19 +799,27 @@ struct Articulations {
         Spatial p[MAXLP];
         float biases[MAXLP * 6];
         Spatial changes[MAXLP];
-        for (uint k = 0; k < info.y; k++) { p[k] = spatial_zero(); }
+        for (uint k = 0; k < info.y; k++) {
+            p[k] = spatial_zero();
+        }
         for (uint kk = 0; kk < info.y; kk++) {
             const uint k = info.y - 1u - kk, link = info.x + k;
             const uint n = link_dof_count(link);
             float u[6] = {};
-            for (uint r = 0; r < n; r++) { u[r] = tau[link_dof(link) + r - info.z] - dot(motion_column(link, r), p[k]); }
-            for (uint r = 0; r < 6u; r++) { biases[k * 6u + r] = u[r]; }
+            for (uint r = 0; r < n; r++) {
+                u[r] = tau[link_dof(link) + r - info.z] - dot(motion_column(link, r), p[k]);
+            }
+            for (uint r = 0; r < 6u; r++) {
+                biases[k * 6u + r] = u[r];
+            }
             const int parent = link_parent(link);
             if (parent >= 0) {
                 Spatial pp = p[k];
                 for (uint r = 0; r < n; r++) {
                     float du = 0;
-                    for (uint c = 0; c < n; c++) { du += d_inverse(link, r, c) * u[c]; }
+                    for (uint c = 0; c < n; c++) {
+                        du += d_inverse(link, r, c) * u[c];
+                    }
                     pp = pp + force_column(link, r) * du;
                 }
                 const uint pk = uint(parent) - info.x;
@@ -638,11 +830,15 @@ struct Articulations {
             const uint link = info.x + k;
             const int parent = link_parent(link);
             Spatial dv = spatial_zero();
-            if (parent >= 0) { dv = shift_motion(changes[uint(parent) - info.x], arm_from_parent(link)); }
+            if (parent >= 0) {
+                dv = shift_motion(changes[uint(parent) - info.x], arm_from_parent(link));
+            }
             const uint n = link_dof_count(link);
             float dq[6] = {};
             for (uint r = 0; r < n; r++) {
-                for (uint c = 0; c < n; c++) { dq[r] += d_inverse(link, r, c) * (biases[k * 6u + c] - dot(force_column(link, c), dv)); }
+                for (uint c = 0; c < n; c++) {
+                    dq[r] += d_inverse(link, r, c) * (biases[k * 6u + c] - dot(force_column(link, c), dv));
+                }
             }
             for (uint r = 0; r < n; r++) {
                 dv = dv + motion_column(link, r) * dq[r];

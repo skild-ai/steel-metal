@@ -25,8 +25,10 @@ public final class ExternalPlayer: Player {
     /// - Parameters:
     ///   - step: advances the simulation once; returns false when finished.
     ///   - time: the simulation's clock, for the display.
-    public init(renderScene: RenderScene, title: String, playing: Bool, time: @escaping () -> Double,
-                step: @escaping Step) {
+    public init(
+        renderScene: RenderScene, title: String, playing: Bool, time: @escaping () -> Double,
+        step: @escaping Step
+    ) {
         self.renderScene = renderScene
         self.title = title
         worlds = renderScene.worlds
@@ -63,7 +65,8 @@ public final class ExternalPlayer: Player {
     public func reset() {}
 
     public var status: PlayerStatus {
-        PlayerStatus(title: title, backend: "external", worlds: worlds, time: time(), frame: frame,
-                     isPlaying: isPlaying && !isFinished, speed: speed, error: error, notes: [])
+        PlayerStatus(
+            title: title, backend: "external", worlds: worlds, time: time(), frame: frame,
+            isPlaying: isPlaying && !isFinished, speed: speed, error: error, notes: [])
     }
 }

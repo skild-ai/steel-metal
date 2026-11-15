@@ -10,9 +10,11 @@ public struct BodyPoseRecord: Sendable {
     public var linearVelocity: F3
     public var angularVelocity: F3
 
-    public init(body: Int, position: F3, rotation: Quat,
-                linearVelocity: F3 = .zero,
-                angularVelocity: F3 = .zero) {
+    public init(
+        body: Int, position: F3, rotation: Quat,
+        linearVelocity: F3 = .zero,
+        angularVelocity: F3 = .zero
+    ) {
         self.body = body
         self.position = position
         self.rotation = rotation

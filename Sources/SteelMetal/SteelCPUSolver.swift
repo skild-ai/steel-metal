@@ -5,7 +5,7 @@ import Dispatch
 @inline(__always)
 func steelDragIntegrationTime(rate: Float, dt: Float) -> Float {
     let x = rate * dt
-    return x < 0.01 ? dt*(0.5+x*(1/12-x*x/720)) : (x / -expm1(-x)-1)/rate
+    return x < 0.01 ? dt * (0.5 + x * (1 / 12 - x * x / 720)) : (x / -expm1(-x) - 1) / rate
 }
 
 /// Mutable per-step simulation state in generalized coordinates.
@@ -38,15 +38,17 @@ public struct SteelState {
 
     @inline(__always)
     func preconditionLayout(for model: SteelModel) {
-        precondition(hasExpectedLayout(for: model),
-                     "Steel state layout does not match its model")
+        precondition(
+            hasExpectedLayout(for: model),
+            "Steel state layout does not match its model")
     }
 }
 
 @inline(__always)
 func steelPreconditionTimeStep(_ dt: Float) {
-    precondition(dt.isFinite && dt > 0,
-                 "Steel timestep must be finite and positive")
+    precondition(
+        dt.isFinite && dt > 0,
+        "Steel timestep must be finite and positive")
 }
 
 /// Backend-neutral rigid state reconstructed from reduced coordinates.
@@ -55,8 +57,10 @@ public struct SteelBodyState: Sendable {
     public let linearVelocity: F3
     public let angularVelocity: F3
 
-    public init(pose: Transform, linearVelocity: F3,
-                angularVelocity: F3) {
+    public init(
+        pose: Transform, linearVelocity: F3,
+        angularVelocity: F3
+    ) {
         self.pose = pose
         self.linearVelocity = linearVelocity
         self.angularVelocity = angularVelocity
@@ -94,37 +98,37 @@ public final class SteelCPUSolver {
 
     // ── Stage workspaces (persist across steps; sized once) ──────────────
     // Body-space (articulation-origin-centered, world-aligned)
-    var bodyQ: [Transform]           // world body frames
-    var bodyComWorld: [F3]           // world COM positions
-    var articulationOrigin: [F3]     // root COM at step start
-    var jointS: [SpatialVector]      // motion subspace per DOF
-    var bodyIs: [CompositeInertia]   // physical inertia at each body COM
-    var bodyIc: [CompositeInertia]   // subtree inertia at its composite COM
-    var bodyV: [SpatialVector]       // spatial velocity
-    var bodyA: [SpatialVector]       // physical COM/ angular bias acceleration
-    var bodyBias: [SpatialVector]    // world-aligned bias wrench at each COM
-    var bodyFt: [SpatialVector]      // accumulated wrench at each parent COM
+    var bodyQ: [Transform]  // world body frames
+    var bodyComWorld: [F3]  // world COM positions
+    var articulationOrigin: [F3]  // root COM at step start
+    var jointS: [SpatialVector]  // motion subspace per DOF
+    var bodyIs: [CompositeInertia]  // physical inertia at each body COM
+    var bodyIc: [CompositeInertia]  // subtree inertia at its composite COM
+    var bodyV: [SpatialVector]  // spatial velocity
+    var bodyA: [SpatialVector]  // physical COM/ angular bias acceleration
+    var bodyBias: [SpatialVector]  // world-aligned bias wrench at each COM
+    var bodyFt: [SpatialVector]  // accumulated wrench at each parent COM
 
     // Generalized
     var tau: [Float]
-    var qdWork: [Float]              // incoming qd feeding dynamics
+    var qdWork: [Float]  // incoming qd feeding dynamics
     let scalarDriftArts: [Bool]
     let scalarDriftJoints: [Int]
     var scalarDriftWorkspace: SteelCPUSolver?
-    var vHat: [Float]                // predictor
-    var vOut: [Float]                // solved velocity
-    var vSnap: [Float]               // position-pass velocity (split solve)
+    var vHat: [Float]  // predictor
+    var vOut: [Float]  // solved velocity
+    var vSnap: [Float]  // position-pass velocity (split solve)
 
     // Drive rows (implicit PD)
-    var driveK: [Float]              // implicit motor + passive material augmentation
+    var driveK: [Float]  // implicit motor + passive material augmentation
 
     // Per-articulation dense factorization
-    var H: [[Float]]                 // [art][d*n + c]
+    var H: [[Float]]  // [art][d*n + c]
     var preciseFactors: [[Double]] = []
     var L: [[Float]]
     let freeRotationFlows: [Bool]
     let centroidalTranslationArts: [Int]
-    var factorScale: [Float]         // reused diagonal equilibration scratch
+    var factorScale: [Float]  // reused diagonal equilibration scratch
 
     // ── Constraint rows (per world) ─────────────────────────────────────
     // Two-block sparse representation: a row touches at most two
@@ -136,9 +140,9 @@ public final class SteelCPUSolver {
     // and is shared verbatim with the Metal layout.
     final class Rows {
         var count = 0
-        var contactEnd = 0           // rows [closureEnd, contactEnd) are contacts
-        var limitEnd = 0             // rows [0, limitEnd) are joint limits
-        var closureEnd = 0           // rows [limitEnd, closureEnd) are closures
+        var contactEnd = 0  // rows [closureEnd, contactEnd) are contacts
+        var limitEnd = 0  // rows [0, limitEnd) are joint limits
+        var closureEnd = 0  // rows [limitEnd, closureEnd) are closures
         // velocity-limit rows occupy [contactEnd, count)
 
         // Manually allocated buffers, not Swift arrays. The GS sweep touches
@@ -228,20 +232,35 @@ public final class SteelCPUSolver {
         }
 
         deinit {
-            blockStart.deallocate(); blockWidth.deallocate()
-            J.deallocate(); Y.deallocate(); diag.deallocate()
-            rhs.deallocate(); rhsUnbiased.deallocate(); lambda.deallocate()
-            mu.deallocate(); phi.deallocate(); restitution.deallocate()
+            blockStart.deallocate()
+            blockWidth.deallocate()
+            J.deallocate()
+            Y.deallocate()
+            diag.deallocate()
+            rhs.deallocate()
+            rhsUnbiased.deallocate()
+            lambda.deallocate()
+            mu.deallocate()
+            phi.deallocate()
+            restitution.deallocate()
             targetVelocity.deallocate()
             contactFlags.deallocate()
-            patchSupportCount.deallocate(); patchSupport.deallocate()
-            slotBody.deallocate(); Ysplit.deallocate(); diagSplit.deallocate()
-            isPropagation.deallocate(); frictionLoad.deallocate()
-            type.deallocate(); parent.deallocate()
+            patchSupportCount.deallocate()
+            patchSupport.deallocate()
+            slotBody.deallocate()
+            Ysplit.deallocate()
+            diagSplit.deallocate()
+            isPropagation.deallocate()
+            frictionLoad.deallocate()
+            type.deallocate()
+            parent.deallocate()
         }
 
         func clear() {
-            count = 0; contactEnd = 0; limitEnd = 0; closureEnd = 0
+            count = 0
+            contactEnd = 0
+            limitEnd = 0
+            closureEnd = 0
         }
     }
 
@@ -378,27 +397,34 @@ public final class SteelCPUSolver {
 
     /// Throws `SteelConfigurationError.unsupported` for a model the
     /// configuration cannot run.
-    public convenience init(model: SteelModel, options: SteelOptions = SteelOptions(),
-                            configuration: SteelSolverConfiguration,
-                            capacity: SteelCapacity = SteelCapacity(),
-                            contactStorage: SteelContactStorage = .compatible) throws {
+    public convenience init(
+        model: SteelModel, options: SteelOptions = SteelOptions(),
+        configuration: SteelSolverConfiguration,
+        capacity: SteelCapacity = SteelCapacity(),
+        contactStorage: SteelContactStorage = .compatible
+    ) throws {
         if configuration.articulatedContactResponse == .propagation,
-           let reason = model.propagationUnsupportedReason() {
+            let reason = model.propagationUnsupportedReason()
+        {
             throw SteelConfigurationError.unsupported(reason)
         }
-        self.init(model: model, options: options, capacity: capacity,
-                  contactStorage: contactStorage,
-                  articulatedContactResponse: configuration.articulatedContactResponse)
+        self.init(
+            model: model, options: options, capacity: capacity,
+            contactStorage: contactStorage,
+            articulatedContactResponse: configuration.articulatedContactResponse)
     }
 
-    public init(model: SteelModel, options: SteelOptions = SteelOptions(),
-                capacity: SteelCapacity = SteelCapacity(),
-                contactStorage: SteelContactStorage = .compatible,
-                articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
+    public init(
+        model: SteelModel, options: SteelOptions = SteelOptions(),
+        capacity: SteelCapacity = SteelCapacity(),
+        contactStorage: SteelContactStorage = .compatible,
+        articulatedContactResponse: SteelArticulatedContactResponse = .immediate
+    ) {
         let model = model.integrated(by: options.integrator)
-        precondition(articulatedContactResponse == .immediate
-                        || model.propagationUnsupportedReason() == nil,
-                     model.propagationUnsupportedReason() ?? "")
+        precondition(
+            articulatedContactResponse == .immediate
+                || model.propagationUnsupportedReason() == nil,
+            model.propagationUnsupportedReason() ?? "")
         self.articulatedContactResponse = articulatedContactResponse
         propagationDofJoint = articulatedContactResponse == .propagation ? model.dofJoint : []
         propagationDofParent = articulatedContactResponse == .propagation ? model.dofParentLocal : []
@@ -411,7 +437,9 @@ public final class SteelCPUSolver {
                 && model.jointType[j] != SteelJointType.fixed.rawValue
         }
         freeRotationFlows = model.freeRotationFlows
-        centroidalTranslationArts = model.centroidalTranslationFlows.enumerated().compactMap { $0.element ? $0.offset : nil }
+        centroidalTranslationArts = model.centroidalTranslationFlows.enumerated().compactMap {
+            $0.element ? $0.offset : nil
+        }
         self.contactStorage = contactStorage
         self.options = options
         self.capacity = capacity
@@ -427,7 +455,10 @@ public final class SteelCPUSolver {
         bodyBias = Array(repeating: .zero, count: model.bodyCount)
         bodyFt = Array(repeating: .zero, count: model.bodyCount)
         tau = Array(repeating: 0, count: model.dofCount)
-        qdWork = tau; vHat = tau; vOut = tau; vSnap = tau
+        qdWork = tau
+        vHat = tau
+        vOut = tau
+        vSnap = tau
         driveK = tau
         H = (0..<model.articulationCount).map { art in
             let n = Int(model.articulationDofCount[art])
@@ -435,8 +466,9 @@ public final class SteelCPUSolver {
         }
         L = H
         let widest = max(6, Int(model.articulationDofCount.max() ?? 6))
-        precondition(widest <= Self.maxBlockDofs,
-                     "Steel CPU articulation exceeds the 128-DOF row block limit")
+        precondition(
+            widest <= Self.maxBlockDofs,
+            "Steel CPU articulation exceeds the 128-DOF row block limit")
         factorScale = Array(repeating: 1, count: widest)
         blockDofs = widest
         rowStride = 2 * blockDofs
@@ -448,8 +480,9 @@ public final class SteelCPUSolver {
             Array(repeating: 0, count: capacity.maxRowsPerWorld)
         }
         rowCapacityUsage = (0..<model.worldCount).map { _ in
-            SteelRowCapacityUsage(capacity: capacity.maxRowsPerWorld,
-                                 demanded: 0, emitted: 0)
+            SteelRowCapacityUsage(
+                capacity: capacity.maxRowsPerWorld,
+                demanded: 0, emitted: 0)
         }
         bodyRadius = model.bodyShape.map { shape -> Float in
             switch shape {
@@ -468,24 +501,28 @@ public final class SteelCPUSolver {
             for d in s0..<s1 { dofArt[d] = a }
         }
         articulationOfDof = dofArt
-        let pairs = steelInternalPairs(model: model, response: bodyHasResponseDof,
-                                      storage: contactStorage)
+        let pairs = steelInternalPairs(
+            model: model, response: bodyHasResponseDof,
+            storage: contactStorage)
         let pa = pairs.a, pb = pairs.b
         pairBodyA = pa
         pairBodyB = pb
         nativeFeatureSlots = Array(repeating: SteelContactFeatureSlots(), count: pa.count)
-        let externalCapacity = model.contactBodyOfShape.isEmpty
+        let externalCapacity =
+            model.contactBodyOfShape.isEmpty
             ? 0 : capacity.maxContactPairsPerWorld * model.worldCount
         contactPairWarmCapacity = max(max(pa.count, 1), externalCapacity)
         // Built-in and external collision paths are mutually exclusive and
         // share the bounded pair region. Closure rows live after it.
         closureFactors = Array(repeating: 0, count: model.closureBodyA.count * 36)
-        warmLambda = Array(repeating: 0,
-                           count: contactPairWarmCapacity
-                               * SteelWarmLayout.rowsPerPair
-                               + model.closureBodyA.count * 6)
-        closureBroken = Array(repeating: false,
-                              count: model.closureBodyA.count)
+        warmLambda = Array(
+            repeating: 0,
+            count: contactPairWarmCapacity
+                * SteelWarmLayout.rowsPerPair
+                + model.closureBodyA.count * 6)
+        closureBroken = Array(
+            repeating: false,
+            count: model.closureBodyA.count)
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
         frictionPatchHistory = Array(
@@ -493,8 +530,9 @@ public final class SteelCPUSolver {
         externalPairIdentityLimit = externalCapacity
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)
-        externalFeatureSlots = Array(repeating: SteelContactFeatureSlots(),
-                                     count: externalPairIdentityLimit)
+        externalFeatureSlots = Array(
+            repeating: SteelContactFeatureSlots(),
+            count: externalPairIdentityLimit)
         rowIdentity = (0..<model.worldCount).map { _ in
             Array(repeating: -1, count: capacity.maxRowsPerWorld)
         }
@@ -510,8 +548,9 @@ public final class SteelCPUSolver {
         invalidateMassMatrix()
         nativeFeatureSlots = Array(repeating: SteelContactFeatureSlots(), count: pairBodyA.count)
         for i in warmLambda.indices { warmLambda[i] = 0 }
-        closureBroken = Array(repeating: false,
-                              count: model.closureBodyA.count)
+        closureBroken = Array(
+            repeating: false,
+            count: model.closureBodyA.count)
         for world in rows.indices {
             for i in 0..<capacity.maxRowsPerWorld {
                 rows[world].lambda[i] = 0
@@ -558,10 +597,13 @@ public final class SteelCPUSolver {
     /// Publish authored scene-body states through the backend-neutral app
     /// boundary. The explicit map prevents Steel's tree-first body ordering
     /// from leaking into rendering or collision generation.
-    public func bodyPoseStream(_ state: SteelState,
-                               sceneBodyOfSteelBody: [Int]) -> BodyPoseStream {
-        precondition(sceneBodyOfSteelBody.count == model.bodyCount,
-                     "Steel body map does not match model")
+    public func bodyPoseStream(
+        _ state: SteelState,
+        sceneBodyOfSteelBody: [Int]
+    ) -> BodyPoseStream {
+        precondition(
+            sceneBodyOfSteelBody.count == model.bodyCount,
+            "Steel body map does not match model")
         updateBodyMotion(state)
         let dynamic = (0..<model.bodyCount).map { body -> BodyPoseRecord in
             let art = Int(model.jointArticulation[jointOfBody(body)])
@@ -583,9 +625,11 @@ public final class SteelCPUSolver {
     /// applied torques (tau += J_pointᵀ f), including velocity damping at
     /// the grabbed point. General over the kinematic chain, so links of
     /// ropes and articulations drag correctly, not just free bodies.
-    public func applyPointSpring(body: Int, localAnchor: F3, worldTarget: F3,
-                                 stiffness: Float, damping: Float,
-                                 state: inout SteelState) {
+    public func applyPointSpring(
+        body: Int, localAnchor: F3, worldTarget: F3,
+        stiffness: Float, damping: Float,
+        state: inout SteelState
+    ) {
         updateBodyMotion(state)
         let point = bodyQ[body].point(localAnchor)
         var joint = jointOfBody(body)
@@ -616,21 +660,27 @@ public final class SteelCPUSolver {
         let qs = Int(model.jointQStart[j])
         switch type {
         case .prismatic:
-            return Transform(position: model.jointAxis[j] * q[qs],
-                             rotation: Quat(real: 1, imag: .zero))
+            return Transform(
+                position: model.jointAxis[j] * q[qs],
+                rotation: Quat(real: 1, imag: .zero))
         case .revolute:
-            return Transform(position: .zero,
-                             rotation: Quat(angle: q[qs], axis: model.jointAxis[j]))
+            return Transform(
+                position: .zero,
+                rotation: Quat(angle: q[qs], axis: model.jointAxis[j]))
         case .fixed:
             return .identity
         case .ball:
-            return Transform(position: .zero,
-                             rotation: Quat(ix: q[qs], iy: q[qs + 1],
-                                            iz: q[qs + 2], r: q[qs + 3]))
+            return Transform(
+                position: .zero,
+                rotation: Quat(
+                    ix: q[qs], iy: q[qs + 1],
+                    iz: q[qs + 2], r: q[qs + 3]))
         case .free:
-            return Transform(position: F3(q[qs], q[qs + 1], q[qs + 2]),
-                             rotation: Quat(ix: q[qs + 3], iy: q[qs + 4],
-                                            iz: q[qs + 5], r: q[qs + 6]))
+            return Transform(
+                position: F3(q[qs], q[qs + 1], q[qs + 2]),
+                rotation: Quat(
+                    ix: q[qs + 3], iy: q[qs + 4],
+                    iz: q[qs + 5], r: q[qs + 6]))
         }
     }
 
@@ -683,7 +733,7 @@ public final class SteelCPUSolver {
 
     /// Motion-subspace and velocity recursion for one articulation. FK must
     /// have populated body poses and the articulation solve-frame origin.
-    func motionSweep(_ state:SteelState, art: Int) {
+    func motionSweep(_ state: SteelState, art: Int) {
         let origin = articulationOrigin[art]
         let jStart = Int(model.articulationJointStart[art])
         let jEnd = Int(model.articulationJointStart[art + 1])
@@ -714,7 +764,8 @@ public final class SteelCPUSolver {
                 break
             case .ball:
                 for a in 0..<3 {
-                    var e = F3.zero; e[a] = 1
+                    var e = F3.zero
+                    e[a] = 1
                     let axis = rot.act(e)
                     jointS[ds + a] = SpatialVector(lin: .zero, ang: axis)
                         .twistTranslated(destMinusSource: -anchorLocal)
@@ -724,14 +775,16 @@ public final class SteelCPUSolver {
                 // Public convention: (v_com_world, ω_world), with the
                 // basis rotated by the authored root-anchor rotation.
                 for a in 0..<3 {
-                    var e = F3.zero; e[a] = 1
+                    var e = F3.zero
+                    e[a] = 1
                     let axis = rot.act(e)
                     jointS[ds + a] = SpatialVector(lin: axis, ang: .zero)
                     jointS[ds + 3 + a] = SpatialVector(lin: .zero, ang: axis)
                 }
                 let vLocal = F3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2])
-                let wLocal = F3(qdWork[ds + 3], qdWork[ds + 4],
-                                qdWork[ds + 5])
+                let wLocal = F3(
+                    qdWork[ds + 3], qdWork[ds + 4],
+                    qdWork[ds + 5])
                 vj = SpatialVector(lin: rot.act(vLocal), ang: rot.act(wLocal))
             }
 
@@ -747,41 +800,47 @@ public final class SteelCPUSolver {
                 } else {
                     // Preserve the existing non-root free-joint coordinate
                     // convention through an explicit spatial/physical conversion.
-                    let pc=bodyComWorld[parent]-origin,cc=bodyComWorld[child]-origin
-                    let vp=vParent.lin+simd_cross(vParent.ang,pc)
-                    let parentSpatial=SpatialVector(lin:aParent.lin-simd_cross(aParent.ang,pc)-simd_cross(vParent.ang,vp),ang:aParent.ang)
-                    let spatial=parentSpatial+v.crossMotion(vj)
-                    let vc=v.lin+simd_cross(v.ang,cc)
-                    bodyA[child]=SpatialVector(lin:spatial.lin+simd_cross(spatial.ang,cc)+simd_cross(v.ang,vc),ang:spatial.ang)
+                    let pc = bodyComWorld[parent] - origin, cc = bodyComWorld[child] - origin
+                    let vp = vParent.lin + simd_cross(vParent.ang, pc)
+                    let parentSpatial = SpatialVector(
+                        lin: aParent.lin - simd_cross(aParent.ang, pc) - simd_cross(vParent.ang, vp), ang: aParent.ang)
+                    let spatial = parentSpatial + v.crossMotion(vj)
+                    let vc = v.lin + simd_cross(v.ang, cc)
+                    bodyA[child] = SpatialVector(
+                        lin: spatial.lin + simd_cross(spatial.ang, cc) + simd_cross(v.ang, vc), ang: spatial.ang)
                 }
             } else {
-                let r=childCOMOffset(j,state:state)
-                let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
-                let relativeLinear=type == .prismatic ? vj.lin:simd_cross(vj.ang,childArm)
-                let linear=aParent.lin+simd_cross(aParent.ang,r)
-                    + simd_cross(vParent.ang,simd_cross(vParent.ang,r))
-                    + 2*simd_cross(vParent.ang,relativeLinear)
-                    + simd_cross(vj.ang,simd_cross(vj.ang,childArm))
-                bodyA[child]=SpatialVector(lin:linear,ang:aParent.ang+simd_cross(vParent.ang,vj.ang))
+                let r = childCOMOffset(j, state: state)
+                let childArm = bodyQ[child].rotation.act(model.bodyCom[child] - model.jointXc[j].position)
+                let relativeLinear = type == .prismatic ? vj.lin : simd_cross(vj.ang, childArm)
+                let linear =
+                    aParent.lin + simd_cross(aParent.ang, r)
+                    + simd_cross(vParent.ang, simd_cross(vParent.ang, r))
+                    + 2 * simd_cross(vParent.ang, relativeLinear)
+                    + simd_cross(vj.ang, simd_cross(vj.ang, childArm))
+                bodyA[child] = SpatialVector(lin: linear, ang: aParent.ang + simd_cross(vParent.ang, vj.ang))
             }
         }
     }
 
     /// Parent COM -> child COM, assembled from local joint geometry.
     /// World-aligned, but independent of the world's translation.
-    func childCOMOffset(_ j:Int,state:SteelState)->F3 {
-        let parent=Int(model.jointParent[j]),child=Int(model.jointChild[j])
-        let type=SteelJointType(rawValue:model.jointType[j])!
-        if type == .free, parent >= 0 {return bodyComWorld[child]-bodyComWorld[parent]}
-        var joint=model.jointXp[j]
-        let parentArm:F3
-        if parent>=0 {
-            parentArm=bodyQ[parent].rotation.act(joint.position-model.bodyCom[parent])
-            joint=bodyQ[parent]*joint
-        } else {parentArm=joint.position}
-        let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
-        let slide=type == .prismatic ? joint.rotation.act(model.jointAxis[j])*state.q[Int(model.jointQStart[j])]:.zero
-        return parentArm+slide+childArm
+    func childCOMOffset(_ j: Int, state: SteelState) -> F3 {
+        let parent = Int(model.jointParent[j]), child = Int(model.jointChild[j])
+        let type = SteelJointType(rawValue: model.jointType[j])!
+        if type == .free, parent >= 0 { return bodyComWorld[child] - bodyComWorld[parent] }
+        var joint = model.jointXp[j]
+        let parentArm: F3
+        if parent >= 0 {
+            parentArm = bodyQ[parent].rotation.act(joint.position - model.bodyCom[parent])
+            joint = bodyQ[parent] * joint
+        } else {
+            parentArm = joint.position
+        }
+        let childArm = bodyQ[child].rotation.act(model.bodyCom[child] - model.jointXc[j].position)
+        let slide =
+            type == .prismatic ? joint.rotation.act(model.jointAxis[j]) * state.q[Int(model.jointQStart[j])] : .zero
+        return parentArm + slide + childArm
     }
 
     /// Single-articulation ID sweep (articulations are independent; the
@@ -818,18 +877,22 @@ public final class SteelCPUSolver {
                 let vCom = v.lin + simd_cross(v.ang, comLocal)
                 let aCom = a.lin
                 let angularMomentum = rotation.act(principal * rotation.inverse.act(v.ang))
-                let rootDrag = model.jointParent[j] < 0 && model.jointType[j] == SteelJointType.free.rawValue
+                let rootDrag =
+                    model.jointParent[j] < 0 && model.jointType[j] == SteelJointType.free.rawValue
                     ? rootRate : 0
                 let angularRate = max(rootDrag, model.authoredAngularDamping, 0)
                 let angularScale = 1 + dampingTime * angularRate
-                let angularForce = rotation.act(principal * rotation.inverse.act(a.ang))
+                let angularForce =
+                    rotation.act(principal * rotation.inverse.act(a.ang))
                     + (freeDrift && freeRotationFlows[art] ? .zero : simd_cross(v.ang, angularMomentum))
                 let drag = step > 0 ? m * linearRate : 0
                 let force = m * (aCom - gravity * model.bodyGravityScale[child]) + drag * vCom
-                bodyBias[child] = SpatialVector(lin: force,
+                bodyBias[child] = SpatialVector(
+                    lin: force,
                     ang: angularForce + (step > 0 ? angularRate : 0) * angularMomentum)
                 let R = simd_float3x3(rotation)
-                bodyIs[child] = CompositeInertia(mass: m * linearScale,
+                bodyIs[child] = CompositeInertia(
+                    mass: m * linearScale,
                     center: comLocal,
                     rotational: R * simd_float3x3(diagonal: principal * angularScale) * R.transpose)
             }
@@ -858,17 +921,19 @@ public final class SteelCPUSolver {
             let f = bodyBias[child] + bodyFt[child]
             let ds = Int(model.jointQdStart[j])
             let de = Int(model.jointQdStart[j + 1])
-            let type=SteelJointType(rawValue:model.jointType[j])!
-            let childArm=bodyQ[child].rotation.act(model.bodyCom[child]-model.jointXc[j].position)
-            let comLocal=bodyComWorld[child]-articulationOrigin[art]
+            let type = SteelJointType(rawValue: model.jointType[j])!
+            let childArm = bodyQ[child].rotation.act(model.bodyCom[child] - model.jointXc[j].position)
+            let comLocal = bodyComWorld[child] - articulationOrigin[art]
             for d in ds..<de {
-                let s=jointS[d]
-                let linear=type == .revolute || type == .ball ? simd_cross(s.ang,childArm)
-                    : type == .free ? s.lin+simd_cross(s.ang,comLocal):s.lin
-                tau[d] = -(simd_dot(linear,f.lin)+simd_dot(s.ang,f.ang))+state.appliedTau[d]
+                let s = jointS[d]
+                let linear =
+                    type == .revolute || type == .ball
+                    ? simd_cross(s.ang, childArm)
+                    : type == .free ? s.lin + simd_cross(s.ang, comLocal) : s.lin
+                tau[d] = -(simd_dot(linear, f.lin) + simd_dot(s.ang, f.ang)) + state.appliedTau[d]
             }
             if parent >= 0 {
-                let shifted=SpatialVector(lin:f.lin,ang:f.ang+simd_cross(childCOMOffset(j,state:state),f.lin))
+                let shifted = SpatialVector(lin: f.lin, ang: f.ang + simd_cross(childCOMOffset(j, state: state), f.lin))
                 bodyFt[parent] = bodyFt[parent] + shifted
             }
         }
@@ -888,18 +953,19 @@ public final class SteelCPUSolver {
             tau[d] -= (c + dt * k) * state.qd[d]
         }
         for j in jStart..<jEnd {
-            guard model.jointQdStart[j+1] > model.jointQdStart[j] else { continue }
+            guard model.jointQdStart[j + 1] > model.jointQdStart[j] else { continue }
             let d = Int(model.jointQdStart[j]), q = Int(model.jointQStart[j])
             let k = model.passiveStiffness[d]
             if k > 0 {
                 if model.jointType[j] == SteelJointType.ball.rawValue {
-                    var r = SIMD4(state.q[q], state.q[q+1], state.q[q+2], state.q[q+3])
+                    var r = SIMD4(state.q[q], state.q[q + 1], state.q[q + 2], state.q[q + 3])
                     if r.w < 0 { r = -r }
                     let v = F3(r.x, r.y, r.z), n = simd_length(v)
                     let error = n > 1e-7 ? v * (2 * atan2(n, r.w) / n) : 2 * v
-                    for axis in 0..<3 { tau[d+axis] -= k * error[axis] }
+                    for axis in 0..<3 { tau[d + axis] -= k * error[axis] }
                 } else if model.jointType[j] == SteelJointType.revolute.rawValue
-                            || model.jointType[j] == SteelJointType.prismatic.rawValue {
+                    || model.jointType[j] == SteelJointType.prismatic.rawValue
+                {
                     tau[d] -= k * state.q[q]
                 }
             }
@@ -921,11 +987,13 @@ public final class SteelCPUSolver {
             var positionError = state.q[c] - state.targetPos[d]
             if type == .revolute {
                 let twoPi = 2 * Float.pi
-                positionError -= twoPi
+                positionError -=
+                    twoPi
                     * ((positionError + .pi) / twoPi).rounded(.down)
             }
-            var u0 = -(ke * (positionError + dt * state.qd[d])
-                       + kd * (state.qd[d] - state.targetVel[d]))
+            var u0 =
+                -(ke * (positionError + dt * state.qd[d])
+                + kd * (state.qd[d] - state.targetVel[d]))
             let cap = model.effortLimit[d]
             if cap.isFinite { u0 = max(-cap, min(cap, u0)) }
             driveK[d] += K
@@ -999,8 +1067,9 @@ public final class SteelCPUSolver {
     func factorize() {
         if scalarDriftArts.contains(true) { factorizePhysicalMass() }
         for art in 0..<model.articulationCount where !scalarDriftArts[art] {
-            choleskyInPlace(from:H[art],into:&L[art],scale:&factorScale,
-                n:Int(model.articulationDofCount[art]))
+            choleskyInPlace(
+                from: H[art], into: &L[art], scale: &factorScale,
+                n: Int(model.articulationDofCount[art]))
         }
     }
 
@@ -1009,8 +1078,10 @@ public final class SteelCPUSolver {
         choleskyInPlace(from: A, into: &Lout, scale: &scale, n: n)
     }
 
-    private func choleskyInPlace(from A: [Float], into Lout: inout [Float],
-                                 scale: inout [Float], n: Int) {
+    private func choleskyInPlace(
+        from A: [Float], into Lout: inout [Float],
+        scale: inout [Float], n: Int
+    ) {
         // Diagonal equilibration keeps a heavy payload from setting the
         // numerical pivot floor for every light link in its chain. Factor
         // B = D^-1 A D^-1 (unit diagonal), then store D*chol(B), which is
@@ -1037,7 +1108,8 @@ public final class SteelCPUSolver {
                 let invScaleI = 1 / scale[i]
                 var v = A[i * n + j] * invScaleI * invScaleJ
                 for k in 0..<j {
-                    v -= (Lout[i * n + k] * invScaleI)
+                    v -=
+                        (Lout[i * n + k] * invScaleI)
                         * (Lout[j * n + k] * invScaleJ)
                 }
                 Lout[i * n + j] = scale[i] * v * invRoot
@@ -1050,7 +1122,7 @@ public final class SteelCPUSolver {
         let n = Int(model.articulationDofCount[art])
         if !preciseFactors.isEmpty && !preciseFactors[art].isEmpty {
             x.withUnsafeMutableBufferPointer { buffer in
-                if let values = buffer.baseAddress { solvePhysicalMass(art:art,values:values,base:base,count:n) }
+                if let values = buffer.baseAddress { solvePhysicalMass(art: art, values: values, base: base, count: n) }
             }
             return
         }
@@ -1069,11 +1141,11 @@ public final class SteelCPUSolver {
 
     func predictor(_ state: SteelState, dt: Float) {
         for art in 0..<model.articulationCount {
-            solveInPlace(art: art, &tau,
-                         base: Int(model.articulationDofStart[art]))
+            solveInPlace(
+                art: art, &tau,
+                base: Int(model.articulationDofStart[art]))
         }
         for d in 0..<model.dofCount { vHat[d] = qdWork[d] + tau[d] * dt }
     }
-
 
 }

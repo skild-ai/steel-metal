@@ -26,8 +26,11 @@ public struct PullMarks: Equatable {
             let eye = view * SIMD4(point, 1)
             guard -eye.z > 1e-6 else { return nil }
             let clip = projection * eye
-            return (CGPoint(x: CGFloat(clip.x / clip.w + 1) / 2 * size.width,
-                            y: CGFloat(1 - clip.y / clip.w) / 2 * size.height), -eye.z)
+            return (
+                CGPoint(
+                    x: CGFloat(clip.x / clip.w + 1) / 2 * size.width,
+                    y: CGFloat(1 - clip.y / clip.w) / 2 * size.height), -eye.z
+            )
         }
         guard let grab = place(line.grab), let target = place(line.target) else { return nil }
         self.grab = grab.point
@@ -47,8 +50,10 @@ public struct PullMarks: Equatable {
         context.move(to: grab)
         context.addLine(to: target)
         context.strokePath()
-        context.fillEllipse(in: CGRect(x: target.x - dotRadius, y: target.y - dotRadius,
-                                       width: 2 * dotRadius, height: 2 * dotRadius))
+        context.fillEllipse(
+            in: CGRect(
+                x: target.x - dotRadius, y: target.y - dotRadius,
+                width: 2 * dotRadius, height: 2 * dotRadius))
     }
 }
 

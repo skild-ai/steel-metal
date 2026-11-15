@@ -95,8 +95,10 @@ extension SceneDescription {
         public var isLoopClosure = false
         public var mimic: Mimic?
 
-        public init(name: String, kind: Kind, parent: Int?, child: Int, parentFrame: ScenePose = .identity,
-                    childFrame: ScenePose = .identity, dofs: [Dof]? = nil) {
+        public init(
+            name: String, kind: Kind, parent: Int?, child: Int, parentFrame: ScenePose = .identity,
+            childFrame: ScenePose = .identity, dofs: [Dof]? = nil
+        ) {
             self.name = name
             self.kind = kind
             self.parent = parent
@@ -120,10 +122,13 @@ extension SceneDescription {
         }
 
         /// A revolute joint about `axis` (joint frame).
-        public static func revolute(_ name: String, parent: Int?, child: Int, parentFrame: ScenePose,
-                                    childFrame: ScenePose = .identity, axis: SIMD3<Double>) -> Joint {
-            Joint(name: name, kind: .revolute, parent: parent, child: child, parentFrame: parentFrame,
-                  childFrame: childFrame, dofs: [Dof(axis: axis)])
+        public static func revolute(
+            _ name: String, parent: Int?, child: Int, parentFrame: ScenePose,
+            childFrame: ScenePose = .identity, axis: SIMD3<Double>
+        ) -> Joint {
+            Joint(
+                name: name, kind: .revolute, parent: parent, child: child, parentFrame: parentFrame,
+                childFrame: childFrame, dofs: [Dof(axis: axis)])
         }
 
         /// A free joint placing `child` at `pose` in the world.
@@ -135,9 +140,13 @@ extension SceneDescription {
         }
 
         /// A fixed joint welding `child` to `parent` (nil: the world) at `pose`.
-        public static func fixed(_ name: String, parent: Int?, child: Int, parentFrame: ScenePose,
-                                 childFrame: ScenePose = .identity) -> Joint {
-            Joint(name: name, kind: .fixed, parent: parent, child: child, parentFrame: parentFrame, childFrame: childFrame)
+        public static func fixed(
+            _ name: String, parent: Int?, child: Int, parentFrame: ScenePose,
+            childFrame: ScenePose = .identity
+        ) -> Joint {
+            Joint(
+                name: name, kind: .fixed, parent: parent, child: child, parentFrame: parentFrame, childFrame: childFrame
+            )
         }
     }
 
@@ -176,8 +185,10 @@ extension SceneDescription {
         /// Force or torque bound, N or N m; nil: unbounded.
         public var maxForce: Double?
 
-        public init(stiffness: Double, damping: Double, targetPosition: Double = 0, targetVelocity: Double = 0,
-                    maxForce: Double? = nil) {
+        public init(
+            stiffness: Double, damping: Double, targetPosition: Double = 0, targetVelocity: Double = 0,
+            maxForce: Double? = nil
+        ) {
             self.stiffness = stiffness
             self.damping = damping
             self.targetPosition = targetPosition

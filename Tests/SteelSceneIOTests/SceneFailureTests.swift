@@ -81,7 +81,9 @@ final class SceneFailureTests: XCTestCase {
                 o.removeValue(forKey: key)
             }
             var joints = o["joints"] as! [String: Any]
-            for key in ["target_mode", "damping", "dof_dim", "label", "articulation_start", "passive_damping", "target_q"] {
+            for key in [
+                "target_mode", "damping", "dof_dim", "label", "articulation_start", "passive_damping", "target_q",
+            ] {
                 joints.removeValue(forKey: key)
             }
             o["joints"] = joints

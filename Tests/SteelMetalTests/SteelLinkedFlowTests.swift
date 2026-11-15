@@ -17,11 +17,15 @@ final class SteelLinkedFlowTests: XCTestCase {
     // to freeze omega while r kept growing, creating angular momentum.
     func testRadialSliderConservesAnalyticEnergyAndAngularMomentum() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        let art = SteelArticulation(bodies: [
-            SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
-            SteelBody(mass: 1, inertia: F3(repeating: 0.01))], joints: [
-            SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1)),
-            SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(1, 0, 0))])
+        let art = SteelArticulation(
+            bodies: [
+                SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
+                SteelBody(mass: 1, inertia: F3(repeating: 0.01)),
+            ],
+            joints: [
+                SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1)),
+                SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(1, 0, 0)),
+            ])
         var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
         model.groundEnabled = false
         let gpu = try SteelMetalSolver(model: model, options: options())
@@ -47,7 +51,7 @@ final class SteelLinkedFlowTests: XCTestCase {
 
     func testFastChainAgainstIndependentTrajectoryAndLongHorizonEnergy() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        let oracle = SteelBallChainDoubleReference(links: 12,trajectoryLoading:0)
+        let oracle = SteelBallChainDoubleReference(links: 12, trajectoryLoading: 0)
         var reference = oracle.initial()
         for _ in 0..<1920 { oracle.step(&reference, 1.0 / 1920) }
         let expectedVelocity = reference.v.flatMap { [$0.x, $0.y, $0.z] }
@@ -62,7 +66,8 @@ final class SteelLinkedFlowTests: XCTestCase {
             state.qd[0] = 12
             for joint in 1..<12 { state.qd[3 * joint + joint % 2] = 0.24 }
             let initialEnergy = audit.measure(reader, state).energy
-            let gpu = try SteelMetalSolver(model: model, options: options,
+            let gpu = try SteelMetalSolver(
+                model: model, options: options,
                 capacity: SteelCapacity(maxRowsPerWorld: 8))
             gpu.upload(state)
             var peakEnergyError = 0.0
@@ -94,7 +99,8 @@ final class SteelLinkedFlowTests: XCTestCase {
         limited.joints[0].velocityLimit = 10
         var model = SteelModel(articulations: [limited, chain], worlds: 1, gravity: .zero)
         model.groundEnabled = false
-        let gpu = try SteelMetalSolver(model: model, options: options(),
+        let gpu = try SteelMetalSolver(
+            model: model, options: options(),
             capacity: SteelCapacity(maxRowsPerWorld: 8))
         let second = Int(model.articulationDofStart[1])
         let initial = SteelState(model: model)
@@ -138,7 +144,8 @@ final class SteelLinkedFlowTests: XCTestCase {
         var initial = SteelState(model: model)
         for art in 0..<3 { initial.qd[Int(model.articulationDofStart[art])] = 12 }
         func make() throws -> SteelMetalSolver {
-            let gpu = try SteelMetalSolver(model: model, options: options(),
+            let gpu = try SteelMetalSolver(
+                model: model, options: options(),
                 capacity: SteelCapacity(maxRowsPerWorld: 8))
             gpu.upload(initial)
             return gpu
@@ -152,16 +159,20 @@ final class SteelLinkedFlowTests: XCTestCase {
         let before = Array(UnsafeBufferPointer(start: intervals, count: 3))
         flow.failed.contents().assumingMemoryBound(to: UInt32.self)[1] = 1
         func buffer<T>(_ values: [T]) -> MTLBuffer {
-            values.withUnsafeBytes { gpu.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)! }
+            values.withUnsafeBytes {
+                gpu.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
+            }
         }
         let mask = buffer([UInt32(0), 1, 0])
         let preparation = try SteelDeviceContactPreparation(solver: gpu)
         let command = try XCTUnwrap(gpu.queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        preparation.encodeReset(mask: mask, initialQ: buffer(initial.q), initialQd: buffer(initial.qd),
+        preparation.encodeReset(
+            mask: mask, initialQ: buffer(initial.q), initialQd: buffer(initial.qd),
             initialControls: gpu.bControls, into: encoder)
         encoder.endEncoding()
-        command.commit(); command.waitUntilCompleted()
+        command.commit()
+        command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
         XCTAssertEqual(intervals[0], before[0])
         XCTAssertEqual(intervals[1], 0)
@@ -169,12 +180,16 @@ final class SteelLinkedFlowTests: XCTestCase {
         XCTAssertEqual(flow.failed.contents().assumingMemoryBound(to: UInt32.self)[1], 0)
         try gpu.run(steps: 1, dt: 1 / 60)
         var actual = initial, kept = initial, restarted = initial
-        gpu.download(into: &actual); uninterrupted.download(into: &kept); fresh.download(into: &restarted)
+        gpu.download(into: &actual)
+        uninterrupted.download(into: &kept)
+        fresh.download(into: &restarted)
         let nq = model.coordCount / 3, nd = model.dofCount / 3
         for world in 0..<3 {
             let expected = world == 1 ? restarted : kept
-            XCTAssertEqual(Array(actual.q[world*nq..<(world+1)*nq]), Array(expected.q[world*nq..<(world+1)*nq]))
-            XCTAssertEqual(Array(actual.qd[world*nd..<(world+1)*nd]), Array(expected.qd[world*nd..<(world+1)*nd]))
+            XCTAssertEqual(
+                Array(actual.q[world * nq..<(world + 1) * nq]), Array(expected.q[world * nq..<(world + 1) * nq]))
+            XCTAssertEqual(
+                Array(actual.qd[world * nd..<(world + 1) * nd]), Array(expected.qd[world * nd..<(world + 1) * nd]))
         }
     }
 

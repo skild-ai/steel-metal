@@ -37,8 +37,9 @@ public struct DemoSetup {
 
     /// Builds the catalogued demo's scene at the configured scale and parameters.
     public init(entry: DemoCatalogEntry, configuration config: DemoRunConfiguration) throws {
-        try self.init(scene: entry.makeScene(scale: config.scale, params: config.params), name: entry.name,
-                      configuration: config)
+        try self.init(
+            scene: entry.makeScene(scale: config.scale, params: config.params), name: entry.name,
+            configuration: config)
     }
 
     /// Solver step length: the frame divided into `substeps`.
@@ -47,8 +48,9 @@ public struct DemoSetup {
     /// Compiles the scene for the configured worlds; the CPU oracle gets the larger tree budget.
     public func compile() throws -> SteelCompiledScene {
         let budget: SteelSceneCompiler.TreeBudget = configuration.backend == .cpu ? .cpu : .metal
-        return try SteelSceneCompiler.compile(from: scene, worlds: configuration.worlds,
-                                             gravity: F3(0, 0, scene.settings.gravity), budget: budget)
+        return try SteelSceneCompiler.compile(
+            from: scene, worlds: configuration.worlds,
+            gravity: F3(0, 0, scene.settings.gravity), budget: budget)
     }
 
     /// What `DemoSolver` needs to build the contact producer for `compiled`, or nil when the

@@ -31,10 +31,15 @@ extension SceneDescription {
         try check(timing.substeps >= 1, "timing.substeps", "must be at least 1")
         for (i, b) in bodies.enumerated() {
             let path = "bodies[\(i)] (\(b.name))"
-            try check(b.mass >= 0 && b.mass.isFinite, path + ".mass", "must be finite and non-negative, found \(b.mass)")
-            try check(b.inertia.count == 9 && b.inertia.allSatisfy(\.isFinite), path + ".inertia", "needs 9 finite numbers (row-major 3x3)")
+            try check(
+                b.mass >= 0 && b.mass.isFinite, path + ".mass", "must be finite and non-negative, found \(b.mass)")
+            try check(
+                b.inertia.count == 9 && b.inertia.allSatisfy(\.isFinite), path + ".inertia",
+                "needs 9 finite numbers (row-major 3x3)")
             try check(finite(b.centerOfMass), path + ".centerOfMass", "must be finite")
-            try check((0..<worldCount).contains(b.world), path + ".world", "world \(b.world) is out of range 0..<\(worldCount)")
+            try check(
+                (0..<worldCount).contains(b.world), path + ".world",
+                "world \(b.world) is out of range 0..<\(worldCount)")
         }
         for (i, j) in joints.enumerated() {
             let path = "joints[\(i)] (\(j.name))"
@@ -44,31 +49,40 @@ extension SceneDescription {
                 try check(p != j.child, path + ".parent", "equals the child")
             }
             try check(finite(j.parentFrame) && finite(j.childFrame), path, "has a non-finite or zero-rotation frame")
-            try check(j.dofs.count == j.kind.dofCount, path + ".dofs",
-                      "a \(j.kind.name) joint has \(j.kind.dofCount) dofs, found \(j.dofs.count)")
+            try check(
+                j.dofs.count == j.kind.dofCount, path + ".dofs",
+                "a \(j.kind.name) joint has \(j.kind.dofCount) dofs, found \(j.dofs.count)")
             if let q = j.position {
-                try check(q.count == j.kind.coordinateCount && q.allSatisfy(\.isFinite), path + ".position",
-                          "needs \(j.kind.coordinateCount) finite coordinates, found \(q.count)")
+                try check(
+                    q.count == j.kind.coordinateCount && q.allSatisfy(\.isFinite), path + ".position",
+                    "needs \(j.kind.coordinateCount) finite coordinates, found \(q.count)")
             }
             if let qd = j.velocity {
-                try check(qd.count == j.kind.dofCount && qd.allSatisfy(\.isFinite), path + ".velocity",
-                          "needs \(j.kind.dofCount) finite velocities, found \(qd.count)")
+                try check(
+                    qd.count == j.kind.dofCount && qd.allSatisfy(\.isFinite), path + ".velocity",
+                    "needs \(j.kind.dofCount) finite velocities, found \(qd.count)")
             }
             for (k, d) in j.dofs.enumerated() {
-                try check(finite(d.axis) && simd_length(d.axis) > 0, path + ".dofs[\(k)].axis", "must be finite and nonzero")
+                try check(
+                    finite(d.axis) && simd_length(d.axis) > 0, path + ".dofs[\(k)].axis", "must be finite and nonzero")
                 try check(!(d.lower > d.upper), path + ".dofs[\(k)]", "lower limit \(d.lower) exceeds upper \(d.upper)")
             }
             if let m = j.mimic {
-                try check(joints.indices.contains(m.leader), path + ".mimic.leader", "joint \(m.leader) is out of range")
+                try check(
+                    joints.indices.contains(m.leader), path + ".mimic.leader", "joint \(m.leader) is out of range")
             }
         }
         for (i, s) in shapes.enumerated() {
             let path = "shapes[\(i)] (\(s.name))"
             if let b = s.body { try check(bodies.indices.contains(b), path + ".body", "body \(b) is out of range") }
             try check(finite(s.pose), path + ".pose", "is not finite")
-            try check(s.material.friction >= 0 && s.material.friction.isFinite, path + ".material.friction", "must be finite and non-negative")
+            try check(
+                s.material.friction >= 0 && s.material.friction.isFinite, path + ".material.friction",
+                "must be finite and non-negative")
             try check(s.gap >= 0 && s.gap.isFinite, path + ".gap", "must be finite and non-negative")
-            if let w = s.world { try check((-1..<worldCount).contains(w), path + ".world", "world \(w) is out of range") }
+            if let w = s.world {
+                try check((-1..<worldCount).contains(w), path + ".world", "world \(w) is out of range")
+            }
             switch s.geometry {
             case .sphere(let r): try check(r > 0, path, "sphere radius must be positive")
             case let .capsule(r, h), let .cylinder(r, h), let .cone(r, h):
@@ -79,15 +93,19 @@ extension SceneDescription {
             }
         }
         for (i, p) in excludedShapePairs.enumerated() {
-            try check(shapes.indices.contains(p.a) && shapes.indices.contains(p.b) && p.a != p.b,
-                      "excludedShapePairs[\(i)]", "(\(p.a), \(p.b)) is not a pair of distinct shapes")
+            try check(
+                shapes.indices.contains(p.a) && shapes.indices.contains(p.b) && p.a != p.b,
+                "excludedShapePairs[\(i)]", "(\(p.a), \(p.b)) is not a pair of distinct shapes")
         }
         for (i, v) in visuals.enumerated() {
-            if let b = v.body { try check(bodies.indices.contains(b), "visuals[\(i)].body", "body \(b) is out of range") }
+            if let b = v.body {
+                try check(bodies.indices.contains(b), "visuals[\(i)].body", "body \(b) is out of range")
+            }
         }
         for (i, a) in actuators.enumerated() {
-            try check(joints.indices.contains(a.joint) && joints[a.joint].dofs.indices.contains(a.dof),
-                      "actuators[\(i)] (\(a.name))", "joint \(a.joint) dof \(a.dof) does not exist")
+            try check(
+                joints.indices.contains(a.joint) && joints[a.joint].dofs.indices.contains(a.dof),
+                "actuators[\(i)] (\(a.name))", "joint \(a.joint) dof \(a.dof) does not exist")
         }
     }
 }

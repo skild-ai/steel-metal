@@ -7,10 +7,14 @@ import SteelCollision
 
 final class SteelReleaseReadinessTests: XCTestCase {
     func testUnanchoredPatchWarmStartPreservesWorldWrench() throws {
-        var model = SteelModel(articulations: [SteelSystemTests.freeBox(
-            half: F3(0.3, 0.3, 0.1), mass: 1, at: F3(0, 0, 1)),
-            SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1,
-                                   at: F3(3, 0, 1))],
+        var model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(
+                    half: F3(0.3, 0.3, 0.1), mass: 1, at: F3(0, 0, 1)),
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.1), mass: 1,
+                    at: F3(3, 0, 1)),
+            ],
             worlds: 1, gravity: .zero)
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
@@ -20,15 +24,19 @@ final class SteelReleaseReadinessTests: XCTestCase {
         options.angularDamping = 0
         func contacts(angle: Float) -> RigidContactStream {
             var stream = RigidContactStream(capacity: 4)
-            for (feature, xy) in [SIMD2<Float>(-0.2, -0.05), SIMD2(0.2, -0.05),
-                                  SIMD2(0.2, 0.05), SIMD2(-0.2, 0.05)].enumerated() {
-                let point = F3(cos(angle) * xy.x - sin(angle) * xy.y,
-                               sin(angle) * xy.x + cos(angle) * xy.y, -0.1)
-                stream.append(RigidContactRecord(
-                    shapeA: 0, shapeB: 1, worldIndex: 0, feature: Int32(feature),
-                    pointA: point, thicknessA: 0,
-                    pointB: point + F3(0, 0, 1), thicknessB: 0,
-                    normal: F3(0, 0, -1), friction: 1),
+            for (feature, xy) in [
+                SIMD2<Float>(-0.2, -0.05), SIMD2(0.2, -0.05),
+                SIMD2(0.2, 0.05), SIMD2(-0.2, 0.05),
+            ].enumerated() {
+                let point = F3(
+                    cos(angle) * xy.x - sin(angle) * xy.y,
+                    sin(angle) * xy.x + cos(angle) * xy.y, -0.1)
+                stream.append(
+                    RigidContactRecord(
+                        shapeA: 0, shapeB: 1, worldIndex: 0, feature: Int32(feature),
+                        pointA: point, thicknessA: 0,
+                        pointB: point + F3(0, 0, 1), thicknessB: 0,
+                        normal: F3(0, 0, -1), friction: 1),
                     material: RigidContactMaterial(restitution: 0, staticFriction: 1))
             }
             return stream
@@ -52,8 +60,9 @@ final class SteelReleaseReadinessTests: XCTestCase {
             let impulse = simd_dot(F3(j[3], j[4], j[5]), worldMoment)
             cpu.warmLambda[base + axis] = impulse
         }
-        let expectedAngular = (simd_cross(F3(0, 0, -0.1), worldFriction)
-            + worldMoment) / model.bodyInertia[0]
+        let expectedAngular =
+            (simd_cross(F3(0, 0, -0.1), worldFriction)
+                + worldMoment) / model.bodyInertia[0]
         // Only the patch's coordinates change, so warm friction must retain
         // its world direction. Zero iterations isolates the cached impulse.
         try cpu.step(&state, contacts: contacts(angle: .pi / 3), dt: 0.004)
@@ -72,7 +81,8 @@ final class SteelReleaseReadinessTests: XCTestCase {
         let jacobians = gpu.bRowJ.contents().assumingMemoryBound(to: Float.self)
         for axis in 1...4 {
             let j = jacobians + axis * gpu.rowStride
-            warm[base + axis] = axis < 3
+            warm[base + axis] =
+                axis < 3
                 ? simd_dot(F3(j[0], j[1], j[2]), worldFriction)
                 : simd_dot(F3(j[3], j[4], j[5]), worldMoment)
         }
@@ -82,8 +92,9 @@ final class SteelReleaseReadinessTests: XCTestCase {
         XCTAssertEqual(actual.qd[0], worldFriction.x, accuracy: 2e-5)
         XCTAssertEqual(actual.qd[1], worldFriction.y, accuracy: 2e-5)
         for axis in 0..<3 {
-            XCTAssertEqual(actual.qd[3 + axis], expectedAngular[axis],
-                           accuracy: 2e-5)
+            XCTAssertEqual(
+                actual.qd[3 + axis], expectedAngular[axis],
+                accuracy: 2e-5)
         }
     }
 
@@ -108,30 +119,34 @@ final class SteelReleaseReadinessTests: XCTestCase {
         cpu.options.angularDamping = 0
         cpu.updateBodyMotion(state)
         for dt: Float in [0, 0.004] {
-        cpu.inverseDynamics(state, dt: dt)
-        cpu.computeTau(state, dt: dt)
-        cpu.massMatrix()
-        // dt=0 checks physical kinetic energy. With drag, the solver uses an
-        // effective mass metric; derive its coefficient independently in Double.
-        let x = Double(model.authoredLinearDamping) * Double(dt)
-        let effectiveMass = Float(x == 0 ? 1 : x / -expm1(-x))
-        var expected: Float = 0
-        for b in model.bodyMass.indices {
-            let v = cpu.bodyV[b]
-            let vCom = v.lin + simd_cross(v.ang,
-                cpu.bodyComWorld[b] - cpu.articulationOrigin[0])
-            let wLocal = cpu.bodyQ[b].rotation.inverse.act(v.ang)
-            expected += 0.5 * model.bodyMass[b] * effectiveMass
-                * simd_length_squared(vCom)
-                + 0.5 * simd_dot(wLocal, model.bodyInertia[b] * wLocal)
-        }
-        var actual: Float = 0
-        for i in state.qd.indices {
-            for j in state.qd.indices {
-                actual += 0.5 * state.qd[i] * cpu.H[0][i * model.dofCount + j] * state.qd[j]
+            cpu.inverseDynamics(state, dt: dt)
+            cpu.computeTau(state, dt: dt)
+            cpu.massMatrix()
+            // dt=0 checks physical kinetic energy. With drag, the solver uses an
+            // effective mass metric; derive its coefficient independently in Double.
+            let x = Double(model.authoredLinearDamping) * Double(dt)
+            let effectiveMass = Float(x == 0 ? 1 : x / -expm1(-x))
+            var expected: Float = 0
+            for b in model.bodyMass.indices {
+                let v = cpu.bodyV[b]
+                let vCom =
+                    v.lin
+                    + simd_cross(
+                        v.ang,
+                        cpu.bodyComWorld[b] - cpu.articulationOrigin[0])
+                let wLocal = cpu.bodyQ[b].rotation.inverse.act(v.ang)
+                expected +=
+                    0.5 * model.bodyMass[b] * effectiveMass
+                    * simd_length_squared(vCom)
+                    + 0.5 * simd_dot(wLocal, model.bodyInertia[b] * wLocal)
             }
-        }
-        XCTAssertEqual(actual, expected, accuracy: expected * 2e-5)
+            var actual: Float = 0
+            for i in state.qd.indices {
+                for j in state.qd.indices {
+                    actual += 0.5 * state.qd[i] * cpu.H[0][i * model.dofCount + j] * state.qd[j]
+                }
+            }
+            XCTAssertEqual(actual, expected, accuracy: expected * 2e-5)
         }
     }
 
@@ -140,12 +155,18 @@ final class SteelReleaseReadinessTests: XCTestCase {
         // offset. Offset length cannot change its force-free spin law.
         for offset: Float in [1, 10, 100] {
             let art = SteelArticulation(
-                bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1)),
-                         SteelBody(mass: 10, inertia: F3(repeating: 0.2))],
-                joints: [SteelJoint(type: .fixed, parent: -1, child: 0),
-                         SteelJoint(type: .ball, parent: 0, child: 1,
-                            parentAnchor: Transform(position: F3(offset, 2 * offset, -offset),
-                                                    rotation: Quat(real: 1, imag: .zero)))])
+                bodies: [
+                    SteelBody(mass: 1, inertia: F3(repeating: 1)),
+                    SteelBody(mass: 10, inertia: F3(repeating: 0.2)),
+                ],
+                joints: [
+                    SteelJoint(type: .fixed, parent: -1, child: 0),
+                    SteelJoint(
+                        type: .ball, parent: 0, child: 1,
+                        parentAnchor: Transform(
+                            position: F3(offset, 2 * offset, -offset),
+                            rotation: Quat(real: 1, imag: .zero))),
+                ])
             let model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
             var options = SteelOptions()
             options.angularDamping = 0
@@ -179,9 +200,12 @@ final class SteelReleaseReadinessTests: XCTestCase {
     func testBoundedMotorRespectsVelocityLimitOnFirstKick() throws {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.2))],
-            joints: [SteelJoint(type: .prismatic, parent: -1, child: 0,
-                targetKe: 10_000, targetKd: 100,
-                effortLimit: 1000, velocityLimit: 0.2)])
+            joints: [
+                SteelJoint(
+                    type: .prismatic, parent: -1, child: 0,
+                    targetKe: 10_000, targetKd: 100,
+                    effortLimit: 1000, velocityLimit: 0.2)
+            ])
         let model = SteelModel(articulations: [art, art], worlds: 2, gravity: .zero)
         var initial = SteelState(model: model)
         initial.targetPos = [1, -1, -1, 1]
@@ -201,10 +225,16 @@ final class SteelReleaseReadinessTests: XCTestCase {
 
     func testUnsaturatedBoundedDriveMatchesImplicitDrive() throws {
         func model(cap: Float) -> SteelModel {
-            SteelModel(articulations: [SteelArticulation(
-                bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
-                joints: [SteelJoint(type: .prismatic, parent: -1, child: 0,
-                    targetKe: 20, targetKd: 2, effortLimit: cap)])],
+            SteelModel(
+                articulations: [
+                    SteelArticulation(
+                        bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
+                        joints: [
+                            SteelJoint(
+                                type: .prismatic, parent: -1, child: 0,
+                                targetKe: 20, targetKd: 2, effortLimit: cap)
+                        ])
+                ],
                 worlds: 1, gravity: .zero)
         }
         let bounded = model(cap: 100), unbounded = model(cap: .infinity)
@@ -225,8 +255,11 @@ final class SteelReleaseReadinessTests: XCTestCase {
         for cap: Float in [0, 2] {
             let art = SteelArticulation(
                 bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
-                joints: [SteelJoint(type: .prismatic, parent: -1, child: 0,
-                    targetKe: 10_000, targetKd: 100, effortLimit: cap)])
+                joints: [
+                    SteelJoint(
+                        type: .prismatic, parent: -1, child: 0,
+                        targetKe: 10_000, targetKd: 100, effortLimit: cap)
+                ])
             let model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
             var initial = SteelState(model: model)
             initial.appliedTau[0] = 100
@@ -244,11 +277,15 @@ final class SteelReleaseReadinessTests: XCTestCase {
         }
     }
     func testCheckedCPURejectsOverflowBeforeIntegrating() throws {
-        let model = SteelModel(articulations: [SteelSystemTests.freeBox(
-            half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))], worlds: 1)
+        let model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
+            ], worlds: 1)
         var options = SteelOptions()
         options.patchWrenchContacts = false
-        let cpu = SteelCPUSolver(model: model, options: options,
+        let cpu = SteelCPUSolver(
+            model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 4))
         var state = SteelState(model: model)
         let initial = state
@@ -262,12 +299,16 @@ final class SteelReleaseReadinessTests: XCTestCase {
     }
 
     func testMetalReportsEarlyOverflowEvenWhenFinalStepFits() throws {
-        let model = SteelModel(articulations: [SteelSystemTests.freeBox(
-            half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))],
+        let model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
+            ],
             worlds: 2, gravity: .zero)
         var options = SteelOptions()
         options.patchWrenchContacts = false
-        let metal = try SteelMetalSolver(model: model, options: options,
+        let metal = try SteelMetalSolver(
+            model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 4))
         var state = SteelState(model: model)
         state.qd[2] = 10
@@ -279,13 +320,17 @@ final class SteelReleaseReadinessTests: XCTestCase {
             }
             XCTAssertTrue(usage.allSatisfy(\.overflowed))
         }
-        XCTAssertTrue(metal.rowCapacityUsage.allSatisfy { !$0.overflowed },
-                      "the final step must no longer expose the early overflow")
+        XCTAssertTrue(
+            metal.rowCapacityUsage.allSatisfy { !$0.overflowed },
+            "the final step must no longer expose the early overflow")
     }
 
     func testMetalReportsNonFiniteStateInRelease() throws {
-        let model = SteelModel(articulations: [SteelSystemTests.freeBox(
-            half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 1))], worlds: 1)
+        let model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 1))
+            ], worlds: 1)
         let metal = try SteelMetalSolver(model: model)
         var state = SteelState(model: model)
         state.appliedTau[0] = .nan
@@ -300,8 +345,11 @@ final class SteelReleaseReadinessTests: XCTestCase {
     func testMassReuseRefreshesForChangedTimeStepAndStateUpload() throws {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
-            joints: [SteelJoint(type: .prismatic, parent: -1, child: 0,
-                              targetKe: 1000, targetKd: 50)])
+            joints: [
+                SteelJoint(
+                    type: .prismatic, parent: -1, child: 0,
+                    targetKe: 1000, targetKd: 50)
+            ])
         var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
         model.authoredLinearDamping = 3
         var options = SteelOptions()
@@ -324,7 +372,8 @@ final class SteelReleaseReadinessTests: XCTestCase {
 
         // A pose upload changes the world inertia even if dt is unchanged.
         let body = SteelBody(mass: 1, inertia: F3(0.1, 0.2, 0.3))
-        let free = SteelArticulation(bodies: [body],
+        let free = SteelArticulation(
+            bodies: [body],
             joints: [SteelJoint(type: .free, parent: -1, child: 0)])
         let freeModel = SteelModel(articulations: [free], worlds: 1, gravity: .zero)
         let gpu = try SteelMetalSolver(model: freeModel, options: options)
@@ -349,8 +398,9 @@ final class SteelReleaseReadinessTests: XCTestCase {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],
             joints: [SteelJoint(type: .free, parent: -1, child: 0)])
-        var model = SteelModel(articulations: [art], worlds: 1,
-                              gravity: .zero)
+        var model = SteelModel(
+            articulations: [art], worlds: 1,
+            gravity: .zero)
         model.groundEnabled = false
         var options = SteelOptions()
         options.angularDamping = 0
@@ -405,16 +455,20 @@ final class SteelReleaseReadinessTests: XCTestCase {
         var scene = PhysicsScene(name: "external-capacity")
         Demos.addGround(&scene)
         for index in 0..<128 {
-            _ = scene.addBody(size: F3(repeating: 0.2), density: 1000,
+            _ = scene.addBody(
+                size: F3(repeating: 0.2), density: 1000,
                 friction: 0.5, position: F3(Float(index) * 0.4, 0, 0.1))
         }
         let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 4)
-        let capacity = SteelCapacity(maxRowsPerWorld: 64,
-                                    maxContactPairsPerWorld: 16)
-        let cpu = SteelCPUSolver(model: compiled.model, capacity: capacity,
-                                contactStorage: .externalOnly)
-        let metal = try SteelMetalSolver(model: compiled.model, capacity: capacity,
-                                        contactStorage: .externalOnly)
+        let capacity = SteelCapacity(
+            maxRowsPerWorld: 64,
+            maxContactPairsPerWorld: 16)
+        let cpu = SteelCPUSolver(
+            model: compiled.model, capacity: capacity,
+            contactStorage: .externalOnly)
+        let metal = try SteelMetalSolver(
+            model: compiled.model, capacity: capacity,
+            contactStorage: .externalOnly)
         XCTAssertTrue(cpu.pairBodyA.isEmpty)
         XCTAssertEqual(cpu.contactPairWarmCapacity, 64)
         XCTAssertEqual(metal.pairCount, 0)
@@ -425,10 +479,12 @@ final class SteelReleaseReadinessTests: XCTestCase {
         let small = try SteelSceneCompiler.compile(
             from: SteelSceneCompilerTests.demoScene())
         let fixture = SteelCPUSolver(model: small.model)
-        let production = SteelCPUSolver(model: small.model,
-                                       contactStorage: .externalOnly)
-        let gpu = try SteelMetalSolver(model: small.model,
-                                       contactStorage: .externalOnly)
+        let production = SteelCPUSolver(
+            model: small.model,
+            contactStorage: .externalOnly)
+        let gpu = try SteelMetalSolver(
+            model: small.model,
+            contactStorage: .externalOnly)
         var expected = small.initialState
         var actual = expected
         gpu.upload(actual)

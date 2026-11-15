@@ -5,9 +5,11 @@ import simd
 final class IsosurfaceStuffingTests: XCTestCase {
     /// Boundary must be a closed 2-manifold: every boundary edge is used by
     /// exactly two boundary faces, and every interior face by two tets.
-    private func assertConforming(_ mesh: IsosurfaceStuffing.TetMesh,
-                                  _ label: String, file: StaticString = #filePath,
-                                  line: UInt = #line) {
+    private func assertConforming(
+        _ mesh: IsosurfaceStuffing.TetMesh,
+        _ label: String, file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
         var edgeUse: [SIMD2<Int32>: Int] = [:]
         for f in mesh.boundaryFaces {
             for (a, b) in [(f.x, f.y), (f.y, f.z), (f.z, f.x)] {
@@ -15,8 +17,9 @@ final class IsosurfaceStuffingTests: XCTestCase {
             }
         }
         let open = edgeUse.values.filter { $0 != 2 }.count
-        XCTAssertEqual(open, 0, "\(label): \(open) boundary edges not shared by two faces",
-                       file: file, line: line)
+        XCTAssertEqual(
+            open, 0, "\(label): \(open) boundary edges not shared by two faces",
+            file: file, line: line)
         var inverted = 0
         for t in mesh.tets {
             let a = mesh.nodes[Int(t.x)], b = mesh.nodes[Int(t.y)]
@@ -33,10 +36,12 @@ final class IsosurfaceStuffingTests: XCTestCase {
             }
         }
         let overshared = faceUse.values.filter { $0 > 2 }.count
-        XCTAssertEqual(overshared, 0, "\(label): faces used by more than two tets",
-                       file: file, line: line)
-        XCTAssertEqual(faceUse.values.filter { $0 == 1 }.count, mesh.boundaryFaces.count,
-                       "\(label): boundary face count", file: file, line: line)
+        XCTAssertEqual(
+            overshared, 0, "\(label): faces used by more than two tets",
+            file: file, line: line)
+        XCTAssertEqual(
+            faceUse.values.filter { $0 == 1 }.count, mesh.boundaryFaces.count,
+            "\(label): boundary face count", file: file, line: line)
     }
 
     func testSphereIsFilledWithGoodTets() throws {
@@ -50,8 +55,9 @@ final class IsosurfaceStuffingTests: XCTestCase {
             let exact = 4 / 3 * Float.pi * r * r * r
             let error = abs(mesh.volume - exact) / exact
             let angles = mesh.dihedralRange()
-            print("sphere h=\(spacing): nodes \(mesh.nodes.count) tets \(mesh.tets.count) "
-                + "volume error \(error) dihedral \(angles)")
+            print(
+                "sphere h=\(spacing): nodes \(mesh.nodes.count) tets \(mesh.tets.count) "
+                    + "volume error \(error) dihedral \(angles)")
             XCTAssertLessThan(error, spacing == 0.02 ? 0.08 : 0.03, "volume at h=\(spacing)")
             XCTAssertGreaterThan(angles.min, 8, "min dihedral at h=\(spacing)")
             XCTAssertLessThan(angles.max, 168, "max dihedral at h=\(spacing)")
@@ -77,10 +83,14 @@ final class IsosurfaceStuffingTests: XCTestCase {
     func testTriangleMeshDistanceFieldSignsAndDistances() throws {
         // Icosphere-like closed mesh: a cube surface with 12 triangles.
         let s: Float = 0.5
-        let v = [F3(-s, -s, -s), F3(s, -s, -s), F3(s, s, -s), F3(-s, s, -s),
-                 F3(-s, -s, s), F3(s, -s, s), F3(s, s, s), F3(-s, s, s)]
-        let tris = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
-                    (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+        let v = [
+            F3(-s, -s, -s), F3(s, -s, -s), F3(s, s, -s), F3(-s, s, -s),
+            F3(-s, -s, s), F3(s, -s, s), F3(s, s, s), F3(-s, s, s),
+        ]
+        let tris = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+            (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+        ]
         let mesh = SurfaceMesh(vertices: v, normals: v.map { simd_normalize($0) }, triangles: tris)
         let field = try TriangleMeshDistanceField(mesh: mesh)
         XCTAssertEqual(field.signedDistance(F3(0, 0, 0)), -0.5, accuracy: 1e-5)
@@ -103,11 +113,15 @@ final class IsosurfaceStuffingTests: XCTestCase {
 extension IsosurfaceStuffingTests {
     private func unitCube(reversed: Bool = false, dropFace: Bool = false) -> SurfaceMesh {
         let s: Float = 0.5
-        let v = [F3(-s, -s, -s), F3(s, -s, -s), F3(s, s, -s), F3(-s, s, -s),
-                 F3(-s, -s, s), F3(s, -s, s), F3(s, s, s), F3(-s, s, s)]
-        var tris = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
-                    (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
-        if dropFace { tris.removeFirst(2) }           // open bottom
+        let v = [
+            F3(-s, -s, -s), F3(s, -s, -s), F3(s, s, -s), F3(-s, s, -s),
+            F3(-s, -s, s), F3(s, -s, s), F3(s, s, s), F3(-s, s, s),
+        ]
+        var tris = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+            (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+        ]
+        if dropFace { tris.removeFirst(2) }  // open bottom
         if reversed { tris = tris.map { ($0.0, $0.2, $0.1) } }
         return SurfaceMesh(vertices: v, normals: v.map { simd_normalize($0) }, triangles: tris)
     }
@@ -117,7 +131,7 @@ extension IsosurfaceStuffingTests {
     func testNegativeOffsetIsNotClippedByTheLattice() throws {
         let r: Float = 0.03
         var options = IsosurfaceStuffing.Options(spacing: 0.01)
-        options.fieldOffset = -0.05          // grown radius 0.08, far past 1.5 cells
+        options.fieldOffset = -0.05  // grown radius 0.08, far past 1.5 cells
         let mesh = try IsosurfaceStuffing.mesh(
             field: { simd_length($0) - r },
             bounds: (F3(repeating: -r), F3(repeating: r)), options: options)
@@ -173,33 +187,42 @@ extension IsosurfaceStuffingTests {
         XCTAssertThrowsError(try TriangleMeshDistanceField(mesh: outOfRange)) {
             XCTAssertEqual($0 as? TriangleMeshDistanceField.Error, .triangleIndexOutOfRange(triangle: 3))
         }
-        let flat = SurfaceMesh(vertices: [F3(0, 0, 0), F3(1, 0, 0), F3(2, 0, 0)],
-                               normals: [], triangles: [(0, 1, 2)])
+        let flat = SurfaceMesh(
+            vertices: [F3(0, 0, 0), F3(1, 0, 0), F3(2, 0, 0)],
+            normals: [], triangles: [(0, 1, 2)])
         XCTAssertThrowsError(try TriangleMeshDistanceField(mesh: flat)) {
             XCTAssertEqual($0 as? TriangleMeshDistanceField.Error, .noUsableTriangles)
         }
         let sphere: @Sendable (F3) -> Float = { simd_length($0) - 0.05 }
-        XCTAssertThrowsError(try IsosurfaceStuffing.mesh(
-            field: sphere, bounds: (F3(repeating: 0.05), F3(repeating: -0.05)),
-            options: IsosurfaceStuffing.Options(spacing: 0.01))) {
+        XCTAssertThrowsError(
+            try IsosurfaceStuffing.mesh(
+                field: sphere, bounds: (F3(repeating: 0.05), F3(repeating: -0.05)),
+                options: IsosurfaceStuffing.Options(spacing: 0.01))
+        ) {
             XCTAssertEqual($0 as? IsosurfaceStuffing.Error, .invalidBounds)
         }
-        XCTAssertThrowsError(try IsosurfaceStuffing.mesh(
-            field: sphere, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)),
-            options: IsosurfaceStuffing.Options(spacing: -1))) {
+        XCTAssertThrowsError(
+            try IsosurfaceStuffing.mesh(
+                field: sphere, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)),
+                options: IsosurfaceStuffing.Options(spacing: -1))
+        ) {
             XCTAssertEqual($0 as? IsosurfaceStuffing.Error, .invalidOptions)
         }
         var huge = IsosurfaceStuffing.Options(spacing: 1e-5)
         huge.maxLatticeVertices = 1_000_000
-        XCTAssertThrowsError(try IsosurfaceStuffing.mesh(
-            field: sphere, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)), options: huge)) {
+        XCTAssertThrowsError(
+            try IsosurfaceStuffing.mesh(
+                field: sphere, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)), options: huge)
+        ) {
             guard case .latticeTooLarge? = $0 as? IsosurfaceStuffing.Error else {
                 return XCTFail("expected latticeTooLarge, got \($0)")
             }
         }
-        XCTAssertThrowsError(try IsosurfaceStuffing.mesh(
-            field: { _ in .nan }, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)),
-            options: IsosurfaceStuffing.Options(spacing: 0.02))) {
+        XCTAssertThrowsError(
+            try IsosurfaceStuffing.mesh(
+                field: { _ in .nan }, bounds: (F3(repeating: -0.05), F3(repeating: 0.05)),
+                options: IsosurfaceStuffing.Options(spacing: 0.02))
+        ) {
             guard case .nonFiniteField? = $0 as? IsosurfaceStuffing.Error else {
                 return XCTFail("expected nonFiniteField, got \($0)")
             }

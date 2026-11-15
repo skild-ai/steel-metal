@@ -91,7 +91,10 @@ public enum SteelShaderResources {
         }
         key += "|" + source
         libraryLock.lock()
-        if let cached = libraries[key] { libraryLock.unlock(); return cached }
+        if let cached = libraries[key] {
+            libraryLock.unlock()
+            return cached
+        }
         libraryLock.unlock()
         // Compile outside the lock; a concurrent duplicate compile is harmless.
         let library = try device.makeLibrary(source: source, options: options)
@@ -103,9 +106,13 @@ public enum SteelShaderResources {
     }
 
     private static func shaders(in root: URL) -> URL? {
-        let candidates = [root.appendingPathComponent("Shaders"),
-                          root.appendingPathComponent("Contents/Resources/Shaders")]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("steel.metal").path) }
+        let candidates = [
+            root.appendingPathComponent("Shaders"),
+            root.appendingPathComponent("Contents/Resources/Shaders"),
+        ]
+        return candidates.first {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("steel.metal").path)
+        }
     }
 
     private static func locate() throws -> URL {

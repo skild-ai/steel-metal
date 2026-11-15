@@ -30,8 +30,11 @@ public enum NewtonSceneConversion {
 
     /// The description of `scene` and the Newton-level approximations made (lenient), or the first
     /// one as a `SceneCompileError` (strict).
-    public static func description(of scene: SteelScene, lenient: Bool = false) throws
-        -> (description: SceneDescription, issues: [SceneCompileIssue]) {
+    public static func description(
+        of scene: SteelScene, lenient: Bool = false
+    ) throws
+        -> (description: SceneDescription, issues: [SceneCompileIssue])
+    {
         var converter = NewtonSceneConverter(scene: scene, lenient: lenient)
         let description = try converter.convert()
         return (description, converter.issues)
@@ -41,8 +44,11 @@ public enum NewtonSceneConversion {
 extension SceneCompiler {
     /// Compiles a Newton scene folder: `NewtonSceneConversion` then the native compiler, with the
     /// issues of both in `issues`.
-    public static func compile(_ scene: SteelScene, options: SceneCompileOptions = SceneCompileOptions()) throws
-        -> CompiledScene {
+    public static func compile(
+        _ scene: SteelScene, options: SceneCompileOptions = SceneCompileOptions()
+    ) throws
+        -> CompiledScene
+    {
         let (description, issues) = try NewtonSceneConversion.description(of: scene, lenient: options.lenient)
         var compiled = try compile(description, options: options)
         compiled.issues = issues + compiled.issues
@@ -58,7 +64,9 @@ extension CompiledScene {
     public func newtonJointQ(_ state: SteelState) -> [Float] { jointQ(state) }
     public func newtonJointQd(_ state: SteelState) -> [Float] { jointQd(state) }
     public func newtonBodyStates(_ steel: [SteelBodyState]) -> [SceneBodyState] { bodyStates(steel) }
-    public func write(newtonJointQ q: [Float], jointQd qd: [Float], into state: inout SteelState, worlds: Set<Int>? = nil) {
+    public func write(
+        newtonJointQ q: [Float], jointQd qd: [Float], into state: inout SteelState, worlds: Set<Int>? = nil
+    ) {
         write(jointQ: q, jointQd: qd, into: &state, worlds: worlds)
     }
 }
@@ -94,8 +102,10 @@ struct NewtonSceneConverter {
         let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
-        d.solver = .init(options: settings.options,
-                         articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate)
+        d.solver = .init(
+            options: settings.options,
+            articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate
+        )
         d.worldCount = try worldCount()
         d.bodies = convertBodies()
         d.joints = try (0..<joints.count).map { try convertJoint($0, settings: settings) }
@@ -112,7 +122,9 @@ struct NewtonSceneConverter {
     func worldCount() throws -> Int {
         guard let w = doc.worlds, w.count > 1 else { return 1 }
         if let b = w.body.firstIndex(where: { $0 < 0 }) {
-            throw fail(.worlds, "worlds.body[\(b)]", "a global (world -1) dynamic body in a \(w.count)-world scene: Steel replicates every body per world")
+            throw fail(
+                .worlds, "worlds.body[\(b)]",
+                "a global (world -1) dynamic body in a \(w.count)-world scene: Steel replicates every body per world")
         }
         if let j = w.joint.firstIndex(where: { $0 < 0 }) {
             throw fail(.worlds, "worlds.joint[\(j)]", "a global (world -1) joint in a \(w.count)-world scene")
@@ -123,16 +135,20 @@ struct NewtonSceneConverter {
     func convertBodies() -> [SceneDescription.Body] {
         let worlds = (doc.worlds?.count ?? 1) > 1 ? doc.worlds?.body : nil
         var freeRoot = Set<Int>()
-        for j in 0..<joints.count where joints.kind(j) == .free || joints.kind(j) == .distance { freeRoot.insert(joints.child[j]) }
+        for j in 0..<joints.count where joints.kind(j) == .free || joints.kind(j) == .distance {
+            freeRoot.insert(joints.child[j])
+        }
         return (0..<bodies.count).map { b in
-            var body = SceneDescription.Body(name: element(bodies.label, b) ?? "body\(b)",
-                                             mass: bodies.mass[b], inertia: bodies.inertia[b].m,
-                                             centerOfMass: bodies.com[b].simd)
+            var body = SceneDescription.Body(
+                name: element(bodies.label, b) ?? "body\(b)",
+                mass: bodies.mass[b], inertia: bodies.inertia[b].m,
+                centerOfMass: bodies.com[b].simd)
             body.world = worlds?[b] ?? 0
             body.affectedByGravity = bodies.hasGravity(b)
             body.kinematic = bodies.isKinematic(b)
             if freeRoot.contains(b) {
-                body.angularDamping = (element(bodies.angularDamping, b) ?? nil)
+                body.angularDamping =
+                    (element(bodies.angularDamping, b) ?? nil)
                     ?? NewtonSceneConversion.defaultAngularDamping
                 // Newton damps free roots only; on other bodies the value has no effect.
                 body.linearDamping = element(bodies.linearDamping, b) ?? 0
@@ -157,8 +173,10 @@ struct NewtonSceneConverter {
         case .d6, .cable:
             let n = joints.dofRange(j).count
             let dim = element(joints.dofDim, j) ?? SceneDofDim(linear: 0, angular: n)
-            kind = joints.kind(j) == .d6 ? .d6(linear: dim.linear, angular: dim.angular)
-                                         : .cable(linear: dim.linear, angular: dim.angular)
+            kind =
+                joints.kind(j) == .d6
+                ? .d6(linear: dim.linear, angular: dim.angular)
+                : .cable(linear: dim.linear, angular: dim.angular)
         }
         var joint = SceneDescription.Joint(
             name: element(joints.label, j) ?? "joint\(j)", kind: kind,
@@ -168,7 +186,9 @@ struct NewtonSceneConverter {
         joint.position = Array(joints.q[joints.coordRange(j)])
         joint.velocity = initialVelocity(j)
         if let (leader, c) = joints.mimic(of: j) { joint.mimic = .init(leader: leader, offset: c.c0, scale: c.c1) }
-        let scalar = kind == .revolute || kind == .prismatic || kind == .d6(linear: 1, angular: 0) || kind == .d6(linear: 0, angular: 1)
+        let scalar =
+            kind == .revolute || kind == .prismatic || kind == .d6(linear: 1, angular: 0)
+            || kind == .d6(linear: 0, angular: 1)
         joint.dofs = try joints.dofRange(j).enumerated().map { k, sd in
             var dof = SceneDescription.Dof(axis: joints.axis[sd].simd)
             dof.armature = joints.armature[sd]
@@ -179,15 +199,20 @@ struct NewtonSceneConverter {
             // implemented.
             dof.friction = settings.jointFriction ? joints.friction[sd] : 0
             if settings.jointFriction && joints.frictionLoadCoefficient(dof: sd) > 0 {
-                try report(.jointFriction, "\(loc).friction_load_coefficient", "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)")
+                try report(
+                    .jointFriction, "\(loc).friction_load_coefficient",
+                    "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)"
+                )
             }
             let ke = joints.ke[sd], kd = joints.kd[sd]
             let driven = ke > 0 || kd > 0
             if scalar || driven {
-                var drive = SceneDescription.Drive(stiffness: ke, damping: kd,
-                                                   targetPosition: joints.targetQ?[joints.qStart[j] + k] ?? joints.q[joints.qStart[j] + k],
-                                                   targetVelocity: joints.targetQd(dof: sd))
-                drive.maxForce = try driveBound(effort: joints.effort[sd], driven: driven, settings: settings, location: loc)
+                var drive = SceneDescription.Drive(
+                    stiffness: ke, damping: kd,
+                    targetPosition: joints.targetQ?[joints.qStart[j] + k] ?? joints.q[joints.qStart[j] + k],
+                    targetVelocity: joints.targetQd(dof: sd))
+                drive.maxForce = try driveBound(
+                    effort: joints.effort[sd], driven: driven, settings: settings, location: loc)
                 dof.drive = drive
             }
             if settings.jointLimits {
@@ -206,15 +231,21 @@ struct NewtonSceneConverter {
 
     /// Newton's effort limit as the description's drive bound. `drive_mode="rows"` bounds the drive
     /// row exactly; the augmented drive clamps only its explicit part, which the solver cannot do.
-    mutating func driveBound(effort: Double, driven: Bool, settings: CompiledSolverSettings, location: String) throws -> Double? {
+    mutating func driveBound(
+        effort: Double, driven: Bool, settings: CompiledSolverSettings, location: String
+    ) throws -> Double? {
         if settings.driveMode == "rows" {
             if driven && !(effort > 0) {
-                try report(.driveEffortLimit, "\(location).effort", "drive_mode=\"rows\" with a non-positive effort limit")
+                try report(
+                    .driveEffortLimit, "\(location).effort", "drive_mode=\"rows\" with a non-positive effort limit")
             }
             return effort > 0 ? effort : nil
         }
         if driven && effort > 0 && effort < NewtonSceneConversion.unboundedEffort {
-            try report(.driveEffortLimit, "\(location).effort", "augmented drive with effort limit \(effort): Steel clamps only the explicit drive force, Steel would solve a bounded drive row (lenient: unbounded)")
+            try report(
+                .driveEffortLimit, "\(location).effort",
+                "augmented drive with effort limit \(effort): Steel clamps only the explicit drive force, Steel would solve a bounded drive row (lenient: unbounded)"
+            )
         }
         return nil
     }
@@ -241,18 +272,23 @@ struct NewtonSceneConverter {
             try report(.contactMaterial, "\(loc).condim", "steel:condim must be 3, 4 or 6, got \(condim)")
         }
         if let r = s.torsionRadius, r > 0 {
-            try report(.contactMaterial, "\(loc).torsion_radius", "Steel's contact torsion patch radius is not in the contact ABI")
+            try report(
+                .contactMaterial, "\(loc).torsion_radius",
+                "Steel's contact torsion patch radius is not in the contact ABI")
         }
         if let worlds = doc.worlds, worlds.count > 1, s.body >= 0, s.resolvedWorld != worlds.body[s.body] {
-            throw fail(.worlds, "\(loc).world", "shape world \(s.resolvedWorld) differs from its body's world \(worlds.body[s.body])")
+            throw fail(
+                .worlds, "\(loc).world",
+                "shape world \(s.resolvedWorld) differs from its body's world \(worlds.body[s.body])")
         }
         // Steel scales every coefficient by contact_friction_scale and clamps each restitution to
         // [0, 1] (non-finite as 0) before combining.
         let authored = s.restitution ?? 0
         let restitution = settings.restitution && authored.isFinite ? min(max(authored, 0), 1) : 0
-        var shape = SceneDescription.Shape(name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
-                                           geometry: try geometry(i),
-                                           material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
+        var shape = SceneDescription.Shape(
+            name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
+            geometry: try geometry(i),
+            material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
         shape.material.torsionalFriction = condim >= 4 ? s.muTorsional ?? 0 : 0
         shape.material.rollingFriction = condim >= 6 ? s.muRolling ?? 0 : 0
         shape.gap = s.resolvedGap
@@ -284,7 +320,9 @@ struct NewtonSceneConverter {
             if let hull, let r = hull.vertices.map({ simd_length($0) }).max() { return .sphere(radius: Double(r)) }
             throw fail(.malformed, loc, "sphere without radius")
         case .capsule:
-            guard let p = s.prim, p.kind == 2 else { throw fail(.malformed, "\(loc).prim", "capsule without its analytic form") }
+            guard let p = s.prim, p.kind == 2 else {
+                throw fail(.malformed, "\(loc).prim", "capsule without its analytic form")
+            }
             return .capsule(radius: p.r, halfLength: p.h)
         case .box:
             if let b = s.box { return .box(halfExtents: b.simd) }
@@ -292,21 +330,28 @@ struct NewtonSceneConverter {
             fallthrough
         default:
             guard let hull else { throw fail(.malformed, loc, "a non-plane shape without a hull") }
-            return .convexHull(ConvexHull(vertices: hull.vertices, facePlanes: hull.facePlanes,
-                                          faceStart: hull.faceStart, faceVertices: hull.faceVertices))
+            return .convexHull(
+                ConvexHull(
+                    vertices: hull.vertices, facePlanes: hull.facePlanes,
+                    faceStart: hull.faceStart, faceVertices: hull.faceVertices))
         }
     }
 
     func centeredHalfExtents(_ hull: SceneConvexHull) -> SIMD3<Double>? {
         guard !hull.vertices.isEmpty else { return nil }
         var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
-        for v in hull.vertices { lo = simd_min(lo, v); hi = simd_max(hi, v) }
+        for v in hull.vertices {
+            lo = simd_min(lo, v)
+            hi = simd_max(hi, v)
+        }
         guard simd_length(lo + hi) <= 1e-5 * max(simd_length(hi - lo), 1) else { return nil }
         return SIMD3<Double>(0.5 * (hi - lo))
     }
 
     func pose(_ x: SceneTransform) -> ScenePose {
-        ScenePose(position: x.position, rotation: simd_quatd(ix: x.rotation.x, iy: x.rotation.y, iz: x.rotation.z, r: x.rotation.w))
+        ScenePose(
+            position: x.position,
+            rotation: simd_quatd(ix: x.rotation.x, iy: x.rotation.y, iz: x.rotation.z, r: x.rotation.w))
     }
 }
 

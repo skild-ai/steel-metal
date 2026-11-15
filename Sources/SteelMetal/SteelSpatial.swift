@@ -10,19 +10,23 @@ struct CompositeInertia {
     var center: F3
     var rotational: simd_float3x3
 
-    static let zero = CompositeInertia(mass: 0, center: .zero,
-                                      rotational: simd_float3x3(0))
+    static let zero = CompositeInertia(
+        mass: 0, center: .zero,
+        rotational: simd_float3x3(0))
 
     static func + (a: Self, b: Self) -> Self {
         let mass = a.mass + b.mass
         let fraction = mass > 0 ? b.mass / mass : 0
         let d = b.center - a.center
-        let shift = simd_float3x3(columns: (
-            F3(d.y*d.y + d.z*d.z, -d.x*d.y, -d.x*d.z),
-            F3(-d.x*d.y, d.x*d.x + d.z*d.z, -d.y*d.z),
-            F3(-d.x*d.z, -d.y*d.z, d.x*d.x + d.y*d.y)))
-        return Self(mass: mass, center: a.center + fraction * d,
-                    rotational: a.rotational + b.rotational + (a.mass * fraction) * shift)
+        let shift = simd_float3x3(
+            columns: (
+                F3(d.y * d.y + d.z * d.z, -d.x * d.y, -d.x * d.z),
+                F3(-d.x * d.y, d.x * d.x + d.z * d.z, -d.y * d.z),
+                F3(-d.x * d.z, -d.y * d.z, d.x * d.x + d.y * d.y)
+            ))
+        return Self(
+            mass: mass, center: a.center + fraction * d,
+            rotational: a.rotational + b.rotational + (a.mass * fraction) * shift)
     }
 }
 
@@ -68,14 +72,16 @@ struct SpatialVector: Sendable, Equatable {
 
     /// Motion cross product: a ×ₘ b for twists.
     func crossMotion(_ b: Self) -> Self {
-        .init(lin: simd_cross(ang, b.lin) + simd_cross(lin, b.ang),
-              ang: simd_cross(ang, b.ang))
+        .init(
+            lin: simd_cross(ang, b.lin) + simd_cross(lin, b.ang),
+            ang: simd_cross(ang, b.ang))
     }
 
     /// Force (dual) cross product: a ×* b, a twist acting on a wrench.
     func crossForce(_ b: Self) -> Self {
-        .init(lin: simd_cross(ang, b.lin),
-              ang: simd_cross(ang, b.ang) + simd_cross(lin, b.lin))
+        .init(
+            lin: simd_cross(ang, b.lin),
+            ang: simd_cross(ang, b.ang) + simd_cross(lin, b.lin))
     }
 
     /// Translate a world-aligned twist to a new reference point.
@@ -87,17 +93,19 @@ struct SpatialVector: Sendable, Equatable {
 /// Symmetric 6×6 spatial inertia, stored as its four 3×3 blocks
 /// [[A, B], [Bᵀ, C]] acting on (lin, ang) twists to produce (force, torque).
 struct SpatialMatrix: Sendable {
-    var a: simd_float3x3   // upper-left
-    var b: simd_float3x3   // upper-right
+    var a: simd_float3x3  // upper-left
+    var b: simd_float3x3  // upper-right
     var bt: simd_float3x3  // lower-left
-    var c: simd_float3x3   // lower-right
+    var c: simd_float3x3  // lower-right
 
     static let zero = SpatialMatrix(
         a: simd_float3x3(0), b: simd_float3x3(0),
         bt: simd_float3x3(0), c: simd_float3x3(0))
 
-    init(a: simd_float3x3, b: simd_float3x3,
-         bt: simd_float3x3, c: simd_float3x3) {
+    init(
+        a: simd_float3x3, b: simd_float3x3,
+        bt: simd_float3x3, c: simd_float3x3
+    ) {
         self.a = a
         self.b = b
         self.bt = bt
@@ -121,8 +129,9 @@ struct SpatialMatrix: Sendable {
     }
 
     static func * (m: Self, v: SpatialVector) -> SpatialVector {
-        .init(lin: m.a * v.lin + m.b * v.ang,
-              ang: m.bt * v.lin + m.c * v.ang)
+        .init(
+            lin: m.a * v.lin + m.b * v.ang,
+            ang: m.bt * v.lin + m.c * v.ang)
     }
 
     subscript(_ r: Int, _ col: Int) -> Float {

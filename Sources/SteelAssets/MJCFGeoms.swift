@@ -19,7 +19,8 @@ extension MJCFBuilder {
 
     func attributes(_ g: XMLElement, childclass: String?, path: String) throws -> MJCFAttributes {
         if let cls = g.attributes["class"], !defaults.has(cls) {
-            throw AssetImportError.invalidValue(file: file, element: path, attribute: "class", value: cls, reason: "no default class \(cls)")
+            throw AssetImportError.invalidValue(
+                file: file, element: path, attribute: "class", value: cls, reason: "no default class \(cls)")
         }
         return MJCFAttributes(values: defaults.resolved(g, childclass: childclass), path: path, file: file)
     }
@@ -36,7 +37,9 @@ extension MJCFBuilder {
             length = 0.5 * simd_length(p1 - p0)
         }
         func size(_ n: Int) throws -> [Double] {
-            guard let s = try a.leading("size", count: n) else { throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "size") }
+            guard let s = try a.leading("size", count: n) else {
+                throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "size")
+            }
             return s
         }
         switch type {
@@ -45,8 +48,9 @@ extension MJCFBuilder {
         case "capsule", "cylinder":
             let r = try size(1)[0]
             let h = try length ?? (try size(2))[1]
-            return GeomShape(geometry: type == "capsule" ? .capsule(radius: r, halfLength: h) : .cylinder(radius: r, halfLength: h),
-                             pose: pose, mesh: nil)
+            return GeomShape(
+                geometry: type == "capsule" ? .capsule(radius: r, halfLength: h) : .cylinder(radius: r, halfLength: h),
+                pose: pose, mesh: nil)
         case "box":
             if let length {
                 let r = try size(1)[0]
@@ -57,22 +61,33 @@ extension MJCFBuilder {
         case "ellipsoid":
             let s = try size(3)
             report.convert(a.path, "type", "ellipsoid collides as the hull of 62 surface points")
-            return GeomShape(geometry: .convexHull(try Self.ellipsoidHull(SIMD3(s[0], s[1], s[2]))), pose: pose, mesh: nil)
+            return GeomShape(
+                geometry: .convexHull(try Self.ellipsoidHull(SIMD3(s[0], s[1], s[2]))), pose: pose, mesh: nil)
         case "mesh":
-            guard let name = a.string("mesh") else { throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "mesh") }
+            guard let name = a.string("mesh") else {
+                throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "mesh")
+            }
             guard let asset = meshes[name] else {
-                throw AssetImportError.structure(file: file, element: a.path, reason: "mesh asset \(name) is not defined in <asset>")
+                throw AssetImportError.structure(
+                    file: file, element: a.path, reason: "mesh asset \(name) is not defined in <asset>")
             }
             if a.values["pos"] != nil || a.values["quat"] != nil || a.values["euler"] != nil {
-                report.convert(a.path, "pos", "mesh geom frame taken relative to the mesh file's coordinates (MuJoCo would first recentre the mesh on its inertial frame)")
+                report.convert(
+                    a.path, "pos",
+                    "mesh geom frame taken relative to the mesh file's coordinates (MuJoCo would first recentre the mesh on its inertial frame)"
+                )
             }
             let mesh: TriangleMesh
-            if let cached = meshCache[name] { mesh = cached } else {
-                mesh = try AssetGeometry.loadMesh(asset.url, file: file, element: a.path).transformed(scale: asset.scale)
+            if let cached = meshCache[name] {
+                mesh = cached
+            } else {
+                mesh = try AssetGeometry.loadMesh(asset.url, file: file, element: a.path).transformed(
+                    scale: asset.scale)
                 meshCache[name] = mesh
             }
-            let hull = try AssetGeometry.collisionHull(mesh, maxVertices: options.maxHullVertices, element: a.path,
-                                                       report: &report, file: file, path: asset.url.path)
+            let hull = try AssetGeometry.collisionHull(
+                mesh, maxVertices: options.maxHullVertices, element: a.path,
+                report: &report, file: file, path: asset.url.path)
             return GeomShape(geometry: .convexHull(hull), pose: pose, mesh: mesh)
         default:
             report.ignore(a.path, "type", "geom type \(type) has no counterpart (height fields, SDFs)")
@@ -82,22 +97,31 @@ extension MJCFBuilder {
 
     /// The geom's mass, COM and inertia in the body frame (density 1000 kg/m^3 unless `mass` or
     /// `density` say otherwise; meshes by their convex hull).
-    mutating func geomMass(_ g: XMLElement, childclass: String?, path: String) throws
-        -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? {
+    mutating func geomMass(
+        _ g: XMLElement, childclass: String?, path: String
+    ) throws
+        -> (mass: Double, com: SIMD3<Double>, inertia: [Double])?
+    {
         let a = try attributes(g, childclass: childclass, path: path)
         guard let shape = try geomShape(a) else { return nil }
         // A closed mesh by its own volume (as MuJoCo), otherwise by the collision hull.
         var props = MassProperties.of(shape.geometry)
         if let mesh = shape.mesh {
             let own = MassProperties.of(vertices: mesh.positions.map(SIMD3<Double>.init), triangles: mesh.triangles)
-            if own.volume > 0 { props = own } else { report.convert(a.path, "mesh", "mesh is not closed: inertia from its convex hull") }
+            if own.volume > 0 {
+                props = own
+            } else {
+                report.convert(a.path, "mesh", "mesh is not closed: inertia from its convex hull")
+            }
         }
         guard let props, props.volume > 0 else { return nil }
         let mass = try a.number("mass") ?? (try a.number("density") ?? 1000) * props.volume
         guard mass > 0 else { return nil }
         let scale = mass / props.volume
-        return (mass, shape.pose.act(props.centroid),
-                AssetGeometry.rotate(inertia: props.inertia.map { $0 * scale }, by: shape.pose.rotation))
+        return (
+            mass, shape.pose.act(props.centroid),
+            AssetGeometry.rotate(inertia: props.inertia.map { $0 * scale }, by: shape.pose.rotation)
+        )
     }
 
     /// A geom as a collision shape (and a visual for meshes), or a visual alone when
@@ -111,9 +135,13 @@ extension MJCFBuilder {
         guard let shape = try geomShape(a) else { return }
         // The geom's own material wins over an rgba inherited from a default class (MuJoCo).
         var color = SIMD3<Double>(0.5, 0.5, 0.5)
-        if g.attributes["rgba"] == nil, let m = a.string("material"), let c = materials[m] { color = c }
-        else if let rgba = try a.numbers("rgba", count: 4) { color = SIMD3(rgba[0], rgba[1], rgba[2]) }
-        else if let m = a.string("material"), let c = materials[m] { color = c }
+        if g.attributes["rgba"] == nil, let m = a.string("material"), let c = materials[m] {
+            color = c
+        } else if let rgba = try a.numbers("rgba", count: 4) {
+            color = SIMD3(rgba[0], rgba[1], rgba[2])
+        } else if let m = a.string("material"), let c = materials[m] {
+            color = c
+        }
         let contype = try a.number("contype") ?? 1, conaffinity = try a.number("conaffinity") ?? 1
         let name = a.string("name") ?? "geom\(scene.shapes.count)"
         if contype == 0 && conaffinity == 0 {
@@ -124,7 +152,10 @@ extension MJCFBuilder {
             return
         }
         if !(contype == 1 && conaffinity == 1) {
-            report.convert(path, "contype", "contype \(Int(contype)) / conaffinity \(Int(conaffinity)) bitmasks collide as the default (everything)")
+            report.convert(
+                path, "contype",
+                "contype \(Int(contype)) / conaffinity \(Int(conaffinity)) bitmasks collide as the default (everything)"
+            )
         }
         var s = SceneDescription.Shape(name: name, body: body, pose: shape.pose, geometry: shape.geometry)
         if let f = try a.numbers("friction"), let slide = f.first { s.material.friction = slide }
@@ -153,7 +184,8 @@ extension MJCFBuilder {
             let theta = Double.pi * Double(i) / 7
             for k in 0..<10 {
                 let phi = 2 * Double.pi * Double(k) / 10
-                points.append(SIMD3<Float>(SIMD3(r.x * sin(theta) * cos(phi), r.y * sin(theta) * sin(phi), r.z * cos(theta))))
+                points.append(
+                    SIMD3<Float>(SIMD3(r.x * sin(theta) * cos(phi), r.y * sin(theta) * sin(phi), r.z * cos(theta))))
             }
         }
         return try ConvexHullBuilder.hull(of: points)

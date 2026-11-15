@@ -12,8 +12,11 @@ final class SteelResidentTests: XCTestCase {
     static func contactModel(worlds: Int) -> SteelModel {
         let box = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.004), shape: .box(F3(0.1, 0.1, 0.05)), friction: 0.6)],
-            joints: [SteelJoint(type: .free, parent: -1, child: 0,
-                               parentAnchor: Transform(position: F3(1, 0, 0.06), rotation: Quat(real: 1, imag: .zero)))])
+            joints: [
+                SteelJoint(
+                    type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(position: F3(1, 0, 0.06), rotation: Quat(real: 1, imag: .zero)))
+            ])
         return SteelModel(articulations: [box, SteelChainTests.freeBaseBiped()], worlds: worlds)
     }
 
@@ -40,8 +43,10 @@ final class SteelResidentTests: XCTestCase {
         let s = sim.state
         return try (0..<steps).map { _ in
             try sim.run(steps: 1, dt: 1.0 / 240.0)
-            return zip(rows(s.coordinates, s.coordinatesPerWorld, s.worldCount),
-                       rows(s.velocities, s.dofsPerWorld, s.worldCount)).map { $0 + $1 }
+            return zip(
+                rows(s.coordinates, s.coordinatesPerWorld, s.worldCount),
+                rows(s.velocities, s.dofsPerWorld, s.worldCount)
+            ).map { $0 + $1 }
         }
     }
 
@@ -69,13 +74,15 @@ final class SteelResidentTests: XCTestCase {
         let sim = try makeSolver(worlds: 6)
         _ = try rollout(sim, 30)
         // Disturb world 4 so the branch has to overwrite real history.
-        try sim.writeState(worlds: [4], coordinates: .host(rows(sim.state.coordinates, sim.state.coordinatesPerWorld, 6)[5]),
-                           velocities: nil)
+        try sim.writeState(
+            worlds: [4], coordinates: .host(rows(sim.state.coordinates, sim.state.coordinatesPerWorld, 6)[5]),
+            velocities: nil)
         try sim.branch(from: 0, to: [1, 2, 4, 0])
         // Negative control: world 5 gets world 0's q and qd but no history.
         let s = sim.state
-        try sim.writeState(worlds: [5], coordinates: .host(rows(s.coordinates, s.coordinatesPerWorld, 6)[0]),
-                           velocities: .host(rows(s.velocities, s.dofsPerWorld, 6)[0]))
+        try sim.writeState(
+            worlds: [5], coordinates: .host(rows(s.coordinates, s.coordinatesPerWorld, 6)[0]),
+            velocities: .host(rows(s.velocities, s.dofsPerWorld, 6)[0]))
         let after = try rollout(sim, 60)
         for w in [1, 2, 4] { XCTAssertEqual(world(after, w), world(after, 0), "world \(w)") }
         XCTAssertNotEqual(world(after, 5), world(after, 0), "history matters: state alone does not replay")
@@ -146,7 +153,8 @@ final class SteelResidentTests: XCTestCase {
         bad = before[1]
         bad[0] = .nan
         XCTAssertThrowsError(try sim.writeState(worlds: [1], coordinates: .host(bad), velocities: nil))
-        XCTAssertThrowsError(try sim.writeState(worlds: [1, 1], coordinates: .host(before[1] + before[1]), velocities: nil))
+        XCTAssertThrowsError(
+            try sim.writeState(worlds: [1, 1], coordinates: .host(before[1] + before[1]), velocities: nil))
         XCTAssertThrowsError(try sim.writeState(worlds: [2], coordinates: .host(before[1]), velocities: nil))
         XCTAssertEqual(rows(s.coordinates, s.coordinatesPerWorld, 2), before)
         // From a device buffer, at an offset.
@@ -157,14 +165,16 @@ final class SteelResidentTests: XCTestCase {
         try sim.writeState(worlds: [1], coordinates: .device(source, offset: 4), velocities: nil)
         XCTAssertEqual(rows(s.coordinates, s.coordinatesPerWorld, 2)[1], shifted)
         XCTAssertEqual(rows(s.coordinates, s.coordinatesPerWorld, 2)[0], before[0])
-        XCTAssertEqual(s.bodyTransforms.contents().assumingMemoryBound(to: Float.self)[8 * s.bodiesPerWorld], 3,
-                       "poses refreshed")
+        XCTAssertEqual(
+            s.bodyTransforms.contents().assumingMemoryBound(to: Float.self)[8 * s.bodiesPerWorld], 3,
+            "poses refreshed")
     }
 
     func nanControl(_ sim: SteelResidentSolver, world: Int) {
         let s = sim.state
-        s.controls.contents().assumingMemoryBound(to: Float.self)[2 * s.worldCount * s.dofsPerWorld
-            + world * s.dofsPerWorld + 7] = .nan
+        s.controls.contents().assumingMemoryBound(to: Float.self)[
+            2 * s.worldCount * s.dofsPerWorld
+                + world * s.dofsPerWorld + 7] = .nan
     }
 
     func clearControls(_ sim: SteelResidentSolver) {
@@ -194,7 +204,8 @@ final class SteelResidentTests: XCTestCase {
         XCTAssertEqual(sim.lastRunFailures.map(\.world), [0])
         XCTAssertEqual(sim.failedWorlds, [])
         let s = sim.state
-        XCTAssertEqual(rows(s.coordinates, s.coordinatesPerWorld, 2)[0], rows(s.resetCoordinates, s.coordinatesPerWorld, 2)[0])
+        XCTAssertEqual(
+            rows(s.coordinates, s.coordinatesPerWorld, 2)[0], rows(s.resetCoordinates, s.coordinatesPerWorld, 2)[0])
     }
 
     func testStrictFailureBlocksUntilTheFailedWorldIsRestored() throws {
@@ -215,8 +226,9 @@ final class SteelResidentTests: XCTestCase {
     func testPropagationConfigurationBranchesBitwise() throws {
         let model = Self.contactModel(worlds: 3)
         let configuration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
-        let sim = try SteelResidentSolver(model: model, initialState: Self.initialState(model),
-                                         options: .newtonSteel, configuration: configuration)
+        let sim = try SteelResidentSolver(
+            model: model, initialState: Self.initialState(model),
+            options: .newtonSteel, configuration: configuration)
         _ = try rollout(sim, 20)
         try sim.branch(from: 2, to: [0, 1])
         let after = try rollout(sim, 30)

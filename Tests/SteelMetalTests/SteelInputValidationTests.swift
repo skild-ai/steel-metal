@@ -7,12 +7,17 @@ import SteelDemos
 
 final class SteelInputValidationTests: XCTestCase {
     func fixture() -> SteelModel {
-        SteelModel(articulations: [SteelSystemTests.freeBox(
-            half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))], worlds: 1)
+        SteelModel(
+            articulations: [
+                SteelSystemTests.freeBox(
+                    half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
+            ], worlds: 1)
     }
 
-    func assertInputError(_ action: () throws -> Void,
-                          file: StaticString = #filePath, line: UInt = #line) {
+    func assertInputError(
+        _ action: () throws -> Void,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         XCTAssertThrowsError(try action(), file: file, line: line) {
             XCTAssertTrue($0 is SteelInputError, "\($0)", file: file, line: line)
         }
@@ -42,7 +47,7 @@ final class SteelInputValidationTests: XCTestCase {
         let model = fixture()
         let cpu = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        try cpu.stepChecked(&state, dt: 1/240)
+        try cpu.stepChecked(&state, dt: 1 / 240)
         let counter = cpu.stepCounter
         let factor = cpu.L
         let history = cpu.debugSnapshot(state: state).positionImpulses
@@ -52,8 +57,8 @@ final class SteelInputValidationTests: XCTestCase {
         }
         for initial in malformedStates(state) {
             var bad = initial
-            assertInputError { try cpu.stepChecked(&bad, dt: 1/240) }
-            assertInputError { try cpu.step(&bad, contacts: RigidContactStream(capacity: 0), dt: 1/240) }
+            assertInputError { try cpu.stepChecked(&bad, dt: 1 / 240) }
+            assertInputError { try cpu.step(&bad, contacts: RigidContactStream(capacity: 0), dt: 1 / 240) }
             for key in [\SteelState.q, \.qd, \.targetPos, \.targetVel, \.appliedTau] {
                 XCTAssertEqual(bad[keyPath: key].map(\.bitPattern), initial[keyPath: key].map(\.bitPattern))
             }
@@ -63,9 +68,9 @@ final class SteelInputValidationTests: XCTestCase {
         XCTAssertEqual(cpu.debugSnapshot(state: state).positionImpulses, history)
         let reference = SteelCPUSolver(model: model)
         var expected = SteelState(model: model)
-        try reference.stepChecked(&expected, dt: 1/240)
-        try reference.stepChecked(&expected, dt: 1/240)
-        try cpu.stepChecked(&state, dt: 1/240)
+        try reference.stepChecked(&expected, dt: 1 / 240)
+        try reference.stepChecked(&expected, dt: 1 / 240)
+        try cpu.stepChecked(&state, dt: 1 / 240)
         XCTAssertEqual(state.q, expected.q)
         XCTAssertEqual(state.qd, expected.qd)
     }
@@ -76,14 +81,15 @@ final class SteelInputValidationTests: XCTestCase {
         let gpu = try SteelMetalSolver(model: model)
         var state = SteelState(model: model)
         try gpu.uploadChecked(state)
-        try gpu.run(steps: 3, dt: 1/240)
+        try gpu.run(steps: 3, dt: 1 / 240)
         gpu.download(into: &state)
         let history = gpu.debugSnapshot().positionImpulses
         let counter = gpu.stepCounter
         let controls = Data(bytes: gpu.bControls.contents(), count: gpu.bControls.length)
         let empty = RigidContactStream(capacity: 0)
         let buffer = try XCTUnwrap(gpu.device.makeBuffer(length: 128, options: .storageModeShared))
-        let deviceEmpty = SteelMetalContactStream(records: buffer, materials: buffer,
+        let deviceEmpty = SteelMetalContactStream(
+            records: buffer, materials: buffer,
             pairContactCounts: buffer, pairShapes: buffer, pairFeatures: buffer,
             pairCount: 0, candidatePairCount: 0, pairCapacity: 0)
         for dt: Float in [0, -0.01, .nan, .infinity, -.infinity] {
@@ -94,9 +100,9 @@ final class SteelInputValidationTests: XCTestCase {
             assertInputError { _ = try gpu.runProfiled(dt: dt, contacts: empty) }
             assertInputError { _ = try gpu.runProfiled(dt: dt, metalContacts: deviceEmpty) }
         }
-        assertInputError { try gpu.run(steps: -1, dt: 1/240) }
-        assertInputError { try gpu.run(steps: -1, dt: 1/240, contacts: empty) }
-        assertInputError { try gpu.run(steps: -1, dt: 1/240, metalContacts: deviceEmpty) }
+        assertInputError { try gpu.run(steps: -1, dt: 1 / 240) }
+        assertInputError { try gpu.run(steps: -1, dt: 1 / 240, contacts: empty) }
+        assertInputError { try gpu.run(steps: -1, dt: 1 / 240, metalContacts: deviceEmpty) }
         for invalid in malformedStates(state) {
             assertInputError { try gpu.uploadChecked(invalid, resetSolverHistory: true) }
         }
@@ -110,10 +116,10 @@ final class SteelInputValidationTests: XCTestCase {
         XCTAssertEqual(gpu.stepCounter, counter)
         XCTAssertEqual(Data(bytes: gpu.bControls.contents(), count: gpu.bControls.length), controls)
         XCTAssertEqual(gpu.debugSnapshot().positionImpulses, history)
-        try gpu.run(steps: 1, dt: 1/240)
+        try gpu.run(steps: 1, dt: 1 / 240)
         gpu.download(into: &after)
         let reference = try SteelMetalSolver(model: model)
-        try reference.run(steps: 4, dt: 1/240)
+        try reference.run(steps: 4, dt: 1 / 240)
         var expected = SteelState(model: model)
         reference.download(into: &expected)
         XCTAssertEqual(after.q, expected.q)
@@ -125,8 +131,9 @@ final class SteelInputValidationTests: XCTestCase {
             let scene = try XCTUnwrap(Demos.make(name, scale: 1, params: [:]))
             for (index, body) in scene.bodies.enumerated() {
                 let q = body.rotation.vector
-                XCTAssertEqual(simd_length_squared(q), 1, accuracy: 1e-5,
-                               "\(name) body \(index): nonunit authored rotation")
+                XCTAssertEqual(
+                    simd_length_squared(q), 1, accuracy: 1e-5,
+                    "\(name) body \(index): nonunit authored rotation")
             }
         }
     }

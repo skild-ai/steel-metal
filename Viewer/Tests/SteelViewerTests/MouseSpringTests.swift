@@ -11,13 +11,17 @@ final class MouseSpringTests: XCTestCase {
     private static let identity = Transform(position: F3(0, 0, 0), rotation: Quat(real: 1, imag: .zero))
 
     func testPicksTheNearestShape() {
-        let visuals = VisualScene(bodiesPerWorld: 2, shapes: [
-            VisualShape(attachment: .body(0), geometry: .sphere(radius: 0.5), color: .one),
-            VisualShape(attachment: .body(1), geometry: .box(size: SIMD3(1, 1, 1)), color: .one),
-        ], camera: nil, showsGround: false)
+        let visuals = VisualScene(
+            bodiesPerWorld: 2,
+            shapes: [
+                VisualShape(attachment: .body(0), geometry: .sphere(radius: 0.5), color: .one),
+                VisualShape(attachment: .body(1), geometry: .box(size: SIMD3(1, 1, 1)), color: .one),
+            ], camera: nil, showsGround: false)
         let poses = [Self.identity, Transform(position: F3(3, 0, 0), rotation: Quat(angle: 0.3, axis: F3(0, 0, 1)))]
-        func pick(_ origin: SIMD3<Float>, _ direction: SIMD3<Float>, poses: [Transform] = poses,
-                  offsets: [SIMD3<Float>] = [.zero]) -> PickHit? {
+        func pick(
+            _ origin: SIMD3<Float>, _ direction: SIMD3<Float>, poses: [Transform] = poses,
+            offsets: [SIMD3<Float>] = [.zero]
+        ) -> PickHit? {
             visuals.pick(origin: origin, direction: direction, poses: poses, offsets: offsets) { _, _ in true }
         }
         let sphere = pick(SIMD3(0, -5, 0), SIMD3(0, 1, 0))
@@ -36,34 +40,46 @@ final class MouseSpringTests: XCTestCase {
     /// A body the pointer may not pull neither counts nor hides the one behind it, as in the WebGPU
     /// viewer, which skips undraggable hits.
     func testUnpullableBodiesDoNotBlockThePick() {
-        let visuals = VisualScene(bodiesPerWorld: 2, shapes: [
-            VisualShape(attachment: .body(0), geometry: .sphere(radius: 0.5), color: .one),
-            VisualShape(attachment: .body(1), geometry: .sphere(radius: 0.5), color: .one),
-        ], camera: nil, showsGround: false)
+        let visuals = VisualScene(
+            bodiesPerWorld: 2,
+            shapes: [
+                VisualShape(attachment: .body(0), geometry: .sphere(radius: 0.5), color: .one),
+                VisualShape(attachment: .body(1), geometry: .sphere(radius: 0.5), color: .one),
+            ], camera: nil, showsGround: false)
         let poses = [Self.identity, Transform(position: F3(0, 2, 0), rotation: Quat(real: 1, imag: .zero))]
-        let behind = visuals.pick(origin: SIMD3(0, -5, 0), direction: SIMD3(0, 1, 0), poses: poses, offsets: [.zero]) { $1 == 1 }
+        let behind = visuals.pick(origin: SIMD3(0, -5, 0), direction: SIMD3(0, 1, 0), poses: poses, offsets: [.zero]) {
+            $1 == 1
+        }
         XCTAssertEqual(behind?.body, 1)
         XCTAssertEqual(behind?.point.y ?? 0, 1.5, accuracy: 1e-5)
-        XCTAssertNil(visuals.pick(origin: SIMD3(0, -5, 0), direction: SIMD3(0, 1, 0), poses: poses, offsets: [.zero]) { _, _ in false })
+        XCTAssertNil(
+            visuals.pick(origin: SIMD3(0, -5, 0), direction: SIMD3(0, 1, 0), poses: poses, offsets: [.zero]) { _, _ in
+                false
+            })
     }
 
     /// Meshes are hit on their triangles and tori on their surface, not on bounding spheres.
     func testMeshesAndToriAreHitExactly() {
         // A tetrahedron with its apex up; its bounding sphere reaches far beyond its faces.
-        let tetrahedron = VisualGeometry.mesh(vertices: [SIMD3(-1, -1, 0), SIMD3(1, -1, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)],
-                                              triangles: [SIMD3(0, 2, 1), SIMD3(0, 1, 3), SIMD3(1, 2, 3), SIMD3(2, 0, 3)], flat: true)
-        XCTAssertEqual(tetrahedron.intersect(origin: SIMD3(0, -0.2, 5), direction: SIMD3(0, 0, -1)) ?? 0, 4.2, accuracy: 1e-5)
-        XCTAssertEqual(tetrahedron.intersect(origin: SIMD3(0, -0.5, -5), direction: SIMD3(0, 0, 1)) ?? 0, 5, accuracy: 1e-5,
-                       "the base from below: faces count from both sides")
-        XCTAssertNil(tetrahedron.intersect(origin: SIMD3(0.9, 0.9, 5), direction: SIMD3(0, 0, -1)),
-                     "inside the bounding sphere but beside the faces")
+        let tetrahedron = VisualGeometry.mesh(
+            vertices: [SIMD3(-1, -1, 0), SIMD3(1, -1, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)],
+            triangles: [SIMD3(0, 2, 1), SIMD3(0, 1, 3), SIMD3(1, 2, 3), SIMD3(2, 0, 3)], flat: true)
+        XCTAssertEqual(
+            tetrahedron.intersect(origin: SIMD3(0, -0.2, 5), direction: SIMD3(0, 0, -1)) ?? 0, 4.2, accuracy: 1e-5)
+        XCTAssertEqual(
+            tetrahedron.intersect(origin: SIMD3(0, -0.5, -5), direction: SIMD3(0, 0, 1)) ?? 0, 5, accuracy: 1e-5,
+            "the base from below: faces count from both sides")
+        XCTAssertNil(
+            tetrahedron.intersect(origin: SIMD3(0.9, 0.9, 5), direction: SIMD3(0, 0, -1)),
+            "inside the bounding sphere but beside the faces")
 
         let torus = VisualGeometry.torus(majorRadius: 1, minorRadius: 0.25)
         XCTAssertNil(torus.intersect(origin: SIMD3(0, 0, 5), direction: SIMD3(0, 0, -1)), "through the hole")
         XCTAssertEqual(torus.intersect(origin: SIMD3(1, 0, 5), direction: SIMD3(0, 0, -1)) ?? 0, 4.75, accuracy: 1e-3)
         XCTAssertEqual(torus.intersect(origin: SIMD3(-5, 0, 0), direction: SIMD3(1, 0, 0)) ?? 0, 3.75, accuracy: 1e-3)
-        XCTAssertNil(torus.intersect(origin: SIMD3(1.2, -5, 0.2), direction: SIMD3(0, 1, 0)),
-                     "inside the bounding sphere but beside the tube")
+        XCTAssertNil(
+            torus.intersect(origin: SIMD3(1.2, -5, 0.2), direction: SIMD3(0, 1, 0)),
+            "inside the bounding sphere but beside the tube")
     }
 
     /// The pull moves its target in the plane through the anchor that faces the camera (not the
@@ -109,18 +125,22 @@ final class MouseSpringTests: XCTestCase {
         let player = try XCTUnwrap(stage.player as? SessionPlayer)
         XCTAssertTrue(player.status.canPull)
         let eye = SIMD3<Float>(0, -5, 1), forward = SIMD3<Float>(0, 1, 0)
-        func ray(_ origin: SIMD3<Float>) -> PointerRay { PointerRay(origin: origin, direction: forward, eye: eye, forward: forward) }
+        func ray(_ origin: SIMD3<Float>) -> PointerRay {
+            PointerRay(origin: origin, direction: forward, eye: eye, forward: forward)
+        }
         XCTAssertFalse(player.canPull(at: ray(SIMD3(2, -5, 1))))
         XCTAssertFalse(player.grab(ray(SIMD3(2, -5, 1))), "a miss grabs nothing")
         XCTAssertNil(player.pullLine)
         XCTAssertTrue(player.canPull(at: ray(eye)))
         XCTAssertTrue(player.grab(ray(eye)))
-        XCTAssertEqual(player.session.spring?.localAnchor.y ?? 0, -0.1, accuracy: 1e-5, "grabbed on the sphere's surface")
+        XCTAssertEqual(
+            player.session.spring?.localAnchor.y ?? 0, -0.1, accuracy: 1e-5, "grabbed on the sphere's surface")
         player.drag(ray(SIMD3(0, -5, 2)))
         XCTAssertLessThan(simd_distance(player.session.spring?.target ?? .zero, F3(0, -0.1, 2)), 1e-5)
         player.changePullDepth(wheelPixels: 200, eye: eye)
-        XCTAssertLessThan(simd_distance(player.session.spring?.target ?? .zero, F3(0, 0, 2)), 1e-5,
-                          "scrolling down takes the target away from the eye")
+        XCTAssertLessThan(
+            simd_distance(player.session.spring?.target ?? .zero, F3(0, 0, 2)), 1e-5,
+            "scrolling down takes the target away from the eye")
         let line = try XCTUnwrap(player.pullLine)
         XCTAssertLessThan(simd_distance(line.grab, SIMD3(0, -0.1, 1)), 1e-5)
         XCTAssertEqual(line.target, player.session.spring?.target)

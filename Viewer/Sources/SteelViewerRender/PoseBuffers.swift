@@ -20,7 +20,8 @@ public final class PoseBuffers: @unchecked Sendable {
     init(device: MTLDevice, worlds: Int, bodiesPerWorld: Int, posesPerWorld: Int) throws {
         let bytes = max(worlds * posesPerWorld * 16, 16)
         guard let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
-              let rotations = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            let rotations = device.makeBuffer(length: bytes, options: .storageModeShared)
+        else {
             throw ViewerError.rendering("cannot allocate pose buffers")
         }
         positions.label = "Viewer pose positions"
@@ -40,7 +41,8 @@ public final class PoseBuffers: @unchecked Sendable {
 
     /// Writes simulated body poses (world-major, `worlds * bodiesPerWorld`).
     public func write(_ poses: [Transform]) {
-        precondition(poses.count == worlds * bodiesPerWorld, "expected \(worlds * bodiesPerWorld) poses, got \(poses.count)")
+        precondition(
+            poses.count == worlds * bodiesPerWorld, "expected \(worlds * bodiesPerWorld) poses, got \(poses.count)")
         let p = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         let r = rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         for world in 0..<worlds {

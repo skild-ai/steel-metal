@@ -43,11 +43,13 @@ extension Demos {
     /// the weighted tower tips carry the additional tower reactions. Gravity
     /// puts every member into tension. Orbit underneath (or mentally reflect
     /// the model) and the same force lines become masonry paths in compression.
-    public static func gaudiFunicular(segmentsPerCable: Int = 5,
-                                      loadScale: Float = 1,
-                                      slack: Float = 1.12,
-                                      linearDamping: Float = 1.8,
-                                      angularDamping: Float = 2.6) -> PhysicsScene {
+    public static func gaudiFunicular(
+        segmentsPerCable: Int = 5,
+        loadScale: Float = 1,
+        slack: Float = 1.12,
+        linearDamping: Float = 1.8,
+        angularDamping: Float = 2.6
+    ) -> PhysicsScene {
         var s = PhysicsScene(name: "gaudifunicular")
         s.settings.iterations = 40
         s.settings.alpha = 0.999
@@ -79,18 +81,22 @@ extension Demos {
         let canvas = F3(0.55, 0.34, 0.16)
 
         @discardableResult
-        func addVisualBody(size: F3, density: Float, position: F3,
-                           rotation: Quat = Quat(real: 1, imag: .zero),
-                           shape: BodyShape = .box, color: F3,
-                           collisionEnabled: Bool = false,
-                           friction: Float = 0.35) -> Int {
-            let body = s.addBody(size: size, density: density, friction: 0,
-                                 position: position, rotation: rotation,
-                                 shape: shape, collisionEnabled: false)
-            _ = s.addCollider(body: body, size: size, friction: friction,
-                              localPosition: .zero, shape: shape,
-                              collisionEnabled: collisionEnabled, isRendered: true,
-                              renderColor: color)
+        func addVisualBody(
+            size: F3, density: Float, position: F3,
+            rotation: Quat = Quat(real: 1, imag: .zero),
+            shape: BodyShape = .box, color: F3,
+            collisionEnabled: Bool = false,
+            friction: Float = 0.35
+        ) -> Int {
+            let body = s.addBody(
+                size: size, density: density, friction: 0,
+                position: position, rotation: rotation,
+                shape: shape, collisionEnabled: false)
+            _ = s.addCollider(
+                body: body, size: size, friction: friction,
+                localPosition: .zero, shape: shape,
+                collisionEnabled: collisionEnabled, isRendered: true,
+                renderColor: color)
             return body
         }
 
@@ -100,10 +106,11 @@ extension Demos {
 
         @discardableResult
         func addNode(at position: F3, mass: Float, color: F3 = F3.zero) -> Int {
-            addVisualBody(size: F3(repeating: 2 * nodeRadius),
-                          density: densityForSphere(mass: mass, radius: nodeRadius),
-                          position: position, shape: .sphere,
-                          color: color == .zero ? knot : color)
+            addVisualBody(
+                size: F3(repeating: 2 * nodeRadius),
+                density: densityForSphere(mass: mass, radius: nodeRadius),
+                position: position, shape: .sphere,
+                color: color == .zero ? knot : color)
         }
 
         func alignZ(to vector: F3) -> Quat {
@@ -125,11 +132,13 @@ extension Demos {
         /// Add a visible, self-colliding ball-jointed cable. Adjacent links
         /// are excluded automatically by their joint; links from separate
         /// cords use exact capsule-capsule contact.
-        func addCable(from bodyA: Int, localA: F3 = .zero, worldA: F3,
-                      to bodyB: Int, localB: F3 = .zero, worldB: F3,
-                      segments: Int, slackRatio: Float,
-                      radius: Float = cableRadius,
-                      color: F3? = nil) {
+        func addCable(
+            from bodyA: Int, localA: F3 = .zero, worldA: F3,
+            to bodyB: Int, localB: F3 = .zero, worldB: F3,
+            segments: Int, slackRatio: Float,
+            radius: Float = cableRadius,
+            color: F3? = nil
+        ) {
             // Axial twist of a round, collinearly anchored twine segment is
             // almost a gauge mode: its physical inertia is ~5e-8 kg m² and
             // it cannot change the cord shape. A tiny knot/strand torsional
@@ -146,8 +155,9 @@ extension Demos {
             var points: [F3] = []
             for i in 0...count {
                 let t = Float(i) / Float(count)
-                points.append(worldA + chord * t
-                              + F3(0, 0, -4 * sag * t * (1 - t)))
+                points.append(
+                    worldA + chord * t
+                        + F3(0, 0, -4 * sag * t * (1 - t)))
             }
 
             var links: [Int] = []
@@ -158,36 +168,43 @@ extension Demos {
                 let cylinderLength = max(0.01, span - 2 * radius)
                 // Cotton thread is deliberately very light relative to the
                 // shot bags, while retaining finite inertia for interaction.
-                let link = addVisualBody(size: F3(cylinderLength, radius, 0),
-                                         // Radius is smaller and resolution
-                                         // higher than v1; density preserves
-                                         // comparable total cord mass.
-                                         density: 56,
-                                         position: (points[i] + points[i + 1]) / 2,
-                                         rotation: alignZ(to: delta),
-                                         shape: .capsule, color: color ?? twine,
-                                         collisionEnabled: true,
-                                         friction: 0.28)
+                let link = addVisualBody(
+                    size: F3(cylinderLength, radius, 0),
+                    // Radius is smaller and resolution
+                    // higher than v1; density preserves
+                    // comparable total cord mass.
+                    density: 56,
+                    position: (points[i] + points[i + 1]) / 2,
+                    rotation: alignZ(to: delta),
+                    shape: .capsule, color: color ?? twine,
+                    collisionEnabled: true,
+                    friction: 0.28)
                 links.append(link)
                 spans.append(span)
             }
 
-            s.addJoint(SceneJoint(bodyA: bodyA, bodyB: links[0],
-                                  rA: localA,
-                                  rB: F3(0, 0, -spans[0] / 2),
-                                  armature: knotArmature))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: bodyA, bodyB: links[0],
+                    rA: localA,
+                    rB: F3(0, 0, -spans[0] / 2),
+                    armature: knotArmature))
             if links.count > 1 {
                 for i in 1..<links.count {
-                    s.addJoint(SceneJoint(bodyA: links[i - 1], bodyB: links[i],
-                                          rA: F3(0, 0, spans[i - 1] / 2),
-                                          rB: F3(0, 0, -spans[i] / 2),
-                                          armature: knotArmature))
+                    s.addJoint(
+                        SceneJoint(
+                            bodyA: links[i - 1], bodyB: links[i],
+                            rA: F3(0, 0, spans[i - 1] / 2),
+                            rB: F3(0, 0, -spans[i] / 2),
+                            armature: knotArmature))
                 }
             }
-            s.addJoint(SceneJoint(bodyA: links[links.count - 1], bodyB: bodyB,
-                                  rA: F3(0, 0, spans[spans.count - 1] / 2),
-                                  rB: localB,
-                                  armature: knotArmature))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: links[links.count - 1], bodyB: bodyB,
+                    rA: F3(0, 0, spans[spans.count - 1] / 2),
+                    rB: localB,
+                    armature: knotArmature))
             cablesAtKnot[bodyA, default: []].append(links)
             cablesAtKnot[bodyB, default: []].append(links)
         }
@@ -200,17 +217,20 @@ extension Demos {
         for ix in 0...12 {
             let x = -planLength / 2 + Float(ix) * module
             let width = (7...9).contains(ix) ? transeptWidth : naveWidth
-            _ = addVisualBody(size: F3(0.055, width + 0.18, 0.07), density: 0,
-                              position: F3(x, 0, boardZ + 0.20), color: wood)
+            _ = addVisualBody(
+                size: F3(0.055, width + 0.18, 0.07), density: 0,
+                position: F3(x, 0, boardZ + 0.20), color: wood)
         }
         let naveY: [Float] = [-3, -2, -1, 1, 2, 3].map { Float($0) * module }
         for y in naveY {
-            _ = addVisualBody(size: F3(planLength + 0.18, 0.055, 0.07), density: 0,
-                              position: F3(0, y, boardZ + 0.20), color: wood)
+            _ = addVisualBody(
+                size: F3(planLength + 0.18, 0.055, 0.07), density: 0,
+                position: F3(0, y, boardZ + 0.20), color: wood)
         }
         for y in [-4, 4].map({ Float($0) * module }) {
-            _ = addVisualBody(size: F3(2 * module + 0.18, 0.055, 0.07), density: 0,
-                              position: F3(2 * module, y, boardZ + 0.20), color: wood)
+            _ = addVisualBody(
+                size: F3(2 * module + 0.18, 0.055, 0.07), density: 0,
+                position: F3(2 * module, y, boardZ + 0.20), color: wood)
         }
 
         struct Station {
@@ -225,44 +245,56 @@ extension Demos {
             let x = -planLength / 2 + Float(ix) * module
             for y in naveY {
                 let anchorPosition = F3(x, y, boardZ)
-                let anchor = addVisualBody(size: F3(repeating: 0.12), density: 0,
-                                           position: anchorPosition,
-                                           shape: .sphere, color: iron)
+                let anchor = addVisualBody(
+                    size: F3(repeating: 0.12), density: 0,
+                    position: anchorPosition,
+                    shape: .sphere, color: iron)
                 // Gaudí's Sagrada Família columns are regular in longitudinal
                 // section but lean transversely into the load path.
                 let isInner = abs(y) < 1.5 * module
-                let supportedHeight = isInner
+                let supportedHeight =
+                    isInner
                     ? GaudiFunicularBlueprint.centralNaveHeightMeters
                     : GaudiFunicularBlueprint.sideNaveHeightMeters
-                let capitalDrop = supportedHeight
+                let capitalDrop =
+                    supportedHeight
                     * GaudiFunicularBlueprint.verticalScale * 0.62
-                let capitalPosition = F3(x, y * (isInner ? 0.72 : 0.80),
-                                         boardZ - capitalDrop)
+                let capitalPosition = F3(
+                    x, y * (isInner ? 0.72 : 0.80),
+                    boardZ - capitalDrop)
                 let capital = addNode(at: capitalPosition, mass: 0.012)
-                addCable(from: anchor, worldA: anchorPosition,
-                         to: capital, worldB: capitalPosition,
-                         segments: cableSegments, slackRatio: 1.015)
-                row.append(Station(anchor: anchor, capital: capital,
-                                   anchorPosition: anchorPosition,
-                                   capitalPosition: capitalPosition))
+                addCable(
+                    from: anchor, worldA: anchorPosition,
+                    to: capital, worldB: capitalPosition,
+                    segments: cableSegments, slackRatio: 1.015)
+                row.append(
+                    Station(
+                        anchor: anchor, capital: capital,
+                        anchorPosition: anchorPosition,
+                        capitalPosition: capitalPosition))
             }
             stations.append(row)
         }
 
-        func addLoadCell(_ corners: [Station], xIndex: Int, yIndex: Int,
-                         tributaryModules: Float,
-                         heightMeters: Float,
-                         includeBag: Bool = true) {
-            let center = corners.reduce(F3.zero) { $0 + $1.capitalPosition }
+        func addLoadCell(
+            _ corners: [Station], xIndex: Int, yIndex: Int,
+            tributaryModules: Float,
+            heightMeters: Float,
+            includeBag: Bool = true
+        ) {
+            let center =
+                corners.reduce(F3.zero) { $0 + $1.capitalPosition }
                 / Float(corners.count)
-            let vaultPosition = F3(center.x, center.y,
-                                   boardZ - heightMeters
-                                       * GaudiFunicularBlueprint.verticalScale)
+            let vaultPosition = F3(
+                center.x, center.y,
+                boardZ - heightMeters
+                    * GaudiFunicularBlueprint.verticalScale)
             let vault = addNode(at: vaultPosition, mass: 0.018)
             for corner in corners {
-                addCable(from: corner.capital, worldA: corner.capitalPosition,
-                         to: vault, worldB: vaultPosition,
-                         segments: cableSegments, slackRatio: slack)
+                addCable(
+                    from: corner.capital, worldA: corner.capitalPosition,
+                    to: vault, worldB: vaultPosition,
+                    segments: cableSegments, slackRatio: slack)
             }
 
             // The two central crossing reactions are carried by the Jesus
@@ -280,13 +312,15 @@ extension Demos {
             let bagSize = F3(bagWidth, bagWidth * 0.78, bagHeight)
             let bagPosition = vaultPosition + F3(0, 0, -0.38 - bagHeight / 2)
             let bagDensity = load / (bagSize.x * bagSize.y * bagSize.z)
-            let bag = addVisualBody(size: bagSize, density: bagDensity,
-                                    position: bagPosition, color: canvas,
-                                    collisionEnabled: true, friction: 0.48)
+            let bag = addVisualBody(
+                size: bagSize, density: bagDensity,
+                position: bagPosition, color: canvas,
+                collisionEnabled: true, friction: 0.48)
             let tieTop = bagPosition + F3(0, 0, bagHeight / 2)
-            addCable(from: vault, worldA: vaultPosition,
-                     to: bag, localB: F3(0, 0, bagHeight / 2), worldB: tieTop,
-                     segments: 1, slackRatio: 1.001, radius: cableRadius * 0.72)
+            addCable(
+                from: vault, worldA: vaultPosition,
+                to: bag, localB: F3(0, 0, bagHeight / 2), worldB: tieTop,
+                segments: 1, slackRatio: 1.001, radius: cableRadius * 0.72)
             _ = xIndex
             _ = yIndex
         }
@@ -294,8 +328,10 @@ extension Demos {
         // Five nave bands: four 7.5 m aisles and one 15 m central nave.
         for ix in 0..<12 {
             for iy in 0..<5 {
-                let corners = [stations[ix][iy], stations[ix + 1][iy],
-                               stations[ix][iy + 1], stations[ix + 1][iy + 1]]
+                let corners = [
+                    stations[ix][iy], stations[ix + 1][iy],
+                    stations[ix][iy + 1], stations[ix + 1][iy + 1],
+                ]
                 let tributary: Float = iy == 2 ? 2 : 1
                 let isCrossing = (7...8).contains(ix) && (1...3).contains(iy)
                 let isApse = ix >= 10 && iy == 2
@@ -309,9 +345,10 @@ extension Demos {
                 } else {
                     height = GaudiFunicularBlueprint.sideNaveHeightMeters
                 }
-                addLoadCell(corners, xIndex: ix, yIndex: iy,
-                            tributaryModules: tributary, heightMeters: height,
-                            includeBag: !(isCrossing && iy == 2))
+                addLoadCell(
+                    corners, xIndex: ix, yIndex: iy,
+                    tributaryModules: tributary, heightMeters: height,
+                    includeBag: !(isCrossing && iy == 2))
             }
         }
 
@@ -324,32 +361,43 @@ extension Demos {
             for ix in 7...9 {
                 let x = -planLength / 2 + Float(ix) * module
                 let anchorPosition = F3(x, y, boardZ)
-                let anchor = addVisualBody(size: F3(repeating: 0.12), density: 0,
-                                           position: anchorPosition,
-                                           shape: .sphere, color: iron)
-                let capitalPosition = F3(x, y * 0.82,
-                                         boardZ - 0.62
-                                             * GaudiFunicularBlueprint.sideNaveHeightMeters
-                                             * GaudiFunicularBlueprint.verticalScale)
+                let anchor = addVisualBody(
+                    size: F3(repeating: 0.12), density: 0,
+                    position: anchorPosition,
+                    shape: .sphere, color: iron)
+                let capitalPosition = F3(
+                    x, y * 0.82,
+                    boardZ - 0.62
+                        * GaudiFunicularBlueprint.sideNaveHeightMeters
+                        * GaudiFunicularBlueprint.verticalScale)
                 let capital = addNode(at: capitalPosition, mass: 0.012)
-                addCable(from: anchor, worldA: anchorPosition,
-                         to: capital, worldB: capitalPosition,
-                         segments: cableSegments, slackRatio: 1.015)
-                outer.append(Station(anchor: anchor, capital: capital,
-                                     anchorPosition: anchorPosition,
-                                     capitalPosition: capitalPosition))
+                addCable(
+                    from: anchor, worldA: anchorPosition,
+                    to: capital, worldB: capitalPosition,
+                    segments: cableSegments, slackRatio: 1.015)
+                outer.append(
+                    Station(
+                        anchor: anchor, capital: capital,
+                        anchorPosition: anchorPosition,
+                        capitalPosition: capitalPosition))
             }
             let innerY = side < 0 ? 0 : naveY.count - 1
             for localX in 0..<2 {
                 let ix = 7 + localX
-                let corners = side < 0
-                    ? [outer[localX], outer[localX + 1],
-                       stations[ix][innerY], stations[ix + 1][innerY]]
-                    : [stations[ix][innerY], stations[ix + 1][innerY],
-                       outer[localX], outer[localX + 1]]
-                addLoadCell(corners, xIndex: ix, yIndex: side,
-                            tributaryModules: 1.0,
-                            heightMeters: GaudiFunicularBlueprint.crossingHeightMeters)
+                let corners =
+                    side < 0
+                    ? [
+                        outer[localX], outer[localX + 1],
+                        stations[ix][innerY], stations[ix + 1][innerY],
+                    ]
+                    : [
+                        stations[ix][innerY], stations[ix + 1][innerY],
+                        outer[localX], outer[localX + 1],
+                    ]
+                addLoadCell(
+                    corners, xIndex: ix, yIndex: side,
+                    tributaryModules: 1.0,
+                    heightMeters: GaudiFunicularBlueprint.crossingHeightMeters)
             }
         }
 
@@ -361,35 +409,45 @@ extension Demos {
         // roof net. The conical lower bundle carries the tower load to its tip.
         // Heights are the Basilica's authored values, compressed by one
         // consistent vertical model scale.
-        func addTower(at xy: F3, heightMeters: Float,
-                      baseHeightMeters: Float, baseRadius: Float,
-                      load: Float, supports: Int = 4) {
-            let tipPosition = F3(xy.x, xy.y,
-                                 boardZ - heightMeters
-                                     * GaudiFunicularBlueprint.verticalScale)
+        func addTower(
+            at xy: F3, heightMeters: Float,
+            baseHeightMeters: Float, baseRadius: Float,
+            load: Float, supports: Int = 4
+        ) {
+            let tipPosition = F3(
+                xy.x, xy.y,
+                boardZ - heightMeters
+                    * GaudiFunicularBlueprint.verticalScale)
             let tip = addNode(at: tipPosition, mass: 0.024, color: towerTwine)
-            let baseZ = boardZ - baseHeightMeters
+            let baseZ =
+                boardZ - baseHeightMeters
                 * GaudiFunicularBlueprint.verticalScale
             for supportIndex in 0..<supports {
-                let angle = 2 * Float.pi * Float(supportIndex) / Float(supports)
+                let angle =
+                    2 * Float.pi * Float(supportIndex) / Float(supports)
                     + 0.25 * Float.pi
                 let radial = F3(cos(angle), sin(angle), 0) * baseRadius
-                let anchorPosition = F3(xy.x + radial.x, xy.y + radial.y,
-                                        boardZ)
-                let anchor = addVisualBody(size: F3(repeating: 0.10), density: 0,
-                                           position: anchorPosition,
-                                           shape: .sphere, color: iron)
+                let anchorPosition = F3(
+                    xy.x + radial.x, xy.y + radial.y,
+                    boardZ)
+                let anchor = addVisualBody(
+                    size: F3(repeating: 0.10), density: 0,
+                    position: anchorPosition,
+                    shape: .sphere, color: iron)
                 let basePosition = F3(xy.x + radial.x, xy.y + radial.y, baseZ)
-                let base = addNode(at: basePosition, mass: 0.020,
-                                   color: towerTwine)
-                addCable(from: anchor, worldA: anchorPosition,
-                         to: base, worldB: basePosition,
-                         segments: cableSegments, slackRatio: 1.015,
-                         radius: cableRadius, color: twine)
-                addCable(from: base, worldA: basePosition,
-                         to: tip, worldB: tipPosition,
-                         segments: min(10, cableSegments + 2), slackRatio: 1.008,
-                         radius: cableRadius * 1.12, color: towerTwine)
+                let base = addNode(
+                    at: basePosition, mass: 0.020,
+                    color: towerTwine)
+                addCable(
+                    from: anchor, worldA: anchorPosition,
+                    to: base, worldB: basePosition,
+                    segments: cableSegments, slackRatio: 1.015,
+                    radius: cableRadius, color: twine)
+                addCable(
+                    from: base, worldA: basePosition,
+                    to: tip, worldB: tipPosition,
+                    segments: min(10, cableSegments + 2), slackRatio: 1.008,
+                    radius: cableRadius * 1.12, color: towerTwine)
             }
             let actualLoad = load * loadScale
             let bagWidth: Float = 0.20 + 0.025 * sqrt(actualLoad)
@@ -397,56 +455,63 @@ extension Demos {
             let bagSize = F3(bagWidth, bagWidth * 0.80, bagHeight)
             let bagPosition = tipPosition + F3(0, 0, -0.34 - bagHeight / 2)
             let density = actualLoad / (bagSize.x * bagSize.y * bagSize.z)
-            let bag = addVisualBody(size: bagSize, density: density,
-                                    position: bagPosition, color: canvas,
-                                    collisionEnabled: true, friction: 0.48)
-            addCable(from: tip, worldA: tipPosition,
-                     to: bag, localB: F3(0, 0, bagHeight / 2),
-                     worldB: bagPosition + F3(0, 0, bagHeight / 2),
-                     segments: 1, slackRatio: 1.001,
-                     radius: cableRadius * 0.78, color: towerTwine)
+            let bag = addVisualBody(
+                size: bagSize, density: density,
+                position: bagPosition, color: canvas,
+                collisionEnabled: true, friction: 0.48)
+            addCable(
+                from: tip, worldA: tipPosition,
+                to: bag, localB: F3(0, 0, bagHeight / 2),
+                worldB: bagPosition + F3(0, 0, bagHeight / 2),
+                segments: 1, slackRatio: 1.001,
+                radius: cableRadius * 0.78, color: towerTwine)
         }
 
         let crossingX = 2 * module
         // Tower of Jesus, then the four Evangelists around it.
-        addTower(at: F3(crossingX, 0, 0),
-                 heightMeters: GaudiFunicularBlueprint.jesusTowerHeightMeters,
-                 baseHeightMeters: GaudiFunicularBlueprint.crossingHeightMeters,
-                 baseRadius: 0.74,
-                 load: 2.8, supports: 8)
+        addTower(
+            at: F3(crossingX, 0, 0),
+            heightMeters: GaudiFunicularBlueprint.jesusTowerHeightMeters,
+            baseHeightMeters: GaudiFunicularBlueprint.crossingHeightMeters,
+            baseRadius: 0.74,
+            load: 2.8, supports: 8)
         for dx in [-0.62, 0.62] as [Float] {
             for dy in [-0.64, 0.64] as [Float] {
-                addTower(at: F3(crossingX + dx, dy, 0),
-                         heightMeters: GaudiFunicularBlueprint.evangelistTowerHeightMeters,
-                         baseHeightMeters: GaudiFunicularBlueprint.centralNaveHeightMeters,
-                         baseRadius: 0.22,
-                         load: 1.35, supports: 5)
+                addTower(
+                    at: F3(crossingX + dx, dy, 0),
+                    heightMeters: GaudiFunicularBlueprint.evangelistTowerHeightMeters,
+                    baseHeightMeters: GaudiFunicularBlueprint.centralNaveHeightMeters,
+                    baseRadius: 0.22,
+                    load: 1.35, supports: 5)
             }
         }
         // Tower of Mary rises over the apse.
-        addTower(at: F3(4.55, 0, 0),
-                 heightMeters: GaudiFunicularBlueprint.maryTowerHeightMeters,
-                 baseHeightMeters: GaudiFunicularBlueprint.apseHeightMeters,
-                 baseRadius: 0.42,
-                 load: 1.55, supports: 6)
+        addTower(
+            at: F3(4.55, 0, 0),
+            heightMeters: GaudiFunicularBlueprint.maryTowerHeightMeters,
+            baseHeightMeters: GaudiFunicularBlueprint.apseHeightMeters,
+            baseRadius: 0.42,
+            load: 1.55, supports: 6)
 
         // Twelve Apostle bell towers: four at each monumental façade. Their
         // stepped 98.5...120 m heights reproduce the recognizable clusters.
         let apostleHeights: [Float] = [98.5, 105, 112.5, 120]
         let gloryY: [Float] = [-1.65, -0.62, 0.62, 1.65]
         for i in 0..<4 {
-            addTower(at: F3(-5.05 + 0.10 * Float(i % 2), gloryY[i], 0),
-                     heightMeters: apostleHeights[i],
-                     baseHeightMeters: GaudiFunicularBlueprint.sideNaveHeightMeters,
-                     baseRadius: 0.16, load: 0.82, supports: 4)
+            addTower(
+                at: F3(-5.05 + 0.10 * Float(i % 2), gloryY[i], 0),
+                heightMeters: apostleHeights[i],
+                baseHeightMeters: GaudiFunicularBlueprint.sideNaveHeightMeters,
+                baseRadius: 0.16, load: 0.82, supports: 4)
         }
         let façadeX: [Float] = [0.82, 1.48, 2.12, 2.78]
         for side in [-1, 1] {
             for i in 0..<4 {
-                addTower(at: F3(façadeX[i], Float(side) * 3.25, 0),
-                         heightMeters: apostleHeights[i],
-                         baseHeightMeters: GaudiFunicularBlueprint.sideNaveHeightMeters,
-                         baseRadius: 0.16, load: 0.82, supports: 4)
+                addTower(
+                    at: F3(façadeX[i], Float(side) * 3.25, 0),
+                    heightMeters: apostleHeights[i],
+                    baseHeightMeters: GaudiFunicularBlueprint.sideNaveHeightMeters,
+                    baseRadius: 0.16, load: 0.82, supports: 4)
             }
         }
 

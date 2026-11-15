@@ -14,46 +14,55 @@ extension Demos {
     static func buildAndroidStatue(_ s: inout PhysicsScene, bs: Float) -> Float {
         let k3 = (bs / 0.62) * (bs / 0.62) * (bs / 0.62)
         let sprite: [[Int]] = [
-            [0,0,1,0,0,0,0,0,1,0,0],
-            [0,0,0,1,0,0,0,1,0,0,0],
-            [0,0,1,1,1,1,1,1,1,0,0],
-            [0,1,1,0,1,1,1,0,1,1,0],
-            [1,1,1,1,1,1,1,1,1,1,1],
-            [1,0,1,1,1,1,1,1,1,0,1],
-            [1,0,1,0,0,0,0,0,1,0,1],
-            [0,0,0,1,1,0,1,1,0,0,0],
+            [0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+            [0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0],
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            [1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1],
+            [1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1],
+            [0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0],
         ]
         let depth = 2
         let rows = sprite.count
         let cols = sprite[0].count
         let baseZ: Float = 0.9 * (bs / 0.62)
-        let plinth = s.addBody(size: F3(Float(cols) * bs + 1.6,
-                                        Float(depth) * bs + 1.6, baseZ),
-                               density: 0, friction: 0.8,
-                               position: F3(0, 0, baseZ / 2))
+        let plinth = s.addBody(
+            size: F3(
+                Float(cols) * bs + 1.6,
+                Float(depth) * bs + 1.6, baseZ),
+            density: 0, friction: 0.8,
+            position: F3(0, 0, baseZ / 2))
 
         func mortar(_ a: Int, _ b: Int, fracture: Float) {
             let ba = s.bodies[a], bb = s.bodies[b]
             let mid = (ba.position + bb.position) * 0.5
-            s.addJoint(SceneJoint(bodyA: a, bodyB: b,
-                                  rA: mid - ba.position, rB: mid - bb.position,
-                                  stiffnessLin: .infinity, stiffnessAng: .infinity,
-                                  fracture: fracture))
-            s.addJoint(SceneJoint(bodyA: a, bodyB: b, rA: .zero, rB: .zero,
-                                  stiffnessLin: 0, stiffnessAng: 0))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: a, bodyB: b,
+                    rA: mid - ba.position, rB: mid - bb.position,
+                    stiffnessLin: .infinity, stiffnessAng: .infinity,
+                    fracture: fracture))
+            s.addJoint(
+                SceneJoint(
+                    bodyA: a, bodyB: b, rA: .zero, rB: .zero,
+                    stiffnessLin: 0, stiffnessAng: 0))
         }
 
-        var ids = [[[Int]]](repeating: [[Int]](repeating: [Int](repeating: -1, count: depth),
-                                               count: cols), count: rows)
+        var ids = [[[Int]]](
+            repeating: [[Int]](
+                repeating: [Int](repeating: -1, count: depth),
+                count: cols), count: rows)
         for (r, row) in sprite.enumerated() {
             for (c, v) in row.enumerated() where v == 1 {
                 let x = (Float(c) - Float(cols - 1) / 2) * bs
                 let z = baseZ + (Float(rows - 1 - r) + 0.5) * bs
                 for d in 0..<depth {
                     let y = (Float(d) - Float(depth - 1) / 2) * bs
-                    ids[r][c][d] = s.addBody(size: F3(repeating: bs * 0.93),
-                                             density: 0.8, friction: 0.6,
-                                             position: F3(x, y, z))
+                    ids[r][c][d] = s.addBody(
+                        size: F3(repeating: bs * 0.93),
+                        density: 0.8, friction: 0.6,
+                        position: F3(x, y, z))
                 }
             }
         }
@@ -64,23 +73,25 @@ extension Demos {
                     let a = ids[r][c][d]
                     if a < 0 { continue }
                     if r + 1 < rows, ids[r + 1][c][d] >= 0 {
-                        mortar(a, ids[r + 1][c][d], fracture: 55 * k3)      // vertical
+                        mortar(a, ids[r + 1][c][d], fracture: 55 * k3)  // vertical
                     }
                     if c + 1 < cols, ids[r][c + 1][d] >= 0 {
-                        mortar(a, ids[r][c + 1][d], fracture: 55 * k3)      // lateral
+                        mortar(a, ids[r][c + 1][d], fracture: 55 * k3)  // lateral
                     }
                     if d + 1 < depth, ids[r][c][d + 1] >= 0 {
-                        mortar(a, ids[r][c][d + 1], fracture: 55 * k3)      // depth
+                        mortar(a, ids[r][c][d + 1], fracture: 55 * k3)  // depth
                     }
                     if r == rows - 1 {
                         // anchor the feet to the plinth
                         let ba = s.bodies[a]
                         let anchor = F3(ba.position.x, ba.position.y, baseZ)
-                        s.addJoint(SceneJoint(bodyA: plinth, bodyB: a,
-                                              rA: anchor - s.bodies[plinth].position,
-                                              rB: anchor - ba.position,
-                                              stiffnessLin: .infinity,
-                                              stiffnessAng: .infinity, fracture: 80 * k3))
+                        s.addJoint(
+                            SceneJoint(
+                                bodyA: plinth, bodyB: a,
+                                rA: anchor - s.bodies[plinth].position,
+                                rB: anchor - ba.position,
+                                stiffnessLin: .infinity,
+                                stiffnessAng: .infinity, fracture: 80 * k3))
                     }
                 }
             }
@@ -123,8 +134,8 @@ extension Demos {
         // ---------------- the coaster: tight stadium loops ----------------
         var samples: [(F3, F3, Float)] = []
         let step: Float = 0.5
-        let loopY: Float = Float(depth - 1) / 2 * bs + 0.62 + 1.35   // rail offset
-        let loopX: Float = Float(cols - 1) / 2 * bs + 0.4            // arc centers
+        let loopY: Float = Float(depth - 1) / 2 * bs + 0.62 + 1.35  // rail offset
+        let loopX: Float = Float(cols - 1) / 2 * bs + 0.4  // arc centers
         var pos = F3(-loopX, -loopY, statueTop + 1.6)
         var yaw: Float = 0
 
@@ -176,22 +187,26 @@ extension Demos {
         for (p, d, turn) in samples {
             let side = normalize(cross(F3(0, 0, 1), d))
             let axis = cross(F3(0, 0, 1), d)
-            let q: Quat = length(axis) < 1e-5
+            let q: Quat =
+                length(axis) < 1e-5
                 ? Quat(real: 1, imag: .zero)
-                : Quat(angle: acos(simd_clamp(dot(F3(0, 0, 1), d), -1, 1)),
-                       axis: normalize(axis))
+                : Quat(
+                    angle: acos(simd_clamp(dot(F3(0, 0, 1), d), -1, 1)),
+                    axis: normalize(axis))
             for sgn in [Float(-1), 1] {
-                _ = s.addCapsule(length: 0.72, radius: railR, density: 0,
-                                 friction: 0.18,
-                                 position: p + side * (sgn * gap / 2), rotation: q)
+                _ = s.addCapsule(
+                    length: 0.72, radius: railR, density: 0,
+                    friction: 0.18,
+                    position: p + side * (sgn * gap / 2), rotation: q)
             }
             if turn != 0 {
                 let outer = -turn
-                _ = s.addCapsule(length: 0.72, radius: railR, density: 0,
-                                 friction: 0.02,
-                                 position: p + side * (outer * (gap / 2 + 0.30))
-                                     + F3(0, 0, 0.38),
-                                 rotation: q)
+                _ = s.addCapsule(
+                    length: 0.72, radius: railR, density: 0,
+                    friction: 0.02,
+                    position: p + side * (outer * (gap / 2 + 0.30))
+                        + F3(0, 0, 0.38),
+                    rotation: q)
             }
         }
 
@@ -204,16 +219,18 @@ extension Demos {
         ]
         for (off, size) in wallDefs {
             if dot(normalize(off), endDir) < -0.5 { continue }
-            _ = s.addBody(size: size, density: 0, friction: 0.5,
-                          position: penC + off + F3(0, 0, 0.55))
+            _ = s.addBody(
+                size: size, density: 0, friction: 0.5,
+                position: penC + off + F3(0, 0, 0.55))
         }
 
         // balls at the top of the route
         let first = samples[0]
         for k in 0...max(1, scale) {
-            _ = s.addSphere(diameter: 0.6, density: 1.4, friction: 0.22,
-                            position: first.0 + F3(0, 0, 0.36) - first.1 * (Float(k) * 0.9),
-                            velocity: first.1 * 0.8)
+            _ = s.addSphere(
+                diameter: 0.6, density: 1.4, friction: 0.22,
+                position: first.0 + F3(0, 0, 0.36) - first.1 * (Float(k) * 0.9),
+                velocity: first.1 * 0.8)
         }
         return s
     }

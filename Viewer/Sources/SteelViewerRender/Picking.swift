@@ -18,18 +18,22 @@ extension VisualScene {
     /// the worlds' display offsets. Shapes of other bodies and world-fixed shapes neither count
     /// nor hide what is behind them, as in the WebGPU viewer, which skips undraggable hits.
     /// Boxes, spheres, capsules and meshes are hit exactly; tori by sphere tracing their distance.
-    public func pick(origin: SIMD3<Float>, direction: SIMD3<Float>, poses: [Transform], offsets: [SIMD3<Float>],
-                     accepts: (_ world: Int, _ body: Int) -> Bool) -> PickHit? {
+    public func pick(
+        origin: SIMD3<Float>, direction: SIMD3<Float>, poses: [Transform], offsets: [SIMD3<Float>],
+        accepts: (_ world: Int, _ body: Int) -> Bool
+    ) -> PickHit? {
         let direction = simd_normalize(direction)
         var best: PickHit?
         for (world, offset) in offsets.enumerated() {
             let rayOrigin = origin - offset
             for shape in shapes {
                 guard case .body(let body) = shape.attachment, poses.indices.contains(world * bodiesPerWorld + body),
-                      accepts(world, body) else { continue }
+                    accepts(world, body)
+                else { continue }
                 let frame = (poses[world * bodiesPerWorld + body] * shape.transform).inverse
                 let o = frame.point(rayOrigin), d = frame.vector(direction)
-                guard let t = shape.geometry.intersect(origin: o, direction: d), t < (best?.distance ?? .infinity) else { continue }
+                guard let t = shape.geometry.intersect(origin: o, direction: d), t < (best?.distance ?? .infinity)
+                else { continue }
                 best = PickHit(world: world, body: body, point: rayOrigin + t * direction, distance: t)
             }
         }
@@ -69,15 +73,18 @@ extension VisualGeometry {
             guard Self.sphere(center: .zero, radius: boundingRadius, origin: o, direction: d) != nil else { return nil }
             var nearest: Float?
             for triangle in triangles {
-                let t = Self.triangle(vertices[Int(triangle.x)], vertices[Int(triangle.y)], vertices[Int(triangle.z)],
-                                      origin: o, direction: d)
+                let t = Self.triangle(
+                    vertices[Int(triangle.x)], vertices[Int(triangle.y)], vertices[Int(triangle.z)],
+                    origin: o, direction: d)
                 if let t, t < (nearest ?? .infinity) { nearest = t }
             }
             return nearest
         }
     }
 
-    private static func sphere(center: SIMD3<Float>, radius: Float, origin: SIMD3<Float>, direction: SIMD3<Float>) -> Float? {
+    private static func sphere(
+        center: SIMD3<Float>, radius: Float, origin: SIMD3<Float>, direction: SIMD3<Float>
+    ) -> Float? {
         let m = origin - center
         let b = simd_dot(m, direction), c = simd_dot(m, m) - radius * radius
         let discriminant = b * b - c
@@ -88,8 +95,10 @@ extension VisualGeometry {
     }
 
     /// Möller–Trumbore, both faces: visual meshes are not always closed or consistently wound.
-    private static func triangle(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>,
-                                 origin: SIMD3<Float>, direction: SIMD3<Float>) -> Float? {
+    private static func triangle(
+        _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>,
+        origin: SIMD3<Float>, direction: SIMD3<Float>
+    ) -> Float? {
         let e1 = b - a, e2 = c - a
         let p = simd_cross(direction, e2)
         let determinant = simd_dot(e1, p)

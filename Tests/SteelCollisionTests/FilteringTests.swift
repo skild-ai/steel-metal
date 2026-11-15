@@ -10,17 +10,22 @@ final class FilteringTests: XCTestCase {
     /// resting on it, all within contact of each other.
     static func row(groups: [UInt32] = [0, 0, 0, 0]) -> PhysicsScene {
         var scene = PhysicsScene(name: "row")
-        scene.addBody(size: F3(8, 8, 0.4), density: 0, friction: 0.5, position: F3(0, 0, -0.2),
-                      collisionGroup: groups[0])
+        scene.addBody(
+            size: F3(8, 8, 0.4), density: 0, friction: 0.5, position: F3(0, 0, -0.2),
+            collisionGroup: groups[0])
         for index in 0..<3 {
-            scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                          position: F3(Float(index) * 0.199, 0, 0.099), collisionGroup: groups[index + 1])
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                position: F3(Float(index) * 0.199, 0, 0.099), collisionGroup: groups[index + 1])
         }
         return scene
     }
 
-    private func pairs(_ scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()) throws
-        -> [Set<Set<Int32>>] {
+    private func pairs(
+        _ scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()
+    ) throws
+        -> [Set<Set<Int32>>]
+    {
         try CollisionTestSupport.requireMetal()
         let cpu = try RigidContactCPUProducer(scene: scene, filter: filter)
             .detect(poses: CollisionTestSupport.poses(scene), capacity: 256)
@@ -88,8 +93,9 @@ final class FilteringTests: XCTestCase {
     func testShapePairFiltersOnCompoundBodies() throws {
         var scene = PhysicsScene(name: "compound-filter")
         CollisionTestSupport.addGround(&scene)
-        let body = scene.addBody(size: F3(repeating: 1), density: 100, friction: 0.5,
-                                 position: F3(0, 0, 0.099), collisionEnabled: false)
+        let body = scene.addBody(
+            size: F3(repeating: 1), density: 100, friction: 0.5,
+            position: F3(0, 0, 0.099), collisionEnabled: false)
         scene.addCollider(body: body, size: F3(repeating: 0.2), localPosition: F3(-0.2, 0, 0))
         scene.addCollider(body: body, size: F3(repeating: 0.2), localPosition: F3(0.2, 0, 0))
         let filter = RigidCollisionFilter(excludedShapePairs: [SIMD2(0, 2)])

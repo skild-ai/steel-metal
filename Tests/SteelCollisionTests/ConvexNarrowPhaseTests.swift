@@ -5,10 +5,11 @@ import SteelCore
 
 final class ConvexNarrowPhaseTests: XCTestCase {
     func testSeparatedSpheresUseGJKAndReturnExactWitnessDistance() throws {
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .sphere(radius: 1),
-            shapeB: .sphere(radius: 1),
-            poseB: .init(position: F3(3, 0, 0))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .sphere(radius: 1),
+                shapeB: .sphere(radius: 1),
+                poseB: .init(position: F3(3, 0, 0))))
 
         XCTAssertEqual(manifold.algorithm, .gjk)
         XCTAssertFalse(manifold.intersects)
@@ -22,11 +23,12 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         let options = ConvexNarrowPhase.Options(
             marginA: 1.0e-5, marginB: 1.0e-5,
             contactThreshold: 0.01)
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .box(halfExtents: F3(repeating: 1)),
-            shapeB: .box(halfExtents: F3(repeating: 1)),
-            poseB: .init(position: F3(2, 0, 0)),
-            options: options))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .box(halfExtents: F3(repeating: 1)),
+                shapeB: .box(halfExtents: F3(repeating: 1)),
+                poseB: .init(position: F3(2, 0, 0)),
+                options: options))
 
         XCTAssertEqual(manifold.algorithm, .mpr)
         XCTAssertEqual(manifold.signedDistance, 0, accuracy: 2.0e-5)
@@ -38,9 +40,10 @@ final class ConvexNarrowPhaseTests: XCTestCase {
     }
 
     func testCoincidentCentersAndDeepPenetrationRemainFinite() throws {
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .box(halfExtents: F3(1.2, 0.8, 0.6)),
-            shapeB: .box(halfExtents: F3(0.7, 0.5, 0.4))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .box(halfExtents: F3(1.2, 0.8, 0.6)),
+                shapeB: .box(halfExtents: F3(0.7, 0.5, 0.4))))
 
         XCTAssertEqual(manifold.algorithm, .mpr)
         XCTAssertTrue(manifold.intersects)
@@ -53,11 +56,12 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         // The authored origin is 26 m away from the hull. In world space pose A
         // moves the hull back around zero, leaving a true 1.42 mm gap to B.
         let offOriginHull = cubeVertices(center: F3(26, 0, 0), half: F3(repeating: 0.5))
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .convexHull(vertices: offOriginHull),
-            poseA: .init(position: F3(-26, 0, 0)),
-            shapeB: .box(halfExtents: F3(repeating: 0.5)),
-            poseB: .init(position: F3(1.00142, 0, 0))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .convexHull(vertices: offOriginHull),
+                poseA: .init(position: F3(-26, 0, 0)),
+                shapeB: .box(halfExtents: F3(repeating: 0.5)),
+                poseB: .init(position: F3(1.00142, 0, 0))))
 
         XCTAssertEqual(manifold.algorithm, .gjk)
         XCTAssertEqual(manifold.signedDistance, 0.00142, accuracy: 2.0e-4)
@@ -71,8 +75,10 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         for x in 0..<4 {
             for y in 0..<4 {
                 for z in 0..<4 {
-                    vertices.append(base + F3(
-                        Float(x) / 3, Float(y) / 3, Float(z) / 3))
+                    vertices.append(
+                        base
+                            + F3(
+                                Float(x) / 3, Float(y) / 3, Float(z) / 3))
                 }
             }
         }
@@ -82,11 +88,12 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         XCTAssertEqual(center.y, base.y + 0.5)
         XCTAssertEqual(center.z, base.z + 0.5)
 
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .convexHull(vertices: vertices),
-            poseA: .init(position: -base),
-            shapeB: .box(halfExtents: F3(repeating: 0.5)),
-            poseB: .init(position: F3(1.50142, 0.5, 0.5))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .convexHull(vertices: vertices),
+                poseA: .init(position: -base),
+                shapeB: .box(halfExtents: F3(repeating: 0.5)),
+                poseB: .init(position: F3(1.50142, 0.5, 0.5))))
 
         XCTAssertEqual(manifold.algorithm, .gjk)
         XCTAssertEqual(manifold.signedDistance, 0.00142, accuracy: 2.0e-4)
@@ -111,22 +118,27 @@ final class ConvexNarrowPhaseTests: XCTestCase {
                 (overlapPosition, true),
                 (F3(4.4, 0, 0), false),
             ] {
-                let forward = try value(ConvexNarrowPhase.query(
-                    shapeA: tetra,
-                    shapeB: analytic,
-                    poseB: .init(position: position)))
-                let swapped = try value(ConvexNarrowPhase.query(
-                    shapeA: analytic,
-                    poseA: .init(position: position),
-                    shapeB: tetra))
+                let forward = try value(
+                    ConvexNarrowPhase.query(
+                        shapeA: tetra,
+                        shapeB: analytic,
+                        poseB: .init(position: position)))
+                let swapped = try value(
+                    ConvexNarrowPhase.query(
+                        shapeA: analytic,
+                        poseA: .init(position: position),
+                        shapeB: tetra))
 
                 XCTAssertEqual(forward.intersects, intersects)
                 XCTAssertEqual(swapped.intersects, intersects)
-                XCTAssertEqual(forward.signedDistance,
-                               swapped.signedDistance, accuracy: 8.0e-4)
-                XCTAssertEqual(dot(forward.normalAtoB,
-                                   swapped.normalAtoB), -1,
-                               accuracy: 2.0e-3)
+                XCTAssertEqual(
+                    forward.signedDistance,
+                    swapped.signedDistance, accuracy: 8.0e-4)
+                XCTAssertEqual(
+                    dot(
+                        forward.normalAtoB,
+                        swapped.normalAtoB), -1,
+                    accuracy: 2.0e-3)
                 assertFinite(forward)
                 assertFinite(swapped)
                 assertWitnessInvariant(forward.contacts[0], accuracy: 8.0e-4)
@@ -157,10 +169,11 @@ final class ConvexNarrowPhaseTests: XCTestCase {
 
     func testHullSphereOverlapUsesGenericSupportMaps() throws {
         let hull = cubeVertices(center: .zero, half: F3(repeating: 1))
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .convexHull(vertices: hull),
-            shapeB: .sphere(radius: 0.5),
-            poseB: .init(position: F3(1.25, 0, 0))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .convexHull(vertices: hull),
+                shapeB: .sphere(radius: 0.5),
+                poseB: .init(position: F3(1.25, 0, 0))))
 
         XCTAssertEqual(manifold.algorithm, .mpr)
         XCTAssertEqual(manifold.signedDistance, -0.25, accuracy: 4.0e-4)
@@ -170,10 +183,11 @@ final class ConvexNarrowPhaseTests: XCTestCase {
     }
 
     func testCapsuleSupportUsesLocalZAxis() throws {
-        let manifold = try value(ConvexNarrowPhase.query(
-            shapeA: .capsule(radius: 0.25, halfHeight: 1),
-            shapeB: .sphere(radius: 0.25),
-            poseB: .init(position: F3(0, 0, 2))))
+        let manifold = try value(
+            ConvexNarrowPhase.query(
+                shapeA: .capsule(radius: 0.25, halfHeight: 1),
+                shapeB: .sphere(radius: 0.25),
+                poseB: .init(position: F3(0, 0, 2))))
 
         XCTAssertEqual(manifold.algorithm, .gjk)
         XCTAssertEqual(manifold.signedDistance, 0.5, accuracy: 2.0e-4)

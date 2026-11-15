@@ -35,8 +35,10 @@ final class OrbitMTKView: MTKView {
         marksView.frame = bounds
         marksView.autoresizingMask = [.width, .height]
         addSubview(marksView)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
-                                       owner: self))
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero, options: [.mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                owner: self))
     }
 
     /// The draw-timing delegate (the view holds its delegate weakly).
@@ -52,7 +54,8 @@ final class OrbitMTKView: MTKView {
     /// Sizes the drawable to the view times the backing scale times the quality's resolution scale.
     func updateDrawableSize() {
         let scale = (window?.backingScaleFactor ?? 2) * stage.quality.resolutionScale
-        let size = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
+        let size = CGSize(
+            width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
         if drawableSize != size { drawableSize = size }
     }
 
@@ -164,7 +167,9 @@ final class OrbitMTKView: MTKView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        wheel(WheelDelta(scrollingDeltaY: Float(event.scrollingDeltaY), isPrecise: event.hasPreciseScrollingDeltas), event)
+        wheel(
+            WheelDelta(scrollingDeltaY: Float(event.scrollingDeltaY), isPrecise: event.hasPreciseScrollingDeltas), event
+        )
     }
 
     override func magnify(with event: NSEvent) {

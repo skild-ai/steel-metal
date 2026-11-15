@@ -32,7 +32,8 @@ final class BakedTargetPlaybackTests: XCTestCase {
             arrays.run(playback, at: time, period: dt)
             let expected = scene.targets.sample(atFrame: (time + dt / 2) * 60 - 0.5)
             for (column, dof) in playback.dofs.enumerated() {
-                XCTAssertEqual(arrays.position[dof], expected[column], accuracy: 1e-6, "substep \(substep) column \(column)")
+                XCTAssertEqual(
+                    arrays.position[dof], expected[column], accuracy: 1e-6, "substep \(substep) column \(column)")
             }
         }
     }

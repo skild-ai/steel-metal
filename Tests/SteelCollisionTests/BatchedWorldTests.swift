@@ -19,10 +19,12 @@ final class BatchedWorldTests: XCTestCase {
         CollisionTestSupport.addGround(&scene)
         var identities = [RigidContactShapeIdentity(shape: 0, world: -1)]
         for (world, height) in heights.enumerated() {
-            scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                          position: F3(0, 0, height) + shifts[world])
-            scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                          position: F3(0.3, 0, 0.099) + shifts[world], shape: .sphere)
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                position: F3(0, 0, height) + shifts[world])
+            scene.addBody(
+                size: F3(repeating: 0.2), density: 100, friction: 0.5,
+                position: F3(0.3, 0, 0.099) + shifts[world], shape: .sphere)
             identities.append(RigidContactShapeIdentity(shape: 1, world: Int32(world)))
             identities.append(RigidContactShapeIdentity(shape: 2, world: Int32(world)))
         }
@@ -32,10 +34,12 @@ final class BatchedWorldTests: XCTestCase {
     static func singleScene(world: Int) -> PhysicsScene {
         var scene = PhysicsScene(name: "single-\(world)")
         CollisionTestSupport.addGround(&scene)
-        scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                      position: F3(0, 0, heights[world]) + shifts[world])
-        scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5,
-                      position: F3(0.3, 0, 0.099) + shifts[world], shape: .sphere)
+        scene.addBody(
+            size: F3(repeating: 0.2), density: 100, friction: 0.5,
+            position: F3(0, 0, heights[world]) + shifts[world])
+        scene.addBody(
+            size: F3(repeating: 0.2), density: 100, friction: 0.5,
+            position: F3(0.3, 0, 0.099) + shifts[world], shape: .sphere)
         return scene
     }
 
@@ -75,8 +79,11 @@ final class BatchedWorldTests: XCTestCase {
         // or within world k, never cube k against cube j.
         XCTAssertEqual(gpu.lastBatchFailure, [])
         XCTAssertEqual(gpu.lastWorldPairDemand, [2, 1, 2, 2])
-        XCTAssertEqual(cpu.lastWorldContactDemand, (0..<Self.heights.count).map {
-            records(batchedCPU, world: Int32($0)).count })
+        XCTAssertEqual(
+            cpu.lastWorldContactDemand,
+            (0..<Self.heights.count).map {
+                records(batchedCPU, world: Int32($0)).count
+            })
     }
 
     /// Spatially separated worlds with origins: static witnesses come back in
@@ -96,8 +103,10 @@ final class BatchedWorldTests: XCTestCase {
         try gpu.configureRigidContactExport(shapes: identities, worldOrigins: origins)
         let cpu = try RigidContactCPUProducer(scene: scene)
         try cpu.configureRigidContactExport(shapes: identities, worldOrigins: origins)
-        for stream in [try gpu.detectRigidContacts(capacity: 64),
-                       try cpu.detect(poses: CollisionTestSupport.poses(scene), capacity: 64)] {
+        for stream in [
+            try gpu.detectRigidContacts(capacity: 64),
+            try cpu.detect(poses: CollisionTestSupport.poses(scene), capacity: 64),
+        ] {
             XCTAssertEqual(stream.count, 12)
             for index in 0..<stream.count {
                 let r = stream.records[index]
@@ -111,8 +120,9 @@ final class BatchedWorldTests: XCTestCase {
         try CollisionTestSupport.requireMetal()
         let (scene, identities) = Self.batchedScene()
         let gpu = try RigidContactGPUProducer(scene: scene)
-        try gpu.configureRigidContactExport(shapes: identities,
-                                            worldOrigins: [F3](repeating: .zero, count: Self.heights.count))
+        try gpu.configureRigidContactExport(
+            shapes: identities,
+            worldOrigins: [F3](repeating: .zero, count: Self.heights.count))
         gpu.worldPairCapacity = 1
         XCTAssertThrowsError(try gpu.detectRigidContactsMetal()) { error in
             guard case RigidContactGPUProducer.ProducerError.worldPairCapacity(let world, let demand, 1) = error else {
@@ -134,12 +144,15 @@ final class BatchedWorldTests: XCTestCase {
         let origins = [F3](repeating: .zero, count: Self.heights.count)
         var dynamicShared = identities
         dynamicShared[1] = RigidContactShapeIdentity(shape: 9, world: -1)
-        XCTAssertThrowsError(try gpu.configureRigidContactExport(shapes: dynamicShared, worldOrigins: origins),
-                             "a dynamic body cannot be shared by every world")
+        XCTAssertThrowsError(
+            try gpu.configureRigidContactExport(shapes: dynamicShared, worldOrigins: origins),
+            "a dynamic body cannot be shared by every world")
         var duplicate = identities
         duplicate[3] = identities[1]
         XCTAssertThrowsError(try gpu.configureRigidContactExport(shapes: duplicate, worldOrigins: origins))
-        XCTAssertThrowsError(try gpu.configureRigidContactExport(shapes: Array(identities.dropLast()),
-                                                                 worldOrigins: origins))
+        XCTAssertThrowsError(
+            try gpu.configureRigidContactExport(
+                shapes: Array(identities.dropLast()),
+                worldOrigins: origins))
     }
 }

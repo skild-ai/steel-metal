@@ -69,8 +69,11 @@ public struct RigidContactRecord: Equatable {
     }
     /// Witness point on A in body A's local frame (world frame if static).
     public var pointA: SIMD3<Float> {
-        get { SIMD3(pointAAndThickness.x, pointAAndThickness.y,
-                    pointAAndThickness.z) }
+        get {
+            SIMD3(
+                pointAAndThickness.x, pointAAndThickness.y,
+                pointAAndThickness.z)
+        }
         set {
             pointAAndThickness.x = newValue.x
             pointAAndThickness.y = newValue.y
@@ -83,8 +86,11 @@ public struct RigidContactRecord: Equatable {
     }
     /// Witness point on B in body B's local frame (world frame if static).
     public var pointB: SIMD3<Float> {
-        get { SIMD3(pointBAndThickness.x, pointBAndThickness.y,
-                    pointBAndThickness.z) }
+        get {
+            SIMD3(
+                pointBAndThickness.x, pointBAndThickness.y,
+                pointBAndThickness.z)
+        }
         set {
             pointBAndThickness.x = newValue.x
             pointBAndThickness.y = newValue.y
@@ -97,8 +103,11 @@ public struct RigidContactRecord: Equatable {
     }
     /// World-frame unit normal, pointing from shape A toward shape B.
     public var normal: SIMD3<Float> {
-        get { SIMD3(normalAndFriction.x, normalAndFriction.y,
-                    normalAndFriction.z) }
+        get {
+            SIMD3(
+                normalAndFriction.x, normalAndFriction.y,
+                normalAndFriction.z)
+        }
         set {
             normalAndFriction.x = newValue.x
             normalAndFriction.y = newValue.y
@@ -114,11 +123,13 @@ public struct RigidContactRecord: Equatable {
         set { normalAndFriction.w = newValue }
     }
 
-    public init(shapeA: Int32, shapeB: Int32, worldIndex: Int32,
-                feature: Int32 = 0,
-                pointA: SIMD3<Float>, thicknessA: Float,
-                pointB: SIMD3<Float>, thicknessB: Float,
-                normal: SIMD3<Float>, friction: Float) {
+    public init(
+        shapeA: Int32, shapeB: Int32, worldIndex: Int32,
+        feature: Int32 = 0,
+        pointA: SIMD3<Float>, thicknessA: Float,
+        pointB: SIMD3<Float>, thicknessB: Float,
+        normal: SIMD3<Float>, friction: Float
+    ) {
         metadata = SIMD4(shapeA, shapeB, worldIndex, feature)
         pointAAndThickness = SIMD4(pointA, thicknessA)
         pointBAndThickness = SIMD4(pointB, thicknessB)
@@ -156,20 +167,24 @@ public struct RigidContactStream {
     public var candidateCount: Int
 
     public init(capacity: Int) {
-        records = Array(repeating: RigidContactRecord(
-            shapeA: -1, shapeB: -1, worldIndex: 0,
-            pointA: .zero, thicknessA: 0,
-            pointB: .zero, thicknessB: 0,
-            normal: SIMD3<Float>(0, 0, 1), friction: 0), count: capacity)
-        materials = Array(repeating: RigidContactMaterial(restitution: 0),
-                          count: capacity)
+        records = Array(
+            repeating: RigidContactRecord(
+                shapeA: -1, shapeB: -1, worldIndex: 0,
+                pointA: .zero, thicknessA: 0,
+                pointB: .zero, thicknessB: 0,
+                normal: SIMD3<Float>(0, 0, 1), friction: 0), count: capacity)
+        materials = Array(
+            repeating: RigidContactMaterial(restitution: 0),
+            count: capacity)
         count = 0
         candidateCount = 0
     }
 
     /// Append one contact, tracking overflow demand like the GPU emitter.
-    public mutating func append(_ record: RigidContactRecord,
-                                material: RigidContactMaterial) {
+    public mutating func append(
+        _ record: RigidContactRecord,
+        material: RigidContactMaterial
+    ) {
         candidateCount += 1
         guard count < records.count else { return }
         records[count] = record

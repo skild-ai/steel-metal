@@ -39,15 +39,17 @@ final class GPUKeepWarm {
 
     init(device: MTLDevice) throws {
         let source = """
-        #include <metal_stdlib>
-        using namespace metal;
-        kernel void keep_warm(device float* scratch [[buffer(0)]], uint3 id [[thread_position_in_grid]]) {
-            float x = float(id.x);
-            for (uint i = 0; i < 2000u; i++) { x = sin(x) * 1.0001f + 0.1f; }
-            scratch[id.x & 255u] = x;
-        }
-        """
-        guard let queue = device.makeCommandQueue(), let scratch = device.makeBuffer(length: 1024, options: .storageModePrivate) else {
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void keep_warm(device float* scratch [[buffer(0)]], uint3 id [[thread_position_in_grid]]) {
+                float x = float(id.x);
+                for (uint i = 0; i < 2000u; i++) { x = sin(x) * 1.0001f + 0.1f; }
+                scratch[id.x & 255u] = x;
+            }
+            """
+        guard let queue = device.makeCommandQueue(),
+            let scratch = device.makeBuffer(length: 1024, options: .storageModePrivate)
+        else {
             throw ColoredSolverError.device("no resources for the keep-warm kernel")
         }
         self.queue = queue
@@ -101,10 +103,14 @@ final class GPUKeepWarm {
             let interrupted = framesRunning > 0 || stopped
             state.unlock()
             if interrupted { return }
-            guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return }
+            guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
+                return
+            }
             encoder.setComputePipelineState(pipeline)
             encoder.setBuffer(scratch, offset: 0, index: 0)
-            encoder.dispatchThreadgroups(MTLSize(width: 512, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 512, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             encoder.endEncoding()
             commands.commit()
             commands.waitUntilCompleted()
@@ -121,11 +127,16 @@ final class GPUKeepWarm {
             if !active { worker = nil }
             state.unlock()
             guard active else { return }
-            if burst { spinUp(); continue }
+            if burst {
+                spinUp()
+                continue
+            }
             if idle, let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() {
                 encoder.setComputePipelineState(pipeline)
                 encoder.setBuffer(scratch, offset: 0, index: 0)
-                encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 encoder.endEncoding()
                 commands.commit()
                 commands.waitUntilCompleted()

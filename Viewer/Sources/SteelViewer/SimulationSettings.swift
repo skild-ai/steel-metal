@@ -41,8 +41,10 @@ public struct SimulationSettings: Equatable, Sendable {
         gravityScale = 1
     }
 
-    public init(substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: DemoBackend,
-                articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1) {
+    public init(
+        substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: DemoBackend,
+        articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1
+    ) {
         self.substeps = substeps
         self.iterations = iterations
         self.velocityIterations = velocityIterations
@@ -91,10 +93,12 @@ public struct SimulationSettings: Equatable, Sendable {
     /// Settings the session accepts: counts in range and substeps a multiple of the control period.
     public func validate(controlSubsteps: Int) throws {
         guard Self.substepRange.contains(substeps), substeps % max(controlSubsteps, 1) == 0 else {
-            throw ViewerError.invalidArgument("substeps must be a multiple of \(controlSubsteps) between 1 and \(Self.substepRange.upperBound)")
+            throw ViewerError.invalidArgument(
+                "substeps must be a multiple of \(controlSubsteps) between 1 and \(Self.substepRange.upperBound)")
         }
         guard Self.iterationRange.contains(iterations), Self.velocityIterationRange.contains(velocityIterations) else {
-            throw ViewerError.invalidArgument("iterations must be in \(Self.iterationRange), velocity iterations in \(Self.velocityIterationRange)")
+            throw ViewerError.invalidArgument(
+                "iterations must be in \(Self.iterationRange), velocity iterations in \(Self.velocityIterationRange)")
         }
         guard gravityScale.isFinite, Self.gravityScales.contains(gravityScale) else {
             throw ViewerError.invalidArgument("gravity scale must be in \(Self.gravityScales)")

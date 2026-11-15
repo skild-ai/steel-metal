@@ -47,7 +47,10 @@ extension SteelMetalSolver {
             guard art >= 0, art < sleeping.count else { continue }
             sleepHold[art] = Int32(max(Int(sleepHold[art]), holdSteps))
             sleepQuiet[art] = 0
-            if sleeping[art] { sleeping[art] = false; changed = true }
+            if sleeping[art] {
+                sleeping[art] = false
+                changed = true
+            }
         }
         if changed { publishSleepFlags() }
     }
@@ -84,16 +87,27 @@ extension SteelMetalSolver {
         let qd = bQd.contents().assumingMemoryBound(to: Float.self)
         let capacity = bQd.length / MemoryLayout<Float>.stride
         for art in 0..<model.articulationCount {
-            guard sleepEligible[art] else { sleepQuiet[art] = 0; continue }
-            if sleepHold[art] > 0 { sleepHold[art] -= 1; sleepQuiet[art] = 0; continue }
+            guard sleepEligible[art] else {
+                sleepQuiet[art] = 0
+                continue
+            }
+            if sleepHold[art] > 0 {
+                sleepHold[art] -= 1
+                sleepQuiet[art] = 0
+                continue
+            }
             let start = Int(model.articulationDofStart[art])
-            guard start + 6 <= capacity else { sleepQuiet[art] = 0; continue }
+            guard start + 6 <= capacity else {
+                sleepQuiet[art] = 0
+                continue
+            }
             var linear: Float = 0, angular: Float = 0
             for axis in 0..<3 {
                 linear = max(linear, abs(qd[start + axis]))
                 angular = max(angular, abs(qd[start + 3 + axis]))
             }
-            let still = linear <= options.sleepLinearSpeed
+            let still =
+                linear <= options.sleepLinearSpeed
                 && angular <= options.sleepAngularSpeed
             sleepQuiet[art] = still ? sleepQuiet[art] + 1 : 0
         }

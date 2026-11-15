@@ -29,24 +29,38 @@ final class SteelModeBenchmarkTests: XCTestCase {
 
     func testModeLatencyAndThroughput() throws {
         let environment = ProcessInfo.processInfo.environment
-        try XCTSkipUnless(environment["STEEL_MODE_BENCH"] == "1",
-                          "opt-in benchmark: STEEL_MODE_BENCH=1")
+        try XCTSkipUnless(
+            environment["STEEL_MODE_BENCH"] == "1",
+            "opt-in benchmark: STEEL_MODE_BENCH=1")
         let worldCounts = (environment["STEEL_MODE_BENCH_WORLDS"] ?? "1,64,1024,4096")
             .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         var box = SteelSystemTests.freeBox(half: F3(repeating: 0.08), mass: 1, at: F3(-0.6, 0, 0.08))
         box.bodies[0].friction = 0.6
         var arm = SteelModeParityTests.swingingArm()
-        arm.joints[0].parentAnchor = Transform(position: F3(0.6, 0, 0.3),
-                                               rotation: SteelModeParityTests.identity)
+        arm.joints[0].parentAnchor = Transform(
+            position: F3(0.6, 0, 0.3),
+            rotation: SteelModeParityTests.identity)
         let articulations = [SteelModeParityTests.sliderWalker(), arm, box]
         var options = SteelOptions()
         options.patchWrenchContacts = false
         let capacity = SteelCapacity(maxRowsPerWorld: 96)
         let modes: [(String, (SteelModel) throws -> SteelMetalSolver)] = [
-            ("immediate", { try SteelMetalSolver(model: $0, options: options,
-                                                configuration: .immediate, capacity: capacity) }),
-            ("propagation", { try SteelMetalSolver(model: $0, options: options,
-                                                  configuration: .propagation, capacity: capacity) }),
+            (
+                "immediate",
+                {
+                    try SteelMetalSolver(
+                        model: $0, options: options,
+                        configuration: .immediate, capacity: capacity)
+                }
+            ),
+            (
+                "propagation",
+                {
+                    try SteelMetalSolver(
+                        model: $0, options: options,
+                        configuration: .propagation, capacity: capacity)
+                }
+            ),
         ]
         let dt: Float = 1.0 / 240
         var results: [Row] = []
@@ -54,7 +68,7 @@ final class SteelModeBenchmarkTests: XCTestCase {
             let model = SteelModel(articulations: articulations, worlds: worlds)
             var initial = SteelState(model: model)
             let dofs = model.dofCount / worlds
-            for w in 0..<worlds { initial.qd[w * dofs + 3] = 1.2 } // arm swings onto the ground
+            for w in 0..<worlds { initial.qd[w * dofs + 3] = 1.2 }  // arm swings onto the ground
             for (name, make) in modes {
                 let solver = try make(model)
                 solver.upload(initial)
@@ -78,15 +92,18 @@ final class SteelModeBenchmarkTests: XCTestCase {
                 var final = initial
                 solver.download(into: &final)
                 XCTAssertTrue(final.q.allSatisfy(\.isFinite), "\(name) worlds=\(worlds)")
-                let row = Row(mode: name, worlds: worlds,
-                              stepLatencyMs: latencies[latencies.count / 2],
-                              gpuStepMs: gpu / Double(batch) * 1e3,
-                              worldStepsPerSecond: Double(worlds * batch) / best)
+                let row = Row(
+                    mode: name, worlds: worlds,
+                    stepLatencyMs: latencies[latencies.count / 2],
+                    gpuStepMs: gpu / Double(batch) * 1e3,
+                    worldStepsPerSecond: Double(worlds * batch) / best)
                 results.append(row)
-                print(String(format: "Steel mode bench %-26@ worlds %5d  step latency %7.3f ms  "
-                             + "GPU/step %7.3f ms  %12.0f world-steps/s",
-                             row.mode as NSString, row.worlds, row.stepLatencyMs, row.gpuStepMs,
-                             row.worldStepsPerSecond))
+                print(
+                    String(
+                        format: "Steel mode bench %-26@ worlds %5d  step latency %7.3f ms  "
+                            + "GPU/step %7.3f ms  %12.0f world-steps/s",
+                        row.mode as NSString, row.worlds, row.stepLatencyMs, row.gpuStepMs,
+                        row.worldStepsPerSecond))
             }
         }
         if let path = environment["STEEL_MODE_BENCH_OUTPUT"] {

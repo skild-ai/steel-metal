@@ -9,7 +9,7 @@ import SteelCore
 struct WorldContact {
     var shapeA: Int32, shapeB: Int32, world: Int32, feature: Int32
     var pointA: F3, pointB: F3
-    var normal: F3          // A -> B
+    var normal: F3  // A -> B
     var friction: Float
     var staticFriction: Float
     var restitution: Float
@@ -31,19 +31,23 @@ enum CollisionTestSupport {
 
     /// Every body at its authored pose and velocity.
     static func poses(_ scene: PhysicsScene) -> BodyPoseStream {
-        BodyPoseStream(records: scene.bodies.indices.map {
-            BodyPoseRecord(body: $0, position: scene.bodies[$0].position,
-                           rotation: scene.bodies[$0].rotation,
-                           linearVelocity: scene.bodies[$0].velocity,
-                           angularVelocity: scene.bodies[$0].angularVelocity)
-        })
+        BodyPoseStream(
+            records: scene.bodies.indices.map {
+                BodyPoseRecord(
+                    body: $0, position: scene.bodies[$0].position,
+                    rotation: scene.bodies[$0].rotation,
+                    linearVelocity: scene.bodies[$0].velocity,
+                    angularVelocity: scene.bodies[$0].angularVelocity)
+            })
     }
 
     /// Convert a stream to world witnesses using the authored poses.
     /// `bodyOfShape` maps the stream's shape ids to scene bodies (the identity
     /// layout uses scene collider ids); `origins` are the export origins.
-    static func world(_ stream: RigidContactStream, scene: PhysicsScene,
-                      bodyOfShape: ((Int32, Int32) -> Int)? = nil, origins: [F3] = [.zero]) -> [WorldContact] {
+    static func world(
+        _ stream: RigidContactStream, scene: PhysicsScene,
+        bodyOfShape: ((Int32, Int32) -> Int)? = nil, origins: [F3] = [.zero]
+    ) -> [WorldContact] {
         (0..<stream.count).map { index in
             let r = stream.records[index], m = stream.materials[index]
             func point(_ local: F3, shape: Int32) -> F3 {
@@ -51,10 +55,11 @@ enum CollisionTestSupport {
                 let b = scene.bodies[body]
                 return b.isDynamic ? b.position + b.rotation.act(local) : local + origins[Int(r.worldIndex)]
             }
-            return WorldContact(shapeA: r.shapeA, shapeB: r.shapeB, world: r.worldIndex, feature: r.feature,
-                                pointA: point(r.pointA, shape: r.shapeA), pointB: point(r.pointB, shape: r.shapeB),
-                                normal: r.normal, friction: r.friction, staticFriction: m.staticFriction,
-                                restitution: m.restitution)
+            return WorldContact(
+                shapeA: r.shapeA, shapeB: r.shapeB, world: r.worldIndex, feature: r.feature,
+                pointA: point(r.pointA, shape: r.shapeA), pointB: point(r.pointB, shape: r.shapeB),
+                normal: r.normal, friction: r.friction, staticFriction: m.staticFriction,
+                restitution: m.restitution)
         }
     }
 
@@ -79,9 +84,13 @@ enum CollisionTestSupport {
     /// Eight corners of a box, as an inline convex hull.
     static func boxHull(_ half: F3) -> [F3] {
         var vertices: [F3] = []
-        for x in [-half.x, half.x] { for y in [-half.y, half.y] { for z in [-half.z, half.z] {
-            vertices.append(F3(x, y, z))
-        }}}
+        for x in [-half.x, half.x] {
+            for y in [-half.y, half.y] {
+                for z in [-half.z, half.z] {
+                    vertices.append(F3(x, y, z))
+                }
+            }
+        }
         return vertices
     }
 
@@ -89,8 +98,10 @@ enum CollisionTestSupport {
     static func prismHull(sides: Int, radius: Float, halfHeight: Float) -> [F3] {
         (0..<sides).flatMap { i -> [F3] in
             let a = Float(i) / Float(sides) * 2 * .pi
-            return [F3(radius * cos(a), radius * sin(a), -halfHeight),
-                    F3(radius * cos(a), radius * sin(a), halfHeight)]
+            return [
+                F3(radius * cos(a), radius * sin(a), -halfHeight),
+                F3(radius * cos(a), radius * sin(a), halfHeight),
+            ]
         }
     }
 }

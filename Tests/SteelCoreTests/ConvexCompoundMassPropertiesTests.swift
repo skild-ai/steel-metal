@@ -43,7 +43,8 @@ final class ConvexCompoundMassPropertiesTests: XCTestCase {
         )
 
         let sourceFromPrincipal = simd_float3x3(columns: axes)
-        let reconstructed = sourceFromPrincipal
+        let reconstructed =
+            sourceFromPrincipal
             * simd_float3x3(diagonal: moments)
             * sourceFromPrincipal.transpose
         for column in 0..<3 {
@@ -70,8 +71,9 @@ final class ConvexCompoundMassPropertiesTests: XCTestCase {
             first.principalInertiaAtUnitDensity,
             second.principalInertiaAtUnitDensity
         )
-        XCTAssertEqual(first.principalRotation.vector,
-                       second.principalRotation.vector)
+        XCTAssertEqual(
+            first.principalRotation.vector,
+            second.principalRotation.vector)
         XCTAssertGreaterThanOrEqual(first.principalRotation.real, 0)
     }
 
@@ -178,7 +180,9 @@ final class ConvexCompoundMassPropertiesTests: XCTestCase {
         )
     }
 
-    private func makeCompound(part: ConvexHullAsset) throws
+    private func makeCompound(
+        part: ConvexHullAsset
+    ) throws
         -> ConvexCompoundAsset
     {
         let fixtureURL = URL(fileURLWithPath: #filePath)

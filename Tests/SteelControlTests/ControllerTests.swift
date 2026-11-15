@@ -25,10 +25,12 @@ final class Arrays {
                 position.withUnsafeMutableBufferPointer { p in
                     velocity.withUnsafeMutableBufferPointer { v in
                         force.withUnsafeMutableBufferPointer { f in
-                            controller.control(ControlTime(time: time, step: step, period: period),
-                                               state: ControlState(layout: layout, jointQ: q, jointQd: qd),
-                                               commands: ControlCommands(layout: layout, targetPosition: p,
-                                                                         targetVelocity: v, jointForce: f))
+                            controller.control(
+                                ControlTime(time: time, step: step, period: period),
+                                state: ControlState(layout: layout, jointQ: q, jointQd: qd),
+                                commands: ControlCommands(
+                                    layout: layout, targetPosition: p,
+                                    targetVelocity: v, jointForce: f))
                         }
                     }
                 }
@@ -55,24 +57,29 @@ final class SetPointControllerTests: XCTestCase {
         XCTAssertThrowsError(try SetPointController(dofs: [0, 0], positions: [0, 1]))
         XCTAssertThrowsError(try SetPointController(dofs: [0], positions: [.nan]))
         let controller = try? SetPointController(dofs: [5], positions: [0])
-        XCTAssertThrowsError(try controller?.prepare(for: ControlLayout(worlds: 1, coordinatesPerWorld: 2, dofsPerWorld: 2))) { error in
-            XCTAssertEqual(error as? ControlError, .dofOutOfRange(controller: "set-point controller", dof: 5, dofsPerWorld: 2))
+        XCTAssertThrowsError(
+            try controller?.prepare(for: ControlLayout(worlds: 1, coordinatesPerWorld: 2, dofsPerWorld: 2))
+        ) { error in
+            XCTAssertEqual(
+                error as? ControlError, .dofOutOfRange(controller: "set-point controller", dof: 5, dofsPerWorld: 2))
         }
     }
 }
 
 final class KeyframeControllerTests: XCTestCase {
     func keyframes() -> [JointKeyframe] {
-        [JointKeyframe(time: 0, positions: [0, 10]),
-         JointKeyframe(time: 1, positions: [1, 10]),
-         JointKeyframe(time: 3, positions: [-1, 0])]
+        [
+            JointKeyframe(time: 0, positions: [0, 10]),
+            JointKeyframe(time: 1, positions: [1, 10]),
+            JointKeyframe(time: 3, positions: [-1, 0]),
+        ]
     }
 
     func testLinearSamplesAtTheStepMidpointWithTheSlopeAsVelocity() throws {
         let controller = try KeyframeController(dofs: [0, 2], keyframes: keyframes(), interpolation: .linear)
         let arrays = Arrays(worlds: 2, coordinates: 3, dofs: 3)
         try controller.prepare(for: arrays.layout)
-        arrays.run(controller, at: 1.9, period: 0.2)   // midpoint 2.0: halfway through the second segment
+        arrays.run(controller, at: 1.9, period: 0.2)  // midpoint 2.0: halfway through the second segment
         for world in 0..<2 {
             XCTAssertEqual(arrays.position[world * 3 + 0], 0, accuracy: 1e-6)
             XCTAssertEqual(arrays.position[world * 3 + 2], 5, accuracy: 1e-6)
@@ -83,11 +90,15 @@ final class KeyframeControllerTests: XCTestCase {
     }
 
     func testSmoothEasesAndHoldsOutsideTheTrajectory() throws {
-        let controller = try KeyframeController(dofs: [0], keyframes: [JointKeyframe(time: 1, positions: [0]),
-                                                                       JointKeyframe(time: 2, positions: [2])])
+        let controller = try KeyframeController(
+            dofs: [0],
+            keyframes: [
+                JointKeyframe(time: 1, positions: [0]),
+                JointKeyframe(time: 2, positions: [2]),
+            ])
         let arrays = Arrays(worlds: 1, coordinates: 1, dofs: 1)
         arrays.run(controller, at: 1.25, period: 0)
-        XCTAssertEqual(arrays.position[0], 2 * 0.15625, accuracy: 1e-6)   // smoothstep(0.25) = 0.15625
+        XCTAssertEqual(arrays.position[0], 2 * 0.15625, accuracy: 1e-6)  // smoothstep(0.25) = 0.15625
         XCTAssertEqual(arrays.velocity[0], 2 * 6 * 0.25 * 0.75, accuracy: 1e-5)
         arrays.run(controller, at: 0.5, period: 0)
         XCTAssertEqual(arrays.position[0], 0)
@@ -98,21 +109,28 @@ final class KeyframeControllerTests: XCTestCase {
     }
 
     func testStepHoldsAndLoopRepeats() throws {
-        let controller = try KeyframeController(dofs: [0, 1], keyframes: keyframes(), interpolation: .step, loops: true)
+        let controller = try KeyframeController(
+            dofs: [0, 1], keyframes: keyframes(), interpolation: .step, loops: true)
         let arrays = Arrays(worlds: 1, coordinates: 2, dofs: 2)
-        arrays.run(controller, at: 3.5, period: 0)   // loops to 0.5: first keyframe held
+        arrays.run(controller, at: 3.5, period: 0)  // loops to 0.5: first keyframe held
         XCTAssertEqual(arrays.position, [0, 10])
-        arrays.run(controller, at: 7.9, period: 0)   // 1.9 after two periods: second keyframe held
+        arrays.run(controller, at: 7.9, period: 0)  // 1.9 after two periods: second keyframe held
         XCTAssertEqual(arrays.position, [1, 10])
         XCTAssertEqual(arrays.velocity, [0, 0])
     }
 
     func testRejectsBadKeyframes() {
         XCTAssertThrowsError(try KeyframeController(dofs: [0], keyframes: []))
-        XCTAssertThrowsError(try KeyframeController(dofs: [0], keyframes: [JointKeyframe(time: 1, positions: [0]),
-                                                                          JointKeyframe(time: 1, positions: [1])]))
+        XCTAssertThrowsError(
+            try KeyframeController(
+                dofs: [0],
+                keyframes: [
+                    JointKeyframe(time: 1, positions: [0]),
+                    JointKeyframe(time: 1, positions: [1]),
+                ]))
         XCTAssertThrowsError(try KeyframeController(dofs: [0], keyframes: [JointKeyframe(time: 0, positions: [0, 1])]))
-        XCTAssertThrowsError(try KeyframeController(dofs: [0], keyframes: [JointKeyframe(time: 0, positions: [1])], loops: true))
+        XCTAssertThrowsError(
+            try KeyframeController(dofs: [0], keyframes: [JointKeyframe(time: 0, positions: [1])], loops: true))
     }
 }
 
@@ -133,8 +151,11 @@ final class ClosureControllerTests: XCTestCase {
     }
 
     func testPrepareErrorsSurface() {
-        let controller = ClosureController(prepare: { _ in throw ControlError.invalid(controller: "test", "no") }) { _, _, _ in }
-        XCTAssertThrowsError(try controller.prepare(for: ControlLayout(worlds: 1, coordinatesPerWorld: 0, dofsPerWorld: 0)))
+        let controller = ClosureController(prepare: { _ in throw ControlError.invalid(controller: "test", "no") }) {
+            _, _, _ in
+        }
+        XCTAssertThrowsError(
+            try controller.prepare(for: ControlLayout(worlds: 1, coordinatesPerWorld: 0, dofsPerWorld: 0)))
     }
 }
 
@@ -144,8 +165,9 @@ final class StateBridgeTests: XCTestCase {
     func hinge(worlds: Int) -> SteelModel {
         let body = SteelBody(mass: 1, inertia: F3(0.02, 0.02, 0.02), com: F3(0.25, 0, 0))
         let joint = SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 1, 0), targetKe: 50, targetKd: 5)
-        return SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [joint])], worlds: worlds,
-                         gravity: F3(0, 0, 0))
+        return SteelModel(
+            articulations: [SteelArticulation(bodies: [body], joints: [joint])], worlds: worlds,
+            gravity: F3(0, 0, 0))
     }
 
     func testSetPointDrivesTheCPUSolver() throws {
@@ -158,8 +180,9 @@ final class StateBridgeTests: XCTestCase {
         try controller.prepare(for: layout)
         let dt: Float = 1.0 / 240
         for step in 0..<960 {
-            controller.control(ControlTime(time: Double(step) * Double(dt), step: step, period: Double(dt)),
-                               state: &state, layout: layout)
+            controller.control(
+                ControlTime(time: Double(step) * Double(dt), step: step, period: Double(dt)),
+                state: &state, layout: layout)
             try solver.stepChecked(&state, dt: dt)
         }
         XCTAssertEqual(state.targetPos, [0.6, 0.6])

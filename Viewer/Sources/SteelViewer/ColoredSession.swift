@@ -17,8 +17,11 @@ public struct ColoredSceneContent {
     /// Whether the scene's baked joint targets drive its joints.
     public var playsBakedTargets: Bool
 
-    public init(name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil, notes: [String] = [],
-                playsBakedTargets: Bool = true) {
+    public init(
+        name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil,
+        notes: [String] = [],
+        playsBakedTargets: Bool = true
+    ) {
         self.name = name
         self.scene = scene
         self.visuals = visuals
@@ -56,9 +59,10 @@ public final class ColoredSession: PlayableSession {
         }
         solver.playsBakedTargets = content.playsBakedTargets
         sceneGravity = solver.scene.gravity
-        settings = SimulationSettings(substeps: solver.scene.substeps, iterations: solver.scene.iterations,
-                                      velocityIterations: Int(solver.scene.constants["VELITERS"] ?? 0), mode: .colored, backend: .metal,
-                                      articulatedContactResponse: .propagation)
+        settings = SimulationSettings(
+            substeps: solver.scene.substeps, iterations: solver.scene.iterations,
+            velocityIterations: Int(solver.scene.constants["VELITERS"] ?? 0), mode: .colored, backend: .metal,
+            articulatedContactResponse: .propagation)
     }
 
     public var name: String { content.name }
@@ -104,8 +108,9 @@ public final class ColoredSession: PlayableSession {
             frame += 1
             FrameProfile.shared?.simulated(seconds: 1 / solver.scene.framesPerSecond)
             let wall = clock.now - start
-            statistics.record(wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
-                              substeps: settings.substeps, simulatedSeconds: 1 / solver.scene.framesPerSecond, gpuSeconds: gpuSeconds)
+            statistics.record(
+                wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
+                substeps: settings.substeps, simulatedSeconds: 1 / solver.scene.framesPerSecond, gpuSeconds: gpuSeconds)
         }
     }
 
@@ -124,17 +129,25 @@ public final class ColoredSession: PlayableSession {
         guard new != settings else { return }
         try new.validate(controlSubsteps: 1)
         guard new.mode == .colored, new.backend == .metal else {
-            throw ViewerError.invalidArgument("\(name) was loaded for the colored step, which runs on Metal; start the viewer with --mode serial to run it on the serial solvers")
+            throw ViewerError.invalidArgument(
+                "\(name) was loaded for the colored step, which runs on Metal; start the viewer with --mode serial to run it on the serial solvers"
+            )
         }
         guard new.velocityIterations == settings.velocityIterations else {
-            throw ViewerError.invalidArgument("the colored step compiles the velocity iteration count into its kernels; it cannot change while running")
+            throw ViewerError.invalidArgument(
+                "the colored step compiles the velocity iteration count into its kernels; it cannot change while running"
+            )
         }
-        guard new.articulatedContactResponse == settings.articulatedContactResponse, new.preset == settings.preset else {
-            throw ViewerError.invalidArgument("the colored step has one contact response and runs the scene's own solver options")
+        guard new.articulatedContactResponse == settings.articulatedContactResponse, new.preset == settings.preset
+        else {
+            throw ViewerError.invalidArgument(
+                "the colored step has one contact response and runs the scene's own solver options")
         }
         if new.iterations != solver.iterations {
             guard solver.iterationsAreAdjustable else {
-                throw ViewerError.invalidArgument("this scene starts friction at a fixed iteration, which the colored step compiles into its kernels; iterations cannot change while running")
+                throw ViewerError.invalidArgument(
+                    "this scene starts friction at a fixed iteration, which the colored step compiles into its kernels; iterations cannot change while running"
+                )
             }
             solver.iterations = new.iterations
         }
@@ -144,10 +157,14 @@ public final class ColoredSession: PlayableSession {
         lastApplied = "applied from the next frame"
     }
 
-    public func canGrab(body: Int) -> Bool { solver.scene.draggableBodies.indices.contains(body) && solver.scene.draggableBodies[body] }
+    public func canGrab(body: Int) -> Bool {
+        solver.scene.draggableBodies.indices.contains(body) && solver.scene.draggableBodies[body]
+    }
 
     public func grab(_ spring: MouseSpring) throws {
-        guard canGrab(body: spring.body) else { throw ViewerError.invalidArgument("body \(spring.body) cannot be dragged") }
+        guard canGrab(body: spring.body) else {
+            throw ViewerError.invalidArgument("body \(spring.body) cannot be dragged")
+        }
         self.spring = spring
     }
     public func drag(to target: F3) { spring?.target = target }

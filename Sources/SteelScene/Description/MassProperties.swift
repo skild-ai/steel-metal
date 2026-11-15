@@ -7,8 +7,11 @@ public enum MassProperties {
     /// A closed, consistently wound triangle mesh, by signed tetrahedra from the origin
     /// (Tonon 2004 / Eberly's polyhedral mass properties). An open or inside-out mesh gives a
     /// negative or meaningless volume; callers check `volume > 0`.
-    public static func of(vertices: [SIMD3<Double>], triangles: [SIMD3<UInt32>])
-        -> (volume: Double, centroid: SIMD3<Double>, inertia: [Double]) {
+    public static func of(
+        vertices: [SIMD3<Double>], triangles: [SIMD3<UInt32>]
+    )
+        -> (volume: Double, centroid: SIMD3<Double>, inertia: [Double])
+    {
         var volume = 0.0
         var first = SIMD3<Double>.zero
         // Second moments about the origin: integrals of x^2, y^2, z^2, xy, yz, zx.
@@ -20,26 +23,39 @@ public enum MassProperties {
             volume += v
             first += v * (a + b + c) / 4
             func second(_ i: Int, _ j: Int) -> Double {
-                v / 20 * (2 * (a[i] * a[j] + b[i] * b[j] + c[i] * c[j])
-                          + a[i] * b[j] + a[j] * b[i] + a[i] * c[j] + a[j] * c[i] + b[i] * c[j] + b[j] * c[i])
+                v / 20
+                    * (2 * (a[i] * a[j] + b[i] * b[j] + c[i] * c[j])
+                        + a[i] * b[j] + a[j] * b[i] + a[i] * c[j] + a[j] * c[i] + b[i] * c[j] + b[j] * c[i])
             }
-            xx += second(0, 0); yy += second(1, 1); zz += second(2, 2)
-            xy += second(0, 1); yz += second(1, 2); zx += second(2, 0)
+            xx += second(0, 0)
+            yy += second(1, 1)
+            zz += second(2, 2)
+            xy += second(0, 1)
+            yz += second(1, 2)
+            zx += second(2, 0)
         }
         guard volume != 0 else { return (0, .zero, [Double](repeating: 0, count: 9)) }
         let c = first / volume
         // Shift the second moments to the centroid.
-        xx -= volume * c.x * c.x; yy -= volume * c.y * c.y; zz -= volume * c.z * c.z
-        xy -= volume * c.x * c.y; yz -= volume * c.y * c.z; zx -= volume * c.z * c.x
-        let inertia = [yy + zz, -xy, -zx,
-                       -xy, xx + zz, -yz,
-                       -zx, -yz, xx + yy]
+        xx -= volume * c.x * c.x
+        yy -= volume * c.y * c.y
+        zz -= volume * c.z * c.z
+        xy -= volume * c.x * c.y
+        yz -= volume * c.y * c.z
+        zx -= volume * c.z * c.x
+        let inertia = [
+            yy + zz, -xy, -zx,
+            -xy, xx + zz, -yz,
+            -zx, -yz, xx + yy,
+        ]
         return (volume, c, inertia)
     }
 
     /// A primitive shape, centred on its frame (a cone's centroid is a quarter of the height above
     /// its base: returned in `centroid`). Planes and hulls: use `of(vertices:triangles:)`.
-    public static func of(_ geometry: SceneDescription.Geometry) -> (volume: Double, centroid: SIMD3<Double>, inertia: [Double])? {
+    public static func of(
+        _ geometry: SceneDescription.Geometry
+    ) -> (volume: Double, centroid: SIMD3<Double>, inertia: [Double])? {
         func diagonal(_ d: SIMD3<Double>) -> [Double] { [d.x, 0, 0, 0, d.y, 0, 0, 0, d.z] }
         switch geometry {
         case .sphere(let r):
@@ -59,7 +75,8 @@ public enum MassProperties {
             let vs = 4.0 / 3 * .pi * r * r * r
             let axial = 0.5 * vc * r * r + 0.4 * vs * r * r
             let hemisphereOffset = h + 3.0 / 8 * r
-            let side = vc * (3 * r * r + 4 * h * h) / 12
+            let side =
+                vc * (3 * r * r + 4 * h * h) / 12
                 + vs * (0.4 * r * r - (3.0 / 8 * r) * (3.0 / 8 * r)) + vs * hemisphereOffset * hemisphereOffset
             return (vc + vs, .zero, diagonal(SIMD3(side, side, axial)))
         case let .cone(r, h):

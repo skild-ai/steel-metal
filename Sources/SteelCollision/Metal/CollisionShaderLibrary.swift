@@ -56,18 +56,18 @@ final class CollisionShaderLibrary {
         // A shader bundle out of step with these Swift mirrors fails here,
         // at load time, rather than corrupting buffers.
         source += """
-        static_assert(sizeof(CollisionParams) == \(MemoryLayout<CollisionParamsGPU>.stride), "CollisionParams layout");
-        static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
-        static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
-        static_assert(sizeof(ConvexHullGPU) == \(MemoryLayout<ConvexHullGPU>.stride), "ConvexHullGPU layout");
-        static_assert(sizeof(ConvexFaceGPU) == \(MemoryLayout<ConvexFaceGPU>.stride), "ConvexFaceGPU layout");
-        static_assert(sizeof(ConvexEdgeGPU) == \(MemoryLayout<ConvexEdgeGPU>.stride), "ConvexEdgeGPU layout");
-        static_assert(sizeof(ContactManifold) == \(MemoryLayout<ContactManifoldGPU>.stride), "ContactManifold layout");
-        static_assert(MAX_CONTACTS == \(collisionMaxContacts), "contact slots per pair");
-        static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
-        static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
+            static_assert(sizeof(CollisionParams) == \(MemoryLayout<CollisionParamsGPU>.stride), "CollisionParams layout");
+            static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
+            static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
+            static_assert(sizeof(ConvexHullGPU) == \(MemoryLayout<ConvexHullGPU>.stride), "ConvexHullGPU layout");
+            static_assert(sizeof(ConvexFaceGPU) == \(MemoryLayout<ConvexFaceGPU>.stride), "ConvexFaceGPU layout");
+            static_assert(sizeof(ConvexEdgeGPU) == \(MemoryLayout<ConvexEdgeGPU>.stride), "ConvexEdgeGPU layout");
+            static_assert(sizeof(ContactManifold) == \(MemoryLayout<ContactManifoldGPU>.stride), "ContactManifold layout");
+            static_assert(MAX_CONTACTS == \(collisionMaxContacts), "contact slots per pair");
+            static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
+            static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
 
-        """
+            """
         let options = MTLCompileOptions()
         if #available(macOS 15.0, iOS 18.0, *) {
             options.mathMode = .fast
@@ -104,8 +104,10 @@ final class CollisionShaderLibrary {
     private static func sourceURLs() throws -> [URL] {
         let manager = FileManager.default
         func shaders(in root: URL) -> [URL]? {
-            for directory in [root.appendingPathComponent("Shaders"), root.appendingPathComponent("Contents/Resources/Shaders"),
-                              root.appendingPathComponent("Contents/Resources"), root] {
+            for directory in [
+                root.appendingPathComponent("Shaders"), root.appendingPathComponent("Contents/Resources/Shaders"),
+                root.appendingPathComponent("Contents/Resources"), root,
+            ] {
                 let urls = ((try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
                     .filter { $0.pathExtension == "metal" }
                 if urls.contains(where: { $0.lastPathComponent == "00_collision_types.metal" }) {

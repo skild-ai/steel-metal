@@ -16,13 +16,18 @@ extension SteelModel {
     /// Reserve `count` grasp closures. Slots are compiled released, so they
     /// constrain nothing until the host binds one. Every slot is bound to
     /// `placeholder` at compile time; binding retargets it.
-    public mutating func reserveGraspSlots(_ count: Int, placeholder: Int)
-        -> Range<Int> {
+    public mutating func reserveGraspSlots(
+        _ count: Int, placeholder: Int
+    )
+        -> Range<Int>
+    {
         precondition(count >= 0, "grasp slot count must be non-negative")
-        precondition(worldCount == 1,
-                     "runtime grasp slots are single-world")
-        precondition(placeholder >= 0 && placeholder < bodyCount,
-                     "placeholder body out of range")
+        precondition(
+            worldCount == 1,
+            "runtime grasp slots are single-world")
+        precondition(
+            placeholder >= 0 && placeholder < bodyCount,
+            "placeholder body out of range")
         let first = closureBodyA.count
         for _ in 0..<count {
             closureBodyA.append(-1)
@@ -46,9 +51,11 @@ extension SteelModel {
 
 extension SteelMetalSolver {
     private func closureWord(_ slot: Int, _ word: Int) -> Int {
-        precondition(slot >= 0 && (slot + 1) * Self.closureWords
-                        <= bModel["closures"]!.length / 16,
-                     "grasp slot out of range")
+        precondition(
+            slot >= 0
+                && (slot + 1) * Self.closureWords
+                    <= bModel["closures"]!.length / 16,
+            "grasp slot out of range")
         return slot * Self.closureWords + word
     }
 
@@ -65,19 +72,24 @@ extension SteelMetalSolver {
     /// Hold `body` so that its `localAnchor` coincides with `worldAnchor` and
     /// its orientation matches `restRotation`, both in world coordinates.
     /// Call between steps; the caller owns the commanded target each substep.
-    public func setGrasp(slot: Int, body: Int, localAnchor: F3 = .zero,
-                         worldAnchor: F3, restRotation: Quat) {
-        setCoupling(slot: slot, parent: -1, body: body,
-                    parentAnchor: worldAnchor, localAnchor: localAnchor,
-                    restRotation: restRotation)
+    public func setGrasp(
+        slot: Int, body: Int, localAnchor: F3 = .zero,
+        worldAnchor: F3, restRotation: Quat
+    ) {
+        setCoupling(
+            slot: slot, parent: -1, body: body,
+            parentAnchor: worldAnchor, localAnchor: localAnchor,
+            restRotation: restRotation)
     }
 
     /// Velocity the hold's target frame is moving at, as the velocity of the
     /// held body relative to its parent in world axes. Without it the rows
     /// only chase the position error, which a Baumgarte recovery clamp limits
     /// to about a metre or radian per second however fast the hand moves.
-    public func setGraspTargetVelocity(slot: Int, linear: F3 = .zero,
-                                       angular: F3 = .zero) {
+    public func setGraspTargetVelocity(
+        slot: Int, linear: F3 = .zero,
+        angular: F3 = .zero
+    ) {
         let words = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Float>.self)
         words[closureWord(slot, 5)] = SIMD4(linear, words[closureWord(slot, 5)].w)
@@ -87,9 +99,11 @@ extension SteelMetalSolver {
     /// Weld `body` to `parent` (or to the world when `parent` is negative)
     /// with the given anchors and relative orientation. A parented coupling
     /// carries load both ways, so a screwed-on lid rests on its jar.
-    public func setCoupling(slot: Int, parent: Int, body: Int,
-                            parentAnchor: F3, localAnchor: F3 = .zero,
-                            restRotation: Quat) {
+    public func setCoupling(
+        slot: Int, parent: Int, body: Int,
+        parentAnchor: F3, localAnchor: F3 = .zero,
+        restRotation: Quat
+    ) {
         precondition(body >= 0 && body < model.bodyCount, "coupled body out of range")
         precondition(parent < model.bodyCount, "coupling parent out of range")
         let words = bModel["closures"]!.contents()
@@ -100,14 +114,14 @@ extension SteelMetalSolver {
         let retarget = header.y != Int32(body) || header.x != Int32(parent)
         header.x = Int32(parent < 0 ? -1 : parent)
         header.y = Int32(body)
-        header.z = 1                       // weld: six rows
+        header.z = 1  // weld: six rows
         meta[closureWord(slot, 0)] = header
         words[closureWord(slot, 1)] = SIMD4(parentAnchor, 0)
         words[closureWord(slot, 2)] = SIMD4(localAnchor, 0)
         words[closureWord(slot, 3)] = restRotation.normalized.vector
         var fracture = words[closureWord(slot, 4)]
         if retarget || fracture.z != 0 { clearClosureHistory(slot) }
-        fracture.z = 0                     // active
+        fracture.z = 0  // active
         words[closureWord(slot, 4)] = fracture
         words[closureWord(slot, 5)] = SIMD4(0, 0, 0, words[closureWord(slot, 5)].w)
         words[closureWord(slot, 6)] = .zero

@@ -36,7 +36,8 @@ public final class SteelDispatchProfiler {
 
     public init(device: MTLDevice) throws {
         guard device.supportsCounterSampling(.atStageBoundary),
-              let set = device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") }) else {
+            let set = device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") })
+        else {
             throw SteelMetalRunError.profilingUnavailable("stage-boundary timestamp sampling is unavailable")
         }
         self.device = device
@@ -90,9 +91,11 @@ public final class SteelDispatchProfiler {
         for (index, entry) in pending.enumerated() where entry.kernel != "" {
             let start = stamps[index * 2], end = stamps[index * 2 + 1]
             let ticks = end >= start && start != UInt64.max && end != UInt64.max ? Double(end - start) : .nan
-            result.append(SteelDispatchTiming(kernel: entry.kernel, encoder: entry.encoder, threadgroups: entry.groups,
-                                             threadsPerThreadgroup: entry.threads, indirect: entry.indirect,
-                                             seconds: ticks * secondsPerTick))
+            result.append(
+                SteelDispatchTiming(
+                    kernel: entry.kernel, encoder: entry.encoder, threadgroups: entry.groups,
+                    threadsPerThreadgroup: entry.threads, indirect: entry.indirect,
+                    seconds: ticks * secondsPerTick))
         }
         return result
     }
@@ -109,7 +112,9 @@ private final class ProfilingCommandBuffer: NSObject {
     }
 
     override func forwardingTarget(for aSelector: Selector!) -> Any? { base }
-    override func responds(to aSelector: Selector!) -> Bool { super.responds(to: aSelector) || base.responds(to: aSelector) }
+    override func responds(to aSelector: Selector!) -> Bool {
+        super.responds(to: aSelector) || base.responds(to: aSelector)
+    }
     override func conforms(to aProtocol: Protocol) -> Bool { base.conforms(to: aProtocol) }
 
     private func encoder() -> MTLComputeCommandEncoder? {
@@ -145,12 +150,17 @@ private final class ProfilingComputeEncoder: NSObject {
     }
 
     override func forwardingTarget(for aSelector: Selector!) -> Any? { current }
-    override func responds(to aSelector: Selector!) -> Bool { super.responds(to: aSelector) || current.responds(to: aSelector) }
+    override func responds(to aSelector: Selector!) -> Bool {
+        super.responds(to: aSelector) || current.responds(to: aSelector)
+    }
     override func conforms(to aProtocol: Protocol) -> Bool { current.conforms(to: aProtocol) }
 
     @objc var label: String? {
         get { userLabel }
-        set { userLabel = newValue ?? ""; current.label = newValue }
+        set {
+            userLabel = newValue ?? ""
+            current.label = newValue
+        }
     }
     @objc(setComputePipelineState:) func setComputePipelineState(_ state: MTLComputePipelineState) {
         pipeline = state
@@ -194,25 +204,33 @@ private final class ProfilingComputeEncoder: NSObject {
         if !userLabel.isEmpty { next.label = userLabel }
         if let pipeline { next.setComputePipelineState(pipeline) }
         for (index, bound) in buffers { next.setBuffer(bound.0, offset: bound.1, index: index) }
-        for (index, data) in bytes { data.withUnsafeBytes { next.setBytes($0.baseAddress!, length: data.count, index: index) } }
+        for (index, data) in bytes {
+            data.withUnsafeBytes { next.setBytes($0.baseAddress!, length: data.count, index: index) }
+        }
         for (index, length) in threadgroupMemory { next.setThreadgroupMemoryLength(length, index: index) }
     }
     @objc(dispatchThreads:threadsPerThreadgroup:)
     func dispatchThreads(_ grid: MTLSize, threadsPerThreadgroup group: MTLSize) {
         current.dispatchThreads(grid, threadsPerThreadgroup: group)
         let perGroup = group.width * group.height * group.depth
-        dispatched(groups: (grid.width * grid.height * grid.depth + perGroup - 1) / perGroup, threads: perGroup, indirect: false)
+        dispatched(
+            groups: (grid.width * grid.height * grid.depth + perGroup - 1) / perGroup, threads: perGroup,
+            indirect: false)
     }
     @objc(dispatchThreadgroups:threadsPerThreadgroup:)
     func dispatchThreadgroups(_ groups: MTLSize, threadsPerThreadgroup group: MTLSize) {
         current.dispatchThreadgroups(groups, threadsPerThreadgroup: group)
-        dispatched(groups: groups.width * groups.height * groups.depth,
-                   threads: group.width * group.height * group.depth, indirect: false)
+        dispatched(
+            groups: groups.width * groups.height * groups.depth,
+            threads: group.width * group.height * group.depth, indirect: false)
     }
     @objc(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)
-    func dispatchThreadgroups(indirectBuffer: MTLBuffer, indirectBufferOffset: Int, threadsPerThreadgroup group: MTLSize) {
-        current.dispatchThreadgroups(indirectBuffer: indirectBuffer, indirectBufferOffset: indirectBufferOffset,
-                                     threadsPerThreadgroup: group)
+    func dispatchThreadgroups(
+        indirectBuffer: MTLBuffer, indirectBufferOffset: Int, threadsPerThreadgroup group: MTLSize
+    ) {
+        current.dispatchThreadgroups(
+            indirectBuffer: indirectBuffer, indirectBufferOffset: indirectBufferOffset,
+            threadsPerThreadgroup: group)
         dispatched(groups: nil, threads: group.width * group.height * group.depth, indirect: true)
     }
     @objc func endEncoding() { current.endEncoding() }

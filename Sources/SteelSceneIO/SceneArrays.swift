@@ -32,13 +32,16 @@ public struct SceneConvexHull: Sendable, Equatable {
         guard nf >= 0 else { throw SteelSceneError.invalid(field + ".nf", "is negative") }
         let start = try binary.uints(ref.faceStart, field: field + ".face_start")
         guard start.count == nf + 1 else {
-            throw SteelSceneError.invalid(field + ".face_start", "holds \(start.count) entries; nf + 1 = \(nf + 1) expected")
+            throw SteelSceneError.invalid(
+                field + ".face_start", "holds \(start.count) entries; nf + 1 = \(nf + 1) expected")
         }
         let faceVerts = try binary.uints(ref.faceVerts, field: field + ".face_verts")
         guard start.first == 0, start.last.map(Int.init) == faceVerts.count,
-              zip(start, start.dropFirst()).allSatisfy({ $0 <= $1 }) else {
-            throw SteelSceneError.invalid(field + ".face_start",
-                                          "is not a monotone CSR from 0 to face_verts.n = \(faceVerts.count)")
+            zip(start, start.dropFirst()).allSatisfy({ $0 <= $1 })
+        else {
+            throw SteelSceneError.invalid(
+                field + ".face_start",
+                "is not a monotone CSR from 0 to face_verts.n = \(faceVerts.count)")
         }
         if let bad = faceVerts.first(where: { Int($0) >= nv }) {
             throw SteelSceneError.invalid(field + ".face_verts", "index \(bad) is out of range for \(nv) vertices")
@@ -47,7 +50,8 @@ public struct SceneConvexHull: Sendable, Equatable {
         if let planeRange = ref.facePlanes {
             let p = try binary.floats(planeRange, field: field + ".face_planes")
             guard p.count == 4 * nf else {
-                throw SteelSceneError.invalid(field + ".face_planes", "holds \(p.count) floats; 4 * nf = \(4 * nf) expected")
+                throw SteelSceneError.invalid(
+                    field + ".face_planes", "holds \(p.count) floats; 4 * nf = \(4 * nf) expected")
             }
             planes = (0..<nf).map { SIMD4(p[4 * $0], p[4 * $0 + 1], p[4 * $0 + 2], p[4 * $0 + 3]) }
         }

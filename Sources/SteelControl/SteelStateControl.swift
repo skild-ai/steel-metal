@@ -3,8 +3,9 @@ import SteelMetal
 extension ControlLayout {
     /// The layout of a batched Steel model.
     public init(model: SteelModel) {
-        self.init(worlds: model.worldCount, coordinatesPerWorld: model.coordCount / model.worldCount,
-                  dofsPerWorld: model.dofCount / model.worldCount)
+        self.init(
+            worlds: model.worldCount, coordinatesPerWorld: model.coordCount / model.worldCount,
+            dofsPerWorld: model.dofCount / model.worldCount)
     }
 }
 
@@ -18,9 +19,11 @@ extension Controller {
                 state.targetPos.withUnsafeMutableBufferPointer { position in
                     state.targetVel.withUnsafeMutableBufferPointer { velocity in
                         state.appliedTau.withUnsafeMutableBufferPointer { force in
-                            control(time, state: ControlState(layout: layout, jointQ: q, jointQd: qd),
-                                    commands: ControlCommands(layout: layout, targetPosition: position,
-                                                              targetVelocity: velocity, jointForce: force))
+                            control(
+                                time, state: ControlState(layout: layout, jointQ: q, jointQd: qd),
+                                commands: ControlCommands(
+                                    layout: layout, targetPosition: position,
+                                    targetVelocity: velocity, jointForce: force))
                         }
                     }
                 }

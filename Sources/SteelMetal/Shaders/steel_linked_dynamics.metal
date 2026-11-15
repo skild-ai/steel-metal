@@ -6,13 +6,21 @@ struct ABAV {
 struct ABAI {
     float3x3 a, b, c;
 };
-inline ABAV aba_add(ABAV a, ABAV b) { return {a.lin + b.lin, a.ang + b.ang}; }
-inline ABAV aba_scale(float s, ABAV a) { return {s * a.lin, s * a.ang}; }
-inline float aba_dot(ABAV a, ABAV b) { return dot(a.lin, b.lin) + dot(a.ang, b.ang); }
+inline ABAV aba_add(ABAV a, ABAV b) {
+    return {a.lin + b.lin, a.ang + b.ang};
+}
+inline ABAV aba_scale(float s, ABAV a) {
+    return {s * a.lin, s * a.ang};
+}
+inline float aba_dot(ABAV a, ABAV b) {
+    return dot(a.lin, b.lin) + dot(a.ang, b.ang);
+}
 inline ABAV aba_apply(ABAI m, ABAV v) {
     return {m.a * v.lin + m.b * v.ang, transpose(m.b) * v.lin + m.c * v.ang};
 }
-inline ABAI aba_add(ABAI a, ABAI b) { return {a.a + b.a, a.b + b.b, a.c + b.c}; }
+inline ABAI aba_add(ABAI a, ABAI b) {
+    return {a.a + b.a, a.b + b.b, a.c + b.c};
+}
 inline float3x3 aba_skew(float3 x) {
     return float3x3(float3(0, x.z, -x.y), float3(-x.z, 0, x.x), float3(x.y, -x.x, 0));
 }
@@ -24,8 +32,7 @@ inline ABAI aba_transform(ABAI m, XForm t) {
     float3x3 R = aba_rotation(ti.q), S = aba_skew(ti.p.xyz) * R;
     float3x3 AR = m.a * R, ASBR = m.a * S + m.b * R, BtR = transpose(m.b) * R;
     float3x3 BtSCR = transpose(m.b) * S + m.c * R;
-    float3x3 a = transpose(R) * AR, b = transpose(R) * ASBR,
-             c = transpose(S) * ASBR + transpose(R) * BtSCR;
+    float3x3 a = transpose(R) * AR, b = transpose(R) * ASBR, c = transpose(S) * ASBR + transpose(R) * BtSCR;
     return {(a + transpose(a)) * 0.5f, b, (c + transpose(c)) * 0.5f};
 }
 inline ABAV aba_child(ABAV v, XForm t) {
@@ -51,20 +58,34 @@ struct FlowTransportScratch {
     ABAV velocity[STEEL_ABA_MAX_JOINTS], bias[STEEL_ABA_MAX_JOINTS], force[STEEL_ABA_MAX_JOINTS];
     float u[MAX_DOFS];
 };
-inline void steel_general_aba_evaluate(constant Params &P, const device int *topo,
-                                      const device float *dofParams, const device XForm *xp,
-                                      const device XForm *xc, const device float4 *axes,
-                                      const device float *mass, const device float4 *principal,
-                                      const device float4 *com, const device float *q,
-                                      const device float *qd, device float *output, uint art,
-                                      thread FlowABAScratch &scratch,
-                                      bool transport, const thread float *transportVelocity,
-                                      thread float *transportOutput, thread FlowTransportScratch &mixed) {
+inline void steel_general_aba_evaluate(constant Params& P,
+                                       const device int* topo,
+                                       const device float* dofParams,
+                                       const device XForm* xp,
+                                       const device XForm* xc,
+                                       const device float4* axes,
+                                       const device float* mass,
+                                       const device float4* principal,
+                                       const device float4* com,
+                                       const device float* q,
+                                       const device float* qd,
+                                       device float* output,
+                                       uint art,
+                                       thread FlowABAScratch& scratch,
+                                       bool transport,
+                                       const thread float* transportVelocity,
+                                       thread float* transportOutput,
+                                       thread FlowTransportScratch& mixed) {
     int js = T_AJS(art), je = T_AJS(art + 1), n = je - js, base = T_ADS(art), nd = T_ADC(art);
-    bool valid=n<=STEEL_ABA_MAX_JOINTS && nd<=MAX_DOFS;
-    for(int g=js;g<je;g++)valid=valid && !(T_JT(g)==JOINT_FREE && T_JP(g)>=0);
-    if(!valid) {
-        for(int d=0;d<nd;d++){output[base+d]=NAN;if(transport)transportOutput[d]=NAN;}
+    bool valid = n <= STEEL_ABA_MAX_JOINTS && nd <= MAX_DOFS;
+    for (int g = js; g < je; g++)
+        valid = valid && !(T_JT(g) == JOINT_FREE && T_JP(g) >= 0);
+    if (!valid) {
+        for (int d = 0; d < nd; d++) {
+            output[base + d] = NAN;
+            if (transport)
+                transportOutput[d] = NAN;
+        }
         return;
     }
     auto initializeJoint = [&](int j) {
@@ -80,15 +101,13 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
         else if (type == JOINT_BALL)
             joint.q = float4(q[c], q[c + 1], q[c + 2], q[c + 3]);
         else if (type == JOINT_FREE)
-            joint = {float4(q[c], q[c + 1], q[c + 2], 0),
-                     float4(q[c + 3], q[c + 4], q[c + 5], q[c + 6])};
+            joint = {float4(q[c], q[c + 1], q[c + 2], 0), float4(q[c + 3], q[c + 4], q[c + 5], q[c + 6])};
         XForm local = xmul(xmul(xp[g], joint), xinv(xc[g]));
-        scratch.transform[j] = {
-            float4(local.p.xyz + qrot(local.q, com[b].xyz) - (p >= 0 ? com[p].xyz : float3(0)), 0),
-            local.q};
+        scratch.transform[j] = {float4(local.p.xyz + qrot(local.q, com[b].xyz) - (p >= 0 ? com[p].xyz : float3(0)), 0),
+                                local.q};
         float4 basis = qmul(xc[g].q, qconj(joint.q));
         float3 childArm = com[b].xyz - xc[g].p.xyz;
-        ABAV relative = {float3(0), float3(0)}, relativeMixed={float3(0),float3(0)};
+        ABAV relative = {float3(0), float3(0)}, relativeMixed = {float3(0), float3(0)};
         for (int k = 0; k < width; ++k) {
             ABAV s = {float3(0), float3(0)};
             float3 unit(0);
@@ -106,70 +125,67 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
             }
             scratch.motion[ds + k] = s;
             relative = aba_add(relative, aba_scale(qd[base + ds + k], s));
-            if(transport)relativeMixed=aba_add(relativeMixed,aba_scale(transportVelocity[ds+k],s));
+            if (transport)
+                relativeMixed = aba_add(relativeMixed, aba_scale(transportVelocity[ds + k], s));
         }
         scratch.velocity[j] = relative;
-        if(transport)mixed.velocity[j]=relativeMixed;
+        if (transport)
+            mixed.velocity[j] = relativeMixed;
     };
     auto forwardVelocity = [&](int j) {
-        int g=js+j,b=T_JC(g),p=T_JP(g),type=T_JT(g);
-        float4 localRotation=scratch.transform[j].q;
-        float3 childArm=com[b].xyz-xc[g].p.xyz;
-        float3 shift=type==JOINT_PRISMATIC ? axes[g].xyz*q[T_JQS(g)] : float3(0);
-        ABAV relative=scratch.velocity[j];
-        ABAV inherited = scratch.parent[j] < 0
-                             ? ABAV{float3(0), float3(0)}
-                             : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]);
+        int g = js + j, b = T_JC(g), p = T_JP(g), type = T_JT(g);
+        float4 localRotation = scratch.transform[j].q;
+        float3 childArm = com[b].xyz - xc[g].p.xyz;
+        float3 shift = type == JOINT_PRISMATIC ? axes[g].xyz * q[T_JQS(g)] : float3(0);
+        ABAV relative = scratch.velocity[j];
+        ABAV inherited = scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+                                               : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]);
         scratch.velocity[j] = aba_add(inherited, relative);
         float3 wp = inherited.ang, wr = relative.ang, omega = scratch.velocity[j].ang;
         float3 parentArm =
-            p >= 0 ? qrot(qconj(localRotation), xp[g].p.xyz - com[p].xyz + qrot(xp[g].q, shift))
-                   : float3(0);
+            p >= 0 ? qrot(qconj(localRotation), xp[g].p.xyz - com[p].xyz + qrot(xp[g].q, shift)) : float3(0);
         float3 alpha = cross(wp, wr);
         float3 slide = type == JOINT_PRISMATIC ? relative.lin : float3(0);
-        scratch.bias[j] =
-            type == JOINT_FREE
-                ? ABAV{float3(0), float3(0)}
-                : ABAV{cross(wp, cross(wp, parentArm)) + 2 * cross(wp, slide) +
-                           cross(alpha, childArm) + cross(omega, cross(omega, childArm)),
-                       alpha};
+        scratch.bias[j] = type == JOINT_FREE ? ABAV{float3(0), float3(0)}
+                                             : ABAV{cross(wp, cross(wp, parentArm)) + 2 * cross(wp, slide)
+                                                        + cross(alpha, childArm) + cross(omega, cross(omega, childArm)),
+                                                    alpha};
         float3 diag = principal[b].xyz;
-        scratch.inertia[j] = {
-            float3x3(mass[b]), float3x3(0),
-            float3x3(float3(diag.x, 0, 0), float3(0, diag.y, 0), float3(0, 0, diag.z))};
-        scratch.force[j] = {float3(0),
-                            cross(scratch.velocity[j].ang, diag * scratch.velocity[j].ang)};
-        if(transport) {
-            ABAV vr=mixed.velocity[j];
-            ABAV vi=scratch.parent[j]<0 ? ABAV{float3(0),float3(0)}
-                : aba_child(mixed.velocity[scratch.parent[j]],scratch.transform[j]);
-            mixed.velocity[j]=aba_add(vi,vr);
-            float3 wv=mixed.velocity[j].ang;
-            float3 alphaMixed=0.5f*(cross(wp,vr.ang)+cross(vi.ang,wr));
-            float3 slideMixed=type==JOINT_PRISMATIC ? vr.lin : float3(0);
-            mixed.bias[j]=type==JOINT_FREE ? ABAV{float3(0),float3(0)} : ABAV{
-                0.5f*(cross(wp,cross(vi.ang,parentArm))+cross(vi.ang,cross(wp,parentArm)))
-                +cross(wp,slideMixed)+cross(vi.ang,slide)+cross(alphaMixed,childArm)
-                +0.5f*(cross(omega,cross(wv,childArm))+cross(wv,cross(omega,childArm))),alphaMixed};
-            mixed.force[j]={float3(0),0.5f*(cross(omega,diag*wv)+cross(wv,diag*omega))};
+        scratch.inertia[j] = {float3x3(mass[b]), float3x3(0),
+                              float3x3(float3(diag.x, 0, 0), float3(0, diag.y, 0), float3(0, 0, diag.z))};
+        scratch.force[j] = {float3(0), cross(scratch.velocity[j].ang, diag * scratch.velocity[j].ang)};
+        if (transport) {
+            ABAV vr = mixed.velocity[j];
+            ABAV vi = scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+                                            : aba_child(mixed.velocity[scratch.parent[j]], scratch.transform[j]);
+            mixed.velocity[j] = aba_add(vi, vr);
+            float3 wv = mixed.velocity[j].ang;
+            float3 alphaMixed = 0.5f * (cross(wp, vr.ang) + cross(vi.ang, wr));
+            float3 slideMixed = type == JOINT_PRISMATIC ? vr.lin : float3(0);
+            mixed.bias[j] =
+                type == JOINT_FREE
+                    ? ABAV{float3(0), float3(0)}
+                    : ABAV{0.5f * (cross(wp, cross(vi.ang, parentArm)) + cross(vi.ang, cross(wp, parentArm)))
+                               + cross(wp, slideMixed) + cross(vi.ang, slide) + cross(alphaMixed, childArm)
+                               + 0.5f * (cross(omega, cross(wv, childArm)) + cross(wv, cross(omega, childArm))),
+                           alphaMixed};
+            mixed.force[j] = {float3(0), 0.5f * (cross(omega, diag * wv) + cross(wv, diag * omega))};
         }
     };
     auto eliminateJoint = [&](int j) {
         int g = js + j, ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
-        float D[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0},
-                                  L[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0};
+        float D[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0}, L[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0};
         for (int c = 0; c < width; ++c) {
             scratch.columns[ds + c] = aba_apply(scratch.inertia[j], scratch.motion[ds + c]);
             for (int r = 0; r < width; ++r)
-                D[r * ABA_JOINT_WIDTH + c] =
-                    aba_dot(scratch.motion[ds + r], scratch.columns[ds + c]);
+                D[r * ABA_JOINT_WIDTH + c] = aba_dot(scratch.motion[ds + r], scratch.columns[ds + c]);
         }
         for (int k = 0; k < width; ++k) {
             float armature = D_ARM(base + ds + k);
-            D[k * ABA_JOINT_WIDTH + k] +=
-                armature;
+            D[k * ABA_JOINT_WIDTH + k] += armature;
             scratch.u[ds + k] = 0.0f - aba_dot(scratch.motion[ds + k], scratch.force[j]);
-            if(transport)mixed.u[ds+k]=0.0f-aba_dot(scratch.motion[ds+k],mixed.force[j]);
+            if (transport)
+                mixed.u[ds + k] = 0.0f - aba_dot(scratch.motion[ds + k], mixed.force[j]);
         }
         if (width == 1 && scratch.parent[j] >= 0) {
             scratch.inverse[ds * ABA_JOINT_WIDTH] = D[0] > 0 ? 1 / D[0] : NAN;
@@ -186,8 +202,7 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
                 // solve the acceleration RHS instead of constructing an inverse.
                 for (int row = 0; row < width; row++)
                     for (int col = 0; col <= row; col++)
-                        scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + col] =
-                            L[row * ABA_JOINT_WIDTH + col];
+                        scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + col] = L[row * ABA_JOINT_WIDTH + col];
             } else
                 for (int col = 0; col < width; ++col) {
                     float v[ABA_JOINT_WIDTH] = {0};
@@ -207,16 +222,16 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
         }
         if (scratch.parent[j] >= 0) {
             ABAI reduced = scratch.inertia[j];
-            ABAV impulse = {float3(0), float3(0)}, impulseMixed={float3(0),float3(0)};
+            ABAV impulse = {float3(0), float3(0)}, impulseMixed = {float3(0), float3(0)};
             for (int k = 0; k < width; ++k) {
                 ABAV weighted = {float3(0), float3(0)};
-                float solved = 0, solvedMixed=0;
+                float solved = 0, solvedMixed = 0;
                 for (int c = 0; c < width; ++c) {
-                    weighted =
-                        aba_add(weighted, aba_scale(scratch.inverse[(ds + c) * ABA_JOINT_WIDTH + k],
-                                                    scratch.columns[ds + c]));
+                    weighted = aba_add(
+                        weighted, aba_scale(scratch.inverse[(ds + c) * ABA_JOINT_WIDTH + k], scratch.columns[ds + c]));
                     solved += scratch.inverse[(ds + k) * ABA_JOINT_WIDTH + c] * scratch.u[ds + c];
-                    if(transport)solvedMixed+=scratch.inverse[(ds+k)*ABA_JOINT_WIDTH+c]*mixed.u[ds+c];
+                    if (transport)
+                        solvedMixed += scratch.inverse[(ds + k) * ABA_JOINT_WIDTH + c] * mixed.u[ds + c];
                 }
                 ABAV column = scratch.columns[ds + k];
                 for (int c = 0; c < 3; ++c) {
@@ -225,73 +240,93 @@ inline void steel_general_aba_evaluate(constant Params &P, const device int *top
                     reduced.c[c] -= weighted.ang * column.ang[c];
                 }
                 impulse = aba_add(impulse, aba_scale(solved, column));
-                if(transport)impulseMixed=aba_add(impulseMixed,aba_scale(solvedMixed,column));
+                if (transport)
+                    impulseMixed = aba_add(impulseMixed, aba_scale(solvedMixed, column));
             }
             reduced.a = (reduced.a + transpose(reduced.a)) * 0.5f;
             reduced.c = (reduced.c + transpose(reduced.c)) * 0.5f;
-            ABAV local =
-                aba_add(aba_add(scratch.force[j], aba_apply(reduced, scratch.bias[j])), impulse);
-            if(transport) {
-                ABAV localMixed=aba_add(aba_add(mixed.force[j],aba_apply(reduced,mixed.bias[j])),impulseMixed);
-                mixed.force[scratch.parent[j]]=aba_add(mixed.force[scratch.parent[j]],aba_parent(localMixed,scratch.transform[j]));
+            ABAV local = aba_add(aba_add(scratch.force[j], aba_apply(reduced, scratch.bias[j])), impulse);
+            if (transport) {
+                ABAV localMixed = aba_add(aba_add(mixed.force[j], aba_apply(reduced, mixed.bias[j])), impulseMixed);
+                mixed.force[scratch.parent[j]] =
+                    aba_add(mixed.force[scratch.parent[j]], aba_parent(localMixed, scratch.transform[j]));
             }
-            scratch.inertia[scratch.parent[j]] = aba_add(
-                scratch.inertia[scratch.parent[j]], aba_transform(reduced, scratch.transform[j]));
+            scratch.inertia[scratch.parent[j]] =
+                aba_add(scratch.inertia[scratch.parent[j]], aba_transform(reduced, scratch.transform[j]));
             scratch.force[scratch.parent[j]] =
                 aba_add(scratch.force[scratch.parent[j]], aba_parent(local, scratch.transform[j]));
         }
     };
     auto forwardAcceleration = [&](int j) {
         int g = js + j, ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
-        ABAV a = aba_add(scratch.parent[j] < 0
-                             ? ABAV{float3(0), float3(0)}
-                             : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]),
+        ABAV a = aba_add(scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+                                               : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]),
                          scratch.bias[j]);
-        ABAV aMixed={float3(0),float3(0)};
-        if(transport)aMixed=aba_add(scratch.parent[j]<0 ? ABAV{float3(0),float3(0)}
-            :aba_child(mixed.velocity[scratch.parent[j]],scratch.transform[j]),mixed.bias[j]);
-        float rhs[ABA_JOINT_WIDTH] = {0}, rhsMixed[ABA_JOINT_WIDTH]={0};
+        ABAV aMixed = {float3(0), float3(0)};
+        if (transport)
+            aMixed = aba_add(scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+                                                   : aba_child(mixed.velocity[scratch.parent[j]], scratch.transform[j]),
+                             mixed.bias[j]);
+        float rhs[ABA_JOINT_WIDTH] = {0}, rhsMixed[ABA_JOINT_WIDTH] = {0};
         for (int k = 0; k < width; ++k) {
             rhs[k] = scratch.u[ds + k] - aba_dot(scratch.columns[ds + k], a);
-            if(transport)rhsMixed[k]=mixed.u[ds+k]-aba_dot(scratch.columns[ds+k],aMixed);
+            if (transport)
+                rhsMixed[k] = mixed.u[ds + k] - aba_dot(scratch.columns[ds + k], aMixed);
         }
         if (scratch.parent[j] < 0) {
             for (int row = 0; row < width; row++) {
                 for (int col = 0; col < row; col++) {
                     rhs[row] -= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + col] * rhs[col];
-                    if(transport)rhsMixed[row]-=scratch.inverse[(ds+row)*ABA_JOINT_WIDTH+col]*rhsMixed[col];
+                    if (transport)
+                        rhsMixed[row] -= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + col] * rhsMixed[col];
                 }
                 rhs[row] /= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + row];
-                if(transport)rhsMixed[row]/=scratch.inverse[(ds+row)*ABA_JOINT_WIDTH+row];
+                if (transport)
+                    rhsMixed[row] /= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + row];
             }
             for (int row = width - 1; row >= 0; row--) {
                 for (int col = row + 1; col < width; col++) {
                     rhs[row] -= scratch.inverse[(ds + col) * ABA_JOINT_WIDTH + row] * rhs[col];
-                    if(transport)rhsMixed[row]-=scratch.inverse[(ds+col)*ABA_JOINT_WIDTH+row]*rhsMixed[col];
+                    if (transport)
+                        rhsMixed[row] -= scratch.inverse[(ds + col) * ABA_JOINT_WIDTH + row] * rhsMixed[col];
                 }
                 rhs[row] /= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + row];
-                if(transport)rhsMixed[row]/=scratch.inverse[(ds+row)*ABA_JOINT_WIDTH+row];
+                if (transport)
+                    rhsMixed[row] /= scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + row];
             }
             for (int k = 0; k < width; k++) {
                 output[base + ds + k] = rhs[k];
                 a = aba_add(a, aba_scale(rhs[k], scratch.motion[ds + k]));
-                if(transport){transportOutput[ds+k]=rhsMixed[k];aMixed=aba_add(aMixed,aba_scale(rhsMixed[k],scratch.motion[ds+k]));}
+                if (transport) {
+                    transportOutput[ds + k] = rhsMixed[k];
+                    aMixed = aba_add(aMixed, aba_scale(rhsMixed[k], scratch.motion[ds + k]));
+                }
             }
         } else
             for (int k = 0; k < width; ++k) {
-                float solved = 0, solvedMixed=0;
+                float solved = 0, solvedMixed = 0;
                 for (int c = 0; c < width; ++c) {
                     solved += scratch.inverse[(ds + k) * ABA_JOINT_WIDTH + c] * rhs[c];
-                    if(transport)solvedMixed+=scratch.inverse[(ds+k)*ABA_JOINT_WIDTH+c]*rhsMixed[c];
+                    if (transport)
+                        solvedMixed += scratch.inverse[(ds + k) * ABA_JOINT_WIDTH + c] * rhsMixed[c];
                 }
                 output[base + ds + k] = solved;
                 a = aba_add(a, aba_scale(solved, scratch.motion[ds + k]));
-                if(transport){transportOutput[ds+k]=solvedMixed;aMixed=aba_add(aMixed,aba_scale(solvedMixed,scratch.motion[ds+k]));}
+                if (transport) {
+                    transportOutput[ds + k] = solvedMixed;
+                    aMixed = aba_add(aMixed, aba_scale(solvedMixed, scratch.motion[ds + k]));
+                }
             }
         scratch.velocity[j] = a;
-        if(transport)mixed.velocity[j]=aMixed;
+        if (transport)
+            mixed.velocity[j] = aMixed;
     };
-    for(int j=0;j<n;j++){initializeJoint(j);forwardVelocity(j);}
-    for(int j=n-1;j>=0;j--)eliminateJoint(j);
-    for(int j=0;j<n;j++)forwardAcceleration(j);
+    for (int j = 0; j < n; j++) {
+        initializeJoint(j);
+        forwardVelocity(j);
+    }
+    for (int j = n - 1; j >= 0; j--)
+        eliminateJoint(j);
+    for (int j = 0; j < n; j++)
+        forwardAcceleration(j);
 }

@@ -255,7 +255,8 @@ public struct SceneJoints: Codable, Sendable {
     /// The mimic leader and coefficients of a joint from the per-joint arrays, if it has one.
     public func mimic(of joint: Int) -> (leader: Int, coefficients: SceneMimicCoefficients)? {
         guard let leaders = mimicJoint, leaders.indices.contains(joint), leaders[joint] >= 0,
-              let coeffs = mimicCoeffs, coeffs.indices.contains(joint) else { return nil }
+            let coeffs = mimicCoeffs, coeffs.indices.contains(joint)
+        else { return nil }
         return (leaders[joint], coeffs[joint])
     }
 

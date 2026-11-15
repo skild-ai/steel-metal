@@ -152,49 +152,60 @@ public final class SteelResidentSolver {
     public var stepCount: Int { solver.stepCounter }
 
     /// Built-in contacts.
-    public convenience init(model: SteelModel, initialState: SteelState,
-                            options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
-                            configuration: SteelSolverConfiguration = .newtonDefault,
-                            failurePolicy: SteelResidentFailurePolicy = .strict, device: MTLDevice? = nil) throws {
+    public convenience init(
+        model: SteelModel, initialState: SteelState,
+        options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
+        configuration: SteelSolverConfiguration = .newtonDefault,
+        failurePolicy: SteelResidentFailurePolicy = .strict, device: MTLDevice? = nil
+    ) throws {
         guard let device = device ?? MTLCreateSystemDefaultDevice() else {
             throw SteelMetalRunError.executionFailed(status: 0, message: "no Metal device")
         }
-        try self.init(model: model, initialState: initialState, producer: nil, bodyTargets: nil,
-                      worldOrigins: nil, options: options, capacity: capacity, device: device,
-                      articulatedContactResponse: configuration.articulatedContactResponse,
-                      failurePolicy: failurePolicy)
+        try self.init(
+            model: model, initialState: initialState, producer: nil, bodyTargets: nil,
+            worldOrigins: nil, options: options, capacity: capacity, device: device,
+            articulatedContactResponse: configuration.articulatedContactResponse,
+            failurePolicy: failurePolicy)
     }
 
     /// External contact producer.
-    public convenience init(model: SteelModel, initialState: SteelState,
-                            producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
-                            options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
-                            configuration: SteelSolverConfiguration,
-                            failurePolicy: SteelResidentFailurePolicy = .strict) throws {
-        try self.init(model: model, initialState: initialState, producer: producer,
-                      bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
-                      capacity: capacity, device: producer.device,
-                      articulatedContactResponse: configuration.articulatedContactResponse,
-                      failurePolicy: failurePolicy)
+    public convenience init(
+        model: SteelModel, initialState: SteelState,
+        producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
+        options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
+        configuration: SteelSolverConfiguration,
+        failurePolicy: SteelResidentFailurePolicy = .strict
+    ) throws {
+        try self.init(
+            model: model, initialState: initialState, producer: producer,
+            bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+            capacity: capacity, device: producer.device,
+            articulatedContactResponse: configuration.articulatedContactResponse,
+            failurePolicy: failurePolicy)
     }
 
     /// External contact producer, with the contact response spelled out.
-    public convenience init(model: SteelModel, initialState: SteelState,
-                            producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
-                            options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
-                            articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
-                            failurePolicy: SteelResidentFailurePolicy = .strict) throws {
-        try self.init(model: model, initialState: initialState, producer: producer,
-                      bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
-                      capacity: capacity, device: producer.device,
-                      articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
+    public convenience init(
+        model: SteelModel, initialState: SteelState,
+        producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
+        options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
+        articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
+        failurePolicy: SteelResidentFailurePolicy = .strict
+    ) throws {
+        try self.init(
+            model: model, initialState: initialState, producer: producer,
+            bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+            capacity: capacity, device: producer.device,
+            articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
     }
 
-    private init(model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
-                 bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
-                 device: MTLDevice,
-                 articulatedContactResponse: SteelArticulatedContactResponse,
-                 failurePolicy: SteelResidentFailurePolicy) throws {
+    private init(
+        model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
+        bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
+        device: MTLDevice,
+        articulatedContactResponse: SteelArticulatedContactResponse,
+        failurePolicy: SteelResidentFailurePolicy
+    ) throws {
         guard model.kinematicRotations.isEmpty else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
@@ -208,7 +219,8 @@ public final class SteelResidentSolver {
         self.producer = producer
         self.device = device
         self.failurePolicy = failurePolicy
-        solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, device: device,
+        solver = try SteelMetalSolver(
+            model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
         try solver.validateSolveSchedule()
@@ -224,7 +236,8 @@ public final class SteelResidentSolver {
         bodyPositions = try zeros(model.bodyCount * 16, "body positions")
         bodyRotations = try zeros(model.bodyCount * 16, "body rotations")
         let unused = try zeros(model.bodyCount * 16, "unused velocities")
-        let ownPoses = try SteelDeviceMotionPublication(solver: solver, bodyTargets: Array(0..<model.bodyCount),
+        let ownPoses = try SteelDeviceMotionPublication(
+            solver: solver, bodyTargets: Array(0..<model.bodyCount),
             worldOrigins: Array(repeating: .zero, count: model.worldCount),
             positions: bodyPositions, rotations: bodyRotations, linear: unused, angular: unused)
         poses = ownPoses
@@ -234,11 +247,13 @@ public final class SteelResidentSolver {
             guard bodyTargets.allSatisfy({ $0 >= -1 && $0 < target.bodyCount }) else {
                 throw SteelMetalRunError.invalidContactBuffers("body target exceeds producer body count")
             }
-            publication = try SteelDeviceMotionPublication(solver: solver, bodyTargets: bodyTargets,
+            publication = try SteelDeviceMotionPublication(
+                solver: solver, bodyTargets: bodyTargets,
                 worldOrigins: worldOrigins ?? [], positions: target.positions, rotations: target.rotations,
                 linear: target.linearVelocities, angular: target.angularVelocities)
             preparation = try SteelDeviceContactPreparation(solver: solver)
-            contactGuard = try SteelResidentContactGuard(solver: solver,
+            contactGuard = try SteelResidentContactGuard(
+                solver: solver,
                 producerFailures: try producer.rigidContactWorldFailures(worlds: model.worldCount))
         } else {
             publication = ownPoses
@@ -265,7 +280,8 @@ public final class SteelResidentSolver {
 
     /// The solver's state buffers (see `SteelResidentState` for the ownership rules).
     public var state: SteelResidentState {
-        SteelResidentState(coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls,
+        SteelResidentState(
+            coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls,
             bodyTransforms: solver.bBodyQ, bodyPositions: bodyPositions, bodyRotations: bodyRotations,
             resetCoordinates: resetQ, resetVelocities: resetQd,
             coordinatesPerWorld: model.coordCount / model.worldCount,
@@ -298,7 +314,10 @@ public final class SteelResidentSolver {
         inFlight = []
         for command in pending { command.waitUntilCompleted() }
         if let failure { throw failure }
-        do { for command in pending { try finish(command) } } catch { failure = error; throw error }
+        do { for command in pending { try finish(command) } } catch {
+            failure = error
+            throw error
+        }
         guard unsyncedRuns else { return }
         unsyncedRuns = false
         try completeRuns()
@@ -310,7 +329,8 @@ public final class SteelResidentSolver {
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
             guard errorBits == 0 else {
-                failure = SteelMetalRunError.invalidContactBuffers("resident contact preparation failed (bits \(errorBits)); restore state")
+                failure = SteelMetalRunError.invalidContactBuffers(
+                    "resident contact preparation failed (bits \(errorBits)); restore state")
                 throw failure!
             }
             let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
@@ -333,12 +353,16 @@ public final class SteelResidentSolver {
         }
         command.commit()
         command.waitUntilCompleted()
-        do { try finish(command) } catch { failure = error; throw error }
+        do { try finish(command) } catch {
+            failure = error
+            throw error
+        }
     }
 
     private func finish(_ command: MTLCommandBuffer) throws {
         guard command.status == .completed, command.error == nil else {
-            throw SteelMetalRunError.executionFailed(status: Int(command.status.rawValue),
+            throw SteelMetalRunError.executionFailed(
+                status: Int(command.status.rawValue),
                 message: command.error?.localizedDescription ?? "command did not complete")
         }
         lastGPUTime = max(command.gpuEndTime - command.gpuStartTime, 0)
@@ -351,7 +375,9 @@ public final class SteelResidentSolver {
     }
 
     private func computeEncoder(_ command: MTLCommandBuffer) throws -> MTLComputeCommandEncoder {
-        guard let encoder = command.makeComputeCommandEncoder() else { throw SteelMetalRunError.commandEncoderUnavailable }
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw SteelMetalRunError.commandEncoderUnavailable
+        }
         return encoder
     }
 
@@ -411,8 +437,9 @@ public final class SteelResidentSolver {
         let mask = try maskBuffer(Array(0..<model.worldCount))
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount, stamp: solver.stepCounter,
-                            consumeMask: false, into: encoder)
+            ops.encodeClear(
+                ops.history, mask: mask, worlds: model.worldCount, stamp: solver.stepCounter,
+                consumeMask: false, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -431,8 +458,9 @@ public final class SteelResidentSolver {
         let mask = try maskBuffer(worlds)
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
-                            stamp: solver.stepCounter, consumeMask: false, into: encoder)
+            ops.encodeClear(
+                ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                stamp: solver.stepCounter, consumeMask: false, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -456,8 +484,9 @@ public final class SteelResidentSolver {
         let mask = try maskBuffer(worlds)
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount,
-                            stamp: solver.stepCounter, consumeMask: false, into: encoder)
+            ops.encodeClear(
+                ops.history, mask: mask, worlds: model.worldCount,
+                stamp: solver.stepCounter, consumeMask: false, into: encoder)
             encoder.endEncoding()
         }
         if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
@@ -472,18 +501,23 @@ public final class SteelResidentSolver {
     /// flags and refreshes their body poses: Newton's write of joint_q and
     /// joint_qd, eval_fk and reset(world_mask) in one call. `.reset` replaces
     /// their reset templates only.
-    public func writeState(_ slot: SteelResidentStateSlot = .current, worlds: [Int],
-                           coordinates: SteelResidentSource, velocities: SteelResidentSource?) throws {
+    public func writeState(
+        _ slot: SteelResidentStateSlot = .current, worlds: [Int],
+        coordinates: SteelResidentSource, velocities: SteelResidentSource?
+    ) throws {
         try checkUsable("state write")
         try checkWorlds(worlds, "state write")
         guard !worlds.isEmpty else { return }
         let rows = worlds.count
         let nq = model.coordCount / model.worldCount, nd = model.dofCount / model.worldCount
-        func resolve(_ source: SteelResidentSource, _ width: Int, _ name: String) throws -> (buffer: MTLBuffer, offset: Int) {
+        func resolve(
+            _ source: SteelResidentSource, _ width: Int, _ name: String
+        ) throws -> (buffer: MTLBuffer, offset: Int) {
             switch source {
             case .host(let values):
                 guard values.count == rows * width else {
-                    throw SteelResidentError.invalidState("\(name) has \(values.count) values; expected \(rows) x \(width)")
+                    throw SteelResidentError.invalidState(
+                        "\(name) has \(values.count) values; expected \(rows) x \(width)")
                 }
                 return (try sharedBuffer(values, name), 0)
             case .device(let buffer, let offset):
@@ -491,8 +525,9 @@ public final class SteelResidentSolver {
                     throw SteelResidentError.invalidState("\(name) buffer belongs to another Metal device")
                 }
                 guard offset >= 0, offset % 4 == 0, offset + rows * width * 4 <= buffer.length else {
-                    throw SteelResidentError.invalidState("\(name) range [\(offset), \(offset + rows * width * 4)) "
-                        + "is unaligned or exceeds the buffer (\(buffer.length) bytes)")
+                    throw SteelResidentError.invalidState(
+                        "\(name) range [\(offset), \(offset + rows * width * 4)) "
+                            + "is unaligned or exceeds the buffer (\(buffer.length) bytes)")
                 }
                 return (buffer, offset)
             }
@@ -508,39 +543,50 @@ public final class SteelResidentSolver {
         let error = try sharedBuffer([UInt32(0), UInt32.max], "state write error")
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeValidate(rows: rows, coords: nq, dofs: nd, q: q, qd: qd,
-                               quaternions: quaternionStarts, error: error, into: encoder)
+            ops.encodeValidate(
+                rows: rows, coords: nq, dofs: nd, q: q, qd: qd,
+                quaternions: quaternionStarts, error: error, into: encoder)
             encoder.endEncoding()
         }
         let flags = error.contents().assumingMemoryBound(to: UInt32.self)
         if flags[0] != 0 {
             let row = Int(flags[1])
-            let reason = flags[0] & 1 != 0 ? "a non-finite q or qd" : "a non-unit quaternion (squared-norm tolerance 1e-3)"
+            let reason =
+                flags[0] & 1 != 0 ? "a non-finite q or qd" : "a non-unit quaternion (squared-norm tolerance 1e-3)"
             throw SteelResidentError.invalidState("row \(row) (world \(worlds[row])) has \(reason)")
         }
-        let targets = slot == .current ? ops.state
-            : ops.templates.map { SteelResidentSegment(name: $0.name, buffer: $0.source!, base: 0,
-                                                       stride: $0.stride, width: $0.width) }
+        let targets =
+            slot == .current
+            ? ops.state
+            : ops.templates.map {
+                SteelResidentSegment(
+                    name: $0.name, buffer: $0.source!, base: 0,
+                    stride: $0.stride, width: $0.width)
+            }
         let sources = targets.map { $0.name == "q" ? q : qd }
         var table: [SteelResidentSegmentGPU] = []
         for (segment, source) in zip(targets, sources) {
             // Device sources may start at an offset; bases are in words.
             let base = UInt32(source.offset / 4), width = UInt32(segment.width)
-            table.append(SteelResidentSegmentGPU(target: segment.buffer.gpuAddress, source: source.buffer.gpuAddress,
-                targetBase: UInt32(segment.base), targetStride: UInt32(segment.stride),
-                sourceBase: base, sourceStride: width, width: width,
-                kind: SteelResidentSegment.Kind.raw.rawValue, record: 0, field: 0, aux: 0, pad: 0))
+            table.append(
+                SteelResidentSegmentGPU(
+                    target: segment.buffer.gpuAddress, source: source.buffer.gpuAddress,
+                    targetBase: UInt32(segment.base), targetStride: UInt32(segment.stride),
+                    sourceBase: base, sourceStride: width, width: width,
+                    kind: SteelResidentSegment.Kind.raw.rawValue, record: 0, field: 0, aux: 0, pad: 0))
         }
         let rowIndex = try indexBuffer(Array(0..<rows), "row index")
         let worldIndex = try indexBuffer(worlds, "world index")
         let mask = try maskBuffer(worlds)
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeCopy(table, buffers: targets.map(\.buffer) + [q.buffer, qd.buffer], rows: rows,
-                           sourceWorlds: rowIndex, targetWorlds: worldIndex, delta: 0, into: encoder)
+            ops.encodeCopy(
+                table, buffers: targets.map(\.buffer) + [q.buffer, qd.buffer], rows: rows,
+                sourceWorlds: rowIndex, targetWorlds: worldIndex, delta: 0, into: encoder)
             if slot == .current {
-                ops.encodeClear(ops.history, mask: mask, worlds: model.worldCount,
-                                stamp: solver.stepCounter, consumeMask: false, into: encoder)
+                ops.encodeClear(
+                    ops.history, mask: mask, worlds: model.worldCount,
+                    stamp: solver.stepCounter, consumeMask: false, into: encoder)
                 encodePoses(into: encoder)
             }
             encoder.endEncoding()
@@ -570,8 +616,9 @@ public final class SteelResidentSolver {
         let destinations = try indexBuffer(targets, "branch targets")
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeCopy(ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
-                           sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
+            ops.encodeCopy(
+                ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
+                sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -598,12 +645,14 @@ public final class SteelResidentSolver {
         let rows = try indexBuffer(Array(0..<worlds.count), "snapshot rows")
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeCopy(ops.toCompact(segments, buffers), buffers: segments.map(\.buffer) + buffers,
-                           rows: worlds.count, sourceWorlds: sources, targetWorlds: rows, delta: 0, into: encoder)
+            ops.encodeCopy(
+                ops.toCompact(segments, buffers), buffers: segments.map(\.buffer) + buffers,
+                rows: worlds.count, sourceWorlds: sources, targetWorlds: rows, delta: 0, into: encoder)
             encoder.endEncoding()
         }
-        return SteelResidentSnapshot(worlds: worlds, step: solver.stepCounter, owner: ObjectIdentifier(self),
-                                    buffers: buffers, failed: worlds.map { failed[$0] })
+        return SteelResidentSnapshot(
+            worlds: worlds, step: solver.stepCounter, owner: ObjectIdentifier(self),
+            buffers: buffers, failed: worlds.map { failed[$0] })
     }
 
     /// Write a snapshot back: row i into `worlds[i]` (default: the worlds it
@@ -630,9 +679,10 @@ public final class SteelResidentSolver {
         let destinations = try indexBuffer(targets, "restore worlds")
         try submit { command in
             let encoder = try computeEncoder(command)
-            ops.encodeCopy(ops.fromCompact(segments, snapshot.buffers),
-                           buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
-                           sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
+            ops.encodeCopy(
+                ops.fromCompact(segments, snapshot.buffers),
+                buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
+                sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -665,7 +715,10 @@ public final class SteelResidentSolver {
         }
         command.commit()
         command.waitUntilCompleted()
-        do { try finish(command) } catch { failure = error; throw error }
+        do { try finish(command) } catch {
+            failure = error
+            throw error
+        }
     }
 
     /// Advance every world by `steps` substeps of `dt` in one GPU submission.
@@ -694,15 +747,19 @@ public final class SteelResidentSolver {
     /// World failures are reported by the synchronization. At most
     /// `maxCommandsInFlight` runs are queued; with an external producer each
     /// run waits for the previous one.
-    public func run(steps: Int, dt: Float, resetMask: MTLBuffer? = nil, afterStepInterval: Int = 1,
+    public func run(
+        steps: Int, dt: Float, resetMask: MTLBuffer? = nil, afterStepInterval: Int = 1,
         waitUntilCompleted: Bool = true,
         beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil,
         afterStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil,
-        afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil) throws {
+        afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil
+    ) throws {
         let blocking = waitUntilCompleted || profileNextStep || profileDispatchesNextRun
         try checkUsable("recursive resident run", synchronizing: blocking)
         try steelValidateTimeStep(dt)
-        guard afterStepInterval > 0 else { throw SteelMetalRunError.invalidContactBuffers("observation interval must be positive") }
+        guard afterStepInterval > 0 else {
+            throw SteelMetalRunError.invalidContactBuffers("observation interval must be positive")
+        }
         guard afterReset == nil || (resetMask != nil && afterStep != nil) else {
             throw SteelMetalRunError.invalidContactBuffers("afterReset requires a reset mask and afterStep callback")
         }
@@ -710,7 +767,7 @@ public final class SteelResidentSolver {
         if failurePolicy == .strict, failed.contains(true) { throw SteelResidentError.failedWorlds(failedWorlds) }
         guard steps > 0 else { return }
         if let mask = resetMask {
-            guard mask.device.registryID == device.registryID, mask.length >= model.worldCount*4 else {
+            guard mask.device.registryID == device.registryID, mask.length >= model.worldCount * 4 else {
                 throw SteelMetalRunError.invalidContactBuffers("reset mask device or capacity mismatch")
             }
         }
@@ -720,12 +777,17 @@ public final class SteelResidentSolver {
             while inFlight.count >= depth {
                 let oldest = inFlight.removeFirst()
                 oldest.waitUntilCompleted()
-                do { try finish(oldest) } catch { failure = error; throw error }
+                do { try finish(oldest) } catch {
+                    failure = error
+                    throw error
+                }
             }
         }
         running = true
         defer { running = false }
-        guard let realCommand = solver.queue.makeCommandBuffer() else { throw SteelMetalRunError.commandBufferUnavailable }
+        guard let realCommand = solver.queue.makeCommandBuffer() else {
+            throw SteelMetalRunError.commandBufferUnavailable
+        }
         let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
         profileDispatchesNextRun = false
         let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
@@ -745,11 +807,14 @@ public final class SteelResidentSolver {
             return encoder
         }
         func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
-            ops.encodeClear(ops.templates + ops.history, mask: mask, worlds: model.worldCount,
-                            stamp: solver.stepCounter, consumeMask: true, into: encoder)
+            ops.encodeClear(
+                ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                stamp: solver.stepCounter, consumeMask: true, into: encoder)
         }
         do {
-            guard let clear = command.makeBlitCommandEncoder() else { throw SteelMetalRunError.commandEncoderUnavailable }
+            guard let clear = command.makeBlitCommandEncoder() else {
+                throw SteelMetalRunError.commandEncoderUnavailable
+            }
             var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
             if let preparation { diagnostics.append(preparation.errors) }
             if let contactGuard {
@@ -780,7 +845,10 @@ public final class SteelResidentSolver {
                 }
                 try beforeStep?(command, state, step)
                 let collides = producer != nil && step % interval == 0
-                if SteelGPUDebugLabels.enabled { command.pushDebugGroup("substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")") }
+                if SteelGPUDebugLabels.enabled {
+                    command.pushDebugGroup(
+                        "substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")")
+                }
                 defer { if SteelGPUDebugLabels.enabled { command.popDebugGroup() } }
                 if let producer, collides {
                     let poses = try stageEncoder("Steel publication", step)
@@ -798,7 +866,8 @@ public final class SteelResidentSolver {
                             encoder = try stageEncoder("Steel dynamics", step)
                         }
                     }
-                    let last = try solver.encodeStep(encoder,
+                    let last = try solver.encodeStep(
+                        encoder,
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
                         contactInterval: interval, reusesContacts: !collides && contacts != nil,
@@ -819,7 +888,7 @@ public final class SteelResidentSolver {
                 solver.stepCounter += 1
                 solver.simulationTime += Double(dt)
                 published = false
-                if (step+1) % afterStepInterval == 0, afterStep != nil {
+                if (step + 1) % afterStepInterval == 0, afterStep != nil {
                     let poses = try computeEncoder(command)
                     encodePoses(into: poses)
                     poses.endEncoding()
@@ -844,7 +913,7 @@ public final class SteelResidentSolver {
             solver.stepCounter = oldCounter
             solver.simulationTime = oldTime
             solver.massFactorTimeStep = oldFactorTimeStep
-            throw error // unsubmitted command is discarded; state/history unchanged
+            throw error  // unsubmitted command is discarded; state/history unchanged
         }
         if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
         command.commit()
@@ -862,7 +931,8 @@ public final class SteelResidentSolver {
                 var stages: [String: Double] = [:]
                 var sum = 0.0
                 for (label, seconds) in try sampler.resolve(total: lastGPUTime, calibration: calibration) {
-                    stages[label, default: 0] += seconds * 1000; sum += seconds
+                    stages[label, default: 0] += seconds * 1000
+                    sum += seconds
                 }
                 stages["other"] = max(lastGPUTime - sum, 0) * 1000
                 lastStageTimings = stages
@@ -885,7 +955,8 @@ public final class SteelResidentSolver {
             let nonFinite = status[w * 4 + 2] != 0
             let contactBits = contacts?[w].bits ?? 0
             guard demanded > emitted || nonFinite || contactBits != 0 else { return nil }
-            return SteelResidentWorldFailure(world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite,
+            return SteelResidentWorldFailure(
+                world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite,
                 contactPairsDemanded: contacts?[w].demand ?? 0,
                 contactPairCapacityExceeded: contactBits & SteelResidentContactGuard.pairCapacityBit != 0,
                 producerFailure: contactBits & SteelResidentContactGuard.producerFailureBit != 0)
@@ -896,10 +967,12 @@ public final class SteelResidentSolver {
         case .strict:
             for w in worlds { failed[w] = true }
             if lastRunFailures.contains(where: \.rowCapacityExceeded) {
-                throw SteelMetalRunError.rowCapacityExceeded((0..<model.worldCount).map { w in
-                    SteelRowCapacityUsage(capacity: solver.capacity.maxRowsPerWorld,
-                        demanded: Int(status[w * 4]), emitted: Int(status[w * 4 + 1]))
-                })
+                throw SteelMetalRunError.rowCapacityExceeded(
+                    (0..<model.worldCount).map { w in
+                        SteelRowCapacityUsage(
+                            capacity: solver.capacity.maxRowsPerWorld,
+                            demanded: Int(status[w * 4]), emitted: Int(status[w * 4 + 1]))
+                    })
             }
             let contactFailures = lastRunFailures.filter(\.contactsIncomplete)
             if !contactFailures.isEmpty {
