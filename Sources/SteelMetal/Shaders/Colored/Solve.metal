@@ -906,6 +906,8 @@ struct Solve {
     threadgroup uint& exact_colors;  // colors before the batches
     // The velocity pass solves rows without position bias or regularization.
     bool velocity_pass;
+    // The rows of the closures between bodies (Common.metal, ClosureRecord).
+    device float4* pins = nullptr;
 
     Bodies bodies() const { return Bodies{scene_f}; }
 
@@ -1959,6 +1961,114 @@ struct Solve {
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         dense_phase(worker, solve_rows, iteration, phase);
+        if (NPIN != 0u && phase != phase_joints) {
+            solve_closures(worker, mode);
+        }
+    }
+
+    // The closures between bodies, a color at a time: the closures of a color share no body and
+    // no articulation, so each thread solves its own without waiting. A color's impulses on links
+    // then go through their articulations, so the next color, and the contacts after the last,
+    // meet twists that have them.
+    void solve_closures(uint worker, uint mode) {
+        for (uint color = 0; color < NPINCOL; color++) {
+            for (uint i = scene_u[SU_PINCOL + color] + worker; i < scene_u[SU_PINCOL + color + 1u];
+                 i += solve_threads) {
+                solve_closure(i, mode);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (worker < NA) {
+                propagate_contact_impulses(worker);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    // One closure: the impulse that takes the relative velocity of its two bodies to what closes
+    // its error, on top of what it has accumulated (Common.metal, ClosureRecord).
+    void solve_closure(uint i, uint mode) {
+        device float4* row = pins + i * PINR;
+        if (row[pin_state].x != 0.0f) {
+            return;
+        }
+        const float4 head = scene_f[SF_PIN + i * 4u];
+        const int a = int(head.x), b = int(head.y);
+        const uint directions = uint(row[1].w);
+        const float3 arm_a = row[0].xyz, arm_b = row[1].xyz;
+        float3 held = row[pin_impulse].xyz, twisted = row[pin_impulse + 1u].xyz;
+        float3 push = float3(0), twist_by = float3(0);
+        if (mode == apply_warm_start) {
+            held *= params.warm_scale;
+            twisted *= params.warm_scale;
+            push = held;
+            twist_by = twisted;
+        } else {
+            const Twist ta = twist(a), tb = twist(b);
+            const float3 dv = point_velocity(ta, arm_a, tb, arm_b), dw = tb.angular - ta.angular;
+            const float3 bias_v = velocity_pass ? float3(0) : row[pin_bias].xyz;
+            const float3 bias_w = velocity_pass && row[pin_bias + 1u].w == 0.0f ? float3(0) : row[pin_bias + 1u].xyz;
+            const float4 soft_low = row[pin_soft], soft_high = row[pin_soft + 1u];
+            float needed[6];
+            for (uint k = 0; k < 3u; k++) {
+                needed[k] = -(dv[k] + bias_v[k]) - soft_low[k] * held[k];
+                needed[k + 3u] = -(dw[k] + bias_w[k]) - (k == 0u ? soft_low.w : soft_high[k - 1u]) * twisted[k];
+            }
+            for (uint r = 0; r < directions; r++) {
+                float sum = 0;
+                for (uint c = 0; c < directions; c++) {
+                    const uint f = r * 6u + c;
+                    sum += row[pin_inverse + f / 4u][f % 4u] * needed[c];
+                }
+                if (r < 3u) {
+                    push[r] = sum;
+                } else {
+                    twist_by[r - 3u] = sum;
+                }
+            }
+            held += push;
+            twisted += twist_by;
+        }
+        row[pin_impulse] = float4(held, 0);
+        row[pin_impulse + 1u] = float4(twisted, 0);
+        float3 linear_a = float3(0), angular_a = float3(0), linear_b = float3(0), angular_b = float3(0);
+        for (uint k = 0; k < directions; k++) {
+            const float amount = k < 3u ? push[k] : twist_by[k - 3u];
+            linear_a += row[pin_answer_a + 2u * k].xyz * amount;
+            angular_a += row[pin_answer_a + 2u * k + 1u].xyz * amount;
+            linear_b += row[pin_answer_b + 2u * k].xyz * amount;
+            angular_b += row[pin_answer_b + 2u * k + 1u].xyz * amount;
+        }
+        if (a >= 0) {
+            body_twist[uint(a) * 2u] += float4(linear_a, 0);
+            body_twist[uint(a) * 2u + 1u] += float4(angular_a, 0);
+        }
+        body_twist[uint(b) * 2u] += float4(linear_b, 0);
+        body_twist[uint(b) * 2u + 1u] += float4(angular_b, 0);
+        // A link's articulation takes the impulse through its propagation, as a contact's.
+        add_link_impulse(link_or_none(a), not_shared, -push, -cross(arm_a, push) - twist_by);
+        add_link_impulse(link_or_none(b), not_shared, push, cross(arm_b, push) + twist_by);
+    }
+    // After the last sweep: a closure that carried more than its breaking load is gone for good.
+    // The load is its impulse over the step; the linear part counts where the scene says so, and
+    // a weld's angular part always.
+    void break_closures(uint worker) {
+        for (uint i = worker; i < NPIN; i += solve_threads) {
+            const float4 head = scene_f[SF_PIN + i * 4u];
+            device float4* row = pins + i * PINR;
+            if (head.w < 0.0f || row[pin_state].x != 0.0f) {
+                continue;
+            }
+            const uint flags = uint(head.z);
+            const float3 held = row[pin_impulse].xyz, twisted = row[pin_impulse + 1u].xyz;
+            const float load = ((flags & pin_breaks_by_force) != 0u ? dot(held, held) : 0.0f)
+                               + ((flags & (pin_weld | pin_resists_rotation)) != 0u ? dot(twisted, twisted) : 0.0f);
+            if (load > head.w * head.w * params.dt * params.dt) {
+                row[pin_state] = float4(1, 0, 0, 0);
+                row[pin_impulse] = float4(0);
+                row[pin_impulse + 1u] = float4(0);
+            }
+        }
     }
     // The colors from `first` on, one after another with a barrier between them.
     void sweep_colors(uint worker, uint mode, uint first, uint color_count, uint iteration, uint phase) {
@@ -2627,6 +2737,7 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        break_closures(worker);
         integrate_bodies(worker, solve_threads);
         integrate_joints(worker);
         if (PATCH == 1u) {
@@ -2656,6 +2767,7 @@ struct Solve {
         load_schedule(worker);
         const uint units = shared_pair.x, colors = shared_pair.y;
         if (step.color == part_joints) {
+            break_closures(worker);
             integrate_joints(worker);
             return;
         }
@@ -2714,6 +2826,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   const device float4* responses [[buffer(18)]],
                   device float* joint_rate [[buffer(13)]],
                   device float4* body_scratch [[buffer(14)]],
+                  device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
                   constant SolveStep& step [[buffer(16)]],
                   uint worker [[thread_index_in_threadgroup]]) {
@@ -2747,6 +2860,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 shared_bodies,
                 exact_colors,
                 false};
+    stage.pins = pin_rows;
     stage.run_between(worker, step);
 }
 
@@ -2873,6 +2987,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   const device float4* responses [[buffer(18)]],
                   device float4* motion [[buffer(6)]],
                   device float4* body_scratch [[buffer(14)]],
+                  device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
                   uint worker [[thread_index_in_threadgroup]]) {
 #if BIG
@@ -2902,6 +3017,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 reduction,     &momentum,
                 shared_bodies, exact_colors,
                 false};
+    stage.pins = pin_rows;
     stage.run(worker);
 }
 

@@ -109,6 +109,8 @@ public enum ColoredScenePacker {
 
     /// Floats of one link's block in the articulation buffer.
     private static let linkBlock = 268
+    /// Records (float4) of a closure's row in the solver's own buffer (Prepare.metal, build_closure).
+    static let closureRecords = 42
     /// Floats of a dense row's header.
     private static let denseHeader = 25
 
@@ -158,6 +160,8 @@ public enum ColoredScenePacker {
         constants: [
             "NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z",
+            // Closures between bodies; a scene without any adds nothing to the tables.
+            "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL",
         ],
         // Tables laid out for this solve: the row record without the bodies' responses
         // (Common.metal, ResponseBase), and the schedule, whose sections are the ones these
@@ -373,6 +377,24 @@ public enum ColoredScenePacker {
         let loopTable = reserve("SF_LOOP", max(loopJoints.count, 1) * 5, in: &floatOffsets)
         let mimicTable = reserve("SF_MIMIC", max(mimics.count, 1) * 2, in: &floatOffsets)
         let controlTable = reserve("SF_CTRL", 1, in: &floatOffsets)
+        // Closures between bodies, in colors: the closures of a color share no body and no
+        // articulation, so a color is solved at once.
+        var closureColor: [Int] = [], colorsOfNode: [Int: Set<Int>] = [:]
+        for closure in input.closures {
+            let nodes = [closure.bodyA, closure.bodyB].filter { $0 >= 0 }.map {
+                bodyArticulation[$0] >= 0 ? bodyCount + bodyArticulation[$0] : $0
+            }
+            var color = 0
+            while nodes.contains(where: { colorsOfNode[$0]?.contains(color) == true }) { color += 1 }
+            for node in nodes { colorsOfNode[node, default: []].insert(color) }
+            closureColor.append(color)
+        }
+        let closureOrder = input.closures.indices.sorted { (closureColor[$0], $0) < (closureColor[$1], $1) }
+        let closureColors = (closureColor.max() ?? -1) + 1
+        guard input.closures.isEmpty || !options.sleeping else {
+            throw ColoredSceneError.unsupported("sleeping in a scene with closures between bodies")
+        }
+        let closureTable = reserve("SF_PIN", input.closures.count * 4, in: &floatOffsets)
         var sceneFloats = FloatTable(records: cursor)
 
         // Static word tables.
@@ -387,6 +409,7 @@ public enum ColoredScenePacker {
         let constrainedWords = reserve("SU_ACON", max(articulationCount, 1), in: &wordOffsets)
         // A bit per ordered shape pair that must not collide.
         let filterWords = reserve("SU_FILTER", (shapeCount * shapeCount + 31) / 32, in: &wordOffsets)
+        let closureColorWords = reserve("SU_PINCOL", input.closures.isEmpty ? 0 : closureColors + 1, in: &wordOffsets)
         var sceneWords = [UInt32](repeating: 0, count: cursor)
         func exclude(_ a: Int, _ b: Int) {
             for k in [a * shapeCount + b, b * shapeCount + a] {
@@ -618,6 +641,29 @@ public enum ColoredScenePacker {
                     + rotated(quaternion(parentFrame), axis) + [0] + rotated(quaternion(childFrame), axis) + [0],
                 at: (loopTable + i * 5) * 4)
         }
+        // Closures, by color: (body a, body b, flags, breaking load), each anchor from its body's
+        // centre of mass (or in the world), and a weld's rest rotation.
+        for (slot, index) in closureOrder.enumerated() {
+            let closure = input.closures[index], o = (closureTable + slot * 4) * 4
+            func anchor(_ body: Int, _ point: SIMD3<Double>) -> [Double] {
+                array(body >= 0 ? point - input.bodies[body].centreOfMass : point) + [0]
+            }
+            let resists = !closure.weld && (closure.relativeInertia > 0 || closure.relativeDamping > 0)
+            let flags = (closure.weld ? 1.0 : 0) + (closure.fractureCountsForce ? 2 : 0) + (resists ? 4 : 0)
+            sceneFloats.set([Double(closure.bodyA), Double(closure.bodyB), flags, closure.fracture ?? -1], at: o)
+            sceneFloats.set(anchor(closure.bodyA, closure.anchorA), at: o + 4)
+            sceneFloats.set(anchor(closure.bodyB, closure.anchorB), at: o + 8)
+            let rest = closure.restRotation
+            sceneFloats.set(
+                closure.weld
+                    ? [rest.x, rest.y, rest.z, rest.w] : [closure.relativeInertia, closure.relativeDamping, 0, 0],
+                at: o + 12)
+        }
+        if !input.closures.isEmpty {
+            for color in 0...closureColors {
+                sceneWords[closureColorWords + color] = UInt32(closureOrder.filter { closureColor[$0] < color }.count)
+            }
+        }
         for (i, mimic) in mimics.enumerated() {
             sceneFloats.set(
                 [
@@ -724,6 +770,8 @@ public enum ColoredScenePacker {
             "NS": Double(shapeCount),
             "NA": Double(articulationCount), "NL": Double(linkCount), "ND": Double(dofCount),
             "NDP": Double(max(dofCount, 1)),
+            "NPIN": Double(input.closures.count), "NPINCOL": Double(closureColors),
+            "PINR": Double(Self.closureRecords), "F_PIN_GAMMA": options.closureCompliance,
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind,
             "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),

@@ -107,6 +107,9 @@ public final class ColoredSolver {
     /// the path that twist gives each body's centre
     /// (`request_detection` in Solve.metal).
     private let motion: MTLBuffer
+    /// The rows of the closures between bodies, with the impulse each has accumulated and whether
+    /// it has broken (Common.metal, ClosureRecord).
+    private let closureRows: MTLBuffer
     /// Threadgroups of the narrow phase in the frame being encoded.
     private var narrowGroups = 1024
     /// The stages a substep encodes, in order, and the loop stages of a sequenced step by the
@@ -173,6 +176,7 @@ public final class ColoredSolver {
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
         candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
         motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
+        closureRows = try makeBuffer(max(try constant("NPIN"), 1) * constant("PINR") * 16, "closure rows")
         // Per-body scratch for scenes too large for threadgroup memory (Common.metal, BODY_SCRATCH).
         let bodySlots = try constant("NBP"), linkSlots = try constant("NLP")
         let buckets = try constant("GRID_BUCKETS")
@@ -305,6 +309,10 @@ public final class ColoredSolver {
                 // What a solve the host sequences keeps between its dispatches.
                 if sequencesSolve { bindings += [(index: 5, buffer: momentum), (index: 13, buffer: jointRates)] }
             }
+            // Prepare builds the closures' rows and the solve sweeps them.
+            if stage == .prepare || stage == .prepareWide || stage == .solve || stage == .solveWide {
+                bindings.append((index: 19, buffer: closureRows))
+            }
             if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase {
                 bindings.append((index: 3, buffer: motion))
             }
@@ -344,6 +352,7 @@ public final class ColoredSolver {
             }
         }
         memset(jointResponse.contents(), 0, jointResponse.length)
+        memset(closureRows.contents(), 0, closureRows.length)
         // Detection runs in the first substep, and the detection flag is set. The motion buffer
         // starts as a detection at the initial state leaves it (Solve.metal, request_detection):
         // each body's twist, its twist at the detection, and the position that twist carries.

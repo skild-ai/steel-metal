@@ -113,21 +113,43 @@ extension ColoredSceneInput {
             return joint
         }
 
-        // Loop closures: a pin between two links of one articulation, or to the world.
+        // Loop closures. A pin between two links of one articulation, or from a link to the world,
+        // is a loop joint, solved in the articulation's own coordinates; every other is a closure
+        // between bodies.
+        var articulationSize: [Int: Int] = [:]
+        for joint in joints { articulationSize[joint.articulation, default: 0] += 1 }
+        func link(_ body: Int) -> Int? {
+            let articulation = Int(model.jointArticulation[model.jointChild.firstIndex(of: Int32(body))!])
+            let lone =
+                articulationSize[articulation] == 1
+                && model.jointType[Int(model.articulationJointStart[articulation])] == SteelJointType.free.rawValue
+            return lone ? nil : articulation
+        }
         for k in model.closureBodyA.indices {
             let a = Int(model.closureBodyA[k]), b = Int(model.closureBodyB[k])
-            guard model.closureLockRotation[k] == 0 else {
-                throw ColoredSceneError.unsupported("a weld closing a loop (closure \(k))")
+            let resists = model.closureArmature[k] > 0 || model.closureDamping[k] > 0
+            let weld = model.closureLockRotation[k] != 0
+            let breaks = model.closureFracture[k].isFinite && model.closureFracture[k] > 0
+            let anchorA = SIMD3<Double>(model.closureRA[k]), anchorB = SIMD3<Double>(model.closureRB[k])
+            if !weld, !breaks, !resists, let articulation = link(b), a < 0 || link(a) == articulation {
+                var pin = Joint(
+                    kind: .ball, parent: a, child: b, articulation: -1, parentFrame: Pose(position: anchorA),
+                    childFrame: Pose(position: anchorB))
+                pin.dofs = axes.map { Dof(axis: $0) }
+                joints.append(pin)
+                continue
             }
-            guard model.closureFracture[k] <= 0 || !model.closureFracture[k].isFinite else {
-                throw ColoredSceneError.unsupported("a loop closure that breaks (closure \(k))")
+            var closure = Closure(bodyA: a, bodyB: b, anchorA: anchorA, anchorB: anchorB)
+            closure.weld = weld
+            closure.relativeInertia = Double(model.closureArmature[k])
+            closure.relativeDamping = Double(model.closureDamping[k])
+            let rest = model.closureRestRotation[k]
+            closure.restRotation = SIMD4<Double>(SIMD4(rest.imag, rest.real))
+            if breaks {
+                closure.fracture = Double(model.closureFracture[k])
+                closure.fractureCountsForce = model.closureFractureLinear[k] != 0
             }
-            var pin = Joint(
-                kind: .ball, parent: a, child: b, articulation: -1,
-                parentFrame: Pose(position: SIMD3<Double>(model.closureRA[k])),
-                childFrame: Pose(position: SIMD3<Double>(model.closureRB[k])))
-            pin.dofs = axes.map { Dof(axis: $0) }
-            joints.append(pin)
+            closures.append(closure)
         }
 
         let gap = Double(solver.contactMargin) / 2
@@ -144,6 +166,7 @@ extension ColoredSceneInput {
         self.options.jointFriction = true
         self.options.jointVelocityLimits = true
         self.options.driveRows = bounded
+        self.options.closureCompliance = Double(solver.closureCompliance)
     }
 
     private static func pose(_ transform: Transform) -> Pose {

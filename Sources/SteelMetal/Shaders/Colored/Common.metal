@@ -118,6 +118,32 @@ struct PrepareStep {
     uint part;   // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
     uint groups; // the threadgroups dispatched
 };
+// A closure between two bodies (a pin, or a weld) is a row of PINR records in the solver's `pins`
+// buffer, built each substep by Prepare.metal (build_closure) and solved by Solve.metal:
+//   0, 1     each body's arm, from its centre of mass to the held point, in the world; in 1.w
+//            the row's directions (3 for a pin, 6 for a weld)
+//   2, 3     the bias that closes the linear and the angular error; 3.w is nonzero when the
+//            angular rows resist relative rotation, which they do in the velocity pass as well
+//   4..12    the inverse of the row's 6 x 6 response, row by row
+//   13, 14   each direction's softness
+//   15..26   what body a's twist takes from a unit impulse along each direction (linear, angular)
+//   27..38   the same for body b
+//   39, 40   the accumulated impulse, linear and angular
+//   41       x: nonzero once the closure has broken
+// Its static part is four records in scene_f at SF_PIN: (body a, body b, flags, breaking load),
+// each anchor from its body's centre of mass, and a weld's rest rotation, or for a pin the inertia
+// and the damping of its bodies' relative rotation.
+enum ClosureRecord : uint {
+    pin_bias = 2,
+    pin_inverse = 4,
+    pin_soft = 13,
+    pin_answer_a = 15,
+    pin_answer_b = 27,
+    pin_impulse = 39,
+    pin_state = 41,
+};
+enum ClosureFlag : uint { pin_weld = 1, pin_breaks_by_force = 2, pin_resists_rotation = 4 };
+
 static inline uint sweep_mode(uint sweep) {
     return (sweep & sweep_rows) != 0u ? 1u : 0u;
 }

@@ -211,6 +211,8 @@ public struct ColoredSceneInput: Sendable {
         public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0
         public var speculativeScale = 1.0, gapGate = 1e30
         public var bodyPairCellSize = 0.06
+        /// How soft a closure is: its compliance as a fraction of its bodies' response.
+        public var closureCompliance = 0.02
 
         public var momentum = false
         public var contactsThenJoints = false
@@ -255,6 +257,31 @@ public struct ColoredSceneInput: Sendable {
         }
     }
 
+    /// A loop closure between any two bodies, or a body and the world: a pin holds a point of
+    /// each together, and a weld their relative orientation as well. (A pin between two links of
+    /// one articulation can also be a loop joint, which is solved in that articulation's own
+    /// coordinates.)
+    public struct Closure: Sendable {
+        /// The first body, or -1 for the world.
+        public var bodyA: Int
+        public var bodyB: Int
+        /// The held point in each body's frame (in the world's for the world).
+        public var anchorA: SIMD3<Double>, anchorB: SIMD3<Double>
+        public var weld = false
+        /// Of a weld: B's orientation in A's frame.
+        public var restRotation = SIMD4<Double>(0, 0, 0, 1)
+        /// Of a pin: an inertia and a damping of the two bodies' relative rotation.
+        public var relativeInertia = 0.0, relativeDamping = 0.0
+        /// The force or torque at which the closure breaks for good; nil: never.
+        public var fracture: Double?
+        /// Whether the linear force counts toward breaking, as a weld's torque always does.
+        public var fractureCountsForce = false
+
+        public init(bodyA: Int, bodyB: Int, anchorA: SIMD3<Double>, anchorB: SIMD3<Double>) {
+            (self.bodyA, self.bodyB, self.anchorA, self.anchorB) = (bodyA, bodyB, anchorA, anchorB)
+        }
+    }
+
     /// Which bodies the mouse spring may pull.
     public enum Dragging: Sendable { case none, undriven, all }
 
@@ -265,6 +292,7 @@ public struct ColoredSceneInput: Sendable {
     public var bodies: [Body] = []
     public var joints: [Joint] = []
     public var mimics: [Mimic] = []
+    public var closures: [Closure] = []
     public var shapes: [Shape] = []
     public var hulls: [Hull] = []
     /// Pairs of shapes that never collide.

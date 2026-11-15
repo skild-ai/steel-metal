@@ -44,6 +44,10 @@ static inline uint sortable(float f) {
     return i ^ (((i >> 31) != 0u ? 0xffffffffu : 0u) | 0x80000000u);
 }
 
+// What reaches a link in a substep. A link with either needs its response; only contacts count
+// toward the rows that links of one articulation share a sweep with.
+enum LinkTouch : uint { link_has_contact = 1, link_needs_response = 2 };
+
 struct Prepare {
     const device float4* scene_f;
     const device uint* scene_u;
@@ -63,7 +67,7 @@ struct Prepare {
     threadgroup uint* scan_values;           // one per worker
     threadgroup atomic_uint* color_count;    // per color: rows, then the running fill position
     threadgroup uint* group_sums;            // prefix-sum scratch, one per SIMD group
-    BODY_SCRATCH atomic_uint* link_touched;  // per body: a contact reaches this link
+    BODY_SCRATCH atomic_uint* link_touched;  // per body: what reaches this link (LinkTouch)
     BODY_SCRATCH atomic_uint* joint_sharing; // per link: contact-bearing links below its joint
     threadgroup uint& shared_word;
     threadgroup atomic_uint& islands_changed;
@@ -76,6 +80,8 @@ struct Prepare {
     bool rebuilding = false;
     // Colors before the batches, as the last detection chose them.
     uint exact_colors = NCOL;
+    // The rows of the closures between bodies (Common.metal, ClosureRecord).
+    device float4* pins = nullptr;
 
     Bodies bodies() const { return Bodies{scene_f}; }
     device float* art() const { return links.art; }
@@ -1034,10 +1040,10 @@ struct Prepare {
             store(&schedule[S_CSLOT + c], u);
             store(&schedule[S_CLOCAL + c], c - run_start);
             if (a >= 0 && table.kind(a) == body_link) {
-                atomic_store_explicit(&link_touched[uint(a)], 1u, memory_order_relaxed);
+                atomic_fetch_or_explicit(&link_touched[uint(a)], uint(link_has_contact), memory_order_relaxed);
             }
             if (b >= 0 && table.kind(b) == body_link) {
-                atomic_store_explicit(&link_touched[uint(b)], 1u, memory_order_relaxed);
+                atomic_fetch_or_explicit(&link_touched[uint(b)], uint(link_has_contact), memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -1063,10 +1069,10 @@ struct Prepare {
                 store(&schedule[S_CLOCAL + c], live ? 1u : 0u);
             } else if (contact_class < class_no_rows) {
                 if (a >= 0 && table.kind(a) == body_link) {
-                    atomic_store_explicit(&link_touched[uint(a)], 1u, memory_order_relaxed);
+                    atomic_fetch_or_explicit(&link_touched[uint(a)], uint(link_has_contact), memory_order_relaxed);
                 }
                 if (b >= 0 && table.kind(b) == body_link) {
-                    atomic_store_explicit(&link_touched[uint(b)], 1u, memory_order_relaxed);
+                    atomic_fetch_or_explicit(&link_touched[uint(b)], uint(link_has_contact), memory_order_relaxed);
                 }
             }
         }
@@ -1085,7 +1091,8 @@ struct Prepare {
     void link_responses(uint worker) {
         device float* art = links.art;
         for (uint link = worker; link < NL; link += PWG) {
-            if (atomic_load_explicit(&link_touched[uint(links.link_body(link))], memory_order_relaxed) == 0u) {
+            const uint touched = atomic_load_explicit(&link_touched[uint(links.link_body(link))], memory_order_relaxed);
+            if ((touched & link_has_contact) == 0u) {
                 continue;
             }
             int j = int(link);
@@ -1104,7 +1111,9 @@ struct Prepare {
             const uint count = links.path_to_root(link, path);
             uint sharing[MAXPATH] = {};
             for (uint i = 0; i < count; i++) {
-                sharing[i] = atomic_load_explicit(&joint_sharing[path[i]], memory_order_relaxed);
+                // A joint above a link that only a closure holds is shared with no contact-bearing
+                // link at all; its response is then split as for one.
+                sharing[i] = max(atomic_load_explicit(&joint_sharing[path[i]], memory_order_relaxed), 1u);
             }
             links.compute_response(link, sharing);
         }
@@ -2003,6 +2012,7 @@ struct Prepare {
             gate_free_body_limits(worker);
         }
 
+        mark_closure_links(worker);
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
         const Share share = regroup_contacts(worker, contact_count);
         link_responses(worker);
@@ -2014,6 +2024,141 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return share;
     }
+    // The links a closure holds answer it, so they need their responses like the links a contact
+    // reaches. They are marked apart (link_needs_response): a closure's impulse is propagated
+    // before the contacts' rows act, so it is not one of the rows the links share a sweep with.
+    void mark_closure_links(uint worker) {
+        const Bodies table = bodies();
+        for (uint i = worker; i < NPIN; i += PWG) {
+            const float4 head = scene_f[SF_PIN + i * 4u];
+            const int a = int(head.x), b = int(head.y);
+            if (a >= 0 && table.kind(a) == body_link) {
+                atomic_fetch_or_explicit(&link_touched[uint(a)], uint(link_needs_response), memory_order_relaxed);
+            }
+            if (table.kind(b) == body_link) {
+                atomic_fetch_or_explicit(&link_touched[uint(b)], uint(link_needs_response), memory_order_relaxed);
+            }
+        }
+    }
+
+    // What a body's twist takes from a closure's wrench at its centre of mass. The world and a
+    // link that nothing can move take nothing. A link answers with its articulation's whole
+    // response: the closures of a color share no articulation, and the solve propagates a
+    // color's impulses through the articulations before anything else acts on them.
+    Twist closure_answer(int body, float3 force, float3 torque) const {
+        if (body < 0 || bodies().kind(body) == body_immovable) {
+            return Twist{float3(0), float3(0)};
+        }
+        return respond_unsplit(body, force, torque);
+    }
+
+    // A closure's row for this substep (Common.metal, ClosureRecord). Its directions are the
+    // world axes: three of the relative velocity of the two held points, and for a weld three of
+    // the relative angular velocity. An impulse along one acts on b and, reversed, on a.
+    void build_closure(uint i) {
+        device float4* row = pins + i * PINR;
+        if (row[pin_state].x != 0.0f) {
+            return;
+        }
+        const uint record = SF_PIN + i * 4u;
+        const float4 head = scene_f[record];
+        const int a = int(head.x), b = int(head.y);
+        const bool weld = (uint(head.z) & pin_weld) != 0u;
+        // A pin can carry an inertia and a damping of its bodies' relative rotation: three angular
+        // rows as soft as that impedance, which pull the relative rate toward the share of it the
+        // inertia keeps.
+        const bool resists = (uint(head.z) & pin_resists_rotation) != 0u;
+        const float inertia = scene_f[record + 3u].x;
+        const float impedance = inertia + params.dt * scene_f[record + 3u].y;
+        const uint directions = weld || resists ? 6u : 3u;
+        float4 qa = float4(0, 0, 0, 1);
+        const float4 qb = poses[P_BODY + uint(b) * 2u + 1u];
+        float3 arm_a = float3(0), point_a = scene_f[record + 1u].xyz;
+        if (a >= 0) {
+            qa = poses[P_BODY + uint(a) * 2u + 1u];
+            arm_a = rotate(qa, point_a);
+            point_a = poses[P_BODY + uint(a) * 2u].xyz + arm_a;
+        }
+        const float3 arm_b = rotate(qb, scene_f[record + 2u].xyz);
+        const float3 gap = poses[P_BODY + uint(b) * 2u].xyz + arm_b - point_a;
+        // How far b is turned from where the weld holds it, as a rotation vector.
+        float3 turn = float3(0);
+        if (weld) {
+            float4 error = multiply(qb, conjugate(multiply(qa, scene_f[record + 3u])));
+            if (error.w < 0.0f) {
+                error = -error;
+            }
+            turn = 2.0f * error.xyz;
+        }
+
+        sides = int2(-2);
+        multiplicity = float2(1.0f);
+        float response[36];
+        for (uint k = 0; k < directions; k++) {
+            float3 d = float3(0);
+            d[k % 3u] = 1.0f;
+            const bool linear = k < 3u;
+            const Twist ma = closure_answer(a, linear ? -d : float3(0), linear ? -cross(arm_a, d) : -d);
+            const Twist mb = closure_answer(b, linear ? d : float3(0), linear ? cross(arm_b, d) : d);
+            row[pin_answer_a + 2u * k] = float4(ma.linear, 0);
+            row[pin_answer_a + 2u * k + 1u] = float4(ma.angular, 0);
+            row[pin_answer_b + 2u * k] = float4(mb.linear, 0);
+            row[pin_answer_b + 2u * k + 1u] = float4(mb.angular, 0);
+            const float3 dv = (mb.linear + cross(mb.angular, arm_b)) - (ma.linear + cross(ma.angular, arm_a));
+            const float3 dw = mb.angular - ma.angular;
+            for (uint r = 0; r < directions; r++) {
+                response[r * 6u + k] = r < 3u ? dv[r] : dw[r - 3u];
+            }
+        }
+        // A closure is as soft as a fraction of what its bodies answer, which keeps a chain's sag
+        // independent of its links' masses.
+        float soft[6] = {0, 0, 0, 0, 0, 0};
+        for (uint k = 0; k < directions; k++) {
+            soft[k] = (resists && k >= 3u ? 1.0f / impedance : F_PIN_GAMMA * response[k * 6u + k]) + F_CFM;
+            response[k * 6u + k] += soft[k];
+        }
+        // Invert the response in place (Gauss-Jordan; it is symmetric and positive).
+        float inverse[36];
+        for (uint r = 0; r < 6u; r++) {
+            for (uint c = 0; c < 6u; c++) {
+                inverse[r * 6u + c] = r == c && r < directions ? 1.0f : 0.0f;
+            }
+        }
+        for (uint p = 0; p < directions; p++) {
+            const float scale = 1.0f / response[p * 6u + p];
+            for (uint c = 0; c < directions; c++) {
+                response[p * 6u + c] *= scale;
+                inverse[p * 6u + c] *= scale;
+            }
+            for (uint r = 0; r < directions; r++) {
+                if (r == p) {
+                    continue;
+                }
+                const float factor = response[r * 6u + p];
+                for (uint c = 0; c < directions; c++) {
+                    response[r * 6u + c] -= factor * response[p * 6u + c];
+                    inverse[r * 6u + c] -= factor * inverse[p * 6u + c];
+                }
+            }
+        }
+        row[0] = float4(arm_a, 0);
+        row[1] = float4(arm_b, float(directions));
+        // The errors close at the contacts' rate, the linear one no faster than 2 m/s.
+        const float rate = params.beta / params.dt;
+        row[pin_bias] = float4(gap * min(rate, 2.0f / max(length(gap), 1e-9f)), 0);
+        if (resists) {
+            const float3 rate_before = start_twist(b).angular - start_twist(a).angular;
+            row[pin_bias + 1u] = float4(-rate_before * (inertia / impedance), 1);
+        } else {
+            row[pin_bias + 1u] = float4(turn * rate, 0);
+        }
+        for (uint f = 0; f < 36u; f += 4u) {
+            row[pin_inverse + f / 4u] = float4(inverse[f], inverse[f + 1u], inverse[f + 2u], inverse[f + 3u]);
+        }
+        row[pin_soft] = float4(soft[0], soft[1], soft[2], soft[3]);
+        row[pin_soft + 1u] = float4(soft[4], soft[5], 0, 0);
+    }
+
     // Every `stride`-th row from `first`.
     void build_rows(uint first, uint stride) {
         const uint row_total = min(unit_start(load(&schedule[S_META])), uint(MAXC));
@@ -2055,6 +2200,9 @@ struct Prepare {
         for (uint i = worker; i < NLOOP; i += PWG) {
             build_loop_closure(i, share.dense_total);
         }
+        for (uint i = worker; i < NPIN; i += PWG) {
+            build_closure(i);
+        }
         for (uint i = worker; i < NMIMIC; i += PWG) {
             build_mimic(i, share.dense_total + loop_rows + i);
         }
@@ -2095,6 +2243,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
                     device atomic_uint* body_scratch [[buffer(12)]],
+                    device float4* pin_rows [[buffer(19)]],
                     constant StepParams& params [[buffer(15)]],
                     constant PrepareStep& step [[buffer(16)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
@@ -2118,6 +2267,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                   params,       scan_values,   color_count, group_sums,
                   link_touched, joint_sharing, shared_word, islands_changed,
                   unit_total,   shared_count};
+    stage.pins = pin_rows;
     if (step.part == prepare_open) {
         stage.open(thread_index);
     } else {
@@ -2194,6 +2344,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* stats [[buffer(11)]],
                     device float* art [[buffer(10)]],
                     device atomic_uint* body_scratch [[buffer(12)]],
+                    device float4* pin_rows [[buffer(19)]],
                     constant StepParams& params [[buffer(15)]],
                     uint thread_index [[thread_index_in_threadgroup]]) {
     threadgroup uint scan_values[PWG];
@@ -2216,6 +2367,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                   params,       scan_values,   color_count, group_sums,
                   link_touched, joint_sharing, shared_word, islands_changed,
                   unit_total,   shared_count};
+    stage.pins = pin_rows;
     stage.run(thread_index);
 }
 
