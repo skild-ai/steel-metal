@@ -29,8 +29,8 @@ read-backs.
 | contact reduction | `reduce_detected` | at a detection |
 | contact refresh | `contact_refresh` | every substep |
 | contact update | `contact_update` | every substep |
-| prepare | `prepare`, and `prepare_wide` from 3000 bodies | every substep |
-| solve | `solve`, and `solve_wide` from 3000 bodies | every substep |
+| prepare | `prepare`, and `prepare_wide` from 720 bodies | every substep |
+| solve | `solve`, and `solve_wide` from 720 bodies | every substep |
 
 The detection stages are encoded for a frame's first substep only. The narrow phase needs one
 threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
@@ -40,7 +40,7 @@ over the pairs, so every pair is examined whatever that number is.
 ## Large scenes
 
 Up to 3000 bodies one threadgroup prepares a substep and one solves it, each in one dispatch, with
-barriers between their steps. From 3000 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or
+barriers between their steps. From 720 bodies (`ColoredScenePacker.Capacity.wideSolveBodies`, or
 `wide_solve` in the scene's `solver` block) one threadgroup is too few threads, and the host
 sequences both stages:
 
@@ -57,8 +57,9 @@ so it sizes those dispatches from the last finished frame; every size does all t
 one threadgroup sweeps any color that got no dispatch. The rows and their order within a sweep are
 the same in both forms, and the kernels' code is shared.
 
-On an M5 the one-dispatch form is faster at 1920 awake bodies and the sequenced one at 4320. At
-10080 awake dominoes (4 substeps of 13 sweeps over 44000 contacts) a frame takes about 30 ms: 14 in
+On an M5, on awake dominoes, the two forms take the same time at 720 bodies; the one-dispatch form
+is faster below (2.7 ms against 3.5 at 480) and the sequenced one above (5.9 ms against 9.0 at
+1920). At 10080 awake dominoes (4 substeps of 13 sweeps over 44000 contacts) a frame takes about 30 ms: 14 in
 the solve, of which 11 are the 1456 color dispatches, 7 in prepare, and 8 in the reduction and
 coloring of a detection, which still run in one threadgroup each.
 
@@ -82,16 +83,16 @@ marks the candidates it keeps.
 
 The refresh stage stores each candidate with its two witness points, one in each body's frame. Every
 substep it moves the witnesses with the bodies, takes the gap along the detection's normal, and
-writes the candidates the reduction kept to the contact list, in order: the same contacts in the
-same places for the whole frame, with only their points and gaps changing. Prepare builds a working
+writes each contact's point and gap in place: the contact list is the detection's sorted contacts,
+in the same places for the whole frame. Prepare builds a working
 row for a contact that is within its gap in that substep and an inert one, which the solve skips,
 for one that is not. The solver therefore gets the rows a detection in every substep would give it
 from the same contact points.
 
-Because the list keeps its shape, what prepare derives from which contacts there are (the body
-pairs, each pair's rows, the rows' order by color) is built once per detection and again only in
-a substep where a body falls asleep or wakes. The other substeps rebuild the rows' numbers in
-place.
+Because the list keeps its shape, the contacts are grouped into body pairs, reduced and given
+their rows once, at the detection. A pair that is asleep keeps its rows, inert and out of the
+sweep; the rows' order by color is laid out at the detection and again in a substep where a body
+falls asleep or wakes. The other substeps rebuild the rows' numbers in place.
 
 A contact that the candidates missed, because a body changed course after the detection, is found
 at the next frame. `ColoredSolver.detectionSlack` (`--detection-slack X`) tightens that: detection
@@ -118,7 +119,9 @@ uncolored contact bids a priority on its two bodies, and the one that holds the 
 takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
 
-A step repeats exactly: the same scene stepped twice gives the same poses bit for bit.
+A step is built to repeat exactly: the same scene stepped twice gives the same poses bit for bit.
+One scene does not yet: about one run in six of `drawer_fork` differs in the pose of a cutlery
+articulation from the moment it falls asleep.
 
 ## Rows
 
@@ -155,7 +158,7 @@ block's spectrum, which prepare stores with the row.
 
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
   the capacity and the key to set. `steel-colored --profile N` prints each peak next to its capacity.
-- **Fixed limits.** 32 substeps per frame, 256 articulations, and below 3000 bodies about 7800
+- **Fixed limits.** 32 substeps per frame, 256 articulations, and below 720 bodies about 7800
   joint dofs (the one-threadgroup solve keeps joint rates in threadgroup memory). The packer refuses
   a scene past one and says which.
 - **Content.** Scene folders only. Demos, URDF, MJCF and USD content compiles to a model and runs

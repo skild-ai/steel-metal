@@ -1592,6 +1592,9 @@ struct Solve {
         for (uint i = worker; i < ND; i += solve_threads) { joint_rate[i] = art[A_QDH + i]; }
         for (uint d = worker; d < ND; d += solve_threads) { build_joint_response(d); }
         if (SLEEP == 1u) {
+            // Another thread loaded these rates above: the zeros must come after.
+            if (WIDE == 1u) { threadgroup_barrier(mem_flags::mem_device); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint a = worker; a < NA; a += solve_threads) {
                 if (!links.node_asleep(int(NB + a))) { continue; }
                 const uint4 info = links.articulation(a);

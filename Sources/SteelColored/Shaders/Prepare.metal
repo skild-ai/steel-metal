@@ -57,9 +57,6 @@ struct Prepare {
     int2 sides = int2(-2);
     float2 multiplicity = float2(1.0f);
     bool rebuilding = false;
-    // While the candidates of a detection are reduced (mark_reduced): `contacts` is the sorted
-    // detection with each contact's allowed gap after it, and a sleeping pair keeps its candidates.
-    bool at_detection = false;
     // Colors before the batches, as the last detection chose them.
     uint exact_colors = NCOL;
 
@@ -335,10 +332,10 @@ struct Prepare {
         const uint cy = uint(int(clamp(floor(position.y / F_BP_CELL + 0.5f), -31.0f, 31.0f)) + 31);
         const uint qx = uint(int(clamp(floor(position.x * 2000.0f), -32768.0f, 32767.0f)) + 32768);
         const uint qy = uint(int(clamp(floor(position.y * 2000.0f), -8192.0f, 8191.0f)) + 8192);
-        // At a detection the candidates that are not within their gaps yet are reduced apart from
+        // The candidates that are not within their gaps yet are reduced apart from
         // those that are: they would take the extreme slots from the contacts that carry the
         // bodies now, and a body resting on a rounded hull would rock between detections.
-        const uint approaching = at_detection && c0.w > contacts[MAXC * 5u + contact].z ? 1u << 17 : 0u;
+        const uint approaching = c0.w > contacts[MAXC * 5u + contact].z ? 1u << 17 : 0u;
         return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, c0.w, (qx << 15) | (qy << 1) | 1u};
     }
     // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
@@ -383,7 +380,7 @@ struct Prepare {
         return uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
     }
     bool pair_asleep(int a, int b) const {
-        if (SLEEP == 0u || at_detection) { return false; }
+        if (SLEEP == 0u) { return false; }
         const int na = links.node_of(a), nb = links.node_of(b);
         return (na < 0 || links.node_asleep(na)) && (nb < 0 || links.node_asleep(nb));
     }
@@ -619,13 +616,6 @@ struct Prepare {
         for (uint i = worker; i < NBP; i += PWG) { atomic_store_explicit(&link_touched[i], 0u, memory_order_relaxed); }
         if (worker == 0u) { store(&schedule[S_META + 3u], 0u); }
     }
-    // What a new grouping of the contacts starts from.
-    void clear_units(uint worker) {
-        for (uint i = worker; i < UH; i += PWG) { store(&schedule[S_HKEY + i], 0u); store(&schedule[S_HCNT + i], 0u); }
-        for (uint i = worker; i < NCOL + 2u; i += PWG) { atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed); }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
     // Baked joint targets (60 Hz samples), interpolated at every substep so the drives see a smooth
     // path at any substep count. They are sampled at the substep's midpoint half a frame back, so a
     // frame's substeps average to that frame's sample: the timing of a target held per frame, as
@@ -745,17 +735,15 @@ struct Prepare {
             const float4 ids = contacts[c * 5u + 2u];
             const int a = int(ids.x), b = int(ids.y);
             const uint pair = uint(a + 1) | (uint(b + 1) << 16);
-            uint contact_class = class_no_rows;
-            if (!pair_asleep(a, b)) {
-                if (table.same_articulation(a, b)) {
-                    contact_class = class_dense;
-                    const bool live = !links.node_asleep(links.node_of(a)) && within_gap(c);
-                    if (live) { dense++; }
-                    store(&schedule[S_CLOCAL + c], live ? 1u : 0u);
-                } else {
-                    contact_class = (c == 0u || previous != pair) ? uint(class_head) : 0u;
-                    if (contact_class != 0u) { heads++; }
-                }
+            uint contact_class = 0u;
+            if (table.same_articulation(a, b)) {
+                contact_class = class_dense;
+                const bool live = !links.node_asleep(links.node_of(a)) && within_gap(c);
+                if (live) { dense++; }
+                store(&schedule[S_CLOCAL + c], live ? 1u : 0u);
+            } else {
+                contact_class = (c == 0u || previous != pair) ? uint(class_head) : 0u;
+                if (contact_class != 0u) { heads++; }
             }
             store(&schedule[S_CSLOT + c], contact_class);
             previous = pair;
@@ -902,10 +890,8 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // List each unit's contacts. When the candidates of a detection are reduced (mark_reduced), keep
-    // in every reduction group only the contacts that win one of the group's thirteen slots;
-    // compliant contacts are never reduced. Prepare's own list is already those survivors, and
-    // keeps them all.
+    // List each unit's contacts, then keep, in every reduction group, the contacts that win one of
+    // the group's thirteen slots. Compliant contacts are never reduced.
     void reduce_contacts(uint worker, uint contact_count, uint units) {
         for (uint c = worker; c < contact_count; c += PWG) {
             const uint slot = load(&schedule[S_CSLOT + c]);
@@ -916,60 +902,54 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint listed = min(unit_start(units), uint(MAXC));
-        if (at_detection) {
-            // Each listed contact's group key, then its group's leader: the group's first member in the unit.
-            for (uint p = worker; p < listed; p += PWG) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-                store(&schedule[S_RK0 + p], key.group.x); store(&schedule[S_RK1 + p], key.group.y); store(&schedule[S_RK2 + p], key.group.z);
-            }
-            for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint p = worker; p < listed; p += PWG) {
-                const uint first = unit_start(unit_containing(p, units));
-                const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]), k2 = load(&schedule[S_RK2 + p]);
-                uint leader = p;
-                for (uint m = first; m < p; m++) {
-                    if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) { leader = m; break; }
-                }
-                store(&schedule[S_LEAD + p], leader);
-                for (uint q = 0; q < 26u; q++) { store(&schedule[S_SLOT + p * 26u + q], 0u); }
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Slot winners by (score, identity): the best score first, then the identity among its ties.
-            for (uint p = worker; p < listed; p += PWG) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-                const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-                for (uint q = 0; q < 13u; q++) {
-                    const uint2 v = reduction_score(key, q);
-                    if (v.y != 0u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u], v.x, memory_order_relaxed); }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint p = worker; p < listed; p += PWG) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-                const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-                for (uint q = 0; q < 13u; q++) {
-                    const uint2 v = reduction_score(key, q);
-                    if (v.y != 0u && v.x == load(&schedule[slots + q * 2u])) { atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed); }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint p = worker; p < listed; p += PWG) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-                const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-                bool wins = false;
-                for (uint q = 0; q < 13u; q++) {
-                    const uint2 v = reduction_score(key, q);
-                    if (v.y != 0u && v.x == load(&schedule[slots + q * 2u]) && v.y == load(&schedule[slots + q * 2u + 1u])) { wins = true; }
-                }
-                store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-            for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
-            for (uint p = worker; p < listed; p += PWG) { store(&schedule[S_LEAD + p], 1u); }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Each listed contact's group key, then its group's leader: the group's first member in the unit.
+        for (uint p = worker; p < listed; p += PWG) {
+            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+            store(&schedule[S_RK0 + p], key.group.x); store(&schedule[S_RK1 + p], key.group.y); store(&schedule[S_RK2 + p], key.group.z);
         }
+        for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint p = worker; p < listed; p += PWG) {
+            const uint first = unit_start(unit_containing(p, units));
+            const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]), k2 = load(&schedule[S_RK2 + p]);
+            uint leader = p;
+            for (uint m = first; m < p; m++) {
+                if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) { leader = m; break; }
+            }
+            store(&schedule[S_LEAD + p], leader);
+            for (uint q = 0; q < 26u; q++) { store(&schedule[S_SLOT + p * 26u + q], 0u); }
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Slot winners by (score, identity): the best score first, then the identity among its ties.
+        for (uint p = worker; p < listed; p += PWG) {
+            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+            for (uint q = 0; q < 13u; q++) {
+                const uint2 v = reduction_score(key, q);
+                if (v.y != 0u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u], v.x, memory_order_relaxed); }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint p = worker; p < listed; p += PWG) {
+            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+            for (uint q = 0; q < 13u; q++) {
+                const uint2 v = reduction_score(key, q);
+                if (v.y != 0u && v.x == load(&schedule[slots + q * 2u])) { atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed); }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint p = worker; p < listed; p += PWG) {
+            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+            bool wins = false;
+            for (uint q = 0; q < 13u; q++) {
+                const uint2 v = reduction_score(key, q);
+                if (v.y != 0u && v.x == load(&schedule[slots + q * 2u]) && v.y == load(&schedule[slots + q * 2u + 1u])) { wins = true; }
+            }
+            store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
+        }
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // Compact each unit's survivors in listing order.
         for (uint unit = worker; unit < units; unit += PWG) {
             const uint n = unit_size(unit), first = unit_start(unit);
@@ -1052,9 +1032,9 @@ struct Prepare {
         float3 fa = ra, fb = rb;
         if (FSHARED == 1u) { fa = p - ca; fb = p - cb; }
         const uint o = row * ROWS;
-        if (!within_gap(c)) {
-            // A candidate that is not in contact now: a row that does nothing, in the place the
-            // contact keeps for the frame. The solve skips it by its bias, which also keeps it from
+        if (!within_gap(c) || pair_asleep(a, b)) {
+            // A candidate that is not in contact now, or a pair that is asleep: a row that does
+            // nothing, in the place the contact keeps for the frame. The solve skips it by its bias, which also keeps it from
             // seeding a patch or a torsion cluster.
             rows[o] = float4(n, 0); rows[o + 1u] = float4(t1, inert_bias); rows[o + 2u] = float4(t2, 0);
             rows[o + 3u] = float4(ra, float(key & 0xffffu)); rows[o + 4u] = float4(rb, float(key >> 16));
@@ -1258,7 +1238,6 @@ struct Prepare {
     void color_rows(uint worker, uint contact_count, uint units, uint row_total) {
         for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0xffffffffu); }
         for (uint i = worker; i < NCOL + 2u; i += PWG) { atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed); }
-        if (worker == 0u) { atomic_store_explicit(&shared_count, 0u, memory_order_relaxed); }
         for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_UTC + unit], 0u); store(&schedule[S_UTP + unit], 0u); }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint row = worker; row < row_total; row += PWG) {
@@ -1267,6 +1246,9 @@ struct Prepare {
             store(&schedule[S_RUNIT + row], unit);
             store(&schedule[S_RCON + row], c);
             if (c < contact_count) { store(&schedule[S_ROWOF + c], row); }
+            // The rows of a pair that is asleep are not solved: they get no place in the order.
+            const uint pair = unit_pair(unit);
+            if (pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1)) { store(&schedule[S_PCOL + row], 0u); continue; }
             const uint color = contact_color(c);
             store(&schedule[S_PCOL + row], color);
             atomic_fetch_add_explicit(&color_count[color], 1u, memory_order_relaxed);
@@ -1294,6 +1276,8 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint row = worker; row < row_total; row += PWG) {
+            const uint pair = unit_pair(load(&schedule[S_RUNIT + row]));
+            if (pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1)) { continue; }
             const uint slot = atomic_fetch_add_explicit(&color_count[load(&schedule[S_PCOL + row])], 1u, memory_order_relaxed);
             if (slot < MAXC) { store(&schedule[S_PORD + slot], row); }
         }
@@ -1320,6 +1304,7 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     void rebuild_shared_rows(uint worker, uint units, uint row_total) {
+        if (worker == 0u) { atomic_store_explicit(&shared_count, 0u, memory_order_relaxed); }
         count_batch_rows(worker, row_total);
         list_shared_bodies(worker);
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1474,13 +1459,14 @@ struct Prepare {
         store_bilateral(A_DENSE + slot * DPS, uint(M0.x), J, 1u, float3(params.beta * phi / params.dt, 0, 0));
     }
 
-    // At a detection, before the candidates are stored (ContactRefresh.metal): marks, in S_ROWOF,
-    // the sorted contacts that survive the body-pair reduction, and every contact inside one
-    // articulation. The candidates are then what reduction keeps, so their colors are as tight
-    // as the rows'. Sleeping is ignored here.
-    void mark_reduced(uint worker) {
+    // At a detection, before the candidates are stored (ContactRefresh.metal): groups the sorted
+    // contacts into units, one per body pair, reduces each unit's contacts, and gives every contact
+    // kept its row. This is the grouping the frame's substeps use: the contact list keeps its
+    // shape until the next detection. In S_ROWOF it marks the contacts kept, and every contact
+    // inside one articulation, for the refresh stage. Sleeping is ignored here: a pair that is
+    // asleep has its unit and rows, which stay inert and unscheduled until it wakes (color_rows).
+    void group_detection(uint worker) {
         if (load(&counters[3]) == 0u) { return; }  // no detection this substep
-        at_detection = true;
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
         for (uint i = worker; i < UH; i += PWG) { store(&schedule[S_HKEY + i], 0u); store(&schedule[S_HCNT + i], 0u); }
         for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0u); }
@@ -1489,6 +1475,7 @@ struct Prepare {
         compact_units(worker);
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint units = unit_total;
+        if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
         for (uint i = worker; i < units; i += PWG) {
             store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
         }
@@ -1502,7 +1489,9 @@ struct Prepare {
         for (uint c = worker; c < contact_count; c += PWG) {
             if (load(&schedule[S_CSLOT + c]) == class_dense) { store(&schedule[S_ROWOF + c], 1u); }
         }
-        at_detection = false;
+        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The units' rows: one per contact kept.
+        unit_starts_from_sizes(worker, units);
     }
 
     // A substep's prepare, in three parts. `open` is everything up to the rows: sleeping, targets,
@@ -1511,17 +1500,17 @@ struct Prepare {
     // loops, which a scene of thousands of bodies runs over many threadgroups (prepare_wide).
     // `close` rebuilds the rows of shared bodies and builds the rows inside articulations.
     //
-    // Which contacts there are changes only at a detection (ContactRefresh.metal), and which of
-    // their pairs have rows only when a body falls asleep or wakes. Everything derived from that
-    // (the units, their rows' order, the colors' layout) is rebuilt in those substeps alone; the
-    // others rebuild the rows' numbers in the same places.
+    // Which contacts there are changes only at a detection, which groups them into units and
+    // rows once (group_detection). Which of those rows are solved changes only then and when a
+    // body falls asleep or wakes, so the rows' order by color is laid out in those substeps alone;
+    // the others rebuild the rows' numbers in the same places.
     Share open(uint worker) {
         exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
         clear_tables(worker);
         if (worker == 0u) { atomic_store_explicit(&islands_changed, 0u, memory_order_relaxed); }
         if (SLEEP == 1u) { sleep_islands(worker); }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        const bool regroup = publish(worker, (load(&schedule[S_META + 4u]) != 0u || atomic_load_explicit(&islands_changed, memory_order_relaxed) != 0u) ? 1u : 0u) != 0u;
+        const bool reschedule = publish(worker, (load(&schedule[S_META + 4u]) != 0u || atomic_load_explicit(&islands_changed, memory_order_relaxed) != 0u) ? 1u : 0u) != 0u;
         play_targets(worker);
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = worker; i < NLP; i += PWG) { atomic_store_explicit(&joint_sharing[i], 0u, memory_order_relaxed); }
@@ -1529,26 +1518,10 @@ struct Prepare {
         if (VLIM_FREE == 1u) { gate_free_body_limits(worker); }
 
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
-        Share share;
-        if (regroup) {
-            clear_units(worker);
-            share = group_contacts(worker, contact_count);
-            compact_units(worker);
-        } else {
-            share = regroup_contacts(worker, contact_count);
-            if (worker == 0u) { unit_total = load(&schedule[S_META]); }
-        }
+        const Share share = regroup_contacts(worker, contact_count);
         link_responses(worker);
-        if (regroup) {
-            const uint units = unit_total;
-            if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
-            for (uint i = worker; i < units; i += PWG) {
-                store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
-            }
-            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-            unit_starts_from_sizes(worker, units);
-            reduce_contacts(worker, contact_count, units);
-            unit_starts_from_sizes(worker, units);
+        if (reschedule) {
+            const uint units = load(&schedule[S_META]);
             color_rows(worker, contact_count, units, min(unit_start(units), uint(MAXC)));
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1769,5 +1742,5 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                   Articulations{scene_f, scene_u, art, params}, params,
                   scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
-    stage.mark_reduced(thread_index);
+    stage.group_detection(thread_index);
 }

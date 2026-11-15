@@ -15,8 +15,9 @@ public enum ColoredScenePacker {
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
         public static let articulations = 256
-        /// Bodies from which the host sequences the solve over many threadgroups.
-        public static let wideSolveBodies = 3000
+        /// Bodies from which the host sequences prepare and the solve over many threadgroups. On
+        /// awake dominoes the two forms take the same time at 720 bodies (about 3300 contacts).
+        public static let wideSolveBodies = 720
         /// Body indices travel in 16 bits of a pair key, with one value for the world.
         public static let bodies = 65534
     }
