@@ -60,8 +60,13 @@ colors whatever the dispatched rounds left.
 The host does not know how many colors a substep has, how many rows each holds or how many rounds
 a coloring takes while it encodes, so it sizes those dispatches from the last finished frame; every
 size does all the work, and one threadgroup finishes what got no dispatch. Loops over contacts get
-at most 32 threadgroups, which is as many as an M5 runs at once: more only queue. Both forms give
-the same poses bit for bit, which `ColoredSolverTests` checks, and the kernels' code is shared.
+at most 32 threadgroups, which is as many as an M5 runs at once: more only queue. Both forms share
+the kernels' code and do the same arithmetic in the same order: the contacts, their colors and the
+rows are the same. The poses can still differ in a float's last bit, because the kernels are
+compiled with fast math and the compiler rounds the same expression differently in the two forms'
+kernels. Fourteen of the 42 WebGPU scenes differ that way from their first frames and the others
+are equal bit for bit (`ColoredSolverTests` checks three of those); compiled without fast math
+the five of those that were tried are equal for 60 frames.
 
 On an M5, on awake dominoes, the two forms take the same time at 720 bodies; the one-dispatch form
 is faster below and the sequenced one above. Simulation time per frame in the sequenced form:

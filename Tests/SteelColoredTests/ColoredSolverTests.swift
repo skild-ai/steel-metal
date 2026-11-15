@@ -52,7 +52,10 @@ final class ColoredSolverTests: XCTestCase {
     }
 
     /// A scene stepped in one threadgroup and the same scene with prepare and the solve sequenced
-    /// over many threadgroups, as large scenes are, give the same poses bit for bit.
+    /// over many threadgroups, as large scenes are, give the same poses bit for bit on these
+    /// scenes. The two forms do the same arithmetic, but their kernels are compiled with fast
+    /// math, which rounds some expressions differently in each: scenes with many contacts (a
+    /// pile, a tower) differ in a float's last bit, so they are not compared here.
     func testBothFormsOfTheStepAgree() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("linkages"), ColoredFixtures.golden("box_drop")] {
