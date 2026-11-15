@@ -50,12 +50,11 @@ func run(_ arguments: ViewerArguments) throws {
         return
     case .demo(let name):
         content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
-        content.mode = arguments.mode
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        content = try entry.content(request, mode: arguments.mode)
+        content = try entry.content(request, mode: arguments.configuration.mode)
     }
     for note in content.notes { print("note: \(note)") }
     if let headless = arguments.headless {

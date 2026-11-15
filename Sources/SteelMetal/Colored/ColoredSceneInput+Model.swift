@@ -18,7 +18,7 @@ extension ColoredSceneInput {
         substeps: Int, colliders: (scene: PhysicsScene, sceneBodyOfModelBody: [Int])? = nil
     ) throws {
         guard model.worldCount == 1 else {
-            throw ColoredSceneError.unsupported("\(model.worldCount) worlds: the colored step runs one")
+            throw ColoredSceneError.unsupported("\(model.worldCount) worlds; it runs one")
         }
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")

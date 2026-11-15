@@ -126,6 +126,7 @@ swift run -c release steel-demo run <name> [options]
 
 | Option | Meaning | Default |
 | --- | --- | --- |
+| `--mode <m>` | `serial`, or `colored`: the colored step (Documentation/Colored.md) packed from the demo's compiled model, one world on Metal; a demo needing what the step lacks is refused with the reason | `serial` |
 | `--backend <b>` | `cpu` (`SteelCPUSolver`, the oracle) or `metal` (`SteelMetalSolver`: one SIMD group per world) | `metal` |
 | `--worlds <n>` | Batched copies of the scene in one model (`SteelSceneCompiler.compile(worlds:)`) | 1 |
 | `--steps <n>` | Scene frames to simulate | 120 |

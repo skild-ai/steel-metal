@@ -35,13 +35,13 @@ extension SimulationContent {
                 controller: controller, visuals: VisualScene(scene: setup.scene, bodyMap: compiled.bodyMap),
                 notes: notes, contacts: try setup.contacts(for: compiled))
             content.contactSource = configuration.contacts
+            content.mode = configuration.mode
             content.reload = { choices in
                 var changed = configuration
+                changed.mode = choices.mode
                 changed.worlds = choices.worlds
                 if let contacts = choices.contacts { changed.contacts = contacts }
-                var rebuilt = try demo(named: name, configuration: changed)
-                rebuilt.mode = choices.mode
-                return rebuilt
+                return try demo(named: name, configuration: changed)
             }
             return content
         } catch {

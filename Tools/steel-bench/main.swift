@@ -13,8 +13,9 @@ import SteelSceneIO
 let usage = """
     usage: steel-bench <demo name | Newton scene folder> [options]
            steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
-      --mode <m>         serial (default): the solver for batches of worlds, through `DemoSolver`;
-                         colored: the single-world step for scene folders
+      --mode <m>         serial (default): the solver for batches of worlds;
+                         colored: the colored step, one world on Metal; a scene folder gets
+                         its own options (run it with --mode colored and no others to see them)
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
       --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
                          contact feed, since the resident loop does not sleep)
@@ -47,16 +48,20 @@ func fail(_ message: String) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
-// The solve mode: serial (the default, everything below) or colored (ColoredBench.swift).
+// The solve mode. Scene folders in the colored mode go to ColoredBench.swift, which packs the
+// folder's exact geometry and paces frames like a viewer; everything else is timed below, a demo
+// in the colored mode through the colored step packed from its compiled model.
+var mode = SteelSolveMode.serial
 if let flag = arguments.firstIndex(of: "--mode") {
-    guard flag + 1 < arguments.count else { fail("--mode needs serial or colored") }
-    let mode = arguments[flag + 1]
-    arguments.removeSubrange(flag...flag + 1)
-    switch mode {
-    case "serial": break
-    case "colored": runColoredBench(arguments)
-    default: fail("--mode: serial or colored")
+    guard flag + 1 < arguments.count, let chosen = SteelSolveMode(rawValue: arguments[flag + 1]) else {
+        fail("--mode: serial or colored")
     }
+    mode = chosen
+    arguments.removeSubrange(flag...flag + 1)
+    let folder = arguments.first.map {
+        FileManager.default.fileExists(atPath: URL(fileURLWithPath: $0).appendingPathComponent("scene.json").path)
+    }
+    if mode == .colored, folder != false { runColoredBench(arguments) }
 }
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
@@ -141,6 +146,7 @@ func load() throws -> Workload {
     }
     guard let entry = DemoCatalog.entry(named: target) else { fail("no demo or scene folder named \(target)") }
     var configuration = DemoRunConfiguration()
+    configuration.mode = mode
     configuration.backend = backend
     configuration.worlds = worlds
     let setup = try DemoSetup(entry: entry, configuration: configuration)
@@ -189,6 +195,13 @@ enum Stepper {
 }
 
 func makeSolver() throws -> Stepper {
+    if mode == .colored {
+        return .demo(
+            try DemoSolver.make(
+                model: workload.model, state: hostState, options: options, capacity: capacity, mode: .colored,
+                backend: backend, contacts: workload.contacts, frameDuration: workload.dt * Float(workload.substeps),
+                substeps: workload.substeps, name: workload.name))
+    }
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
@@ -209,6 +222,15 @@ func makeSolver() throws -> Stepper {
         try DemoSolver.make(
             model: workload.model, state: hostState, options: options, capacity: capacity,
             backend: backend, contacts: workload.contacts))
+}
+// These time the serial solvers' own dispatches and cadences.
+if mode == .colored {
+    for (set, option) in [
+        (capturePath != nil, "--capture-gputrace"), (pipelined, "--pipelined"), (profile, "--profile"),
+        (everySubstep, "--contacts-every-substep"), (perSubstep, "--cadence substep"),
+    ] where set {
+        fail("\(option) times the serial solvers; for the colored step's stages use --mode colored on a scene folder")
+    }
 }
 var solver: Stepper
 do { solver = try makeSolver() } catch { fail("solver: \(error)") }
@@ -354,12 +376,12 @@ let path: String
 switch solver {
 case .resident: path = "resident producer"
 case .metal: path = "built-in contacts"
-case .demo: path = "host producer feed"
+case .demo(let d): path = d.contactPath
 }
 let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     let record: [String: Any] = [
-        "scene": workload.name, "backend": backend.description, "worlds": worlds,
+        "scene": workload.name, "mode": mode.rawValue, "backend": backend.description, "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "iterations": workload.iterations, "path": path, "frames": wall.count,
         "wall_ms_per_frame": wallFrame, "gpu_ms_per_frame": gpuFrame,
@@ -372,17 +394,17 @@ if json {
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 } else {
-    print("scene       \(workload.name)  backend \(backend)  worlds \(worlds)  path \(path)")
+    print("scene       \(workload.name)  mode \(mode.rawValue)  backend \(backend)  worlds \(worlds)  path \(path)")
     let cadence: String
     if case .resident(let r) = solver {
         cadence = "\(r.contactCadence)"
     } else if case .metal(let m) = solver {
         cadence = "\(m.contactCadence)"
     } else {
-        cadence = "every substep (host feed)"
+        cadence = mode == .colored ? "once per frame" : "every substep (host feed)"
     }
     print(
-        "contacts    \(workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
+        "contacts    \(mode == .colored ? (workload.contacts == nil ? "the model's shapes" : "the scene's colliders") + ", collided by the colored step" : workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
             + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
             + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
     print(

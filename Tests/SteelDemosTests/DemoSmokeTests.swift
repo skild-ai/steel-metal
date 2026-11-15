@@ -84,6 +84,25 @@ final class DemoSmokeTests: XCTestCase {
         try runAll(.metal)
     }
 
+    /// Every demo runs on the colored step, packed from its compiled model, except the ones that
+    /// need what the step does not have, which are refused with the reason.
+    func testEveryDemoRunsOnTheColoredStep() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let refused = ["gaudifunicular": "articulations"]
+        for entry in DemoCatalog.entries {
+            var config = Self.configuration(.metal)
+            config.mode = .colored
+            let result = try DemoRunner.run(entry, configuration: config)
+            if let reason = refused[entry.name] {
+                XCTAssertTrue("\(result.error ?? "")".contains(reason), "\(entry.name): \(result.error ?? "ran")")
+                continue
+            }
+            XCTAssertNil(result.error, "\(entry.name) on the colored step")
+            XCTAssertEqual(result.framesCompleted, Self.frames, entry.name)
+            XCTAssertTrue(try XCTUnwrap(result.summary, entry.name).finite, "\(entry.name): non-finite state")
+        }
+    }
+
     func runAll(_ backend: DemoBackend) throws {
         for entry in DemoCatalog.entries {
             let result = try DemoRunner.run(entry, configuration: Self.configuration(backend))

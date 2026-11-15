@@ -26,6 +26,8 @@ public enum DemoBackend: String, Hashable, Sendable, CaseIterable, CustomStringC
 /// step, six position iterations, one velocity iteration, one impact
 /// completion sweep, point contacts instead of coupled patch wrenches.
 public struct DemoRunConfiguration: Sendable {
+    /// Serial sweeps on `backend`, or the colored step (one world, on Metal).
+    public var mode: SteelSolveMode = .serial
     public var backend: DemoBackend = .metal
     /// avbd-metal size picker: 1 = small (original), 2, 4, 8, 16.
     public var scale = 1
@@ -307,8 +309,9 @@ public enum DemoRunner {
         do {
             try controller?.prepare(for: layout)
             solver = try DemoSolver.make(
-                model: model, state: state, options: options, capacity: capacity,
-                backend: config.backend, contacts: contacts)
+                model: model, state: state, options: options, capacity: capacity, mode: config.mode,
+                backend: config.backend, contacts: contacts, frameDuration: frameDt, substeps: config.substeps,
+                name: partial.demo)
         } catch let error as SteelMetalModelError {
             result.failure = .metalModelLimit("\(error)")
             return finished(result, brokenClosures: 0)

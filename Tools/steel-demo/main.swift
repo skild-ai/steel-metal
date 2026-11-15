@@ -13,6 +13,8 @@ let usage = """
       steel-demo run <name> [options]
 
     run options:
+      --mode <m>          serial (default): the solver for batches of worlds; colored: the
+                          colored step, one world on Metal
       --backend <b>       \(backendNames) (default metal)
       --worlds <n>        batched copies of the scene in one model (default 1)
       --steps <n>         scene frames to simulate (default 120)
@@ -74,7 +76,8 @@ func printResult(_ r: DemoRunResult) {
     let c = r.configuration
     print("demo        \(r.demo) (scale \(c.scale))")
     print(
-        "backend     \(c.backend)  worlds \(c.worlds)  bodies/world \(r.bodiesPerWorld)  dofs/world \(r.dofsPerWorld)")
+        "mode        \(c.mode.rawValue)  backend \(c.backend)  worlds \(c.worlds)  bodies/world \(r.bodiesPerWorld)  dofs/world \(r.dofsPerWorld)"
+    )
     print(
         "schedule    \(r.framesCompleted)/\(c.frames) frames x \(c.substeps) substeps, frame dt \(format(Double(r.frameDt), 5)) s, iterations \(c.iterations)+\(c.velocityIterations)"
     )
@@ -109,7 +112,7 @@ func jsonResult(_ r: DemoRunResult) -> [String: Any] {
     let c = r.configuration
     func num(_ v: Double) -> Any { v.isFinite ? v : NSNull() }
     var out: [String: Any] = [
-        "demo": r.demo, "scale": c.scale, "backend": c.backend.description, "worlds": c.worlds,
+        "demo": r.demo, "scale": c.scale, "mode": c.mode.rawValue, "backend": c.backend.description, "worlds": c.worlds,
         "framesRequested": c.frames, "framesCompleted": r.framesCompleted, "substeps": c.substeps,
         "frameDt": Double(r.frameDt), "iterations": c.iterations, "velocityIterations": c.velocityIterations,
         "bodiesPerWorld": r.bodiesPerWorld, "dofsPerWorld": r.dofsPerWorld,
@@ -168,6 +171,10 @@ case "run":
                 fail("unknown backend \(text); use one of: \(backendNames)")
             }
             config.backend = backend
+        case "--mode":
+            let text = value(flag)
+            guard let mode = SteelSolveMode(rawValue: text) else { fail("--mode: serial or colored, got \(text)") }
+            config.mode = mode
         case "--worlds": config.worlds = int(flag)
         case "--steps", "--frames": config.frames = int(flag)
         case "--dt":

@@ -29,8 +29,6 @@ public struct ViewerArguments {
     /// Backend, worlds, scale, timing, iterations, tunables and the default controller. Scene
     /// folders use only the backend (their timing and solver settings are the scene's).
     public var configuration = DemoRunConfiguration()
-    /// Serial sweeps on the backend, or the colored step.
-    public var mode = SteelSolveMode.serial
     public var paused = false
     public var headless: Headless?
     /// Window diagnostics: `--quit-after`, `--capture-gputrace`, `--capture-frames`.
@@ -152,7 +150,7 @@ public struct ViewerArguments {
                 guard let mode = SteelSolveMode(rawValue: text) else {
                     throw fail("--mode: serial or colored, got \(text)")
                 }
-                parsed.mode = mode
+                parsed.configuration.mode = mode
             case "--paused": parsed.paused = true
             case "--no-controller": parsed.configuration.usesDefaultController = false
             case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1)
