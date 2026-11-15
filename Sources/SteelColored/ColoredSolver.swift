@@ -437,6 +437,8 @@ public final class ColoredSolver {
             encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
             encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
         }
+        // The tables cleared are twice the contact capacity; 64 threadgroups are as many as run at once.
+        run(wide, part: 5, groups: 64)
         run(narrow, part: 0, groups: 1)
         run(wide, part: 1, groups: updateGroups)
         if sweepSchedule.torsion { run(wide, part: 2, groups: colorDispatches.unitGroups) }

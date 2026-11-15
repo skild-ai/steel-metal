@@ -1,5 +1,5 @@
 import Metal
-import SteelColored
+@testable import SteelColored
 import XCTest
 
 final class ColoredSolverTests: XCTestCase {
@@ -31,6 +31,20 @@ final class ColoredSolverTests: XCTestCase {
             first.reset()
             try step(first, frames: 60)
             XCTAssertEqual(poses(first), poses(second), "\(name) differs after a reset")
+        }
+    }
+
+    /// A scene stepped in one threadgroup and the same scene with prepare and the solve sequenced
+    /// over many threadgroups, as large scenes are, give the same poses bit for bit.
+    func testBothFormsOfTheStepAgree() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for folder in [ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("linkages"), ColoredFixtures.golden("box_drop")] {
+            let file = try ColoredSceneFile(folder: folder)
+            let one = try ColoredSolver(scene: try ColoredScenePacker.pack(file, sequenced: false), device: device, keepsGPUWarm: false)
+            let many = try ColoredSolver(scene: try ColoredScenePacker.pack(file, sequenced: true), device: device, keepsGPUWarm: false)
+            try step(one, frames: 90)
+            try step(many, frames: 90)
+            XCTAssertEqual(poses(one), poses(many), "\(folder.lastPathComponent): the two forms differ")
         }
     }
 

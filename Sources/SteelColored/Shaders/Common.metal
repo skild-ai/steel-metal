@@ -108,7 +108,7 @@ struct PrepareStep {
     uint part;    // PreparePart
     uint groups;  // prepare_wide: the threadgroups dispatched
 };
-enum PreparePart : uint { prepare_open = 0, prepare_rows = 1, prepare_torsion = 2, prepare_patches = 3, prepare_close = 4 };
+enum PreparePart : uint { prepare_open = 0, prepare_rows = 1, prepare_torsion = 2, prepare_patches = 3, prepare_close = 4, prepare_clear = 5 };
 enum SweepBits : uint { sweep_valid = 1, sweep_rows = 2, sweep_velocity = 4, sweep_momentum = 8, sweep_phase_shift = 4, sweep_iteration_shift = 8 };
 static inline uint sweep_mode(uint sweep) { return (sweep & sweep_rows) != 0u ? 1u : 0u; }
 static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift) & 3u; }

@@ -158,8 +158,11 @@ public enum ColoredScenePacker {
         try pack(ColoredSceneFile(folder: sceneFolder))
     }
 
-    /// - Parameter capacities: the working buffers' capacities; from the scene when nil.
-    static func pack(_ file: ColoredSceneFile, capacities: Capacities? = nil) throws -> ColoredPackedScene {
+    /// - Parameters:
+    ///   - capacities: the working buffers' capacities; from the scene when nil.
+    ///   - sequenced: whether the host sequences prepare and the solve over many threadgroups;
+    ///     from the scene's size or its `wide_solve` setting when nil.
+    static func pack(_ file: ColoredSceneFile, capacities: Capacities? = nil, sequenced: Bool? = nil) throws -> ColoredPackedScene {
         let scene = file.root
         let bodies = scene["bodies"], joints = scene["joints"], options = scene["solver"]
         let bodyCount = Int(bodies["count"].number(or: 0)), jointCount = Int(joints["count"].number(or: 0))
@@ -681,7 +684,7 @@ public enum ColoredScenePacker {
         // Past a few thousand bodies one threadgroup is too few threads for the solve, and the host
         // sequences it over many (Solve.metal, WIDE). `wide_solve` in the scene's solver block
         // chooses for the scene.
-        let wide = options["wide_solve"].isAbsent ? bodyCount >= Capacity.wideSolveBodies : options["wide_solve"].isOn
+        let wide = sequenced ?? (options["wide_solve"].isAbsent ? bodyCount >= Capacity.wideSolveBodies : options["wide_solve"].isOn)
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
         // Otherwise the joint rates stay in threadgroup memory.

@@ -608,13 +608,18 @@ struct Prepare {
     }
 
     // Clear the tables this substep writes.
-    // What every substep starts from: the half of the warm-start and anchor tables it writes.
+    // What every substep starts from. The half of the warm-start and anchor tables it writes is
+    // as large as the scene's capacities, not its contacts, so a scene of thousands of bodies
+    // clears it over many threadgroups (prepare_wide) and this threadgroup leaves it alone.
     void clear_tables(uint worker) {
-        const uint warm_base = (1u - params.parity) * WH;
-        for (uint i = worker; i < WH; i += PWG) { atomic_store_explicit(&warm[warm_base + i], 0u, memory_order_relaxed); store(&schedule[S_WWIN + i], 0u); }
-        if (PATCH == 1u) { for (uint i = worker; i < AH; i += PWG) { atomic_store_explicit(&warm[AK + (1u - params.parity) * AH + i], 0u, memory_order_relaxed); } }
+        if (WIDE == 0u) { clear_warm_tables(worker, PWG); }
         for (uint i = worker; i < NBP; i += PWG) { atomic_store_explicit(&link_touched[i], 0u, memory_order_relaxed); }
         if (worker == 0u) { store(&schedule[S_META + 3u], 0u); }
+    }
+    void clear_warm_tables(uint first, uint stride) {
+        const uint warm_base = (1u - params.parity) * WH;
+        for (uint i = first; i < WH; i += stride) { atomic_store_explicit(&warm[warm_base + i], 0u, memory_order_relaxed); store(&schedule[S_WWIN + i], 0u); }
+        if (PATCH == 1u) { for (uint i = first; i < AH; i += stride) { atomic_store_explicit(&warm[AK + (1u - params.parity) * AH + i], 0u, memory_order_relaxed); } }
     }
     // Baked joint targets (60 Hz samples), interpolated at every substep so the drives see a smooth
     // path at any substep count. They are sampled at the substep's midpoint half a frame back, so a
@@ -758,6 +763,11 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
         uint unit = scan_values[worker] - heads;
+        if (worker == PWG - 1u) {
+            // The host reads the peak number of body pairs found: past MAXU the rest get no rows.
+            atomic_fetch_max_explicit(&stats[9], scan_values[worker], memory_order_relaxed);
+            unit_total = min(scan_values[worker], uint(MAXU));
+        }
         // A chunk that starts inside a run finds the run's first contact.
         uint run_start = first;
         if (first < end && load(&schedule[S_CSLOT + first]) == 0u) {
@@ -769,11 +779,17 @@ struct Prepare {
             const float4 ids = contacts[c * 5u + 2u];
             const int a = int(ids.x), b = int(ids.y);
             if (contact_class == class_head) { unit++; run_start = c; }
-            const uint slot = unit - 1u;
-            if (slot >= UH) { store(&schedule[S_CSLOT + c], class_no_rows); continue; }
-            if (c == run_start) { store(&schedule[S_HKEY + slot], contact_pair(c)); }
-            fetch_add(&schedule[S_HCNT + slot], 1u);
-            store(&schedule[S_CSLOT + c], slot);
+            const uint u = unit - 1u;
+            if (u >= MAXU) { store(&schedule[S_CSLOT + c], class_no_rows); continue; }
+            if (c == run_start) {
+                // The run's first contact names the unit and counts it.
+                const uint pair = contact_pair(c);
+                uint size = 1u;
+                while (c + size < contact_count && contact_pair(c + size) == pair) { size++; }
+                store(&schedule[S_UKEY + u], pair);
+                store(&schedule[S_USIZE + u], size);
+            }
+            store(&schedule[S_CSLOT + c], u);
             store(&schedule[S_CLOCAL + c], c - run_start);
             if (a >= 0 && table.kind(a) == body_link) { atomic_store_explicit(&link_touched[uint(a)], 1u, memory_order_relaxed); }
             if (b >= 0 && table.kind(b) == body_link) { atomic_store_explicit(&link_touched[uint(b)], 1u, memory_order_relaxed); }
@@ -811,34 +827,6 @@ struct Prepare {
 
     // Compact the occupied slots into units, in slot order, and lay out the coloring walk: units
     // in slot order with each unit's contacts together.
-    void compact_units(uint worker) {
-        const uint per_thread = UH / PWG;
-        uint count = 0u;
-        for (uint k = 0; k < per_thread; k++) {
-            const uint slot = worker * per_thread + k;
-            if (load(&schedule[S_HKEY + slot]) != 0u) { count++; }
-        }
-        scan_values[worker] = count;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix_sum(worker);
-        uint unit = scan_values[worker] - count;
-        for (uint k = 0; k < per_thread; k++) {
-            const uint slot = worker * per_thread + k;
-            const uint key = load(&schedule[S_HKEY + slot]);
-            if (key == 0u) { continue; }
-            if (unit < MAXU) {
-                store(&schedule[S_UKEY + unit], key);
-                store(&schedule[S_USIZE_TMP + unit], load(&schedule[S_HCNT + slot]));
-            }
-            store(&schedule[S_SLOT2U + slot], unit);
-            unit++;
-        }
-        if (worker == PWG - 1u) {
-            // The host reads the peak number of body pairs found: past MAXU the rest get no rows.
-            atomic_fetch_max_explicit(&stats[9], scan_values[worker], memory_order_relaxed);
-            unit_total = min(scan_values[worker], uint(MAXU));
-        }
-    }
 
     // Link responses for the contact-bearing links, with Steel's joint split: n_j counts the
     // contact-bearing links whose root path crosses joint j. Then the H^-1 diagonals of dofs that
@@ -875,7 +863,7 @@ struct Prepare {
 
     // Unit starts from unit sizes: a prefix sum over the units, in chunks of one per worker.
     void unit_starts_from_sizes(uint worker, uint units) {
-        const uint per_thread = (MAXU + PWG - 1u) / PWG;
+        const uint per_thread = (units + PWG - 1u) / PWG;
         uint sum = 0u;
         for (uint k = 0; k < per_thread; k++) { const uint i = worker * per_thread + k; if (i < units) { sum += unit_size(i); } }
         scan_values[worker] = sum;
@@ -894,10 +882,8 @@ struct Prepare {
     // the group's thirteen slots. Compliant contacts are never reduced.
     void reduce_contacts(uint worker, uint contact_count, uint units) {
         for (uint c = worker; c < contact_count; c += PWG) {
-            const uint slot = load(&schedule[S_CSLOT + c]);
-            if (slot >= class_no_rows) { continue; }
-            const uint unit = load(&schedule[S_SLOT2U + slot]);
-            if (unit >= MAXU) { continue; }
+            const uint unit = load(&schedule[S_CSLOT + c]);
+            if (unit >= class_no_rows) { continue; }
             store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
         }
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1468,18 +1454,10 @@ struct Prepare {
     void group_detection(uint worker) {
         if (load(&counters[3]) == 0u) { return; }  // no detection this substep
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
-        for (uint i = worker; i < UH; i += PWG) { store(&schedule[S_HKEY + i], 0u); store(&schedule[S_HCNT + i], 0u); }
         for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0u); }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         group_contacts(worker, contact_count);
-        compact_units(worker);
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint units = unit_total;
         if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
-        for (uint i = worker; i < units; i += PWG) {
-            store(&schedule[S_USIZE + i], load(&schedule[S_USIZE_TMP + i]));
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         unit_starts_from_sizes(worker, units);
         reduce_contacts(worker, contact_count, units);
         for (uint unit = worker; unit < units; unit += PWG) {
@@ -1618,7 +1596,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     }
 }
 
-// The rows of a substep, or its units' torsion or patch rows, over step.groups threadgroups: each
+// The warm-start tables' clearing, the rows of a substep, or its units' torsion or patch rows, over step.groups threadgroups: each
 // thread takes every (step.groups * wide_threads)-th one, so all are built whatever number of
 // threadgroups the host chose. A row is built from its contact and its two bodies alone, and a
 // unit's torsion and patches from the unit's own rows.
@@ -1660,7 +1638,9 @@ kernel void prepare_wide(const device float4* scene_f [[buffer(0)]],
                   shared_word, islands_changed, unit_total, shared_count};
     stage.exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
     const uint first = group.x * wide_threads + thread_index, stride = step.groups * wide_threads;
-    if (step.part == prepare_rows) {
+    if (step.part == prepare_clear) {
+        stage.clear_warm_tables(first, stride);
+    } else if (step.part == prepare_rows) {
         stage.build_rows(first, stride);
     } else {
         stage.build_unit_rows(first, stride, step.part == prepare_patches);
