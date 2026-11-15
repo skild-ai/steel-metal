@@ -24,6 +24,7 @@ extension ColoredSceneInput {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
         self.init(name: name)
+        sharedBodies = model.bodyCount
         gravity = SIMD3<Double>(model.gravity)
         framesPerSecond = 1 / frameDuration
         self.substeps = substeps
@@ -100,15 +101,18 @@ extension ColoredSceneInput {
                 if scalar { joint.targetCoordinates[d - firstDof] = Double(state.targetPos[d]) }
                 return dof
             }
-            // A free root starts with its body's twist; the colored step starts every other joint at rest.
-            let moving = (firstDof..<Int(model.jointQdStart[j + 1])).contains { state.qd[$0] != 0 }
-            if moving {
-                guard type == .free, model.jointParent[j] < 0 else {
-                    throw ColoredSceneError.unsupported("an initial rate on joint \(j): only free roots start moving")
+            // A free root starts with its body's twist, every other joint with its rates.
+            let rates = (firstDof..<Int(model.jointQdStart[j + 1])).map { Double(state.qd[$0]) }
+            if type == .free, model.jointParent[j] < 0 {
+                if rates.contains(where: { $0 != 0 }) {
+                    let angular = SIMD3<Double>(states[child].angularVelocity)
+                    let arm = simd_act(simd_quatd(vector: bodies[child].pose.rotation), bodies[child].centreOfMass)
+                    bodies[child].twist = (
+                        SIMD3<Double>(states[child].linearVelocity) + simd_cross(angular, arm), angular
+                    )
                 }
-                let angular = SIMD3<Double>(states[child].angularVelocity)
-                let arm = simd_act(simd_quatd(vector: bodies[child].pose.rotation), bodies[child].centreOfMass)
-                bodies[child].twist = (SIMD3<Double>(states[child].linearVelocity) + simd_cross(angular, arm), angular)
+            } else {
+                joint.rates = rates
             }
             return joint
         }
@@ -135,7 +139,7 @@ extension ColoredSceneInput {
                 var pin = Joint(
                     kind: .ball, parent: a, child: b, articulation: -1, parentFrame: Pose(position: anchorA),
                     childFrame: Pose(position: anchorB))
-                pin.dofs = axes.map { Dof(axis: $0) }
+                // A loop joint has no coordinates or rates of its own in the model's state.
                 joints.append(pin)
                 continue
             }

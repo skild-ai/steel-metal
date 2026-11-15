@@ -30,8 +30,8 @@ public struct CompiledSceneRunner {
         var capacity = compiled.capacity
         var state = compiled.initialState
         let contacts = compiled.contacts.map(DemoContacts.init(binding:))
-        func makeSolver() throws -> DemoSolver {
-            try DemoSolver(
+        func makeSolver() throws -> any SteelSolving {
+            try DemoSolver.make(
                 model: compiled.model, state: state, options: compiled.options, capacity: capacity,
                 backend: backend, contacts: contacts)
         }
@@ -40,7 +40,7 @@ public struct CompiledSceneRunner {
             var attempts = 0
             while true {
                 do {
-                    try solver.advance(substeps: compiled.substeps, dt: Float(compiled.dt))
+                    try solver.advance(frames: 1, substeps: compiled.substeps, dt: Float(compiled.dt))
                     break
                 } catch {
                     guard let demanded = DemoSolver.rowOverflowDemand(error), attempts < 6 else { throw error }

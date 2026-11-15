@@ -14,7 +14,7 @@ import SteelViewerRender
 public final class ConcurrentSessionPlayer: Player {
     public let renderScene: RenderScene
     /// The content being played (immutable; the session itself belongs to the runner's thread).
-    public let content: ViewerContent
+    public let content: SimulationContent
     /// Per body, whether the mouse spring may pull it (fixed for the session's lifetime).
     private let draggable: [Bool]
     private let canPullAny: Bool
@@ -29,7 +29,8 @@ public final class ConcurrentSessionPlayer: Player {
     private var pull: PointerPull?
 
     /// Takes ownership of `session`: from here on only the runner's thread touches it.
-    public init(session: any PlayableSession, content: ViewerContent, renderScene: RenderScene, playing: Bool) throws {
+    public init(session: SimulationSession, content: SimulationContent, renderScene: RenderScene, playing: Bool) throws
+    {
         self.renderScene = renderScene
         self.content = content
         draggable = (0..<session.bodiesPerWorld * session.worlds).map { session.canGrab(body: $0) }
@@ -150,10 +151,10 @@ extension ConcurrentSessionPlayer {
     /// meshes showing `textures` (those of the renderer that will draw it); throws when the
     /// settings do not fit the content (nothing is substituted).
     public static func make(
-        _ content: ViewerContent, settings: SimulationSettings, playing: Bool, speed: Double,
+        _ content: SimulationContent, settings: SimulationSettings, playing: Bool, speed: Double,
         textures: SceneTextures
     ) throws -> ConcurrentSessionPlayer {
-        let session = try content.makeSession(backend: settings.backend)
+        let session = try SimulationSession(content: content, backend: settings.backend)
         do {
             try session.apply(settings)
         } catch {

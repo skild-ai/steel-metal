@@ -86,11 +86,13 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     fail("\(scene.name): frame \(index) failed: \(error.localizedDescription)")
                 }
                 if index >= warmup { times.append((commands.gpuEndTime - commands.gpuStartTime) * 1000) }
-                if let tracked { track.append(Data(bytes: solver.poses.contents() + tracked.body * 32, count: 32)) }
+                if let tracked {
+                    track.append(poseRecords(of: solver, scene: scene, bodies: tracked.body..<tracked.body + 1))
+                }
             }
             times.sort()
-            let floats = solver.poses.contents().bindMemory(to: Float.self, capacity: scene.bodyCount * 8)
-            let finite = (0..<scene.bodyCount * 8).allSatisfy { floats[$0].isFinite }
+            let poses = poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount)
+            let finite = poses.withUnsafeBytes { $0.bindMemory(to: Float.self).allSatisfy(\.isFinite) }
             let statistics = solver.statistics
             let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
             let over = times.filter { $0 > 5 }.count
@@ -108,7 +110,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                 print(
                     String(
                         format: "    %7d  shapes tested against every shape at most (of %d)",
-                        statistics.peakLargeShapes, Int(scene.constants["NS"] ?? 0)))
+                        statistics.peakLargeShapes, scene.shapeCount))
                 for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) {
                     print(String(format: "    %7d of %7d  %@ (solver.%@)", peak, capacity, name, key))
                 }
@@ -117,7 +119,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time }
                 }
                 let total = seconds.values.reduce(0, +)
-                for stage in ColoredStage.stages(constants: scene.constants).encoded {
+                for stage in solver.stages {
                     let time = seconds[stage] ?? 0
                     print(
                         String(
@@ -127,7 +129,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             }
             if let tracked, folder == folders.last { try track.write(to: URL(fileURLWithPath: tracked.path)) }
             if let posesPath, folder == folders.last {
-                try Data(bytes: solver.poses.contents(), count: scene.bodyCount * 32).write(
+                try poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount).write(
                     to: URL(fileURLWithPath: posesPath))
             }
         } catch {
@@ -135,4 +137,22 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         }
     }
     exit(0)
+}
+
+/// Body poses as the bench writes them: per body, its origin's position (x, y, z, 0) and its
+/// orientation (x, y, z, w), eight floats.
+func poseRecords(of solver: ColoredSolver, scene: ColoredPackedScene, bodies: Range<Int>) -> Data {
+    let bytes = max(scene.bodyCount * 16, 16)
+    guard let positions = solver.device.makeBuffer(length: bytes, options: .storageModeShared),
+        let rotations = solver.device.makeBuffer(length: bytes, options: .storageModeShared)
+    else { return Data() }
+    solver.publishPoses(
+        into: SteelPoseTarget(positions: positions, rotations: rotations, posesPerWorld: scene.bodyCount))
+    let p = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+    let r = rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+    var data = Data()
+    for body in bodies {
+        for value in [p[body], r[body]] { withUnsafeBytes(of: value) { data.append(contentsOf: $0) } }
+    }
+    return data
 }

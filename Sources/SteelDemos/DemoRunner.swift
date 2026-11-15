@@ -303,10 +303,10 @@ public enum DemoRunner {
 
         let layout = ControlLayout(model: model)
         let setupStart = clock.now
-        let solver: DemoSolver
+        let solver: any SteelSolving
         do {
             try controller?.prepare(for: layout)
-            solver = try DemoSolver(
+            solver = try DemoSolver.make(
                 model: model, state: state, options: options, capacity: capacity,
                 backend: config.backend, contacts: contacts)
         } catch let error as SteelMetalModelError {
@@ -328,16 +328,16 @@ public enum DemoRunner {
         var frame = 0
         while frame < config.frames {
             let count = min(chunk, config.frames - frame)
-            if let controller {
-                solver.download(into: &state)
-                controller.control(
-                    ControlTime(time: state.time, step: frame, period: Double(frameDt)),
-                    state: &state, layout: layout)
-                solver.uploadControls(state)
-            }
             let start = clock.now
             do {
-                try solver.advance(substeps: count * config.substeps, dt: dt)
+                if let controller {
+                    solver.download(into: &state)
+                    controller.control(
+                        ControlTime(time: state.time, step: frame, period: Double(frameDt)),
+                        state: &state, layout: layout)
+                    try solver.uploadControls(state)
+                }
+                try solver.advance(frames: count, substeps: config.substeps, dt: dt)
             } catch {
                 stepping += clock.now - start
                 if let demanded = DemoSolver.rowOverflowDemand(error) {

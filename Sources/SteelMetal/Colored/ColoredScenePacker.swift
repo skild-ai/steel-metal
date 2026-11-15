@@ -224,7 +224,7 @@ public enum ColoredScenePacker {
         // Scene coordinate and dof indices to the packed ones.
         var packedCoordinate: [Int: Int] = [:], packedDof: [Int: Int] = [:]
         var loopJoints: [Int] = []
-        var freeBodies: [(coordinate: Int, dof: Int, body: Int)] = []
+        var freeRoots: [ColoredPackedScene.FreeRoot] = []
         let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
         let velocityLimitsEnabled = options.jointVelocityLimits
 
@@ -237,7 +237,11 @@ public enum ColoredScenePacker {
             }
             // A lone free or distance joint is a free body.
             if members.count == 1, joints[members[0]].kind == .free || joints[members[0]].kind == .distance {
-                freeBodies.append((coordinateStart[members[0]], dofStart[members[0]], joints[members[0]].child))
+                let joint = joints[members[0]]
+                freeRoots.append(
+                    .init(
+                        coordinate: coordinateStart[members[0]], dof: dofStart[members[0]], body: joint.child,
+                        floating: false, parentFrame: joint.parentFrame, childFrame: joint.childFrame))
                 continue
             }
             let index = articulations.count, firstLink = links.count, firstDof = dofs.count
@@ -322,16 +326,6 @@ public enum ColoredScenePacker {
             }
         }
         let linkCount = links.count, dofCount = dofs.count, articulationCount = articulations.count
-        let isDriven = articulations.map { articulation in
-            dofs[articulation.dofStart..<articulation.dofStart + articulation.dofCount].contains {
-                $0.stiffness > 0 || $0.damping > 0
-            }
-        }
-        let draggableBodies = (0..<bodyCount).map { body -> Bool in
-            if input.dragging == .none || isKinematic(body) { return false }
-            if bodyKind[body] == BodyKind.free { return true }
-            return links[bodyLink[body]].movable && (input.dragging == .all || !isDriven[bodyArticulation[body]])
-        }
 
         // Collision shapes and their hulls; shapes sharing vertex data share a hull.
         let shapes = input.shapes, hulls = input.hulls
@@ -844,6 +838,12 @@ public enum ColoredScenePacker {
                     twists[b * 8 + k] = Float(value)
                 }
             }
+            // The other joints' initial rates.
+            for link in links where !(link.type == JointType.free && link.parent < 0) {
+                for (k, rate) in joints[link.joint].rates.prefix(link.dofCount).enumerated() {
+                    articulationState[offset("A_QD", in: articulationOffsets) + link.dof + k] = Float(rate)
+                }
+            }
             // A floating base takes its twist as the free joint's rate: the velocity of the joint
             // origin, then the angular velocity.
             for link in links where link.type == JointType.free && link.parent < 0 {
@@ -922,10 +922,18 @@ public enum ColoredScenePacker {
         var packed = ColoredPackedScene(
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,
-            draggableBodies: draggableBodies, capacity: capacity)
+            capacity: capacity)
         packed.jointLayout.coordinate = (0..<coordinateStart[jointCount]).map { packedCoordinate[$0] ?? -1 }
         packed.jointLayout.dof = (0..<dofStart[jointCount]).map { packedDof[$0] ?? -1 }
-        packed.jointLayout.freeBodies = freeBodies
+        for link in links where link.type == JointType.free && link.parent < 0 {
+            let joint = joints[link.joint]
+            freeRoots.append(
+                .init(
+                    coordinate: coordinateStart[link.joint], dof: dofStart[link.joint], body: link.body, floating: true,
+                    parentFrame: joint.parentFrame, childFrame: joint.childFrame))
+        }
+        packed.jointLayout.freeRoots = freeRoots
+        packed.sharedBodyCount = input.sharedBodies ?? bodyCount
         return packed
     }
 

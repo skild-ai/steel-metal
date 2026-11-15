@@ -1,15 +1,28 @@
+import Metal
 import SteelControl
 import SteelCore
 import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
-/// Everything a `SimulationSession` needs to simulate and draw one scene: the compiled model and
-/// its initial state, solver settings, timing, the controller and the visuals.
+/// Everything a `SimulationSession` needs to simulate and draw one scene, loaded for one solve
+/// mode: where its solver comes from, its initial state, solver settings, timing, the controller
+/// and the visuals. The session asks it for a solver and never looks at which one it got.
 public struct SimulationContent {
+    /// Where the solver comes from: a compiled model, which the serial solvers step and the
+    /// colored step packs; or a scene packed for the colored step as its source describes it (a
+    /// scene folder, a scene description), which may have no model at all.
+    public enum Source {
+        case model(SteelModel)
+        case scene(ColoredSceneInput)
+    }
+
     /// The demo name or scene folder name.
     public var name: String
-    public var model: SteelModel
+    public var source: Source
+    /// The solve mode the content was loaded for.
+    public var mode: SteelSolveMode
+    /// The state the scene starts from, in the source's joint layout.
     public var initialState: SteelState
     public var options: SteelOptions
     /// Row capacity to start with; the session grows it when a step overflows it.
@@ -23,7 +36,7 @@ public struct SimulationContent {
     public var controlSubsteps: Int
     public var controller: Controller?
     public var visuals: VisualScene
-    /// Which bodies the mouse spring may pull.
+    /// Which bodies the mouse spring may pull, for content from a model.
     public var draggable: DragPolicy
     /// What was approximated or left out when the scene was loaded, for the user to see.
     public var notes: [String]
@@ -36,15 +49,20 @@ public struct SimulationContent {
     /// Builds this content again with other choices (world count, contact source), which resets
     /// the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
+    /// Of a packed scene: which bodies a pull may act on, from the scene's own policy.
+    private var draggableBodies: [Bool] = []
 
+    /// Content from a compiled model, for the serial solvers or, in the colored mode, for the
+    /// colored step packed from the model.
     public init(
         name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
         capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
         controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
-        contacts: DemoContacts? = nil
+        contacts: DemoContacts? = nil, mode: SteelSolveMode = .serial
     ) {
         self.name = name
-        self.model = model
+        source = .model(model)
+        self.mode = mode
         self.initialState = initialState
         self.options = options
         self.capacity = capacity
@@ -58,12 +76,125 @@ public struct SimulationContent {
         self.contacts = contacts
     }
 
-    public var worlds: Int { model.worldCount }
+    /// A scene packed for the colored step, which steps it a frame of the scene's at a time.
+    public init(
+        name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil,
+        notes: [String] = []
+    ) {
+        self.name = name
+        source = .scene(scene)
+        mode = .colored
+        initialState = scene.initialState
+        options = SteelOptions()
+        options.iterations = scene.iterations
+        options.velocityIterations = Int(scene.options.velocityIterations)
+        capacity = SteelCapacity()
+        frameDt = Float(1 / scene.framesPerSecond)
+        substeps = scene.substeps
+        // No controller runs on the host: any substep count goes.
+        controlSubsteps = 1
+        controller = nil
+        self.visuals = visuals
+        self.collisionVisuals = collisionVisuals
+        draggable = .undriven
+        draggableBodies = scene.draggableBodies
+        self.notes = notes
+    }
+
+    /// The compiled model, for content that has one.
+    public var model: SteelModel? {
+        if case .model(let model) = source { return model }
+        return nil
+    }
+    public var worlds: Int { model?.worldCount ?? 1 }
+    /// Bodies per world in the solver's shared layout.
+    public var bodiesPerWorld: Int {
+        switch source {
+        case .model(let model): return model.bodyCount / max(model.worldCount, 1)
+        case .scene(let scene): return scene.sharedBodies ?? scene.bodies.count
+        }
+    }
+    /// The shape of the state a controller reads and writes.
+    public var layout: ControlLayout {
+        ControlLayout(
+            worlds: worlds, coordinatesPerWorld: initialState.q.count / worlds,
+            dofsPerWorld: initialState.qd.count / worlds)
+    }
+    public var gravity: SIMD3<Float> {
+        switch source {
+        case .model(let model): return model.gravity
+        case .scene(let scene): return SIMD3<Float>(scene.gravity)
+        }
+    }
+    /// Whether the mouse spring may pull solver body `body` (global index).
+    public func canGrab(body: Int) -> Bool {
+        switch source {
+        case .model(let model): return model.isDraggable(body, policy: draggable)
+        case .scene: return draggableBodies.indices.contains(body) && draggableBodies[body]
+        }
+    }
+    /// The mass of solver body `body`, which sets the mouse spring's gains.
+    public func mass(of body: Int) -> Float {
+        switch source {
+        case .model(let model): return model.bodyMass[body]
+        case .scene(let scene): return Float(scene.bodies[body].mass)
+        }
+    }
+    /// The backends the content runs on: the colored step runs on Metal.
+    public func runs(on backend: DemoBackend) -> Bool { mode == .serial || backend == .metal }
+
+    /// Makes the solver for `settings`. One from a model starts from `state`; a packed scene's
+    /// colored step starts over from the scene's own initial state (`restartsOnRebuild`).
+    public func makeSolver(
+        settings: SimulationSettings, state: SteelState, capacity: SteelCapacity
+    ) throws
+        -> any SteelSolving
+    {
+        do {
+            switch source {
+            case .model(let model):
+                return try DemoSolver.make(
+                    model: settings.model(model), state: state, options: settings.options(loaded: options),
+                    capacity: capacity, mode: mode, backend: settings.backend, contacts: contacts,
+                    articulatedContactResponse: settings.articulatedContactResponse, frameDuration: frameDt,
+                    substeps: settings.substeps, name: name)
+            case .scene(let scene):
+                guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
+                    throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
+                }
+                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(scene), device: device)
+                guard solver.setOptions(settings.options(loaded: options)) else {
+                    throw ViewerError.invalidArgument(
+                        "\(name) compiles its velocity iterations, and the iteration its friction starts at, into the colored step's kernels"
+                    )
+                }
+                _ = solver.setGravity(gravity * settings.gravityScale)
+                return solver
+            }
+        } catch let error as ViewerError {
+            throw error
+        } catch {
+            throw ViewerError.simulation("cannot create the \(settings.solverName) solver for \(name): \(error)")
+        }
+    }
+    /// Whether a new solver starts the scene over rather than from the state it is given.
+    public var restartsOnRebuild: Bool {
+        if case .scene = source { return true }
+        return false
+    }
 
     /// What a reload may change.
     public var choices: ContentChoices { ContentChoices(worlds: worlds, contacts: contactSource) }
     /// The demo contact source the content was built with (nil: not a demo).
     public var contactSource: DemoContactSource?
+    /// Whether the content can be built again with other choices (world count, contact source).
+    public var canReload: Bool { reload != nil }
+    public func reloaded(_ choices: ContentChoices) throws -> SimulationContent {
+        guard let reload else { throw ViewerError.invalidArgument("\(name) cannot be rebuilt with other choices") }
+        var rebuilt = try reload(choices)
+        rebuilt.reload = reload
+        return rebuilt
+    }
     /// Solver step length in seconds.
     public var solverDt: Float { frameDt / Float(substeps) }
 }

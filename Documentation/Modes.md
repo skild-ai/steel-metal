@@ -29,6 +29,24 @@ References below are `file:line` at the commits of this change. Newton sources a
 commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):
 `solver_steel.py` is abbreviated `ss`, `kernels.py` `k`, `cpu_fallback.py` `cf`.
 
+## One interface for every solver
+
+Every solver shares `SteelSolving` (Sources/SteelMetal/SteelSolving.swift) with whoever drives it:
+the CPU reference, the serial Metal solver, the resident loop and the colored step. Through it a
+driver advances frames, reads the joint state (`download`), sets the drive targets and applied
+forces (`uploadControls`), resets (`upload`), takes body poses (`publishPoses`, into two buffers
+of `float4` the driver owns), pulls a body (`setPull`, for the solvers that do it themselves) and
+changes options and gravity in place where the solver allows. The shared state has one layout, the
+model's: a `SteelState` and the body order of the solver's bodies. Everything else (rows,
+contacts, schedules, warm starts, the colored step's buffer table and kernel constants) belongs to
+each solver, which allocates it when it is made; none of it is public.
+
+`DemoSolver.make` picks the solver for a mode and a backend, and nothing that steps one depends
+on which it got: the headless runner, the benchmark and the viewer's one `SimulationSession` drive
+any of them the same way. Content says where its solver comes from: a compiled model, which every
+solver takes (the colored step packs it, `ColoredSceneInput(model:)`), or a scene packed for the
+colored step from its own source (a scene folder, a scene description), which may have no model.
+
 ## Parity matrix
 
 Status: **same** (same algorithm), **equivalent** (same algorithm structure, differences listed),

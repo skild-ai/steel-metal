@@ -1,7 +1,7 @@
 import Foundation
 
 /// A buffer of the colored step. The raw value is the buffer's name in the scene layout.
-public enum ColoredBuffer: String, CaseIterable, Sendable {
+enum ColoredBuffer: String, CaseIterable, Sendable {
     /// Static scene data read as floats: bodies, shapes, hull tables, joints.
     case sceneFloats = "statF"
     /// Static scene data read as unsigned integers: hull topology, collision filters, tables.
@@ -29,7 +29,7 @@ public enum ColoredBuffer: String, CaseIterable, Sendable {
 }
 
 /// The step parameters a scene fixes, apart from the clock.
-public struct ColoredStepSettings: Equatable, Sendable {
+struct ColoredStepSettings: Equatable, Sendable {
     public var baumgarte: Float
     public var maxDepenetration: Float
     public var warmStartScale: Float
@@ -55,7 +55,7 @@ public struct ColoredStepSettings: Equatable, Sendable {
 /// A scene packed for the colored step: the constants its kernels are compiled with, and the size
 /// and initial contents of every buffer.
 public struct ColoredPackedScene: Sendable {
-    public struct Contents: Equatable, Sendable {
+    struct Contents: Equatable, Sendable {
         /// Size in bytes.
         public var size: Int
         /// Initial bytes, or nil for a buffer that starts zeroed.
@@ -69,38 +69,50 @@ public struct ColoredPackedScene: Sendable {
 
     public var name: String
     /// Scene constants by name. Names starting with `F_` are floats; the rest are unsigned integers.
-    public var constants: [String: Double]
-    public var buffers: [ColoredBuffer: Contents]
+    var constants: [String: Double]
+    var buffers: [ColoredBuffer: Contents]
     public var framesPerSecond: Double
     public var gravity: SIMD3<Float>
     public var substeps: Int
     public var iterations: Int
-    public var settings: ColoredStepSettings
-    /// Per body, whether the mouse spring may pull it: free bodies and the movable links of
-    /// articulations without drives (or of every articulation when the scene says so); never
-    /// kinematic bodies, and none when the scene turns dragging off.
-    public var draggableBodies: [Bool]
+    var settings: ColoredStepSettings
     /// Capacities of the working buffers. A frame that needs more than one stops the process
     /// (`ColoredSolver.requireCapacity`).
     public var capacity: ColoredScenePacker.Capacities
     /// Where the input's joint coordinates and dofs are in the step's own numbering.
-    public var jointLayout = JointLayout()
+    var jointLayout = JointLayout()
 
     /// The step numbers the coordinates and dofs of articulated joints by articulation, and holds
     /// a lone free joint's body as a free body, with no joint coordinates at all.
-    public struct JointLayout: Sendable {
+    struct JointLayout: Sendable {
         /// Per coordinate and per dof of the input, in its joints' order: the step's index, or -1
         /// for a free body's joint.
         public var coordinate: [Int] = []
         public var dof: [Int] = []
-        /// The free bodies: the input coordinate and dof their joint starts at, and the body.
-        public var freeBodies: [(coordinate: Int, dof: Int, body: Int)] = []
+        /// The free joints rooted in the world: those the step holds as free bodies, and the
+        /// floating bases of articulations.
+        public var freeRoots: [FreeRoot] = []
         public init() {}
     }
 
-    public init(
+    /// A free joint rooted in the world. Its coordinates are the joint's transform and its rates
+    /// the linear velocity of the body's centre of mass and the angular velocity, both in the
+    /// parent frame's axes: the serial model's convention.
+    struct FreeRoot: Sendable {
+        /// Where the joint's coordinates and dofs start in the input's numbering.
+        public var coordinate: Int, dof: Int
+        public var body: Int
+        /// Whether the body is the base of an articulation, which the step numbers like any link.
+        public var floating: Bool
+        public var parentFrame: ColoredSceneInput.Pose, childFrame: ColoredSceneInput.Pose
+    }
+    /// The leading bodies that belong to the shared layout; the step may hold more after them
+    /// (bodies on a prescribed rotation).
+    var sharedBodyCount = 0
+
+    init(
         name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,
-        gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings, draggableBodies: [Bool],
+        gravity: SIMD3<Float>, substeps: Int, iterations: Int, settings: ColoredStepSettings,
         capacity: ColoredScenePacker.Capacities
     ) {
         self.name = name
@@ -111,9 +123,10 @@ public struct ColoredPackedScene: Sendable {
         self.substeps = substeps
         self.iterations = iterations
         self.settings = settings
-        self.draggableBodies = draggableBodies
         self.capacity = capacity
     }
 
     public var bodyCount: Int { Int(constants["NB"] ?? 0) }
+    /// Collision shapes, the ground among them.
+    public var shapeCount: Int { Int(constants["NS"] ?? 0) }
 }

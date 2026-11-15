@@ -19,6 +19,15 @@ public struct SteelState {
     public var targetVel: [Float]
     public var appliedTau: [Float]
 
+    /// A state in any joint layout, at rest with no applied forces.
+    public init(q: [Float], qd: [Float], targetPos: [Float], targetVel: [Float]) {
+        self.q = q
+        self.qd = qd
+        self.targetPos = targetPos
+        self.targetVel = targetVel
+        appliedTau = Array(repeating: 0, count: qd.count)
+    }
+
     public init(model: SteelModel) {
         q = model.initialQ
         qd = model.initialQd

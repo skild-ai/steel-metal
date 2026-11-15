@@ -50,7 +50,7 @@ public enum NewtonSceneFolderLoader {
     /// The folder for the colored step: its input (the folder's own model, so nothing is compiled
     /// for the serial solvers and their limits do not apply) and what the viewer draws, attached
     /// to the folder's bodies in their own frames.
-    public static func loadColored(_ request: ContentLoadRequest) throws -> ColoredSceneContent {
+    public static func loadColored(_ request: ContentLoadRequest) throws -> SimulationContent {
         let name = request.url.standardizedFileURL.lastPathComponent
         guard request.worlds == 1 else {
             throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
@@ -69,10 +69,11 @@ public enum NewtonSceneFolderLoader {
             var collisionVisuals = VisualScene(description: description, collisionOnly: true)
             visuals.camera = camera(authored: visuals.camera)
             collisionVisuals.camera = visuals.camera
-            return ColoredSceneContent(
-                name: name, scene: try ColoredSceneInput(newtonScene: scene), visuals: visuals,
-                collisionVisuals: collisionVisuals, notes: notes,
-                playsBakedTargets: request.runsController)
+            var input = try ColoredSceneInput(newtonScene: scene)
+            // Without its controller the scene's drives hold the targets it starts with.
+            if !request.runsController { input.bakedTargets = nil }
+            return SimulationContent(
+                name: name, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes)
         } catch let error as ViewerError {
             throw error
         } catch {

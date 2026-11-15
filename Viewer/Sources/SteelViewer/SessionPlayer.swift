@@ -9,7 +9,7 @@ import SteelViewerRender
 /// `ConcurrentSessionPlayer`, which steps on a thread of its own.
 @MainActor
 public final class SessionPlayer: Player {
-    public let session: any PlayableSession
+    public let session: SimulationSession
     public let renderScene: RenderScene
     public var isPlaying: Bool
     public var speed: Double = 1 {
@@ -32,7 +32,7 @@ public final class SessionPlayer: Player {
     /// Whether the session lets the mouse spring pull any body.
     private let canPullAny: Bool
 
-    public init(session: any PlayableSession, renderScene: RenderScene, playing: Bool) {
+    public init(session: SimulationSession, renderScene: RenderScene, playing: Bool) {
         self.session = session
         self.renderScene = renderScene
         isPlaying = playing

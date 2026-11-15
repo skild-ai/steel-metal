@@ -179,12 +179,13 @@ var options = workload.options
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
 
-/// The solver a frame steps: `DemoSolver` (exactly what the viewer runs), or the resident loop and
-/// the Metal solver built the way `DemoSolver` builds them, which expose the profiling hooks.
+/// The solver a frame steps: the one `DemoSolver` makes (exactly what the viewer runs), or the
+/// resident loop and the Metal solver built the way `DemoSolver` builds them, which expose the
+/// profiling hooks.
 enum Stepper {
     case resident(SteelResidentSolver)
     case metal(SteelMetalSolver)
-    case demo(DemoSolver)
+    case demo(any SteelSolving)
 }
 
 func makeSolver() throws -> Stepper {
@@ -205,7 +206,7 @@ func makeSolver() throws -> Stepper {
         return .metal(solver)
     }
     return .demo(
-        try DemoSolver(
+        try DemoSolver.make(
             model: workload.model, state: hostState, options: options, capacity: capacity,
             backend: backend, contacts: workload.contacts))
 }
@@ -221,7 +222,7 @@ func advance(_ steps: Int) throws -> Double {
         try m.run(steps: steps, dt: workload.dt)
         return m.lastGPUTime
     case .demo(let d):
-        try d.advance(substeps: steps, dt: workload.dt)
+        try d.advance(frames: 1, substeps: steps, dt: workload.dt)
         return d.lastGPUTime ?? .nan
     }
 }

@@ -126,8 +126,8 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertThrowsError(try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
         // actuatorload's arms are driven: only .all may pull them.
         let demo = try SimulationContent.demo(named: "actuatorload", configuration: NewtonFixtures.configuration())
-        XCTAssertTrue(demo.model.isDraggable(0, policy: .all))
-        XCTAssertFalse(demo.model.isDraggable(0, policy: .undriven))
+        XCTAssertTrue(try XCTUnwrap(demo.model).isDraggable(0, policy: .all))
+        XCTAssertFalse(try XCTUnwrap(demo.model).isDraggable(0, policy: .undriven))
         XCTAssertEqual(NewtonSceneFolderLoader.dragPolicy(nil), .undriven)
     }
 

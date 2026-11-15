@@ -67,14 +67,20 @@ public final class ColoredSolver {
     public let scene: ColoredPackedScene
     public let device: MTLDevice
     public private(set) var frame = 0
+    /// Seconds a frame simulates, in `substeps` steps. Starts at the scene's.
+    var frameDuration: Double
+    /// Simulated seconds since creation or the last reset.
+    public var time = 0.0
+    /// GPU seconds of the last frame that `advance` stepped.
+    var lastAdvanceGPUSeconds: Double?
     /// Substeps per frame, from 1 to `ColoredScenePacker.Capacity.substeps`. Starts at the scene's.
-    public var substeps: Int {
+    var substeps: Int {
         didSet { precondition((1...ColoredScenePacker.Capacity.substeps).contains(substeps), "substeps out of range") }
     }
     /// Solver iterations per substep. Starts at the scene's.
-    public var iterations: Int
+    var iterations: Int
     /// Gravity. Starts at the scene's.
-    public var gravity: SIMD3<Float>
+    var gravity: SIMD3<Float>
     /// Contacts are detected once per frame, from each body's motion at that moment. With a slack,
     /// they are detected again within the frame when a body leaves the path that motion gave it
     /// by more than this fraction of its bounding radius, so a contact the candidates missed is
@@ -82,12 +88,9 @@ public final class ColoredSolver {
     /// pouring bodies that is most substeps. Nil: once per frame only, and such a contact is found
     /// at the next frame.
     public var detectionSlack: Float?
-    /// Whether the scene's baked joint targets drive its joints. Turn off to leave the targets
-    /// where they are.
-    public var playsBakedTargets = true
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
-    public var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
+    var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
 
     private struct Dispatch {
         let stage: ColoredStage
@@ -148,6 +151,7 @@ public final class ColoredSolver {
         self.scene = scene
         self.device = device
         substeps = scene.substeps
+        frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
         gravity = scene.gravity
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
@@ -371,6 +375,8 @@ public final class ColoredSolver {
         buffers[.counters]!.contents().storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
         narrowGroups = 1024
         frame = 0
+        time = 0
+        lastAdvanceGPUSeconds = nil
         substepCount = 0
         phase = 0
         pick = nil
@@ -378,18 +384,18 @@ public final class ColoredSolver {
 
     /// The buffer holding body poses: for body b, its centre of mass at float4 index `2 b` and its
     /// orientation (x, y, z, w) at `2 b + 1`.
-    public var poses: MTLBuffer { buffers[.poses]! }
+    var poses: MTLBuffer { buffers[.poses]! }
 
     /// Body b's frame in the world, from its centre-of-mass pose: position and orientation
     /// (x, y, z, w). Reads the poses of the last completed frame.
-    public func bodyFrame(_ body: Int) -> (position: SIMD3<Float>, orientation: SIMD4<Float>) {
+    func bodyFrame(_ body: Int) -> (position: SIMD3<Float>, orientation: SIMD4<Float>) {
         let pose = poses.contents().bindMemory(to: SIMD4<Float>.self, capacity: scene.bodyCount * 2)
         let centre = pose[body * 2], q = pose[body * 2 + 1]
         return (SIMD3(centre.x, centre.y, centre.z) - Self.rotate(q, centreOfMass(body)), q)
     }
 
     /// A body's centre of mass in its own frame.
-    public func centreOfMass(_ body: Int) -> SIMD3<Float> {
+    func centreOfMass(_ body: Int) -> SIMD3<Float> {
         let records = buffers[.sceneFloats]!.contents().bindMemory(
             to: SIMD4<Float>.self, capacity: bodyTable + scene.bodyCount * 8)
         let record = records[bodyTable + body * 8 + 1]
@@ -401,10 +407,9 @@ public final class ColoredSolver {
         return v + 2 * simd_cross(u, simd_cross(u, v) + q.w * v)
     }
 
-    /// The joint coordinates and rates of the last finished frame, in the input's layout. A free
-    /// body's are its origin's pose and its origin's linear and its angular velocity. Call with no
-    /// frame in flight.
-    public func readJointState(coordinates: inout [Float], rates: inout [Float]) {
+    /// The joint coordinates and rates of the last finished frame, in the input's layout and the
+    /// serial model's conventions (`ColoredPackedScene.FreeRoot`). Call with no frame in flight.
+    func readJointState(coordinates: inout [Float], rates: inout [Float]) {
         let layout = scene.jointLayout
         let state = buffers[.articulations]!.contents().assumingMemoryBound(to: Float.self)
         let firstCoordinate = Int(scene.constants["A_Q"] ?? 0), firstRate = Int(scene.constants["A_QD"] ?? 0)
@@ -413,26 +418,53 @@ public final class ColoredSolver {
         }
         for (index, packed) in layout.dof.enumerated() where packed >= 0 { rates[index] = state[firstRate + packed] }
         let twists = buffers[.twists]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        for free in layout.freeBodies {
-            let frame = bodyFrame(free.body)
-            let linear = twists[free.body * 2], angular = twists[free.body * 2 + 1]
-            let w = SIMD3(angular.x, angular.y, angular.z)
-            // The twist is the centre of mass's; the joint's rate is the origin's.
-            let v =
-                SIMD3(linear.x, linear.y, linear.z)
-                - simd_cross(w, Self.rotate(frame.orientation, centreOfMass(free.body)))
-            for k in 0..<3 {
-                coordinates[free.coordinate + k] = frame.position[k]
-                rates[free.dof + k] = v[k]
-                rates[free.dof + 3 + k] = w[k]
+        func quaternion(_ q: SIMD4<Double>) -> simd_quatf { simd_quatf(vector: SIMD4<Float>(q)) }
+        for root in layout.freeRoots {
+            let frame = bodyFrame(root.body)
+            let toParent = quaternion(root.parentFrame.rotation).inverse
+            var linear = SIMD3<Float>(), angular = SIMD3<Float>()
+            if root.floating {
+                // The step keeps a base's rate at the body's origin; the convention is the centre of mass's.
+                angular = SIMD3(
+                    state[firstRate + layout.dof[root.dof] + 3], state[firstRate + layout.dof[root.dof] + 4],
+                    state[firstRate + layout.dof[root.dof] + 5])
+                let origin = SIMD3(
+                    state[firstRate + layout.dof[root.dof]], state[firstRate + layout.dof[root.dof] + 1],
+                    state[firstRate + layout.dof[root.dof] + 2])
+                linear = origin + simd_cross(angular, Self.rotate(frame.orientation, centreOfMass(root.body)))
+            } else {
+                // A free body's coordinates: the joint's transform, from the body's pose.
+                let pose = simd_quatf(vector: frame.orientation)
+                let child = quaternion(root.childFrame.rotation)
+                let rotation = toParent * pose * child
+                let position = toParent.act(
+                    frame.position + pose.act(SIMD3<Float>(root.childFrame.position))
+                        - SIMD3<Float>(root.parentFrame.position))
+                for k in 0..<3 { coordinates[root.coordinate + k] = position[k] }
+                for k in 0..<4 { coordinates[root.coordinate + 3 + k] = rotation.vector[k] }
+                linear = simd_make_float3(twists[root.body * 2])
+                angular = simd_make_float3(twists[root.body * 2 + 1])
             }
-            for k in 0..<4 { coordinates[free.coordinate + 3 + k] = frame.orientation[k] }
+            linear = toParent.act(linear)
+            angular = toParent.act(angular)
+            for k in 0..<3 {
+                rates[root.dof + k] = linear[k]
+                rates[root.dof + 3 + k] = angular[k]
+            }
         }
+    }
+
+    /// Closures between bodies that have broken since the last reset.
+    var brokenClosures: Int {
+        let count = Int(scene.constants["NPIN"] ?? 0), records = Int(scene.constants["PINR"] ?? 0)
+        let rows = closureRows.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        // The last record of a closure's row holds whether it has broken (Common.metal, ClosureRecord).
+        return (0..<count).filter { rows[$0 * records + records - 1].x != 0 }.count
     }
 
     /// Sets the drives' targets, one position and one velocity per dof in the input's layout. They
     /// hold until set again. Call with no frame in flight.
-    public func setDriveTargets(positions: [Float], velocities: [Float]) {
+    func setDriveTargets(positions: [Float], velocities: [Float]) {
         let state = buffers[.articulations]!.contents().assumingMemoryBound(to: Float.self)
         let firstPosition = Int(scene.constants["A_TGT"] ?? 0), firstVelocity = Int(scene.constants["A_TGTV"] ?? 0)
         for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
@@ -443,14 +475,17 @@ public final class ColoredSolver {
 
     /// Pulls a point of a body, given in the body's frame, toward a target with the mouse spring,
     /// until `releasePick`.
-    public func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
+    func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
         pick = (SIMD4(localPoint - centreOfMass(body), Float(body)), SIMD4(target, 1))
     }
-    public func releasePick() { pick = nil }
+    func releasePick() { pick = nil }
 
     /// Stops the process if a finished frame needed more than a capacity holds: the step would have
     /// gone on without the excess pairs, contacts or rows, and simulated something else than the scene.
     /// Every `step()` checks the frames before it; call this after the last one.
+    /// The stages a frame encodes, for profiling (`stepProfiled`).
+    public var stages: [ColoredStage] { ColoredStage.stages(constants: scene.constants).encoded }
+
     public func requireCapacity() {
         for (name, peak, capacity, key) in statistics.peaks(against: scene.capacity) where peak > capacity {
             fatalError(
@@ -500,7 +535,8 @@ public final class ColoredSolver {
         keepWarm?.frameStarted()
         commands.commit()
         frame += 1
-        phase += 1 / scene.framesPerSecond
+        phase += frameDuration
+        time += frameDuration
         return commands
     }
 
@@ -530,7 +566,8 @@ public final class ColoredSolver {
             }
         }
         frame += 1
-        phase += 1 / scene.framesPerSecond
+        phase += frameDuration
+        time += frameDuration
         return seconds
     }
 
@@ -736,19 +773,19 @@ public final class ColoredSolver {
 
     private func writeParameters(slot: Int, substep: Int) {
         var block = StepParameters()
-        block.dt = Float(1 / scene.framesPerSecond / Double(substeps))
+        block.dt = Float(frameDuration / Double(substeps))
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
         block.parity = UInt32(substepCount % 2)
         block.iterations = UInt32(iterations)
         block.phase = Float(phase)
-        block.frameDt = Float(1 / scene.framesPerSecond)
+        block.frameDt = Float(frameDuration)
         block.baumgarte = scene.settings.baumgarte
         block.maxDepenetration = scene.settings.maxDepenetration
         block.gravity = SIMD4(gravity, 0)
         block.warmStartScale = scene.settings.warmStartScale
         block.targetFrames = scene.settings.targetFrames
-        block.drivenDofs = playsBakedTargets ? scene.settings.drivenDofs : 0
+        block.drivenDofs = scene.settings.drivenDofs
         block.integralCount = scene.settings.integralCount
         block.regularization = scene.settings.regularization
         block.detectionSlack = detectionSlack ?? 0

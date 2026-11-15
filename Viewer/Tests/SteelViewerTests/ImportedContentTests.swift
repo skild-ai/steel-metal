@@ -60,7 +60,7 @@ final class ImportedContentTests: XCTestCase {
                 ])
         }
         let session = try SimulationSession(content: content, backend: .metal)
-        let boxBody = try XCTUnwrap(content.model.bodyCount > 0 ? Optional(content.model.bodyCount - 1) : nil)
+        let boxBody = try XCTUnwrap(content.bodiesPerWorld > 0 ? Optional(content.bodiesPerWorld - 1) : nil)
         let start = session.bodyPoses()[boxBody].position
         try session.step(frames: 300)
         let end = session.bodyPoses()[boxBody].position

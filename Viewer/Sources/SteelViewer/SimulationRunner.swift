@@ -52,9 +52,8 @@ public final class SimulationRunner: @unchecked Sendable {
     /// Length of a real-time factor measurement window.
     static let measurementWindow = 0.5
 
-    private let session: any PlayableSession
+    private let session: SimulationSession
     private let ring: PoseRing
-    private let posesFromSolver: Bool
     private let condition = NSCondition()
     // Guarded by `condition`.
     private var commands: [Command] = []
@@ -63,12 +62,9 @@ public final class SimulationRunner: @unchecked Sendable {
     private var thread: Thread?
 
     /// - Parameters:
-    ///   - posesFromSolver: publish poses from the solver (GPU publication on Metal) rather than
-    ///     from forward kinematics of the host state.
-    public init(session: any PlayableSession, ring: PoseRing, playing: Bool, posesFromSolver: Bool = true) {
+    public init(session: SimulationSession, ring: PoseRing, playing: Bool) {
         self.session = session
         self.ring = ring
-        self.posesFromSolver = posesFromSolver
         shared = Snapshot(
             time: session.time, frame: session.frame, statistics: session.statistics,
             settings: session.settings, isPlaying: playing, speed: 1)
@@ -233,7 +229,7 @@ public final class SimulationRunner: @unchecked Sendable {
         if session.failure == nil {
             let slot = ring.beginWrite()
             do {
-                try FrameProfile.measure(.poses) { try session.publishPoses(into: slot, fromSolver: posesFromSolver) }
+                try FrameProfile.measure(.poses) { try session.publishPoses(into: slot) }
                 ring.endWrite()
             } catch {
                 ring.cancelWrite()

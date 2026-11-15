@@ -24,24 +24,25 @@ public struct ContentLoadRequest: Sendable {
 /// target does not depend on them.
 public enum ContentLoaders {
     public typealias Loader = (ContentLoadRequest) throws -> SimulationContent
-    /// Loads the same source for the colored step.
-    public typealias ColoredLoader = (ContentLoadRequest) throws -> ColoredSceneContent
+    /// Loads the same source as its own scene for the colored step, where the source describes
+    /// more than a compiled model keeps (a scene folder's exact geometry, a description's hulls).
+    public typealias ColoredLoader = (ContentLoadRequest) throws -> SimulationContent
 
     public struct Entry {
         public var command: String
         /// What the command opens, for the usage text.
         public var summary: String
         public var loader: Loader
-        /// Nil for sources the colored step cannot run.
+        /// Nil where the compiled model is all the colored step needs.
         public var coloredLoader: ColoredLoader?
 
-        /// The command's content for `mode`.
-        public func content(_ request: ContentLoadRequest, mode: SteelSolveMode) throws -> ViewerContent {
-            guard mode == .colored else { return .model(try loader(request)) }
-            guard let coloredLoader else {
-                throw ViewerError.invalidArgument("`\(command)` content cannot be loaded for the colored step")
-            }
-            return .colored(try coloredLoader(request))
+        /// The command's content for `mode`: in the colored mode the source's own scene where
+        /// there is one, otherwise the compiled model, which the colored step packs too.
+        public func content(_ request: ContentLoadRequest, mode: SteelSolveMode) throws -> SimulationContent {
+            if mode == .colored, let coloredLoader { return try coloredLoader(request) }
+            var content = try loader(request)
+            content.mode = mode
+            return content
         }
     }
 
@@ -84,7 +85,7 @@ public enum ContentLoaders {
                 }
                 let asset = try load(request)
                 do {
-                    return ColoredSceneContent(
+                    return SimulationContent(
                         name: request.url.lastPathComponent, scene: try SceneCompiler.coloredInput(asset.scene),
                         visuals: VisualScene(description: asset.scene),
                         collisionVisuals: VisualScene(description: asset.scene, collisionOnly: true),

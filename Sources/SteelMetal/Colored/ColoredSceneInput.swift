@@ -81,6 +81,9 @@ public struct ColoredSceneInput: Sendable {
         public var coordinates: [Double] = []
         /// Position targets in the layout of `coordinates`.
         public var targetCoordinates: [Double] = []
+        /// Initial rates, one per dof; empty: at rest. A free joint rooted in the world moves with
+        /// its body's `twist` instead.
+        public var rates: [Double] = []
 
         public init(kind: JointKind, parent: Int, child: Int, articulation: Int, parentFrame: Pose, childFrame: Pose) {
             self.kind = kind
@@ -290,6 +293,9 @@ public struct ColoredSceneInput: Sendable {
     public var framesPerSecond = 60.0
     public var substeps = 1, iterations = 1
     public var bodies: [Body] = []
+    /// The leading bodies a consumer of the step's poses knows; nil: all. A front end that adds
+    /// bodies of its own puts them after these.
+    public var sharedBodies: Int?
     public var joints: [Joint] = []
     public var mimics: [Mimic] = []
     public var closures: [Closure] = []
@@ -303,4 +309,61 @@ public struct ColoredSceneInput: Sendable {
     public var dragging = Dragging.undriven
 
     public init(name: String) { self.name = name }
+}
+
+extension ColoredSceneInput {
+    /// The scene's joint state at the start, in its joints' order: each joint's coordinates,
+    /// rates and drive targets. A free joint rooted in the world takes its body's twist as its
+    /// rates, the centre of mass's linear velocity then the angular velocity, in the axes of its
+    /// parent frame, as the serial model's state does.
+    public var initialState: SteelState {
+        var q: [Float] = [], qd: [Float] = [], targets: [Float] = [], targetRates: [Float] = []
+        for joint in joints {
+            q += joint.coordinates.map(Float.init)
+            let scalar = joint.kind == .prismatic || joint.kind == .revolute || joint.kind == .d6
+            for (k, dof) in joint.dofs.enumerated() {
+                targets.append(scalar && k < joint.targetCoordinates.count ? Float(joint.targetCoordinates[k]) : 0)
+                targetRates.append(Float(dof.targetVelocity))
+            }
+            if joint.kind == .free, joint.parent < 0, let twist = bodies[joint.child].twist {
+                let toParent = simd_quatd(vector: joint.parentFrame.rotation).inverse
+                for part in [toParent.act(twist.linear), toParent.act(twist.angular)] {
+                    qd += [Float(part.x), Float(part.y), Float(part.z)]
+                }
+            } else {
+                qd += joint.rates.isEmpty ? [Float](repeating: 0, count: joint.dofs.count) : joint.rates.map(Float.init)
+            }
+        }
+        return SteelState(q: q, qd: qd, targetPos: targets, targetVel: targetRates)
+    }
+
+    /// Which bodies a pull may act on: free bodies, and the links of an articulation that a joint
+    /// lets move, unless the articulation is driven (all of them when `dragging` is `.all`);
+    /// never a kinematic body, and none when `dragging` is `.none`.
+    public var draggableBodies: [Bool] {
+        var jointsOf: [Int: [Int]] = [:]
+        for (j, joint) in joints.enumerated() where joint.articulation >= 0 {
+            jointsOf[joint.articulation, default: []].append(j)
+        }
+        var movable = [Bool?](repeating: nil, count: bodies.count)
+        var articulationOf = [Int](repeating: -1, count: bodies.count)
+        var driven: [Int: Bool] = [:]
+        for (articulation, members) in jointsOf {
+            // A lone free or distance joint is a free body.
+            if members.count == 1, joints[members[0]].kind == .free || joints[members[0]].kind == .distance { continue }
+            driven[articulation] = members.contains { joints[$0].dofs.contains { $0.stiffness > 0 || $0.damping > 0 } }
+            for j in members {
+                let joint = joints[j]
+                let parentMovable =
+                    joint.parent >= 0 && articulationOf[joint.parent] == articulation && movable[joint.parent] == true
+                movable[joint.child] = !joint.dofs.isEmpty || parentMovable
+                articulationOf[joint.child] = articulation
+            }
+        }
+        return bodies.indices.map { body in
+            if dragging == .none || bodies[body].kinematic { return false }
+            guard let link = movable[body] else { return true }
+            return link && (dragging == .all || driven[articulationOf[body]] != true)
+        }
+    }
 }

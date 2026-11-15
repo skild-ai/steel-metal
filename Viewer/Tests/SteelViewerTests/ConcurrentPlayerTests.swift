@@ -116,7 +116,7 @@ final class ConcurrentPlayerTests: XCTestCase {
                 device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), visuals: content.visuals,
                 worlds: content.worlds, poses: session.bodyPoses())
             let poses = try PoseRing(scene: scene).slots[0]
-            try session.publishPoses(into: poses, fromSolver: true)
+            try session.publishPoses(into: poses)
             XCTAssertLessThan(maxDistance(poses.poses(), session.bodyPoses()), 1e-4, "\(backend)")
         }
     }

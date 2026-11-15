@@ -25,13 +25,13 @@ public final class SceneGallery: ObservableObject {
     /// Called with the window title for what is shown.
     public var onTitleChange: (String) -> Void = { _ in }
 
-    private let load: (URL) throws -> ViewerContent
+    private let load: (URL) throws -> SimulationContent
     /// Whether the scene was playing when the gallery covered it.
     private var resumesPlaying = false
 
     /// `viewer` is the `steel-viewer` executable (it renders the thumbnails); `load` reads a scene
     /// folder for the colored step.
-    public init(index: SceneIndex, viewer: URL, load: @escaping (URL) throws -> ViewerContent) throws {
+    public init(index: SceneIndex, viewer: URL, load: @escaping (URL) throws -> SimulationContent) throws {
         self.index = index
         self.load = load
         thumbnails = try GalleryThumbnails(index: index, viewer: viewer)
@@ -58,7 +58,7 @@ public final class SceneGallery: ObservableObject {
             do {
                 let (content, session) = try await Task.detached {
                     let content = try load(folder)
-                    return (content, try content.makeSession(backend: .metal))
+                    return (content, try SimulationSession(content: content, backend: .metal))
                 }.value
                 let stage = try ViewerStage.session(session, of: content, playing: true, concurrent: true)
                 scene?.model.stage.player.stop()

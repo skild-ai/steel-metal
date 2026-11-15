@@ -1,10 +1,13 @@
+import Metal
+import simd
 import SteelControl
 import SteelCore
 import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
-/// A running simulation: content, a solver backend, the content's controller and a clock.
+/// A running simulation: content, the solver its settings ask for, the content's controller and a
+/// clock. It steps every solve mode and backend the same way, through `SteelSolving`.
 ///
 /// Nothing here draws. A session steps whole frames (`settings.substeps` solver steps each, the
 /// controller running every `content.controlSubsteps` of them) and exposes the state and body poses
@@ -15,8 +18,6 @@ import SteelViewerRender
 /// Not thread-safe: one thread at a time (the viewer's `SimulationRunner` owns it on its thread).
 public final class SimulationSession {
     public let content: SimulationContent
-    /// The backend the session was created with (`settings.backend` is the one in effect).
-    public let backend: DemoBackend
     public let layout: ControlLayout
     /// Host copy of the state after the last frame: coordinates, velocities, time and the controls.
     public private(set) var state: SteelState
@@ -31,18 +32,26 @@ public final class SimulationSession {
     public private(set) var spring: MouseSpring?
     /// The solver settings in effect (`apply(_:)` changes them).
     public private(set) var settings: SimulationSettings
+    /// What the last `apply(_:)` did, in words (nil before any change).
+    public private(set) var lastApplied: String?
 
-    private var solver: DemoSolver
+    private var solver: any SteelSolving
     private var controlStep = 0
-    /// The joint-space forces the spring added at the last substep, removed before the next.
+    /// The joint-space forces the spring added at the last substep, removed before the next, for
+    /// solvers that do not pull bodies themselves.
     private var springForces: [Float] = []
-    /// Forward kinematics only (no contact storage), for body poses.
-    private let kinematics: SteelCPUSolver
+    /// Forward kinematics of the model, for the spring of those solvers.
+    private lazy var kinematics: SteelCPUSolver? = content.model.map {
+        SteelCPUSolver(
+            model: $0, options: content.options, capacity: SteelCapacity(maxRowsPerWorld: 64),
+            contactStorage: .externalOnly)
+    }
+    /// The session's own copy of the body poses, for `bodyPoses()`.
+    private let poseCopy: SteelPoseTarget
 
     public init(content: SimulationContent, backend: DemoBackend) throws {
         self.content = content
-        self.backend = backend
-        layout = ControlLayout(model: content.model)
+        layout = content.layout
         state = content.initialState
         capacity = content.capacity
         settings = SimulationSettings(content: content, backend: backend)
@@ -57,16 +66,26 @@ public final class SimulationSession {
         } catch {
             throw ViewerError.simulation("controller: \(error)")
         }
-        solver = try Self.makeSolver(
-            content, settings: settings, state: content.initialState, capacity: content.capacity)
-        kinematics = SteelCPUSolver(
-            model: content.model, options: content.options,
-            capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        let bytes = max(content.worlds * content.bodiesPerWorld * 16, 16)
+        guard let device = MTLCreateSystemDefaultDevice(),
+            let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
+            let rotations = device.makeBuffer(length: bytes, options: .storageModeShared)
+        else { throw ViewerError.simulation("cannot allocate the session's pose buffers") }
+        poseCopy = SteelPoseTarget(positions: positions, rotations: rotations, posesPerWorld: content.bodiesPerWorld)
+        solver = try content.makeSolver(settings: settings, state: content.initialState, capacity: content.capacity)
     }
 
+    public var name: String { content.name }
+    public var notes: [String] { content.notes }
+    public var worlds: Int { content.worlds }
+    public var bodiesPerWorld: Int { content.bodiesPerWorld }
+    /// Simulated seconds per frame.
+    public var frameDt: Float { content.frameDt }
     /// Simulated seconds since creation or the last reset.
     public var time: Double { state.time }
     public var controller: Controller? { content.controller }
+    /// Seconds per solver substep under the current settings.
+    public var solverDt: Float { content.frameDt / Float(settings.substeps) }
 
     /// Advances `frames` frames. Throws `ViewerError.simulation` on a solver error; the session then
     /// refuses to step until `reset()`.
@@ -78,8 +97,8 @@ public final class SimulationSession {
     /// Grabs solver body `body` (global index) at `localAnchor`, pulling towards `target`.
     /// Throws when the content's drag policy does not allow that body.
     public func grab(_ spring: MouseSpring) throws {
-        guard content.model.isDraggable(spring.body, policy: content.draggable) else {
-            throw ViewerError.invalidArgument("body \(spring.body) cannot be dragged (\(content.draggable))")
+        guard canGrab(body: spring.body) else {
+            throw ViewerError.invalidArgument("body \(spring.body) cannot be dragged")
         }
         self.spring = spring
     }
@@ -90,8 +109,8 @@ public final class SimulationSession {
     /// Lets go; the spring's force is removed at the next substep.
     public func release() { spring = nil }
 
-    /// Whether the drag policy lets the mouse spring pull solver body `body` (global index).
-    public func canGrab(body: Int) -> Bool { content.model.isDraggable(body, policy: content.draggable) }
+    /// Whether the content lets the mouse spring pull solver body `body` (global index).
+    public func canGrab(body: Int) -> Bool { content.canGrab(body: body) }
 
     /// Back to the initial state with cleared solver history; the controller is prepared again.
     public func reset() throws {
@@ -111,19 +130,25 @@ public final class SimulationSession {
     }
 
     /// Every body's pose after the last frame, world-major in solver body order (body `b` of world
-    /// `w` at `w * bodiesPerWorld + b`), from forward kinematics of the host state.
-    public func bodyPoses() -> [Transform] { kinematics.worldPoses(state) }
+    /// `w` at `w * bodiesPerWorld + b`).
+    public func bodyPoses() -> [Transform] {
+        do {
+            try solver.publishPoses(into: poseCopy)
+        } catch {
+            return []
+        }
+        let positions = poseCopy.positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let rotations = poseCopy.rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        return (0..<worlds * bodiesPerWorld).map {
+            Transform(position: simd_make_float3(positions[$0]), rotation: Quat(vector: rotations[$0]))
+        }
+    }
 
-    public var bodiesPerWorld: Int { content.model.bodyCount / content.model.worldCount }
-
-    /// The backend in effect (the settings' backend).
-    public var currentBackend: DemoBackend { settings.backend }
-
-    /// The solver path actually running: backend, articulated contact response,
-    /// options preset when not the loaded ones, and where contacts come from.
+    /// The solver path actually running: mode or backend, articulated contact response, options
+    /// preset when not the loaded ones, and where contacts come from.
     public var solverPath: String {
-        var parts = ["\(settings.backend)"]
-        parts.append("\(settings.articulatedContactResponse.rawValue) response")
+        var parts = [settings.solverName]
+        if settings.mode == .serial { parts.append("\(settings.articulatedContactResponse.rawValue) response") }
         if settings.preset == .newtonSteel { parts.append("Newton SolverSteel options") }
         if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
         parts.append(solver.contactPath)
@@ -139,42 +164,44 @@ public final class SimulationSession {
         ]
     }
 
-    /// What the last `apply(_:)` did, in words (nil before any change).
-    public private(set) var lastApplied: String?
-
-    /// Seconds per solver substep under the current settings.
-    public var solverDt: Float { content.frameDt / Float(settings.substeps) }
-
-    /// Changes the solver settings. Substeps and iterations apply from the next frame; a different
-    /// backend, response, preset or gravity rebuilds the solver from the current state (solver
-    /// history is cleared). On failure the previous settings and solver stay in effect.
+    /// Changes the solver settings. Substeps and iterations apply from the next frame where the
+    /// solver allows; anything else makes a new solver from the current state (solver history is
+    /// cleared), or from the start for content whose solver always starts there. On failure the
+    /// previous settings and solver stay in effect.
     public func apply(_ new: SimulationSettings) throws {
         guard new != settings else { return }
         try new.validate(controlSubsteps: content.controlSubsteps)
-        let rebuilds = new.rebuildsSolver(from: settings)
-        if rebuilds || !solver.setOptions(new.options(loaded: content.options)) {
-            solver.download(into: &state)
-            solver = try Self.makeSolver(content, settings: new, state: state, capacity: capacity)
-            lastApplied =
-                rebuilds
-                ? "solver rebuilt from the current state (history cleared)"
-                : "the resident solver fixes its options at creation: rebuilt from the current state (history cleared)"
-        } else {
+        guard new.mode == content.mode, content.runs(on: new.backend) else {
+            throw ViewerError.invalidArgument(
+                "\(name) was loaded for the \(content.mode) mode on \(content.mode == .colored ? "Metal" : "either backend"); load it again to change that"
+            )
+        }
+        let inPlace =
+            !new.rebuildsSolver(from: settings) && solver.setOptions(new.options(loaded: content.options))
+            && (new.gravityScale == settings.gravityScale || solver.setGravity(content.gravity * new.gravityScale))
+        if inPlace {
             lastApplied = "applied from the next frame"
+        } else {
+            solver.download(into: &state)
+            solver = try content.makeSolver(settings: new, state: state, capacity: capacity)
+            if content.restartsOnRebuild {
+                state = content.initialState
+                frame = 0
+                controlStep = 0
+                lastApplied = "the scene started over: its colored step starts from the scene's initial state"
+            } else {
+                lastApplied = "solver rebuilt from the current state (history cleared)"
+            }
         }
         settings = new
     }
 
-    /// Writes the body poses after the last frame into `poses`: from the solver (`fromSolver`: GPU
-    /// publication on Metal, no state round trip) or from forward kinematics of the host state.
-    /// Both give the same poses up to rounding; headless capture uses the host path, as before.
-    public func publishPoses(into poses: PoseBuffers, fromSolver: Bool) throws {
-        guard fromSolver else { return poses.write(bodyPoses()) }
+    /// Writes the body poses after the last frame into `poses`.
+    public func publishPoses(into poses: PoseBuffers) throws {
         do {
             try solver.publishPoses(
-                into: DemoPoseTarget(
-                    positions: poses.positions, rotations: poses.rotations,
-                    posesPerWorld: poses.posesPerWorld))
+                into: SteelPoseTarget(
+                    positions: poses.positions, rotations: poses.rotations, posesPerWorld: poses.posesPerWorld))
         } catch {
             throw stop("publishing body poses: \(error)")
         }
@@ -186,9 +213,17 @@ public final class SimulationSession {
         var gpuSeconds: Double?
         var done = 0
         let substeps = settings.substeps, solverDt = self.solverDt
+        // A solver that pulls bodies itself takes the spring once a frame; for the others the
+        // session turns it into joint forces every substep.
+        let pulledBySolver = solver.setPull(
+            spring.map { SteelPull(body: $0.body, localPoint: $0.localAnchor, target: $0.target) })
         while done < substeps {
-            // The spring is re-evaluated every substep; the controller keeps its own period.
-            let count = spring != nil ? 1 : content.controlSubsteps - done % content.controlSubsteps
+            // An advance runs up to the next substep where the host acts: every one while the
+            // session pulls a body, the controller's period while one runs, else the whole frame.
+            let count =
+                spring != nil && !pulledBySolver
+                ? 1
+                : content.controller != nil ? content.controlSubsteps - done % content.controlSubsteps : substeps - done
             var controlsChanged = removeSpringForces()
             if let controller = content.controller, done % content.controlSubsteps == 0 {
                 controller.control(
@@ -199,16 +234,19 @@ public final class SimulationSession {
                 controlStep += 1
                 controlsChanged = true
             }
-            controlsChanged = applySpringForces() || controlsChanged
-            if controlsChanged { solver.uploadControls(state) }
+            if !pulledBySolver { controlsChanged = try applySpringForces() || controlsChanged }
+            do {
+                if controlsChanged { try solver.uploadControls(state) }
+            } catch {
+                throw stop("frame \(frame): \(error)")
+            }
             try FrameProfile.measure(.step) { try advance(substeps: count, dt: solverDt) }
             if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
             done += count
-            // The controller and the spring read the state their next step starts from.
-            let needsState = spring != nil || (content.controller != nil && done % content.controlSubsteps == 0)
-            // Every frame ends with the state on the host: row-capacity regrowth restarts from it, and
-            // it costs a copy of q and qd from shared memory (measured at 0.01 ms per frame).
-            if needsState || done == substeps { FrameProfile.measure(.download) { solver.download(into: &state) } }
+            // The state comes back to the host after every advance: the controller and the spring
+            // read it, and row-capacity regrowth restarts from it. It is a copy of q and qd from
+            // shared memory (measured at 0.01 ms per frame).
+            FrameProfile.measure(.download) { solver.download(into: &state) }
         }
         frame += 1
         FrameProfile.shared?.simulated(seconds: Double(content.frameDt))
@@ -228,10 +266,13 @@ public final class SimulationSession {
     }
 
     /// Adds the spring's forces for the current state; true when a body is grabbed.
-    private func applySpringForces() -> Bool {
+    private func applySpringForces() throws -> Bool {
         guard let spring else { return false }
+        guard let kinematics else {
+            throw stop("the solver does not pull bodies, and \(name) has no model to pull them through")
+        }
         let before = state.appliedTau
-        let gains = MouseSpring.gains(mass: content.model.bodyMass[spring.body], dt: solverDt)
+        let gains = MouseSpring.gains(mass: content.mass(of: spring.body), dt: solverDt)
         kinematics.applyPointSpring(
             body: spring.body, localAnchor: spring.localAnchor, worldTarget: spring.target,
             stiffness: gains.stiffness, damping: gains.damping, state: &state)
@@ -242,14 +283,14 @@ public final class SimulationSession {
     private func advance(substeps: Int, dt: Float) throws {
         for _ in 0..<8 {
             do {
-                try solver.advance(substeps: substeps, dt: dt)
+                try solver.advance(frames: 1, substeps: substeps, dt: dt)
                 return
             } catch {
                 guard let demanded = DemoSolver.rowOverflowDemand(error) else {
                     throw stop("frame \(frame): \(error)")
                 }
                 capacity = DemoSetup.grown(capacity, demanded: demanded)
-                solver = try Self.makeSolver(content, settings: settings, state: state, capacity: capacity)
+                solver = try content.makeSolver(settings: settings, state: state, capacity: capacity)
                 statistics.rowCapacityRegrowths += 1
             }
         }
@@ -260,20 +301,5 @@ public final class SimulationSession {
         let error = ViewerError.simulation(message)
         failure = error
         return error
-    }
-
-    private static func makeSolver(
-        _ content: SimulationContent, settings: SimulationSettings, state: SteelState,
-        capacity: SteelCapacity
-    ) throws -> DemoSolver {
-        do {
-            return try DemoSolver(
-                model: settings.model(content.model), state: state,
-                options: settings.options(loaded: content.options), capacity: capacity,
-                backend: settings.backend, contacts: content.contacts,
-                articulatedContactResponse: settings.articulatedContactResponse)
-        } catch {
-            throw ViewerError.simulation("cannot create the \(settings.backend) solver: \(error)")
-        }
     }
 }

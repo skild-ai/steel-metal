@@ -29,12 +29,12 @@ public struct SimulationSettings: Equatable, Sendable {
     /// Multiplies the model's gravity (0 turns it off).
     public var gravityScale: Float
 
-    /// The content's own settings on `backend`.
+    /// The content's own settings, in the mode it was loaded for, on `backend`.
     public init(content: SimulationContent, backend: DemoBackend) {
         substeps = content.substeps
         iterations = content.options.iterations
         velocityIterations = content.options.velocityIterations
-        mode = .serial
+        mode = content.mode
         self.backend = backend
         articulatedContactResponse = .immediate
         preset = .loaded

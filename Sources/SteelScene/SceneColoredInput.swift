@@ -106,16 +106,15 @@ extension SceneCompiler {
                 )
                 return packed
             }
-            // A free root moves with its body's twist; the colored step starts every other joint at rest.
+            // A free root moves with its body's twist, every other joint with its rates.
             if let velocity = source.velocity, velocity.contains(where: { $0 != 0 }) {
-                guard source.kind == .free || source.kind == .distance, source.parent == nil else {
-                    throw builder.fail(
-                        .malformed, "\(location).velocity",
-                        "an initial joint velocity; the colored step starts joints other than free roots at rest")
+                if source.kind == .free || source.kind == .distance, source.parent == nil {
+                    input.bodies[source.child].twist = (
+                        SIMD3(velocity[0], velocity[1], velocity[2]), SIMD3(velocity[3], velocity[4], velocity[5])
+                    )
+                } else {
+                    joint.rates = velocity
                 }
-                input.bodies[source.child].twist = (
-                    SIMD3(velocity[0], velocity[1], velocity[2]), SIMD3(velocity[3], velocity[4], velocity[5])
-                )
             }
             return joint
         }

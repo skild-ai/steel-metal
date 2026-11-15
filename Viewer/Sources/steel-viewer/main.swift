@@ -22,7 +22,7 @@ func listDemos() {
 
 @MainActor
 func run(_ arguments: ViewerArguments) throws {
-    let content: ViewerContent
+    var content: SimulationContent
     let backend = arguments.configuration.backend
     switch arguments.command {
     case .help:
@@ -37,7 +37,7 @@ func run(_ arguments: ViewerArguments) throws {
                 "cannot find the steel-viewer executable, which renders the gallery's thumbnails")
         }
         let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
-            .colored(try NewtonSceneFolderLoader.loadColored(ContentLoadRequest(url: folder)))
+            try NewtonSceneFolderLoader.loadColored(ContentLoadRequest(url: folder))
         }
         ViewerWindow.run(title: "Scenes — steel-viewer") { window in
             gallery.onTitleChange = { [weak window] title in window?.title = "\(title) — steel-viewer" }
@@ -46,22 +46,19 @@ func run(_ arguments: ViewerArguments) throws {
         gallery.stop()
         return
     case .demo(let name):
-        let demo = try SimulationContent.demo(named: name, configuration: arguments.configuration)
-        content = arguments.mode == .colored ? .colored(try ColoredSceneContent(demo)) : .model(demo)
+        content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
+        content.mode = arguments.mode
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        if arguments.mode == .colored {
-            content = try entry.content(request, mode: .colored)
-        } else {
-            var loaded = try entry.loader(request)
-            loaded.reload = { choices in
+        content = try entry.content(request, mode: arguments.mode)
+        if content.mode == .serial {
+            content.reload = { choices in
                 var changed = request
                 changed.worlds = choices.worlds
                 return try entry.loader(changed)
             }
-            content = .model(loaded)
         }
     }
     for note in content.notes { print("note: \(note)") }

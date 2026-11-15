@@ -10,7 +10,7 @@ import XCTest
 /// Scene folders on the colored step through the viewer: the folder is packed and stepped by
 /// `ColoredSolver`, and the viewer only draws it.
 final class ColoredSessionTests: XCTestCase {
-    private func content(_ folder: URL) throws -> ViewerContent {
+    private func content(_ folder: URL) throws -> SimulationContent {
         NewtonSceneFolderLoader.register()
         let entry = try XCTUnwrap(ContentLoaders.entry("scene"))
         return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
@@ -20,7 +20,7 @@ final class ColoredSessionTests: XCTestCase {
     /// backend runs them, because nothing is compiled for those solvers on this path.
     func testScenesTheSerialModelCannotExpressRunOnColored() throws {
         for name in ["d6", "linkages", "ragdoll", "kinematic", "load_friction"] {
-            let session = try content(NewtonFixtures.sceneIO(name)).makeSession(backend: .metal)
+            let session = try SimulationSession(content: content(NewtonFixtures.sceneIO(name)), backend: .metal)
             XCTAssertEqual(session.settings.mode, .colored, name)
             let before = session.bodyPoses()
             try session.step(frames: 30)
@@ -41,8 +41,8 @@ final class ColoredSessionTests: XCTestCase {
 
     func testSettingsChangeWhatTheBackendAllowsAndRefuseTheRest() throws {
         // bounce: a ball dropped onto the ground.
-        let falling = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
-        let session = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
+        let falling = try SimulationSession(content: content(NewtonFixtures.golden("bounce")), backend: .metal)
+        let session = try SimulationSession(content: content(NewtonFixtures.golden("bounce")), backend: .metal)
         var settings = session.settings
         settings.substeps = 2
         settings.gravityScale = 0
@@ -66,11 +66,11 @@ final class ColoredSessionTests: XCTestCase {
 
     func testTheMouseSpringPullsAFreeBody() throws {
         // The golden scenes turn dragging off, and the backend honours that.
-        let fixed = try content(NewtonFixtures.golden("bounce")).makeSession(backend: .metal)
+        let fixed = try SimulationSession(content: content(NewtonFixtures.golden("bounce")), backend: .metal)
         XCTAssertFalse((0..<fixed.bodiesPerWorld).contains { fixed.canGrab(body: $0) })
         XCTAssertThrowsError(try fixed.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
         // kinematic: free boxes beside a kinematic one; the spring pulls the free ones only.
-        let session = try content(NewtonFixtures.sceneIO("kinematic")).makeSession(backend: .metal)
+        let session = try SimulationSession(content: content(NewtonFixtures.sceneIO("kinematic")), backend: .metal)
         XCTAssertFalse(session.canGrab(body: 0))
         let body = try XCTUnwrap((0..<session.bodiesPerWorld).first { session.canGrab(body: $0) })
         try session.step(frames: 5)
@@ -85,13 +85,13 @@ final class ColoredSessionTests: XCTestCase {
     }
 
     func testContentRunsInTheModeItWasLoadedFor() throws {
-        let model = ViewerContent.model(try NewtonFixtures.folder(NewtonFixtures.golden("bounce")))
+        let model = try NewtonFixtures.folder(NewtonFixtures.golden("bounce"))
         XCTAssertEqual(model.mode, .serial)
         XCTAssertTrue(model.runs(on: .cpu) && model.runs(on: .metal))
         let colored = try content(NewtonFixtures.golden("bounce"))
         XCTAssertEqual(colored.mode, .colored)
         XCTAssertFalse(colored.runs(on: .cpu))
-        XCTAssertThrowsError(try colored.makeSession(backend: .cpu)) {
+        XCTAssertThrowsError(try SimulationSession(content: colored, backend: .cpu)) {
             XCTAssertTrue("\($0)".contains("Metal"), "\($0)")
         }
     }
