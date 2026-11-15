@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import SteelMetal
+import SteelNewtonScene
 
 // steel-bench --mode colored: scene folders on the colored step, with the simulation's GPU time
 // per frame (median, 99th percentile, worst, frames over 5 ms). See Documentation/Colored.md.

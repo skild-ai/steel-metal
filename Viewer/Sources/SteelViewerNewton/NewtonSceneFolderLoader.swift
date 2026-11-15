@@ -2,6 +2,7 @@ import Foundation
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO
+import SteelMetal
 import SteelViewer
 
 /// `steel-viewer scene <folder>`: a Newton scene folder (`scene.json` + `scene.bin`) through the
@@ -44,10 +45,9 @@ public enum NewtonSceneFolderLoader {
         }
     }
 
-    /// The folder for the colored backend: only what the viewer draws is read here (visuals and
-    /// collision shapes, attached to the folder's bodies in their own frames); the backend packs
-    /// the folder itself, so nothing is compiled for the serial solvers and their limits do not
-    /// apply.
+    /// The folder for the colored step: its input (the folder's own model, so nothing is compiled
+    /// for the serial solvers and their limits do not apply) and what the viewer draws, attached
+    /// to the folder's bodies in their own frames.
     public static func loadColored(_ request: ContentLoadRequest) throws -> ColoredSceneContent {
         let name = request.url.standardizedFileURL.lastPathComponent
         guard request.worlds == 1 else {
@@ -66,7 +66,7 @@ public enum NewtonSceneFolderLoader {
             var collisionVisuals = VisualScene(description: description, collisionOnly: true)
             visuals.camera = camera(authored: visuals.camera)
             collisionVisuals.camera = visuals.camera
-            return ColoredSceneContent(name: name, folder: request.url.standardizedFileURL, visuals: visuals,
+            return ColoredSceneContent(name: name, scene: try ColoredSceneInput(newtonScene: scene), visuals: visuals,
                                        collisionVisuals: collisionVisuals, notes: notes,
                                        playsBakedTargets: request.runsController)
         } catch let error as ViewerError {

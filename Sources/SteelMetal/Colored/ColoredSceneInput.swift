@@ -1,0 +1,271 @@
+import Foundation
+import simd
+
+/// What the colored step is packed from: one world's bodies, joints, collision shapes and solver
+/// settings, in the units and frames of the scene description. `ColoredScenePacker` lays it out
+/// for the kernels. Front ends build it: a scene description (`SceneCompiler`), or a Newton
+/// scene folder (`SteelNewtonScene`).
+public struct ColoredSceneInput: Sendable {
+    /// A rigid transform: `p_parent = rotation * p_child + position`.
+    public struct Pose: Sendable, Equatable {
+        public var position: SIMD3<Double>
+        /// Unit quaternion (x, y, z, w).
+        public var rotation: SIMD4<Double>
+        public init(position: SIMD3<Double> = .zero, rotation: SIMD4<Double> = SIMD4(0, 0, 0, 1)) {
+            self.position = position
+            self.rotation = rotation
+        }
+    }
+
+    public struct Body: Sendable {
+        public var mass: Double
+        /// Inertia about the centre of mass in the body frame, row-major 3 x 3.
+        public var inertia: [Double]
+        public var centreOfMass: SIMD3<Double>
+        /// World pose of the body's origin.
+        public var pose: Pose
+        /// Centre-of-mass linear and angular velocity in world coordinates, when the body moves at
+        /// the start.
+        public var twist: (linear: SIMD3<Double>, angular: SIMD3<Double>)?
+        /// A prescribed twist and infinite mass.
+        public var kinematic = false
+        public var gravityDisabled = false
+        public var angularDamping = 0.05
+        /// Speed caps; negative for none.
+        public var maxLinearSpeed = -1.0, maxAngularSpeed = -1.0, maxDepenetrationSpeed = -1.0
+
+        public init(mass: Double, inertia: [Double], centreOfMass: SIMD3<Double>, pose: Pose) {
+            self.mass = mass
+            self.inertia = inertia
+            self.centreOfMass = centreOfMass
+            self.pose = pose
+        }
+    }
+
+    public enum JointKind: Int, Sendable {
+        case prismatic = 0, revolute, ball, fixed, free, distance, d6
+    }
+
+    public struct Dof: Sendable {
+        /// The axis in the joint frame.
+        public var axis: SIMD3<Double>
+        public var armature = 0.0
+        /// The drive: stiffness, damping and effort limit.
+        public var stiffness = 0.0, damping = 0.0, effort = 0.0
+        /// Position bounds; beyond 1e5 in magnitude means none on that side.
+        public var lower = -1e10, upper = 1e10
+        /// At or above 1e5: none.
+        public var velocityLimit = 1e6
+        public var friction = 0.0, frictionLoadCoefficient = 0.0
+        public var passiveDamping = 0.0, springStiffness = 0.0, springReference = 0.0
+        public var targetVelocity = 0.0
+
+        public init(axis: SIMD3<Double>) { self.axis = axis }
+    }
+
+    public struct Joint: Sendable {
+        public var kind: JointKind
+        /// The parent body, or -1 for the world.
+        public var parent: Int
+        public var child: Int
+        /// The articulation the joint belongs to; joints of one articulation are listed parents
+        /// first. Negative: the joint closes a loop.
+        public var articulation: Int
+        /// The joint frame in the parent's frame and in the child's.
+        public var parentFrame: Pose, childFrame: Pose
+        /// Of a D6 joint: how many of its dofs are linear (they come first).
+        public var linearDofs = 0
+        public var dofs: [Dof] = []
+        /// Initial coordinates: one per dof of a prismatic, revolute or D6 joint, a quaternion for
+        /// a ball joint, position and quaternion for a free one.
+        public var coordinates: [Double] = []
+        /// Position targets in the layout of `coordinates`.
+        public var targetCoordinates: [Double] = []
+
+        public init(kind: JointKind, parent: Int, child: Int, articulation: Int, parentFrame: Pose, childFrame: Pose) {
+            self.kind = kind
+            self.parent = parent
+            self.child = child
+            self.articulation = articulation
+            self.parentFrame = parentFrame
+            self.childFrame = childFrame
+        }
+    }
+
+    /// A follower joint whose coordinates track a leader's: `q_follower = offset + ratio * q_leader`.
+    public struct Mimic: Sendable {
+        public var follower: Int, leader: Int
+        public var offset: Double, ratio: Double
+        public init(follower: Int, leader: Int, offset: Double, ratio: Double) {
+            (self.follower, self.leader, self.offset, self.ratio) = (follower, leader, offset, ratio)
+        }
+    }
+
+    /// A convex hull in a shape's frame. Faces are polygons, counter-clockwise seen from outside.
+    public struct Hull: Sendable {
+        /// x, y, z per vertex.
+        public var vertices: [Float]
+        /// Outward unit normal and offset per face: `dot(n, x) == d` on the face.
+        public var facePlanes: [Float]
+        /// Where each face starts in `faceVertices`, with the total last.
+        public var faceStart: [UInt32]
+        public var faceVertices: [UInt32]
+        public init(vertices: [Float], facePlanes: [Float], faceStart: [UInt32], faceVertices: [UInt32]) {
+            (self.vertices, self.facePlanes, self.faceStart, self.faceVertices) = (vertices, facePlanes, faceStart, faceVertices)
+        }
+        public var vertexCount: Int { vertices.count / 3 }
+        public var faceCount: Int { faceStart.count - 1 }
+    }
+
+    /// The kind of geometry a shape was made from, by the narrow phase's codes (Newton's
+    /// `GeoType`). A plane is the XY plane of the shape's frame; every other shape collides as its
+    /// hull, and a sphere or capsule also by its analytic form.
+    public enum Geometry: Int, Sendable {
+        case plane = 1, sphere = 3, capsule = 4, ellipsoid = 5, cylinder = 6, box = 7, mesh = 8, cone = 9, convexHull = 10
+    }
+
+    /// A sphere, or a capsule along the shape's Z axis.
+    public struct Round: Sendable {
+        public var isCapsule: Bool
+        public var radius: Double
+        /// Half the length of a capsule's cylindrical part; zero for a sphere.
+        public var halfHeight: Double
+        public init(isCapsule: Bool, radius: Double, halfHeight: Double) {
+            (self.isCapsule, self.radius, self.halfHeight) = (isCapsule, radius, halfHeight)
+        }
+    }
+
+    public struct Shape: Sendable {
+        /// The body the shape is fixed to, or -1 for the world.
+        public var body: Int
+        /// The shape's frame in its body's frame.
+        public var pose: Pose
+        public var geometry: Geometry
+        /// The index of the shape's hull in `hulls`; every shape but a plane has one.
+        public var hull: Int?
+        /// A sphere's or capsule's analytic form, next to its hull.
+        public var round: Round?
+        public var friction: Double
+        public var gap = 0.001
+        public var restitution = 0.0, torsionalFriction = 0.0, rollingFriction = 0.0
+        /// 3: point friction; from 4 torsional and from 6 rolling rows.
+        public var contactDimension = 3
+        /// Contact stiffness and damping, for compliant contacts.
+        public var stiffness = 0.0, damping = 0.0
+        /// The least radius of the contact patch that torsion acts through.
+        public var torsionRadius = 0.0
+        /// 0 meets nothing; a positive group meets itself and negative groups; a negative group
+        /// meets everything but itself.
+        public var group = -1
+        /// The world the shape is in; negative: every world.
+        public var world = -1
+        /// Shapes of one body with the same key share a contact-reduction group. Front ends that
+        /// tell apart an unset material value from a zero put that in the key.
+        public var reductionKey: [Double?] = []
+
+        public init(body: Int, pose: Pose, geometry: Geometry, friction: Double) {
+            self.body = body
+            self.pose = pose
+            self.geometry = geometry
+            self.friction = friction
+        }
+    }
+
+    public enum CombineRule: Int, Sendable { case average = 0, minimum, multiply, maximum }
+    public enum FrictionMode: Int, Sendable { case fixedNormal = 0, bisection, bisectionDeSaxce, coulombNewton }
+
+    /// Solver settings, with the values an unset one takes.
+    public struct Options: Sendable {
+        public var jointLimits = false, jointFriction = false, jointVelocityLimits = false
+        /// Whether a velocity limit joins the dof's other rows or is a row of its own.
+        public var fusedVelocityLimits = true
+        public var velocityLimitActivationFraction = 0.0
+        /// The gap at which a joint limit becomes active; nil: 0.05 with a closing-speed rule.
+        public var jointLimitActivationGap: Double?
+        public var driveRows = false, activeVelocityDrives = false
+
+        public var frictionMode = FrictionMode.fixedNormal
+        public var frictionCombine = CombineRule.average, restitutionCombine = CombineRule.average
+        /// The strength of friction anchors; nil: 0.2.
+        public var frictionAnchorBeta: Double?
+        public var sharedAnchor = false, sharedFrictionAnchor = false
+        public var frictionScale = 1.0
+        /// Position iterations with friction, counted from the last; negative: all of them.
+        public var frictionPositionIterations = -1.0
+        public var frictionGapMax = 1e30
+        /// Torsional and rolling friction on articulated contacts, its cone and creep speed.
+        public var articulatedAngularFriction = false, pyramidalAngularCone = false
+        public var angularFrictionCreepSpeed = 0.0
+        /// Torsional and rolling coefficients of free bodies' contacts; negative: off.
+        public var freeTorsionalFriction = -1.0, freeRollingFriction = -1.0
+
+        public var restitution = true
+        public var restitutionSpeedThreshold = 0.5
+        public var compliance = false
+        public var regularization = 0.0
+        public var warmStart = false
+        public var warmStartDecay = 1.0
+        public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0
+        public var speculativeScale = 1.0, gapGate = 1e30
+        public var bodyPairCellSize = 0.06
+
+        public var momentum = false
+        public var contactsThenJoints = false
+        public var velocityIterations = 0.0
+
+        public var sleeping = false
+        public var sleepLinearThreshold = 0.05, sleepAngularThreshold = 0.15, sleepQuietTime = 0.5
+
+        /// Capacities of the working buffers; nil: sized from the scene (`ColoredScenePacker.Capacities`).
+        public var maxPairs: Int?, maxContacts: Int?, maxBodyPairs: Int?, maxArticulationRows: Int?
+        /// Whether the host sequences the step over many threadgroups; nil: by the scene's size.
+        public var sequenced: Bool?
+
+        public init() {}
+    }
+
+    /// Joint targets sampled once a frame, played by the step itself.
+    public struct BakedTargets: Sendable {
+        public var frames: Int
+        /// The leading dofs the targets drive.
+        public var driven: Int
+        /// `values[frame * driven + dof]`.
+        public var values: [Float]
+        /// Hold each sample for its frame instead of interpolating.
+        public var held = false
+        /// The leading driven dofs that get an integral correction.
+        public var integralCount = 0
+        public init(frames: Int, driven: Int, values: [Float]) { (self.frames, self.driven, self.values) = (frames, driven, values) }
+    }
+
+    /// The one scripted controller: a wheel dof driven so that a fader coordinate follows the
+    /// scene's clock (indices are scene coordinate and dof indices).
+    public struct FaderControl: Sendable {
+        public var faderCoordinate: Int, wheelDof: Int
+        public var travel: Double, maxSpeed: Double
+        public init(faderCoordinate: Int, wheelDof: Int, travel: Double, maxSpeed: Double) {
+            (self.faderCoordinate, self.wheelDof, self.travel, self.maxSpeed) = (faderCoordinate, wheelDof, travel, maxSpeed)
+        }
+    }
+
+    /// Which bodies the mouse spring may pull.
+    public enum Dragging: Sendable { case none, undriven, all }
+
+    public var name: String
+    public var gravity = SIMD3<Double>(0, 0, -9.81)
+    public var framesPerSecond = 60.0
+    public var substeps = 1, iterations = 1
+    public var bodies: [Body] = []
+    public var joints: [Joint] = []
+    public var mimics: [Mimic] = []
+    public var shapes: [Shape] = []
+    public var hulls: [Hull] = []
+    /// Pairs of shapes that never collide.
+    public var excludedShapePairs: [(Int, Int)] = []
+    public var options = Options()
+    public var bakedTargets: BakedTargets?
+    public var control: FaderControl?
+    public var dragging = Dragging.undriven
+
+    public init(name: String) { self.name = name }
+}

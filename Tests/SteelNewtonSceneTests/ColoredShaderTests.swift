@@ -1,10 +1,12 @@
 import Metal
 @testable import SteelMetal
+import SteelNewtonScene
+import SteelSceneIO
 import XCTest
 
 /// Scene folders of the repository's fixtures, for tests that need a packed scene.
 enum ColoredFixtures {
-    static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     static func scene(_ name: String) -> URL { repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)") }
     static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
 }

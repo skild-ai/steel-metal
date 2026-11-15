@@ -6,21 +6,21 @@ import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
-/// A scene folder for the colored backend, with what the viewer draws for it. Bodies are the
-/// folder's, in its order and frames: the backend packs the folder itself.
+/// A scene for the colored step, with what the viewer draws for it. The visuals' bodies are the
+/// scene's, in its order and frames.
 public struct ColoredSceneContent {
     public var name: String
-    public var folder: URL
+    public var scene: ColoredSceneInput
     public var visuals: VisualScene
     public var collisionVisuals: VisualScene?
     public var notes: [String]
     /// Whether the scene's baked joint targets drive its joints.
     public var playsBakedTargets: Bool
 
-    public init(name: String, folder: URL, visuals: VisualScene, collisionVisuals: VisualScene? = nil, notes: [String] = [],
+    public init(name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil, notes: [String] = [],
                 playsBakedTargets: Bool = true) {
         self.name = name
-        self.folder = folder
+        self.scene = scene
         self.visuals = visuals
         self.collisionVisuals = collisionVisuals
         self.notes = notes
@@ -50,7 +50,7 @@ public final class ColoredSession: PlayableSession {
         self.content = content
         guard let device = MTLCreateSystemDefaultDevice() else { throw ViewerError.simulation("no Metal device") }
         do {
-            solver = try ColoredSolver(scene: try ColoredScenePacker.pack(sceneFolder: content.folder), device: device)
+            solver = try ColoredSolver(scene: try ColoredScenePacker.pack(content.scene), device: device)
         } catch {
             throw ViewerError.simulation("cannot create the colored solver for \(content.name): \(error)")
         }

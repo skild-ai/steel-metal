@@ -1,5 +1,7 @@
 import Foundation
 @testable import SteelMetal
+import SteelNewtonScene
+import SteelSceneIO
 import XCTest
 
 /// Checks the packer against reference packings: for each scene, a folder holding `manifest.json`
@@ -26,7 +28,7 @@ final class ColoredScenePackerTests: XCTestCase {
     }
 
     static func differences(scene: URL, reference: URL) throws -> [String] {
-        let packed = try ColoredScenePacker.pack(ColoredSceneFile(folder: scene), capacities: .reference)
+        let packed = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: SteelScene.load(from: scene)), capacities: .reference, sequenced: nil)
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: reference.appendingPathComponent("manifest.json"))) as? [String: Any])
         var differences: [String] = []
         let constants = try XCTUnwrap(manifest["constants"] as? [String: Any])
@@ -35,6 +37,7 @@ final class ColoredScenePackerTests: XCTestCase {
         for (key, value) in constants where !additions.omittedConstants.contains(key) && !hasOwnLayout(key) {
             guard let expected = (value as? NSNumber)?.doubleValue else { differences.append("constant \(key) is not a number in the reference"); continue }
             guard let actual = packed.constants[key] else { differences.append("constant \(key) is missing"); continue }
+            if additions.narrowedSwitches.contains(key), actual == 0, expected == 1 { continue }
             if Float(actual) != Float(expected) { differences.append("constant \(key) is \(actual), reference \(expected)") }
         }
         for key in packed.constants.keys where constants[key] == nil && !additions.constants.contains(key) && !hasOwnLayout(key) {

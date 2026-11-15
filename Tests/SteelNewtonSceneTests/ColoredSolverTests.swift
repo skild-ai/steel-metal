@@ -1,5 +1,8 @@
 import Metal
 @testable import SteelMetal
+import SteelNewtonScene
+import SteelScene
+import SteelSceneIO
 import XCTest
 
 final class ColoredSolverTests: XCTestCase {
@@ -59,12 +62,36 @@ final class ColoredSolverTests: XCTestCase {
     func testBothFormsOfTheStepAgree() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("linkages"), ColoredFixtures.golden("box_drop")] {
-            let file = try ColoredSceneFile(folder: folder)
-            let one = try ColoredSolver(scene: try ColoredScenePacker.pack(file, sequenced: false), device: device, keepsGPUWarm: false)
-            let many = try ColoredSolver(scene: try ColoredScenePacker.pack(file, sequenced: true), device: device, keepsGPUWarm: false)
+            let input = try ColoredSceneInput(newtonScene: SteelScene.load(from: folder))
+            let one = try ColoredSolver(scene: try ColoredScenePacker.pack(input, capacities: nil, sequenced: false), device: device, keepsGPUWarm: false)
+            let many = try ColoredSolver(scene: try ColoredScenePacker.pack(input, capacities: nil, sequenced: true), device: device, keepsGPUWarm: false)
             try step(one, frames: 90)
             try step(many, frames: 90)
             XCTAssertEqual(poses(one), poses(many), "\(folder.lastPathComponent): the two forms differ")
+        }
+    }
+
+    /// A scene folder reaches the colored step directly, and also as the scene description the
+    /// serial solvers compile. The description has hulls of its own for boxes and derives the
+    /// body poses from the joints, so the two are not the same numbers, but they are the same
+    /// scene: after half a second every body is in the same place to a millimetre.
+    func testADescriptionAndItsFolderStepAlike() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for folder in [ColoredFixtures.golden("box_drop"), ColoredFixtures.scene("ragdoll")] {
+            let scene = try SteelScene.load(from: folder)
+            let direct = try ColoredSolver(scene: try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene)), device: device, keepsGPUWarm: false)
+            let description = try NewtonSceneConversion.description(of: scene, lenient: true).description
+            let described = try ColoredSolver(scene: try ColoredScenePacker.pack(SceneCompiler.coloredInput(description)), device: device, keepsGPUWarm: false)
+            XCTAssertEqual(direct.scene.bodyCount, described.scene.bodyCount)
+            try step(direct, frames: 30)
+            try step(described, frames: 30)
+            let a = poses(direct), b = poses(described)
+            XCTAssertTrue(b.allSatisfy(\.isFinite), folder.lastPathComponent)
+            for body in 0..<direct.scene.bodyCount {
+                for axis in 0..<3 {
+                    XCTAssertEqual(a[body * 8 + axis], b[body * 8 + axis], accuracy: 1e-3, "\(folder.lastPathComponent): body \(body), axis \(axis)")
+                }
+            }
         }
     }
 
