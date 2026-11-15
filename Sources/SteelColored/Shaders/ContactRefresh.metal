@@ -25,9 +25,6 @@
 // shapes allow in z and the contact's color in w, and the witness on body a and on body b. The
 // header record holds the candidates found and the contacts the narrow phase emitted.
 
-constant uint refresh_threads = 1024u;
-// The threadgroup size of the loops that run over many threadgroups.
-constant uint update_threads = 256u;
 constant uint candidate_records = 8u;
 // The gap of a contact that reduction dropped: nothing is within it.
 constant float never = -1e30f;
@@ -308,7 +305,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
 }
 
 // One of the stage's loops (step.part) over step.groups threadgroups: each thread takes every
-// (step.groups * update_threads)-th candidate or body. A coloring round's loops return at once
+// (step.groups * wide_threads)-th candidate or body. A coloring round's loops return at once
 // when the round before left nothing uncolored.
 kernel void refresh_wide(REFRESH_ARGUMENTS,
                          constant PrepareStep& step [[buffer(16)]],
@@ -316,7 +313,7 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
                          uint worker [[thread_index_in_threadgroup]]) {
     if (load(&schedule[S_META + 4u]) == 0u) { return; }
     const Refresh stage{scene_f, poses, contacts, schedule, candidates, color_scratch, count_scratch, count_scratch + NBP, coloring_work};
-    const uint first = group.x * update_threads + worker, stride = step.groups * update_threads;
+    const uint first = group.x * wide_threads + worker, stride = step.groups * wide_threads;
     const uint found = uint(candidates[0].x), exact = load(&schedule[S_META + 7u]);
     device atomic_uint* finished = count_scratch + NBP + 1u;
     if (step.part == refresh_store) {
@@ -382,8 +379,8 @@ kernel void contact_update(const device float4* poses [[buffer(2)]],
                            constant uint& groups [[buffer(16)]],
                            uint3 group [[threadgroup_position_in_grid]],
                            uint worker [[thread_index_in_threadgroup]]) {
-    const uint found = uint(candidates[0].x), stride = groups * update_threads;
-    for (uint c = group.x * update_threads + worker; c < found; c += stride) {
+    const uint found = uint(candidates[0].x), stride = groups * wide_threads;
+    for (uint c = group.x * wide_threads + worker; c < found; c += stride) {
         const uint o = 1u + c * candidate_records;
         const float4 ids = candidates[o + 2u];
         const float3 normal = candidates[o + 1u].xyz;

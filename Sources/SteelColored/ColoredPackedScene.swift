@@ -78,7 +78,8 @@ public struct ColoredPackedScene: Sendable {
     /// articulations without drives (or of every articulation when the scene says so); never
     /// kinematic bodies, and none when the scene turns dragging off.
     public var draggableBodies: [Bool]
-    /// Capacities of the working buffers; what exceeds one is dropped and reported.
+    /// Capacities of the working buffers. A frame that needs more than one stops the process
+    /// (`ColoredSolver.requireCapacity`).
     public var capacity: ColoredScenePacker.Capacities
 
     public init(name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,

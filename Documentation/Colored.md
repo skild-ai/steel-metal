@@ -44,10 +44,12 @@ barriers between their steps. From 2400 bodies (`ColoredScenePacker.Capacity.wid
 when `wide_solve` in the scene's `solver` block says so, one threadgroup is too few threads, and
 the host sequences both stages:
 
-- **Prepare**: one threadgroup for what comes before the rows, then the rows, and the units'
-  torsion and patch rows, each as a dispatch over as many threadgroups as there are items, then one
-  threadgroup for the rows of shared bodies and of articulations.
-- **Solve**: the rows of each exact color of a sweep are a dispatch over many threadgroups, and so
+- **Prepare**: the half of the warm-start tables the substep writes is cleared over many
+  threadgroups, one threadgroup does what comes before the rows, then the rows and the units'
+  torsion and patch rows are each a dispatch over many threadgroups, then one threadgroup builds
+  the rows of shared bodies and of articulations.
+- **Solve**: the rows of each exact color of a sweep are a dispatch over many threadgroups (as
+  many colors as the last finished frame had; one threadgroup solves any beyond those), and so
   are the unit loads and the loops over bodies and rows that open and close the solve (the
   response table, the slot table, the warm-start store, integration, friction anchors). Between
   two sweeps one threadgroup does the rest: the batches, joint and articulation rows, propagation.
@@ -60,7 +62,8 @@ colors whatever the dispatched rounds left.
 The host does not know how many colors a substep has, how many rows each holds or how many rounds
 a coloring takes while it encodes, so it sizes those dispatches from the last finished frame; every
 size does all the work, and one threadgroup finishes what got no dispatch. Loops over contacts get
-at most 32 threadgroups, which is as many as an M5 runs at once: more only queue. Both forms share
+at most 32 threadgroups of 256 threads, which is as many as an M5 runs at once: more only queue.
+A color's rows and the loops over bodies get up to 64, since a short loop leaves threads idle. Both forms share
 the kernels' code and do the same arithmetic in the same order: the contacts, their colors and the
 rows are the same. The poses can still differ in a float's last bit, because the kernels are
 compiled with fast math and the compiler rounds the same expression differently in the two forms'
@@ -169,8 +172,8 @@ block's spectrum, which prepare stores with the row.
 
 - **Bodies.** Up to 65534 (a body index is 16 bits of a pair key). Per-body scratch is in
   threadgroup memory while it fits Metal's 32 KB there, about 490 bodies, and in device memory past
-  that. Time grows with the scene: 480 dominoes take about 3 ms a frame, 1920 about 7 ms, and
-  10080 awake ones about 32 ms on an M5 at the scene's own settings (see Large scenes).
+  that. Time grows with the scene: 480 awake dominoes take about 3.5 ms a frame, 1920 about 8 ms
+  and 10080 about 32 ms on an M5 at the scene's own settings (see Large scenes).
 - **Capacities.** Sized from the scene, and each can be set in the `solver` block of `scene.json`:
 
   | Key | Holds | When not set |

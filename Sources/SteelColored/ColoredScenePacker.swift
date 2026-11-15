@@ -3,7 +3,7 @@ import Foundation
 /// Packs a scene folder into the buffers and constants of the colored step.
 ///
 /// The layout is the one the kernels read: static scene tables (`sceneFloats`, `sceneWords`),
-/// poses, articulation state, and the working buffers sized by the fixed capacities below.
+/// poses, articulation state, and the working buffers, sized from the scene (`Capacities`).
 public enum ColoredScenePacker {
     /// Limits that do not depend on the scene.
     public enum Capacity {
@@ -34,7 +34,6 @@ public enum ColoredScenePacker {
     /// - `max_articulation_rows`, contact and limit rows inside articulations: 512.
     public struct Capacities: Equatable, Sendable {
         public var pairs, contacts, units, articulationRows: Int
-        public var unitHash: Int { 2 * units }
         public var warmStartHash: Int { 2 * contacts }
         public var anchorHash: Int { 2 * units }
 
@@ -146,14 +145,19 @@ public enum ColoredScenePacker {
         }
     }
 
-    /// What this packer lays out differently from the reference packing it is checked against: the
-    /// tables of the shared-body scheme, appended to the schedule, a third slot-table record, and
-    /// a row record without the bodies' responses (Common.metal, ResponseBase).
-    static let additions = (constants: ["S_BROWS", "S_SHLIST", "S_SHCNT", "S_SHACC", "NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"], grownBuffers: [ColoredBuffer.schedule],
-                            // The row record: its size, the offsets of its option blocks, and the buffer of them.
-                            rowLayout: (constants: ["ROWS", "PO", "FMO", "TO", "EO", "CO", "MO"], buffer: ColoredBuffer.rows),
-                            // The reference dispatches its narrow phase indirectly; nothing here does.
-                            omittedBuffers: ["indirect"])
+    /// What this packer does differently from the reference packing it is checked against.
+    static let additions = (
+        // Constants the reference has no counterpart for: the batches, the forms of the step, the
+        // links' response records, the broad phase's grid.
+        constants: ["NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y", "F_GRID_Z"],
+        // Tables laid out for this solve: the row record without the bodies' responses
+        // (Common.metal, ResponseBase), and the schedule, whose sections are the ones these
+        // kernels use. Their sizes and offsets are not compared.
+        ownLayout: (constants: ["ROWS", "PO", "FMO", "TO", "EO", "CO", "MO"], constantPrefix: "S_", buffers: [ColoredBuffer.rows, .schedule]),
+        // Constants of the reference that no kernel here reads.
+        omittedConstants: ["NAP", "UH", "SG", "SG32", "LONGEST_FIRST"],
+        // The reference dispatches its narrow phase indirectly; nothing here does.
+        omittedBuffers: ["indirect"])
 
     public static func pack(sceneFolder: URL) throws -> ColoredPackedScene {
         try pack(ColoredSceneFile(folder: sceneFolder))
@@ -541,7 +545,7 @@ public enum ColoredScenePacker {
         let frictionMode = try named("friction_mode", "fixed_normal", among: frictionModes)
         // Contacts are colored in contact order, once per detection; the other order Steel offers
         // (longest first, by row count) needs the rows, which change every substep.
-        let longestFirst = try named("propagation_color_order", "contact", among: ["contact"]) == 1
+        _ = try named("propagation_color_order", "contact", among: ["contact"])
         for (key, standard) in [("enable_bilateral_preelimination", 0.0), ("propagation_same_articulation_rows", 0.0), ("update_mass_matrix_interval", 1.0)] {
             if !options[key].isAbsent && options[key].number != standard { throw ColoredSceneError.unsupported("solver.\(key) = \(options[key].raw ?? "nil")") }
         }
@@ -575,16 +579,16 @@ public enum ColoredScenePacker {
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
-        for (name, words) in [("S_HKEY", capacity.unitHash), ("S_HCNT", capacity.unitHash), ("S_SLOT2U", capacity.unitHash), ("S_CSLOT", maxContacts), ("S_CLOCAL", maxContacts),
-                              ("S_USIZE_TMP", maxUnits), ("S_UKEY", maxUnits), ("S_USIZE", maxUnits), ("S_USTART", maxUnits + 1), ("S_CSTART", palette + 2), ("S_META", 8),
+        for (name, words) in [("S_CSLOT", maxContacts), ("S_CLOCAL", maxContacts),
+                              ("S_UKEY", maxUnits), ("S_USIZE", maxUnits), ("S_USTART", maxUnits + 1), ("S_CSTART", palette + 2), ("S_META", 8),
                               ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts), ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
                               ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts), ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
                               ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount), ("S_UFF", bodyCount + articulationCount),
-                              ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash), ("S_UWOFF", capacity.unitHash), ("S_WALK", maxContacts), ("S_WSLOT", maxContacts + capacity.articulationRows),
-                              // Batches (see Prepare.metal, "Colors and batches"): the rows each body carries,
-                              // the bodies shared in some batch, the rows each body has per batch, and the
+                              ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash), ("S_WSLOT", maxContacts + capacity.articulationRows),
+                              // Batches (see Prepare.metal, "Colors and batches"): the bodies shared in
+                              // some batch, the rows each body has per batch, and the
                               // shared bodies' accumulators.
-                              ("S_BROWS", bodyCount + 1), ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches), ("S_SHACC", max(bodyCount, 1) * 12)] {
+                              ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches), ("S_SHACC", max(bodyCount, 1) * 12)] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
         let scheduleWords = cursor
@@ -610,11 +614,11 @@ public enum ColoredScenePacker {
             "TGT_HELD": scene["targets_held"].isOn ? 1 : 0, "NEST": momentum ? 1 : 0, "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),
             "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches), "NS": Double(shapeCount),
-            "NA": Double(articulationCount), "NAP": Double(max(articulationCount, 1)), "NL": Double(linkCount), "ND": Double(dofCount), "NDP": Double(max(dofCount, 1)),
+            "NA": Double(articulationCount), "NL": Double(linkCount), "ND": Double(dofCount), "NDP": Double(max(dofCount, 1)),
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind, "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
             "MAXDENSE": Double(capacity.articulationRows), "DHDR": Double(denseHeader), "DPS": Double(denseRowSize),
-            "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "UH": Double(capacity.unitHash), "WH": Double(capacity.warmStartHash),
+            "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits), "WH": Double(capacity.warmStartHash),
             "ROWS": Double(rowSize), "RSP": angular ? 24 : 12, "PO": Double(patchOffset), "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
             "PATCH": anchorBeta > 0 ? 1 : 0, "F_ANCHOR_BETA": anchorBeta, "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
             "SHARED": options["contact_shared_anchor"].isOn ? 1 : 0, "FSHARED": sharedFrictionAnchor ? 1 : 0,
@@ -636,11 +640,8 @@ public enum ColoredScenePacker {
             "JFL": dofs.contains { $0.loadCoefficient > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0, "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
             "PYRAMID": options["torsional_rolling_friction_cone"].string == "pyramidal" ? 1 : 0, "CO": Double(complianceOffset), "COMPL": compliance ? 1 : 0,
             "F_CREEP": options["torsional_rolling_friction_creep_speed"].number(or: 0), "F_BP_CELL": try option("body_pair_cell_size", 0.06),
-            "LONGEST_FIRST": longestFirst ? 1 : 0,
             "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels), "F_GRID_CELL": grid.cell,
             "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
-            // SIMD groups of 32 threads, which every Apple GPU has.
-            "SG": 1, "SG32": 1,
             "F_VLIM_FRAC": try option("velocity_limit_activation_fraction", 0),
             "F_JL_GAP": min(activationGap.number(or: 0.05), 1e30), "F_JL_SPEED": activationGap.isAbsent ? 2 : 0,
             "VLIM_FREE": bodies["max_linear_velocity"].isOn || bodies["max_angular_velocity"].isOn ? 1 : 0,

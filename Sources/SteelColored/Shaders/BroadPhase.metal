@@ -88,7 +88,6 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
     }
 }
 
-constant uint offset_threads = 1024u;
 
 // Each bucket's first entry: the running sum of the counts, over one threadgroup.
 kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],

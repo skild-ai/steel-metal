@@ -58,10 +58,9 @@ public struct ColoredStatistics: Equatable, Sendable {
 /// the GPU in between. `step()` returns as soon as the frame is committed, and the body poses in
 /// `poses` are those of the last completed frame.
 public final class ColoredSolver {
+    private typealias Code = ColoredStepCode
     public let scene: ColoredPackedScene
     public let device: MTLDevice
-    /// Whether the GPU is held at its working clock between frames.
-    public var keepsGPUWarm: Bool { keepWarm != nil }
     public private(set) var frame = 0
     /// Substeps per frame, from 1 to `ColoredScenePacker.Capacity.substeps`. Starts at the scene's.
     public var substeps: Int {
@@ -84,8 +83,6 @@ public final class ColoredSolver {
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     public var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
-    /// GPU seconds the last completed frame took.
-    public private(set) var lastFrameGPUSeconds: Double = 0
 
     private struct Dispatch {
         let stage: ColoredStage
@@ -107,7 +104,12 @@ public final class ColoredSolver {
     private let motion: MTLBuffer
     /// Threadgroups of the narrow phase in the frame being encoded.
     private var narrowGroups = 1024
+    /// The stages a substep encodes, in order, and the loop stages of a sequenced step by the
+    /// stage they belong to.
     private var dispatches: [Dispatch] = []
+    private var loopDispatches: [ColoredStage: Dispatch] = [:]
+    /// Threadgroups of 256 threads an M5 runs at once: a loop dispatched over more only queues.
+    private static let concurrentGroups = 32
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
     /// Solve.metal).
     private let sequencesSolve: Bool
@@ -127,7 +129,6 @@ public final class ColoredSolver {
     private var substepCount = 0
     private var phase: Double = 0
     private var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
-    private let completion = NSLock()
     private let bodyTable: Int
     private let keepWarm: GPUKeepWarm?
 
@@ -186,31 +187,31 @@ public final class ColoredSolver {
         let plan: [(ColoredStage, [(Int, ColoredBuffer)], MTLSize?, MTLSize)] = [
             (.shapePoses, [(0, .sceneFloats), (2, .poses)], size((shapes + 63) / 64), size(64)),
             (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size((shapes + 63) / 64), size(64)),
-            (.gridOffsets, [(4, .counters)], size(1), size(1024)),
+            (.gridOffsets, [(4, .counters)], size(1), size(Code.gridOffsetThreads)),
             (.gridFill, [(4, .counters)], size((shapes + 63) / 64), size(64)),
             // A thread per shape and grid level, and one more row for the large shapes.
             (.broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)], size((shapes + 31) / 32, try constant("GRID_LEVELS") + 1), size(32, 1)),
             (.narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil, size(32)),
-            (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / (try constant("CSB"))), size(512)),
+            (.contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / (try constant("CSB"))), size(try constant("CSB") / 2)),
             (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / 1024), size(256)),
             (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
             (.contactReduceWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(256)),
-            (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(1024)),
-            (.contactRefreshWide, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], nil, size(256)),
-            (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(256)),
+             nil, size(Code.wideThreads)),
+            (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(Code.refreshThreads)),
+            (.contactRefreshWide, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], nil, size(Code.wideThreads)),
+            (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(Code.wideThreads)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
             (.prepareWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(256)),
+             nil, size(Code.wideThreads)),
             (.solve, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             size(1), size(256)),
+             size(1), size(Code.solveThreads)),
             (.solveWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
-             nil, size(256)),
+             nil, size(Code.wideThreads)),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
-        for (stage, uses, groups, threads) in plan where stages.contains(stage) {
+        for (stage, uses, groups, threads) in plan where stages.compiled.contains(stage) {
             let descriptor = MTLComputePipelineDescriptor()
             descriptor.computeFunction = try shaders.function(stage, device: device)
             descriptor.maxTotalThreadsPerThreadgroup = threads.width * threads.height
@@ -235,7 +236,9 @@ public final class ColoredSolver {
             if stage == .contactRefresh || stage == .contactRefreshWide { bindings.append((index: 5, buffer: coloringWork)) }
             if stage == .contactRefresh || stage == .contactRefreshWide { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
             if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
-            dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
+            let dispatch = Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads)
+            if stages.encoded.contains(stage) { dispatches.append(dispatch) }
+            if let owner = stages.encoded.first(where: { $0.loops == stage }) { loopDispatches[owner] = dispatch }
         }
         reset()
     }
@@ -249,10 +252,15 @@ public final class ColoredSolver {
             contents.initial?.withUnsafeBytes { target.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, target.length)) }
         }
         memset(jointResponse.contents(), 0, jointResponse.length)
-        // Detection runs in the first substep: the published motion starts as the scene's twists
-        // and the detection flag is set.
+        // Detection runs in the first substep, and the detection flag is set. The motion buffer
+        // starts as a detection at the initial state leaves it (Solve.metal, request_detection):
+        // each body's twist, its twist at the detection, and the position that twist carries.
         memset(motion.contents(), 0, motion.length)
-        scene.buffers[.twists]?.initial?.withUnsafeBytes { motion.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, scene.bodyCount * 32)) }
+        let bodies = scene.bodyCount
+        scene.buffers[.twists]?.initial?.withUnsafeBytes { twists in
+            for copy in 0..<2 { (motion.contents() + copy * bodies * 32).copyMemory(from: twists.baseAddress!, byteCount: min(twists.count, bodies * 32)) }
+        }
+        for body in 0..<bodies { (motion.contents() + bodies * 64 + body * 16).copyMemory(from: buffers[.poses]!.contents() + body * 32, byteCount: 16) }
         buffers[.counters]!.contents().storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
         narrowGroups = 1024
         frame = 0; substepCount = 0; phase = 0; pick = nil
@@ -287,8 +295,6 @@ public final class ColoredSolver {
     public func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
         pick = (SIMD4(localPoint - centreOfMass(body), Float(body)), SIMD4(target, 1))
     }
-    /// Moves the target of the current pick.
-    public func movePick(to target: SIMD3<Float>) { pick?.target = SIMD4(target, 1) }
     public func releasePick() { pick = nil }
 
     /// Stops the process if a finished frame needed more than a capacity holds: the step would have
@@ -326,27 +332,14 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains(dispatch.stage) {
-                if dispatch.stage == .solve && sequencesSolve {
-                    encodeSequencedSolve(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .prepare && sequencesSolve {
-                    encodeSequencedPrepare(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .contactReduce && sequencesSolve {
-                    encodeSequencedReduce(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .contactRefresh && sequencesSolve {
-                    encodeSequencedRefresh(parameterSlot: slot, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
-                } else {
-                    encode(dispatch, parameterSlot: slot, into: encoder)
-                }
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
+                encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
             }
             encoder.popDebugGroup()
         }
         encoder.endEncoding()
         commands.addCompletedHandler { [weak self] finished in
             guard let self else { return }
-            self.completion.lock()
-            self.lastFrameGPUSeconds = finished.gpuEndTime - finished.gpuStartTime
-            self.completion.unlock()
             self.keepWarm?.frameFinished(gpuSeconds: finished.gpuEndTime - finished.gpuStartTime)
             self.inFlight.signal()
         }
@@ -369,21 +362,11 @@ public final class ColoredSolver {
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains(dispatch.stage) {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
                 guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
                     throw ColoredSolverError.device("no command buffer")
                 }
-                if dispatch.stage == .solve && sequencesSolve {
-                    encodeSequencedSolve(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .prepare && sequencesSolve {
-                    encodeSequencedPrepare(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .contactReduce && sequencesSolve {
-                    encodeSequencedReduce(parameterSlot: slot, into: encoder)
-                } else if dispatch.stage == .contactRefresh && sequencesSolve {
-                    encodeSequencedRefresh(parameterSlot: slot, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
-                } else {
-                    encode(dispatch, parameterSlot: slot, into: encoder)
-                }
+                encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
                 encoder.endEncoding()
                 commands.commit()
                 commands.waitUntilCompleted()
@@ -409,172 +392,153 @@ public final class ColoredSolver {
     /// - The loops over contacts (the contact update, the reduction, the coloring, the rows): two
     ///   threads per contact of the last substep, in at most 32 threadgroups, which is as many as
     ///   an M5 runs at once; more only queue.
-    /// - A sequenced solve: a dispatch for each color the last substep used and four more, each
-    ///   with twice the threadgroups that an even share of that substep's contacts would fill, and
-    ///   a thread per contact for the unit loads.
+    /// - A sequenced solve: a dispatch for each exact color of the last substep (one threadgroup
+    ///   solves the batches, and any exact color beyond those), each with twice the threadgroups
+    ///   that an even share of that substep's contacts would fill, and a thread per contact for
+    ///   the unit loads.
     private func chooseDispatchSizes() {
         let words = buffers[.statistics]!.contents().bindMemory(to: UInt32.self, capacity: 16)
         let lastPairs = Int(words[11])
         let wanted = lastPairs == 0 ? 1024 : lastPairs + lastPairs / 4 + 32
         narrowGroups = min(max(wanted, 64), scene.capacity.pairs)
-        let contacts = Int(words[5]), colors = Int(words[6])
-        if contacts > 0 { updateGroups = min(max(2 * contacts / 256, 1), 32) }
-        if colors > 0 { coloringRounds = min(colors + 8, 72) }
+        let contacts = Int(words[5]), colors = Int(words[6]), exactColors = Int(words[13])
+        let widest = Self.concurrentGroups, threads = Code.wideThreads
+        if contacts > 0 { updateGroups = min(max(2 * contacts / threads, 1), widest) }
         if colors > 0 {
-            colorDispatches = (min(colors + 4, sweepSchedule.colors), min(max(2 * contacts / colors / 256, 1), 64), min(max(contacts / 256, 1), 32))
+            coloringRounds = min(colors + 8, 72)
+            colorDispatches = (exactColors, min(max(2 * contacts / colors / threads, 1), 2 * widest), min(max(contacts / threads, 1), widest))
         }
     }
 
-    /// The sweeps of a solve, as the kernels read them (`SweepBits` in Common.metal): the warm
-    /// start, the position iterations (contact rows then joint rows, or both together), then the
+    /// The sweeps of a solve, as the kernels read them (`ColoredStepCode.Sweep`): the warm start,
+    /// the position iterations (contact rows then joint rows, or both together), then the
     /// velocity iterations.
     private var sweeps: [UInt32] {
-        let valid: UInt32 = 1, rows: UInt32 = 2, velocity: UInt32 = 4, momentum: UInt32 = sweepSchedule.momentum ? 8 : 0
-        let contactPhase: UInt32 = 1 << 4, jointPhase: UInt32 = 2 << 4
-        func iteration(_ index: Int) -> UInt32 { UInt32(index) << 8 }
-        var list = [valid]
+        typealias Sweep = Code.Sweep
+        let momentum = sweepSchedule.momentum ? Sweep.momentum : 0
+        func iteration(_ index: Int) -> UInt32 { UInt32(index) << Sweep.iterationShift }
+        var list = [Sweep.valid]
         if sweepSchedule.contactsThenJoints {
-            list += (0..<iterations).map { valid | rows | momentum | contactPhase | iteration($0) }
-            list += (0..<iterations).map { valid | rows | jointPhase | iteration($0) }
+            list += (0..<iterations).map { Sweep.valid | Sweep.rows | momentum | Sweep.contactRows << Sweep.phaseShift | iteration($0) }
+            list += (0..<iterations).map { Sweep.valid | Sweep.rows | Sweep.jointRows << Sweep.phaseShift | iteration($0) }
         } else {
-            list += (0..<iterations).map { valid | rows | momentum | iteration($0) }
+            list += (0..<iterations).map { Sweep.valid | Sweep.rows | momentum | iteration($0) }
         }
-        list += (0..<sweepSchedule.velocityIterations).map { valid | rows | velocity | iteration(iterations + $0) }
+        list += (0..<sweepSchedule.velocityIterations).map { Sweep.valid | Sweep.rows | Sweep.velocity | iteration(iterations + $0) }
         return list
     }
 
-    /// A detection's grouping on a scene of thousands of bodies: one threadgroup groups the
-    /// contacts into units, the eight passes of the reduction each run over many, and one
-    /// threadgroup gives the contacts kept their rows.
-    private func encodeSequencedReduce(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
-        let narrow = dispatches.first { $0.stage == .contactReduce }!, wide = dispatches.first { $0.stage == .contactReduceWide }!
-        func run(_ dispatch: Dispatch, part: UInt32, groups: Int) {
-            encoder.setComputePipelineState(dispatch.pipeline)
-            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
-            var step = (part, UInt32(groups))
-            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
-            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+    /// Encodes a stage of a substep: one dispatch, or on a scene of thousands of bodies the
+    /// stage's sequence of them. Both pipelines of a sequenced stage read the same buffers, which
+    /// are bound once.
+    private func encode(_ dispatch: Dispatch, substep: Int, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+        for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+        encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+        guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, into: encoder) }
+        switch dispatch.stage {
+        case .contactReduce: encodeSequencedReduce(dispatch, loops, into: encoder)
+        case .contactRefresh: encodeSequencedRefresh(dispatch, loops, detects: runs(.contactReduce, inSubstep: substep), into: encoder)
+        case .prepare: encodeSequencedPrepare(dispatch, loops, into: encoder)
+        default: encodeSequencedSolve(dispatch, loops, into: encoder)
         }
-        run(narrow, part: 0, groups: 1)
-        for pass in 0..<8 { run(wide, part: UInt32(pass), groups: updateGroups) }
-        run(narrow, part: 1, groups: 1)
     }
 
-    /// The refresh stage on a scene of thousands of bodies (`RefreshPart` in Common.metal). One
-    /// threadgroup does what every substep needs. In a substep that can detect, the candidates
-    /// are stored and their touching contacts counted over many threadgroups, one threadgroup
-    /// sizes the palette, the coloring rounds follow, three dispatches each, as many as the colors
-    /// of the last finished frame and eight more, one threadgroup colors whatever is left, and
-    /// the colors go to the candidates.
-    private func encodeSequencedRefresh(parameterSlot slot: Int, detects: Bool, into encoder: MTLComputeCommandEncoder) {
-        let narrow = dispatches.first { $0.stage == .contactRefresh }!, wide = dispatches.first { $0.stage == .contactRefreshWide }!
-        func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1) {
-            encoder.setComputePipelineState(dispatch.pipeline)
-            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
-            var step = (part, UInt32(groups))
-            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
-            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
-        }
-        let open: UInt32 = 0, palette: UInt32 = 1, finish: UInt32 = 2, store: UInt32 = 3, count: UInt32 = 4, mark: UInt32 = 5
-        let firstReset: UInt32 = 6, reset: UInt32 = 7, bid: UInt32 = 8, color: UInt32 = 9
-        run(narrow, part: open)
+    /// One dispatch of a sequenced stage: its step (`SolveStep` or `PrepareStep` in Common.metal)
+    /// and its threadgroups.
+    private func run<Step>(_ dispatch: Dispatch, _ step: Step, groups: Int, into encoder: MTLComputeCommandEncoder) {
+        var step = step
+        encoder.setComputePipelineState(dispatch.pipeline)
+        encoder.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
+        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+    }
+    private func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1, into encoder: MTLComputeCommandEncoder) {
+        run(dispatch, (part, UInt32(groups)), groups: groups, into: encoder)
+    }
+
+    /// A detection's grouping: one threadgroup groups the contacts into units, the passes of the
+    /// reduction each run over many, and one threadgroup gives the contacts kept their rows.
+    private func encodeSequencedReduce(_ one: Dispatch, _ loops: Dispatch, into encoder: MTLComputeCommandEncoder) {
+        run(one, part: Code.ReducePart.group.rawValue, into: encoder)
+        for pass in 0..<Code.reducePasses { run(loops, part: UInt32(pass), groups: updateGroups, into: encoder) }
+        run(one, part: Code.ReducePart.rows.rawValue, into: encoder)
+    }
+
+    /// The refresh stage. One threadgroup does what every substep needs. In a substep that can
+    /// detect, the candidates are stored and counted over many threadgroups, one threadgroup
+    /// sizes the palette, the coloring's rounds run over many, one threadgroup colors what they
+    /// left, and the colors are stored over many.
+    private func encodeSequencedRefresh(_ one: Dispatch, _ loops: Dispatch, detects: Bool, into encoder: MTLComputeCommandEncoder) {
+        typealias Part = Code.RefreshPart
+        run(one, part: Part.open.rawValue, into: encoder)
         guard detects else { return }
-        run(wide, part: store, groups: updateGroups)
-        run(wide, part: count, groups: updateGroups)
-        run(narrow, part: palette)
-        run(wide, part: mark, groups: updateGroups)
+        run(loops, part: Part.store.rawValue, groups: updateGroups, into: encoder)
+        run(loops, part: Part.count.rawValue, groups: updateGroups, into: encoder)
+        run(one, part: Part.palette.rawValue, into: encoder)
+        run(loops, part: Part.mark.rawValue, groups: updateGroups, into: encoder)
         for round in 0..<coloringRounds {
-            run(wide, part: round == 0 ? firstReset : reset, groups: updateGroups)
-            run(wide, part: bid, groups: updateGroups)
-            run(wide, part: color, groups: updateGroups)
+            run(loops, part: (round == 0 ? Part.firstReset : Part.reset).rawValue, groups: updateGroups, into: encoder)
+            run(loops, part: Part.bid.rawValue, groups: updateGroups, into: encoder)
+            run(loops, part: Part.color.rawValue, groups: updateGroups, into: encoder)
         }
-        run(narrow, part: finish)
-        run(wide, part: 10, groups: updateGroups)
+        run(one, part: Part.finish.rawValue, into: encoder)
+        run(loops, part: Part.storeColors.rawValue, groups: updateGroups, into: encoder)
     }
 
-    /// A substep's prepare on a scene of thousands of bodies: one threadgroup for what comes
-    /// before the rows, the rows and then the units' torsion and patch rows over many, and one
-    /// threadgroup for what comes after (`PreparePart` in Common.metal).
-    private func encodeSequencedPrepare(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
-        let narrow = dispatches.first { $0.stage == .prepare }!, wide = dispatches.first { $0.stage == .prepareWide }!
-        func run(_ dispatch: Dispatch, part: UInt32, groups: Int) {
-            encoder.setComputePipelineState(dispatch.pipeline)
-            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
-            var step = (part, UInt32(groups))
-            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
-            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
-        }
-        // The tables cleared are twice the contact capacity.
-        run(wide, part: 5, groups: 32)
-        run(narrow, part: 0, groups: 1)
-        run(wide, part: 1, groups: updateGroups)
-        if sweepSchedule.torsion { run(wide, part: 2, groups: colorDispatches.unitGroups) }
-        if sweepSchedule.patches { run(wide, part: 3, groups: colorDispatches.unitGroups) }
-        run(narrow, part: 4, groups: 1)
+    /// A substep's prepare: the warm-start tables are cleared over many threadgroups, one
+    /// threadgroup does what comes before the rows, the rows and then the units' torsion and
+    /// patch rows are built over many, and one threadgroup does what comes after.
+    private func encodeSequencedPrepare(_ one: Dispatch, _ loops: Dispatch, into encoder: MTLComputeCommandEncoder) {
+        typealias Part = Code.PreparePart
+        run(loops, part: Part.clear.rawValue, groups: Self.concurrentGroups, into: encoder)
+        run(one, part: Part.open.rawValue, into: encoder)
+        run(loops, part: Part.rows.rawValue, groups: updateGroups, into: encoder)
+        if sweepSchedule.torsion { run(loops, part: Part.torsion.rawValue, groups: colorDispatches.unitGroups, into: encoder) }
+        if sweepSchedule.patches { run(loops, part: Part.patches.rawValue, groups: colorDispatches.unitGroups, into: encoder) }
+        run(one, part: Part.close.rawValue, into: encoder)
     }
 
-    /// A substep's solve on a scene of thousands of bodies: between two sweeps one threadgroup
-    /// finishes the first and starts the second, the rows of each exact color of a sweep are a
-    /// dispatch over many threadgroups, and so are the loops over bodies and rows that open and
-    /// close the solve.
-    private func encodeSequencedSolve(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
-        let between = dispatches.first { $0.stage == .solve }!, wide = dispatches.first { $0.stage == .solveWide }!
-        let threads = MTLSize(width: 256, height: 1, depth: 1)
-        func bind(_ dispatch: Dispatch) {
-            encoder.setComputePipelineState(dispatch.pipeline)
-            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+    /// A substep's solve: between two sweeps one threadgroup finishes the first and starts the
+    /// second, the rows of each exact color of a sweep are a dispatch over many threadgroups, and
+    /// so are the loops over bodies and rows that open and close the solve.
+    private func encodeSequencedSolve(_ one: Dispatch, _ loops: Dispatch, into encoder: MTLComputeCommandEncoder) {
+        typealias Part = Code.SolvePart
+        typealias Loop = Code.SolveLoop
+        typealias Sweep = Code.Sweep
+        let dispatched = UInt32(colorDispatches.colors)
+        func part(_ part: Part, finishing previous: UInt32 = 0, starting next: UInt32 = 0) {
+            run(one, (previous, next, dispatched, part.rawValue, UInt32(1)), groups: 1, into: encoder)
         }
-        func run(previous: UInt32, next: UInt32, color: Int = 0, groups: Int = 1) {
-            var step = (previous, next, UInt32(colorDispatches.colors), UInt32(truncatingIfNeeded: color), UInt32(groups))
-            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
-            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: threads)
+        func loop(_ color: UInt32, of sweep: UInt32 = 0, groups: Int) {
+            run(loops, (UInt32(0), sweep, dispatched, color, UInt32(groups)), groups: groups, into: encoder)
         }
-        // The loops of WideLoop and the parts of SolvePart (Common.metal).
-        let bodyGroups = min(max(scene.bodyCount / 128, 1), 64), rowGroups = updateGroups
-        let open = 1, joints = 2, close = 3
-        let beginBodies = 0xfffffff0, beginSlots = 0xfffffff1, warmClaim = 0xfffffff2, warmStore = 0xfffffff3
-        let startPoses = 0xfffffff4, integrate = 0xfffffff5, anchors = 0xfffffff6, motion = 0xfffffff7, unitLoads = 0xffffffff
-        bind(between)
-        run(previous: 0, next: 0, color: open)
-        bind(wide)
-        run(previous: 0, next: 0, color: beginBodies, groups: bodyGroups)
-        run(previous: 0, next: 0, color: beginSlots, groups: rowGroups)
+        let bodyGroups = min(max(scene.bodyCount / 128, 1), 2 * Self.concurrentGroups), rowGroups = updateGroups
+        part(.open)
+        loop(Loop.beginBodies.rawValue, groups: bodyGroups)
+        loop(Loop.beginSlots.rawValue, groups: rowGroups)
         var previous: UInt32 = 0
         for sweep in sweeps {
-            bind(between)
-            run(previous: previous, next: sweep)
+            part(.between, finishing: previous, starting: sweep)
             // Joint-phase sweeps have no contact rows.
-            if (sweep >> 4) & 3 != 2 {
-                bind(wide)
-                if sweepSchedule.patches && sweep & 2 != 0 { run(previous: 0, next: sweep, color: unitLoads, groups: colorDispatches.unitGroups) }
-                for index in 0..<colorDispatches.colors { run(previous: 0, next: sweep, color: index, groups: colorDispatches.groups) }
+            if (sweep >> Sweep.phaseShift) & 3 != Sweep.jointRows {
+                if sweepSchedule.patches && sweep & Sweep.rows != 0 { loop(Loop.unitLoads.rawValue, of: sweep, groups: colorDispatches.unitGroups) }
+                for color in 0..<colorDispatches.colors { loop(UInt32(color), of: sweep, groups: colorDispatches.groups) }
             }
             previous = sweep
         }
-        bind(between)
-        run(previous: previous, next: 0)
-        bind(wide)
-        run(previous: 0, next: 0, color: warmClaim, groups: rowGroups)
-        run(previous: 0, next: 0, color: warmStore, groups: rowGroups)
-        if sweepSchedule.patches { run(previous: 0, next: 0, color: startPoses, groups: bodyGroups) }
-        run(previous: 0, next: 0, color: integrate, groups: bodyGroups)
-        bind(between)
-        run(previous: 0, next: 0, color: joints)
-        bind(wide)
-        if sweepSchedule.patches { run(previous: 0, next: 0, color: anchors, groups: rowGroups) }
-        run(previous: 0, next: 0, color: motion, groups: bodyGroups)
-        bind(between)
-        run(previous: 0, next: 0, color: close)
+        part(.between, finishing: previous)
+        loop(Loop.warmClaim.rawValue, groups: rowGroups)
+        loop(Loop.warmStore.rawValue, groups: rowGroups)
+        if sweepSchedule.patches { loop(Loop.startPoses.rawValue, groups: bodyGroups) }
+        loop(Loop.integrate.rawValue, groups: bodyGroups)
+        part(.joints)
+        if sweepSchedule.patches { loop(Loop.anchors.rawValue, groups: rowGroups) }
+        loop(Loop.motion.rawValue, groups: bodyGroups)
+        part(.close)
     }
 
-    private func encode(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+    /// A stage that is one dispatch, with its buffers bound.
+    private func encodeWhole(_ dispatch: Dispatch, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
-        for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-        encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         var groups = dispatch.groups
         if dispatch.stage == .narrowPhase { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
         if dispatch.stage == .contactUpdate {

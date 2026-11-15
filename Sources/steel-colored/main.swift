@@ -93,7 +93,7 @@ for folder in folders {
             var seconds: [ColoredStage: Double] = [:]
             for _ in 0..<profiled { for (stage, time) in try solver.stepProfiled() { seconds[stage, default: 0] += time } }
             let total = seconds.values.reduce(0, +)
-            for stage in ColoredStage.stages(constants: scene.constants) where ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains(stage) {
+            for stage in ColoredStage.stages(constants: scene.constants).encoded {
                 let time = seconds[stage] ?? 0
                 print(String(format: "    %6.3f ms  %5.1f%%  %@", time * 1000 / Double(profiled), 100 * time / total, stage.rawValue))
             }

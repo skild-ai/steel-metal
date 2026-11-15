@@ -85,39 +85,21 @@ static inline uint anchor_hash(uint pair, uint k) { return max(hash(pair * 2u + 
 #endif
 
 // One step of a solve the host sequences (Solve.metal), on scenes too large for one threadgroup.
-// A sweep is a word: sweep_valid, whether it solves rows or applies the warm start, whether it
-// belongs to the velocity pass, whether a momentum step precedes it, its phase and its iteration.
+// The parts and loops a step names (part_*, wide_*, prepare_*, refresh_*, reduce_*), the bits of a
+// sweep's word (sweep_*, phase_*) and the threadgroup sizes (*_threads) are compiled in as
+// constants from ColoredStepCode in ColoredStage.swift, which describes them.
 struct SolveStep {
     uint previous;    // the sweep to finish; 0 at the start of the solve
     uint next;        // the sweep to start, or whose color is solved; 0 at the end of the solve
     uint dispatched;  // the exact colors of a sweep whose rows the host dispatches
-    uint color;       // solve_wide: the color, or a WideLoop; solve: a SolvePart
+    uint color;       // solve_wide: the color, or one of the wide_* loops; solve: one of the part_*
     uint groups;      // solve_wide: the threadgroups dispatched
 };
-// What one threadgroup does in a step: between two sweeps, or the opening of the solve, the
-// joints' integration, or its closing.
-enum SolvePart : uint { part_between = 0, part_open = 1, part_joints = 2, part_close = 3 };
-enum WideLoop : uint {
-    wide_first = 0xfffffff0u,
-    wide_begin_bodies = 0xfffffff0u, wide_begin_slots = 0xfffffff1u, wide_warm_claim = 0xfffffff2u, wide_warm_store = 0xfffffff3u,
-    wide_start_poses = 0xfffffff4u, wide_integrate = 0xfffffff5u, wide_anchors = 0xfffffff6u, wide_motion = 0xfffffff7u,
-    wide_unit_loads = 0xffffffffu,
-};
-// One step of a prepare the host sequences (Prepare.metal).
+// One step of a prepare, a detection's grouping or a refresh the host sequences.
 struct PrepareStep {
-    uint part;    // PreparePart; for the detection's grouping, its part or its reduction pass;
-                  // for the refresh stage, a RefreshPart
-    uint groups;  // prepare_wide: the threadgroups dispatched
+    uint part;    // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
+    uint groups;  // the threadgroups dispatched
 };
-enum PreparePart : uint { prepare_open = 0, prepare_rows = 1, prepare_torsion = 2, prepare_patches = 3, prepare_close = 4, prepare_clear = 5 };
-// The parts of the refresh stage a host sequences (ContactRefresh.metal): the first three run in
-// one threadgroup, the rest are loops over many.
-enum RefreshPart : uint {
-    refresh_open = 0, refresh_palette = 1, refresh_finish = 2,
-    refresh_store = 3, refresh_count = 4, refresh_mark = 5, refresh_first_reset = 6, refresh_reset = 7, refresh_bid = 8, refresh_color = 9,
-    refresh_store_colors = 10,
-};
-enum SweepBits : uint { sweep_valid = 1, sweep_rows = 2, sweep_velocity = 4, sweep_momentum = 8, sweep_phase_shift = 4, sweep_iteration_shift = 8 };
 static inline uint sweep_mode(uint sweep) { return (sweep & sweep_rows) != 0u ? 1u : 0u; }
 static inline uint sweep_phase(uint sweep) { return (sweep >> sweep_phase_shift) & 3u; }
 

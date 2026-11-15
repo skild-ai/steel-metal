@@ -5,8 +5,8 @@ import Metal
 ///
 /// A frame encodes all of its substeps into one compute pass, and every dispatch in it has a size
 /// the host chose: nothing in a frame waits for the CPU. The detection stages run in a frame's
-/// first substep; the later ones start at `contactRefresh`. `prepare` reduces and colors the contacts and builds the rows; `solve` runs the warm
-/// start, every sweep and the integration in one kernel.
+/// first substep; the later ones start at `contactRefresh`. `prepare` builds the rows; `solve`
+/// runs the warm start, every sweep and the integration.
 public enum ColoredStage: String, CaseIterable, Sendable {
     case shapePoses
     /// The broad phase's grid: counts the shapes of each cell, places the cells, lists the shapes.
@@ -64,9 +64,23 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         }
     }
 
-    /// The stages a scene with these constants is stepped with.
-    public static func stages(constants: [String: Double]) -> [ColoredStage] {
-        allCases.filter { ![.solveWide, .prepareWide, .contactReduceWide, .contactRefreshWide].contains($0) || constants["WIDE"] == 1 }
+    /// The stage of a sequenced step that runs this stage's loops over many threadgroups.
+    public var loops: ColoredStage? {
+        switch self {
+        case .contactReduce: return .contactReduceWide
+        case .contactRefresh: return .contactRefreshWide
+        case .prepare: return .prepareWide
+        case .solve: return .solveWide
+        default: return nil
+        }
+    }
+
+    /// The stages a scene with these constants is stepped with, and the ones the host encodes by
+    /// name: a sequenced step's loop stages are dispatched as part of the stage they belong to.
+    public static func stages(constants: [String: Double]) -> (compiled: [ColoredStage], encoded: [ColoredStage]) {
+        let loops = allCases.compactMap(\.loops)
+        let encoded = allCases.filter { !loops.contains($0) }
+        return (constants["WIDE"] == 1 ? allCases : encoded, encoded)
     }
 
     /// The kernel's name in the compiled library.
@@ -91,6 +105,55 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .solveWide: return "solve_wide"
         }
     }
+}
+
+/// The numbers the host and the kernels share: what a dispatch of a sequenced step tells its
+/// kernel to do, how a sweep is written as a word, and the threadgroup sizes. They are defined
+/// here only; the kernels get them as constants, under the names in `macros`.
+enum ColoredStepCode {
+    /// Threads of the solve's threadgroup, of the loops that run over many threadgroups, of the
+    /// refresh stage's one threadgroup and of the grid's prefix sum.
+    static let solveThreads = 256, wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
+    /// Passes of the body-pair reduction.
+    static let reducePasses = 8
+
+    /// What the one threadgroup of a sequenced solve does: finish a sweep and start the next,
+    /// open the solve, integrate the joints, or close it.
+    enum SolvePart: UInt32 { case between, open, joints, close }
+    /// The solve's loops over many threadgroups. They share a field with the color a dispatch
+    /// solves, so they are numbered above every color.
+    enum SolveLoop: UInt32 { case beginBodies = 0xfffffff0, beginSlots, warmClaim, warmStore, startPoses, integrate, anchors, motion, unitLoads }
+    enum PreparePart: UInt32 { case open, rows, torsion, patches, close, clear }
+    /// The parts of a detection's grouping that one threadgroup does, before and after the passes.
+    enum ReducePart: UInt32 { case group, rows }
+    /// The refresh stage: the first three in one threadgroup, the rest loops over many.
+    enum RefreshPart: UInt32 { case open, palette, finish, store, count, mark, firstReset, reset, bid, color, storeColors }
+    /// A sweep as a word: never zero, whether it solves rows or applies the warm start, whether
+    /// it belongs to the velocity pass, whether a momentum step precedes it, then its phase from
+    /// bit 4 and its iteration from bit 8.
+    enum Sweep {
+        static let valid: UInt32 = 1, rows: UInt32 = 2, velocity: UInt32 = 4, momentum: UInt32 = 8
+        static let phaseShift: UInt32 = 4, iterationShift: UInt32 = 8
+        static let allRows: UInt32 = 0, contactRows: UInt32 = 1, jointRows: UInt32 = 2
+    }
+
+    static let macros: [String: UInt32] = [
+        "solve_threads": UInt32(solveThreads), "wide_threads": UInt32(wideThreads), "refresh_threads": UInt32(refreshThreads),
+        "offset_threads": UInt32(gridOffsetThreads), "reduce_passes": UInt32(reducePasses),
+        "part_open": SolvePart.open.rawValue, "part_joints": SolvePart.joints.rawValue, "part_close": SolvePart.close.rawValue,
+        "wide_begin_bodies": SolveLoop.beginBodies.rawValue, "wide_begin_slots": SolveLoop.beginSlots.rawValue,
+        "wide_warm_claim": SolveLoop.warmClaim.rawValue, "wide_warm_store": SolveLoop.warmStore.rawValue,
+        "wide_start_poses": SolveLoop.startPoses.rawValue, "wide_integrate": SolveLoop.integrate.rawValue,
+        "wide_anchors": SolveLoop.anchors.rawValue, "wide_motion": SolveLoop.motion.rawValue, "wide_unit_loads": SolveLoop.unitLoads.rawValue,
+        "prepare_open": PreparePart.open.rawValue, "prepare_rows": PreparePart.rows.rawValue, "prepare_patches": PreparePart.patches.rawValue,
+        "prepare_clear": PreparePart.clear.rawValue, "reduce_group": ReducePart.group.rawValue,
+        "refresh_open": RefreshPart.open.rawValue, "refresh_palette": RefreshPart.palette.rawValue, "refresh_store": RefreshPart.store.rawValue,
+        "refresh_count": RefreshPart.count.rawValue, "refresh_mark": RefreshPart.mark.rawValue, "refresh_first_reset": RefreshPart.firstReset.rawValue,
+        "refresh_reset": RefreshPart.reset.rawValue, "refresh_bid": RefreshPart.bid.rawValue, "refresh_store_colors": RefreshPart.storeColors.rawValue,
+        "sweep_rows": Sweep.rows, "sweep_velocity": Sweep.velocity, "sweep_momentum": Sweep.momentum,
+        "sweep_phase_shift": Sweep.phaseShift, "sweep_iteration_shift": Sweep.iterationShift,
+        "phase_all": Sweep.allRows, "phase_contacts": Sweep.contactRows, "phase_joints": Sweep.jointRows,
+    ]
 }
 
 public enum ColoredShaderError: Error, CustomStringConvertible {
@@ -131,7 +194,7 @@ public struct ColoredShaders {
         if #available(macOS 15, iOS 18, *) { options.mathMode = .fast } else { options.fastMathEnabled = true }
         options.preprocessorMacros = constants.reduce(into: [String: NSObject]()) { macros, constant in
             macros[constant.key] = (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
-        }
+        }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: source(of: stage), options: options)

@@ -1,9 +1,12 @@
-// Prepare: everything the solve needs, built from the sorted contacts in one threadgroup.
+// Prepare: everything the solve needs, built from the sorted contacts.
 //
-// In order: articulation kinematics and factorization, sleep islands, body-pair contact reduction,
-// contact units (runs of contacts of one body pair), then one row record
-// per contact with its normal, tangents, effective masses, bias and warm-start impulse, friction
-// patches and anchors, and the dense rows of joints and same-articulation contacts.
+// At a detection (reduce_detected) the contacts are grouped into units, the runs of contacts of
+// one body pair, each unit's contacts are reduced, and the ones kept are given rows. Every substep
+// (prepare) then does articulation kinematics and factorization and the sleep islands, and builds
+// one row record per contact with its normal, tangents, effective masses, bias and warm-start
+// impulse, the friction patches and anchors, and the dense rows of joints and same-articulation
+// contacts. Each is one threadgroup, or on a scene of thousands of bodies a sequence of dispatches
+// the host issues, with the loops over contacts in reduce_wide and prepare_wide.
 
 constant float3 reduction_bins[20] = {
     float3(-0.57095543f, 0.75026579f, 0.33333337f), float3(-0.64404845f, 0.17218052f, 0.74535593f),
@@ -115,9 +118,7 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Twist change of a body for a wrench at its centre of mass. Links use the tree response with
-    // Steel's split term.
-    // How many rows of the current row's color a body carries (see "Shared bodies").
+    // How many rows of the current row's color a body carries (see "Colors and batches").
     float share_of(int body) const { return body == sides.x ? multiplicity.x : (body == sides.y ? multiplicity.y : 1.0f); }
     static Twist scaled(Twist twist, float scale) { return Twist{twist.linear * scale, twist.angular * scale}; }
 
@@ -178,10 +179,6 @@ struct Prepare {
         return Twist{float3(0), float3(0)};
     }
 
-    uint contact_feature(uint contact) const {
-        const float4 ids = contacts[contact * 5u + 2u];
-        return uint(ids.z) | (uint(ids.w) << 16);
-    }
     // Steel's rule: a contact rebounds when it closes faster than the restitution threshold and is
     // at the surface, or reaches it this step.
     bool restitution_fires(float restitution, float phi, float normal_speed) const {
@@ -354,16 +351,6 @@ struct Prepare {
     uint unit_size(uint unit) const { return load(&schedule[S_USIZE + unit]); }
     uint unit_pair(uint unit) const { return load(&schedule[S_UKEY + unit]); }
 
-    // A contact unit's rows as Steel counts them: the contact row, its sliding pair unless it
-    // carries no friction (a patch member), and its angular rows.
-    uint row_count(uint row) const {
-        const uint o = row * ROWS;
-        uint n = 1u;
-        const bool member = EXTRA == 1u && rows[o + PO].w == 0;
-        if (rows[o + 2u].w > 0 && !member) { n += 2u; }
-        if (ANG == 1u && (rows[o + row_angular].x > 0 || rows[o + row_angular].y > 0)) { n += 3u; }
-        return min(n, 7u);
-    }
     // The unit whose rows include position p: the last unit starting at or before p.
     uint unit_containing(uint p, uint units) const {
         uint lo = 0u, hi = units;
@@ -558,7 +545,7 @@ struct Prepare {
             float best = 4.0f * r * r;
             for (uint kk = 0; kk < 2u; kk++) {
                 uint h = anchor_hash(pair, kk) % AH;
-                for (uint probe = 0; probe < 32u; probe++) {
+                for (uint probe = 0; probe < AH; probe++) {
                     const uint key = atomic_load_explicit(&warm[table_base + h], memory_order_relaxed);
                     if (key == 0u) { break; }
                     const uint vo = AV + (params.parity * AH + h) * AVN;
@@ -607,7 +594,6 @@ struct Prepare {
         return 1.0f / (1.0f + params.regularization);
     }
 
-    // Clear the tables this substep writes.
     // What every substep starts from. The half of the warm-start and anchor tables it writes is
     // as large as the scene's capacities, not its contacts, so a scene of thousands of bodies
     // clears it over many threadgroups (prepare_wide) and this threadgroup leaves it alone.
@@ -825,9 +811,6 @@ struct Prepare {
         return share;
     }
 
-    // Compact the occupied slots into units, in slot order, and lay out the coloring walk: units
-    // in slot order with each unit's contacts together.
-
     // Link responses for the contact-bearing links, with Steel's joint split: n_j counts the
     // contact-bearing links whose root path crosses joint j. Then the H^-1 diagonals of dofs that
     // can have a row.
@@ -885,7 +868,6 @@ struct Prepare {
     // among ties; keep the winners (compliant contacts are never reduced); pack each unit's
     // survivors; and mark, in S_ROWOF, the contacts kept and every contact inside one articulation,
     // for the refresh stage.
-    enum : uint { reduce_passes = 8u };
     void reduce_pass(uint pass, uint first, uint stride) {
         const uint units = load(&schedule[S_META]), contact_count = load(&schedule[S_META + 2u]);
         const uint listed = min(unit_start(units), uint(MAXC));
@@ -967,7 +949,7 @@ struct Prepare {
     float4 warm_start(uint key) const {
         const uint base = params.parity * WH;
         uint h = key % WH;
-        for (uint probe = 0; probe < 32u; probe++) {
+        for (uint probe = 0; probe < WH; probe++) {
             const uint k = warm_word(base + h);
             if (k == 0u) { break; }
             if (k == key) {
@@ -1598,7 +1580,6 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
 // thread takes every (step.groups * wide_threads)-th one, so all are built whatever number of
 // threadgroups the host chose. A row is built from its contact and its two bodies alone, and a
 // unit's torsion and patches from the unit's own rows.
-constant uint wide_threads = 256u;
 kernel void prepare_wide(const device float4* scene_f [[buffer(0)]],
                          const device uint* scene_u [[buffer(1)]],
                          device float4* poses [[buffer(2)]],
@@ -1725,7 +1706,7 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                   scan_values, color_count, group_sums, link_touched, joint_sharing,
                   shared_word, islands_changed, unit_total, shared_count};
     if (load(&counters[3]) == 0u) { return; }  // no detection this substep
-    if (step.part == 0u) {
+    if (step.part == reduce_group) {
         stage.open_detection(thread_index);
     } else {
         stage.unit_starts_from_sizes(thread_index, load(&schedule[S_META]));

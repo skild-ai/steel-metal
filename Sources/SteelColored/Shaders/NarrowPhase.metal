@@ -958,7 +958,10 @@ struct NarrowPhase {
     bool agree(uint lane, bool value) {
         if (lane == 0u) { shared_flag = value ? 1u : 0u; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        return shared_flag != 0u;
+        const bool agreed = shared_flag != 0u;
+        // Every lane has read the flag before lane 0 can write the next one.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return agreed;
     }
     // The best face over all lanes.
     FaceQuery reduce(uint lane, FaceQuery q) {

@@ -30,21 +30,21 @@ final class ColoredScenePackerTests: XCTestCase {
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: reference.appendingPathComponent("manifest.json"))) as? [String: Any])
         var differences: [String] = []
         let constants = try XCTUnwrap(manifest["constants"] as? [String: Any])
-        for (key, value) in constants {
+        let additions = ColoredScenePacker.additions
+        func hasOwnLayout(_ key: String) -> Bool { additions.ownLayout.constants.contains(key) || key.hasPrefix(additions.ownLayout.constantPrefix) }
+        for (key, value) in constants where !additions.omittedConstants.contains(key) && !hasOwnLayout(key) {
             guard let expected = (value as? NSNumber)?.doubleValue else { differences.append("constant \(key) is not a number in the reference"); continue }
             guard let actual = packed.constants[key] else { differences.append("constant \(key) is missing"); continue }
-            if ColoredScenePacker.additions.rowLayout.constants.contains(key) { continue }
             if Float(actual) != Float(expected) { differences.append("constant \(key) is \(actual), reference \(expected)") }
         }
-        for key in packed.constants.keys where constants[key] == nil && !ColoredScenePacker.additions.constants.contains(key) {
+        for key in packed.constants.keys where constants[key] == nil && !additions.constants.contains(key) && !hasOwnLayout(key) {
             differences.append("constant \(key) is not in the reference")
         }
         let buffers = try XCTUnwrap(manifest["buffers"] as? [String: [String: Any]])
-        for (name, entry) in buffers where !ColoredScenePacker.additions.omittedBuffers.contains(name) {
+        for (name, entry) in buffers where !additions.omittedBuffers.contains(name) {
             guard let buffer = ColoredBuffer(rawValue: name), let contents = packed.buffers[buffer] else { differences.append("buffer \(name) is missing"); continue }
             let referenceSize = (entry["size"] as? NSNumber)?.intValue ?? -1
-            let grown = ColoredScenePacker.additions.grownBuffers.contains(buffer)
-            if buffer != ColoredScenePacker.additions.rowLayout.buffer, grown ? contents.size < referenceSize : contents.size != referenceSize {
+            if !additions.ownLayout.buffers.contains(buffer), contents.size != referenceSize {
                 differences.append("buffer \(name) has \(contents.size) bytes, reference \(referenceSize)")
             }
             let expected = try (entry["file"] as? String).map { try Data(contentsOf: reference.appendingPathComponent($0)) } ?? Data(count: contents.size)

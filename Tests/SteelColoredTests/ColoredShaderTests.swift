@@ -19,7 +19,7 @@ final class ColoredShaderTests: XCTestCase {
                 constants["BIG"] = big
                 constants["WIDE"] = wide
                 let shaders = ColoredShaders(constants: constants)
-                for stage in ColoredStage.stages(constants: constants) {
+                for stage in ColoredStage.stages(constants: constants).compiled {
                     let function = try shaders.function(stage, device: device)
                     XCTAssertNoThrow(try device.makeComputePipelineState(function: function), "\(folder.lastPathComponent), BIG \(big), WIDE \(wide): \(stage.rawValue)")
                 }

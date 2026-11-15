@@ -28,7 +28,6 @@ struct SceneValue {
     var isAbsent: Bool { raw == nil || raw is NSNull }
     var number: Double? { (raw as? NSNumber)?.doubleValue }
     var string: String? { raw as? String }
-    var count: Int { (raw as? [Any])?.count ?? 0 }
     var elements: [SceneValue] { (raw as? [Any])?.map { SceneValue(raw: $0) } ?? [] }
     var numbers: [Double] { (raw as? [Any])?.map { ($0 as? NSNumber)?.doubleValue ?? .nan } ?? [] }
 
