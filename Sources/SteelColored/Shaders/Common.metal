@@ -105,7 +105,7 @@ enum WideLoop : uint {
 };
 // One step of a prepare the host sequences (Prepare.metal).
 struct PrepareStep {
-    uint part;    // PreparePart
+    uint part;    // PreparePart; for the detection's grouping, its part or its reduction pass
     uint groups;  // prepare_wide: the threadgroups dispatched
 };
 enum PreparePart : uint { prepare_open = 0, prepare_rows = 1, prepare_torsion = 2, prepare_patches = 3, prepare_close = 4, prepare_clear = 5 };

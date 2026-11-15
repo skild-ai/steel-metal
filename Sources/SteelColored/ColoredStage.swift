@@ -17,8 +17,11 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case narrowPhase
     case contactSortBlocks
     case contactSortMerge
-    /// Marks the detected contacts that the body-pair reduction keeps.
+    /// Groups the detected contacts into body pairs, reduces each pair's contacts and gives the
+    /// ones kept their rows. On a scene of thousands of bodies, its first and last parts.
     case contactReduce
+    /// One pass of the reduction, on a scene of thousands of bodies.
+    case contactReduceWide
     /// After a detection: keeps the frame's contact candidates and colors them.
     case contactRefresh
     /// Every substep: writes the kept candidates, with their gaps as they are now, as the contact list.
@@ -43,7 +46,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .narrowPhase: return ["NarrowPhase.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactUpdate: return ["ContactRefresh.metal"]
-        case .contactReduce: return ["Articulation.metal", "Prepare.metal"]
+        case .contactReduce, .contactReduceWide: return ["Articulation.metal", "Prepare.metal"]
         case .prepare, .prepareWide: return ["Articulation.metal", "Prepare.metal"]
         case .solve, .solveWide: return ["Articulation.metal", "Solve.metal"]
         }
@@ -53,14 +56,14 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// in later ones only when the solve asks for it.
     public var detectsContacts: Bool {
         switch self {
-        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce: return true
+        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks, .contactSortMerge, .contactReduce, .contactReduceWide: return true
         case .contactRefresh, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide: return false
         }
     }
 
     /// The stages a scene with these constants is stepped with.
     public static func stages(constants: [String: Double]) -> [ColoredStage] {
-        allCases.filter { ($0 != .solveWide && $0 != .prepareWide) || constants["WIDE"] == 1 }
+        allCases.filter { ($0 != .solveWide && $0 != .prepareWide && $0 != .contactReduceWide) || constants["WIDE"] == 1 }
     }
 
     /// The kernel's name in the compiled library.
@@ -77,6 +80,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .contactRefresh: return "contact_refresh"
         case .contactUpdate: return "contact_update"
         case .contactReduce: return "reduce_detected"
+        case .contactReduceWide: return "reduce_wide"
         case .prepare: return "prepare"
         case .prepareWide: return "prepare_wide"
         case .solve: return "solve"

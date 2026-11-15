@@ -878,75 +878,75 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // List each unit's contacts, then keep, in every reduction group, the contacts that win one of
-    // the group's thirteen slots. Compliant contacts are never reduced.
-    void reduce_contacts(uint worker, uint contact_count, uint units) {
-        for (uint c = worker; c < contact_count; c += PWG) {
-            const uint unit = load(&schedule[S_CSLOT + c]);
-            if (unit >= class_no_rows) { continue; }
-            store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The body-pair reduction of a detection, as eight passes, each a loop over every `stride`-th
+    // contact or unit from `first`, with everything of one pass finished before the next: list each
+    // unit's contacts; key them by reduction group; find each group's leader, its first member in
+    // the unit; let the contacts contest their group's thirteen slots by score, then by identity
+    // among ties; keep the winners (compliant contacts are never reduced); pack each unit's
+    // survivors; and mark, in S_ROWOF, the contacts kept and every contact inside one articulation,
+    // for the refresh stage.
+    enum : uint { reduce_passes = 8u };
+    void reduce_pass(uint pass, uint first, uint stride) {
+        const uint units = load(&schedule[S_META]), contact_count = load(&schedule[S_META + 2u]);
         const uint listed = min(unit_start(units), uint(MAXC));
-        // Each listed contact's group key, then its group's leader: the group's first member in the unit.
-        for (uint p = worker; p < listed; p += PWG) {
-            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-            store(&schedule[S_RK0 + p], key.group.x); store(&schedule[S_RK1 + p], key.group.y); store(&schedule[S_RK2 + p], key.group.z);
-        }
-        for (uint unit = worker; unit < units; unit += PWG) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint p = worker; p < listed; p += PWG) {
-            const uint first = unit_start(unit_containing(p, units));
-            const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]), k2 = load(&schedule[S_RK2 + p]);
-            uint leader = p;
-            for (uint m = first; m < p; m++) {
-                if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) { leader = m; break; }
+        if (pass == 0u) {
+            for (uint c = first; c < contact_count; c += stride) {
+                store(&schedule[S_ROWOF + c], 0u);
+                const uint unit = load(&schedule[S_CSLOT + c]);
+                if (unit >= class_no_rows) { continue; }
+                store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
             }
-            store(&schedule[S_LEAD + p], leader);
-            for (uint q = 0; q < 26u; q++) { store(&schedule[S_SLOT + p * 26u + q], 0u); }
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Slot winners by (score, identity): the best score first, then the identity among its ties.
-        for (uint p = worker; p < listed; p += PWG) {
-            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-            for (uint q = 0; q < 13u; q++) {
-                const uint2 v = reduction_score(key, q);
-                if (v.y != 0u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u], v.x, memory_order_relaxed); }
+        } else if (pass == 1u) {
+            for (uint p = first; p < listed; p += stride) {
+                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+                store(&schedule[S_RK0 + p], key.group.x); store(&schedule[S_RK1 + p], key.group.y); store(&schedule[S_RK2 + p], key.group.z);
+            }
+            for (uint unit = first; unit < units; unit += stride) { store(&schedule[S_OSTART + unit], unit_start(unit)); }
+        } else if (pass == 2u) {
+            for (uint p = first; p < listed; p += stride) {
+                const uint start = unit_start(unit_containing(p, units));
+                const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]), k2 = load(&schedule[S_RK2 + p]);
+                uint leader = p;
+                for (uint m = start; m < p; m++) {
+                    if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) { leader = m; break; }
+                }
+                store(&schedule[S_LEAD + p], leader);
+                for (uint q = 0; q < 26u; q++) { store(&schedule[S_SLOT + p * 26u + q], 0u); }
+            }
+        } else if (pass <= 5u) {
+            for (uint p = first; p < listed; p += stride) {
+                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+                const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+                bool wins = false;
+                for (uint q = 0; q < 13u; q++) {
+                    const uint2 v = reduction_score(key, q);
+                    if (v.y == 0u) { continue; }
+                    if (pass == 3u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u], v.x, memory_order_relaxed); continue; }
+                    if (v.x != load(&schedule[slots + q * 2u])) { continue; }
+                    if (pass == 4u) { atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed); continue; }
+                    wins = wins || v.y == load(&schedule[slots + q * 2u + 1u]);
+                }
+                if (pass == 5u) { store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u); }
+            }
+        } else if (pass == 6u) {
+            for (uint unit = first; unit < units; unit += stride) {
+                const uint n = unit_size(unit), start = unit_start(unit);
+                uint kept = 0u;
+                for (uint j = 0; j < n; j++) {
+                    if (start + j >= MAXC) { break; }
+                    if (load(&schedule[S_LEAD + start + j]) != 0u) { store(&schedule[S_KEPT + start + kept], load(&schedule[S_CORDER + start + j])); kept++; }
+                }
+                store(&schedule[S_USIZE + unit], kept);
+            }
+        } else {
+            for (uint unit = first; unit < units; unit += stride) {
+                const uint start = load(&schedule[S_OSTART + unit]);
+                for (uint j = 0; j < unit_size(unit) && start + j < MAXC; j++) { store(&schedule[S_ROWOF + load(&schedule[S_KEPT + start + j])], 1u); }
+            }
+            for (uint c = first; c < contact_count; c += stride) {
+                if (load(&schedule[S_CSLOT + c]) == class_dense) { store(&schedule[S_ROWOF + c], 1u); }
             }
         }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint p = worker; p < listed; p += PWG) {
-            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-            for (uint q = 0; q < 13u; q++) {
-                const uint2 v = reduction_score(key, q);
-                if (v.y != 0u && v.x == load(&schedule[slots + q * 2u])) { atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed); }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint p = worker; p < listed; p += PWG) {
-            const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
-            const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
-            bool wins = false;
-            for (uint q = 0; q < 13u; q++) {
-                const uint2 v = reduction_score(key, q);
-                if (v.y != 0u && v.x == load(&schedule[slots + q * 2u]) && v.y == load(&schedule[slots + q * 2u + 1u])) { wins = true; }
-            }
-            store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Compact each unit's survivors in listing order.
-        for (uint unit = worker; unit < units; unit += PWG) {
-            const uint n = unit_size(unit), first = unit_start(unit);
-            uint kept = 0u;
-            for (uint j = 0; j < n; j++) {
-                if (first + j >= MAXC) { break; }
-                if (load(&schedule[S_LEAD + first + j]) != 0u) { store(&schedule[S_KEPT + first + kept], load(&schedule[S_CORDER + first + j])); kept++; }
-            }
-            store(&schedule[S_USIZE + unit], kept);
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // A row's role in its unit's friction patches, in the w of its first patch record: 0 a member
@@ -1451,25 +1451,23 @@ struct Prepare {
     // shape until the next detection. In S_ROWOF it marks the contacts kept, and every contact
     // inside one articulation, for the refresh stage. Sleeping is ignored here: a pair that is
     // asleep has its unit and rows, which stay inert and unscheduled until it wakes (color_rows).
-    void group_detection(uint worker) {
-        if (load(&counters[3]) == 0u) { return; }  // no detection this substep
+    // The grouping's first part: the units and where each one's contacts start.
+    void open_detection(uint worker) {
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
-        for (uint c = worker; c < contact_count; c += PWG) { store(&schedule[S_ROWOF + c], 0u); }
         group_contacts(worker, contact_count);
         const uint units = unit_total;
         if (worker == 0u) { store(&schedule[S_META], units); store(&schedule[S_META + 2u], contact_count); }
         unit_starts_from_sizes(worker, units);
-        reduce_contacts(worker, contact_count, units);
-        for (uint unit = worker; unit < units; unit += PWG) {
-            const uint first = load(&schedule[S_OSTART + unit]);
-            for (uint j = 0; j < unit_size(unit) && first + j < MAXC; j++) { store(&schedule[S_ROWOF + load(&schedule[S_KEPT + first + j])], 1u); }
+    }
+    void group_detection(uint worker) {
+        if (load(&counters[3]) == 0u) { return; }  // no detection this substep
+        open_detection(worker);
+        for (uint pass = 0; pass < reduce_passes; pass++) {
+            reduce_pass(pass, worker, PWG);
+            threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint c = worker; c < contact_count; c += PWG) {
-            if (load(&schedule[S_CSLOT + c]) == class_dense) { store(&schedule[S_ROWOF + c], 1u); }
-        }
-        threadgroup_barrier(mem_flags::mem_device); threadgroup_barrier(mem_flags::mem_threadgroup);
         // The units' rows: one per contact kept.
-        unit_starts_from_sizes(worker, units);
+        unit_starts_from_sizes(worker, load(&schedule[S_META]));
     }
 
     // A substep's prepare, in three parts. `open` is everything up to the rows: sleeping, targets,
@@ -1688,7 +1686,96 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
 
 #endif
 
-// One threadgroup of PWG threads, at a detection: marks the contacts reduction keeps.
+#if WIDE
+
+// One threadgroup, at a detection on a scene of thousands of bodies, where the host sequences the
+// grouping: its first part, and after the reduction's passes (reduce_wide) the rows of the units.
+kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
+                    const device uint* scene_u [[buffer(1)]],
+                    device float4* poses [[buffer(2)]],
+                    device float4* twists [[buffer(3)]],
+                    device atomic_uint* counters [[buffer(4)]],
+                    device float4* contacts [[buffer(6)]],
+                    device atomic_uint* schedule [[buffer(7)]],
+                    device float4* rows [[buffer(8)]],
+                    device float4* responses [[buffer(13)]],
+                    device atomic_uint* warm [[buffer(9)]],
+                    device atomic_uint* stats [[buffer(11)]],
+                    device float* art [[buffer(10)]],
+                    device atomic_uint* body_scratch [[buffer(12)]],
+                    constant StepParams& params [[buffer(15)]],
+                    constant PrepareStep& step [[buffer(16)]],
+                    uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup uint scan_values[PWG];
+    threadgroup atomic_uint color_count[NCOL + 2u];
+    threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
+    threadgroup atomic_uint link_touched[NBP];
+    threadgroup atomic_uint joint_sharing[NLP];
+#endif
+    threadgroup uint shared_word;
+    threadgroup atomic_uint islands_changed;
+    threadgroup uint unit_total;
+    threadgroup atomic_uint shared_count;
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
+                  Articulations{scene_f, scene_u, art, params}, params,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  shared_word, islands_changed, unit_total, shared_count};
+    if (load(&counters[3]) == 0u) { return; }  // no detection this substep
+    if (step.part == 0u) {
+        stage.open_detection(thread_index);
+    } else {
+        stage.unit_starts_from_sizes(thread_index, load(&schedule[S_META]));
+    }
+}
+
+// One pass of the reduction (step.part) over step.groups threadgroups: each thread takes every
+// (step.groups * wide_threads)-th contact or unit.
+kernel void reduce_wide(const device float4* scene_f [[buffer(0)]],
+                    const device uint* scene_u [[buffer(1)]],
+                    device float4* poses [[buffer(2)]],
+                    device float4* twists [[buffer(3)]],
+                    device atomic_uint* counters [[buffer(4)]],
+                    device float4* contacts [[buffer(6)]],
+                    device atomic_uint* schedule [[buffer(7)]],
+                    device float4* rows [[buffer(8)]],
+                    device float4* responses [[buffer(13)]],
+                    device atomic_uint* warm [[buffer(9)]],
+                    device atomic_uint* stats [[buffer(11)]],
+                    device float* art [[buffer(10)]],
+                    device atomic_uint* body_scratch [[buffer(12)]],
+                    constant StepParams& params [[buffer(15)]],
+                    constant PrepareStep& step [[buffer(16)]],
+                    uint3 group [[threadgroup_position_in_grid]],
+                    uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup uint scan_values[PWG];
+    threadgroup atomic_uint color_count[NCOL + 2u];
+    threadgroup uint group_sums[32];
+#if BIG
+    device atomic_uint* link_touched = body_scratch;
+    device atomic_uint* joint_sharing = body_scratch + NBP;
+#else
+    threadgroup atomic_uint link_touched[NBP];
+    threadgroup atomic_uint joint_sharing[NLP];
+#endif
+    threadgroup uint shared_word;
+    threadgroup atomic_uint islands_changed;
+    threadgroup uint unit_total;
+    threadgroup atomic_uint shared_count;
+    Prepare stage{scene_f, scene_u, poses, twists, counters, contacts, schedule, rows, responses, warm, stats,
+                  Articulations{scene_f, scene_u, art, params}, params,
+                  scan_values, color_count, group_sums, link_touched, joint_sharing,
+                  shared_word, islands_changed, unit_total, shared_count};
+    if (load(&counters[3]) == 0u) { return; }  // no detection this substep
+    stage.reduce_pass(step.part, group.x * wide_threads + thread_index, step.groups * wide_threads);
+}
+
+#else
+
+// One threadgroup of PWG threads, at a detection: groups the contacts and reduces them.
 kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                     const device uint* scene_u [[buffer(1)]],
                     device float4* poses [[buffer(2)]],
@@ -1724,3 +1811,5 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                   shared_word, islands_changed, unit_total, shared_count};
     stage.group_detection(thread_index);
 }
+
+#endif

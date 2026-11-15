@@ -191,6 +191,8 @@ public final class ColoredSolver {
             (.contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)], size(contacts / 1024), size(256)),
             (.contactReduce, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
              size(1), size(try constant("PWG"))),
+            (.contactReduceWide, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
+             nil, size(256)),
             (.contactRefresh, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)], size(1), size(1024)),
             (.contactUpdate, [(2, .poses), (6, .contacts)], nil, size(256)),
             (.prepare, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (6, .contacts), (7, .schedule), (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics)],
@@ -226,7 +228,7 @@ public final class ColoredSolver {
             if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
             if stage == .contactRefresh { bindings += [(index: 12, buffer: candidates), (index: 13, buffer: colorScratch), (index: 14, buffer: countScratch)] }
-            if stage == .prepare || stage == .prepareWide || stage == .contactReduce { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
+            if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide { bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)] }
             dispatches.append(Dispatch(stage: stage, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads))
         }
         reset()
@@ -318,11 +320,13 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide && dispatch.stage != .contactReduceWide {
                 if dispatch.stage == .solve && sequencesSolve {
                     encodeSequencedSolve(parameterSlot: slot, into: encoder)
                 } else if dispatch.stage == .prepare && sequencesSolve {
                     encodeSequencedPrepare(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .contactReduce && sequencesSolve {
+                    encodeSequencedReduce(parameterSlot: slot, into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -357,7 +361,7 @@ public final class ColoredSolver {
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide {
+            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) && dispatch.stage != .solveWide && dispatch.stage != .prepareWide && dispatch.stage != .contactReduceWide {
                 guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
                     throw ColoredSolverError.device("no command buffer")
                 }
@@ -365,6 +369,8 @@ public final class ColoredSolver {
                     encodeSequencedSolve(parameterSlot: slot, into: encoder)
                 } else if dispatch.stage == .prepare && sequencesSolve {
                     encodeSequencedPrepare(parameterSlot: slot, into: encoder)
+                } else if dispatch.stage == .contactReduce && sequencesSolve {
+                    encodeSequencedReduce(parameterSlot: slot, into: encoder)
                 } else {
                     encode(dispatch, parameterSlot: slot, into: encoder)
                 }
@@ -422,6 +428,24 @@ public final class ColoredSolver {
         }
         list += (0..<sweepSchedule.velocityIterations).map { valid | rows | velocity | iteration(iterations + $0) }
         return list
+    }
+
+    /// A detection's grouping on a scene of thousands of bodies: one threadgroup groups the
+    /// contacts into units, the eight passes of the reduction each run over many, and one
+    /// threadgroup gives the contacts kept their rows.
+    private func encodeSequencedReduce(parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
+        let narrow = dispatches.first { $0.stage == .contactReduce }!, wide = dispatches.first { $0.stage == .contactReduceWide }!
+        func run(_ dispatch: Dispatch, part: UInt32, groups: Int) {
+            encoder.setComputePipelineState(dispatch.pipeline)
+            for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+            encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+            var step = (part, UInt32(groups))
+            encoder.setBytes(&step, length: MemoryLayout.size(ofValue: step), index: 16)
+            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+        }
+        run(narrow, part: 0, groups: 1)
+        for pass in 0..<8 { run(wide, part: UInt32(pass), groups: updateGroups) }
+        run(narrow, part: 1, groups: 1)
     }
 
     /// A substep's prepare on a scene of thousands of bodies: one threadgroup for what comes
