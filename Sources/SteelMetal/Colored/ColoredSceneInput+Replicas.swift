@@ -15,7 +15,9 @@ extension ColoredSceneInput {
             throw ColoredSceneError.unsupported("\(worlds) worlds of a scene with a built-in controller")
         }
         var low = SIMD3<Double>(repeating: .infinity), high = -low
-        for position in bodies.map(\.pose.position) + shapes.filter({ $0.body < 0 && $0.geometry != .plane }).map(\.pose.position) {
+        for position in bodies.map(\.pose.position)
+            + shapes.filter({ $0.body < 0 && $0.geometry != .plane }).map(\.pose.position)
+        {
             low = simd_min(low, position)
             high = simd_max(high, position)
         }

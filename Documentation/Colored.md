@@ -227,3 +227,15 @@ from: with `STEEL_COLORED_SCENES` and `STEEL_COLORED_REFERENCE` set, `ColoredSce
 compares constants and initial buffers for every scene. The tables this backend adds (batches, the
 slot table's third record, the friction block's spectrum) are listed in
 `ColoredScenePacker.additions`.
+
+## Copies of a scene (batches)
+
+`ColoredSceneInput.replicated(worlds:spacing:)` lays copies of a scene on a square grid and the
+step solves them as one system: the colors, the stages and the dispatches are one scene's, each
+that many times wider. Shapes of different copies never meet (the collision filter is one copy's,
+`NSC` shapes), every copy follows the baked joint targets on its own dofs (`NCOPY`, `NQC`, `NDC`),
+and capacities set in the scene's `solver` block scale with the copies. A scene with a built-in
+controller is refused. A copy matches the single scene bit for bit until contact order starts to
+matter (in `cup_unpacking`, until the pieces land), and statistically after. Throughput against
+the serial solver: Documentation/Modes.md, Batch throughput.
+

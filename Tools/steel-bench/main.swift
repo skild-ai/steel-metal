@@ -16,6 +16,8 @@ let usage = """
       --mode <m>         serial (default): the solver for batches of worlds;
                          colored: the colored step, one world on Metal; a scene folder gets
                          its own options (run it with --mode colored and no others to see them)
+      --response <r>     serial: how contacts answer inside articulations, immediate (default) or
+                         propagation
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
       --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
                          contact feed, since the resident loop does not sleep)
@@ -72,6 +74,7 @@ var idleMilliseconds = 0, pipelined = false
 var contactSource = SceneContactSource.automatic
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false
+var response = SteelArticulatedContactResponse.immediate
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -84,6 +87,12 @@ while !arguments.isEmpty {
     }
     switch flag {
     case "--no-sleep": noSleep = true
+    case "--response":
+        switch value() {
+        case "immediate": response = .immediate
+        case "propagation": response = .propagation
+        default: fail("--response: immediate or propagation")
+        }
     case "--contacts":
         switch value() {
         case "automatic": contactSource = .automatic
@@ -208,12 +217,13 @@ func makeSolver() throws -> Stepper {
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
-            capacity: capacity)
+            capacity: capacity, articulatedContactResponse: response)
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)
     }
     if workload.contacts == nil {
-        let solver = try SteelMetalSolver(model: workload.model, options: options, capacity: capacity)
+        let solver = try SteelMetalSolver(
+            model: workload.model, options: options, capacity: capacity, articulatedContactResponse: response)
         if everySubstep { solver.contactCadence = .everySubstep }
         try solver.uploadChecked(hostState, resetSolverHistory: true)
         return .metal(solver)
@@ -221,7 +231,7 @@ func makeSolver() throws -> Stepper {
     return .demo(
         try DemoSolver.make(
             model: workload.model, state: hostState, options: options, capacity: capacity,
-            backend: backend, contacts: workload.contacts))
+            backend: backend, contacts: workload.contacts, articulatedContactResponse: response))
 }
 // These time the serial solvers' own dispatches and cadences.
 if mode == .colored {
@@ -381,7 +391,8 @@ case .demo(let d): path = d.contactPath
 let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     let record: [String: Any] = [
-        "scene": workload.name, "mode": mode.rawValue, "backend": backend.description, "worlds": worlds,
+        "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": backend.description,
+        "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "iterations": workload.iterations, "path": path, "frames": wall.count,
         "wall_ms_per_frame": wallFrame, "gpu_ms_per_frame": gpuFrame,
@@ -394,7 +405,9 @@ if json {
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 } else {
-    print("scene       \(workload.name)  mode \(mode.rawValue)  backend \(backend)  worlds \(worlds)  path \(path)")
+    print(
+        "scene       \(workload.name)  mode \(mode.rawValue)\(mode == .serial ? " (\(response))" : "")  backend \(backend)  worlds \(worlds)  path \(path)"
+    )
     let cadence: String
     if case .resident(let r) = solver {
         cadence = "\(r.contactCadence)"

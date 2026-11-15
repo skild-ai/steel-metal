@@ -211,6 +211,38 @@ above.
 - No Newton-produced reference was replayed for the propagation modes here; the parity evidence is
   the CPU oracle and the structural checks above.
 
+## Batch throughput: serial against colored
+
+Measured 2026-11-15 on an Apple M5, GPU time per frame, world-frames per second (a frame is the
+scene's substeps and iterations). Serial is the resident loop with sleeping off
+(`steel-bench <folder> --no-sleep --worlds N --response immediate|propagation`); colored is N
+copies of the scene side by side solved as one colored system
+(`steel-bench --mode colored <folder> --worlds N`, `ColoredSceneInput.replicated`).
+
+| scene | per world | serial immediate | serial propagation | colored |
+| --- | --- | --- | --- | --- |
+| `hand_stairs`, a Wuji hand | 21 bodies, 26 dofs, 11 contacts, 4 x 12 | **50,700** at 1,024 (30,600 at 256) | 28,900 at 1,024 (12,700 at 256) | 8,900 at 256 |
+| `plate_rack`, a gripper on an arm | 18 bodies, 9 dofs, 658 shapes, 54 contacts, 4 x 12 | 5,900 at 256 | **6,900** at 256 | 4,600 at 64 |
+| `cup_unpacking`, a gripper in 276 loose pieces | 287 bodies, 8 dofs, 1,200 contacts, 2 x 8 | 1,020 at 256 | 850 at 256 | **2,100** at 64 to 128 |
+
+- **Few contacts, many dofs: serial, immediate.** One thread per world walks a short row list, and
+  a thousand worlds fill the GPU. The colored step pays its fixed stages per frame and its
+  articulation solve is not the batched one. Propagation costs 1.75 times immediate on the 26-dof
+  hand.
+- **Many contacts: colored.** A serial world of 1,200 contacts is one thread walking thousands of
+  rows, eight times a substep; the GPU runs out of worlds to run side by side at about a hundred.
+  Colored spreads each color over every copy.
+- **In between (the gripper with a 658-shape rack): serial, and propagation beats immediate**, by
+  1.16 times at 256 worlds: with 9 dofs the body-space response is cheap and the contact rows are
+  most of the work.
+- Limits met: serial fails to allocate at 1,024 worlds of `plate_rack` (`rigidContactRecords`) and
+  slows 12 times from 1,024 to 4,096 worlds of `hand_stairs`; colored holds 256 articulations and
+  65,534 bodies in all, so 128 copies of `plate_rack`, 256 of `hand_stairs`, 228 of
+  `cup_unpacking`.
+- Colored at 64 copies of `cup_unpacking` (33 ms summed over stages): solve 34%, prepare 26%,
+  narrow phase 16%, broad phase 7%, contact reduction 6%. Serial at 64 worlds: the row solve
+  (`steel_gs_solve`) is 69%.
+
 ## Measured throughput
 
 `STEEL_MODE_BENCH=1 swift test -c release --filter SteelModeBenchmarkTests` (optional
