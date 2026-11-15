@@ -12,10 +12,12 @@ scenes is the colored step (Documentation/Colored.md).
 
 Rules (agreed with the other agents on this machine):
 
-- Every GPU measurement, trace or capture holds the shared lock:
-  `STEEL_GPU_LOCK=<scratchpad>/gpu.lock Tools/gpu_lock.sh <command>` (atomic `mkdir`, owner file,
-  released on exit; it also waits while `xctest`, a WebGPU browser or a dev server runs).
-  Numbers taken without the lock are marked as such below.
+- Every GPU measurement, trace, capture or GPU test run holds the shared lock:
+  `Tools/gpu_lock.sh <command>` (atomic `mkdir` at `~/Library/Caches/steel-metal/gpu.lock`, or
+  `STEEL_GPU_LOCK`; an owner file naming the process and the command; released on exit). A
+  waiter never waits blindly: it takes over a lock whose owner process is gone, and fails after
+  `STEEL_GPU_LOCK_WAIT` seconds (900) naming the owner. Numbers taken without the lock are
+  marked as such below.
 - Report per **frame** (one frame = the scene's substeps). Wall time is the host time of one
   frame including the blocking wait; GPU time is `gpuEndTime - gpuStartTime` of the frame's
   command buffer(s).
