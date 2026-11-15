@@ -37,7 +37,10 @@ func run(_ arguments: ViewerArguments) throws {
                 "cannot find the steel-viewer executable, which renders the gallery's thumbnails")
         }
         let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
-            try NewtonSceneFolderLoader.loadColored(ContentLoadRequest(url: folder))
+            guard let scenes = ContentLoaders.entry("scene") else {
+                throw ViewerError.invalidArgument("no loader for scene folders")
+            }
+            return try scenes.content(ContentLoadRequest(url: folder), mode: .colored)
         }
         ViewerWindow.run(title: "Scenes — steel-viewer") { window in
             gallery.onTitleChange = { [weak window] title in window?.title = "\(title) — steel-viewer" }
@@ -53,13 +56,6 @@ func run(_ arguments: ViewerArguments) throws {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
         content = try entry.content(request, mode: arguments.mode)
-        if content.mode == .serial {
-            content.reload = { choices in
-                var changed = request
-                changed.worlds = choices.worlds
-                return try entry.loader(changed)
-            }
-        }
     }
     for note in content.notes { print("note: \(note)") }
     if let headless = arguments.headless {

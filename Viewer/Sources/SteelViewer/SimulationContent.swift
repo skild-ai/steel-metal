@@ -46,8 +46,8 @@ public struct SimulationContent {
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes, as for demos).
     public var collisionVisuals: VisualScene?
-    /// Builds this content again with other choices (world count, contact source), which resets
-    /// the simulation; nil when the source cannot.
+    /// Builds this content again with other choices (solve mode, world count, contact source),
+    /// which resets the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
     /// Of a packed scene: which bodies a pull may act on, from the scene's own policy.
     private var draggableBodies: [Bool] = []
@@ -184,10 +184,11 @@ public struct SimulationContent {
     }
 
     /// What a reload may change.
-    public var choices: ContentChoices { ContentChoices(worlds: worlds, contacts: contactSource) }
+    public var choices: ContentChoices { ContentChoices(mode: mode, worlds: worlds, contacts: contactSource) }
     /// The demo contact source the content was built with (nil: not a demo).
     public var contactSource: DemoContactSource?
-    /// Whether the content can be built again with other choices (world count, contact source).
+    /// Whether the content can be built again with other choices (solve mode, world count, contact
+    /// source).
     public var canReload: Bool { reload != nil }
     public func reloaded(_ choices: ContentChoices) throws -> SimulationContent {
         guard let reload else { throw ViewerError.invalidArgument("\(name) cannot be rebuilt with other choices") }
@@ -201,11 +202,15 @@ public struct SimulationContent {
 
 /// Choices that need the content built again: `SimulationContent.reload`.
 public struct ContentChoices: Equatable, Sendable {
+    /// Serial sweeps, or the colored step: each mode loads the source its own way (the colored
+    /// step takes a scene folder's exact geometry, the serial solvers a compiled model).
+    public var mode: SteelSolveMode
     public var worlds: Int
     /// Demos only: where contacts come from (nil for other content).
     public var contacts: DemoContactSource?
 
-    public init(worlds: Int, contacts: DemoContactSource? = nil) {
+    public init(mode: SteelSolveMode = .serial, worlds: Int, contacts: DemoContactSource? = nil) {
+        self.mode = mode
         self.worlds = worlds
         self.contacts = contacts
     }

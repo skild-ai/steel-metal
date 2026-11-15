@@ -73,10 +73,18 @@ public final class SettingsModel: ObservableObject {
             }
             var shown = content
             if collision, let shapes = content.collisionVisuals { shown.visuals = shapes }
-            let next = try ConcurrentSessionPlayer.make(
-                shown, settings: settings, playing: current.isPlaying,
+            // Another mode starts from the content's own settings, on Metal for the colored step,
+            // keeping only the gravity scale; the same mode keeps the current settings.
+            var next = settings
+            if new.mode != choices.mode {
+                next = SimulationSettings(content: content, backend: new.mode == .colored ? .metal : settings.backend)
+                next.gravityScale = settings.gravityScale
+            }
+            let player = try ConcurrentSessionPlayer.make(
+                shown, settings: next, playing: current.isPlaying,
                 speed: current.speed, textures: stage.textures)
-            try stage.replace(player: next)
+            try stage.replace(player: player)
+            settings = next
             baseContent = content
             choices = new
             drawsCollision = collision

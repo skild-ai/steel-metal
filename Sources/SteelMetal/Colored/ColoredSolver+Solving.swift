@@ -39,7 +39,8 @@ extension ColoredSolver: SteelSolving {
         reset()
         var packed = state
         readJointState(coordinates: &packed.q, rates: &packed.qd)
-        let same = zip(packed.q, state.q).allSatisfy { abs($0 - $1) <= 1e-4 * max(1, abs($1)) }
+        let same =
+            zip(packed.q, state.q).allSatisfy { abs($0 - $1) <= 1e-4 * max(1, abs($1)) }
             && zip(packed.qd, state.qd).allSatisfy { abs($0 - $1) <= 1e-4 * max(1, abs($1)) }
         guard same else {
             throw ColoredSceneError.unsupported(

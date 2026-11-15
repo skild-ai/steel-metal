@@ -16,6 +16,35 @@ final class ColoredSessionTests: XCTestCase {
         return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
     }
 
+    /// The solve mode is a reload choice: a demo and a scene folder load again in the other mode,
+    /// start from the beginning there, and run.
+    func testTheSolveModeChangesOnReload() throws {
+        let demo = try SimulationContent.demo(named: "pyramid", configuration: NewtonFixtures.configuration())
+        XCTAssertEqual(demo.choices.mode, .serial)
+        var choices = demo.choices
+        choices.mode = .colored
+        let coloredDemo = try demo.reloaded(choices)
+        XCTAssertEqual(coloredDemo.mode, .colored)
+        let folder = try content(NewtonFixtures.golden("bounce"))
+        choices = folder.choices
+        XCTAssertEqual(choices.mode, .colored)
+        choices.mode = .serial
+        let serialFolder = try folder.reloaded(choices)
+        XCTAssertEqual(serialFolder.mode, .serial)
+        XCTAssertNotNil(serialFolder.model)
+        // Back again, from the reloaded content.
+        choices.mode = .colored
+        XCTAssertEqual(try serialFolder.reloaded(choices).mode, .colored)
+        for content in [coloredDemo, serialFolder] {
+            let session = try SimulationSession(content: content, backend: .metal)
+            XCTAssertEqual(session.settings.mode, content.mode, content.name)
+            try session.step(frames: 20)
+            XCTAssertEqual(session.frame, 20, content.name)
+            XCTAssertTrue(
+                session.bodyPoses().allSatisfy { $0.position.x.isFinite && $0.position.z.isFinite }, content.name)
+        }
+    }
+
     /// d6, linkages and ragdoll use joints the serial solvers' model cannot express; the colored
     /// backend runs them, because nothing is compiled for those solvers on this path.
     func testScenesTheSerialModelCannotExpressRunOnColored() throws {

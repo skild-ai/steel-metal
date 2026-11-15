@@ -17,7 +17,9 @@ final class CPUStepper: SteelSolving {
     private let contacts: DemoContactFeed?
     private(set) var peakRowDemand = 0
 
-    init(model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: DemoContactFeed?,
+    init(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        contacts: DemoContactFeed?,
         response: SteelArticulatedContactResponse
     ) throws {
         solver =
@@ -86,7 +88,9 @@ final class CPUStepper: SteelSolving {
 
     var lastGPUTime: Double? { nil }
     var brokenClosureCount: Int { solver.brokenClosureCount }
-    var contactPath: String { contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep" }
+    var contactPath: String {
+        contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep"
+    }
 }
 
 /// `SteelMetalSolver`. With a contact feed it reads the state back every substep to publish poses
@@ -103,7 +107,8 @@ final class MetalStepper: SteelSolving {
     private(set) var peakRowDemand = 0
 
     init(
-        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: DemoContactFeed?,
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        contacts: DemoContactFeed?,
         response: SteelArticulatedContactResponse
     ) throws {
         solver = try SteelMetalSolver(
@@ -149,7 +154,8 @@ final class MetalStepper: SteelSolving {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "published body poses", bytes: bytes)
             }
             posePublisher = (
-                try SteelBodyPosePublisher(solver: solver, positions: positions, rotations: rotations), positions, rotations
+                try SteelBodyPosePublisher(solver: solver, positions: positions, rotations: rotations), positions,
+                rotations
             )
         }
         try posePublisher!.publisher.publish()
@@ -168,7 +174,9 @@ final class MetalStepper: SteelSolving {
 
     var lastGPUTime: Double? { steppedGPUTime ?? solver.lastGPUTime }
     var brokenClosureCount: Int { solver.brokenClosureCount }
-    var contactPath: String { contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep" }
+    var contactPath: String {
+        contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep"
+    }
 }
 
 /// `SteelResidentSolver`: Metal with SteelCollision's producer inside its loop, so no state comes

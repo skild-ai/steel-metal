@@ -39,7 +39,9 @@ extension SimulationContent {
                 var changed = configuration
                 changed.worlds = choices.worlds
                 if let contacts = choices.contacts { changed.contacts = contacts }
-                return try demo(named: name, configuration: changed)
+                var rebuilt = try demo(named: name, configuration: changed)
+                rebuilt.mode = choices.mode
+                return rebuilt
             }
             return content
         } catch {

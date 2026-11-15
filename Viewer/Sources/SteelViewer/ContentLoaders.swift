@@ -37,11 +37,21 @@ public enum ContentLoaders {
         public var coloredLoader: ColoredLoader?
 
         /// The command's content for `mode`: in the colored mode the source's own scene where
-        /// there is one, otherwise the compiled model, which the colored step packs too.
+        /// there is one, otherwise the compiled model, which the colored step packs too. It loads
+        /// again from the same source for other choices, the mode among them.
         public func content(_ request: ContentLoadRequest, mode: SteelSolveMode) throws -> SimulationContent {
-            if mode == .colored, let coloredLoader { return try coloredLoader(request) }
-            var content = try loader(request)
-            content.mode = mode
+            var content: SimulationContent
+            if mode == .colored, let coloredLoader {
+                content = try coloredLoader(request)
+            } else {
+                content = try loader(request)
+                content.mode = mode
+            }
+            content.reload = { choices in
+                var changed = request
+                changed.worlds = choices.worlds
+                return try self.content(changed, mode: choices.mode)
+            }
             return content
         }
     }

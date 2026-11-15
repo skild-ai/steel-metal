@@ -114,6 +114,19 @@ struct SettingsPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Scene").font(.headline)
             if model.content.canReload {
+                Picker(
+                    "Solve mode",
+                    selection: Binding(
+                        get: { model.choices.mode },
+                        set: { value in
+                            var choices = model.choices
+                            choices.mode = value
+                            model.reload(choices: choices, drawsCollision: model.drawsCollision)
+                        })
+                ) {
+                    Text("Serial").tag(SteelSolveMode.serial)
+                    Text("Colored").tag(SteelSolveMode.colored)
+                }
                 Stepper(
                     value: Binding(
                         get: { model.choices.worlds },
