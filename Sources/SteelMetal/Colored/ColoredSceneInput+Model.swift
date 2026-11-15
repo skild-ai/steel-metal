@@ -10,15 +10,18 @@ extension ColoredSceneInput {
     /// - Parameters:
     ///   - state: the coordinates, rates and drive targets to start from.
     ///   - frameDuration: seconds per frame, stepped in `substeps` solver steps.
+    ///   - colliders: the authored scene the model was compiled from, with the scene body of
+    ///     every model body, when the model takes its contacts from that scene's colliders (a
+    ///     contact producer) and not from its built-in shapes.
     public init(
         name: String, model: SteelModel, state: SteelState, options solver: SteelOptions, frameDuration: Double,
-        substeps: Int
+        substeps: Int, colliders: (scene: PhysicsScene, sceneBodyOfModelBody: [Int])? = nil
     ) throws {
         guard model.worldCount == 1 else {
             throw ColoredSceneError.unsupported("\(model.worldCount) worlds: the colored step runs one")
         }
-        guard model.kinematicRotations.isEmpty else {
-            throw ColoredSceneError.unsupported("bodies on a prescribed rotation")
+        guard model.kinematicRotations.isEmpty || colliders != nil else {
+            throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
         self.init(name: name)
         gravity = SIMD3<Double>(model.gravity)
@@ -26,11 +29,7 @@ extension ColoredSceneInput {
         self.substeps = substeps
         iterations = solver.iterations
 
-        func pose(_ transform: Transform) -> Pose {
-            Pose(
-                position: SIMD3<Double>(transform.position),
-                rotation: SIMD4<Double>(SIMD4(transform.rotation.imag, transform.rotation.real)))
-        }
+        let pose = Self.pose
         // Where the model's forward kinematics puts every body, and how it moves.
         let states = SteelCPUSolver(model: model, options: solver).worldBodyStates(state)
         bodies = try (0..<model.bodyCount).map { b in
@@ -131,19 +130,44 @@ extension ColoredSceneInput {
             joints.append(pin)
         }
 
-        // Shapes: one a body at its frame, the ground, the static shapes.
         let gap = Double(solver.contactMargin) / 2
-        func finished(_ given: Shape, restitution: Float, angular: SIMD2<Float>?) -> Shape {
-            var shape = given
-            shape.gap = gap
-            shape.restitution = Double(restitution)
-            shape.torsionalFriction = Double(angular?.x ?? 0)
-            shape.rollingFriction = Double(angular?.y ?? 0)
-            shape.contactDimension = shape.rollingFriction > 0 ? 6 : (shape.torsionalFriction > 0 ? 4 : 3)
-            shape.group = 1
-            shape.reductionKey = [shape.friction, shape.restitution, shape.torsionalFriction, shape.rollingFriction]
-            return shape
+        if let colliders {
+            try addColliders(
+                of: colliders.scene, sceneBodyOfModelBody: colliders.sceneBodyOfModelBody, model: model, gap: gap)
+        } else {
+            addBuiltInShapes(of: model, gap: gap)
         }
+
+        self.options = Options(solver, stepDuration: frameDuration / Double(substeps))
+        // A model's limits, joint friction and velocity limits are what its dofs say.
+        self.options.jointLimits = true
+        self.options.jointFriction = true
+        self.options.jointVelocityLimits = true
+        self.options.driveRows = bounded
+    }
+
+    private static func pose(_ transform: Transform) -> Pose {
+        Pose(
+            position: SIMD3<Double>(transform.position),
+            rotation: SIMD4<Double>(SIMD4(transform.rotation.imag, transform.rotation.real)))
+    }
+
+    /// A shape's contact material and gap. Shapes of one material on a body reduce together.
+    private func finished(_ given: Shape, gap: Double, restitution: Float, torsional: Float, rolling: Float) -> Shape {
+        var shape = given
+        shape.gap = gap
+        shape.restitution = Double(restitution)
+        shape.torsionalFriction = Double(torsional)
+        shape.rollingFriction = Double(rolling)
+        shape.contactDimension = rolling > 0 ? 6 : (torsional > 0 ? 4 : 3)
+        shape.group = 1
+        shape.reductionKey = [shape.friction, shape.restitution, shape.torsionalFriction, shape.rollingFriction]
+        return shape
+    }
+
+    /// What the model's built-in narrow phase collides: one shape a body at its frame, the
+    /// ground, and the static shapes.
+    private mutating func addBuiltInShapes(of model: SteelModel, gap: Double) {
         func built(_ shape: SteelShape, body: Int, pose: Pose, friction: Float) -> Shape? {
             switch shape {
             case .none: return nil
@@ -157,29 +181,38 @@ extension ColoredSceneInput {
                     friction: Double(friction))
             }
         }
+        func angular(_ values: [SIMD2<Float>], _ index: Int) -> SIMD2<Float> {
+            values.indices.contains(index) ? values[index] : .zero
+        }
         var shapeOfBody = [Int?](repeating: nil, count: model.bodyCount)
         for b in 0..<model.bodyCount {
             guard let shape = built(model.bodyShape[b], body: b, pose: Pose(), friction: model.bodyFriction[b]) else {
                 continue
             }
             shapeOfBody[b] = shapes.count
-            let angular = model.bodyAngularFriction.indices.contains(b) ? model.bodyAngularFriction[b] : nil
-            shapes.append(finished(shape, restitution: model.bodyRestitution[b], angular: angular))
+            let friction = angular(model.bodyAngularFriction, b)
+            shapes.append(
+                finished(
+                    shape, gap: gap, restitution: model.bodyRestitution[b], torsional: friction.x, rolling: friction.y))
         }
         if model.groundEnabled {
             let ground = Self.plane(friction: Double(model.groundFriction))
-            shapes.append(finished(ground, restitution: model.groundRestitution, angular: model.groundAngularFriction))
+            let friction = model.groundAngularFriction
+            shapes.append(
+                finished(
+                    ground, gap: gap, restitution: model.groundRestitution, torsional: friction.x, rolling: friction.y))
         }
         var shapeOfStatic = [Int?](repeating: nil, count: model.staticShapes.count)
         for k in model.staticShapes.indices {
-            guard
-                let shape = built(
-                    model.staticShapes[k], body: -1, pose: pose(model.staticPoses[k]), friction: model.staticFriction[k]
-                )
+            let placed = Self.pose(model.staticPoses[k])
+            guard let shape = built(model.staticShapes[k], body: -1, pose: placed, friction: model.staticFriction[k])
             else { continue }
             shapeOfStatic[k] = shapes.count
-            let angular = model.staticAngularFriction.indices.contains(k) ? model.staticAngularFriction[k] : nil
-            shapes.append(finished(shape, restitution: model.staticRestitution[k], angular: angular))
+            let friction = angular(model.staticAngularFriction, k)
+            shapes.append(
+                finished(
+                    shape, gap: gap, restitution: model.staticRestitution[k], torsional: friction.x, rolling: friction.y
+                ))
         }
         for key in model.collisionExcluded {
             if let a = shapeOfBody[Int(key >> 32)], let b = shapeOfBody[Int(key & 0xffff_ffff)] {
@@ -191,12 +224,91 @@ extension ColoredSceneInput {
                 excludedShapePairs.append((a, b))
             }
         }
+    }
 
-        self.options = Options(solver, stepDuration: frameDuration / Double(substeps))
-        // A model's limits, joint friction and velocity limits are what its dofs say.
-        self.options.jointLimits = true
-        self.options.jointFriction = true
-        self.options.jointVelocityLimits = true
-        self.options.driveRows = bounded
+    /// Capsules a torus is made of: the colored step collides convex shapes, and a ring of
+    /// capsules along the torus's spine has its tube.
+    private static let torusSegments = 16
+
+    /// The authored scene's colliders, each on the model body its scene body compiled to, on a
+    /// body turning at a prescribed rate, or fixed in the world. A body may carry several, at
+    /// their own poses.
+    private mutating func addColliders(
+        of scene: PhysicsScene, sceneBodyOfModelBody: [Int], model: SteelModel, gap: Double
+    ) throws {
+        var bodyOfSceneBody: [Int: Int] = [:]
+        for (body, sceneBody) in sceneBodyOfModelBody.enumerated() { bodyOfSceneBody[sceneBody] = body }
+        // A prescribed rotation is a body of its own that nothing can push: it keeps its twist.
+        for rotation in model.kinematicRotations {
+            var body = Body(
+                mass: 0, inertia: [Double](repeating: 0, count: 9), centreOfMass: .zero,
+                pose: Self.pose(rotation.initialPose))
+            body.kinematic = true
+            body.gravityDisabled = true
+            body.twist = (.zero, SIMD3<Double>(rotation.angularVelocity))
+            bodyOfSceneBody[rotation.sceneBody] = bodies.count
+            bodies.append(body)
+        }
+        var shapesOfBody: [Int: [Int]] = [:]
+        for (index, collider) in scene.colliders.enumerated() where collider.collisionEnabled {
+            guard collider.convexHullVertices.isEmpty, collider.convexAssetID == nil else {
+                throw ColoredSceneError.unsupported("collider \(index), a convex hull given by its vertices alone")
+            }
+            guard collider.collisionGroup == 0 else {
+                throw ColoredSceneError.unsupported("collider \(index)'s collision group \(collider.collisionGroup)")
+            }
+            let authored = scene.bodies[collider.body]
+            let local = Transform(position: collider.localPosition, rotation: collider.localRotation)
+            let body: Int, frame: Transform
+            if let moving = bodyOfSceneBody[collider.body] {
+                (body, frame) = (moving, local)
+            } else {
+                guard authored.density == 0 else {
+                    throw ColoredSceneError.unsupported(
+                        "collider \(index) on scene body \(collider.body), which the model does not hold")
+                }
+                (body, frame) = (-1, Transform(position: authored.position, rotation: authored.rotation) * local)
+            }
+            let friction = Double(collider.friction), size = SIMD3<Double>(collider.size)
+            var parts: [Shape] = []
+            switch collider.shape {
+            case .box:
+                parts = [box(body: body, pose: Self.pose(frame), halfExtents: size / 2, friction: friction)]
+            case .sphere:
+                parts = [sphere(body: body, pose: Self.pose(frame), radius: size.x / 2, friction: friction)]
+            case .capsule:
+                parts = [
+                    capsule(
+                        body: body, pose: Self.pose(frame), radius: size.y, halfHeight: size.x / 2, friction: friction)
+                ]
+            case .torus:
+                // The spine is a circle of radius size.x in the collider's XY plane; a segment
+                // spans the chord between two of its points.
+                let count = Self.torusSegments, half = Float.pi / Float(count)
+                for segment in 0..<count {
+                    let angle = (2 * Float(segment) + 1) * half
+                    let outward = F3(cos(angle), sin(angle), 0), along = F3(-sin(angle), cos(angle), 0)
+                    let turned = Transform(
+                        position: outward * Float(size.x) * cos(half), rotation: Quat(from: F3(0, 0, 1), to: along))
+                    parts.append(
+                        capsule(
+                            body: body, pose: Self.pose(frame * turned), radius: size.y,
+                            halfHeight: size.x * Double(sin(half)), friction: friction))
+                }
+            }
+            for part in parts {
+                shapesOfBody[body, default: []].append(shapes.count)
+                shapes.append(
+                    finished(
+                        part, gap: gap, restitution: collider.restitution, torsional: collider.torsionalFriction,
+                        rolling: 0))
+            }
+        }
+        // Bodies that never collide: every shape of one with every shape of the other.
+        for key in model.collisionExcluded {
+            for a in shapesOfBody[Int(key >> 32)] ?? [] {
+                for b in shapesOfBody[Int(key & 0xffff_ffff)] ?? [] { excludedShapePairs.append((a, b)) }
+            }
+        }
     }
 }

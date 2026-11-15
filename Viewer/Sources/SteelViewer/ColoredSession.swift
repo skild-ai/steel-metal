@@ -20,6 +20,9 @@ public struct ColoredSceneContent {
     /// A controller that sets the drives' targets once a frame, with the joint state it starts
     /// from, in the model's layout.
     public var control: (controller: Controller, state: SteelState)?
+    /// The scene's leading bodies that the visuals are attached to; the step may hold more after
+    /// them (bodies on a prescribed rotation). Nil: all of them.
+    public var drawnBodies: Int?
 
     public init(
         name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil,
@@ -48,11 +51,14 @@ extension ColoredSceneContent {
         do {
             let scene = try ColoredSceneInput(
                 name: content.name, model: content.model, state: content.initialState, options: content.options,
-                frameDuration: Double(content.frameDt), substeps: content.substeps)
+                frameDuration: Double(content.frameDt), substeps: content.substeps,
+                // With a contact producer the scene collides by its authored colliders.
+                colliders: content.contacts.map { ($0.binding.scene, $0.binding.bodyTargets) })
             self.init(
                 name: content.name, scene: scene, visuals: content.visuals, collisionVisuals: content.collisionVisuals,
                 notes: content.notes)
             control = content.controller.map { ($0, content.initialState) }
+            drawnBodies = content.model.bodyCount
         } catch {
             throw ViewerError.load("\(content.name): \(error)")
         }
@@ -111,7 +117,7 @@ public final class ColoredSession: PlayableSession {
     public var name: String { content.name }
     public var notes: [String] { content.notes }
     public var worlds: Int { 1 }
-    public var bodiesPerWorld: Int { solver.scene.bodyCount }
+    public var bodiesPerWorld: Int { content.drawnBodies ?? solver.scene.bodyCount }
     public var frameDt: Float { Float(1 / solver.scene.framesPerSecond) }
 
     public var solverPath: String {
@@ -243,7 +249,7 @@ public final class ColoredSession: PlayableSession {
     public func release() { spring = nil }
 
     public func bodyPoses() -> [Transform] {
-        (0..<solver.scene.bodyCount).map { body in
+        (0..<bodiesPerWorld).map { body in
             let frame = solver.bodyFrame(body)
             let q = frame.orientation
             return Transform(position: frame.position, rotation: Quat(real: q.w, imag: SIMD3(q.x, q.y, q.z)))
