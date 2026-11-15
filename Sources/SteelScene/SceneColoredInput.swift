@@ -132,46 +132,33 @@ extension SceneCompiler {
             if source.body != nil, source.geometry == .plane {
                 throw builder.fail(.plane, "shapes[\(i)] (\(source.name))", "a plane on a moving body")
             }
-            var shape = ColoredSceneInput.Shape(
-                body: source.body ?? -1, pose: pose(source.pose), geometry: .plane, friction: source.material.friction)
-            func hull(_ points: [SIMD3<Float>]) throws -> Int {
-                let hull = try ConvexHullBuilder.hull(of: points)
-                input.hulls.append(
-                    .init(
-                        vertices: hull.vertices.flatMap { [$0.x, $0.y, $0.z] },
-                        facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
-                        faceStart: hull.faceStart, faceVertices: hull.faceVertices))
-                return input.hulls.count - 1
+            let body = source.body ?? -1, friction = source.material.friction, frame = pose(source.pose)
+            func hullShape(_ geometry: ColoredSceneInput.Geometry, _ hull: ConvexHull) -> ColoredSceneInput.Shape {
+                var shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: geometry, friction: friction)
+                shape.hull = input.addHull(
+                    vertices: hull.vertices, facePlanes: hull.facePlanes, faceStart: hull.faceStart,
+                    faceVertices: hull.faceVertices)
+                return shape
             }
+            var shape: ColoredSceneInput.Shape
             switch source.geometry {
-            case .plane: break
+            case .plane:
+                shape = ColoredSceneInput.plane(pose: frame, friction: friction)
             case .sphere(let radius):
-                shape.geometry = .sphere
-                shape.round = .init(isCapsule: false, radius: radius, halfHeight: 0)
-                shape.hull = try hull(roundPoints(radius: radius, halfLength: 0))
-            case let .capsule(radius, halfLength):
-                shape.geometry = .capsule
-                shape.round = .init(isCapsule: true, radius: radius, halfHeight: halfLength)
-                shape.hull = try hull(roundPoints(radius: radius, halfLength: halfLength))
+                shape = input.sphere(body: body, pose: frame, radius: radius, friction: friction)
+            case .capsule(let radius, let halfLength):
+                shape = input.capsule(
+                    body: body, pose: frame, radius: radius, halfHeight: halfLength, friction: friction)
             case .box(let half):
-                shape.geometry = .box
-                let h = SIMD3<Float>(half)
-                shape.hull = try hull(
-                    (0..<8).map { SIMD3($0 & 1 == 0 ? -h.x : h.x, $0 & 2 == 0 ? -h.y : h.y, $0 & 4 == 0 ? -h.z : h.z) })
-            case let .cylinder(radius, halfLength):
-                shape.geometry = .cylinder
-                shape.hull = try hull(CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: false))
-            case let .cone(radius, halfLength):
-                shape.geometry = .cone
-                shape.hull = try hull(CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: true))
+                shape = input.box(body: body, pose: frame, halfExtents: half, friction: friction)
+            case .cylinder(let radius, let halfLength):
+                let points = CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: false)
+                shape = hullShape(.cylinder, try ConvexHullBuilder.hull(of: points))
+            case .cone(let radius, let halfLength):
+                let points = CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: true)
+                shape = hullShape(.cone, try ConvexHullBuilder.hull(of: points))
             case .convexHull(let given):
-                shape.geometry = .convexHull
-                input.hulls.append(
-                    .init(
-                        vertices: given.vertices.flatMap { [$0.x, $0.y, $0.z] },
-                        facePlanes: given.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
-                        faceStart: given.faceStart, faceVertices: given.faceVertices))
-                shape.hull = input.hulls.count - 1
+                shape = hullShape(.convexHull, given)
             }
             shape.gap = source.gap
             shape.restitution = source.material.restitution
@@ -180,41 +167,17 @@ extension SceneCompiler {
             shape.contactDimension =
                 source.material.rollingFriction > 0 ? 6 : (source.material.torsionalFriction > 0 ? 4 : 3)
             shape.group = source.collisionGroup
-            shape.world = -1
             shape.reductionKey = [shape.friction, shape.restitution, shape.torsionalFriction, shape.rollingFriction]
             input.shapes.append(shape)
         }
         input.excludedShapePairs = description.excludedShapePairs.map { ($0.a, $0.b) }
 
-        var options = ColoredSceneInput.Options()
+        var options = ColoredSceneInput.Options(solver, stepDuration: description.timing.stepDuration)
         // A description's limits, friction and velocity limits are what its dofs say.
         options.jointLimits = true
         options.jointFriction = true
         options.jointVelocityLimits = true
         options.driveRows = bounded
-        options.velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
-        options.jointLimitActivationGap = Double(solver.jointLimitActivationGap)
-        options.frictionAnchorBeta = Double(solver.frictionAnchorBeta)
-        options.frictionCombine =
-            ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
-        options.restitutionCombine =
-            ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
-        options.sharedAnchor = solver.contactSharedAnchor
-        options.sharedFrictionAnchor = solver.contactFrictionSharedAnchor
-        options.freeTorsionalFriction = solver.freeRigidTorsionalFriction.map(Double.init) ?? -1
-        options.freeRollingFriction = solver.freeRigidRollingFriction.map(Double.init) ?? -1
-        options.restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
-        options.regularization = Double(solver.contactRegularization)
-        options.warmStart = solver.contactWarmStart
-        options.baumgarte = Double(solver.beta)
-        options.cfm = Double(solver.cfm)
-        options.relaxation = Double(solver.omega)
-        options.speculativeScale = Double(solver.contactSpeculativeScale)
-        options.velocityIterations = Double(solver.velocityIterations)
-        options.sleeping = solver.sleepEnabled
-        options.sleepLinearThreshold = Double(solver.sleepLinearSpeed)
-        options.sleepAngularThreshold = Double(solver.sleepAngularSpeed)
-        options.sleepQuietTime = Double(solver.sleepSteps) * description.timing.stepDuration
         input.options = options
         return input
     }
@@ -240,31 +203,5 @@ extension SceneCompiler {
             for k in linear..<linear + angular { transform = transform * rotation(about: joint.dofs[k].axis, by: q[k]) }
             return transform
         }
-    }
-
-    /// Points on a sphere, or on a capsule along Z: what its hull is built from.
-    private static func roundPoints(radius: Double, halfLength: Double) -> [SIMD3<Float>] {
-        let rings = 6, sides = 12
-        var points: [SIMD3<Float>] = [
-            SIMD3(0, 0, Float(halfLength + radius)), SIMD3(0, 0, Float(-halfLength - radius)),
-        ]
-        for ring in 1..<rings {
-            let polar = Double.pi * Double(ring) / Double(rings)
-            // The upper half sits on the top cap and the lower on the bottom one; a capsule's
-            // equator ring is on both.
-            let ends: [Double] =
-                halfLength > 0 && ring == rings / 2
-                ? [halfLength, -halfLength] : [cos(polar) >= 0 ? halfLength : -halfLength]
-            for end in ends {
-                for side in 0..<sides {
-                    let turn = 2 * Double.pi * Double(side) / Double(sides)
-                    points.append(
-                        SIMD3(
-                            Float(radius * sin(polar) * cos(turn)), Float(radius * sin(polar) * sin(turn)),
-                            Float(end + radius * cos(polar))))
-                }
-            }
-        }
-        return points
     }
 }

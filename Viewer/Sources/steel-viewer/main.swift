@@ -46,12 +46,8 @@ func run(_ arguments: ViewerArguments) throws {
         gallery.stop()
         return
     case .demo(let name):
-        guard arguments.mode == .serial else {
-            throw ViewerError.invalidArgument(
-                "the demos are built as solver models and have no scene description for the colored step to pack; open a file or a scene folder with --mode colored"
-            )
-        }
-        content = .model(try SimulationContent.demo(named: name, configuration: arguments.configuration))
+        let demo = try SimulationContent.demo(named: name, configuration: arguments.configuration)
+        content = arguments.mode == .colored ? .colored(try ColoredSceneContent(demo)) : .model(demo)
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")

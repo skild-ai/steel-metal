@@ -31,6 +31,27 @@ public struct ColoredSceneContent {
     }
 }
 
+extension ColoredSceneContent {
+    /// Content compiled to a model, for the colored step: the model's bodies in its order and
+    /// frames, so the same visuals draw it.
+    public init(_ content: SimulationContent) throws {
+        guard content.controller == nil else {
+            throw ViewerError.invalidArgument(
+                "\(content.name) runs a controller, which the colored step does not take yet")
+        }
+        do {
+            let scene = try ColoredSceneInput(
+                name: content.name, model: content.model, state: content.initialState, options: content.options,
+                frameDuration: Double(content.frameDt), substeps: content.substeps)
+            self.init(
+                name: content.name, scene: scene, visuals: content.visuals, collisionVisuals: content.collisionVisuals,
+                notes: content.notes)
+        } catch {
+            throw ViewerError.load("\(content.name): \(error)")
+        }
+    }
+}
+
 /// A scene folder running on the colored step (`ColoredSolver`).
 ///
 /// A frame is one GPU submission holding every substep; the scene's baked joint targets and the
