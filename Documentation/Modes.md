@@ -242,6 +242,12 @@ copies of the scene side by side solved as one colored system
 - Colored at 64 copies of `cup_unpacking` (33 ms summed over stages): solve 34%, prepare 26%,
   narrow phase 16%, broad phase 7%, contact reduction 6%. Serial at 64 worlds: the row solve
   (`steel_gs_solve`) is 69%.
+- Inside those stages (`steel-bench --mode colored <folder> --worlds 64 --profile-parts N`, each
+  dispatch timed in its own command buffer): the colors' rows are 6.0 ms in 198 dispatches, 30
+  microseconds each, about 5 ns a contact solve. The parts one threadgroup does are what does not
+  widen with the copies: between two sweeps 3.2 ms (20 dispatches), prepare's opening 2.9 ms (0.9
+  ms a substep of it is the sleeping islands) and its closing 2.7 ms. Together 8.8 ms of 24: the
+  next thing to spread over threadgroups.
 
 ## Measured throughput
 

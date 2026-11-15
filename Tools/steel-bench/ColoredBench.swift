@@ -9,6 +9,8 @@ import SteelNewtonScene
 let coloredUsage = """
     usage: steel-bench --mode colored <scene folder>... [options]
       --frames <n>            timed frames (default 240)
+      --profile-parts <n>     n more frames timed dispatch by dispatch inside the stages a large
+                              scene sequences (prepare, solve, the reduction, the coloring)
       --worlds <n>            copies of the scene side by side, solved as one colored system
       --spacing <m>           metres between the copies (default: the scene's extent plus 2)
       --warmup <n>            untimed frames first (default 120)
@@ -30,7 +32,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     }
     var arguments = commandLine
     var folders: [String] = [], frames = 240, warmup = 120
-    var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0
+    var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0, profiledParts = 0
     var detectionSlack: Float?
     var worlds = 1, spacing: Double?
     var tracked: (body: Int, path: String)?
@@ -64,6 +66,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--detection-slack":
             guard let slack = Float(value()), slack > 0 else { fail("--detection-slack needs a positive number") }
             detectionSlack = slack
+        case "--profile-parts":
+            guard let count = Int(value()) else { fail("--profile-parts needs a whole number") }
+            profiledParts = count
         case "--profile":
             guard let count = Int(value()) else { fail("--profile needs a whole number") }
             profiled = count
@@ -135,6 +140,23 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                         String(
                             format: "    %6.3f ms  %5.1f%%  %@", time * 1000 / Double(profiled), 100 * time / total,
                             stage.rawValue))
+                }
+            }
+            if profiledParts > 0 {
+                var parts: [String: (seconds: Double, dispatches: Int)] = [:]
+                for _ in 0..<profiledParts {
+                    for (name, part) in try solver.stepProfiledParts() {
+                        parts[name, default: (0, 0)].seconds += part.seconds
+                        parts[name]!.dispatches += part.dispatches
+                    }
+                }
+                let total = parts.values.map(\.seconds).reduce(0, +)
+                for (name, part) in parts.sorted(by: { $0.value.seconds > $1.value.seconds }) {
+                    print(
+                        String(
+                            format: "  %8.3f ms  %5.1f%%  %5d dispatches  %@",
+                            part.seconds * 1e3 / Double(profiledParts), 100 * part.seconds / total,
+                            part.dispatches / profiledParts, name))
                 }
             }
             if let tracked, folder == folders.last { try track.write(to: URL(fileURLWithPath: tracked.path)) }

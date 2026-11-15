@@ -121,6 +121,9 @@ public final class ColoredSolver {
     private var loopDispatches: [ColoredStage: Dispatch] = [:]
     /// Threadgroups of 256 threads an M5 runs at once: a loop dispatched over more only queues.
     private static let concurrentGroups = 32
+    /// The stage being encoded, for `run`, and the parts' times while `stepProfiledParts` runs.
+    private var sequenced: (bindings: [(index: Int, buffer: MTLBuffer)], slot: Int) = ([], 0)
+    private var partSeconds: [String: (seconds: Double, dispatches: Int)]?
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
     /// Solve.metal).
     private let sequencesSolve: Bool
@@ -543,6 +546,15 @@ public final class ColoredSolver {
     /// Steps one frame with every dispatch in its own command buffer and returns the GPU seconds
     /// of each stage, summed over the substeps. The extra submissions inflate the times; use them
     /// to rank the stages, not as the frame's cost.
+    /// A frame timed dispatch by dispatch within the sequenced stages (a scene of thousands of
+    /// bodies): GPU seconds and dispatches by stage and part. The other stages are not in it.
+    public func stepProfiledParts() throws -> [String: (seconds: Double, dispatches: Int)] {
+        partSeconds = [:]
+        defer { partSeconds = nil }
+        _ = try stepProfiled()
+        return partSeconds!
+    }
+
     public func stepProfiled() throws -> [ColoredStage: Double] {
         waitUntilIdle()
         var seconds: [ColoredStage: Double] = [:]
@@ -637,6 +649,7 @@ public final class ColoredSolver {
     ) {
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+        sequenced = (dispatch.bindings, slot)
         guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, into: encoder) }
         switch dispatch.stage {
         case .contactReduce: encodeSequencedReduce(dispatch, loops, into: encoder)
@@ -649,15 +662,35 @@ public final class ColoredSolver {
 
     /// One dispatch of a sequenced stage: its step (`SolveStep` or `PrepareStep` in Common.metal)
     /// and its threadgroups.
-    private func run<Step>(_ dispatch: Dispatch, _ step: Step, groups: Int, into encoder: MTLComputeCommandEncoder) {
+    private func run<Step>(
+        _ dispatch: Dispatch, _ step: Step, groups: Int, name: String, into encoder: MTLComputeCommandEncoder
+    ) {
         var step = step
+        // Timing the parts: each dispatch is its own command buffer, with the stage's buffers.
+        if partSeconds != nil, let commands = queue.makeCommandBuffer(),
+            let own = commands.makeComputeCommandEncoder()
+        {
+            for binding in sequenced.bindings { own.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+            own.setBuffer(parameters, offset: sequenced.slot * parameterStride, index: 15)
+            own.setComputePipelineState(dispatch.pipeline)
+            own.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
+            own.dispatchThreadgroups(
+                MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+            own.endEncoding()
+            commands.commit()
+            commands.waitUntilCompleted()
+            let key = "\(dispatch.stage.rawValue) \(name)"
+            partSeconds![key, default: (0, 0)].seconds += commands.gpuEndTime - commands.gpuStartTime
+            partSeconds![key]!.dispatches += 1
+            return
+        }
         encoder.setComputePipelineState(dispatch.pipeline)
         encoder.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
         encoder.dispatchThreadgroups(
             MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
     }
     private func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1, into encoder: MTLComputeCommandEncoder) {
-        run(dispatch, (part, UInt32(groups)), groups: groups, into: encoder)
+        run(dispatch, (part, UInt32(groups)), groups: groups, name: "part \(part)", into: encoder)
     }
 
     /// A detection's grouping: one threadgroup groups the contacts into units, the passes of the
@@ -717,10 +750,11 @@ public final class ColoredSolver {
         typealias Sweep = Code.Sweep
         let dispatched = UInt32(colorDispatches.colors)
         func part(_ part: Part, finishing previous: UInt32 = 0, starting next: UInt32 = 0) {
-            run(one, (previous, next, dispatched, part.rawValue, UInt32(1)), groups: 1, into: encoder)
+            run(one, (previous, next, dispatched, part.rawValue, UInt32(1)), groups: 1, name: "\(part)", into: encoder)
         }
         func loop(_ color: UInt32, of sweep: UInt32 = 0, groups: Int) {
-            run(loops, (UInt32(0), sweep, dispatched, color, UInt32(groups)), groups: groups, into: encoder)
+            let name = color < dispatched ? "a color's rows" : "\(Loop(rawValue: color).map { "\($0)" } ?? "\(color)")"
+            run(loops, (UInt32(0), sweep, dispatched, color, UInt32(groups)), groups: groups, name: name, into: encoder)
         }
         let bodyGroups = min(max(scene.bodyCount / 128, 1), 2 * Self.concurrentGroups), rowGroups = updateGroups
         part(.open)
