@@ -220,8 +220,8 @@ Steel paths to `Sources/SteelMetal/`.
 
 `floating_base_propagation` uses `articulated_contact_response="propagation"` with
 `solve_mode="colored"` (which Newton's CPU path runs as the serial propagation sweep). steel-metal
-runs the serial sweep only; the colored latency path is the separate SteelColored backend, not yet
-available (Documentation/Modes.md). The scene compiler therefore rejects the scene with
+runs the serial sweep on a compiled model; the colored step runs scene folders directly
+(Documentation/Colored.md). The scene compiler therefore rejects the scene with
 `SceneCompileError.unsupported` (`SceneFeature.solverOption` at `solver.solve_mode`) instead of
 replaying it on the serial sweep: `GoldenReplayTests.testFloatingBasePropagationIsUnsupported` checks
 that, and the CPU and Metal replays of this golden were removed. Serial + propagation has no Newton

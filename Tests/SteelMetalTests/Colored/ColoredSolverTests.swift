@@ -1,5 +1,5 @@
 import Metal
-@testable import SteelColored
+@testable import SteelMetal
 import XCTest
 
 final class ColoredSolverTests: XCTestCase {

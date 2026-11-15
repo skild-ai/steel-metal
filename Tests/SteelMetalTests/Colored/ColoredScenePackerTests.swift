@@ -1,5 +1,5 @@
 import Foundation
-@testable import SteelColored
+@testable import SteelMetal
 import XCTest
 
 /// Checks the packer against reference packings: for each scene, a folder holding `manifest.json`

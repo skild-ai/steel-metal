@@ -1,9 +1,9 @@
 import Foundation
 import Metal
 import simd
-import SteelColored
 import SteelCore
 import SteelDemos
+import SteelMetal
 import SteelViewerRender
 
 /// A scene folder for the colored backend, with what the viewer draws for it. Bodies are the
@@ -28,7 +28,7 @@ public struct ColoredSceneContent {
     }
 }
 
-/// A scene folder running on the colored backend (`SteelColored`).
+/// A scene folder running on the colored step (`ColoredSolver`).
 ///
 /// A frame is one GPU submission holding every substep; the scene's baked joint targets and the
 /// mouse spring act on the GPU. The session waits for each frame before returning, so poses and
@@ -68,7 +68,7 @@ public final class ColoredSession: PlayableSession {
     public var frameDt: Float { Float(1 / solver.scene.framesPerSecond) }
 
     public var solverPath: String {
-        var path = "colored (SteelColored): propagation response, GPU contacts every substep"
+        var path = "colored: contacts detected once per frame"
         if !content.playsBakedTargets { path += ", baked targets off" }
         if settings.gravityScale != 1 { path += String(format: ", gravity %.2fx", settings.gravityScale) }
         return path

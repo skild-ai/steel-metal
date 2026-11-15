@@ -9,14 +9,12 @@ let package = Package(
     products: [
         .library(name: "SteelCore", targets: ["SteelCore"]),
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
-        .library(name: "SteelColored", targets: ["SteelColored"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
         // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-demo", targets: ["steel-demo"]),
         .executable(name: "steel-bench", targets: ["steel-bench"]),
-        .executable(name: "steel-colored", targets: ["steel-colored"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
         // The control seam: controllers that read state and write drive targets once per control step.
@@ -29,19 +27,16 @@ let package = Package(
     targets: [
         .target(name: "SteelCore"),
         .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
-        // The single-world latency step, in progress: its own kernels and data layout.
-        .target(name: "SteelColored", resources: [.copy("Shaders")]),
-        .executableTarget(name: "steel-colored", dependencies: ["SteelColored"]),
-        .testTarget(name: "SteelColoredTests", dependencies: ["SteelColored"]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
         .target(name: "SteelDemos", dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision", "SteelScene"]),
-        .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
-        // Per-step and per-frame timing of demos and Newton scene folders (Documentation/Performance.md).
+        .executableTarget(name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"], path: "Tools/steel-demo"),
+        // Per-step and per-frame timing of demos and Newton scene folders, on either solve mode
+        // (Documentation/Performance.md).
         .executableTarget(name: "steel-bench", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelScene",
                                                               "SteelSceneIO", "SteelNewtonScene"],
-                          path: "Tools/SteelBench"),
+                          path: "Tools/steel-bench"),
         // The native scene description and its compiler to the Steel model and the contact producer
         // (Documentation/Assets.md).
         .target(name: "SteelScene", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),

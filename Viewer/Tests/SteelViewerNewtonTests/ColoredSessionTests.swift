@@ -8,7 +8,7 @@ import SteelViewerRender
 import XCTest
 
 /// Scene folders on the colored backend through the viewer: the folder is packed and stepped by
-/// `SteelColored`, and the viewer only draws it.
+/// `ColoredSolver`, and the viewer only draws it.
 final class ColoredSessionTests: XCTestCase {
     private func content(_ folder: URL) throws -> ViewerContent {
         NewtonSceneFolderLoader.register()

@@ -12,8 +12,8 @@ world walks the world's rows in order, prioritizing throughput across
 independent worlds. Narrow articulated batches automatically pack independent
 worlds into SIMD lanes, one lane per world. Rows update the original
 generalized velocity blocks directly. The latency path (contacts of one world
-solved concurrently) is the separate SteelColored backend, not yet available
-(Documentation/Modes.md).
+solved concurrently) is the colored step, for scene folders
+(Documentation/Colored.md).
 
 Use the resident state/control/contact interfaces to avoid per-step host
 round trips. External contact streams use the shared collision producer and

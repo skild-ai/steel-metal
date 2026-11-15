@@ -4,8 +4,10 @@ The Steel rigid-body solver on Metal, for reinforcement-learning training and si
 engineering on Apple silicon.
 
 - **Solver:** reduced-coordinate articulations and projected Gauss-Seidel, with a CPU reference
-  and Metal kernels. Serial sweeps (one SIMD group per world) for batch throughput; the
-  single-world latency path is a separate backend in progress ([Documentation/Modes.md](Documentation/Modes.md)).
+  and Metal kernels. Two solve modes: serial sweeps (one SIMD group per world) for batches of
+  worlds, and the colored step (contacts that share no body solved at once) for one world as fast
+  as a frame can go ([Documentation/Modes.md](Documentation/Modes.md),
+  [Documentation/Colored.md](Documentation/Colored.md)).
 - **Collision:** primitives, tori, convex hulls and compound bodies, batched over worlds.
 - **Assets:** a native scene description, with URDF, MJCF and USDA importers.
 - **Python:** `steel_metal`, with zero-copy numpy and MLX views, per-world reset, branching and
@@ -23,8 +25,8 @@ swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTe
 swift run -c release --package-path Viewer steel-viewer mjcf Tests/SteelAssetsTests/Fixtures/hopper.xml
 swift run -c release --package-path Viewer arm-push-box     # a URDF arm scripted by joint name
 swift run -c release --package-path Viewer steel-viewer scene Conformance/golden/floating_base
-swift run -c release --package-path Viewer steel-viewer scene <scene folder> --backend colored   # the latency backend
-swift run -c release steel-colored <scene folder> --pace 60                                      # its timing, paced like a viewer
+swift run -c release --package-path Viewer steel-viewer scene <scene folder> --backend colored   # the colored step
+swift run -c release steel-bench --mode colored <scene folder> --pace 60                         # its timing, paced like a viewer
 swift run -c release --package-path Viewer steel-viewer demo armsweep --worlds 16 --backend metal
 swift run -c release --package-path Viewer steel-viewer demo pyramid --headless --frames 90 --output pyramid.png
 ```
@@ -40,11 +42,27 @@ Robots and scenes come in as a `SceneDescription` (SteelScene): written in Swift
 URDF, MJCF or USDA (SteelAssets), or converted from a Newton scene folder (the optional
 SteelSceneIO + SteelNewtonScene interop). See [Documentation/Assets.md](Documentation/Assets.md).
 
-## Build and test
+## Layout
 
-Modules: `SteelCore` (math, scene description, contact stream types), `SteelControl`
-(controllers: set-points, keyframes, baked-target playback, closures) and `SteelMetal` (the Steel
-solver, CPU reference and Metal kernels).
+| Path | What is there |
+|---|---|
+| `Sources/SteelCore` | math, scene types, the contact stream |
+| `Sources/SteelMetal` | the solver: model, CPU reference, the serial Metal solver, and the colored step in `Colored/` (kernels in `Shaders/` and `Shaders/Colored/`) |
+| `Sources/SteelCollision` | broad and narrow phase producing the serial solver's contacts |
+| `Sources/SteelScene` | the scene description and its compiler to a solver model |
+| `Sources/SteelAssets` | URDF, MJCF and USDA importers |
+| `Sources/SteelSceneIO`, `Sources/SteelNewtonScene` | Newton scene folders: reading them, converting them to a scene description |
+| `Sources/SteelControl` | controllers: set-points, keyframes, baked-target playback, closures |
+| `Sources/SteelDemos` | the headless demo scenes |
+| `Sources/SteelC` | the C ABI the Python package loads |
+| `Tools/steel-demo`, `Tools/steel-bench` | the command-line tools; the scripts beside them drive measurements |
+| `Tests/<Module>Tests` | each library's tests |
+| `Viewer/` | the viewer, a nested package on `metal-sim-renderer` |
+| `python/` | the `steel_metal` package |
+| `Conformance/` | golden replays against Newton |
+| `Documentation/` | one document per subject |
+
+## Build and test
 
 ```bash
 swift build                     # library targets

@@ -1,15 +1,18 @@
-# The colored backend
+# The colored step
 
-`SteelColored` is steel-metal's latency path: one world, stepped as fast as one frame can go. It
-runs scene folders (`scene.json` + `scene.bin`), which it packs itself, and is separate from
-`SteelMetal`, the serial solver for many worlds at once.
+The colored step is the solver's latency path: one world, stepped as fast as one frame can go,
+with contacts that share no body solved at the same time. It is `ColoredSolver` in the `SteelMetal`
+library (`Sources/SteelMetal/Colored`, kernels in `Sources/SteelMetal/Shaders/Colored`), next to
+`SteelMetalSolver`, which sweeps the rows of many worlds in order. It runs scene folders
+(`scene.json` + `scene.bin`), which `ColoredScenePacker` packs; content compiled to a model
+(demos, URDF, MJCF, USD) runs on the serial solvers only.
 
 ```bash
 swift run -c release --package-path Viewer steel-viewer scene <folder> --backend colored
-swift run -c release steel-colored <folder>... [--pace 60] [--profile 20]
+swift run -c release steel-bench --mode colored <folder>... [--pace 60] [--profile 20]
 ```
 
-`steel-colored` prints the simulation's GPU time per frame (median, 99th percentile, worst, frames
+`steel-bench --mode colored` prints the simulation's GPU time per frame (median, 99th percentile, worst, frames
 over 5 ms). `--pace HZ` submits one frame per display
 interval, as a viewer does; without it frames run back to back.
 
@@ -184,7 +187,8 @@ block's spectrum, which prepare stores with the row.
   | `max_articulation_rows` | contact and limit rows inside articulations | 512 |
 
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
-  the capacity and the key to set. `steel-colored --profile N` prints each peak next to its capacity.
+  the capacity and the key to set. `steel-bench --mode colored --profile N` prints each peak next to its
+  capacity.
 - **Fixed limits.** 32 substeps per frame and 256 articulations. The packer refuses a scene past
   one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
   joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
@@ -206,7 +210,7 @@ prevents it: between frames one thread resubmits a trivial kernel as soon as the
 not), and a short burst of full-width work brings the clock up when the simulation starts or a
 frame comes back much slower than the recent best. It costs one busy CPU thread and one GPU
 threadgroup between frames while simulating, and parks a quarter of a second after the last frame.
-`steel-colored --no-keep-warm` shows the difference.
+`steel-bench --mode colored --no-keep-warm` shows the difference.
 
 ## Packing
 

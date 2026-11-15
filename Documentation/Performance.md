@@ -6,7 +6,7 @@ bodies, and ahead of steel-webgpu on its own scene set. This document is the han
 workstream: how to measure, what was found and what was changed. Today the target is **met on the
 contact-light arm scenes and missed by an order of magnitude on every multi-hundred-body scene**;
 the reason is structural and is explained in "Where the time goes". The latency path for those
-scenes is the separate SteelColored backend (Documentation/Modes.md).
+scenes is the colored step (Documentation/Colored.md).
 
 ## Measuring
 
@@ -102,7 +102,7 @@ paths. The world-wide dense walks were the propagation apply (fixed, below) and 
 start (parallelised, below).
 
 Conclusion: the serial schedule cannot reach 5 ms on the multi-hundred-body scenes: one SIMD group
-walks every row of the world in order. Those scenes need the latency path (SteelColored).
+walks every row of the world in order. Those scenes need the colored step (Documentation/Colored.md).
 
 ## What changed in this branch
 

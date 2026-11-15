@@ -10,8 +10,8 @@ public enum DemoBackend: String, Hashable, Sendable, CaseIterable, CustomStringC
     case cpu
     /// `SteelMetalSolver` (or the resident loop with a contact producer).
     case metal
-    /// `SteelColored`, the single-world latency backend. It runs scene folders, which it packs
-    /// itself, so `DemoSolver` cannot create it: `steel-viewer scene` and `steel-colored` do.
+    /// `ColoredSolver`, the single-world colored step. It runs scene folders, which it packs
+    /// itself, so `DemoSolver` cannot create it: `steel-viewer scene` and `steel-bench --mode colored` do.
     case colored
 
     public static var all: [DemoBackend] { allCases }
@@ -411,7 +411,7 @@ public enum DemoBackendError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .coloredNeedsSceneFolder:
-            return "the colored backend runs scene folders (steel-viewer scene <folder> --backend colored, or steel-colored <folder>); this content is not one"
+            return "the colored backend runs scene folders (steel-viewer scene <folder> --backend colored, or steel-bench --mode colored <folder>); this content is not one"
         }
     }
 }

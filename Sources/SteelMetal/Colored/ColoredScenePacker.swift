@@ -462,7 +462,10 @@ public enum ColoredScenePacker {
             let vertices = try file.floats(hull["verts"]), planes = try file.floats(hull["face_planes"])
             let faceStart = try file.words(hull["face_start"]), faceVertices = try file.words(hull["face_verts"])
             var low = [1e30, 1e30, 1e30], high = [-1e30, -1e30, -1e30]
-            defer { hullDiagonals[h] = sqrt((0..<3).reduce(0) { $0 + (high[$1] - low[$1]) * (high[$1] - low[$1]) }) }
+            defer {
+                let extent: [Double] = [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
+                hullDiagonals[h] = sqrt(extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2])
+            }
             for i in 0..<hullVertexCounts[h] {
                 for k in 0..<3 { low[k] = min(low[k], Double(vertices[i * 3 + k])); high[k] = max(high[k], Double(vertices[i * 3 + k])) }
                 sceneFloats.set([vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2], 0], at: (vertexTable + vertexCursor + i) * 4)

@@ -40,7 +40,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// The rows of one exact color, or the unit loads, on a scene of thousands of bodies.
     case solveWide
 
-    /// The shader files that define the stage, in the module's `Shaders` folder, in include order
+    /// The shader files that define the stage, in `Shaders/Colored`, in include order
     /// after the shared header.
     public var sourceFiles: [String] {
         switch self {
@@ -163,7 +163,7 @@ public enum ColoredShaderError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .missingSource(let file): return "colored shader source \(file) is not in the module's resources"
+        case .missingSource(let path): return "cannot read colored shader source \(path)"
         case .compile(let stage, let message): return "colored stage \(stage.rawValue) does not compile: \(message)"
         case .missingKernel(let stage): return "colored stage \(stage.rawValue): kernel \(stage.kernel) is not in its library"
         }
@@ -206,9 +206,8 @@ public struct ColoredShaders {
     }
 
     private static func read(_ file: String) throws -> String {
-        guard let url = Bundle.module.url(forResource: file, withExtension: nil, subdirectory: "Shaders") else {
-            throw ColoredShaderError.missingSource(file)
-        }
-        return try String(contentsOf: url, encoding: .utf8)
+        let url = try SteelShaderResources.shaderDirectory().appendingPathComponent("Colored/\(file)")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw ColoredShaderError.missingSource(url.path) }
+        return text
     }
 }

@@ -12,6 +12,9 @@ import SteelSceneIO
 
 let usage = """
 usage: steel-bench <demo name | Newton scene folder> [options]
+       steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
+  --mode <m>         serial (default): the solver for batches of worlds, through `DemoSolver`;
+                     colored: the single-world step for scene folders
   --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
   --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
                      contact feed, since the resident loop does not sleep)
@@ -44,6 +47,17 @@ func fail(_ message: String) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
+// The solve mode: serial (the default, everything below) or colored (ColoredBench.swift).
+if let flag = arguments.firstIndex(of: "--mode") {
+    guard flag + 1 < arguments.count else { fail("--mode needs serial or colored") }
+    let mode = arguments[flag + 1]
+    arguments.removeSubrange(flag...flag + 1)
+    switch mode {
+    case "serial": break
+    case "colored": runColoredBench(arguments)
+    default: fail("--mode: serial or colored")
+    }
+}
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
 let backend = DemoBackend.metal

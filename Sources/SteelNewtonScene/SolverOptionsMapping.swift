@@ -235,9 +235,9 @@ extension SceneCompiler {
     }
 
     /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
-    /// steel-metal sweeps every world's rows in order; the colored latency schedule is the separate
-    /// SteelColored backend, which is not available yet.
-    static let coloredUnsupported = "solve_mode \"colored\" is not supported: steel-metal runs the serial sweep only (the colored latency backend, SteelColored, is not available yet)"
+    /// a scene compiled to a model runs the serial sweep; the colored step runs the scene folder
+    /// itself (`ColoredSolver`).
+    static let coloredUnsupported = "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step runs scene folders directly (steel-viewer scene <folder> --backend colored)"
 
     /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
     static func applyArticulatedContactResponse(_ response: String, to options: inout SteelOptions,
