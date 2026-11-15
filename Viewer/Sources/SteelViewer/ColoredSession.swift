@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import simd
+import SteelControl
 import SteelCore
 import SteelDemos
 import SteelMetal
@@ -16,6 +17,9 @@ public struct ColoredSceneContent {
     public var notes: [String]
     /// Whether the scene's baked joint targets drive its joints.
     public var playsBakedTargets: Bool
+    /// A controller that sets the drives' targets once a frame, with the joint state it starts
+    /// from, in the model's layout.
+    public var control: (controller: Controller, state: SteelState)?
 
     public init(
         name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil,
@@ -35,9 +39,11 @@ extension ColoredSceneContent {
     /// Content compiled to a model, for the colored step: the model's bodies in its order and
     /// frames, so the same visuals draw it.
     public init(_ content: SimulationContent) throws {
-        guard content.controller == nil else {
+        // The colored step encodes a frame at once, so a controller acts once a frame.
+        guard content.controller == nil || content.controlSubsteps == content.substeps else {
             throw ViewerError.invalidArgument(
-                "\(content.name) runs a controller, which the colored step does not take yet")
+                "\(content.name)'s controller runs every \(content.controlSubsteps) of \(content.substeps) substeps; the colored step takes commands once a frame"
+            )
         }
         do {
             let scene = try ColoredSceneInput(
@@ -46,6 +52,7 @@ extension ColoredSceneContent {
             self.init(
                 name: content.name, scene: scene, visuals: content.visuals, collisionVisuals: content.collisionVisuals,
                 notes: content.notes)
+            control = content.controller.map { ($0, content.initialState) }
         } catch {
             throw ViewerError.load("\(content.name): \(error)")
         }
@@ -69,6 +76,10 @@ public final class ColoredSession: PlayableSession {
 
     private let solver: ColoredSolver
     private let sceneGravity: SIMD3<Float>
+    /// The joint state and commands the content's controller reads and writes.
+    private var controlState: SteelState?
+    private var controlLayout: ControlLayout?
+    private var controlStep = 0
 
     public init(content: ColoredSceneContent) throws {
         self.content = content
@@ -80,6 +91,17 @@ public final class ColoredSession: PlayableSession {
         }
         solver.playsBakedTargets = content.playsBakedTargets
         sceneGravity = solver.scene.gravity
+        if let control = content.control {
+            let layout = ControlLayout(
+                worlds: 1, coordinatesPerWorld: control.state.q.count, dofsPerWorld: control.state.qd.count)
+            do {
+                try control.controller.prepare(for: layout)
+            } catch {
+                throw ViewerError.simulation("controller: \(error)")
+            }
+            controlState = control.state
+            controlLayout = layout
+        }
         settings = SimulationSettings(
             substeps: solver.scene.substeps, iterations: solver.scene.iterations,
             velocityIterations: Int(solver.scene.constants["VELITERS"] ?? 0), mode: .colored, backend: .metal,
@@ -112,6 +134,7 @@ public final class ColoredSession: PlayableSession {
             } else {
                 solver.releasePick()
             }
+            try runController()
             let gpuSeconds: Double
             do {
                 gpuSeconds = try FrameProfile.measure(.step) {
@@ -135,8 +158,36 @@ public final class ColoredSession: PlayableSession {
         }
     }
 
+    /// The controller's commands for the frame about to start, from the state the last one left.
+    private func runController() throws {
+        guard let control = content.control, var state = controlState, let layout = controlLayout else { return }
+        solver.readJointState(coordinates: &state.q, rates: &state.qd)
+        state.time = time
+        control.controller.control(
+            ControlTime(time: time, step: controlStep, period: 1 / solver.scene.framesPerSecond), state: &state,
+            layout: layout)
+        controlStep += 1
+        guard state.appliedTau.allSatisfy({ $0 == 0 }) else {
+            let stopped = ViewerError.simulation(
+                "\(name)'s controller applies joint forces; the colored step takes drive targets only")
+            failure = stopped
+            throw stopped
+        }
+        solver.setDriveTargets(positions: state.targetPos, velocities: state.targetVel)
+        controlState = state
+    }
+
     public func reset() throws {
         solver.reset()
+        if let control = content.control, let layout = controlLayout {
+            do {
+                try control.controller.prepare(for: layout)
+            } catch {
+                throw ViewerError.simulation("controller: \(error)")
+            }
+            controlState = control.state
+            controlStep = 0
+        }
         spring = nil
         time = 0
         frame = 0

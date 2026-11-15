@@ -83,6 +83,20 @@ public struct ColoredPackedScene: Sendable {
     /// Capacities of the working buffers. A frame that needs more than one stops the process
     /// (`ColoredSolver.requireCapacity`).
     public var capacity: ColoredScenePacker.Capacities
+    /// Where the input's joint coordinates and dofs are in the step's own numbering.
+    public var jointLayout = JointLayout()
+
+    /// The step numbers the coordinates and dofs of articulated joints by articulation, and holds
+    /// a lone free joint's body as a free body, with no joint coordinates at all.
+    public struct JointLayout: Sendable {
+        /// Per coordinate and per dof of the input, in its joints' order: the step's index, or -1
+        /// for a free body's joint.
+        public var coordinate: [Int] = []
+        public var dof: [Int] = []
+        /// The free bodies: the input coordinate and dof their joint starts at, and the body.
+        public var freeBodies: [(coordinate: Int, dof: Int, body: Int)] = []
+        public init() {}
+    }
 
     public init(
         name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,

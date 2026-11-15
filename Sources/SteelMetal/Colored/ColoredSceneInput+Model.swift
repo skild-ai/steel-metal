@@ -27,7 +27,9 @@ extension ColoredSceneInput {
         iterations = solver.iterations
 
         func pose(_ transform: Transform) -> Pose {
-            Pose(position: SIMD3<Double>(transform.position), rotation: SIMD4<Double>(SIMD4(transform.rotation.imag, transform.rotation.real)))
+            Pose(
+                position: SIMD3<Double>(transform.position),
+                rotation: SIMD4<Double>(SIMD4(transform.rotation.imag, transform.rotation.real)))
         }
         // Where the model's forward kinematics puts every body, and how it moves.
         let states = SteelCPUSolver(model: model, options: solver).worldBodyStates(state)
@@ -42,7 +44,8 @@ extension ColoredSceneInput {
             switch model.bodyGravityScale[b] {
             case 1: break
             case 0: body.gravityDisabled = true
-            case let scale: throw ColoredSceneError.unsupported("body \(b)'s gravity scale of \(scale): gravity is on or off")
+            case let scale:
+                throw ColoredSceneError.unsupported("body \(b)'s gravity scale of \(scale): gravity is on or off")
             }
             body.angularDamping = Double(solver.angularDamping)
             body.maxDepenetrationSpeed = Double(solver.maxDepenetrationVelocity)
@@ -63,7 +66,8 @@ extension ColoredSceneInput {
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(
-                kind: kind, parent: Int(model.jointParent[j]), child: child, articulation: Int(model.jointArticulation[j]),
+                kind: kind, parent: Int(model.jointParent[j]), child: child,
+                articulation: Int(model.jointArticulation[j]),
                 parentFrame: pose(model.jointXp[j]), childFrame: pose(model.jointXc[j]))
             let firstCoordinate = Int(model.jointQStart[j]), firstDof = Int(model.jointQdStart[j])
             joint.coordinates = (firstCoordinate..<Int(model.jointQStart[j + 1])).map { Double(state.q[$0]) }
@@ -82,13 +86,16 @@ extension ColoredSceneInput {
                 }
                 if model.limitLower[d].isFinite { dof.lower = Double(model.limitLower[d]) }
                 if model.limitUpper[d].isFinite { dof.upper = Double(model.limitUpper[d]) }
-                if model.velocityLimit[d].isFinite, model.velocityLimit[d] > 0 { dof.velocityLimit = Double(model.velocityLimit[d]) }
+                if model.velocityLimit[d].isFinite, model.velocityLimit[d] > 0 {
+                    dof.velocityLimit = Double(model.velocityLimit[d])
+                }
                 dof.friction = Double(model.jointFriction[d])
                 dof.passiveDamping = Double(model.passiveDamping[d])
                 // The model's passive springs rest at zero.
                 dof.springStiffness = Double(model.passiveStiffness[d])
                 guard scalar || dof.springStiffness == 0 else {
-                    throw ColoredSceneError.unsupported("a passive spring on joint \(j), which is not a hinge or a slider")
+                    throw ColoredSceneError.unsupported(
+                        "a passive spring on joint \(j), which is not a hinge or a slider")
                 }
                 dof.targetVelocity = Double(state.targetVel[d])
                 if scalar { joint.targetCoordinates[d - firstDof] = Double(state.targetPos[d]) }
@@ -118,7 +125,8 @@ extension ColoredSceneInput {
             }
             var pin = Joint(
                 kind: .ball, parent: a, child: b, articulation: -1,
-                parentFrame: Pose(position: SIMD3<Double>(model.closureRA[k])), childFrame: Pose(position: SIMD3<Double>(model.closureRB[k])))
+                parentFrame: Pose(position: SIMD3<Double>(model.closureRA[k])),
+                childFrame: Pose(position: SIMD3<Double>(model.closureRB[k])))
             pin.dofs = axes.map { Dof(axis: $0) }
             joints.append(pin)
         }
@@ -139,15 +147,21 @@ extension ColoredSceneInput {
         func built(_ shape: SteelShape, body: Int, pose: Pose, friction: Float) -> Shape? {
             switch shape {
             case .none: return nil
-            case .sphere(let radius): return sphere(body: body, pose: pose, radius: Double(radius), friction: Double(friction))
-            case .box(let half): return box(body: body, pose: pose, halfExtents: SIMD3<Double>(half), friction: Double(friction))
+            case .sphere(let radius):
+                return sphere(body: body, pose: pose, radius: Double(radius), friction: Double(friction))
+            case .box(let half):
+                return box(body: body, pose: pose, halfExtents: SIMD3<Double>(half), friction: Double(friction))
             case .capsule(let radius, let halfLength):
-                return capsule(body: body, pose: pose, radius: Double(radius), halfHeight: Double(halfLength), friction: Double(friction))
+                return capsule(
+                    body: body, pose: pose, radius: Double(radius), halfHeight: Double(halfLength),
+                    friction: Double(friction))
             }
         }
         var shapeOfBody = [Int?](repeating: nil, count: model.bodyCount)
         for b in 0..<model.bodyCount {
-            guard let shape = built(model.bodyShape[b], body: b, pose: Pose(), friction: model.bodyFriction[b]) else { continue }
+            guard let shape = built(model.bodyShape[b], body: b, pose: Pose(), friction: model.bodyFriction[b]) else {
+                continue
+            }
             shapeOfBody[b] = shapes.count
             let angular = model.bodyAngularFriction.indices.contains(b) ? model.bodyAngularFriction[b] : nil
             shapes.append(finished(shape, restitution: model.bodyRestitution[b], angular: angular))
@@ -158,16 +172,24 @@ extension ColoredSceneInput {
         }
         var shapeOfStatic = [Int?](repeating: nil, count: model.staticShapes.count)
         for k in model.staticShapes.indices {
-            guard let shape = built(model.staticShapes[k], body: -1, pose: pose(model.staticPoses[k]), friction: model.staticFriction[k]) else { continue }
+            guard
+                let shape = built(
+                    model.staticShapes[k], body: -1, pose: pose(model.staticPoses[k]), friction: model.staticFriction[k]
+                )
+            else { continue }
             shapeOfStatic[k] = shapes.count
             let angular = model.staticAngularFriction.indices.contains(k) ? model.staticAngularFriction[k] : nil
             shapes.append(finished(shape, restitution: model.staticRestitution[k], angular: angular))
         }
         for key in model.collisionExcluded {
-            if let a = shapeOfBody[Int(key >> 32)], let b = shapeOfBody[Int(key & 0xffff_ffff)] { excludedShapePairs.append((a, b)) }
+            if let a = shapeOfBody[Int(key >> 32)], let b = shapeOfBody[Int(key & 0xffff_ffff)] {
+                excludedShapePairs.append((a, b))
+            }
         }
         for key in model.collisionExcludedStatic {
-            if let a = shapeOfBody[Int(key >> 32)], let b = shapeOfStatic[Int(key & 0xffff_ffff)] { excludedShapePairs.append((a, b)) }
+            if let a = shapeOfBody[Int(key >> 32)], let b = shapeOfStatic[Int(key & 0xffff_ffff)] {
+                excludedShapePairs.append((a, b))
+            }
         }
 
         self.options = Options(solver, stepDuration: frameDuration / Double(substeps))

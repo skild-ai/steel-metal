@@ -392,6 +392,46 @@ public final class ColoredSolver {
         return v + 2 * simd_cross(u, simd_cross(u, v) + q.w * v)
     }
 
+    /// The joint coordinates and rates of the last finished frame, in the input's layout. A free
+    /// body's are its origin's pose and its origin's linear and its angular velocity. Call with no
+    /// frame in flight.
+    public func readJointState(coordinates: inout [Float], rates: inout [Float]) {
+        let layout = scene.jointLayout
+        let state = buffers[.articulations]!.contents().assumingMemoryBound(to: Float.self)
+        let firstCoordinate = Int(scene.constants["A_Q"] ?? 0), firstRate = Int(scene.constants["A_QD"] ?? 0)
+        for (index, packed) in layout.coordinate.enumerated() where packed >= 0 {
+            coordinates[index] = state[firstCoordinate + packed]
+        }
+        for (index, packed) in layout.dof.enumerated() where packed >= 0 { rates[index] = state[firstRate + packed] }
+        let twists = buffers[.twists]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for free in layout.freeBodies {
+            let frame = bodyFrame(free.body)
+            let linear = twists[free.body * 2], angular = twists[free.body * 2 + 1]
+            let w = SIMD3(angular.x, angular.y, angular.z)
+            // The twist is the centre of mass's; the joint's rate is the origin's.
+            let v =
+                SIMD3(linear.x, linear.y, linear.z)
+                - simd_cross(w, Self.rotate(frame.orientation, centreOfMass(free.body)))
+            for k in 0..<3 {
+                coordinates[free.coordinate + k] = frame.position[k]
+                rates[free.dof + k] = v[k]
+                rates[free.dof + 3 + k] = w[k]
+            }
+            for k in 0..<4 { coordinates[free.coordinate + 3 + k] = frame.orientation[k] }
+        }
+    }
+
+    /// Sets the drives' targets, one position and one velocity per dof in the input's layout. They
+    /// hold until set again. Call with no frame in flight.
+    public func setDriveTargets(positions: [Float], velocities: [Float]) {
+        let state = buffers[.articulations]!.contents().assumingMemoryBound(to: Float.self)
+        let firstPosition = Int(scene.constants["A_TGT"] ?? 0), firstVelocity = Int(scene.constants["A_TGTV"] ?? 0)
+        for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
+            state[firstPosition + packed] = positions[index]
+            state[firstVelocity + packed] = velocities[index]
+        }
+    }
+
     /// Pulls a point of a body, given in the body's frame, toward a target with the mouse spring,
     /// until `releasePick`.
     public func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {

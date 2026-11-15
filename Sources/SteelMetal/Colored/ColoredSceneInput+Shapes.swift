@@ -73,7 +73,8 @@ extension ColoredSceneInput.Options {
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
         frictionAnchorBeta = Double(solver.frictionAnchorBeta)
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
-        restitutionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
+        restitutionCombine =
+            ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
         sharedAnchor = solver.contactSharedAnchor
         sharedFrictionAnchor = solver.contactFrictionSharedAnchor
         freeTorsionalFriction = solver.freeRigidTorsionalFriction.map(Double.init) ?? -1

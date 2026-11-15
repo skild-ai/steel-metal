@@ -220,6 +220,7 @@ public enum ColoredScenePacker {
         // Scene coordinate and dof indices to the packed ones.
         var packedCoordinate: [Int: Int] = [:], packedDof: [Int: Int] = [:]
         var loopJoints: [Int] = []
+        var freeBodies: [(coordinate: Int, dof: Int, body: Int)] = []
         let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
         let velocityLimitsEnabled = options.jointVelocityLimits
 
@@ -231,7 +232,10 @@ public enum ColoredScenePacker {
                 continue
             }
             // A lone free or distance joint is a free body.
-            if members.count == 1, joints[members[0]].kind == .free || joints[members[0]].kind == .distance { continue }
+            if members.count == 1, joints[members[0]].kind == .free || joints[members[0]].kind == .distance {
+                freeBodies.append((coordinateStart[members[0]], dofStart[members[0]], joints[members[0]].child))
+                continue
+            }
             let index = articulations.count, firstLink = links.count, firstDof = dofs.count
             var linkOfBody: [Int: Int] = [:]
             for j in members {
@@ -867,10 +871,14 @@ public enum ColoredScenePacker {
             targetFrames: UInt32(targetFrames), drivenDofs: UInt32(drivenDofs),
             integralCount: UInt32(input.bakedTargets?.integralCount ?? 0),
             regularization: compliance ? 0 : Float(options.regularization))
-        return ColoredPackedScene(
+        var packed = ColoredPackedScene(
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,
             draggableBodies: draggableBodies, capacity: capacity)
+        packed.jointLayout.coordinate = (0..<coordinateStart[jointCount]).map { packedCoordinate[$0] ?? -1 }
+        packed.jointLayout.dof = (0..<dofStart[jointCount]).map { packedDof[$0] ?? -1 }
+        packed.jointLayout.freeBodies = freeBodies
+        return packed
     }
 
     private enum BodyKind { static let free = 1, link = 2, immovable = 3 }
