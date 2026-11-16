@@ -111,6 +111,8 @@ public final class SteelResidentSolver {
     /// one substep of the last run (compare `SteelCapacity.maxContactPairsPerWorld`).
     /// Empty with built-in contacts.
     public private(set) var lastRunContactPairDemand: [Int] = []
+    /// How the row solve lays worlds out on the GPU.
+    public var worldLayout: String { solver.worldLayout }
     /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
     /// waited for, oldest first.
     private var inFlight: [MTLCommandBuffer] = []

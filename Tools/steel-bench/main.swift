@@ -556,6 +556,11 @@ if json {
                         Double(entry.bytes) / 1_048_576 / Double(worlds), entry.name))
             }
         }
+        switch solver {
+        case .resident(let r): print("layout      \(r.worldLayout)")
+        case .metal(let m): print("layout      \(m.worldLayout)")
+        case .demo: break
+        }
         print(
             "capacity    a world holds \(capacity.maxRowsPerWorld) rows and \(capacity.maxContactPairsPerWorld) contact pairs; "
                 + "the most any world asked for was \(peakRows) rows and \(peakContactPairs) pairs")

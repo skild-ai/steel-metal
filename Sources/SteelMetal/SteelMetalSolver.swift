@@ -107,6 +107,11 @@ public final class SteelMetalSolver {
     public let rowBlockDofs: Int
     /// Positive for private one-lane worlds; zero for one SIMD group per world.
     let serialWorldDofs: Int
+    /// How the row solve lays worlds out on the GPU, for a tool to print.
+    public var worldLayout: String {
+        serialWorldDofs > 0
+            ? "one world a lane (\(serialWorldDofs) dofs in private storage)" : "one world a SIMD group"
+    }
     var rowStride: Int { 2 * rowBlockDofs }
     /// Runtime gravity, kept separate from immutable compiled topology.
     public var gravity: F3
@@ -155,6 +160,9 @@ public final class SteelMetalSolver {
     // Compile-time caps in steel.metal; validated against the model here.
     // MAX_ROWS is injected per solver instance at library compile.
     static let maxDofs = 64
+    /// Worlds from which a world of more than 32 dofs is solved one to a lane, and the most dofs
+    /// such a world may have (`packWorlds` in `init`).
+    static let packedWorldsFrom = 512, packedDofsLimit = 4096
     static let slotsPerPair = 8
     /// Witness offsets and tangential separation of a staged contact (StagedLocal).
     static let stagedLocalStride = 48
@@ -374,7 +382,17 @@ public final class SteelMetalSolver {
         // Independent narrow worlds can fill SIMD lanes with useful work.
         // Bound private velocity storage; wider articulations keep one SIMD
         // group per world (measured on Panda and H1).
-        let packWorlds = model.worldCount >= 32 && packedDofs <= 32 && widest <= 16
+        //
+        // A world of many bodies (cup_unpacking: 1,664 dofs, none wider than 8) packs too once
+        // the batch is larger than the SIMD groups the GPU runs at a time, about 256 on an M5:
+        // a SIMD group a world then only queues, while a lane a world keeps the solve's time
+        // nearly flat (246 ms at 512 worlds and 317 ms at 1,024 against 319 ms and about 640).
+        // Below that the SIMD group is the faster of the two. The private velocity is bounded
+        // at 16 KB a thread.
+        let packWorlds =
+            widest <= 16
+            && (model.worldCount >= 32 && packedDofs <= 32
+                || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
         serialWorldDofs = packWorlds ? packedDofs : 0
         rowBlockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
         let rowStride = 2 * rowBlockDofs

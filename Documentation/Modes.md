@@ -289,6 +289,37 @@ that is 66 sites in `steel.metal` and has not been started.
 `hand_stairs` gives a different state on every run of the serial solvers (found recording the
 reference; not caused by this change).
 
+### Serial frame cost (2026-11-15)
+
+Where a serial frame of `cup_unpacking` goes at 256 worlds (frames 30 to 40, 311 ms): the row
+solve 185 ms, friction patch rows 32 ms, the broad phase's pairs 25 ms, the convex narrow phase
+14 ms.
+
+- **The broad phase grew with the square of the worlds.** Large items (far above the median
+  radius) and shared statics are tested against every item; with worlds replicated in place the
+  list held every world's large items. An item now walks the shared list merged with its own
+  world's, in the same order: 400 ms down to 47 ms at 1,024 worlds, 25 to 10 at 256,
+  bit-identical results.
+- **The row solve gives a world a SIMD group of 32 lanes**, of which a row of 8-dof blocks uses 8,
+  and an M5 runs about 256 SIMD groups at a time: past 256 worlds they queue (319 ms at 512
+  worlds, about 640 at 1,024). One world a lane, with the world's velocity in private storage
+  (the layout small worlds already had), keeps the solve nearly flat: 232 ms at 256 worlds, 246
+  at 512, 317 at 1,024. From 512 worlds a world of up to 4,096 dofs with no articulation wider
+  than 16 now takes that layout (`SteelMetalSolver.packWorlds`; `steel-bench` prints `layout`).
+  Its sums run in another order, so its states differ in the last bits from the SIMD group's.
+  The whole task at 512 worlds places the mug in 512 of 512.
+- Tried and dropped: the same layout solving in place in the velocity buffer. Slower than private
+  storage (480 ms against 317 at 1,024 worlds).
+- Throughput, before another project's jobs loaded this machine: about 880 world-frames a second
+  at 256 to 512 worlds with a SIMD group a world. With a lane a world and the broad phase fixed,
+  the same kernel times add up to about 1,250 at 512 worlds and 1,650 at 1,024; measured under
+  that load, a lane a world at 768 worlds gave twice a SIMD group a world at 256 in the same
+  minutes. A clean measurement is still owed.
+- Next in a frame at 1,024 worlds: friction patch rows 139 ms (each pair copies eight 112-byte
+  anchor records to its stack for 1.1 contacts), the convex narrow phase 59 ms.
+- A 26-dof hand makes every row's blocks 32 wide, which rules this layout out (it needs no
+  articulation wider than 16): the Wuji scene stays on a SIMD group a world.
+
 Open, found by these runs:
 
 - **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall
