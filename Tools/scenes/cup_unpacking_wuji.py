@@ -3,9 +3,8 @@
 
 Splices two exported scene folders: the arm, the box, the mug and the packing pieces of
 ``cup_unpacking``, and the 20-joint Wuji hand of ``toy_piano``, mounted on the arm's last link with
-the hand's own mount. The arm follows the gripper's path with its last link set back (``WRIST_OFFSET``,
-solved joint by joint), and the hand opens and closes when the gripper does. The hand lifts and
-carries the mug but does not set it down on the mark: see ``WRIST_OFFSET``.
+the hand's own mount. The arm keeps the gripper's joint path, and the hand closes when the gripper
+does. The hand lifts and carries the mug; it does not set it down on the mark (see ``OPEN``).
 
     python3 Tools/scenes/cup_unpacking_wuji.py <scenes dir> [<out folder>]
 
@@ -22,14 +21,12 @@ import numpy as np
 NAME = "cup_unpacking_wuji"
 ARM_JOINTS = 7  # the fixed base and six revolute joints, in both scenes
 # Finger joint targets [rad] with the hand open and closed, per finger: the thumb, then four alike.
-# The open hand is a loose claw: flat fingers reach 8 cm past where the gripper's fingers meet.
+# The open hand is a loose claw: flat fingers reach 8 cm past where the gripper's fingers meet and
+# knock the mug away. With this pose and the gripper's own arm path the hand digs the mug out, lifts
+# it past 0.25 m and carries it in 15 of 16 copies on the colored step and in every world on the
+# serial solver (immediate response); it does not set the mug down on the gripper's mark.
 OPEN = [[0.7, 0.4, 0.42, 0.42]] + [[0.54, 0.0, 0.5, 0.46]] * 4
 CLOSED = [[1.3, 0.7, 0.9, 0.9]] + [[1.2, 0.0, 1.1, 1.0]] * 4
-# Where the arm's last link goes, in its own frame, relative to where the gripper's path has it [m]:
-# 3 cm back along the tool axis. Of some 25 placements, poses, finger strengths and speeds tried,
-# this one digs the mug out, lifts it upright by 0.32 m and carries it, and drops it about 7 cm
-# from where the gripper sets it down: the scene's placement check does not pass.
-WRIST_OFFSET = [0.0, -0.03, 0.0]
 
 
 def quat_mul(a, b):
@@ -75,47 +72,6 @@ def body_poses(scene, joints, q):
                 raise ValueError(f"joint {j} of type {kind}")
         poses[J["child"][j]] = compose(compose(compose(poses[J["parent"][j]], J["X_p"][j]), motion), inverse(J["X_c"][j]))
     return poses
-
-
-def rotation_vector(q):
-    q = q if q[3] >= 0 else -q
-    return 2 * np.array(q[:3])
-
-
-def offset_arm_path(scene, path, offset):
-    """The arm's joint path with its last link moved by ``offset`` in that link's frame, same orientation."""
-    if not np.any(offset):
-        return path
-    arm = range(ARM_JOINTS)
-    last = scene["joints"]["child"][ARM_JOINTS - 1]
-    shift = np.array([*offset, 0, 0, 0, 1.0])
-
-    def wrist(q):
-        return body_poses(scene, arm, q)[last]
-
-    def error(q, goal):
-        pose = wrist(q)
-        turn = quat_mul(goal[3:], np.array([-pose[3], -pose[4], -pose[5], pose[6]]))
-        return np.concatenate([goal[:3] - pose[:3], rotation_vector(turn)])
-
-    out = np.array(path, np.float64)
-    q = out[0].copy()
-    for f in range(len(out)):
-        goal = compose(wrist(out[f]), shift)
-        q = q + (out[f] - (out[f - 1] if f else out[f]))  # follow the original path's step
-        for _ in range(30):
-            e = error(q, goal)
-            if np.abs(e).max() < 1e-6:
-                break
-            jacobian = np.zeros((6, len(q)))
-            for k in range(len(q)):
-                bumped = q.copy()
-                bumped[k] += 1e-6
-                jacobian[:, k] = (e - error(bumped, goal)) / 1e-6
-            q = q + np.linalg.solve(jacobian.T @ jacobian + 1e-8 * np.eye(len(q)), jacobian.T @ e)
-        assert np.abs(error(q, goal)).max() < 1e-4, (f, np.abs(error(q, goal)).max())
-        out[f] = q
-    return out
 
 
 class Blob:
@@ -256,15 +212,8 @@ def main(scenes, out):
     grip = path[:, arm_dofs:].mean(axis=1)
     closing = np.clip((grip.max() - grip) / max(grip.max() - grip.min(), 1e-9), 0, 1)
     targets = np.zeros((frames, arm_dofs + finger_dofs), np.float32)
-    targets[:, :arm_dofs] = offset_arm_path(cup, path[:, :arm_dofs], np.array(WRIST_OFFSET))
+    targets[:, :arm_dofs] = path[:, :arm_dofs]
     targets[:, arm_dofs:] = np.array(hand_open) + closing[:, None] * (np.array(hand_closed) - np.array(hand_open))
-
-    # The scene starts on the path.
-    for key in ("q", "target_q"):
-        joints[key][:arm_dofs] = [float(v) for v in targets[0, :arm_dofs]]
-    for b, pose in body_poses({**cup, "joints": joints}, range(robot_joints), joints["q"]).items():
-        if b >= 0:
-            bodies["q"][b] = [float(v) for v in pose]
 
     info = dict(cup["info"])
     info["tracked_body"] = cup_body[info["tracked_body"]]

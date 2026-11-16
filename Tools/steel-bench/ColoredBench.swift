@@ -177,7 +177,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     format: "    wall %.2f ms per frame over %d frames, %.0f world-frames per second",
                     wall * 1000 / Double(frames), frames, Double(worlds * frames) / wall))
             if let task {
-                var passed = 0, worstError: Float = 0, leastRise = Float.infinity
+                var passed = 0, lifted = 0, worstError: Float = 0, leastRise = Float.infinity
                 for (copy, position) in trackedPositions().enumerated() {
                     // A copy stands where its tracked body started, relative to the first copy's.
                     let origin = trackedStart[copy] - trackedStart[0]
@@ -186,12 +186,13 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     worstError = max(worstError, error.isFinite ? error : .infinity)
                     leastRise = min(leastRise, rise)
                     if error < 0.035 && rise > 0.25 { passed += 1 }
+                    if rise > 0.25 { lifted += 1 }
                 }
                 print(
                     String(
                         format:
-                            "    task: %d of %d copies placed the tracked body (worst error %.3f m, least rise %.3f m)%@",
-                        passed, worlds, worstError, leastRise, runsTask ? "" : "; --task runs the whole path"))
+                            "    task: %d of %d copies lifted the tracked body 0.25 m, %d placed it (worst error %.3f m, least rise %.3f m)%@",
+                        lifted, worlds, passed, worstError, leastRise, runsTask ? "" : "; --task runs the whole path"))
             }
             solver.requireCapacity()
             if profiled > 0 {

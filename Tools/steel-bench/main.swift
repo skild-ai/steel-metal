@@ -448,7 +448,7 @@ func stateHash() -> String {
 let finalHash = stateHash()
 // The scene's task, world by world: the tracked body within 35 mm of its place after rising 0.25 m
 // (Newton's check of the placement; `--task` runs the whole path this is meant for).
-var taskPassed = 0, taskWorstError: Float = 0, taskLeastRise = Float.infinity
+var taskPassed = 0, taskLifted = 0, taskWorstError: Float = 0, taskLeastRise = Float.infinity
 var taskErrors: [Float] = []
 if let task = workload.task {
     for world in trackedPeak.indices {
@@ -456,6 +456,7 @@ if let task = workload.task {
         taskWorstError = max(taskWorstError, error.isFinite ? error : .infinity)
         taskLeastRise = min(taskLeastRise, rise)
         if error < 0.035 && rise > 0.25 { taskPassed += 1 }
+        if rise > 0.25 { taskLifted += 1 }
         taskErrors.append(error)
     }
 }
@@ -481,6 +482,7 @@ if json {
         "rows_per_world": capacity.maxRowsPerWorld, "state_hash": finalHash,
         "plays_joint_path": workload.controller != nil, "sleeping": options.sleepEnabled,
         "task_worlds_passed": workload.task == nil ? -1 : taskPassed,
+        "task_worlds_lifted": workload.task == nil ? -1 : taskLifted,
         "task_worst_error_m": Double(taskWorstError), "task_least_rise_m": Double(taskLeastRise),
     ]
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
@@ -525,8 +527,9 @@ if json {
     if workload.task != nil {
         print(
             String(
-                format: "task        %d of %d worlds placed the tracked body (worst error %.3f m, least rise %.3f m)",
-                taskPassed, worlds, taskWorstError, taskLeastRise))
+                format:
+                    "task        %d of %d worlds lifted the tracked body 0.25 m, %d placed it (worst error %.3f m, least rise %.3f m)",
+                taskLifted, worlds, taskPassed, taskWorstError, taskLeastRise))
         if taskPassed < worlds {
             print(
                 "            error by world [m]: "

@@ -39,7 +39,8 @@ final class SteelDeviceContactPreparation {
         if header[2] & 1 != 0 { causes.append("a convex query found no certified witness") }
         if header[2] & 2 != 0 { causes.append("a pair joined two worlds") }
         if header[2] & 4 != 0 { causes.append("a world demanded more pairs than a world may have") }
-        return causes.isEmpty ? "the header is in order now (kept \(header[0]) of \(header[1]) pairs)" : causes.joined(separator: "; ")
+        return causes.isEmpty
+            ? "the header is in order now (kept \(header[0]) of \(header[1]) pairs)" : causes.joined(separator: "; ")
     }
     private let solver: SteelMetalSolver
 
