@@ -449,12 +449,14 @@ let finalHash = stateHash()
 // The scene's task, world by world: the tracked body within 35 mm of its place after rising 0.25 m
 // (Newton's check of the placement; `--task` runs the whole path this is meant for).
 var taskPassed = 0, taskWorstError: Float = 0, taskLeastRise = Float.infinity
+var taskErrors: [Float] = []
 if let task = workload.task {
     for world in trackedPeak.indices {
         let error = simd_length(trackedPosition(world) - task.target), rise = trackedPeak[world] - trackedStart[world]
         taskWorstError = max(taskWorstError, error.isFinite ? error : .infinity)
         taskLeastRise = min(taskLeastRise, rise)
         if error < 0.035 && rise > 0.25 { taskPassed += 1 }
+        taskErrors.append(error)
     }
 }
 let substeps = Double(workload.substeps)
@@ -509,14 +511,32 @@ if json {
             wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
     let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
+    // Worlds are copies of one scene: how far the others' coordinates are from the first world's.
+    var apart: Float = 0
+    for world in 1..<max(worlds, 1) {
+        for k in 0..<coordinatesPerWorld {
+            apart = max(apart, (hostState.q[world * coordinatesPerWorld + k] - hostState.q[k]).magnitude)
+        }
+    }
     print(
         "state       hash \(finalHash) after \(warmup + repeats * frames) frames, "
-            + (hostState.q.allSatisfy(\.isFinite) ? "finite" : "NOT FINITE") + ", fastest dof \(fastest)")
+            + (hostState.q.allSatisfy(\.isFinite) ? "finite" : "NOT FINITE") + ", fastest dof \(fastest)"
+            + (worlds > 1 ? ", worlds differ from the first by at most \(apart)" : ""))
     if workload.task != nil {
         print(
             String(
                 format: "task        %d of %d worlds placed the tracked body (worst error %.3f m, least rise %.3f m)",
                 taskPassed, worlds, taskWorstError, taskLeastRise))
+        if taskPassed < worlds {
+            print(
+                "            error by world [m]: "
+                    + taskErrors.map { String(format: "%.3f", $0) }.joined(separator: " "))
+            let places = (0..<min(worlds, 8)).map { world -> String in
+                let p = trackedPosition(world)
+                return String(format: "(%.3f %.3f %.3f)", p.x, p.y, p.z)
+            }
+            print("            ends at: " + places.joined(separator: " "))
+        }
     }
 }
 

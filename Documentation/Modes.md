@@ -213,19 +213,46 @@ above.
 
 ## Batch throughput: serial against colored
 
-> **Being remeasured.** The serial rows of this table were taken before `steel-bench` played a
-> scene folder's baked joint path on the serial solvers, so the serial worlds were piles settling
-> with a still arm, over the first frames only. `steel-bench <folder> --task` (both modes) now runs
-> the whole path and checks every world against the scene's own task. One world of `cup_unpacking`
-> over its 901 frames, wall time per frame: serial immediate 91 ms, serial propagation 162 ms,
-> colored 3.5 ms; all three place the mug. `hand_stairs` is not the Wuji comparison asked for
-> (that is the arm with a Wuji hand doing the cup task).
+> **Being remeasured; the table below is superseded.** Its serial rows were taken before
+> `steel-bench` played a scene folder's baked joint path on the serial solvers (the arm stood
+> still), over the first frames only, and `hand_stairs` is not the Wuji comparison wanted.
 
-Measured 2026-11-15 on an Apple M5, GPU time per frame, world-frames per second (a frame is the
-scene's substeps and iterations). Serial is the resident loop with sleeping off
-(`steel-bench <folder> --no-sleep --worlds N --response immediate|propagation`); colored is N
-copies of the scene side by side solved as one colored system
-(`steel-bench --mode colored <folder> --worlds N`, `ColoredSceneInput.replicated`).
+### The task, run whole (2026-11-15, M5)
+
+`steel-bench <folder> --task` (serial, `--no-sleep`, targets once a frame) and
+`steel-bench --mode colored <folder> --task` (targets every substep, the scene's sleeping) run the
+901-frame path from the start and check each world: the mug within 35 mm of its mark after rising
+0.25 m. Wall time per frame.
+
+| `cup_unpacking` (gripper) | worlds | ms a frame | world-frames a second | mug placed |
+| --- | --- | --- | --- | --- |
+| colored | 1 | 3.5 | 283 | 1 of 1 |
+| colored | 16 | 11.8 | 1,359 | 16 of 16 |
+| colored | 64 | 33.7 | 1,900 | 64 of 64 |
+| serial immediate | 1 | 91 | 11 | 1 of 1 |
+| serial immediate | 16 | 108 | 148 | 16 of 16 |
+| serial propagation | 1 | 162 | 6 | 1 of 1 |
+| serial propagation | 16 | 193 | 83 | **1 of 16** |
+
+Open, found by these runs:
+
+- **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall
+  and differ by 1e-3 at the first frame with contacts, with either response; worlds after the
+  first then agree with each other and not with the first (under propagation they all end with
+  the mug at the same wrong place, 0.106 m off). The first world is treated differently by
+  something in the contact path. Immediate still places the mug in every world; propagation only
+  in the first.
+- **`cup_unpacking_wuji`** (`Tools/scenes/cup_unpacking_wuji.py`: the same task with a 20-joint
+  Wuji hand on the arm, 304 bodies, 26 robot dofs) is not yet a fair task. On colored the hand
+  digs the mug out, lifts it 0.32 m and carries it, then drops it 7 cm off the mark. On serial
+  immediate the mug is not lifted. Serial propagation stops at frame 225: the contact producer
+  reports a failure (bit 1 of the preparation: a convex query without a certified witness, or
+  pair candidates over capacity; raising `--pairs-per-body` to 128 does not change it), and that
+  failure stops every world. The grasp was tuned on colored alone and is marginal.
+- Not yet equal between the modes: sleeping (off for serial, the scene's for colored) and how
+  often targets are applied (a frame against a substep).
+
+### Earlier table (superseded)
 
 | scene | per world | serial immediate | serial propagation | colored |
 | --- | --- | --- | --- | --- |
