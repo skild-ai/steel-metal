@@ -189,6 +189,65 @@ inline bool bpPairAllowed(thread const BroadphaseItem& a,
     return true;
 }
 
+// One global against a producer: 1 and the pair written at `slot` when they may meet and their
+// bounds overlap.
+inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
+                         uint a,
+                         float3 pa,
+                         uint b,
+                         device const BroadphaseItem* items,
+                         device const float4* posLin,
+                         device const float4* posAng,
+                         device const uint2* bodyExclusions,
+                         device const uint2* shapeExclusions,
+                         uint shapeExclusionCount,
+                         constant CollisionParams& P,
+                         bool emit,
+                         uint slot,
+                         device uint2* pairs) {
+    BroadphaseItem itemB = items[b];
+    if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions, shapeExclusions, shapeExclusionCount, P))
+        return 0u;
+    float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
+    float r = bpPairRadius(itemA, itemB, P);
+    if (dot(dp, dp) > r * r)
+        return 0u;
+    if (emit && slot < P.maxPairs)
+        pairs[slot] = uint2(min(a, b), max(a, b));
+    return 1u;
+}
+
+// The globals of one world are a small part of a batch's: `worldGlobals` lists the shared ones,
+// then each world's, each list ascending, and `globalRanges` holds (start, count) of the shared
+// list and then of every world's. A walk merges the shared list with one world's, which gives
+// that world's globals in the order of the whole list.
+struct BPGlobalWalk {
+    uint shared, sharedEnd, own, ownEnd;
+};
+inline BPGlobalWalk bpGlobalWalk(device const uint* globalRanges, int world) {
+    uint at = 2u * uint(world + 1);
+    BPGlobalWalk walk;
+    walk.shared = globalRanges[0];
+    walk.sharedEnd = globalRanges[0] + globalRanges[1];
+    walk.own = globalRanges[at];
+    walk.ownEnd = globalRanges[at] + globalRanges[at + 1u];
+    return walk;
+}
+inline bool bpNextGlobal(thread BPGlobalWalk& walk, device const uint* worldGlobals, thread uint& item) {
+    if (walk.shared >= walk.sharedEnd && walk.own >= walk.ownEnd)
+        return false;
+    uint shared = walk.shared < walk.sharedEnd ? worldGlobals[walk.shared] : 0xffffffffu;
+    uint own = walk.own < walk.ownEnd ? worldGlobals[walk.own] : 0xffffffffu;
+    if (shared < own) {
+        item = shared;
+        walk.shared++;
+    } else {
+        item = own;
+        walk.own++;
+    }
+    return true;
+}
+
 // Deterministic pair generation. Each producer (one hashed item, or one
 // global item) first counts its accepted candidates; an exclusive scan
 // assigns its output range; the emit pass repeats the same predicates and
@@ -207,6 +266,8 @@ inline uint bpProcessProducer(device const float4* posLin,
                               device const uint2* shapeExclusions,
                               uint shapeExclusionCount,
                               device const int4* itemCellCoordinate,
+                              device const uint* worldGlobals,
+                              device const uint* globalRanges,
                               constant CollisionParams& P,
                               uint producer,
                               bool emit,
@@ -246,19 +307,18 @@ inline uint bpProcessProducer(device const float4* posLin,
                         count++;
                     }
                 }
-        for (uint g = 0; g < P.numGlobals; g++) {
-            uint b = globalIdx[g];
-            BroadphaseItem itemB = items[b];
-            if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions, shapeExclusions, shapeExclusionCount, P))
-                continue;
-            float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
-            float r = bpPairRadius(itemA, itemB, P);
-            if (dot(dp, dp) > r * r)
-                continue;
-            uint slot = outputBase + count;
-            if (emit && slot < P.maxPairs)
-                pairs[slot] = uint2(min(a, b), max(a, b));
-            count++;
+        // The globals this item can meet, in index order: every one for a shared item, else the
+        // shared ones and its own world's.
+        if (itemA.world < 0) {
+            for (uint g = 0; g < P.numGlobals; g++)
+                count += bpGlobalPair(itemA, a, pa, globalIdx[g], items, posLin, posAng, bodyExclusions,
+                                      shapeExclusions, shapeExclusionCount, P, emit, outputBase + count, pairs);
+        } else {
+            BPGlobalWalk walk = bpGlobalWalk(globalRanges, itemA.world);
+            uint b;
+            while (bpNextGlobal(walk, worldGlobals, b))
+                count += bpGlobalPair(itemA, a, pa, b, items, posLin, posAng, bodyExclusions, shapeExclusions,
+                                      shapeExclusionCount, P, emit, outputBase + count, pairs);
         }
     } else {
         uint globalProducer = producer - P.numHashed;
@@ -267,19 +327,19 @@ inline uint bpProcessProducer(device const float4* posLin,
         uint a = globalIdx[globalProducer];
         BroadphaseItem itemA = items[a];
         float3 pa = bpItemCenter(posLin, posAng, itemA);
-        for (uint g = globalProducer + 1; g < P.numGlobals; g++) {
-            uint b = globalIdx[g];
-            BroadphaseItem itemB = items[b];
-            if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions, shapeExclusions, shapeExclusionCount, P))
-                continue;
-            float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
-            float r = bpPairRadius(itemA, itemB, P);
-            if (dot(dp, dp) > r * r)
-                continue;
-            uint slot = outputBase + count;
-            if (emit && slot < P.maxPairs)
-                pairs[slot] = uint2(min(a, b), max(a, b));
-            count++;
+        // Later globals in index order (the list is ascending), of the worlds this one can meet.
+        if (itemA.world < 0) {
+            for (uint g = globalProducer + 1; g < P.numGlobals; g++)
+                count += bpGlobalPair(itemA, a, pa, globalIdx[g], items, posLin, posAng, bodyExclusions,
+                                      shapeExclusions, shapeExclusionCount, P, emit, outputBase + count, pairs);
+        } else {
+            BPGlobalWalk walk = bpGlobalWalk(globalRanges, itemA.world);
+            uint b;
+            while (bpNextGlobal(walk, worldGlobals, b)) {
+                if (b > a)
+                    count += bpGlobalPair(itemA, a, pa, b, items, posLin, posAng, bodyExclusions, shapeExclusions,
+                                          shapeExclusionCount, P, emit, outputBase + count, pairs);
+            }
         }
     }
     return count;
@@ -300,12 +360,14 @@ kernel void bp_count_pairs(device const float4* posLin [[buffer(0)]],
                            device uint2* pairs [[buffer(12)]],
                            constant CollisionParams& P [[buffer(13)]],
                            device const int4* itemCellCoordinate [[buffer(14)]],
+                           device const uint* worldGlobals [[buffer(15)]],
+                           device const uint* globalRanges [[buffer(16)]],
                            uint gid [[thread_position_in_grid]]) {
     if (gid >= P.numHashed + P.numGlobals)
         return;
-    pairCounts[gid] =
-        bpProcessProducer(posLin, posAng, items, hashedIdx, cellStart, cellCount, cellItems, globalIdx, bodyExclusions,
-                          shapeExclusions, shapeExclusionCount, itemCellCoordinate, P, gid, false, 0, pairs);
+    pairCounts[gid] = bpProcessProducer(posLin, posAng, items, hashedIdx, cellStart, cellCount, cellItems, globalIdx,
+                                        bodyExclusions, shapeExclusions, shapeExclusionCount, itemCellCoordinate,
+                                        worldGlobals, globalRanges, P, gid, false, 0, pairs);
 }
 
 kernel void bp_emit_pairs(device const float4* posLin [[buffer(0)]],
@@ -323,12 +385,14 @@ kernel void bp_emit_pairs(device const float4* posLin [[buffer(0)]],
                           device uint2* pairs [[buffer(12)]],
                           constant CollisionParams& P [[buffer(13)]],
                           device const int4* itemCellCoordinate [[buffer(14)]],
+                          device const uint* worldGlobals [[buffer(15)]],
+                          device const uint* globalRanges [[buffer(16)]],
                           uint gid [[thread_position_in_grid]]) {
     if (gid >= P.numHashed + P.numGlobals)
         return;
     (void)bpProcessProducer(posLin, posAng, items, hashedIdx, cellStart, cellCount, cellItems, globalIdx,
-                            bodyExclusions, shapeExclusions, shapeExclusionCount, itemCellCoordinate, P, gid, true,
-                            pairStarts[gid], pairs);
+                            bodyExclusions, shapeExclusions, shapeExclusionCount, itemCellCoordinate, worldGlobals,
+                            globalRanges, P, gid, true, pairStarts[gid], pairs);
 }
 
 // Record demand, clip the pair count to capacity and write the indirect

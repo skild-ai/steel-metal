@@ -110,6 +110,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     private let items: MTLBuffer
     private let itemCount: Int
     private var hashedIdx, globalIdx: MTLBuffer
+    /// The globals again, the shared ones and then each world's, and where each list is.
+    private let worldGlobals, globalRanges: MTLBuffer
     private var numHashed = 0, numGlobals = 0
     private var cellSize: Float = 1
     private let gridHashSize: Int
@@ -263,6 +265,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         items = try buffer(max(1, itemCount) * MemoryLayout<BroadphaseItemGPU>.stride, "broadphaseItems")
         hashedIdx = try buffer(max(1, itemCount) * 4, "hashedItems")
         globalIdx = try buffer(max(1, itemCount) * 4, "globalItems")
+        worldGlobals = try buffer(max(1, itemCount) * 4, "globalItemsByWorld")
+        // A world has at least one item.
+        globalRanges = try buffer((max(1, itemCount) + 1) * 8, "globalItemRanges")
         cellCount = try buffer(gridHashSize * 4, "cellCount")
         cellStart = try buffer(gridHashSize * 4, "cellStart")
         cellItems = try buffer(max(1, itemCount) * 4, "cellItems")
@@ -454,6 +459,22 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         }
         numHashed = hashed.count
         numGlobals = globals.count
+        // A world's item meets the shared globals and its own world's, which are a small part of
+        // a batch's: the shared list, then each world's, each ascending like `globals`.
+        let worldsListed = (records.map(\.world).max() ?? -1) + 1
+        var byWorld = [[UInt32]](repeating: [], count: Int(worldsListed) + 1)
+        for index in globals { byWorld[Int(records[Int(index)].world) + 1].append(index) }
+        let lists = worldGlobals.contents().assumingMemoryBound(to: UInt32.self)
+        let ranges = globalRanges.contents().assumingMemoryBound(to: UInt32.self)
+        var next = 0
+        for (list, members) in byWorld.enumerated() {
+            ranges[2 * list] = UInt32(next)
+            ranges[2 * list + 1] = UInt32(members.count)
+            for index in members {
+                lists[next] = index
+                next += 1
+            }
+        }
         // Sphere-bound broad phase: a cell holds the largest hashed item.
         cellSize = maxHashedRadius * 2
         params.worldCount = UInt32(layout.worldOrigins.count)
@@ -764,6 +785,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             e.setBuffer(gridItems, offset: 0, index: 12)
             e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 13)
             e.setBuffer(self.itemCellCoordinate, offset: 0, index: 14)
+            e.setBuffers([self.worldGlobals, self.globalRanges], offsets: [0, 0], range: 15..<17)
         }
         if producers > 0 {
             dispatch(encoder, "bp_count_pairs", producers) { e in
