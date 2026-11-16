@@ -29,7 +29,7 @@ def scene(g1: Path) -> mujoco.MjModel:
     # servo damping (kd 10) on the light wrist joints diverges within 25 steps.
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     world = spec.worldbody
-    world.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, 0.1])
+    # The ground is the MJCF's own floor (a second plane doubled every foot and box contact).
     for i, x in enumerate((0.35, -0.35)):
         box = world.add_body(name=f"box{i}", pos=[x, 0.25, 0.08])
         box.add_freejoint()

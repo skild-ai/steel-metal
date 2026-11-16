@@ -178,7 +178,38 @@ extension SteelMetalSolver {
                     && targetBase + k < (row + 1) * dofs
                 {
                     j[targetBase + k] = rowJ[sourceBase + k]
-                    y[targetBase + k] = rowY[sourceBase + k]
+                    if !factorRows { y[targetBase + k] = rowY[sourceBase + k] }
+                }
+            }
+            if factorRows {
+                // (value, world dof) entries of z.
+                let entries = Int(metadata[meta + 7])
+                for e in 0..<entries {
+                    let value = rowY[global * rowStride + 2 * e]
+                    let dof = Int(rowY[global * rowStride + 2 * e + 1].bitPattern)
+                    y[row * dofs + dof] = value
+                }
+            }
+        }
+        if factorRows {
+            // z = L^-T J^T (H = L^T L); the response is M^-1 J^T = L^-1 z, per articulation block.
+            let factor = bL.contents().assumingMemoryBound(to: Float.self)
+            for row in 0..<count {
+                for slot in 0..<2 {
+                    let width = Int(widths[row][slot])
+                    let start = Int(starts[row][slot])
+                    guard width > 0 else { continue }
+                    guard let art = model.articulationDofStart.firstIndex(of: Int32(start)),
+                        Int(model.articulationDofCount[art]) == width
+                    else { preconditionFailure("a row block is its articulation's block") }
+                    let n = width
+                    let lBase = artLStartHost[art]
+                    let base = row * dofs + start - range.lowerBound
+                    for k in 0..<n {
+                        var sum = y[base + k]
+                        for i in 0..<k { sum -= factor[lBase + k * n + i] * y[base + i] }
+                        y[base + k] = sum / factor[lBase + k * n + k]
+                    }
                 }
             }
         }

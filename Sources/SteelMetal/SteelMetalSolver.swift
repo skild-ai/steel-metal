@@ -146,7 +146,13 @@ public final class SteelMetalSolver {
     let velocityRhs: MTLComputePipelineState
     let contactTrees: MTLComputePipelineState?
     let bTreeValues, bTreeGraph, bTreeRows: MTLBuffer
-    let gsSolve: MTLComputePipelineState
+    /// Each world's solve units and their count (`steel_solve_plan`).
+    let bSolveUnits, bSolveUnitCount: MTLBuffer
+    let gsSolve, solvePlan: MTLComputePipelineState
+    /// Measurement only (STEEL_SHADOW=<n>): the solve compiled with STEEL_EXPERIMENT n, run before
+    /// the real one on copies of its inputs, its results discarded.
+    var gsShadow: MTLComputePipelineState?
+    var shadowBuffers: [MTLBuffer] = []
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
     let integrate: MTLComputePipelineState
@@ -174,6 +180,14 @@ public final class SteelMetalSolver {
     /// Two transforms, two header vectors and eight 112-byte anchor records.
     static let frictionPatchPairStride = 32 + 32 + 16 + 16 + 8 * 112
     let maxRows: Int
+    /// Where each articulation's factor starts in `bL`.
+    var artLStartHost: [Int] = []
+    /// Whether rows are kept in factor coordinates (Z = J L^-1 in `bRowY`, the solve's velocity
+    /// w = L qd): the immediate response, unless the linked flow or contact trees, which read the
+    /// response M^-1 J^T, are compiled in.
+    let factorRows: Bool
+    /// Lanes a world takes in the SIMD-group solve: 32, or 16 / 8 to share a SIMD group.
+    let worldLanes: Int
 
     struct Params {
         var worldCount: UInt32 = 0
@@ -394,7 +408,36 @@ public final class SteelMetalSolver {
             && (model.worldCount >= 32 && packedDofs <= 32
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
         serialWorldDofs = packWorlds ? packedDofs : 0
-        rowBlockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
+        let useContactTrees = steelSupportsContactTreeLayout(model)
+        let linkedEligibility = SteelLinkedFlow.eligibility(model)
+        factorRows =
+            articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees
+        var blockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
+        if factorRows {
+            // A factor row keeps its nonzero entries, (value, dof) pairs, in its own 2 x blockDofs
+            // floats. Its entries lie on the ancestor chains of its two bodies' dofs: at most the
+            // two longest chains of different articulations, or one articulation's dofs.
+            let parents = model.dofParentLocal
+            var chain = [Int](repeating: 0, count: model.dofCount)
+            var longest = [Int]()
+            var need = 0
+            for art in 0..<model.articulationCount {
+                let base = Int(model.articulationDofStart[art]), n = Int(model.articulationDofCount[art])
+                var deepest = 0
+                for d in base..<(base + n) {
+                    let parent = Int(parents[d])
+                    chain[d] = 1 + (parent >= 0 ? chain[base + parent] : 0)
+                    deepest = max(deepest, chain[d])
+                }
+                longest.append(deepest)
+                need = max(need, min(n, 2 * deepest))
+            }
+            longest.sort(by: >)
+            need = max(need, longest.count > 1 ? longest[0] + longest[1] : (longest.first ?? 0))
+            while blockDofs < need { blockDofs *= 2 }
+        }
+        rowBlockDofs = blockDofs
+        worldLanes = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"].flatMap(Int.init) ?? 32
         let rowStride = 2 * rowBlockDofs
         self.model = model
         hasCentroidalTranslation = model.centroidalTranslationFlows.contains(true)
@@ -432,12 +475,10 @@ public final class SteelMetalSolver {
         self.device = dev
         queue = dev.makeCommandQueue()!
 
-        let useContactTrees = steelSupportsContactTreeLayout(model)
         let hasBreakableClosures = model.closureFracture.contains(where: \.isFinite)
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 }
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
-        let linkedEligibility = SteelLinkedFlow.eligibility(model)
         let dynamicsCentroidal = hasCentroidalTranslation
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
@@ -450,7 +491,8 @@ public final class SteelMetalSolver {
             hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
             hasContactTree: useContactTrees,
             hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
-            hasPropagation: articulatedContactResponse == .propagation)
+            hasPropagation: articulatedContactResponse == .propagation, factorRows: factorRows,
+            worldLanes: worldLanes)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -472,6 +514,24 @@ public final class SteelMetalSolver {
         prepareClosures = try pipeline("steel_prepare_closures")
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
+        solvePlan = try pipeline("steel_solve_plan")
+        if let shadow = ProcessInfo.processInfo.environment["STEEL_SHADOW"].flatMap(Int.init), shadow > 0 {
+            let shadowLibrary = try Self.makeLibrary(
+                device: dev, maxRows: capacity.maxRowsPerWorld,
+                blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
+                hasBreakableClosures: hasBreakableClosures,
+                hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
+                hasClosureRotors: hasClosureRotors,
+                hasKinematicRotation: !model.kinematicRotations.isEmpty,
+                hasFreeRotationFlow: model.freeRotationFlows.contains(true),
+                hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
+                hasContactTree: useContactTrees,
+                hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
+                hasPropagation: articulatedContactResponse == .propagation, factorRows: factorRows,
+                worldLanes: worldLanes, experiment: shadow)
+            gsShadow = try dev.makeLabeledPipeline(
+                shadowLibrary.makeFunction(name: "steel_gs_solve")!, variant: "shadow \(shadow)")
+        }
         copyDofs = try pipeline("steel_copy_dofs")
         integrate = try pipeline("steel_integrate")
         warmSeed = try pipeline("steel_warm_seed")
@@ -619,6 +679,7 @@ public final class SteelMetalSolver {
             acc += n * n
         }
         bModel["artLStart"] = makeBuf(lStart)
+        artLStartHost = lStart.map(Int.init)
 
         // Packed topology + dof-parameter buffers for the fused dynamics
         // kernel (Metal caps buffer bind slots at 31).
@@ -785,6 +846,8 @@ public final class SteelMetalSolver {
             count: useContactTrees ? model.worldCount * (5 * treeNodes + 5 * (capacity.maxRowsPerWorld / 3)) : 1,
             stride: 4)
         bTreeRows = makeZeros(count: useContactTrees ? rowsTotal : 1, stride: 4)
+        bSolveUnits = makeZeros(count: rowsTotal, stride: 8)
+        bSolveUnitCount = makeZeros(count: max(model.worldCount, 1), stride: 4)
         bRowJ = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowY = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowBlockMeta = makeZeros(count: rowsTotal * 8, stride: 4)
@@ -816,6 +879,12 @@ public final class SteelMetalSolver {
         bRowSolveAux = makeZeros(count: rowsTotal * 2, stride: 4)
         bPositionLambda = makeZeros(count: rowsTotal, stride: 4)
         bRowLambda = makeZeros(count: rowsTotal, stride: 4)
+        if gsShadow != nil {
+            // Impulses, velocity, anchors: what the solve writes.
+            shadowBuffers = [bRowLambda, bVOut, bPatchFrictionAnchor].map {
+                dev.makeBuffer(length: $0.length, options: .storageModePrivate)!
+            }
+        }
         bRowType = makeZeros(count: rowsTotal, stride: 4)
         bRowParent = makeZeros(count: rowsTotal, stride: 4)
         // Per-world slices: emitted rows, demanded rows, impacts, contact correction.
@@ -887,7 +956,10 @@ public final class SteelMetalSolver {
         hasLinkedFlow: Bool = false,
         hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
-        hasPropagation: Bool = false
+        hasPropagation: Bool = false,
+        factorRows: Bool = false,
+        worldLanes: Int = 32,
+        experiment: Int = 0
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -911,6 +983,9 @@ public final class SteelMetalSolver {
             + (hasCentroidalTranslation ? "1\n" : "0\n")
             + "#define STEEL_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
+            + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
+            + "#define STEEL_EXPERIMENT \(experiment)\n"
+            + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             + (try SteelShaderResources.source("steel"))
             + (hasPropagation ? try propagationSource() : "")
         let options = MTLCompileOptions()
@@ -2465,7 +2540,24 @@ public final class SteelMetalSolver {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 return
             }
+            if gsShadow != nil {
+                enc.setComputePipelineState(copyDofs)
+                for (source, copy) in zip([bRowLambda, bVOut, bPatchFrictionAnchor], shadowBuffers) {
+                    enc.setBuffer(source, offset: 0, index: 0)
+                    enc.setBuffer(copy, offset: 0, index: 1)
+                    var words = UInt32(source.length / 4)
+                    enc.setBytes(&words, length: 4, index: 2)
+                    dispatch(enc, copyDofs, threads: Int(words))
+                }
+            }
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
+            // The pass's units, with the pass's own parameters.
+            enc.setComputePipelineState(solvePlan)
+            for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
+                                    bSolveUnits, bSolveUnitCount].enumerated() {
+                enc.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            dispatch(enc, solvePlan, threads: model.worldCount)
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
             enc.setBuffer(bRowCount, offset: 0, index: 3)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
@@ -2483,11 +2575,31 @@ public final class SteelMetalSolver {
             enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
             enc.setBuffer(bClosureFactors, offset: 0, index: 18)
             enc.setBuffer(bTreeRows, offset: 0, index: 19)
+            enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
+            enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
+            enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
+            enc.setBuffer(M("artLStart"), offset: 0, index: 23)
+            enc.setBuffer(bL, offset: 0, index: 24)
+            enc.setBuffer(bSolveUnits, offset: 0, index: 25)
+            enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
+            if let gsShadow {
+                enc.setBuffer(shadowBuffers[0], offset: 0, index: 11)
+                enc.setBuffer(shadowBuffers[1], offset: 0, index: 12)
+                enc.setBuffer(shadowBuffers[2], offset: 0, index: 16)
+                dispatchSolve(gsShadow)
+                enc.setBuffer(bRowLambda, offset: 0, index: 11)
+                enc.setBuffer(bVOut, offset: 0, index: 12)
+                enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
+            }
+            dispatchSolve(gsSolve)
+        }
+        func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
                 let threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
                 enc.setThreadgroupMemoryLength(16, index: 0)
                 enc.setThreadgroupMemoryLength(16, index: 1)
+                enc.setThreadgroupMemoryLength(16, index: 2)
                 enc.dispatchThreadgroups(
                     MTLSize(width: (model.worldCount + threads - 1) / threads, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
@@ -2499,19 +2611,21 @@ public final class SteelMetalSolver {
             guard worldDofs > 0 else { return }
             let perWorldBytes = ((worldDofs * 4 + 15) / 16) * 16
             let serialClosureBytes = 48 * MemoryLayout<Float>.stride
+            // A world's impulses stay on chip for the solve.
+            let lambdaBytes = ((maxRows * 4 + 15) / 16) * 16
+            let worldsPerSimd = 32 / worldLanes
             let worldsPerTg = max(
                 1,
-                min(
-                    4,
-                    device.maxThreadgroupMemoryLength
-                        / max(perWorldBytes + serialClosureBytes, 1)))
+                min(4, device.maxThreadgroupMemoryLength
+                        / max(perWorldBytes + serialClosureBytes + lambdaBytes, 1) / worldsPerSimd)) * worldsPerSimd
             enc.setThreadgroupMemoryLength(worldsPerTg * perWorldBytes, index: 0)
             enc.setThreadgroupMemoryLength(
                 worldsPerTg * serialClosureBytes, index: 1)
+            enc.setThreadgroupMemoryLength(worldsPerTg * lambdaBytes, index: 2)
             let tgs = (model.worldCount + worldsPerTg - 1) / worldsPerTg
             enc.dispatchThreadgroups(
                 MTLSize(width: tgs, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32 * worldsPerTg, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
         }
         linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)

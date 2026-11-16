@@ -415,6 +415,54 @@ Open, found by these runs:
 - Not yet equal between the modes: sleeping (off for serial, the scene's for colored) and how
   often targets are applied (a frame against a substep).
 
+### Against MuJoCo 4, and the solve rebuilt in factor coordinates (2026-11-16, later)
+
+**Baselines corrected.** The first MuJoCo reference was invalid: under explicit Euler the PD servos
+(kd on light wrist joints) diverged within 25 steps and MuJoCo reset the worlds, so it timed
+resets. The G1 scene also had two floors in both engines (the MJCF's own and one added), and in
+steel-metal Newton's default 10 cm contact gap made every shin and ankle mesh near the floor a
+contact. Now: `implicitfast`, kp 500 / kd 10 (the G1 stands past the timed second in both), one
+floor, 2 mm gap. Both engines see 16 contacts.
+
+| workload (this M5) | MuJoCo 4.0.1, 10 threads | steel-metal serial, 1,024 worlds |
+| --- | --- | --- |
+| G1 + 2 boxes, 5 ms steps | 170,700 physics steps/s (42,700 env steps/s at 50 Hz), machine loaded | 2 substeps of 10 ms x 8 iterations: 19.5 ms a frame = 52,500 env steps/s |
+| plate_rack (Franka, 3 plates of 193 hulls, rack) | 50,000 physics steps/s (12,500 frames/s), elliptic, impratio 10 | 33,000 physics steps/s at 1,024 worlds (before the changes below) |
+
+`Tools/reference/scene_mujoco.py` rebuilds any scene folder in MuJoCo (same hulls, inertias, joint
+tree, drives, filters) and plays its baked path; on plate_rack MuJoCo needs elliptic cones and
+impratio 10 to keep the plate in the pinch (pyramidal lets it slip). Both engines then lift the
+plate 0.18 m and set it in the rack (steel-metal 0.223 / 0.279 / 0.119, MuJoCo 0.224 / 0.251 /
+0.120). `steel-bench --placement x,y,z` checks a tracked body against a target.
+
+**What changed in the serial solve** (states agree with the previous solver to 2.5e-4 after 120
+frames, within the spread between identical worlds; SteelMetalTests pass):
+
+- The mass factor is Featherstone's LTL (H = L^T L, eliminated from the last dof up): L keeps the
+  tree's zeros exactly. Rows are kept in factor coordinates, Z = J L^-1, their own response; the
+  solve's velocity is w = L qd. A row stores only its nonzero entries, (value, world dof) pairs, in
+  its rowY slice (count in meta word 7); the host sizes BLOCK_DOFS for the two longest ancestor
+  chains. Propagation, the linked flow and contact trees keep M^-1 J^T (`factorRows` false).
+  Response -27%, dynamics -12%.
+- `steel_solve_plan` decides each pass's units (scalar row, tangent pair, patch normals, patch
+  friction) once, instead of re-deriving them through dependent loads on every sweep; impulses
+  stay in threadgroup memory for the solve. Neither changed the solve's time.
+- The solve's lanes a world are a compile-time choice (`STEEL_WORLD_LANES`, 32 by default):
+  16 lanes (two worlds a SIMD group) is 22% faster on G1, slower on wuji_objects.
+
+**What bounds the solve, measured.** A shadow solve (`STEEL_SHADOW=<n>`: the solve compiled with
+`STEEL_EXPERIMENT n`, run on copies of the real inputs, results discarded) times variants on the
+same rows. Removing bytes (sparse rows: no change), dependent unit decisions (no change), device
+round trips of impulses (no change) and prefetching (slower) all failed; dropping any one piece
+of the friction pair saves at most 15%. The solve issues about 370 SIMD instructions a scalar unit
+and 820 a tangent pair, and a SIMD group a world issues each of them for one world. It is issue
+bound: what helps is fewer units (contacts: 48 rows instead of 132 to 210 on G1 halved the frame)
+and more worlds an instruction.
+
+Next: the dynamics (one thread an articulation, a dense 47 x 47 factor in private memory) and the
+row builder (one thread a contact pair) are 17% and 16% of the G1 frame at 4,096 worlds; plate_rack
+needs body-pair contact reduction (100 points a world from 193-hull plates).
+
 ### Earlier table (superseded)
 
 | scene | per world | serial immediate | serial propagation | colored |

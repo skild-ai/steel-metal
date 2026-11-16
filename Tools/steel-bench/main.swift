@@ -29,6 +29,8 @@ let usage = """
       --task             scene folders: time the whole baked joint path from the start, once, and
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
+      --dump-state <f>   write the final coordinates then velocities as float32 to <f>
+      --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
                          propagation
@@ -53,6 +55,7 @@ let usage = """
                          labelled. Runs instead of the timing.
       --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
       --iterations <n>   override the position iterations of the scene
+      --substeps <n>     override the substeps of a frame (the frame keeps its length)
       --contacts-every-substep   collide before every substep (the historical cadence) instead of
                          once per frame
       --json             one JSON line instead of text
@@ -86,13 +89,16 @@ var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
 var contactSource = SceneContactSource.automatic
-var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
+var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
 var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
+var showsRows = false
+/// Where to write the final coordinates and velocities (float32, q then qd).
+var dumpPath: String?
 /// Where the tracked body should end, for scenes that name a tracked body and no placement target.
 var placement: SIMD3<Float>?
 while !arguments.isEmpty {
@@ -111,6 +117,8 @@ while !arguments.isEmpty {
     case "--pairs-per-body": pairsPerBody = max(1, int())
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
     case "--memory": showsMemory = true
+    case "--rows": showsRows = true
+    case "--dump-state": dumpPath = value()
     case "--placement":
         let parts = value().split(separator: ",").compactMap { Float($0) }
         guard parts.count == 3 else { fail("--placement: x,y,z") }
@@ -137,6 +145,7 @@ while !arguments.isEmpty {
     case "--capture-gputrace": capturePath = value()
     case "--capture-step": captureStep = int()
     case "--iterations": iterationOverride = max(1, int())
+    case "--substeps": substepOverride = max(1, int())
     case "--contacts-every-substep": everySubstep = true
     case "--idle": idleMilliseconds = int()
     case "--pipelined": pipelined = true
@@ -242,8 +251,13 @@ func seconds(_ d: Duration) -> Double {
     Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18
 }
 
-let workload: Workload
+var workload: Workload
 do { workload = try load() } catch { fail("load: \(error)") }
+if let substepOverride {
+    // The same frame in other substeps.
+    workload.dt *= Float(workload.substeps) / Float(substepOverride)
+    workload.substeps = substepOverride
+}
 
 var capacity = workload.capacity
 if rowsPerWorld != nil || contactPairsPerWorld != nil {
@@ -574,6 +588,39 @@ if json {
         print(
             "capacity    a world holds \(capacity.maxRowsPerWorld) rows and \(capacity.maxContactPairsPerWorld) contact pairs; "
                 + "the most any world asked for was \(peakRows) rows and \(peakContactPairs) pairs")
+    }
+    if showsRows {
+        let snapshot: SteelDebugSnapshot?
+        switch solver {
+        case .resident(let r): snapshot = r.debugSnapshot()
+        case .metal(let m): snapshot = m.debugSnapshot()
+        case .demo: snapshot = nil
+        }
+        if let snapshot {
+            let names = [0: "contact", 2: "friction", 3: "joint limit", 4: "velocity limit", 5: "bilateral",
+                         6: "patch moment", 7: "patch tipping", 8: "drive", 9: "rotor", 10: "joint friction",
+                         11: "rolling", 12: "spin"]
+            var byType: [Int32: (rows: Int, nonzeros: Int, width: Int)] = [:]
+            for row in 0..<snapshot.rowCount {
+                let entries = snapshot.jacobian[(row * snapshot.dofCount)..<((row + 1) * snapshot.dofCount)]
+                let nonzeros = entries.filter { $0 != 0 }.count
+                let width = Int(snapshot.rowBlockWidths[row].x + snapshot.rowBlockWidths[row].y)
+                let t = snapshot.rowTypes[row]
+                let old = byType[t] ?? (0, 0, 0)
+                byType[t] = (old.rows + 1, old.nonzeros + nonzeros, old.width + width)
+            }
+            print("rows        world 0: \(snapshot.rowCount) rows over \(snapshot.dofCount) dofs")
+            for (t, v) in byType.sorted(by: { $0.key < $1.key }) {
+                print(String(format: "            %-15@ %4d rows, %5.1f nonzeros and %5.1f stored a row",
+                             names[Int(t)] ?? "type \(t)", v.rows, Double(v.nonzeros) / Double(v.rows),
+                             Double(v.width) / Double(v.rows)))
+            }
+        }
+    }
+    if let dumpPath {
+        let values = hostState.q + hostState.qd
+        let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
+        do { try data.write(to: URL(fileURLWithPath: dumpPath)) } catch { fail("--dump-state: \(error)") }
     }
     let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
     // Worlds are copies of one scene: how far the others' coordinates are from the first world's.

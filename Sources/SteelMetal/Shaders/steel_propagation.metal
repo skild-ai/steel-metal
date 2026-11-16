@@ -150,14 +150,14 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
             device float* F = tree + artLStart[art];
             int n = width;
             if (artMark[art] == 0) {
-                // H = L L^T, then the leaf-first factorization H = L^T D L.
+                // H = L^T L (steel_dynamics), then H = L^T D L, unit L.
                 artMark[art] = 1;
                 const device float* Lc = Lbuf + artLStart[art];
                 for (int r = 0; r < n; r++) {
                     for (int c = 0; c <= r; c++) {
                         float sum = 0;
-                        for (int k = 0; k <= c; k++)
-                            sum += Lc[r * n + k] * Lc[c * n + k];
+                        for (int k = r; k < n; k++)
+                            sum += Lc[k * n + r] * Lc[k * n + c];
                         F[r * n + c] = sum;
                         F[c * n + r] = sum;
                     }
