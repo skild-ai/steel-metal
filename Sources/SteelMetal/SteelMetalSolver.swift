@@ -409,7 +409,7 @@ public final class SteelMetalSolver {
             widest <= 16
             && (model.worldCount >= 32 && packedDofs <= 32
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
-        serialWorldDofs = (packWorlds && ProcessInfo.processInfo.environment["STEEL_LAYOUT"] != "simd") ? packedDofs : 0
+        serialWorldDofs = packWorlds ? packedDofs : 0
         let useContactTrees = steelSupportsContactTreeLayout(model)
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
@@ -439,7 +439,15 @@ public final class SteelMetalSolver {
             while blockDofs < need { blockDofs *= 2 }
         }
         rowBlockDofs = blockDofs
-        worldLanes = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"].flatMap(Int.init) ?? 32
+        // Measurement override (Documentation/Modes.md): STEEL_WORLD_LANES = 8, 16 or 32.
+        if let requested = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"] {
+            guard let lanes = Int(requested), [8, 16, 32].contains(lanes) else {
+                preconditionFailure("STEEL_WORLD_LANES must be 8, 16 or 32, not \(requested)")
+            }
+            worldLanes = lanes
+        } else {
+            worldLanes = 32
+        }
         let rowStride = 2 * rowBlockDofs
         self.model = model
         hasCentroidalTranslation = model.centroidalTranslationFlows.contains(true)
@@ -2295,6 +2303,7 @@ public final class SteelMetalSolver {
                 dispatchPairs(contactsRefresh)
             } else {
                 dispatchPairs(externalContacts)
+                if options.contactReduction {
                 enc.setComputePipelineState(reduceContacts)
                 enc.setBuffer(bExternalWorldPairStart, offset: 0, index: 1)
                 enc.setBuffer(pairBodyA, offset: 0, index: 2)
@@ -2302,6 +2311,7 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bStaged, offset: 0, index: 4)
                 enc.setBuffer(bExternalSourcePair, offset: 0, index: 5)
                 dispatch(enc, reduceContacts, threads: model.worldCount)
+                }
                 if contactInterval > 1, let local = bStagedLocal {
                     enc.setBuffer(pairBodyA, offset: 0, index: 1)
                     enc.setBuffer(pairBodyB, offset: 0, index: 2)

@@ -22,9 +22,9 @@ import mujoco.rollout
 import numpy as np
 
 
-def scene(g1: Path) -> mujoco.MjModel:
+def scene(g1: Path, dt: float = 0.005) -> mujoco.MjModel:
     spec = mujoco.MjSpec.from_file(str(g1))
-    spec.option.timestep = 0.005
+    spec.option.timestep = dt
     # Implicit in the velocity-dependent forces, as the menagerie G1 is: explicit Euler with the
     # servo damping (kd 10) on the light wrist joints diverges within 25 steps.
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -51,8 +51,10 @@ def main():
     parser.add_argument("--worlds", type=int, default=1024)
     parser.add_argument("--threads", type=int, default=os.cpu_count())
     parser.add_argument("--control-steps", type=int, default=50)
+    parser.add_argument("--dt", type=float, default=0.005, help="physics step; a control step is 20 ms")
     arguments = parser.parse_args()
-    model = scene(arguments.g1)
+    model = scene(arguments.g1, arguments.dt)
+    per_control = round(0.02 / arguments.dt)
     data = mujoco.MjData(model)
     # Stand: the pelvis at its standing height, every joint at zero, the servos holding that.
     mujoco.mj_resetData(model, data)
@@ -62,12 +64,12 @@ def main():
     state = np.zeros(state_size)
     mujoco.mj_getState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
     hinge_q = data.qpos[7 : 7 + model.nu].copy()
-    worlds, steps = arguments.worlds, 4 * arguments.control_steps
+    worlds, steps = arguments.worlds, per_control * arguments.control_steps
     initial = np.tile(state, (worlds, 1))
     control = np.tile(hinge_q, (worlds, steps, 1))
     datas = [mujoco.MjData(model) for _ in range(arguments.threads)]
     with mujoco.rollout.Rollout(nthread=arguments.threads) as rollout:
-        rollout.rollout(model, datas, initial, control[:, :4], nstep=4)  # warm
+        rollout.rollout(model, datas, initial, control[:, :per_control], nstep=per_control)  # warm
         start = time.perf_counter()
         states, _ = rollout.rollout(model, datas, initial, control, nstep=steps)
         seconds = time.perf_counter() - start
@@ -77,9 +79,9 @@ def main():
     mujoco.mj_forward(model, probe)
     print(
         f"MuJoCo {mujoco.__version__}, G1 + floor + 2 boxes, nq {model.nq} nv {model.nv} ngeom {model.ngeom}, "
-        f"dt 5 ms, solver {mujoco.mjtSolver(model.opt.solver).name} iterations {model.opt.iterations}, "
+        f"dt {arguments.dt * 1000:g} ms, solver {mujoco.mjtSolver(model.opt.solver).name} iterations {model.opt.iterations}, "
         f"{worlds} worlds on {arguments.threads} threads: {physics:,.0f} physics steps/s, "
-        f"{physics / 4:,.0f} control steps/s; pelvis z {probe.qpos[2]:.3f}, contacts {probe.ncon}"
+        f"{physics / per_control:,.0f} control steps/s; pelvis z {probe.qpos[2]:.3f}, contacts {probe.ncon}"
     )
 
 

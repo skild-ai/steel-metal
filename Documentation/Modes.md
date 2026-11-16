@@ -424,10 +424,16 @@ steel-metal Newton's default 10 cm contact gap made every shin and ankle mesh ne
 contact. Now: `implicitfast`, kp 500 / kd 10 (the G1 stands past the timed second in both), one
 floor, 2 mm gap. Both engines see 16 contacts.
 
-| workload (this M5) | MuJoCo 4.0.1, 10 threads | steel-metal serial, 1,024 worlds |
+Best of three, machine quiet (load 1.6); env steps are 50 Hz control steps:
+
+| workload (this M5) | MuJoCo 4.0.1, 10 threads | steel-metal serial |
 | --- | --- | --- |
-| G1 + 2 boxes, 5 ms steps | 170,700 physics steps/s (42,700 env steps/s at 50 Hz), machine loaded | 2 substeps of 10 ms x 8 iterations: 19.5 ms a frame = 52,500 env steps/s |
-| plate_rack (Franka, 3 plates of 193 hulls, rack) | 50,000 physics steps/s (12,500 frames/s), elliptic, impratio 10 | 33,000 physics steps/s at 1,024 worlds (before the changes below) |
+| G1 + 2 boxes, 5 ms steps | 201,000 physics steps/s = 50,300 env steps/s | (not run at 5 ms) |
+| G1 + 2 boxes, 10 ms steps (G1 stands in both) | 201,700 physics steps/s = **100,900 env steps/s** | 2 substeps x 8 iterations, 16 lanes a world (`STEEL_WORLD_LANES=16`): 52,500 env steps/s at 1,024 worlds, 57,700 at 4,096 (32 lanes: 48,800 / 53,200): **0.57x MuJoCo** |
+| plate_rack whole path (901 frames, 4 steps of 4.17 ms) | 50,000 physics steps/s, elliptic, impratio 10 | default: 47,000 physics steps/s at 1,024 worlds, 47,300 at 4,096 (0.94x); with `contactReduction`: 87,900 at 1,024, 91,700 at 4,096 (1.8x) |
+
+steel-metal figures are the mean frame over the whole timed run (`steel-bench` prints it as
+`throughput`), as MuJoCo's are a total.
 
 `Tools/reference/scene_mujoco.py` rebuilds any scene folder in MuJoCo (same hulls, inertias, joint
 tree, drives, filters) and plays its baked path; on plate_rack MuJoCo needs elliptic cones and
@@ -454,20 +460,31 @@ frames, within the spread between identical worlds; SteelMetalTests pass):
 `STEEL_EXPERIMENT n`, run on copies of the real inputs, results discarded) times variants on the
 same rows. Removing bytes (sparse rows: no change), dependent unit decisions (no change), device
 round trips of impulses (no change) and prefetching (slower) all failed; dropping any one piece
-of the friction pair saves at most 15%. The solve issues about 370 SIMD instructions a scalar unit
-and 820 a tangent pair, and a SIMD group a world issues each of them for one world. It is issue
-bound: what helps is fewer units (contacts: 48 rows instead of 132 to 210 on G1 halved the frame)
-and more worlds an instruction.
+of the friction pair saves at most 15%. The leading hypothesis is that the solve is bound by
+instruction issue: at an assumed issue rate the per-unit time is about 370 SIMD instructions a
+scalar unit and 820 a tangent pair, and a SIMD group a world issues each for one world. Supporting
+it: fewer units help (48 rows instead of 132 to 210 on G1 halved the frame), and two worlds a SIMD
+group helped G1; against it, 16 lanes lost on wuji_objects and tied on hand_stairs. The next test
+is a probe-style minimal kernel run in the shadow on the real packed rows, which gives the floor
+for these rows.
 
-**Contact reduction by body pair** (`steel_reduce_contacts`, after staging, one thread a world):
+**Contact reduction by body pair** (`SteelOptions.contactReduction`, off by default;
+`steel-bench --reduce-contacts`; `steel_reduce_contacts`, after staging, one thread a world):
 a body pair's contacts from all its shape pairs are grouped by normal (within ~18 degrees of a
 group's deepest contact, up to four groups) and each group keeps four (deepest, farthest from it,
 widest triangle, the point across its first edge); the rest are switched off in place, so kept
 contacts keep their pair, slot, warm start and anchor. plate_rack: 100 contact points a world to
 37, 322 rows to 133; the plate ends 1.8 cm from the slot target (1.6 cm before), rising 0.18 m as
 before and as in MuJoCo. Over the whole 901-frame path, sized capacities (320 rows, 96 pairs, 4
-pairs a body): **89,000 physics steps/s at 1,024 worlds, 93,600 at 4,096, against MuJoCo 4's
-50,000** (1.8x). SteelMetalTests pass; serial reference hashes re-recorded.
+pairs a body): 87,900 physics steps/s at 1,024 worlds, 91,700 at 4,096, against MuJoCo 4's
+50,000 (1.8x). It is off by default because it is not yet right everywhere: in brick_pour (bricks
+of 6 to 35 shapes, a 145-hull jar) three bricks end on the floor, out of the chutes, with
+reduction and none without, even when only identical normals are grouped. The likely cause is the
+selection within a plane, which can keep speculative points hovering over a lower surface and drop
+touching ones while collision runs once a frame; it needs to choose among touching contacts first
+and be validated on every compound scene. cup_unpacking still places in 8 of 8 worlds with it
+(worst 2.5 cm against 1.8); wuji_objects stops at frame 409 on the producer's known
+uncertified-witness failure (it lifted nothing before either).
 
 Next: the dynamics (one thread an articulation, a dense 47 x 47 factor in private memory) and the
 row builder (one thread a contact pair) are 17% and 16% of the G1 frame at 4,096 worlds; joint

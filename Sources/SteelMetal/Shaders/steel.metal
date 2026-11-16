@@ -1301,9 +1301,14 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
             BODY                                                                                                       \
         }                                                                                                              \
     }
-        int active = 0;
+        // Only bodies touching through more than one shape pair: a single shape pair's manifold is
+        // already the narrow phase's (a box face on a box keeps its eight clipped points).
+        int active = 0, sources = 0;
+        for (int q = leader; q < end; q++)
+            sources += sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                       && max(pairBodyA[q], pairBodyB[q]) == hi;
         REDUCE_FOR_EACH({ active++; (void)id; (void)n; (void)point; (void)gap; })
-        if (active <= REDUCE_KEEP)
+        if (sources < 2 || active <= REDUCE_KEEP)
             continue;
         float3 groupNormal[REDUCE_GROUPS];
         int kept[REDUCE_GROUPS * REDUCE_KEEP];

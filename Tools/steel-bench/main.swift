@@ -30,6 +30,7 @@ let usage = """
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
       --dump-state <f>   write the final coordinates then velocities as float32 to <f>
+      --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
@@ -97,6 +98,7 @@ var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 var showsRows = false
+var reducesContacts = false
 /// Where to write the final coordinates and velocities (float32, q then qd).
 var dumpPath: String?
 /// Where the tracked body should end, for scenes that name a tracked body and no placement target.
@@ -118,6 +120,7 @@ while !arguments.isEmpty {
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
     case "--memory": showsMemory = true
     case "--rows": showsRows = true
+    case "--reduce-contacts": reducesContacts = true
     case "--dump-state": dumpPath = value()
     case "--placement":
         let parts = value().split(separator: ",").compactMap { Float($0) }
@@ -271,6 +274,7 @@ var hostState = workload.state
 var options = workload.options
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
+if reducesContacts { options.contactReduction = true }
 
 /// The solver a frame steps: the one `DemoSolver` makes (exactly what the viewer runs), or the
 /// resident loop and the Metal solver built the way `DemoSolver` builds them, which expose the
@@ -565,6 +569,12 @@ if json {
             format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
             wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
+    // Throughput over every timed frame (a task path's frames differ: the median is not its rate).
+    let meanWall = wall.reduce(0, +) / Double(max(wall.count, 1))
+    print(
+        String(
+            format: "throughput  mean frame %.3f ms: %.0f world-frames/s, %.0f world-substeps/s",
+            meanWall * 1e3, Double(worlds) / meanWall, Double(worlds * workload.substeps) / meanWall))
     if let device = MTLCreateSystemDefaultDevice() {
         let megabytes = Double(device.currentAllocatedSize) / 1_048_576
         print(

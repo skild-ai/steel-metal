@@ -615,6 +615,10 @@ public struct SteelOptions: Sendable {
     /// Seed contact and closure rows with the previous step's impulses
     /// (Newton `contact_warmstart`, default off there).
     public var contactWarmStart: Bool = true
+    /// Reduce contacts by body pair after staging (`steel_reduce_contacts`): bodies touching through
+    /// several shape pairs keep four points a normal group. Off by default: it drops contacts a
+    /// compound body needs (brick_pour loses bricks through its chutes); plate_rack keeps its task.
+    public var contactReduction: Bool = false
     /// Contact friction law. `.newtonFixedNormal` is Newton's
     /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
     public var frictionModel: SteelFrictionModel = .steelMetal
