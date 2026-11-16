@@ -18,6 +18,11 @@ let usage = """
       --mode <m>         serial (default): the solver for batches of worlds;
                          colored: the colored step, one world on Metal; a scene folder gets
                          its own options (run it with --mode colored and no others to see them)
+      --memory           list the largest GPU buffers by name
+      --rows-per-world <n>, --contact-pairs-per-world <n>
+                         the serial solver's capacities for a world (default: the scene
+                         compiler's, 60 rows a body and as many pairs); a frame that needs
+                         more rows restarts with more, one that needs more pairs fails
       --pairs-per-body <n>  the resident contact producer's capacity, in body pairs per body
       --task             scene folders: time the whole baked joint path from the start, once, and
                          check each world against the scene's `info` (the tracked body ends
@@ -83,6 +88,8 @@ var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
 var pairsPerBody = DemoContacts.producerPairsPerBody
+var rowsPerWorld: Int?, contactPairsPerWorld: Int?
+var showsMemory = false
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -97,6 +104,9 @@ while !arguments.isEmpty {
     case "--no-sleep": noSleep = true
     case "--task": runsTask = true
     case "--pairs-per-body": pairsPerBody = max(1, int())
+    case "--memory": showsMemory = true
+    case "--rows-per-world": rowsPerWorld = max(1, int())
+    case "--contact-pairs-per-world": contactPairsPerWorld = max(1, int())
     case "--response":
         switch value() {
         case "immediate": response = .immediate
@@ -223,6 +233,13 @@ let workload: Workload
 do { workload = try load() } catch { fail("load: \(error)") }
 
 var capacity = workload.capacity
+if rowsPerWorld != nil || contactPairsPerWorld != nil {
+    capacity = SteelCapacity(
+        maxRowsPerWorld: rowsPerWorld ?? capacity.maxRowsPerWorld,
+        maxContactPairsPerWorld: contactPairsPerWorld ?? capacity.maxContactPairsPerWorld)
+}
+// The most rows and contact pairs any world asked for in a timed frame.
+var peakRows = 0, peakContactPairs = 0
 var hostState = workload.state
 var options = workload.options
 if noSleep { options.sleepEnabled = false }
@@ -429,6 +446,10 @@ do {
             wall.append(w)
             gpu.append(g)
             for world in trackedPeak.indices { trackedPeak[world] = max(trackedPeak[world], trackedPosition(world).z) }
+            if case .resident(let r) = solver {
+                peakRows = max(peakRows, r.lastRunRowDemand.max() ?? 0)
+                peakContactPairs = max(peakContactPairs, r.lastRunContactPairDemand.max() ?? 0)
+            }
         }
     }
 } catch {
@@ -512,6 +533,25 @@ if json {
             format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
             wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
+    if let device = MTLCreateSystemDefaultDevice() {
+        let megabytes = Double(device.currentAllocatedSize) / 1_048_576
+        print(
+            String(
+                format:
+                    "memory      %.0f MB allocated on the GPU, %.2f MB a world (the device recommends at most %.0f MB)",
+                megabytes, megabytes / Double(worlds), Double(device.recommendedMaxWorkingSetSize) / 1_048_576))
+        if showsMemory {
+            for entry in BufferLedger.entries.prefix(24) {
+                print(
+                    String(
+                        format: "            %8.1f MB  %7.3f MB a world  %@", Double(entry.bytes) / 1_048_576,
+                        Double(entry.bytes) / 1_048_576 / Double(worlds), entry.name))
+            }
+        }
+        print(
+            "capacity    a world holds \(capacity.maxRowsPerWorld) rows and \(capacity.maxContactPairsPerWorld) contact pairs; "
+                + "the most any world asked for was \(peakRows) rows and \(peakContactPairs) pairs")
+    }
     let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
     // Worlds are copies of one scene: how far the others' coordinates are from the first world's.
     var apart: Float = 0

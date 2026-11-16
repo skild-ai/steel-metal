@@ -79,7 +79,9 @@ final class SteelDeviceContactPreparation {
         pairParallel =
             solver.model.worldCount <= 4
             && [pairsRank, pairsBegin, pairsAllocate].allSatisfy { $0.maxTotalThreadsPerThreadgroup >= 1024 }
-        func zeros(_ bytes: Int) throws -> MTLBuffer {
+        func zeros(_ bytes: Int, line: Int = #line) throws -> MTLBuffer {
+            BufferLedger.record(
+                "contact preparation, SteelDeviceContactPreparation.swift:\(line)", bytes: max(bytes, 4))
             guard let buffer = device.makeBuffer(length: max(bytes, 4), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "device contacts", bytes: bytes)
             }

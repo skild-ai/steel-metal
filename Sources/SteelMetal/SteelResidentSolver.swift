@@ -226,6 +226,7 @@ public final class SteelResidentSolver {
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
+            BufferLedger.record("resident \(name)", bytes: max(bytes, 16))
             guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: name, bytes: bytes)
             }
@@ -385,6 +386,7 @@ public final class SteelResidentSolver {
 
     private func sharedBuffer<T>(_ values: [T], _ name: String) throws -> MTLBuffer {
         let bytes = values.count * MemoryLayout<T>.stride
+        BufferLedger.record("resident \(name)", bytes: max(bytes, 16))
         guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: name, bytes: bytes)
         }

@@ -42,6 +42,7 @@ final class SteelResidentContactGuard {
         flag = try pipeline("resident_contact_flag")
         isolate = try pipeline("resident_contact_isolate")
         func shared(_ bytes: Int, _ name: String) throws -> MTLBuffer {
+            BufferLedger.record("resident \(name)", bytes: max(bytes, 16))
             guard let buffer = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: name, bytes: bytes)
             }

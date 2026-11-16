@@ -188,6 +188,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                 proxyProduct.overflow ? pairCapacity : proxyProduct.partialValue / 2))
 
         func buffer(_ length: Int, _ label: String) throws -> MTLBuffer {
+            BufferLedger.record("producer \(label)", bytes: max(length, 16))
             guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
                 throw ProducerError.allocationFailed(label)
             }
@@ -329,6 +330,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         torusHullPairsChecked = true
         func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {
             let length = max(16, values.count * MemoryLayout<T>.stride)
+            BufferLedger.record("producer \(label)", bytes: length)
             guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else {
                 throw ProducerError.allocationFailed(label)
             }

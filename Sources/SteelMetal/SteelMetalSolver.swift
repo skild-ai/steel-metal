@@ -466,8 +466,9 @@ public final class SteelMetalSolver {
             ? try pipeline("steel_fracture_closures") : nil
         fillZero = try pipeline("steel_fill_zero")
 
-        func makeBuf<T>(_ data: [T]) -> MTLBuffer {
+        func makeBuf<T>(_ data: [T], line: Int = #line) -> MTLBuffer {
             let byteCount = data.count * MemoryLayout<T>.stride
+            BufferLedger.record("solver model data, SteelMetalSolver.swift:\(line)", bytes: max(byteCount, 16))
             let buffer = dev.makeBuffer(
                 length: max(byteCount, 16),
                 options: .storageModeShared)!
@@ -480,7 +481,8 @@ public final class SteelMetalSolver {
             }
             return buffer
         }
-        func makeZeros(count: Int, stride: Int) -> MTLBuffer {
+        func makeZeros(count: Int, stride: Int, line: Int = #line) -> MTLBuffer {
+            BufferLedger.record("solver, SteelMetalSolver.swift:\(line)", bytes: max(count * stride, 16))
             let buffer = dev.makeBuffer(
                 length: max(count * stride, 16),
                 options: .storageModeShared)!
@@ -841,6 +843,7 @@ public final class SteelMetalSolver {
         if linkedEligibility.contains(true) { linkedFlow = try SteelLinkedFlow(self) }
         if articulatedContactResponse == .propagation {
             let bytes = model.worldCount * capacity.maxRowsPerWorld * 8
+            BufferLedger.record("solver contact row bodies", bytes: max(bytes, 16))
             guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "contact row bodies", bytes: bytes)
             }
@@ -1981,6 +1984,7 @@ public final class SteelMetalSolver {
         guard bStagedLocal == nil else { return }
         let pairs = max(warmPairCapacity, externalPairCapacity, 1)
         let bytes = pairs * Self.slotsPerPair * Self.stagedLocalStride
+        BufferLedger.record("solver staged contact anchors", bytes: bytes)
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "staged contact anchors", bytes: bytes)
         }

@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import SteelCore
 
 /// Metal state of Newton's `articulated_contact_response="propagation"`
 /// (see `SteelPropagation.swift` for the formulation and
@@ -32,6 +33,7 @@ final class SteelMetalPropagation {
         solve = try pipeline("steel_prop_solve")
         func buffer(_ name: String, bytes: Int) throws -> MTLBuffer {
             let length = max(bytes, 16)
+            BufferLedger.record("propagation \(name)", bytes: length)
             guard length <= device.maxBufferLength,
                 let result = device.makeBuffer(length: length, options: .storageModeShared)
             else {

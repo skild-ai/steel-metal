@@ -234,6 +234,26 @@ above.
 | serial propagation | 1 | 162 | 6 | 1 of 1 |
 | serial propagation | 16 | 193 | 83 | **1 of 16** |
 
+### Serial memory (2026-11-15)
+
+The serial solver could not run 512 worlds of `cup_unpacking`: 74 MB of GPU memory a world,
+18.8 GB at 256 worlds on a 24 GB machine. `steel-bench --memory` lists the buffers by name
+(`BufferLedger`), and the bench prints the most rows and contact pairs any world asked for.
+
+- The scene compiler reserves 60 rows a body and as many contact pairs as rows: 17,220 of each a
+  world. Over the whole task a world asks for at most 5,699 rows and 1,465 pairs.
+- The contact producer reserves 48 candidate pairs a body, and every candidate has room for a
+  manifold and eight contact records, about 1.3 KB: 20 MB a world. Candidates (boxes that
+  overlap) peak above 17 a collider when the pieces land; pairs with contacts stay under 5.
+- With `--rows-per-world 7000 --contact-pairs-per-world 1800 --pairs-per-body 28`: 19 MB a world,
+  and the whole task at 256 worlds places the mug in 256 of 256 at 473 ms a frame, 542
+  world-frames a second (16 worlds: 148). 512 worlds fit; 1,024 do not yet.
+- Smaller capacities are also faster, not only smaller: 64 worlds over the first frames take 36 ms
+  a frame with 8,000 rows and 2,048 pairs against 97 ms with 17,220 of each, so some of every
+  step is proportional to the capacity, not to what is used.
+- Not done: defaults still reserve the worst case; the producer's records and manifolds are sized
+  by candidates where pairs with contacts would do; the per-step work that follows capacity.
+
 Open, found by these runs:
 
 - **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall
