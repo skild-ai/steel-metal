@@ -16,6 +16,9 @@ let coloredUsage = """
       --task                  time the whole baked joint path from the start and check each copy
                               against the scene's `info` (the tracked body ends at
                               `placement_target` after rising 0.25 m)
+      --instances <n>         n separate solvers of the scene, each its own command queue, a frame of
+                              every one submitted before any is waited for: what the GPU gives
+                              worlds that share nothing
       --worlds <n>            copies of the scene side by side, solved as one colored system
       --spacing <m>           metres between the copies (default: the scene's extent plus 2)
       --warmup <n>            untimed frames first (default 120)
@@ -39,7 +42,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var folders: [String] = [], frames = 240, warmup = 120
     var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0, profiledParts = 0
     var detectionSlack: Float?
-    var worlds = 1, spacing: Double?, runsTask = false
+    var worlds = 1, spacing: Double?, runsTask = false, instances = 0
     var tracked: (body: Int, path: String)?
     while !arguments.isEmpty {
         let argument = arguments.removeFirst()
@@ -52,6 +55,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             guard let count = Int(value()) else { fail("--frames needs a whole number") }
             frames = count
         case "--task": runsTask = true
+        case "--instances":
+            guard let count = Int(value()), count >= 1 else { fail("--instances needs a whole number from 1") }
+            instances = count
         case "--worlds":
             guard let count = Int(value()), count >= 1 else { fail("--worlds needs a whole number from 1") }
             worlds = count
@@ -93,6 +99,29 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         do {
             let scene = try ColoredScenePacker.pack(
                 sceneFolder: URL(fileURLWithPath: folder), worlds: worlds, spacing: spacing)
+            if instances > 0 {
+                // Independent worlds: every solver's frame is committed, then all are waited for.
+                let solvers = try (0..<instances).map { _ in
+                    try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
+                }
+                let clock = ContinuousClock()
+                var wall = 0.0
+                for index in 0..<(warmup + frames) {
+                    let start = clock.now
+                    let pending = try solvers.map { try $0.step() }
+                    for commands in pending { commands.waitUntilCompleted() }
+                    if index >= warmup {
+                        let elapsed = (clock.now - start).components
+                        wall += Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
+                    }
+                }
+                let steps = Double(instances * frames * scene.substeps) / wall
+                print(
+                    String(
+                        format: "%@ x%d solvers  %.2f ms a frame of all, %.0f world-steps a second (%d bodies each)",
+                        scene.name, instances, wall * 1000 / Double(frames), steps, scene.bodyCount))
+                continue
+            }
             let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
             solver.detectionSlack = detectionSlack
             var times: [Double] = [], track = Data()
