@@ -262,6 +262,33 @@ The serial solver could not run 512 worlds of `cup_unpacking`: 74 MB of GPU memo
 - Not done: defaults still reserve the worst case; the producer's records and manifolds are sized
   by candidates where pairs with contacts would do; the per-step work that follows capacity.
 
+### Producer memory (2026-11-15)
+
+The contact producer kept a manifold, eight records, materials and features for every candidate
+pair, and 256 bytes of cached hierarchy leaf pairs for every proxy pair. Now:
+
+- The stream holds only pairs that have contacts, in candidate order (a flag per candidate, a
+  scan, each pair written at its place). Its capacity is `maxContactPairsPerBody` (12 a collider,
+  `steel-bench --touching-pairs-per-body`); more pairs than that fail naming it. The header is
+  [pairs with contacts kept, pairs with contacts demanded, failure bits], with a new bit for
+  more candidates than the broad phase holds.
+- Manifolds come from a pool of the same size; a candidate keeps a four-byte place in it.
+- The hierarchy's emit pass repeats the count pass's short walk; the cache is gone.
+- The solver's own copy of the records is made when the first host-fed stream arrives.
+
+`cup_unpacking`, sized capacities and six touching pairs a collider: 8.3 MB a world from 19.5
+(74 by default before). The whole task at 256 worlds ends in the same state, bit for bit
+(`Tools/serial_reference.sh`: 35 cases identical), and takes 390 ms a frame against 472: 656
+world-frames a second.
+
+What the 8.3 MB is: the solver's eight contact slots a pair (friction patches 1.7 MB, staged
+contacts 0.9, anchors 0.7), rows 1.5, the producer's records 1.1 and manifolds 0.7, candidate
+lists 0.4. Under 5 MB needs the solver's slots pooled by contact (a pair here has 1.1 contacts);
+that is 66 sites in `steel.metal` and has not been started.
+
+`hand_stairs` gives a different state on every run of the serial solvers (found recording the
+reference; not caused by this change).
+
 Open, found by these runs:
 
 - **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall

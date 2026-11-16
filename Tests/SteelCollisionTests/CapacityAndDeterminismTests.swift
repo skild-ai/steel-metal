@@ -27,17 +27,27 @@ final class CapacityAndDeterminismTests: XCTestCase {
                 error as? RigidContactGPUProducer.ProducerError,
                 .pairCapacity(required: 4950, capacity: 4096))
         }
-        // The device header carries the same facts for a resident consumer,
-        // which rejects demanded > kept.
+        // The device header carries the failure for a resident consumer: the candidates bit, and
+        // of the 4096 candidates kept more pairs with contacts than the stream's 1200.
         let command = try XCTUnwrap(gpu.queue.makeCommandBuffer())
         let batch = try gpu.encodeRigidContacts(into: command)
         command.commit()
         command.waitUntilCompleted()
         let header = batch.header.contents().assumingMemoryBound(to: UInt32.self)
-        XCTAssertEqual(header[0], 4096)
-        XCTAssertEqual(header[1], 4950)
+        XCTAssertEqual(gpu.contactPairCapacity, 1200)
+        XCTAssertEqual(header[0], 1200)
+        XCTAssertEqual(header[1], 4096)
+        XCTAssertEqual(
+            header[2] & RigidContactBatchFailure.candidates.rawValue, RigidContactBatchFailure.candidates.rawValue)
+        // Room for every candidate, not for every pair with contacts: that capacity is named.
+        let narrow = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 50)
+        XCTAssertThrowsError(try narrow.detectRigidContactsMetal()) { error in
+            XCTAssertEqual(
+                error as? RigidContactGPUProducer.ProducerError,
+                .contactPairCapacity(required: 4950, capacity: 1200))
+        }
         // With room for every pair the same scene succeeds.
-        let roomy = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 50)
+        let roomy = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 50, maxContactPairsPerBody: 50)
         let stream = try roomy.detectRigidContactsMetal()
         XCTAssertEqual(stream.pairCount, 4950)
         XCTAssertEqual(stream.candidatePairCount, 4950)

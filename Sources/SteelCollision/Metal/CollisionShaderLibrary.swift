@@ -13,7 +13,7 @@ final class CollisionShaderLibrary {
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
         "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
         "bp_finalize_hierarchy_pairs", "np_collide_analytic", "np_collide_convex",
-        "rigid_contact_export", "rigid_contact_export_header",
+        "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
     ]
 
     private struct Key: Hashable {

@@ -32,6 +32,8 @@ public struct RigidContactMetalStorage {
 /// counts produced earlier in the same, unsubmitted command buffer.
 public struct RigidContactMetalStream {
     public let storage: RigidContactMetalStorage
+    /// Pairs with contacts in the stream, and how many there were to put in it (more when the
+    /// stream's capacity was too small). A pair without contacts is not in the stream.
     public let pairCount: Int
     public let candidatePairCount: Int
     public var records: MTLBuffer { storage.records }

@@ -809,14 +809,12 @@ public final class SteelMetalSolver {
             let motion = model.contactBodyOfShape.indices.map { model.surfaceRotation(shape: $0) }
             bKinematicShapeMotion = makeBuf(motion)
         }
-        bExternalRecords = makeZeros(
-            count: max(externalPairCapacity, 1) * Self.slotsPerPair,
-            stride: MemoryLayout<RigidContactRecord>.stride)
-        bExternalMaterials = makeZeros(
-            count: max(externalPairCapacity, 1) * Self.slotsPerPair,
-            stride: MemoryLayout<RigidContactMaterial>.stride)
-        bExternalPairContactCount = makeZeros(
-            count: max(externalPairCapacity, 1), stride: 4)
+        // The solver's own copy of a contact stream holds contacts fed from the host, and takes
+        // its size at the first such stream (`allocateHostContactBuffers`); a producer's device
+        // stream is read where it is.
+        bExternalRecords = makeZeros(count: Self.slotsPerPair, stride: MemoryLayout<RigidContactRecord>.stride)
+        bExternalMaterials = makeZeros(count: Self.slotsPerPair, stride: MemoryLayout<RigidContactMaterial>.stride)
+        bExternalPairContactCount = makeZeros(count: 1, stride: 4)
         bExternalPairBodyA = makeZeros(
             count: max(externalPairCapacity, 1), stride: 4)
         bExternalPairBodyB = makeZeros(
@@ -1437,6 +1435,7 @@ public final class SteelMetalSolver {
                     byteCount: $0.count)
             }
         }
+        try allocateHostContactBuffers()
         upload(records, to: bExternalRecords)
         upload(materials, to: bExternalMaterials)
         upload(counts, to: bExternalPairContactCount)
@@ -1980,6 +1979,25 @@ public final class SteelMetalSolver {
     var massFactorTimeStep: Float?
 
     /// Allocate the reuse anchors of the staged contacts (once).
+    /// Room for a host stream of `externalPairCapacity` pairs, made when the first one arrives.
+    private func allocateHostContactBuffers() throws {
+        let pairs = max(externalPairCapacity, 1)
+        func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
+            BufferLedger.record("solver host \(name)", bytes: bytes)
+            guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "host \(name)", bytes: bytes)
+            }
+            memset(buffer.contents(), 0, buffer.length)
+            return buffer
+        }
+        let records = pairs * Self.slotsPerPair * MemoryLayout<RigidContactRecord>.stride
+        guard bExternalRecords.length < records else { return }
+        bExternalRecords = try zeros(records, "contact records")
+        bExternalMaterials = try zeros(
+            pairs * Self.slotsPerPair * MemoryLayout<RigidContactMaterial>.stride, "contact materials")
+        bExternalPairContactCount = try zeros(pairs * 4, "contact counts")
+    }
+
     func prepareContactReuse() throws {
         guard bStagedLocal == nil else { return }
         let pairs = max(warmPairCapacity, externalPairCapacity, 1)

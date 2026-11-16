@@ -5,13 +5,14 @@ using namespace metal;
 // Export of narrow-phase manifolds to the solver contact ABI of SteelCore
 // (RigidContactRecord / RigidContactMaterial, RigidContactMetalBatch):
 // MAX_CONTACTS record slots per pair, pair metadata, and a four-word header
-// [kept pairs, demanded pairs, failure bits, 0].
+// [pairs with contacts kept, pairs with contacts demanded, failure bits, 0].
 // ============================================================================
 
 // Header failure bits (header[2]); any nonzero value fails the batch closed.
 #define EXPORT_FAILURE_GEOMETRY 1u       // a support-mapped query had no certified witness
 #define EXPORT_FAILURE_CROSS_WORLD 2u    // a pair joined two different worlds
 #define EXPORT_FAILURE_WORLD_CAPACITY 4u // a world demanded more than worldPairCapacity pairs
+#define EXPORT_FAILURE_CANDIDATES 8u     // the broad phase found more candidate pairs than it holds
 
 // Per-world failure words (worldFailures[world], P.worldFailureMode == 1).
 #define WORLD_FAILURE_PAIR_CAPACITY 1u
@@ -36,6 +37,20 @@ rigid_contact_witness(float3 stored, uint body, bool round, device const float4*
     return p.xyz + (round ? stored : q_rotate(q, stored));
 }
 
+// The stream holds the pairs that have contacts, in candidate order: a flag per
+// candidate, an exclusive scan of the flags, then each such pair writes at its
+// place. A candidate without contacts takes no room in it.
+kernel void rigid_contact_flag_pairs(device const uint* manifoldOfPair [[buffer(0)]],
+                                     device const atomic_uint* counters [[buffer(1)]],
+                                     device uint* flags [[buffer(2)]],
+                                     constant uint& candidateCapacity [[buffer(3)]],
+                                     uint pair [[thread_position_in_grid]]) {
+    if (pair >= candidateCapacity)
+        return;
+    uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
+    flags[pair] = pair < pairCount && manifoldOfPair[pair] != MANIFOLD_NONE ? 1u : 0u;
+}
+
 kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffer(0)]],
                                  device const atomic_uint* counters [[buffer(1)]],
                                  device const float4* posLin [[buffer(2)]],
@@ -53,16 +68,23 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
                                  device atomic_uint* batchHeader [[buffer(14)]],
                                  device atomic_uint* worldPairDemand [[buffer(15)]],
                                  device atomic_uint* worldFailures [[buffer(16)]],
-                                 uint pair [[thread_position_in_grid]]) {
+                                 device const uint* pairPlace [[buffer(17)]],
+                                 constant uint& contactPairCapacity [[buffer(18)]],
+                                 device const uint* manifoldOfPair [[buffer(19)]],
+                                 uint candidate [[thread_position_in_grid]]) {
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    if (pair >= pairCount)
+    if (candidate >= pairCount || manifoldOfPair[candidate] >= MANIFOLD_OVERFLOW)
         return;
 
-    device const ContactManifold& manifold = manifolds[pair];
+    device const ContactManifold& manifold = manifolds[manifoldOfPair[candidate]];
     uint count = min(manifold.header.z, uint(MAX_CONTACTS));
-    pairContactCounts[pair] = count;
     if (count == 0u)
         return;
+    // Its place among the pairs with contacts; past the capacity the header reports the demand.
+    uint pair = pairPlace[candidate];
+    if (pair >= contactPairCapacity)
+        return;
+    pairContactCounts[pair] = count;
 
     uint bodyA = manifold.header.x;
     uint bodyB = manifold.header.y;
@@ -116,13 +138,19 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
 // OR their failures into header[2].
 kernel void rigid_contact_export_header(device const atomic_uint* counters [[buffer(0)]],
                                         device uint* header [[buffer(1)]],
+                                        device const uint* pairsWithContacts [[buffer(2)]],
+                                        constant uint& contactPairCapacity [[buffer(3)]],
                                         uint gid [[thread_position_in_grid]]) {
     if (gid != 0)
         return;
-    header[0] = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    header[1] = atomic_load_explicit(&counters[CTR_PAIR_CANDIDATES], memory_order_relaxed);
-    header[2] = atomic_load_explicit(&counters[CTR_CONVEX_QUERY_FAILURE], memory_order_relaxed) > 0
-                    ? EXPORT_FAILURE_GEOMETRY
-                    : 0u;
+    header[0] = min(pairsWithContacts[0], contactPairCapacity);
+    header[1] = pairsWithContacts[0];
+    uint failure = atomic_load_explicit(&counters[CTR_CONVEX_QUERY_FAILURE], memory_order_relaxed) > 0
+                       ? EXPORT_FAILURE_GEOMETRY
+                       : 0u;
+    if (atomic_load_explicit(&counters[CTR_PAIR_CANDIDATES], memory_order_relaxed)
+        > atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed))
+        failure |= EXPORT_FAILURE_CANDIDATES;
+    header[2] = failure;
     header[3] = 0;
 }

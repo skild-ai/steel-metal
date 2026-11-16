@@ -28,6 +28,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         case commandFailed(String)
         /// More broad-phase pairs were demanded than the producer holds.
         case pairCapacity(required: Int, capacity: Int)
+        /// More pairs have contacts than the stream holds (`maxContactPairsPerBody`).
+        case contactPairCapacity(required: Int, capacity: Int)
         /// A support-mapped query found no certified witness.
         /// `shapes`: each collider's centre and kind, rotation, and dimensions with its support
         /// radius, twelve floats apiece, as the query had them. `stage` 1: no fallback of the
@@ -51,7 +53,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             case .invalidEncoding(let message): return "invalid contact encoding: \(message)"
             case .commandFailed(let message): return "contact detection failed on the GPU: \(message)"
             case let .pairCapacity(required, capacity):
-                return "contact pair demand \(required) exceeds capacity \(capacity)"
+                return "\(required) candidate pairs exceed the capacity \(capacity) (maxPairsPerBody)"
+            case let .contactPairCapacity(required, capacity):
+                return "\(required) pairs with contacts exceed the capacity \(capacity) (maxContactPairsPerBody)"
             case let .convexQueryFailure(a, b, shapes, stage, distances):
                 return "convex query for colliders \(a)/\(b) found no certified witness "
                     + "(stage \(stage), distances \(distances), shapes \(shapes))"
@@ -76,6 +80,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     public let colliderCount: Int
     /// Broad-phase pair (and exported pair) capacity.
     public let pairCapacity: Int
+    /// Pairs with contacts the stream holds; `pairCapacity` is the broad phase's candidates.
+    public let contactPairCapacity: Int
     /// Whether any pair with a cooked hull can collide; otherwise the convex
     /// narrow-phase kernel is never dispatched.
     public let hasPotentialHullPair: Bool
@@ -110,11 +116,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     private let cellCount, cellStart, cellItems, cellItemsSorted, itemCellSlot, itemCellCoordinate: MTLBuffer
     private let pairScanCount, pairScanStart, pairs: MTLBuffer
     private let bodyExclusions, shapeExclusions: MTLBuffer
-    private let proxyPairs, bvhNodes, proxyLeaves, leafPairs: MTLBuffer
+    private let proxyPairs, bvhNodes, proxyLeaves: MTLBuffer
     private let proxyPairCapacity: Int
     private let scanBlockSums, scanTotal: MTLBuffer
     // Narrow phase and export.
-    private let counters, dispatchArgs, manifolds, poison: MTLBuffer
+    private let counters, dispatchArgs, manifolds, manifoldOfPair, poison: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
@@ -127,15 +133,19 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     // MARK: - Construction
 
     /// - Parameters:
-    ///   - maxPairsPerBody: pair capacity per enabled collider (at least 4096
-    ///     pairs in all). Dense or elongated scenes need more.
+    ///   - maxPairsPerBody: candidate pairs (overlapping bounds) per enabled collider, at least
+    ///     4096 in all. Dense or elongated scenes need more.
+    ///   - maxContactPairsPerBody: pairs with contacts per enabled collider, at least 1024 in
+    ///     all and never more than the candidates. Each has room for eight contacts; a
+    ///     candidate without contacts takes none.
     ///   - filter: group rule and shape-pair filters on top of the scene's
     ///     own body exclusions.
     public init(
         scene: PhysicsScene, device: MTLDevice? = nil, maxPairsPerBody: Int = 16,
-        filter: RigidCollisionFilter = RigidCollisionFilter()
+        maxContactPairsPerBody: Int = 12, filter: RigidCollisionFilter = RigidCollisionFilter()
     ) throws {
         precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
+        precondition(maxContactPairsPerBody > 0, "maxContactPairsPerBody must be positive")
         precondition(
             scene.settings.collisionMargin >= 0 && scene.settings.collisionMargin.isFinite,
             "collision margin must be finite and nonnegative")
@@ -175,6 +185,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
         pairCapacity = max(4096, enabled.count * maxPairsPerBody)
+        contactPairCapacity = min(pairCapacity, max(1024, enabled.count * maxContactPairsPerBody))
         itemCount = hierarchy?.proxies.count ?? scene.colliders.count
         let gridItems = hierarchy?.proxies.count ?? enabled.count
         gridHashSize = Self.nextPowerOfTwo(max(64, 2 * max(1, gridItems)))
@@ -258,38 +269,36 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         cellItemsSorted = try buffer(max(1, itemCount) * 4, "cellItemsSorted")
         itemCellSlot = try buffer(max(1, itemCount) * 8, "itemCellSlot")
         itemCellCoordinate = try buffer(max(1, itemCount) * 16, "itemCellCoordinate")
+        // The export scans a flag per candidate pair in the same buffers.
         let pairScanCapacity =
-            hierarchy != nil
-            ? max(proxyPairCapacity, itemCount) : max(pairCapacity, itemCount)
+            max(pairCapacity, hierarchy != nil ? max(proxyPairCapacity, itemCount) : itemCount)
         pairScanCount = try buffer(pairScanCapacity * 4, "pairScanCount")
         pairScanStart = try buffer(pairScanCapacity * 4, "pairScanStart")
         pairs = try buffer(pairCapacity * 8, "pairs")
         bodyExclusions = try array(policy.excludedBodyPairs, "bodyExclusions")
         shapeExclusions = try array(policy.excludedShapePairs, "shapeExclusions")
-        let leafPairBytes = RigidBroadphaseHierarchy.maxLeavesPerProxy * RigidBroadphaseHierarchy.maxLeavesPerProxy
         proxyPairs = try buffer(hierarchy != nil ? proxyPairCapacity * 8 : 16, "proxyPairs")
         bvhNodes = try array(hierarchy?.nodes ?? [], "bvhNodes")
         proxyLeaves = try array(hierarchy?.leaves ?? [], "proxyLeaves")
-        // One byte per accepted leaf pair, in traversal order, so emission
-        // repeats no hierarchy search.
-        leafPairs = try buffer(hierarchy != nil ? proxyPairCapacity * leafPairBytes : 16, "hierarchyLeafPairs")
         let scanCount = max(gridHashSize, pairScanCapacity)
         scanBlockSums = try buffer(((scanCount + Self.scanBlock - 1) / Self.scanBlock + 1) * 4, "scanBlockSums")
         scanTotal = try buffer(4, "scanTotal")
 
         counters = try buffer(CollisionCounters.total * 4, "counters")
         dispatchArgs = try buffer(3 * 4, "dispatchArgs")
-        manifolds = try buffer(pairCapacity * MemoryLayout<ContactManifoldGPU>.stride, "manifolds")
+        // A manifold for each pair with contacts, and each candidate's place among them.
+        manifolds = try buffer(contactPairCapacity * MemoryLayout<ContactManifoldGPU>.stride, "manifolds")
+        manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
         // Word 0: sticky failure flag; words 2-27: first failing pair.
         poison = try buffer(32 * 4, "convexQueryPoison")
 
-        let slots = pairCapacity * collisionMaxContacts
+        let slots = contactPairCapacity * collisionMaxContacts
         records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
         materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
-        pairContactCounts = try buffer(pairCapacity * 4, "rigidContactPairCounts")
-        pairShapes = try buffer(pairCapacity * 8, "rigidContactPairShapes")
+        pairContactCounts = try buffer(contactPairCapacity * 4, "rigidContactPairCounts")
+        pairShapes = try buffer(contactPairCapacity * 8, "rigidContactPairShapes")
         pairFeatures = try buffer(slots * 4, "rigidContactPairFeatures")
-        pairWorlds = try buffer(pairCapacity * 4, "rigidContactPairWorlds")
+        pairWorlds = try buffer(contactPairCapacity * 4, "rigidContactPairWorlds")
         header = try buffer(16, "rigidContactBatchHeader")
         shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")
         worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
@@ -503,7 +512,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         return RigidContactMetalStream(
             records: records, materials: materials, pairContactCounts: pairContactCounts,
             pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
-            pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: pairCapacity)
+            pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: contactPairCapacity)
     }
 
     /// Detect and copy the contacts to the host, sorted by (world, shapeA,
@@ -586,6 +595,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         let c = counters.contents().assumingMemoryBound(to: UInt32.self)
         let demand = Int(c[CollisionCounters.pairCandidates])
         if demand > pairCapacity { throw ProducerError.pairCapacity(required: demand, capacity: pairCapacity) }
+        let exported = header.contents().assumingMemoryBound(to: UInt32.self)
+        if Int(exported[1]) > contactPairCapacity {
+            throw ProducerError.contactPairCapacity(required: Int(exported[1]), capacity: contactPairCapacity)
+        }
         let failure = lastBatchFailure
         if failure.contains(.geometry) {
             let words = poison.contents().assumingMemoryBound(to: UInt32.self)
@@ -597,8 +610,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         }
         if failure.contains(.crossWorld) {
             let worlds = pairWorlds.contents().assumingMemoryBound(to: Int32.self)
-            let pairCount = Int(c[CollisionCounters.pairs])
-            let pair = (0..<pairCount).first { worlds[$0] == -2 } ?? -1
+            let pair = (0..<Int(exported[0])).first { worlds[$0] == -2 } ?? -1
             throw ProducerError.crossWorldPair(pair)
         }
         if failure.contains(.worldCapacity) || !lastFailedWorlds.isEmpty, let capacity = worldPairCapacity {
@@ -675,7 +687,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             storage: RigidContactMetalStorage(
                 records: records, materials: materials, pairContactCounts: pairContactCounts,
                 pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
-                pairCapacity: pairCapacity), header: header)
+                pairCapacity: contactPairCapacity), header: header)
     }
 
     // MARK: - Encoding
@@ -779,9 +791,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                 e.setBuffers(
                     [
                         self.proxyPairs, self.counters, self.pairScanCount, self.items, self.bvhNodes,
-                        self.posLin, self.posAng, self.leafPairs,
-                    ], offsets: Array(repeating: 0, count: 8),
-                    range: 0..<8)
+                        self.posLin, self.posAng,
+                    ], offsets: Array(repeating: 0, count: 7),
+                    range: 0..<7)
                 e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 8)
                 e.setBytes(&capacity, length: 4, index: 9)
                 e.setBuffers([self.velLin, self.velAng, self.shapeExclusions], offsets: [0, 0, 0], range: 10..<13)
@@ -792,10 +804,16 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                 e.setBuffers(
                     [
                         self.proxyPairs, self.counters, self.pairScanStart, self.pairScanCount,
-                        self.proxyLeaves, self.leafPairs, self.pairs,
-                    ], offsets: Array(repeating: 0, count: 7),
-                    range: 0..<7)
+                        self.proxyLeaves,
+                    ], offsets: Array(repeating: 0, count: 5),
+                    range: 0..<5)
+                e.setBuffer(self.pairs, offset: 0, index: 6)
                 e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 7)
+                e.setBuffers(
+                    [
+                        self.items, self.bvhNodes, self.posLin, self.posAng, self.velLin, self.velAng,
+                        self.shapeExclusions,
+                    ], offsets: Array(repeating: 0, count: 7), range: 8..<15)
             }
             dispatch(encoder, "bp_finalize_hierarchy_pairs", 1) { e in
                 e.setBuffers(
@@ -806,6 +824,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         }
 
         try stage("narrow phase")
+        var candidateCapacity = UInt32(pairCapacity), contactCapacity = UInt32(contactPairCapacity)
         func bindNarrowPhase(_ e: MTLComputeCommandEncoder) {
             e.setBuffers(
                 [
@@ -818,8 +837,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                     self.colliderOwner, self.shapeType, self.shapeBuffer, self.colliderLocalPosition,
                     self.colliderLocalRotation, self.colliderFriction, self.hullRange, self.hullVertices,
                     self.hullAssetID, self.hullHeaders, self.hullFaces, self.hullFaceIndices,
-                    self.hullEdges, self.poison,
-                ], offsets: Array(repeating: 0, count: 14), range: 8..<22)
+                    self.hullEdges, self.poison, self.manifoldOfPair,
+                ], offsets: Array(repeating: 0, count: 15), range: 8..<23)
+            e.setBytes(&contactCapacity, length: 4, index: 23)
         }
         dispatchIndirect(encoder, "np_collide_analytic", bindNarrowPhase)
         if hasPotentialHullPair {
@@ -827,8 +847,15 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         }
 
         try stage("contact export")
+        // Which candidates have contacts, and each one's place among them.
+        dispatch(encoder, "rigid_contact_flag_pairs", pairCapacity) { e in
+            e.setBuffers([self.manifoldOfPair, self.counters, self.pairScanCount], offsets: [0, 0, 0], range: 0..<3)
+            e.setBytes(&candidateCapacity, length: 4, index: 3)
+        }
+        encodeScan(encoder, input: pairScanCount, output: pairScanStart, count: pairCapacity)
         dispatch(encoder, "rigid_contact_export_header", 1) { e in
-            e.setBuffers([self.counters, self.header], offsets: [0, 0], range: 0..<2)
+            e.setBuffers([self.counters, self.header, self.scanTotal], offsets: [0, 0, 0], range: 0..<3)
+            e.setBytes(&contactCapacity, length: 4, index: 3)
         }
         dispatchIndirect(encoder, "rigid_contact_export") { e in
             e.setBuffers(
@@ -842,6 +869,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
                     self.header, self.worldPairDemand, self.worldFailures,
                 ],
                 offsets: Array(repeating: 0, count: 11), range: 6..<17)
+            e.setBuffer(self.pairScanStart, offset: 0, index: 17)
+            e.setBytes(&contactCapacity, length: 4, index: 18)
+            e.setBuffer(self.manifoldOfPair, offset: 0, index: 19)
         }
         encoder.endEncoding()
     }

@@ -196,11 +196,10 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         }
         let producer = try RigidContactGPUProducer(scene: scene)
         let stream = try producer.detectRigidContactsMetal()
-        XCTAssertEqual(stream.pairCount, 1, "world AABBs overlap and must reach the narrow phase")
+        XCTAssertEqual(stream.pairCount, 0, "a candidate without contacts takes no place in the stream")
         let stats = producer.lastConvexQueryStatistics
         XCTAssertEqual(stats.boundsSeparated, 1)
         XCTAssertEqual(stats.mprAccepted + stats.gjkSeparated + stats.boundsSeparated + stats.recovered, 1)
-        XCTAssertEqual(stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)[0], 0)
     }
 
     // MARK: - Hull upload (convex-seed-order-cells.json)

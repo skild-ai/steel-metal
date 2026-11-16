@@ -107,10 +107,12 @@ public struct RigidContactBinding {
     }
 
     /// The Metal producer, configured with the export identities.
-    public func makeGPUProducer(maxPairsPerBody: Int, device: MTLDevice? = nil) throws -> RigidContactGPUProducer {
+    public func makeGPUProducer(
+        maxPairsPerBody: Int, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil
+    ) throws -> RigidContactGPUProducer {
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
-            filter: filter)
+            maxContactPairsPerBody: maxContactPairsPerBody, filter: filter)
         if let identities {
             try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
         }

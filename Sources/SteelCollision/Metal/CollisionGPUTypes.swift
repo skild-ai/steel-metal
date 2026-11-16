@@ -145,7 +145,8 @@ enum CollisionCounters {
     static let convexSATEdgeAxesTested = 11
     static let convexSATEdgePairsPruned = 12
     static let convexBoundsSeparated = 13
-    static let total = 14
+    static let manifolds = 14
+    static let total = 15
 }
 
 /// Failure bits of a batch header (`EXPORT_FAILURE_*` in
@@ -159,6 +160,8 @@ public struct RigidContactBatchFailure: OptionSet, Sendable {
     public static let crossWorld = RigidContactBatchFailure(rawValue: 2)
     /// A world demanded more pairs than `RigidContactGPUProducer.worldPairCapacity`.
     public static let worldCapacity = RigidContactBatchFailure(rawValue: 4)
+    /// The broad phase found more candidate pairs than `RigidContactGPUProducer.pairCapacity`.
+    public static let candidates = RigidContactBatchFailure(rawValue: 8)
 }
 
 /// How the support-mapped (hull) pairs of the last detection resolved. Every

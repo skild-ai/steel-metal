@@ -204,7 +204,13 @@ struct NPCResult {
 #define CTR_CONVEX_SAT_EDGE_AXES 11   // edge/edge axes tested
 #define CTR_CONVEX_SAT_EDGE_PRUNED 12 // edge pairs skipped by the Gauss map
 #define CTR_CONVEX_BOUNDS_SEPARATED 13
-#define CTR_TOTAL 14
+#define CTR_MANIFOLDS 14 // manifolds taken from the pool (pairs with contacts)
+#define CTR_TOTAL 15
+
+// A candidate pair's manifold is a place in the pool, or one of these: the pair has no contacts,
+// or it has some and the pool was full (the export header then reports more pairs than it holds).
+#define MANIFOLD_NONE 0xffffffffu
+#define MANIFOLD_OVERFLOW 0xfffffffeu
 
 // The poison buffer keeps word 0 as a sticky failure flag and records the
 // first failing pair's shapes in words 2..27 (npcCaptureFailure).

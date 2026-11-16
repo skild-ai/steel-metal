@@ -48,9 +48,11 @@ bpBVHPairRadius(float radiusA, float radiusB, uint flagsA, uint flagsB, float sp
     return result;
 }
 
-// Returns the number of accepted leaf pairs (cached in traversal order as
+// Returns the number of accepted leaf pairs (written in traversal order as
 // one byte each), or a value above HIERARCHY_MAX_LEAF_PAIRS on stack
-// overflow, which finalize reports as pair overflow.
+// overflow, which finalize reports as pair overflow. The count and the
+// emission each walk the pair: the walk is short, and keeping its bytes
+// between the two took 256 bytes of every proxy pair.
 inline uint bpExpandHierarchyPair(uint2 proxyPair,
                                   device const BroadphaseItem* proxies,
                                   device const ColliderBVHNodeGPU* nodes,
@@ -60,7 +62,7 @@ inline uint bpExpandHierarchyPair(uint2 proxyPair,
                                   device const float4* velAng,
                                   device const uint2* shapeExclusions,
                                   constant CollisionParams& P,
-                                  device uchar* leafPairs) {
+                                  thread uchar* leafPairs) {
     uint bodyA = proxies[proxyPair.x].owner;
     uint bodyB = proxies[proxyPair.y].owner;
     uint2 stack[BP_BVH_STACK_CAPACITY];
@@ -137,7 +139,6 @@ kernel void bp_count_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]
                                      device const ColliderBVHNodeGPU* nodes [[buffer(4)]],
                                      device const float4* posLin [[buffer(5)]],
                                      device const float4* posAng [[buffer(6)]],
-                                     device uchar* leafPairs [[buffer(7)]],
                                      constant CollisionParams& P [[buffer(8)]],
                                      constant uint& proxyPairCapacity [[buffer(9)]],
                                      device const float4* velLin [[buffer(10)]],
@@ -147,10 +148,10 @@ kernel void bp_count_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]
     if (gid >= proxyPairCapacity)
         return;
     uint proxyCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    pairCounts[gid] =
-        gid < proxyCount ? bpExpandHierarchyPair(proxyPairs[gid], proxies, nodes, posLin, posAng, velLin, velAng,
-                                                 shapeExclusions, P, leafPairs + size_t(gid) * HIERARCHY_MAX_LEAF_PAIRS)
-                         : 0u;
+    uchar leafPairs[HIERARCHY_MAX_LEAF_PAIRS];
+    pairCounts[gid] = gid < proxyCount ? bpExpandHierarchyPair(proxyPairs[gid], proxies, nodes, posLin, posAng, velLin,
+                                                               velAng, shapeExclusions, P, leafPairs)
+                                       : 0u;
 }
 
 kernel void bp_emit_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]],
@@ -158,9 +159,15 @@ kernel void bp_emit_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]]
                                     device const uint* pairStarts [[buffer(2)]],
                                     device const uint* pairCounts [[buffer(3)]],
                                     device const uint* proxyLeaves [[buffer(4)]],
-                                    device const uchar* leafPairs [[buffer(5)]],
                                     device uint2* pairs [[buffer(6)]],
                                     constant CollisionParams& P [[buffer(7)]],
+                                    device const BroadphaseItem* proxies [[buffer(8)]],
+                                    device const ColliderBVHNodeGPU* nodes [[buffer(9)]],
+                                    device const float4* posLin [[buffer(10)]],
+                                    device const float4* posAng [[buffer(11)]],
+                                    device const float4* velLin [[buffer(12)]],
+                                    device const float4* velAng [[buffer(13)]],
+                                    device const uint2* shapeExclusions [[buffer(14)]],
                                     uint gid [[thread_position_in_grid]]) {
     uint proxyCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= proxyCount)
@@ -171,8 +178,12 @@ kernel void bp_emit_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]]
         return;
     uint base = pairStarts[gid];
     uint2 proxy = proxyPairs[gid];
+    // The same walk as the count's, at the same poses: the same leaf pairs in the same order.
+    uchar leafPairs[HIERARCHY_MAX_LEAF_PAIRS];
+    count = min(count, bpExpandHierarchyPair(proxy, proxies, nodes, posLin, posAng, velLin, velAng, shapeExclusions, P,
+                                             leafPairs));
     for (uint i = 0; i < count && base + i < P.maxPairs; i++) {
-        uint code = leafPairs[size_t(gid) * HIERARCHY_MAX_LEAF_PAIRS + i];
+        uint code = leafPairs[i];
         uint a = proxyLeaves[size_t(proxy.x) * HIERARCHY_MAX_LEAVES + (code & 15u)];
         uint b = proxyLeaves[size_t(proxy.y) * HIERARCHY_MAX_LEAVES + (code >> 4)];
         pairs[base + i] = uint2(min(a, b), max(a, b));

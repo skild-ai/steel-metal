@@ -23,6 +23,8 @@ let usage = """
                          the serial solver's capacities for a world (default: the scene
                          compiler's, 60 rows a body and as many pairs); a frame that needs
                          more rows restarts with more, one that needs more pairs fails
+      --touching-pairs-per-body <n>
+                         the resident contact producer's room for pairs with contacts (default 12)
       --pairs-per-body <n>  the resident contact producer's capacity, in body pairs per body
       --task             scene folders: time the whole baked joint path from the start, once, and
                          check each world against the scene's `info` (the tracked body ends
@@ -87,7 +89,7 @@ var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverr
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
-var pairsPerBody = DemoContacts.producerPairsPerBody
+var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 while !arguments.isEmpty {
@@ -104,6 +106,7 @@ while !arguments.isEmpty {
     case "--no-sleep": noSleep = true
     case "--task": runsTask = true
     case "--pairs-per-body": pairsPerBody = max(1, int())
+    case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
     case "--memory": showsMemory = true
     case "--rows-per-world": rowsPerWorld = max(1, int())
     case "--contact-pairs-per-world": contactPairsPerWorld = max(1, int())
@@ -264,7 +267,8 @@ func makeSolver() throws -> Stepper {
     }
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
-        let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: pairsPerBody)
+        let producer = try contacts.binding.makeGPUProducer(
+            maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,

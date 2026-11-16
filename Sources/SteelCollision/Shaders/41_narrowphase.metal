@@ -61,6 +61,8 @@ inline void npCollidePass(device const float4* posLin,
                           device const uint* convexFaceVertexIndices,
                           device const ConvexEdgeGPU* convexEdges,
                           device atomic_uint* convexQueryPoison,
+                          device uint* manifoldOfPair,
+                          uint manifoldCapacity,
                           uint gid) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
@@ -125,7 +127,19 @@ inline void npCollidePass(device const float4* posLin,
         roundA = false;
         roundB = false;
     }
-    npWriteManifold(manifolds[gid], p, found, roundA, roundB, colliderFriction, P);
+    // Only a pair with contacts takes a manifold from the pool. The pool's order is whichever
+    // thread came first; the export walks the candidates in their own order.
+    if (found.count == 0) {
+        manifoldOfPair[gid] = MANIFOLD_NONE;
+        return;
+    }
+    uint place = atomic_fetch_add_explicit(&counters[CTR_MANIFOLDS], 1u, memory_order_relaxed);
+    if (place >= manifoldCapacity) {
+        manifoldOfPair[gid] = MANIFOLD_OVERFLOW;
+        return;
+    }
+    manifoldOfPair[gid] = place;
+    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P);
 }
 
 #define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
@@ -144,11 +158,13 @@ inline void npCollidePass(device const float4* posLin,
         device const ConvexFaceGPU* convexFaces [[buffer(18)]],                                                        \
         device const uint* convexFaceVertexIndices [[buffer(19)]],                                                     \
         device const ConvexEdgeGPU* convexEdges [[buffer(20)]], device atomic_uint* convexQueryPoison [[buffer(21)]],  \
+        device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],                    \
         uint gid [[thread_position_in_grid]]) {                                                                        \
         npCollidePass<CONVEX>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner, shapeType, \
                               shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,                   \
                               colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,  \
-                              convexFaceVertexIndices, convexEdges, convexQueryPoison, gid);                           \
+                              convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair,                 \
+                              manifoldCapacity, gid);                                                                  \
     }
 
 NARROWPHASE_KERNEL(np_collide_analytic, false)
