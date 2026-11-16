@@ -319,6 +319,34 @@ solve 185 ms, friction patch rows 32 ms, the broad phase's pairs 25 ms, the conv
 - A 26-dof hand makes every row's blocks 32 wide, which rules this layout out (it needs no
   articulation wider than 16): the Wuji scene stays on a SIMD group a world.
 
+### Hand workloads and corrections (2026-11-15, late)
+
+`Tools/scenes/cup_unpacking_wuji.py --pieces 24 --name wuji_objects` (one arm and Wuji hand, the
+mug and 24 pieces, 53 bodies) and `--pieces 24 --hands 2 --name wuji_objects_two` (a second arm
+and hand across the box, 81 bodies). All three solvers run both through the whole 901 frames.
+Whole task at 16 worlds, wall time a frame, the machine shared with another project's jobs:
+
+| | colored | serial immediate | serial propagation |
+| --- | --- | --- | --- |
+| `wuji_objects` | 7.7 ms | 22.9 ms | 118 ms |
+| `wuji_objects_two` | 22.8 ms (worst frame 120 ms) | 29.1 ms | 50.6 ms |
+
+The mug is lifted in every serial immediate world of both; elsewhere the grasp is hit and miss
+(it was never tuned for these). These are not batch-size results.
+
+Corrections to the section above:
+
+- A lane a world is not flat with the worlds. With the machine quiet the solve took about 290 ms
+  at 512 worlds, 380 at 1,024 and 600 at 1,536: it saturates near a thousand threads in flight,
+  far below the 8,192 a SIMD group a world reaches, most likely for the 6.6 KB of private storage
+  a thread carries. The threadgroup's shape matters little (32, 128 or 256 threads within 10%),
+  except that one group of 1,024 is much slower.
+- The 512-world threshold and "in place is slower" were measured while another project loaded the
+  machine and need repeating.
+- `SteelMetalTests` (380) pass on the layout rule.
+- `hand_stairs` differs between runs from the first frame, only with the contact producer and
+  only in the last bits (worlds agree to 1e-6). Not found yet.
+
 Open, found by these runs:
 
 - **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall
