@@ -381,6 +381,14 @@ Row visits a second, millions, at 1,024 / 4,096 / 16,384 worlds:
 - The solve is bound by memory traffic once latency is hidden: about 100 GB/s at the best layout.
   Bytes per row visit set the speed: 76 compressed against about 300 dense.
 - Keeping rows on chip loses: 16 KB a world leaves too few worlds resident to hide anything.
+- Rows in factor coordinates (Z = J L^-T, Newton's sparse path; a row is its own response, one
+  float an entry, 8-bit index, 16 lanes a world, prefetched) reach 1,211 / 1,358 / 1,362 at full
+  precision: as fast as the half-precision layout, so half precision is not needed.
+- The probe's dense layout with the real kernel's scattered per-row arrays still runs at 292 / 351 /
+  342, three times the real solve: the real kernel's gap is elsewhere (not register-limited by
+  Metal's count, 1,024 threads a threadgroup) and is not yet found.
+- Hand-sized (24 rows, 32 dofs, 12 iterations; noisy at load 12): factor rows 2,200 to 2,900, eight
+  lanes a world at support 6 up to 3,600.
 - The real solve does 116 million row visits a second on G1; the best layout 1,300. At G1's 212 rows
   and 8 iterations that bounds the solve alone near 770,000 world-steps a second (hand: 24 rows x 12
   iterations, near 4.5 million). Half precision for J and Y is a physics change to gate on quality.

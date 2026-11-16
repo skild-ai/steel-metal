@@ -15,7 +15,7 @@ let rows = arguments.count > 0 ? arguments[0] : 212
 let dofs = arguments.count > 1 ? arguments[1] : 47
 let support = arguments.count > 2 ? arguments[2] : 12
 let iterations = arguments.count > 3 ? arguments[3] : 8
-let width = 35  // the dense layout's block: the G1 articulation's dofs
+let width = min(35, dofs)  // the dense layout's block: the G1 articulation's dofs, or every dof
 
 let source = """
 #include <metal_stdlib>
@@ -56,6 +56,80 @@ kernel void dense_simd(device const float* J [[buffer(0)]], device const float* 
         }
     }
     for (uint d = lane; d < D; d += 32) vOut[w * D + d] = v[d];
+}
+
+// The real kernel's shape: dense rows, and a row's scalars in separate arrays (type, block start
+// and width, diagonal, rhs, mu, lambda) read one after another, lambda written back.
+kernel void dense_simd_scattered(device const float* J [[buffer(0)]], device const float* Y [[buffer(1)]],
+                                 device const int* base [[buffer(2)]], device const float4* meta [[buffer(3)]],
+                                 device float* vOut [[buffer(4)]], constant uint& worlds [[buffer(5)]],
+                                 device const int* rowType [[buffer(6)]], device const int2* block [[buffer(7)]],
+                                 device const float* diag [[buffer(8)]], device const float* rhs [[buffer(9)]],
+                                 device const float* mu [[buffer(10)]], device float* lambda [[buffer(11)]],
+                                 threadgroup float* sv [[threadgroup(0)]],
+                                 uint world [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]],
+                                 uint lanes [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint w = group * lanes + world;
+    if (w >= worlds) return;
+    threadgroup float* v = sv + world * D;
+    for (uint d = lane; d < D; d += 32) v[d] = vOut[w * D + d];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint it = 0; it < ITER; it++) {
+        for (uint r = 0; r < R; r++) {
+            uint row = w * R + r;
+            if (rowType[row] < 0) continue;
+            int b = block[row].x, width = block[row].y;
+            float partial = 0;
+            for (int d = int(lane); d < width; d += 32) partial += J[row * W + d] * v[b + d];
+            float jv = simd_sum(partial);
+            float old = lambda[row];
+            float next = max(old - (jv + rhs[row]) * diag[row], -mu[row]);
+            float delta = next - old;
+            if (lane == 0) lambda[row] = next;
+            for (int d = int(lane); d < width; d += 32) v[b + d] += Y[row * W + d] * delta;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint d = lane; d < D; d += 32) vOut[w * D + d] = v[d];
+}
+
+// Factor coordinates: a row's response is the row itself (Z = J L^-T), so one float an entry.
+kernel void factor_split16(device const uchar* index [[buffer(0)]], device const float* Z [[buffer(1)]],
+                           device const float4* meta [[buffer(3)]], device float* vOut [[buffer(4)]],
+                           constant uint& worlds [[buffer(5)]], threadgroup float* sv [[threadgroup(0)]],
+                           uint simd [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]],
+                           uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 16;
+    uint slot = lane / H, sub = lane % H;
+    uint w = (group * simds + simd) * (32 / H) + slot;
+    bool live = w < worlds;
+    threadgroup float* v = sv + (simd * (32 / H) + slot) * D;
+    if (live)
+        for (uint d = sub; d < D; d += H) v[d] = vOut[w * D + d];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint it = 0; it < ITER; it++) {
+        uint row = w * R;
+        bool on = live && sub < S;
+        uchar k = on ? index[row * S + sub] : 0;
+        float z = on ? Z[row * S + sub] : 0;
+        float4 m = live ? meta[row] : float4(0);
+        for (uint r = 0; r < R; r++) {
+            uint nextRow = w * R + min(r + 1, uint(R - 1));
+            uchar k2 = on ? index[nextRow * S + sub] : 0;
+            float z2 = on ? Z[nextRow * S + sub] : 0;
+            float4 m2 = live ? meta[nextRow] : float4(0);
+            float partial = on ? z * v[k] : 0.0f;
+            for (uint o = H / 2; o > 0; o /= 2) partial += simd_shuffle_xor(partial, ushort(o));
+            float next = max(m.z - (partial + m.x) * m.y, 0.0f);
+            if (on) v[k] += 0.1f * z * (next - m.z);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            k = k2;
+            z = z2;
+            m = m2;
+        }
+    }
+    if (live)
+        for (uint d = sub; d < D; d += H) vOut[w * D + d] = v[d];
 }
 
 // Sparse rows: S (index, J, Y) entries each; values in device memory. A SIMD group a world.
@@ -285,7 +359,7 @@ func pipeline(_ name: String) -> MTLComputePipelineState {
 
 struct Batch {
     let worlds: Int
-    let dense, sparse, compressed: [MTLBuffer]
+    let dense, sparse, compressed, scattered, factor: [MTLBuffer]
 }
 func makeBatch(worlds: Int) -> Batch {
     var generator = SystemRandomNumberGenerator()
@@ -320,7 +394,15 @@ func makeBatch(worlds: Int) -> Batch {
         compressed: [
             buffer(index.map { UInt8($0) }), buffer(jy.map { SIMD2<Float16>(Float16($0.x), Float16($0.y)) }),
             buffer([Int32(0)]), metaBuffer,
-        ])
+        ],
+        scattered: [
+            buffer(dense), buffer(denseY), buffer(blockBase), metaBuffer, buffer([Float](repeating: 0, count: 1)),
+            buffer([Float](repeating: 0, count: 1)), buffer([Int32](repeating: 1, count: rowCount)),
+            buffer(blockBase.map { SIMD2<Int32>($0, Int32(width)) }), buffer([Float](repeating: 0.5, count: rowCount)),
+            buffer(meta.map { $0.x }), buffer([Float](repeating: 0, count: rowCount)),
+            buffer([Float](repeating: 0, count: rowCount)),
+        ],
+        factor: [buffer(index.map { UInt8($0) }), buffer(jy.map { $0.x }), buffer([Int32(0)]), metaBuffer])
 }
 
 func run(_ name: String, batch: Batch, worldsPerGroup: Int, sharedPerWorld: Bool, lanesPerWorld: Int) -> (Double, [Float]) {
@@ -330,15 +412,23 @@ func run(_ name: String, batch: Batch, worldsPerGroup: Int, sharedPerWorld: Bool
     let state = pipeline(name)
     let threads = worldsPerGroup * lanesPerWorld
     let groups = (worlds + worldsPerGroup - 1) / worldsPerGroup
-    let buffers = name == "dense_simd" ? batch.dense : name.hasPrefix("half") ? batch.compressed : batch.sparse
-    var best = Double.infinity
-    for _ in 0..<4 {
+    var snapshot: [Float] = []
+    let buffers =
+        name == "dense_simd" ? batch.dense : name.hasPrefix("half") ? batch.compressed
+        : name == "dense_simd_scattered" ? batch.scattered : name.hasPrefix("factor") ? batch.factor : batch.sparse
+    // A sample is `repeats` sweeps back to back in one command buffer (the velocities are reset
+    // before the first only, so a sample does the work of `repeats` runs); the median of 7 samples
+    // after 2 discarded is reported. Small batches run more sweeps a sample to stay above ~20 ms.
+    let repeats = max(1, 20_000_000 / max(worlds * rows * iterations, 1))
+    var times: [Double] = []
+    var first = true
+    for sample in 0..<9 {
         let start = v.contents().assumingMemoryBound(to: Float.self)
         for i in 0..<(worlds * dofs) { start[i] = 0.1 }
         let commands = queue.makeCommandBuffer()!
         let encoder = commands.makeComputeCommandEncoder()!
         encoder.setComputePipelineState(state)
-        for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: i) }
+        for (i, b) in buffers.enumerated() where i != 4 && i != 5 { encoder.setBuffer(b, offset: 0, index: i) }
         encoder.setBuffer(v, offset: 0, index: 4)
         encoder.setBytes(&count, length: 4, index: 5)
         if name == "half_onchip" {
@@ -347,36 +437,47 @@ func run(_ name: String, batch: Batch, worldsPerGroup: Int, sharedPerWorld: Bool
         } else if sharedPerWorld {
             encoder.setThreadgroupMemoryLength(((worldsPerGroup * dofs * 4) + 15) / 16 * 16, index: 0)
         }
-        encoder.dispatchThreadgroups(
-            MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        for _ in 0..<(first ? 1 : repeats) {
+            encoder.dispatchThreadgroups(
+                MTLSize(width: groups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        }
         encoder.endEncoding()
         commands.commit()
         commands.waitUntilCompleted()
         if let error = commands.error { fatalError("\(name): \(error)") }
-        best = min(best, commands.gpuEndTime - commands.gpuStartTime)
+        if first {
+            first = false
+            snapshot = Array(
+                UnsafeBufferPointer(start: v.contents().assumingMemoryBound(to: Float.self), count: min(worlds * dofs, 64)))
+        } else if sample >= 2 {
+            times.append((commands.gpuEndTime - commands.gpuStartTime) / Double(repeats))
+        }
     }
-    let result = Array(UnsafeBufferPointer(start: v.contents().assumingMemoryBound(to: Float.self), count: min(worlds * dofs, 64)))
-    return (best, result)
+    let best = times.sorted()[times.count / 2]
+    return (best, snapshot)
 }
 
 print("\(device.name): rows \(rows), dofs \(dofs), support \(support) of a \(width)-dof block, \(iterations) iterations")
 print("row visits a second (millions), and a world's sweep time")
 let layouts: [(String, Int, Bool, Int)] = [
-    ("dense_simd", 4, true, 32), ("sparse_simd", 4, true, 32), ("sparse_simd_prefetch", 4, true, 32),
+    ("dense_simd", 4, true, 32), ("dense_simd_scattered", 4, true, 32), ("factor_split16", 8, true, 16), ("sparse_simd", 4, true, 32), ("sparse_simd_prefetch", 4, true, 32),
     ("sparse_split16", 8, true, 16), ("sparse_split8", 16, true, 8), ("sparse_lane", 64, false, 1),
     ("half_split16", 8, true, 16), ("half_onchip", 2, true, 16),
 ]
-for worlds in [1024, 4096, 16384] {
+for worlds in [1024, 4096, 16384] where worlds * rows * max(support, 8) < 300_000_000 {
     let batch = makeBatch(worlds: worlds)
     var reference: [Float]?
     var line = String(format: "%6d worlds", worlds)
     for (name, perGroup, shared, lanes) in layouts {
         if name == "sparse_split8" && support > 8 { continue }
-        if name.hasPrefix("sparse_split16") && support > 16 { continue }
+        if (name.hasSuffix("split16") || name == "half_onchip") && support > 16 { continue }
         let (seconds, values) = run(name, batch: batch, worldsPerGroup: perGroup, sharedPerWorld: shared, lanesPerWorld: lanes)
         let visits = Double(worlds * rows * iterations) / seconds / 1e6
-        let agree: String
-        if let reference {
+        var agree: String
+        if name == "dense_simd_scattered" || name.hasPrefix("factor") {
+            agree = ""
+        } else if let reference {
             let error = zip(reference, values).map { abs($0 - $1) }.max() ?? 0
             agree = error < (name.hasPrefix("half") ? 5e-2 : 1e-3) ? "" : String(format: " (off by %.1e)", error)
         } else {
