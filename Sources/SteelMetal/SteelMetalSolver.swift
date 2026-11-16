@@ -158,6 +158,10 @@ public final class SteelMetalSolver {
     /// floats (diag, rhs, mu, static mu), flags, ints (type, parent), impulses.
     var packedRows: [MTLBuffer] = []
     var packRows, unpackImpulses: MTLComputePipelineState?
+    /// The most SIMD groups the row solve has had executing at once (STEEL_COUNT_RESIDENT=1 builds).
+    public var residentSolveGroupPeak: Int {
+        Int(bSolveUnitCount.contents().load(fromByteOffset: 4 * (model.worldCount + 1), as: UInt32.self))
+    }
     /// steel_gs_solve's indices of the packed rows (meta, entries, floats, flags, ints, impulses).
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     var shadowBuffers: [MTLBuffer] = []
@@ -882,7 +886,8 @@ public final class SteelMetalSolver {
             stride: 4)
         bTreeRows = makeZeros(count: useContactTrees ? rowsTotal : 1, stride: 4)
         bSolveUnits = makeZeros(count: rowsTotal, stride: 8)
-        bSolveUnitCount = makeZeros(count: max(model.worldCount, 1), stride: 4)
+        // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
+        bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
         bRowJ = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowY = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowBlockMeta = makeZeros(count: rowsTotal * 8, stride: 4)
@@ -1028,6 +1033,8 @@ public final class SteelMetalSolver {
             + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_EXPERIMENT \(experiment)\n"
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
+            // Measurement (Documentation/Modes.md): count the solve's resident SIMD groups.
+            + "#define STEEL_COUNT_RESIDENT \(ProcessInfo.processInfo.environment["STEEL_COUNT_RESIDENT"] == "1" ? 1 : 0)\n"
             + (try SteelShaderResources.source("steel"))
             + (hasPropagation ? try propagationSource() : "")
         let options = MTLCompileOptions()

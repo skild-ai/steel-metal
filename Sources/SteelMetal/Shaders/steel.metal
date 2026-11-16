@@ -6351,6 +6351,14 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     const int m = rowCount[w];
     if (m == 0)
         return;
+#if STEEL_COUNT_RESIDENT
+    // Measurement: SIMD groups solving at once (active, peak) past the world counts.
+    device atomic_uint* resident = (device atomic_uint*)(unitCount + P.worldCount);
+    if (simd_is_first()) {
+        uint now = atomic_fetch_add_explicit(resident, 1u, memory_order_relaxed) + 1u;
+        atomic_fetch_max_explicit(resident + 1, now, memory_order_relaxed);
+    }
+#endif
     // Gather each world's velocity once, solve in private or threadgroup
     // storage, and scatter once. No device velocity round-trip per row.
     const int nD = int(P.dofCount / P.worldCount);
@@ -6456,6 +6464,10 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
     for (int d = int(lane); d < nD; d += lanes)
         vOut[dofBase + d] = v[d];
+#if STEEL_COUNT_RESIDENT
+    if (simd_is_first())
+        atomic_fetch_sub_explicit(resident, 1u, memory_order_relaxed);
+#endif
 }
 
 // The solve's inputs in world-minor order (STEEL_MINOR_ROWS), one thread an

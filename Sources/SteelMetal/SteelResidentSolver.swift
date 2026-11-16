@@ -1042,4 +1042,7 @@ public final class SteelResidentSolver {
     /// One world's rows after the last run, expanded densely (`SteelMetalSolver.debugSnapshot`).
     public func debugSnapshot(world: Int = 0) -> SteelDebugSnapshot { solver.debugSnapshot(world: world) }
 
+    /// `SteelMetalSolver.residentSolveGroupPeak`.
+    public var residentSolveGroupPeak: Int { solver.residentSolveGroupPeak }
+
 }

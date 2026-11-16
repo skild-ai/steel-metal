@@ -636,6 +636,13 @@ if json {
         let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
         do { try data.write(to: URL(fileURLWithPath: dumpPath)) } catch { fail("--dump-state: \(error)") }
     }
+    if ProcessInfo.processInfo.environment["STEEL_COUNT_RESIDENT"] == "1" {
+        switch solver {
+        case .resident(let r): print("resident    the row solve had at most \(r.residentSolveGroupPeak) SIMD groups executing at once")
+        case .metal(let m): print("resident    the row solve had at most \(m.residentSolveGroupPeak) SIMD groups executing at once")
+        case .demo: break
+        }
+    }
     let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
     // Worlds are copies of one scene: how far the others' coordinates are from the first world's.
     var apart: Float = 0

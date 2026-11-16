@@ -520,6 +520,37 @@ at once, H = M + J^T D J, its Cholesky, a line search) with no row-to-row depend
 form that fits this hardware; it is a different contact solver (MuJoCo's soft constraints and
 cones, not steel-metal's PGS with anchors and a static/kinetic band).
 
+### Calibration: what this GPU charges, and how far the solve is from it (2026-11-16, night)
+
+`Tools/gpu-probe/calibrate.swift` measures the pieces of a dependent row step on this M5, one chain a
+lane, and counts resident SIMD groups with atomics (a group increments a counter when it starts and
+decrements it when it ends; the peak is kept):
+
+| quantity | measured |
+| --- | --- |
+| clock (peak FMA throughput / 10 cores x 128 lanes) | 1.30 GHz |
+| dependent FMA | 2 cycles |
+| dependent device load: 16 KB / 4 MB / 256 MB footprint, one SIMD group | 84 / 272 / 536 cycles |
+| dependent threadgroup load | 64 cycles |
+| a full row step (8 entries, velocity gather and scatter in threadgroup memory, impulse read-modify-write), one SIMD group | 431 ns (~560 cycles) |
+| 4,096 worlds x 768 dependent row steps (G1's solve: 48 rows x 8 iterations x 2 passes) | 1.55 ms, all 128 SIMD groups resident |
+| 65,536 worlds, same | 28 ms (about 1.8 G row steps/s, about 400 SIMD groups resident) |
+
+The real solve (`STEEL_COUNT_RESIDENT=1` counts its resident SIMD groups) keeps every group
+resident too: 128 of 128 at 4,096 worlds one world a lane, 512 at 16,384; up to about 960 one
+world a SIMD group. Residency is not what limits it.
+
+Against the calibration, on the same rows (shadow solves, lane layout, 4,096 G1 worlds): the real
+solve about 32 ms; the same units with each row as dot, clamp, update (eight entries, inline) 6.5
+ms; the same through `steel_row_dot` / `steel_row_add` (count read, then conditional loads, entries
+loaded twice) 27 ms. No anchor reads at all: no change (an earlier "anchors are 80%" reading came from
+an experiment guard that ran the lean loop; withdrawn). Rows held in registers with counts from the
+plan, rows padded to 16, the anchor flag carried in the unit, private versus shared buffers,
+dispatch order: no change, and reverted. The hardware runs this workload's row steps in 1.6 ms;
+the solve takes 32. The 5x between the lean loop and the real units, and what remains between the
+lean loop and the calibration, is the next thing to read in the shader profiler of a GPU trace
+(`--capture-gputrace`).
+
 ### Earlier table (superseded)
 
 | scene | per world | serial immediate | serial propagation | colored |
