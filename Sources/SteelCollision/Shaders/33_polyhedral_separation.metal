@@ -355,7 +355,61 @@ inline NPCResult npcPolySATWitness(thread const NPCShape& a,
 // Enumerate real polyhedron surface / sphere-or-capsule core witnesses, then
 // certify the chosen distance against the shapes' opposing support planes.
 // Work in the polyhedron frame to keep the certificate translation stable.
-// Core-intersection/uncertified cases remain invalid and fail closed.
+// When the core reaches into the polyhedron there is no closest surface point
+// to certify; npcCoreInsideWitness answers those.
+
+// A sphere or capsule whose core (centre or axis segment, `start`..`end`) is
+// behind every face plane of the polyhedron at some point: the core is pushed
+// out through the face it is least far behind. The depth along that face's
+// normal moves the whole core past the plane, so the contact separates the
+// pair; it is the least such depth over the faces, not over edge directions,
+// so near an edge it can exceed the true penetration by the core's reach past
+// that edge. Invalid when a face plane has the whole core in front of it (the
+// core is outside, and the closest-point witness is the one to use).
+// All in the polyhedron's frame.
+inline NPCResult npcCoreInsideWitness(thread const NPCShape& p,
+                                      float3 start,
+                                      float3 end,
+                                      float radius,
+                                      uint smoothKind,
+                                      device const uint* assets,
+                                      device const ConvexHullGPU* hulls,
+                                      device const ConvexFaceGPU* faces) {
+    NPCResult out;
+    out.valid = false;
+    out.overlap = false;
+    float least = FLT_MAX;
+    float3 normal = 0, deepest = 0;
+    uint feature = 0;
+    uint count = npcPolyFaceCount(p, assets, hulls);
+    for (uint f = 0; f < count; f++) {
+        NPCPolyFace face = npcPolyFace(p, f, assets, hulls, faces);
+        if (!face.valid)
+            return out;
+        float gapStart = dot(face.normal, start) - face.distance, gapEnd = dot(face.normal, end) - face.distance;
+        float depth = -min(gapStart, gapEnd);
+        if (depth < 0.0f)
+            return out;
+        if (depth < least) {
+            least = depth;
+            normal = face.normal;
+            deepest = gapStart < gapEnd ? start : end;
+            feature = npcFaceFeature(p, f);
+        }
+    }
+    if (count == 0u || !finite_bits(least) || least == FLT_MAX)
+        return out;
+    out.valid = true;
+    out.overlap = true;
+    out.signedDistance = -least - radius;
+    out.normalAB = normal;
+    out.pointA = deepest + least * normal;
+    out.pointB = deepest - radius * normal;
+    out.featureA = feature;
+    out.featureB = NPC_FEATURE_SMOOTH | (smoothKind == 1u ? 1u : 2u);
+    return out;
+}
+
 inline NPCResult npcSmoothPolyWitness(thread const NPCShape& a,
                                       thread const NPCShape& b,
                                       device const uint2* ranges,
@@ -420,24 +474,39 @@ inline NPCResult npcSmoothPolyWitness(thread const NPCShape& a,
             }
         }
     }
-    if (!finite_bits(best) || best <= 0 || best == FLT_MAX)
+    if (!finite_bits(best) || best == FLT_MAX)
         return out;
-    float distance = sqrt(best);
-    float3 normal = (core - surface) / distance;
-    NPCShapePoint hp = npcShapeSupport(p, normal, ranges, vertices);
-    NPCShapePoint sp = npcShapeSupport(s, -normal, ranges, vertices);
-    float lower = dot(sp.point - hp.point, normal), upper = distance - radius;
-    float error = 32.0f * FLT_EPSILON * (length(s.center) + length(p.dimensions.xyz) + length(s.dimensions.xyz));
-    if (!finite_bits(lower) || fabs(upper - lower) > max(error, 1.0e-9f))
-        return out;
-    out.valid = true;
-    out.overlap = upper <= 0;
-    out.signedDistance = upper;
-    out.normalAB = normal;
-    out.pointA = surface;
-    out.pointB = core - radius * normal;
-    out.featureA = feature;
-    out.featureB = NPC_FEATURE_SMOOTH | (s.kind == 1u ? 1u : 2u);
+    bool certified = false;
+    if (best > 0) {
+        float distance = sqrt(best);
+        float3 normal = (core - surface) / distance;
+        NPCShapePoint hp = npcShapeSupport(p, normal, ranges, vertices);
+        NPCShapePoint sp = npcShapeSupport(s, -normal, ranges, vertices);
+        float lower = dot(sp.point - hp.point, normal), upper = distance - radius;
+        float error = 32.0f * FLT_EPSILON * (length(s.center) + length(p.dimensions.xyz) + length(s.dimensions.xyz));
+        // Where a capsule's axis crosses an edge at right angles to the normal, the support plane is
+        // taken at an end of the axis and the distance at the crossing: a normal off by 2e-5 rad, which
+        // is what single precision gives the crossing of centimetre shapes, moves one against the other
+        // by a few tenths of a micrometre. Four micrometres are far below any contact gap, and far
+        // above that; a witness on the wrong feature is off by much more.
+        if (finite_bits(lower) && fabs(upper - lower) <= max(error, 4.0e-6f)) {
+            certified = true;
+            out.valid = true;
+            out.overlap = upper <= 0;
+            out.signedDistance = upper;
+            out.normalAB = normal;
+            out.pointA = surface;
+            out.pointB = core - radius * normal;
+            out.featureA = feature;
+            out.featureB = NPC_FEATURE_SMOOTH | (s.kind == 1u ? 1u : 2u);
+        }
+    }
+    if (!certified) {
+        // The core touches or is inside the polyhedron, where the nearest surface point is no witness.
+        out = npcCoreInsideWitness(p, start, end, radius, s.kind, assets, hulls, faces);
+        if (!out.valid)
+            return out;
+    }
     out = npcResultFromAFrame(out, origin, rotation);
     if (swap) {
         float3 point = out.pointA;

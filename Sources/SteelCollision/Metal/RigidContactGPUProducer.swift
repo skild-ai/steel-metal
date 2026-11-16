@@ -29,7 +29,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         /// More broad-phase pairs were demanded than the producer holds.
         case pairCapacity(required: Int, capacity: Int)
         /// A support-mapped query found no certified witness.
-        case convexQueryFailure(colliderA: Int, colliderB: Int)
+        /// `shapes`: each collider's centre and kind, rotation, and dimensions with its support
+        /// radius, twelve floats apiece, as the query had them. `stage` 1: no fallback of the
+        /// recovery chain found a witness (`distances`: the failed GJK's distance and its valid and
+        /// overlap bits); 2: a pair kept on its support gap alone found no surface witness
+        /// (`distances`: the query's distance, the support gap, the last witness's distance).
+        case convexQueryFailure(colliderA: Int, colliderB: Int, shapes: [Float], stage: Int, distances: [Float])
         case crossWorldPair(Int)
         /// A world demanded more pairs than `worldPairCapacity`.
         case worldPairCapacity(world: Int, demand: Int, capacity: Int)
@@ -47,8 +52,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             case .commandFailed(let message): return "contact detection failed on the GPU: \(message)"
             case let .pairCapacity(required, capacity):
                 return "contact pair demand \(required) exceeds capacity \(capacity)"
-            case let .convexQueryFailure(a, b):
-                return "convex query for colliders \(a)/\(b) found no certified witness"
+            case let .convexQueryFailure(a, b, shapes, stage, distances):
+                return "convex query for colliders \(a)/\(b) found no certified witness "
+                    + "(stage \(stage), distances \(distances), shapes \(shapes))"
             case .crossWorldPair(let pair): return "contact pair \(pair) joins two worlds"
             case let .worldPairCapacity(world, demand, capacity):
                 return "world \(world) demanded \(demand) contact pairs, capacity \(capacity)"
@@ -581,7 +587,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         let failure = lastBatchFailure
         if failure.contains(.geometry) {
             let words = poison.contents().assumingMemoryBound(to: UInt32.self)
-            throw ProducerError.convexQueryFailure(colliderA: Int(words[2]), colliderB: Int(words[3]))
+            let shapes = UnsafeBufferPointer(
+                start: poison.contents().advanced(by: 16).assumingMemoryBound(to: Float.self), count: 24)
+            throw ProducerError.convexQueryFailure(
+                colliderA: Int(words[2]), colliderB: Int(words[3]), shapes: Array(shapes), stage: Int(words[28]),
+                distances: (29...31).map { Float(bitPattern: words[$0]) })
         }
         if failure.contains(.crossWorld) {
             let worlds = pairWorlds.contents().assumingMemoryBound(to: Int32.self)

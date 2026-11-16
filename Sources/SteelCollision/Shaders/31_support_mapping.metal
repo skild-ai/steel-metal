@@ -200,6 +200,18 @@ inline void npcCaptureFailure(device atomic_uint* poison, thread const NPCShape&
     data[5] = b.dimensions;
 }
 
+// Where a query gave up and the distances it had there, in the poison words the
+// shapes leave free (28..31). Written after npcCaptureFailure; with several
+// failures in one detection they may belong to a later pair than the shapes.
+inline void npcCaptureFailureStage(device atomic_uint* poison, uint stage, float d0, float d1, float d2) {
+    device uint* words = reinterpret_cast<device uint*>(poison);
+    words[28] = stage;
+    device float* distances = reinterpret_cast<device float*>(words + 29);
+    distances[0] = d0;
+    distances[1] = d1;
+    distances[2] = d2;
+}
+
 // A support point whose perpendicular projection lies strictly inside a
 // box face supplies an exact separated closest-point pair: the face normal
 // is a separating axis and the witness reaches that lower distance bound.

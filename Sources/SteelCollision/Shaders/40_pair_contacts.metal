@@ -217,6 +217,8 @@ inline void npHullPairContacts(thread const NPPair& p,
                 npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped, cqEnlarged, cqFace, cqSAT, cqSATQueries,
                                          cqSATEdgeAxes, cqSATEdgePruned);
                 npcCaptureFailure(convexQueryPoison, convexA, convexB);
+                npcCaptureFailureStage(convexQueryPoison, 1u, failedGJK.signedDistance,
+                                       float((failedGJK.valid ? 1u : 0u) | (failedGJK.overlap ? 2u : 0u)), 0.0f);
                 latchConvexQueryFailure(counters, convexQueryPoison);
                 return;
             }
@@ -267,6 +269,8 @@ inline void npHullPairContacts(thread const NPPair& p,
                 atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
             if (!sat.valid) {
                 npcCaptureFailure(convexQueryPoison, convexA, convexB);
+                npcCaptureFailureStage(convexQueryPoison, 2u, result.signedDistance, enlargedSupportGap,
+                                       sat.signedDistance);
                 latchConvexQueryFailure(counters, convexQueryPoison);
                 return;
             }
