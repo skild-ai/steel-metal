@@ -42,10 +42,14 @@ public protocol RigidContactMetalProducer: AnyObject {
     /// default) means failures are reported in the batch header only, which
     /// fails the whole batch. `worlds` is the consumer's world count.
     func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer?
+    /// Why the last completed query's batch header carries a failure, as the producer's own
+    /// error (which names the colliders or the capacity); nil when it carries none.
+    func rigidContactFailure() -> Error?
 }
 
 extension RigidContactMetalProducer {
     public func setRigidContactTimeStep(_ dt: Float) {}
+    public func rigidContactFailure() -> Error? { nil }
     public func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer? { nil }
 }
 #endif

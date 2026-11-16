@@ -26,6 +26,21 @@ final class SteelDeviceContactPreparation {
     let errors, totalPairs, solveDispatch: MTLBuffer
     private let sourcePairs, bodyA, bodyB, identities, slots, worlds: MTLBuffer
     private var parameters: Parameters
+    /// The header of the batch last prepared: [pairs kept, pairs demanded, failure bits, 0].
+    private var producerHeader: MTLBuffer?
+
+    /// What the producer's header says about a failed preparation (error bit 1: the header itself).
+    var producerFailure: String {
+        guard let header = producerHeader?.contents().assumingMemoryBound(to: UInt32.self) else { return "no batch" }
+        var causes: [String] = []
+        if header[1] > parameters.sourceCapacity || header[0] > parameters.sourceCapacity {
+            causes.append("\(header[1]) body pairs demanded, the producer holds \(parameters.sourceCapacity)")
+        }
+        if header[2] & 1 != 0 { causes.append("a convex query found no certified witness") }
+        if header[2] & 2 != 0 { causes.append("a pair joined two worlds") }
+        if header[2] & 4 != 0 { causes.append("a world demanded more pairs than a world may have") }
+        return causes.isEmpty ? "the header is in order now (kept \(header[0]) of \(header[1]) pairs)" : causes.joined(separator: "; ")
+    }
     private let solver: SteelMetalSolver
 
     init(solver: SteelMetalSolver) throws {
@@ -165,6 +180,7 @@ final class SteelDeviceContactPreparation {
             throw SteelMetalRunError.invalidContactBuffers("resident contact buffer device or capacity mismatch")
         }
         parameters.sourceCapacity = UInt32(storage.pairCapacity)
+        producerHeader = batch.header
         func dispatch(_ pipeline: MTLComputePipelineState, _ count: Int) {
             encoder.setComputePipelineState(pipeline)
             encoder.dispatchThreads(

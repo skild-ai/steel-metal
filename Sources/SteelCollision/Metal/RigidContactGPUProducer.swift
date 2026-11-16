@@ -565,6 +565,15 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         return s
     }
 
+    public func rigidContactFailure() -> Error? {
+        do {
+            try checkCompletedDetection()
+            return nil
+        } catch {
+            return error
+        }
+    }
+
     private func checkCompletedDetection() throws {
         let c = counters.contents().assumingMemoryBound(to: UInt32.self)
         let demand = Int(c[CollisionCounters.pairCandidates])

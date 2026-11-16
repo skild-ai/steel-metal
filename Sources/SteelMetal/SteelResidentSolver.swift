@@ -330,7 +330,8 @@ public final class SteelResidentSolver {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
             guard errorBits == 0 else {
                 failure = SteelMetalRunError.invalidContactBuffers(
-                    "resident contact preparation failed (bits \(errorBits)); restore state")
+                    "resident contact preparation failed (bits \(errorBits): "
+                        + "\(producer?.rigidContactFailure().map { "\($0)" } ?? preparation.producerFailure)); restore state")
                 throw failure!
             }
             let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
