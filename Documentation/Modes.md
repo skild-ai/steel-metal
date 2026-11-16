@@ -248,9 +248,17 @@ The serial solver could not run 512 worlds of `cup_unpacking`: 74 MB of GPU memo
 - With `--rows-per-world 7000 --contact-pairs-per-world 1800 --pairs-per-body 28`: 19 MB a world,
   and the whole task at 256 worlds places the mug in 256 of 256 at 473 ms a frame, 542
   world-frames a second (16 worlds: 148). 512 worlds fit; 1,024 do not yet.
-- Smaller capacities are also faster, not only smaller: 64 worlds over the first frames take 36 ms
-  a frame with 8,000 rows and 2,048 pairs against 97 ms with 17,220 of each, so some of every
-  step is proportional to the capacity, not to what is used.
+- Capacity does not change the time of a frame. An earlier note here said it did; it compared
+  different frames. Over frames 30 to 50 (the pile landed, the arm still), 64 worlds take 118 ms a
+  frame with the default capacities and 116 ms sized.
+- Serial throughput has peaked by 512 worlds. Same window, sized capacities, immediate response:
+  877 world-frames a second at 256 worlds, 910 at 512, 832 at 768. More worlds than that need
+  cheaper frames, not less memory.
+- Where the memory is: a contact pair has eight contact slots in each of seven buffers (the
+  producer's manifold, records, materials and features; the solver's staged contacts, anchors and
+  friction patches, 992 bytes a pair), and a pair of this scene has 1.1 contacts. The producer
+  keeps all of that for every candidate pair, touching or not. The solver's own copy of the
+  records is used only when contacts are fed from the host, and is allocated regardless.
 - Not done: defaults still reserve the worst case; the producer's records and manifolds are sized
   by candidates where pairs with contacts would do; the per-step work that follows capacity.
 
