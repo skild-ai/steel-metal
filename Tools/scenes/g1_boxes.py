@@ -33,16 +33,16 @@ def main():
     arguments = parser.parse_args()
 
     builder = newton.ModelBuilder()
-    builder.default_joint_cfg.target_ke = 100.0
-    builder.default_joint_cfg.target_kd = 5.0
+    builder.default_joint_cfg.target_ke = 500.0
+    builder.default_joint_cfg.target_kd = 10.0
     builder.add_mjcf(
         str(arguments.g1), xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()), floating=True,
         enable_self_collisions=False, ignore_inertial_definitions=False, collapse_fixed_joints=False,
     )
     # Every hinge holds its starting angle (the MJCF places the pelvis at its standing height).
     for dof in range(6, builder.joint_dof_count):
-        builder.joint_target_ke[dof] = 100.0
-        builder.joint_target_kd[dof] = 5.0
+        builder.joint_target_ke[dof] = 500.0
+        builder.joint_target_kd[dof] = 10.0
         builder.joint_target_mode[dof] = int(newton.JointTargetMode.POSITION)
     for i, x in enumerate((0.35, -0.35)):
         box = builder.add_body(xform=wp.transform(wp.vec3(x, 0.25, 0.08), wp.quat_identity()), label=f"box{i}")

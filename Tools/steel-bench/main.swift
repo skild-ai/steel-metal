@@ -29,6 +29,7 @@ let usage = """
       --task             scene folders: time the whole baked joint path from the start, once, and
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
+      --placement x,y,z  the tracked body's target, for scenes whose `info` names none
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
                          propagation
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
@@ -92,6 +93,8 @@ var runsTask = false
 var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
+/// Where the tracked body should end, for scenes that name a tracked body and no placement target.
+var placement: SIMD3<Float>?
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -108,6 +111,10 @@ while !arguments.isEmpty {
     case "--pairs-per-body": pairsPerBody = max(1, int())
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
     case "--memory": showsMemory = true
+    case "--placement":
+        let parts = value().split(separator: ",").compactMap { Float($0) }
+        guard parts.count == 3 else { fail("--placement: x,y,z") }
+        placement = SIMD3(parts[0], parts[1], parts[2])
     case "--rows-per-world": rowsPerWorld = max(1, int())
     case "--contact-pairs-per-world": contactPairsPerWorld = max(1, int())
     case "--response":
@@ -186,16 +193,19 @@ func load() throws -> Workload {
             workload.pathFrames = scene.targets.frames
         }
         if case .number(let body)? = scene.document.info?["tracked_body"],
-            case .array(let target)? = scene.document.info?["placement_target"], target.count == 3,
             let joint = scene.joints.child.firstIndex(of: Int(body))
         {
-            let numbers = target.map { value -> Float in
-                if case .number(let number) = value { return Float(number) }
-                return .nan
+            var target = placement
+            if target == nil, case .array(let values)? = scene.document.info?["placement_target"], values.count == 3 {
+                let numbers = values.map { value -> Float in
+                    if case .number(let number) = value { return Float(number) }
+                    return .nan
+                }
+                target = SIMD3(numbers[0], numbers[1], numbers[2])
             }
-            workload.task = (
-                compiled.steelCoordOfSceneCoord[scene.joints.qStart[joint]], SIMD3(numbers[0], numbers[1], numbers[2])
-            )
+            if let target {
+                workload.task = (compiled.steelCoordOfSceneCoord[scene.joints.qStart[joint]], target)
+            }
         }
         for issue in compiled.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
         return workload

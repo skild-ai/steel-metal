@@ -25,6 +25,9 @@ import numpy as np
 def scene(g1: Path) -> mujoco.MjModel:
     spec = mujoco.MjSpec.from_file(str(g1))
     spec.option.timestep = 0.005
+    # Implicit in the velocity-dependent forces, as the menagerie G1 is: explicit Euler with the
+    # servo damping (kd 10) on the light wrist joints diverges within 25 steps.
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     world = spec.worldbody
     world.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, 0.1])
     for i, x in enumerate((0.35, -0.35)):
@@ -36,8 +39,8 @@ def scene(g1: Path) -> mujoco.MjModel:
     for a in range(model.nu):
         model.actuator_gaintype[a] = mujoco.mjtGain.mjGAIN_FIXED
         model.actuator_biastype[a] = mujoco.mjtBias.mjBIAS_AFFINE
-        model.actuator_gainprm[a, 0] = 100.0
-        model.actuator_biasprm[a, :3] = [0.0, -100.0, -5.0]
+        model.actuator_gainprm[a, 0] = 500.0
+        model.actuator_biasprm[a, :3] = [0.0, -500.0, -10.0]
         model.actuator_ctrllimited[a] = 0
     return model
 
