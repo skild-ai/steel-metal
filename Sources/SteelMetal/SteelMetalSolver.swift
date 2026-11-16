@@ -154,6 +154,12 @@ public final class SteelMetalSolver {
     /// Measurement only (STEEL_SHADOW=<n>): the solve compiled with STEEL_EXPERIMENT n, run before
     /// the real one on copies of its inputs, its results discarded.
     var gsShadow: MTLComputePipelineState?
+    /// World-minor copies of the solve's inputs (one world a lane, factor rows): meta, entries,
+    /// floats (diag, rhs, mu, static mu), flags, ints (type, parent), impulses.
+    var packedRows: [MTLBuffer] = []
+    var packRows, unpackImpulses: MTLComputePipelineState?
+    /// steel_gs_solve's indices of the packed rows (meta, entries, floats, flags, ints, impulses).
+    static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     var shadowBuffers: [MTLBuffer] = []
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
@@ -409,7 +415,10 @@ public final class SteelMetalSolver {
             widest <= 16
             && (model.worldCount >= 32 && packedDofs <= 32
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
-        serialWorldDofs = packWorlds ? packedDofs : 0
+        // Measurement override (Documentation/Modes.md): STEEL_LAYOUT=lane packs any world that fits.
+        let laneLayout = ProcessInfo.processInfo.environment["STEEL_LAYOUT"] == "lane"
+            && packedDofs <= Self.packedDofsLimit
+        serialWorldDofs = packWorlds || laneLayout ? packedDofs : 0
         let useContactTrees = steelSupportsContactTreeLayout(model)
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
@@ -526,6 +535,10 @@ public final class SteelMetalSolver {
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
         solvePlan = try pipeline("steel_solve_plan")
+        if serialWorldDofs > 0 && factorRows {
+            packRows = try pipeline("steel_pack_rows")
+            unpackImpulses = try pipeline("steel_unpack_impulses")
+        }
         if let shadow = ProcessInfo.processInfo.environment["STEEL_SHADOW"].flatMap(Int.init), shadow > 0 {
             let shadowLibrary = try Self.makeLibrary(
                 device: dev, maxRows: capacity.maxRowsPerWorld,
@@ -690,6 +703,17 @@ public final class SteelMetalSolver {
             acc += n * n
         }
         bModel["artLStart"] = makeBuf(lStart)
+        // Dynamics threads take articulations largest first, so a SIMD group holds one shape.
+        func articulationSize(_ a: Int) -> Int {
+            let dofs = Int(model.articulationDofCount[a])
+            let joints = Int(model.articulationJointStart[a + 1] - model.articulationJointStart[a])
+            return dofs * 1024 + joints
+        }
+        let articulationOrder: [UInt32] = (0..<model.articulationCount).sorted { a, b in
+            let sa = articulationSize(a), sb = articulationSize(b)
+            return sa != sb ? sa > sb : a < b
+        }.map { UInt32($0) }
+        bModel["articulationOrder"] = makeBuf(articulationOrder)
         artLStartHost = lStart.map(Int.init)
 
         // Packed topology + dof-parameter buffers for the fused dynamics
@@ -890,9 +914,16 @@ public final class SteelMetalSolver {
         bRowSolveAux = makeZeros(count: rowsTotal * 2, stride: 4)
         bPositionLambda = makeZeros(count: rowsTotal, stride: 4)
         bRowLambda = makeZeros(count: rowsTotal, stride: 4)
+        if packRows != nil {
+            packedRows = [
+                makeZeros(count: rowsTotal * 8, stride: 4), makeZeros(count: rowsTotal * rowBlockDofs, stride: 8),
+                makeZeros(count: rowsTotal * 4, stride: 4), makeZeros(count: rowsTotal * 2, stride: 4),
+                makeZeros(count: rowsTotal * 2, stride: 4), makeZeros(count: rowsTotal, stride: 4),
+            ]
+        }
         if gsShadow != nil {
             // Impulses, velocity, anchors: what the solve writes.
-            shadowBuffers = [bRowLambda, bVOut, bPatchFrictionAnchor].map {
+            shadowBuffers = [bRowLambda, bVOut, bPatchFrictionAnchor, bRowLambda].map {
                 dev.makeBuffer(length: $0.length, options: .storageModePrivate)!
             }
         }
@@ -2265,6 +2296,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
+        enc.setBuffer(M("articulationOrder"), offset: 0, index: 24)
         dispatch(enc, dynamics, threads: model.articulationCount)
         try splitStage("Steel contacts")
 
@@ -2578,6 +2610,29 @@ public final class SteelMetalSolver {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             dispatch(enc, solvePlan, threads: model.worldCount)
+            if let packRows {
+                enc.setComputePipelineState(packRows)
+                for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
+                                         bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
+                    enc.setBuffer(buffer, offset: 0, index: index + 1)
+                }
+                var regions = UInt32(bRowSolveAux.length / (bRowLambda.length))
+                enc.setBytes(&regions, length: 4, index: 18)
+                dispatch(enc, packRows, threads: model.worldCount * maxRows)
+                for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
+                if gsShadow != nil {
+                    // The shadow's own copy of the packed impulses.
+                    enc.setComputePipelineState(copyDofs)
+                    enc.setBuffer(packedRows[5], offset: 0, index: 0)
+                    enc.setBuffer(shadowBuffers[3], offset: 0, index: 1)
+                    var words = UInt32(packedRows[5].length / 4)
+                    enc.setBytes(&words, length: 4, index: 2)
+                    dispatch(enc, copyDofs, threads: Int(words))
+                    enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
+                    enc.setBuffer(packedRows[0], offset: 0, index: Self.packedRowIndices[0])
+                    enc.setBuffer(packedRows[1], offset: 0, index: Self.packedRowIndices[1])
+                }
+            }
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
             enc.setBuffer(bRowCount, offset: 0, index: 3)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
@@ -2606,18 +2661,29 @@ public final class SteelMetalSolver {
                 enc.setBuffer(shadowBuffers[0], offset: 0, index: 11)
                 enc.setBuffer(shadowBuffers[1], offset: 0, index: 12)
                 enc.setBuffer(shadowBuffers[2], offset: 0, index: 16)
+                if packRows != nil { enc.setBuffer(shadowBuffers[3], offset: 0, index: Self.packedRowIndices[5]) }
                 dispatchSolve(gsShadow)
+                if packRows != nil { enc.setBuffer(packedRows[5], offset: 0, index: Self.packedRowIndices[5]) }
                 enc.setBuffer(bRowLambda, offset: 0, index: 11)
                 enc.setBuffer(bVOut, offset: 0, index: 12)
                 enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
             }
             dispatchSolve(gsSolve)
+            if let unpackImpulses {
+                enc.setComputePipelineState(unpackImpulses)
+                enc.setBuffer(bRowCount, offset: 0, index: 1)
+                enc.setBuffer(packedRows[5], offset: 0, index: 2)
+                enc.setBuffer(bRowLambda, offset: 0, index: 3)
+                dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
+            }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
                 let threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
-                enc.setThreadgroupMemoryLength(16, index: 0)
+                // World-minor lanes keep their velocity on chip, dof-major (steel_gs_solve).
+                let laneVelocity = packRows != nil && serialWorldDofs <= 64
+                enc.setThreadgroupMemoryLength(laneVelocity ? threads * serialWorldDofs * 4 : 16, index: 0)
                 enc.setThreadgroupMemoryLength(16, index: 1)
                 enc.setThreadgroupMemoryLength(16, index: 2)
                 enc.dispatchThreadgroups(

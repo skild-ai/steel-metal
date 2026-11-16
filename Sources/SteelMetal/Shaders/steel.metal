@@ -358,9 +358,14 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_CLOSURE_ROTORS
                            device float4* closureMotion [[buffer(20)]],
 #endif
-                           uint art [[thread_position_in_grid]]) {
-    if (art >= P.articulationCount)
+                           const device uint* articulationOrder [[buffer(24)]],
+                           uint orderIndex [[thread_position_in_grid]]) {
+    if (orderIndex >= P.articulationCount)
         return;
+    // Articulations largest first (SteelMetalSolver.articulationOrder): a SIMD
+    // group then runs articulations of one shape, not a 35-dof robot beside
+    // two 6-dof boxes waiting on it.
+    const uint art = articulationOrder[orderIndex];
     const int jStart = T_AJS(art);
     const int jEnd = T_AJS(art + 1);
     const int dofBase = T_ADS(art);
@@ -4428,6 +4433,10 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
     rowDiag[gi] = diag;
 #if STEEL_FACTOR_ROWS
     rowBlockMeta[gi * 8 + 7] = entryCount;
+    // Zero entries up to eight: the solve loads a row's first eight without
+    // waiting for its count.
+    for (int k = entryCount; k < 8; k++)
+        entries[k] = float2(0.0f);
 #endif
 
     int t = rowType[gi];
@@ -4680,6 +4689,69 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
 #ifndef STEEL_WORLD_LANES
 #define STEEL_WORLD_LANES 32
 #endif
+// Entry k of a factor row: (value, world dof), packed in the row's rowY slice.
+inline float2 steel_entry(const device float* rows, int gi, int k) {
+    return ((const device float2*)(rows + gi * ROW_STRIDE))[k];
+}
+
+// World-minor rows (STEEL_MINOR_ROWS: one world a lane, factor rows). The
+// solve's inputs are packed so that element `row` of every world is
+// contiguous (row * worlds + world): the lanes of a SIMD group, consecutive
+// worlds, read consecutive words, one transaction for 32 worlds. The views
+// take the world-major index the solve's functions use (w * MAX_ROWS + row).
+#define STEEL_MINOR_ROWS (STEEL_SERIAL_WORLD_DOFS > 0 && STEEL_FACTOR_ROWS)
+inline uint steel_minor(uint gi, uint worlds) {
+    uint w = gi / MAX_ROWS;
+    return (gi - w * MAX_ROWS) * worlds + w;
+}
+// Indices past the first worlds * MAX_ROWS are further regions of the same
+// shape (rowContactFlags keeps two).
+struct SteelMinorF {
+    const device float* data;
+    uint worlds;
+    float operator[](uint index) const {
+        uint perRegion = worlds * MAX_ROWS;
+        if (index < perRegion)
+            return data[steel_minor(index, worlds)];
+        uint region = index / perRegion;
+        return data[region * perRegion + steel_minor(index - region * perRegion, worlds)];
+    }
+};
+struct SteelMinorI {
+    const device int* data;
+    uint worlds;
+    int operator[](uint gi) const { return data[steel_minor(gi, worlds)]; }
+};
+// rowBlockMeta's eight words a row, word-major.
+struct SteelMinorMeta {
+    const device int* data;
+    uint worlds;
+    int operator[](uint index) const { return data[(index & 7u) * worlds * MAX_ROWS + steel_minor(index >> 3, worlds)]; }
+};
+struct SteelMinorEntries {
+    const device float2* data;
+    uint worlds;
+};
+inline float2 steel_entry(SteelMinorEntries rows, int gi, int k) {
+    uint w = uint(gi) / MAX_ROWS, row = uint(gi) - w * MAX_ROWS;
+    return rows.data[(uint(k) * MAX_ROWS + row) * rows.worlds + w];
+}
+struct SteelMinorLambdas {
+    device float* data;
+    uint worlds;
+    device float& operator[](uint gi) const { return data[steel_minor(gi, worlds)]; }
+};
+// A lane's world velocity in threadgroup memory, dof-major: dof d of the 32
+// worlds of a SIMD group are 32 consecutive words, one bank each.
+struct SteelLaneVelocity {
+    threadgroup float* base;
+    threadgroup float& operator[](uint d) const { return base[d * 32]; }
+};
+struct SteelMinorUnits {
+    const device int2* data;
+    uint worlds;
+    int2 operator[](uint gi) const { return data[steel_minor(gi, worlds)]; }
+};
 // A world's lanes: all 32 of a SIMD group, an aligned part of one (two or
 // four worlds a SIMD group, the per-row scalar logic then issued once for all
 // of them), or one lane. Sums and the first lane's value over a world's lanes.
@@ -4715,15 +4787,30 @@ template <int Lanes> inline uint steel_lane_first(uint x, uint lane) {
 // the nonzero entries of Z = J L^-1, (value, world dof) pairs packed into the
 // row's rowY slice, their count in meta word 7; Z serves as both J and Y.
 // Otherwise two dense blocks of J and Y, as rowBlockMeta places them.
-template <int Lanes, typename Velocity>
-inline float steel_row_dot(int gi, const device int* meta, const device float* J, int dofBase, uint lane, Velocity v) {
+template <int Lanes, typename Velocity, typename RM, typename RJ>
+inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Velocity v) {
     float partial = 0;
 #if STEEL_FACTOR_ROWS
-    const device float2* e = (const device float2*)(J + gi * ROW_STRIDE);
     int n = meta[gi * 8 + 7];
-    for (int k = int(lane); k < n; k += Lanes) {
-        float2 x = e[k];
-        partial += x.x * v[as_type<uint>(x.y)];
+    if (Lanes == 1) {
+        // One lane a world: issue a batch of loads before using any, or each
+        // entry waits out the previous one's memory latency.
+        // A row's first eight entries are always there (zero past its count):
+        // they load with the count, not after it.
+        for (int base = 0; base == 0 || base < n; base += 8) {
+            float2 e[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                e[j] = base == 0 || base + j < n ? steel_entry(J, gi, base + j) : float2(0.0f);
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                partial += e[j].x * v[as_type<uint>(e[j].y)];
+        }
+    } else {
+        for (int k = int(lane); k < n; k += Lanes) {
+            float2 x = steel_entry(J, gi, k);
+            partial += x.x * v[as_type<uint>(x.y)];
+        }
     }
 #else
     const device float* R = J + gi * ROW_STRIDE;
@@ -4740,15 +4827,26 @@ inline float steel_row_dot(int gi, const device int* meta, const device float* J
     return steel_lane_sum<Lanes>(partial);
 }
 
-template <int Lanes, typename Velocity>
-inline void steel_row_add(int gi, float impulse, const device int* meta, const device float* Y, int dofBase, uint lane,
+template <int Lanes, typename Velocity, typename RM, typename RY>
+inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uint lane,
                           Velocity v) {
 #if STEEL_FACTOR_ROWS
-    const device float2* e = (const device float2*)(Y + gi * ROW_STRIDE);
     int n = meta[gi * 8 + 7];
-    for (int k = int(lane); k < n; k += Lanes) {
-        float2 x = e[k];
-        v[as_type<uint>(x.y)] += x.x * impulse;
+    if (Lanes == 1) {
+        for (int base = 0; base == 0 || base < n; base += 8) {
+            float2 e[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                e[j] = base == 0 || base + j < n ? steel_entry(Y, gi, base + j) : float2(0.0f);
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                v[as_type<uint>(e[j].y)] += e[j].x * impulse;
+        }
+    } else {
+        for (int k = int(lane); k < n; k += Lanes) {
+            float2 x = steel_entry(Y, gi, k);
+            v[as_type<uint>(x.y)] += x.x * impulse;
+        }
     }
 #else
     const device float* R = Y + gi * ROW_STRIDE;
@@ -4764,19 +4862,19 @@ inline void steel_row_add(int gi, float impulse, const device int* meta, const d
 #endif
 }
 
-template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas>
+template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas, typename RM, typename RJ, typename RY, typename RF>
 inline void steel_solve_closure_block(int first,
                                       int end,
                                       uint w,
                                       int dofBase,
                                       uint lane,
                                       constant Params& P,
-                                      const device int* rowBlockMeta,
-                                      const device float* rowJ,
-                                      const device float* rowY,
-                                      const device float* rowDiag,
-                                      const device float* rowRhs,
-                                      const device float* rowMu,
+                                      RM rowBlockMeta,
+                                      RJ rowJ,
+                                      RY rowY,
+                                      RF rowDiag,
+                                      RF rowRhs,
+                                      RF rowMu,
                                       Lambdas rowLambda,
                                       const device float* closureFactors,
                                       Velocity v,
@@ -5274,21 +5372,21 @@ inline float steel_surface_target(int warmId, int axis, float rhs, const device 
 // The normal row has already propagated through velocity. Solve the full 2x2
 // tangent effective-mass block subject to the Coulomb disk, then fuse both
 // response updates before one barrier. This covers points and patches.
-template <int Lanes = 32, typename Velocity, typename Lambdas>
+template <int Lanes = 32, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF>
 inline void steel_solve_tangents(int first,
                                  int parent,
                                  uint w,
                                  int dofBase,
                                  uint lane,
                                  constant Params& P,
-                                 const device int* rowBlockMeta,
-                                 const device float* rowJ,
-                                 const device float* rowY,
-                                 const device float* rowDiag,
-                                 const device float* rowRhs,
-                                 const device float* rowMu,
-                                 const device float* rowStaticMu,
-                                 const device float* rowContactFlags,
+                                 RM rowBlockMeta,
+                                 RJ rowJ,
+                                 RY rowY,
+                                 RF rowDiag,
+                                 RF rowRhs,
+                                 RF rowMu,
+                                 RF rowStaticMu,
+                                 RF rowContactFlags,
                                  Lambdas rowLambda,
                                  device PatchFrictionAnchor* patchAnchors,
                                  Velocity v,
@@ -5309,8 +5407,10 @@ inline void steel_solve_tangents(int first,
         old[axis] = rowLambda[gi];
     }
 
+#if !STEEL_FACTOR_ROWS
     const device float* y0 = rowY + g0 * ROW_STRIDE;
     const device float* y1 = rowY + g1 * ROW_STRIDE;
+#endif
     float k00 = rowDiag[g0], k11 = rowDiag[g1];
     float k01 = rowContactFlags[g0];
     float determinant = k00 * k11 - k01 * k01;
@@ -5500,10 +5600,11 @@ inline float3 steel_normal_wrench(float3x3 W, float3 b, thread const float2* ver
 }
 
 // The same support geometry is used by normal pressure and friction.
+template <typename RM, typename RF, typename RI>
 inline int steel_patch_vertices(int moment,
-                                const device int* meta,
-                                const device int* type,
-                                const device float* mu,
+                                RM meta,
+                                RI type,
+                                RF mu,
                                 const device float2* support,
                                 thread float2* vertices) {
     if (type[moment] == ROW_PATCH_MOMENT) {
@@ -5524,7 +5625,7 @@ inline int steel_patch_vertices(int moment,
 // Only residuals and impulse updates traverse articulation DOFs each sweep.
 // Paired Metal measurements favor outlining for the packed-world loop and
 // inlining for SIMD-group worlds. Keep the choice with that mapping.
-template <int Lanes, typename Velocity, typename Lambdas>
+template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI>
 #if STEEL_SERIAL_WORLD_DOFS > 0
 __attribute__((noinline))
 #else
@@ -5535,14 +5636,14 @@ void steel_solve_normals(int first,
                          int dofBase,
                          uint lane,
                          constant Params& P,
-                         const device int* meta,
-                         const device float* J,
-                         const device float* Y,
-                         const device float* diag,
-                         const device float* rhs,
-                         const device float* aux,
-                         const device int* type,
-                         const device float* mu,
+                         RM meta,
+                         RJ J,
+                         RY Y,
+                         RF diag,
+                         RF rhs,
+                         RF aux,
+                         RI type,
+                         RF mu,
                          Lambdas lambda,
                          const device float2* support,
                          Velocity v) {
@@ -5597,11 +5698,11 @@ void steel_solve_normals(int first,
         simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename Lambdas>
+template <typename Lambdas, typename RM, typename RF, typename RI>
 inline bool steel_patch_support_valid(int normal,
-                                      const device int* meta,
-                                      const device int* type,
-                                      const device float* mu,
+                                      RM meta,
+                                      RI type,
+                                      RF mu,
                                       Lambdas lambda,
                                       const device float2* support) {
     float3 current = float3(lambda[normal], lambda[normal + 3], lambda[normal + 4]);
@@ -5612,22 +5713,22 @@ inline bool steel_patch_support_valid(int normal,
     return steel_normal_wrench_contains(current, vertices, count);
 }
 
-template <int Lanes, typename Velocity, typename Lambdas>
+template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI>
 __attribute__((noinline)) void steel_solve_patch_friction(int first,
                                                           uint w,
                                                           int dofBase,
                                                           uint lane,
                                                           bool repairOnly,
                                                           constant Params& P,
-                                                          const device int* meta,
-                                                          const device float* J,
-                                                          const device float* Y,
-                                                          const device float* diag,
-                                                          const device float* rhs,
-                                                          const device float* aux,
-                                                          const device int* type,
-                                                          const device float* mu,
-                                                          const device float* staticMu,
+                                                          RM meta,
+                                                          RJ J,
+                                                          RY Y,
+                                                          RF diag,
+                                                          RF rhs,
+                                                          RF aux,
+                                                          RI type,
+                                                          RF mu,
+                                                          RF staticMu,
                                                           Lambdas lambda,
                                                           device PatchFrictionAnchor* anchors,
                                                           const device float2* support,
@@ -5744,30 +5845,29 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
 // normal and friction rows therefore remain sequential.
 // One scalar row: a contact normal, limit, drive, joint friction, spin or
 // rolling row, or a friction row solved on its own against its sibling.
-template <int Lanes = 32, typename Velocity, typename Lambdas>
+template <int Lanes = 32, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI>
 inline void steel_solve_scalar_row(int i,
                                    uint w,
                                    int dofBase,
                                    uint lane,
                                    constant Params& P,
-                                   const device int* rowBlockMeta,
-                                   const device float* rowJ,
-                                   const device float* rowY,
-                                   const device float* rowDiag,
-                                   const device float* rowRhs,
-                                   const device float* rowContactFlags,
-                                   const device int* rowType,
-                                   const device int* rowParent,
-                                   const device float* rowMu,
+                                   RM rowBlockMeta,
+                                   RJ rowJ,
+                                   RY rowY,
+                                   RF rowDiag,
+                                   RF rowRhs,
+                                   RF rowContactFlags,
+                                   RI rowType,
+                                   RI rowParent,
+                                   RF rowMu,
                                    Lambdas rowLambda,
-                                   const device float* rowStaticMu,
+                                   RF rowStaticMu,
                                    device PatchFrictionAnchor* patchAnchors,
                                    Velocity v) {
     uint gi = w * MAX_ROWS + i;
     int t = rowType[gi];
+    // Rows with no effective mass never reach here (steel_solve_plan, steel_solve_row).
     float diag = rowDiag[gi];
-    if (diag <= P.cfm * 4)
-        return;
     float residual = steel_row_dot<Lanes>(int(gi), rowBlockMeta, rowJ, dofBase, lane, v) + rowRhs[gi];
     float old = rowLambda[gi];
     if (t == ROW_DRIVE)
@@ -5865,25 +5965,25 @@ inline void steel_solve_scalar_row(int i,
         simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <int Lanes = 32, typename Velocity, typename Lambdas>
+template <int Lanes = 32, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI>
 inline int steel_solve_row(int i,
                            int unitEnd,
                            uint w,
                            int dofBase,
                            uint lane,
                            constant Params& P,
-                           const device int* rowBlockMeta,
-                           const device float* rowJ,
-                           const device float* rowY,
-                           const device float* rowDiag,
-                           const device float* rowRhs,
-                           const device float* rowContactFlags,
-                           const device int* rowType,
-                           const device int* rowParent,
-                           const device float* rowMu,
+                           RM rowBlockMeta,
+                           RJ rowJ,
+                           RY rowY,
+                           RF rowDiag,
+                           RF rowRhs,
+                           RF rowContactFlags,
+                           RI rowType,
+                           RI rowParent,
+                           RF rowMu,
                            Lambdas rowLambda,
                            const device float2* patchSupport,
-                           const device float* rowStaticMu,
+                           RF rowStaticMu,
                            device PatchFrictionAnchor* patchAnchors,
                            Velocity v,
                            bool recordPointHistory = true) {
@@ -5937,8 +6037,10 @@ inline int steel_solve_row(int i,
         }
     }
 
-    steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowContactFlags,
-                                  rowType, rowParent, rowMu, rowLambda, rowStaticMu, patchAnchors, v);
+    if (rowDiag[gi] > P.cfm * 4)
+        steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
+                                      rowContactFlags, rowType, rowParent, rowMu, rowLambda, rowStaticMu, patchAnchors,
+                                      v);
     return i + 1;
 }
 
@@ -5975,8 +6077,12 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
             break;
         }
     }
-    device int2* out = units + w * MAX_ROWS;
     int count = 0;
+#if STEEL_MINOR_ROWS
+#define STEEL_UNIT_OUT(u) units[uint(u) * P.worldCount + w]
+#else
+#define STEEL_UNIT_OUT(u) units[w * MAX_ROWS + uint(u)]
+#endif
     for (int i = 0; i < m;) {
         uint gi = w * MAX_ROWS + i;
 #if STEEL_HAS_CONTACT_TREE
@@ -5998,7 +6104,7 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
         if (t == ROW_PATCH_MOMENT || t == ROW_PATCH_TIPPING) {
             int parent = rowParent[gi], moment = parent + (P.frictionEnabled ? 3 : 1);
             if (i == moment) {
-                out[count++] = int2((P.frictionEnabled ? UNIT_NORMALS_FRICTION : UNIT_NORMALS) | (i << 3), parent);
+                STEEL_UNIT_OUT(count++) = int2((P.frictionEnabled ? UNIT_NORMALS_FRICTION : UNIT_NORMALS) | (i << 3), parent);
                 i += P.frictionEnabled ? 3 : 2;
                 continue;
             }
@@ -6011,7 +6117,7 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
             uint patchMoment = w * MAX_ROWS + parent + 3;
             if (offset == 1 && parent + 5 < m && rowParent[w * MAX_ROWS + parent + 5] == parent
                 && (rowType[patchMoment] == ROW_PATCH_MOMENT || rowType[patchMoment] == ROW_PATCH_TIPPING)) {
-                out[count++] = int2(UNIT_PATCH_FRICTION | (i << 3), parent);
+                STEEL_UNIT_OUT(count++) = int2(UNIT_PATCH_FRICTION | (i << 3), parent);
                 i += 2;
                 continue;
             }
@@ -6021,41 +6127,42 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
                 && rowBlockMeta[gi * 8 + 2] == rowBlockMeta[sibling * 8 + 2]
                 && rowBlockMeta[gi * 8 + 3] == rowBlockMeta[sibling * 8 + 3]
                 && rowBlockMeta[(w * MAX_ROWS + parent) * 8 + 4] >= 0) {
-                out[count++] = int2(UNIT_TANGENTS | (i << 3), parent);
+                STEEL_UNIT_OUT(count++) = int2(UNIT_TANGENTS | (i << 3), parent);
                 i += 2;
                 continue;
             }
         }
         if (rowDiag[gi] > P.cfm * 4)
-            out[count++] = int2(UNIT_SCALAR | (i << 3), 0);
+            STEEL_UNIT_OUT(count++) = int2(UNIT_SCALAR | (i << 3), 0);
         i++;
     }
     unitCount[w] = count;
+#undef STEEL_UNIT_OUT
 }
 
-template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas>
+template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI, typename Units>
 inline void steel_gs_iterations(int m,
                                 uint w,
                                 int dofBase,
                                 uint lane,
                                 uint iterations,
                                 constant Params& P,
-                                const device int* rowBlockMeta,
-                                const device float* rowJ,
-                                const device float* rowY,
-                                const device float* rowDiag,
-                                const device float* rowRhs,
-                                const device float* rowContactFlags,
-                                const device int* rowType,
-                                const device int* rowParent,
-                                const device float* rowMu,
+                                RM rowBlockMeta,
+                                RJ rowJ,
+                                RY rowY,
+                                RF rowDiag,
+                                RF rowRhs,
+                                RF rowContactFlags,
+                                RI rowType,
+                                RI rowParent,
+                                RF rowMu,
                                 Lambdas rowLambda,
                                 const device float2* patchSupport,
-                                const device float* rowStaticMu,
+                                RF rowStaticMu,
                                 device PatchFrictionAnchor* patchAnchors,
                                 const device float* closureFactors,
                                 const device uint* treeRows,
-                                const device int2* units,
+                                Units units,
                                 int unitCount,
                                 Velocity v,
                                 Scratch closureScratch) {
@@ -6206,6 +6313,15 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                            const device float* Lbuf [[buffer(24)]],
                            const device int2* units [[buffer(25)]],
                            const device int* unitCount [[buffer(26)]],
+#if STEEL_MINOR_ROWS
+                           // steel_pack_rows' world-minor copies.
+                           const device int* packedMeta [[buffer(2)]],
+                           const device float2* packedEntries [[buffer(17)]],
+                           const device float* packedFloats [[buffer(27)]], // diag, rhs, mu, static mu
+                           const device float* packedFlags [[buffer(28)]],
+                           const device int* packedInts [[buffer(29)]], // type, parent
+                           device float* packedLambda [[buffer(30)]],
+#endif
                            threadgroup float* sV [[threadgroup(0)]],
                            threadgroup float* sClosure [[threadgroup(1)]],
                            threadgroup float* sLambda [[threadgroup(2)]],
@@ -6216,6 +6332,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                            uint simdsPerTg [[simdgroups_per_threadgroup]]) {
 #if STEEL_SERIAL_WORLD_DOFS > 0
     uint w = threadIndex;
+    const uint hardwareLane = lane;
     lane = 0;
     constexpr int lanes = 1;
 #else
@@ -6238,7 +6355,10 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     // storage, and scatter once. No device velocity round-trip per row.
     const int nD = int(P.dofCount / P.worldCount);
     const int dofBase = int(w) * nD;
-#if STEEL_SERIAL_WORLD_DOFS > 0
+#if STEEL_MINOR_ROWS && STEEL_SERIAL_WORLD_DOFS <= 64
+    SteelLaneVelocity v = {sV + simdInTg * 32 * STEEL_SERIAL_WORLD_DOFS + hardwareLane};
+    float closureScratch[12]; // Six residuals and six corrections.
+#elif STEEL_SERIAL_WORLD_DOFS > 0
     // One independent world per lane: private storage removes cross-world
     // barriers despite unequal row counts, impact budgets and friction modes.
     float v[STEEL_SERIAL_WORLD_DOFS];
@@ -6259,7 +6379,26 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #else
     const device float* rowJ = rowJacobian;
 #endif
-#if STEEL_SERIAL_WORLD_DOFS > 0
+#if STEEL_MINOR_ROWS
+    const uint W = P.worldCount, rows = W * MAX_ROWS;
+    const SteelMinorMeta solveMeta = {packedMeta, W};
+    const SteelMinorEntries solveRows = {packedEntries, W};
+    const SteelMinorF solveDiag = {packedFloats, W}, solveRhs = {packedFloats + rows, W},
+                      solveMu = {packedFloats + 2 * rows, W}, solveStaticMu = {packedFloats + 3 * rows, W};
+    const SteelMinorF solveFlags = {packedFlags, W};
+    const SteelMinorI solveType = {packedInts, W}, solveParent = {packedInts + rows, W};
+    const SteelMinorUnits solveUnits = {units, W};
+    SteelMinorLambdas lambdas = {packedLambda, W};
+#else
+    const device int* solveMeta = rowBlockMeta;
+    const device float* solveRows = rowY;
+    const device float *solveDiag = rowDiag, *solveRhs = rowRhs, *solveMu = rowMu, *solveStaticMu = rowStaticMu;
+    const device float* solveFlags = rowContactFlags;
+    const device int *solveType = rowType, *solveParent = rowParent;
+    const device int2* solveUnits = units;
+#endif
+#if STEEL_MINOR_ROWS
+#elif STEEL_SERIAL_WORLD_DOFS > 0
     device float* lambdas = rowLambda;
 #else
     threadgroup float* worldLambdas = sLambda + int(worldInTg) * MAX_ROWS;
@@ -6281,7 +6420,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
             float lambda = lambdas[gi];
             if (lambda == 0)
                 continue;
-            steel_row_add<lanes>(int(gi), lambda, rowBlockMeta, rowY, dofBase, lane, v);
+            steel_row_add<lanes>(int(gi), lambda, solveMeta, solveRows, dofBase, lane, v);
 #if STEEL_FACTOR_ROWS
             if (lanes > 1)
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -6293,9 +6432,17 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     const uint iterations = P.velocityPass
                                 ? max(P.velocityIterations, rowCount[2 * P.worldCount + w] != 0 ? P.iterations : 0u)
                                 : P.iterations;
+#if STEEL_FACTOR_ROWS
+    // Rows in factor coordinates are their own response: J is Z.
+    steel_gs_iterations<lanes>(m, w, dofBase, lane, iterations, P, solveMeta, solveRows, solveRows, solveDiag,
+                               solveRhs, solveFlags, solveType, solveParent, solveMu, lambdas, patchSupport,
+                               solveStaticMu, patchAnchors, closureFactors, treeRows, solveUnits, unitCount[w], v,
+                               closureScratch);
+#else
     steel_gs_iterations<lanes>(m, w, dofBase, lane, iterations, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                rowContactFlags, rowType, rowParent, rowMu, lambdas, patchSupport, rowStaticMu,
                                patchAnchors, closureFactors, treeRows, units, unitCount[w], v, closureScratch);
+#endif
     // Scatter the solved velocity and impulses back.
     if (lanes > 1)
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -6309,6 +6456,65 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
     for (int d = int(lane); d < nD; d += lanes)
         vOut[dofBase + d] = v[d];
+}
+
+// The solve's inputs in world-minor order (STEEL_MINOR_ROWS), one thread an
+// element of row r of world w, writing row * worlds + world: coalesced.
+kernel void steel_pack_rows(constant Params& P [[buffer(0)]],
+                            const device int* rowCount [[buffer(1)]],
+                            const device int* rowBlockMeta [[buffer(2)]],
+                            const device float* rowY [[buffer(3)]],
+                            const device float* rowDiag [[buffer(4)]],
+                            const device float* rowRhs [[buffer(5)]],
+                            const device float* rowMu [[buffer(6)]],
+                            const device float* rowStaticMu [[buffer(7)]],
+                            const device float* rowContactFlags [[buffer(8)]],
+                            const device int* rowType [[buffer(9)]],
+                            const device int* rowParent [[buffer(10)]],
+                            const device float* rowLambda [[buffer(11)]],
+                            device int* packedMeta [[buffer(12)]],
+                            device float2* packedEntries [[buffer(13)]],
+                            device float* packedFloats [[buffer(14)]],
+                            device float* packedFlags [[buffer(15)]],
+                            device int* packedInts [[buffer(16)]],
+                            device float* packedLambda [[buffer(17)]],
+                            constant uint& flagRegions [[buffer(18)]],
+                            uint t [[thread_position_in_grid]]) {
+    const uint W = P.worldCount, rows = W * MAX_ROWS;
+    if (t >= rows)
+        return;
+    uint row = t / W, w = t - row * W;
+    if (int(row) >= rowCount[w])
+        return;
+    uint gi = w * MAX_ROWS + row;
+    for (uint k = 0; k < 8; k++)
+        packedMeta[k * rows + t] = rowBlockMeta[gi * 8 + k];
+    int entries = rowBlockMeta[gi * 8 + 7];
+    const device float2* source = (const device float2*)(rowY + gi * ROW_STRIDE);
+    for (int k = 0; k < max(entries, 8); k++)
+        packedEntries[(uint(k) * MAX_ROWS + row) * W + w] = k < entries ? source[k] : float2(0.0f);
+    packedFloats[t] = rowDiag[gi];
+    packedFloats[rows + t] = rowRhs[gi];
+    packedFloats[2 * rows + t] = rowMu[gi];
+    packedFloats[3 * rows + t] = rowStaticMu[gi];
+    for (uint r = 0; r < flagRegions; r++)
+        packedFlags[r * rows + t] = rowContactFlags[r * rows + gi];
+    packedInts[t] = rowType[gi];
+    packedInts[rows + t] = rowParent[gi];
+    packedLambda[t] = rowLambda[gi];
+}
+
+kernel void steel_unpack_impulses(constant Params& P [[buffer(0)]],
+                                  const device int* rowCount [[buffer(1)]],
+                                  const device float* packedLambda [[buffer(2)]],
+                                  device float* rowLambda [[buffer(3)]],
+                                  uint t [[thread_position_in_grid]]) {
+    const uint W = P.worldCount;
+    if (t >= W * MAX_ROWS)
+        return;
+    uint row = t / W, w = t - row * W;
+    if (int(row) < rowCount[w])
+        rowLambda[w * MAX_ROWS + row] = packedLambda[t];
 }
 
 inline bool steel_is_contact_child(int type) {

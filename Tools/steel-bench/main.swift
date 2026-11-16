@@ -30,6 +30,7 @@ let usage = """
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
       --dump-state <f>   write the final coordinates then velocities as float32 to <f>
+      --no-patch-wrenches  point contacts only (SteelOptions.patchWrenchContacts off)
       --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
@@ -99,6 +100,7 @@ var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 var showsRows = false
 var reducesContacts = false
+var noPatchWrenches = false
 /// Where to write the final coordinates and velocities (float32, q then qd).
 var dumpPath: String?
 /// Where the tracked body should end, for scenes that name a tracked body and no placement target.
@@ -121,6 +123,7 @@ while !arguments.isEmpty {
     case "--memory": showsMemory = true
     case "--rows": showsRows = true
     case "--reduce-contacts": reducesContacts = true
+    case "--no-patch-wrenches": noPatchWrenches = true
     case "--dump-state": dumpPath = value()
     case "--placement":
         let parts = value().split(separator: ",").compactMap { Float($0) }
@@ -275,6 +278,7 @@ var options = workload.options
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
 if reducesContacts { options.contactReduction = true }
+if noPatchWrenches { options.patchWrenchContacts = false }
 
 /// The solver a frame steps: the one `DemoSolver` makes (exactly what the viewer runs), or the
 /// resident loop and the Metal solver built the way `DemoSolver` builds them, which expose the

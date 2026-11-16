@@ -385,7 +385,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 i++;
                 continue;
             }
-            i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, flagsSplit,
+            i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                     rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                     record);
         }
@@ -411,7 +411,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
             while (i < end)
                 i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowYSplit, rowDiagSplit,
-                                        rowRhs, flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
+                                        rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
                                         rowStaticMu, patchAnchors, view, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -423,7 +423,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
         for (int i = 0; i < m; i++) {
             if (rowType[base + i] != ROW_VELOCITY_LIMIT)
                 continue;
-            steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, flagsSplit,
+            steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                 rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                 record);
         }

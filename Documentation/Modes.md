@@ -492,6 +492,34 @@ velocity-limit rows are built every substep whether or not a joint is near its l
 plate_rack's 133 rows); the solve's per-unit logic (about 400 to 800 SIMD instructions) is the
 remaining bound on the solve.
 
+### Why the serial solve cannot reach 2x MuJoCo, measured (2026-11-16, evening)
+
+G1, 4,096 worlds, 2 substeps x 8 iterations, shadow solves on the real rows (`STEEL_SHADOW`, which
+now also covers the world-minor layout):
+
+| change | result |
+| --- | --- |
+| dynamics threads ordered by articulation size (no 35-dof robot beside two 6-dof boxes in a SIMD group) | dynamics 11.7 -> 8.8 ms (kept) |
+| one world a lane on world-minor rows (`steel_pack_rows`; element `row` of all worlds contiguous) | solve 31.4 -> 27.5 ms, frame +5% (kept; default for small worlds, `STEEL_LAYOUT=lane` forces it) |
+| velocity in threadgroup memory, dof-major or lane-major | no change |
+| loads batched, count read in parallel with entries (rows zero-padded to eight entries) | no change |
+| next unit's rows cached in registers (prefetch) | slower in every layout (reverted) |
+| patch units compiled out | no change (removed: a solver may switch patch wrenches on) |
+
+Lean variants on the same rows (lane layout): no unit work 0.09 ms; every row reduced to dot,
+clamp, update 22.6 ms against the full solve's 27.5; dots alone 10.9 ms, while entry loads alone are
+1.9 ms and velocity reads at fixed dofs 0.4 ms. The lean solve takes 12.2 ms at 256 worlds and 13.3
+at 1,024: it is latency, about 16 microseconds a dependent row step for a SIMD group on an almost
+idle GPU (the standalone probe's lane kernel shows the same). A Gauss-Seidel sweep is hundreds of
+dependent row steps a world; the GPU cannot keep enough worlds resident to hide them. The friction
+and contact logic is not what costs.
+
+The GPU engines that reach millions of steps a second (MJX, MuJoCo Warp) do not sweep rows: they
+run MuJoCo's Newton solver, a few iterations a step, each dense per-world algebra (J v for all rows
+at once, H = M + J^T D J, its Cholesky, a line search) with no row-to-row dependency. That is the
+form that fits this hardware; it is a different contact solver (MuJoCo's soft constraints and
+cones, not steel-metal's PGS with anchors and a static/kinetic band).
+
 ### Earlier table (superseded)
 
 | scene | per world | serial immediate | serial propagation | colored |
