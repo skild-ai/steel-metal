@@ -459,9 +459,21 @@ and 820 a tangent pair, and a SIMD group a world issues each of them for one wor
 bound: what helps is fewer units (contacts: 48 rows instead of 132 to 210 on G1 halved the frame)
 and more worlds an instruction.
 
+**Contact reduction by body pair** (`steel_reduce_contacts`, after staging, one thread a world):
+a body pair's contacts from all its shape pairs are grouped by normal (within ~18 degrees of a
+group's deepest contact, up to four groups) and each group keeps four (deepest, farthest from it,
+widest triangle, the point across its first edge); the rest are switched off in place, so kept
+contacts keep their pair, slot, warm start and anchor. plate_rack: 100 contact points a world to
+37, 322 rows to 133; the plate ends 1.8 cm from the slot target (1.6 cm before), rising 0.18 m as
+before and as in MuJoCo. Over the whole 901-frame path, sized capacities (320 rows, 96 pairs, 4
+pairs a body): **89,000 physics steps/s at 1,024 worlds, 93,600 at 4,096, against MuJoCo 4's
+50,000** (1.8x). SteelMetalTests pass; serial reference hashes re-recorded.
+
 Next: the dynamics (one thread an articulation, a dense 47 x 47 factor in private memory) and the
-row builder (one thread a contact pair) are 17% and 16% of the G1 frame at 4,096 worlds; plate_rack
-needs body-pair contact reduction (100 points a world from 193-hull plates).
+row builder (one thread a contact pair) are 17% and 16% of the G1 frame at 4,096 worlds; joint
+velocity-limit rows are built every substep whether or not a joint is near its limit (18 of
+plate_rack's 133 rows); the solve's per-unit logic (about 400 to 800 SIMD instructions) is the
+remaining bound on the solve.
 
 ### Earlier table (superseded)
 

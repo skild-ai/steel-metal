@@ -1249,6 +1249,181 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
     }
 }
 
+// Contact reduction by body pair. The producer gives each pair of shapes its
+// own manifold, so two bodies built from many convex pieces (a plate of 193
+// hulls in a wire rack) touch through dozens of points where four carry the
+// same support. For every pair of bodies in a world, its staged contacts from
+// all its shape pairs are grouped by normal (within ~18 degrees of a group's
+// deepest contact, up to four groups) and each group keeps at most four: the
+// deepest, the farthest from it, the widest triangle and the point across its
+// first edge. The rest are switched off (normal.w = 0) in place, so a kept
+// contact keeps its own pair, slot, warm start and anchor. Contacts in no group
+// stay on. One thread a world, in pair order: deterministic.
+constant constexpr int REDUCE_KEEP = 4;
+constant constexpr int REDUCE_GROUPS = 4;
+constant constexpr float REDUCE_COS = 0.95f;
+
+kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
+                                  const device int* worldPairStart [[buffer(1)]],
+                                  const device int* pairBodyA [[buffer(2)]],
+                                  const device int* pairBodyB [[buffer(3)]],
+                                  device StagedPair* staged [[buffer(4)]],
+                                  const device int* sourcePairOfPair [[buffer(5)]],
+                                  uint w [[thread_position_in_grid]]) {
+    if (w >= P.worldCount)
+        return;
+    const int first = worldPairStart[w], end = worldPairStart[w + 1];
+    for (int leader = first; leader < end; leader++) {
+        if (sourcePairOfPair[leader] < 0)
+            continue;
+        int lo = min(pairBodyA[leader], pairBodyB[leader]), hi = max(pairBodyA[leader], pairBodyB[leader]);
+        bool repeated = false;
+        for (int q = first; q < leader && !repeated; q++)
+            repeated = sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                       && max(pairBodyA[q], pairBodyB[q]) == hi;
+        if (repeated)
+            continue;
+        // The group's contacts: every active slot of the pairs between these two bodies, normals
+        // turned to point from `lo` to `hi`.
+#define REDUCE_FOR_EACH(BODY)                                                                                          \
+    for (int q = leader; q < end; q++) {                                                                               \
+        if (sourcePairOfPair[q] < 0 || min(pairBodyA[q], pairBodyB[q]) != lo || max(pairBodyA[q], pairBodyB[q]) != hi) \
+            continue;                                                                                                  \
+        float flip = pairBodyA[q] == lo ? 1.0f : -1.0f;                                                                \
+        for (int k = 0; k < SLOTS_PER_PAIR; k++) {                                                                     \
+            device StagedContact& c = staged[q].contacts[k];                                                           \
+            if (c.normal.w == 0)                                                                                       \
+                continue;                                                                                              \
+            int id = q * SLOTS_PER_PAIR + k;                                                                           \
+            float3 n = flip * c.normal.xyz;                                                                            \
+            float3 point = 0.5f * (c.pointA.xyz + c.pointB.xyz);                                                       \
+            float gap = dot(c.normal.xyz, c.pointB.xyz - c.pointA.xyz);                                                \
+            BODY                                                                                                       \
+        }                                                                                                              \
+    }
+        int active = 0;
+        REDUCE_FOR_EACH({ active++; (void)id; (void)n; (void)point; (void)gap; })
+        if (active <= REDUCE_KEEP)
+            continue;
+        float3 groupNormal[REDUCE_GROUPS];
+        int kept[REDUCE_GROUPS * REDUCE_KEEP];
+        int groups = 0;
+        for (int i = 0; i < REDUCE_GROUPS * REDUCE_KEEP; i++)
+            kept[i] = -1;
+        // The group a contact belongs to: the first whose normal it is near (groups found so far).
+#define REDUCE_GROUP_OF(N, OUT)                                                                                        \
+    OUT = -1;                                                                                                          \
+    for (int g2 = 0; g2 < groups; g2++)                                                                                \
+        if (dot(N, groupNormal[g2]) >= REDUCE_COS) {                                                                   \
+            OUT = g2;                                                                                                  \
+            break;                                                                                                     \
+        }
+        for (; groups < REDUCE_GROUPS; groups++) {
+            // Deepest contact in no group yet: the next group's reference.
+            int deepest = -1;
+            float deepestGap = INFINITY;
+            float3 deepestNormal = 0, deepestPoint = 0;
+            REDUCE_FOR_EACH({
+                int g;
+                REDUCE_GROUP_OF(n, g)
+                if (g < 0 && gap < deepestGap) {
+                    deepestGap = gap;
+                    deepest = id;
+                    deepestNormal = n;
+                    deepestPoint = point;
+                }
+            })
+            if (deepest < 0)
+                break;
+            groupNormal[groups] = deepestNormal;
+            int me = groups;
+            thread int* keep = kept + me * REDUCE_KEEP;
+            keep[0] = deepest;
+            float3 nr = deepestNormal, p1 = deepestPoint;
+            // Farthest from the deepest, in the contact plane.
+            float best = -1;
+            float3 p2 = p1;
+            int groupsSoFar = groups + 1;
+            REDUCE_FOR_EACH({
+                int g = -1;
+                for (int g2 = 0; g2 < groupsSoFar; g2++)
+                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                        g = g2;
+                        break;
+                    }
+                float3 d = point - p1;
+                d -= dot(d, nr) * nr;
+                float score = dot(d, d);
+                if (g == me && id != deepest && score > best) {
+                    best = score;
+                    keep[1] = id;
+                    p2 = point;
+                }
+            })
+            // Widest triangle with those two, then the point across its first edge.
+            float side = 0;
+            best = -1;
+            float3 edge = p2 - p1;
+            REDUCE_FOR_EACH({
+                int g = -1;
+                for (int g2 = 0; g2 < groupsSoFar; g2++)
+                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                        g = g2;
+                        break;
+                    }
+                float area = dot(cross(edge, point - p1), nr);
+                if (g == me && id != keep[0] && id != keep[1] && fabs(area) > best) {
+                    best = fabs(area);
+                    keep[2] = id;
+                    side = area;
+                }
+            })
+            best = -1;
+            int fallback = -1;
+            float fallbackScore = -1;
+            REDUCE_FOR_EACH({
+                int g = -1;
+                for (int g2 = 0; g2 < groupsSoFar; g2++)
+                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                        g = g2;
+                        break;
+                    }
+                if (g == me && id != keep[0] && id != keep[1] && id != keep[2]) {
+                    float area = dot(cross(edge, point - p1), nr);
+                    if (area * side < 0 && fabs(area) > best) {
+                        best = fabs(area);
+                        keep[3] = id;
+                    }
+                    float3 d = point - p1;
+                    d -= dot(d, nr) * nr;
+                    if (dot(d, d) > fallbackScore) {
+                        fallbackScore = dot(d, d);
+                        fallback = id;
+                    }
+                }
+            })
+            if (keep[3] < 0)
+                keep[3] = fallback;
+        }
+        // Switch off every grouped contact that was not kept.
+        REDUCE_FOR_EACH({
+            int g;
+            REDUCE_GROUP_OF(n, g)
+            if (g >= 0) {
+                bool keepIt = false;
+                for (int j = 0; j < REDUCE_KEEP; j++)
+                    keepIt = keepIt || kept[g * REDUCE_KEEP + j] == id;
+                if (!keepIt)
+                    c.normal.w = 0;
+            }
+            (void)gap;
+            (void)point;
+        })
+#undef REDUCE_GROUP_OF
+#undef REDUCE_FOR_EACH
+    }
+}
+
 // Contact reuse across substeps. After a detection, each active witness
 // keeps its offset from its body's origin in world axes, and the pair keeps
 // the tangential part of its witness separation. A substep that reuses the

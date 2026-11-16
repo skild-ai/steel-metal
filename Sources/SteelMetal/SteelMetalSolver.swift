@@ -133,6 +133,8 @@ public final class SteelMetalSolver {
     let contactsCaptureLocal: MTLComputePipelineState
     let contactsRefresh: MTLComputePipelineState
     let externalContacts: MTLComputePipelineState
+    /// Body-pair contact reduction after staging (`steel_reduce_contacts`).
+    let reduceContacts: MTLComputePipelineState
     let buildRows: MTLComputePipelineState
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
@@ -407,7 +409,7 @@ public final class SteelMetalSolver {
             widest <= 16
             && (model.worldCount >= 32 && packedDofs <= 32
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
-        serialWorldDofs = packWorlds ? packedDofs : 0
+        serialWorldDofs = (packWorlds && ProcessInfo.processInfo.environment["STEEL_LAYOUT"] != "simd") ? packedDofs : 0
         let useContactTrees = steelSupportsContactTreeLayout(model)
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
@@ -504,6 +506,7 @@ public final class SteelMetalSolver {
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
         externalContacts = try pipeline("steel_external_contacts")
+        reduceContacts = try pipeline("steel_reduce_contacts")
         buildRows = try pipeline("steel_build_rows")
         pairCountK = try pipeline("steel_pair_count")
         pairScanK = try pipeline("steel_pair_scan")
@@ -2292,6 +2295,13 @@ public final class SteelMetalSolver {
                 dispatchPairs(contactsRefresh)
             } else {
                 dispatchPairs(externalContacts)
+                enc.setComputePipelineState(reduceContacts)
+                enc.setBuffer(bExternalWorldPairStart, offset: 0, index: 1)
+                enc.setBuffer(pairBodyA, offset: 0, index: 2)
+                enc.setBuffer(pairBodyB, offset: 0, index: 3)
+                enc.setBuffer(bStaged, offset: 0, index: 4)
+                enc.setBuffer(bExternalSourcePair, offset: 0, index: 5)
+                dispatch(enc, reduceContacts, threads: model.worldCount)
                 if contactInterval > 1, let local = bStagedLocal {
                     enc.setBuffer(pairBodyA, offset: 0, index: 1)
                     enc.setBuffer(pairBodyB, offset: 0, index: 2)
