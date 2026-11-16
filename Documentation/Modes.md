@@ -310,11 +310,10 @@ solve 185 ms, friction patch rows 32 ms, the broad phase's pairs 25 ms, the conv
   The whole task at 512 worlds places the mug in 512 of 512.
 - Tried and dropped: the same layout solving in place in the velocity buffer. Slower than private
   storage (480 ms against 317 at 1,024 worlds).
-- Throughput, before another project's jobs loaded this machine: about 880 world-frames a second
-  at 256 to 512 worlds with a SIMD group a world. With a lane a world and the broad phase fixed,
-  the same kernel times add up to about 1,250 at 512 worlds and 1,650 at 1,024; measured under
-  that load, a lane a world at 768 worlds gave twice a SIMD group a world at 256 in the same
-  minutes. A clean measurement is still owed.
+- Throughput over frames 30 to 50, sized capacities, immediate response, the machine nearly
+  quiet (load 5): 866 world-frames a second at 256 worlds (a SIMD group a world), 1,097 at 512
+  and 1,272 at 1,024 (a lane a world). Before these two changes it peaked at 910 at 512 worlds
+  and 1,024 worlds did not fit. Colored is at 1,900 over the whole task.
 - Next in a frame at 1,024 worlds: friction patch rows 139 ms (each pair copies eight 112-byte
   anchor records to its stack for 1.1 contacts), the convex narrow phase 59 ms.
 - A 26-dof hand makes every row's blocks 32 wide, which rules this layout out (it needs no
