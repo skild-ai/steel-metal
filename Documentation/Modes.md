@@ -248,7 +248,11 @@ Open, found by these runs:
   immediate the mug is not lifted. Serial propagation stops at frame 225: the contact producer
   reports a failure (bit 1 of the preparation: a convex query without a certified witness, or
   pair candidates over capacity; raising `--pairs-per-body` to 128 does not change it), and that
-  failure stops every world. The grasp was tuned on colored alone and is marginal.
+  failure stops every world. The error names the pair: a mug wall hull against a foam capsule
+  (0.66 g pieces pressed into the 139 g mug). The grasp was tuned on colored alone and is
+  marginal: a second attempt with the gripper pads' friction and torsion radius on the hand and
+  finger gains three times stiffer places the mug in 1 of 16 colored copies at best, and on serial
+  immediate hits the same query failure between a foam capsule and a finger hull.
 - Not yet equal between the modes: sleeping (off for serial, the scene's for colored) and how
   often targets are applied (a frame against a substep).
 
