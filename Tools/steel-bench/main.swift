@@ -18,6 +18,7 @@ let usage = """
       --mode <m>         serial (default): the solver for batches of worlds;
                          colored: the colored step, one world on Metal; a scene folder gets
                          its own options (run it with --mode colored and no others to see them)
+      --pairs-per-body <n>  the resident contact producer's capacity, in body pairs per body
       --task             scene folders: time the whole baked joint path from the start, once, and
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
@@ -81,6 +82,7 @@ var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverr
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
+var pairsPerBody = DemoContacts.producerPairsPerBody
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -94,6 +96,7 @@ while !arguments.isEmpty {
     switch flag {
     case "--no-sleep": noSleep = true
     case "--task": runsTask = true
+    case "--pairs-per-body": pairsPerBody = max(1, int())
     case "--response":
         switch value() {
         case "immediate": response = .immediate
@@ -244,7 +247,7 @@ func makeSolver() throws -> Stepper {
     }
     let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
     if let contacts = workload.contacts, eligible {
-        let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: 48)
+        let producer = try contacts.binding.makeGPUProducer(maxPairsPerBody: pairsPerBody)
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
@@ -429,7 +432,7 @@ do {
         }
     }
 } catch {
-    fail("step: \(error)")
+    fail("step: frame \(framesRun - 1): \(error)")
 }
 
 /// FNV-1a over the bits of q and qd after the timed frames: equal hashes mean bitwise-equal
@@ -505,7 +508,10 @@ if json {
             format: "frame       wall %.3f ms (p10 %.3f, p90 %.3f)  GPU %.3f ms   [%d frames]",
             wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
-    print("state       hash \(finalHash) after \(warmup + repeats * frames) frames")
+    let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
+    print(
+        "state       hash \(finalHash) after \(warmup + repeats * frames) frames, "
+            + (hostState.q.allSatisfy(\.isFinite) ? "finite" : "NOT FINITE") + ", fastest dof \(fastest)")
     if workload.task != nil {
         print(
             String(

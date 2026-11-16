@@ -31,7 +31,7 @@ public struct DemoContacts {
 
     /// Pair capacity per collider of the Metal producer, as avbd-metal's demo
     /// app configured it for dense Steel scenes.
-    static let producerPairsPerBody = 48
+    public static let producerPairsPerBody = 48
 
     /// Contacts for a solver whose model was compiled from another source, for example a scene
     /// folder (`SteelScene.CompiledScene.contacts`).
