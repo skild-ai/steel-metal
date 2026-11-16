@@ -490,7 +490,7 @@ case .demo(let d): path = d.contactPath
 }
 let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
-    let record: [String: Any] = [
+    var record: [String: Any] = [
         "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": backend.description,
         "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
@@ -502,10 +502,14 @@ if json {
         "bodies_per_world": workload.model.bodyCount / workload.model.worldCount,
         "rows_per_world": capacity.maxRowsPerWorld, "state_hash": finalHash,
         "plays_joint_path": workload.controller != nil, "sleeping": options.sleepEnabled,
-        "task_worlds_passed": workload.task == nil ? -1 : taskPassed,
-        "task_worlds_lifted": workload.task == nil ? -1 : taskLifted,
-        "task_worst_error_m": Double(taskWorstError), "task_least_rise_m": Double(taskLeastRise),
     ]
+    if workload.task != nil {
+        record["task_worlds_passed"] = taskPassed
+        record["task_worlds_lifted"] = taskLifted
+        // Infinite when a world's state is not finite: JSON has no such number.
+        record["task_worst_error_m"] = taskWorstError.isFinite ? Double(taskWorstError) : -1
+        record["task_least_rise_m"] = taskLeastRise.isFinite ? Double(taskLeastRise) : -1
+    }
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 } else {
