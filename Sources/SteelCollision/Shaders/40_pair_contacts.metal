@@ -250,7 +250,11 @@ inline void npHullPairContacts(thread const NPPair& p,
         atomic_fetch_add_explicit(&counters[CTR_CONVEX_EDGE_PAIRS], convexEdgePairTests, memory_order_relaxed);
     }
     if (contactCount == 0) {
-        if (enlargedSupportGap > result.signedDistance) {
+        // The support gap bounds the separation from below; a witness closer than that is not one.
+        // The two are the same distance found two ways, and agree to rounding when the witness is
+        // sound (seen one unit in the last place apart, 3.5e-10 m at 0.2 mm): only a gap above the
+        // witness by more than a micrometre says otherwise.
+        if (enlargedSupportGap > result.signedDistance + 1.0e-6f) {
             // The gap is a rejection bound, not a contact witness. When
             // clipping yields no contacts, require a geometric witness
             // instead of emitting points on an invented tangent plane.

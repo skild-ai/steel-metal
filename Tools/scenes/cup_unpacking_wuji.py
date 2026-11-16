@@ -6,10 +6,14 @@ Splices two exported scene folders: the arm, the box, the mug and the packing pi
 the hand's own mount. The arm keeps the gripper's joint path, and the hand closes when the gripper
 does. The hand lifts and carries the mug; it does not set it down on the mark (see ``OPEN``).
 
-    python3 Tools/scenes/cup_unpacking_wuji.py <scenes dir> [<out folder>]
+    python3 Tools/scenes/cup_unpacking_wuji.py <scenes dir> [--pieces N] [--hands 2] [--name NAME]
+
+``--pieces N`` keeps the mug and the first N packing pieces. ``--hands 2`` adds a second arm and
+hand across the box from the first (turned half a circle about the mug), following the same joint
+path; the two reach for the same mug. ``--name`` names the scene and its folder.
 
 <scenes dir> holds ``cup_unpacking``, ``toy_piano`` and ``shared`` (steel-webgpu's assets/scenes).
-The output defaults to <scenes dir>/cup_unpacking_wuji, beside ``shared``, which its visuals use.
+The scene is written to <scenes dir>/<name>, beside ``shared``, which its visuals use.
 """
 
 import json
@@ -87,7 +91,95 @@ class Blob:
         return {"off": off, "n": int(a.size)}
 
 
-def main(scenes, out):
+def variant(scene, targets, robot_joints, pieces, hands):
+    """The scene with only the first ``pieces`` packing pieces and with ``hands`` robots.
+
+    A scene's bodies are its joints' children, so it is rebuilt from a list of (joint, copy): each
+    robot's joints, then the free bodies kept. A second robot stands half a circle about the mug
+    from the first and follows the same targets.
+    """
+    J, B = scene["joints"], scene["bodies"]
+    joint_count, dof_count, coordinate_count = J["count"], J["qd_start"][-1], J["q_start"][-1]
+    free = list(range(robot_joints, joint_count))
+    mug = scene["info"]["tracked_body"]
+    kept = [j for j in free if J["child"][j] == mug] + [j for j in free if J["child"][j] != mug][:pieces]
+    entries = [(j, copy) for copy in range(hands) for j in range(robot_joints)] + [(j, 0) for j in sorted(kept)]
+    body = {(J["child"][j], copy): i for i, (j, copy) in enumerate(entries)}
+
+    def place(old, copy):
+        """A body's new index: its own copy's, the first copy's for a body there is one of, -1 for the world."""
+        return -1 if old < 0 else body.get((old, copy), body.get((old, 0)))
+
+    centre = np.array(B["q"][mug][:2])
+    across = np.array([2 * centre[0], 2 * centre[1], 0, 0, 0, 1, 0])
+    joints = {"count": len(entries)}
+    for key, values in J.items():
+        if key in ("count", "q_start", "qd_start", "articulation_start", "parent", "child", "articulation"):
+            continue
+        merged = []
+        for j, copy in entries:
+            if len(values) == joint_count:
+                value = values[j]
+                if key == "X_p" and copy == 1 and J["parent"][j] < 0:
+                    value = [float(v) for v in compose(across, value)]
+                merged.append(value)
+            elif len(values) == dof_count:
+                merged += values[J["qd_start"][j]:J["qd_start"][j + 1]]
+            elif len(values) == coordinate_count:
+                merged += values[J["q_start"][j]:J["q_start"][j + 1]]
+            else:
+                raise ValueError(f"joints.{key} has {len(values)} entries")
+        joints[key] = merged
+    joints["parent"] = [place(J["parent"][j], copy) for j, copy in entries]
+    joints["child"] = [place(J["child"][j], copy) for j, copy in entries]
+    joints["q_start"], joints["qd_start"], joints["articulation"], joints["articulation_start"] = [0], [0], [], []
+    articulations = {}
+    for i, (j, copy) in enumerate(entries):
+        joints["q_start"].append(joints["q_start"][-1] + J["q_start"][j + 1] - J["q_start"][j])
+        joints["qd_start"].append(joints["qd_start"][-1] + J["qd_start"][j + 1] - J["qd_start"][j])
+        key = (J["articulation"][j], copy)
+        if key not in articulations:
+            articulations[key] = len(articulations)
+            joints["articulation_start"].append(i)
+        joints["articulation"].append(articulations[key])
+    joints["articulation_start"].append(len(entries))
+
+    bodies = {"count": len(entries)}
+    for key in ("mass", "inertia", "com", "q", "label"):
+        bodies[key] = [B[key][J["child"][j]] for j, _ in entries]
+    rebuilt = {**scene, "joints": joints}
+    for b, pose in body_poses(rebuilt, range(hands * robot_joints), joints["q"]).items():
+        if b >= 0:
+            bodies["q"][b] = [float(v) for v in pose]
+
+    # A shape or visual of a body goes with every copy of that body; a static one stays single.
+    shapes, shape = [], {}
+    for s in scene["shapes"]:
+        for copy in range(hands if (s.get("body", -1), 1) in body else 1):
+            if s.get("body", -1) >= 0 and (s["body"], copy) not in body:
+                continue
+            shape[(s["sid"], copy)] = len(shapes)
+            shapes.append({**s, "sid": len(shapes), "body": place(s.get("body", -1), copy)})
+    filters = []
+    for a, b in scene["filters"]:
+        for copy in range(hands):
+            pair = (shape.get((a, copy), shape.get((a, 0))), shape.get((b, copy), shape.get((b, 0))))
+            if None not in pair and list(pair) not in filters:
+                filters.append(list(pair))
+    visuals = []
+    for v in scene["visuals"]:
+        for copy in range(hands if (v.get("body", -1), 1) in body else 1):
+            if v.get("body", -1) < 0 or (v["body"], copy) in body:
+                visuals.append({**v, "body": place(v.get("body", -1), copy)})
+
+    info = dict(scene["info"])
+    info["tracked_body"] = body[(mug, 0)]
+    info["unpack_pieces"] = [body[(b, 0)] for b in info["unpack_pieces"] if (b, 0) in body]
+    return {**scene, "bodies": bodies, "joints": joints, "shapes": shapes, "visuals": visuals, "filters": filters,
+            "info": info}, np.tile(targets, (1, hands))
+
+
+def main(scenes, out, pieces=None, hands=1, name=NAME):
     cup = json.loads((scenes / "cup_unpacking/scene.json").read_text())
     cup_blob = (scenes / "cup_unpacking/scene.bin").read_bytes()
     piano = json.loads((scenes / "toy_piano/scene.json").read_text())
@@ -226,20 +318,28 @@ def main(scenes, out):
         "shapes": shapes,
         "visuals": visuals,
         "filters": filters,
-        "targets": blob.put(targets, np.float32),
-        "driven": arm_dofs + finger_dofs,
-        "demo": NAME,
+        "demo": name,
         "info": info,
     }
+    if pieces is not None or hands != 1:
+        scene, targets = variant(scene, targets, robot_joints, len(free_joints) if pieces is None else pieces, hands)
+    scene["targets"] = blob.put(targets, np.float32)
+    scene["driven"] = targets.shape[1]
     out.mkdir(parents=True, exist_ok=True)
     (out / "scene.json").write_text(json.dumps(scene))
     (out / "scene.bin").write_bytes(bytes(blob.data))
-    print(f"{NAME}: {body_count} bodies, {joints['count']} joints, {joints['qd_start'][robot_joints]} robot dofs, "
-          f"{len(shapes)} shapes ({len(hand_shapes)} of the hand), {frames} frames -> {out}")
+    robots = hands * robot_joints
+    print(f"{name}: {scene['bodies']['count']} bodies, {hands} robot(s) of {scene['joints']['qd_start'][robot_joints]} dofs, "
+          f"{scene['bodies']['count'] - robots} free bodies, {len(scene['shapes'])} shapes, {frames} frames -> {out}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    root = Path(sys.argv[1])
-    main(root, Path(sys.argv[2]) if len(sys.argv) > 2 else root / NAME)
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scenes", type=Path)
+    parser.add_argument("--pieces", type=int)
+    parser.add_argument("--hands", type=int, default=1, choices=(1, 2))
+    parser.add_argument("--name", default=NAME)
+    arguments = parser.parse_args()
+    main(arguments.scenes, arguments.scenes / arguments.name, arguments.pieces, arguments.hands, arguments.name)
