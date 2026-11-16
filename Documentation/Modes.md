@@ -347,6 +347,44 @@ Corrections to the section above:
 - `hand_stairs` differs between runs from the first frame, only with the contact producer and
   only in the last bits (worlds agree to 1e-6). Not found yet.
 
+### Throughput against MuJoCo, and what bounds the serial solve (2026-11-16)
+
+Reference: `Tools/reference/mujoco_g1.py`, MuJoCo 3.3.7 on this M5's CPU, the m1mic-mlx workload
+(Unitree G1, 29 dofs, 5 ms steps) standing on a floor with two boxes, 1,024 worlds: 6,900 physics
+steps a second on one thread, 41,600 on ten. The same scene for steel-metal is
+`Tools/scenes/g1_boxes.py` (exported through Newton): serial immediate, capacities sized, 37,000
+steps a second at 1,024 and 4,096 worlds. Parity with a CPU, not the orders of magnitude wanted.
+
+Where it goes (G1, 1,024 worlds): the row solve 56%, rows' responses 13%, friction patch rows 13%,
+articulation dynamics 7%. A world asks for 212 rows (30 contact pairs) against MuJoCo's 16 contacts.
+
+Inside the row solve (temporary ablation switch, interleaved runs): the full solve 60 to 65 ms, every
+row as a plain scalar row 68 ms, the loop over rows alone 3.9 ms. The contact and friction logic
+costs nothing; a row's plain dot product and update do: a chain of dependent device-memory loads
+(metadata, Jacobian, response) with a SIMD-group barrier after every row, about 3 microseconds a
+row a world at the occupancy reached.
+
+`Tools/gpu-probe/rowprobe.swift` runs that row loop (G1's 212 rows, 47 dofs, 12 dofs touched of a
+35-dof block, 8 iterations) in each layout, on the same rows, results checked against each other.
+Row visits a second, millions, at 1,024 / 4,096 / 16,384 worlds:
+
+| layout | | | |
+| --- | --- | --- | --- |
+| dense 35-dof rows in device memory, a SIMD group a world (today's) | 205 | 367 | 355 |
+| sparse rows (12 entries), a SIMD group a world | 456 | 751 | 725 |
+| the same, next row prefetched | 506 | 845 | 832 |
+| sparse, prefetched, 16 lanes a world (two worlds a SIMD group) | 476 | 830 | 775 |
+| sparse, one world a lane | 269 | 689 | 678 |
+| **half-precision J and Y, 8-bit index, 16 lanes a world, prefetched** | 720 | **1,271** | **1,317** |
+| the same rows held in threadgroup memory for all iterations | 153 | 314 | 417 |
+
+- The solve is bound by memory traffic once latency is hidden: about 100 GB/s at the best layout.
+  Bytes per row visit set the speed: 76 compressed against about 300 dense.
+- Keeping rows on chip loses: 16 KB a world leaves too few worlds resident to hide anything.
+- The real solve does 116 million row visits a second on G1; the best layout 1,300. At G1's 212 rows
+  and 8 iterations that bounds the solve alone near 770,000 world-steps a second (hand: 24 rows x 12
+  iterations, near 4.5 million). Half precision for J and Y is a physics change to gate on quality.
+
 Open, found by these runs:
 
 - **Serial worlds are not alike.** Copies of one scene agree bit for bit while the pieces fall
