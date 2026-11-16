@@ -2,6 +2,8 @@ import Foundation
 import Metal
 import SteelMetal
 import SteelNewtonScene
+import SteelSceneIO
+import simd
 
 // steel-bench --mode colored: scene folders on the colored step, with the simulation's GPU time
 // per frame (median, 99th percentile, worst, frames over 5 ms). See Documentation/Colored.md.
@@ -11,6 +13,9 @@ let coloredUsage = """
       --frames <n>            timed frames (default 240)
       --profile-parts <n>     n more frames timed dispatch by dispatch inside the stages a large
                               scene sequences (prepare, solve, the reduction, the coloring)
+      --task                  time the whole baked joint path from the start and check each copy
+                              against the scene's `info` (the tracked body ends at
+                              `placement_target` after rising 0.25 m)
       --worlds <n>            copies of the scene side by side, solved as one colored system
       --spacing <m>           metres between the copies (default: the scene's extent plus 2)
       --warmup <n>            untimed frames first (default 120)
@@ -34,7 +39,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var folders: [String] = [], frames = 240, warmup = 120
     var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0, profiledParts = 0
     var detectionSlack: Float?
-    var worlds = 1, spacing: Double?
+    var worlds = 1, spacing: Double?, runsTask = false
     var tracked: (body: Int, path: String)?
     while !arguments.isEmpty {
         let argument = arguments.removeFirst()
@@ -46,6 +51,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--frames":
             guard let count = Int(value()) else { fail("--frames needs a whole number") }
             frames = count
+        case "--task": runsTask = true
         case "--worlds":
             guard let count = Int(value()), count >= 1 else { fail("--worlds needs a whole number from 1") }
             worlds = count
@@ -90,13 +96,59 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
             solver.detectionSlack = detectionSlack
             var times: [Double] = [], track = Data()
+            // The scene's task: where the tracked body of each copy starts, how high it gets.
+            let document = try SteelScene.load(from: URL(fileURLWithPath: folder)).document
+            var task: (body: Int, target: SIMD3<Float>)?
+            if case .number(let body)? = document.info?["tracked_body"],
+                case .array(let target)? = document.info?["placement_target"], target.count == 3
+            {
+                let numbers = target.map { value -> Float in
+                    if case .number(let number) = value { return Float(number) }
+                    return .nan
+                }
+                task = (Int(body), SIMD3(numbers[0], numbers[1], numbers[2]))
+            }
+            var frames = frames, warmup = warmup
+            if runsTask {
+                guard task != nil, document.targetFrames > 0 else {
+                    fail("--task: \(scene.name) has no baked joint path or no tracked body")
+                }
+                (warmup, frames) = (0, document.targetFrames)
+            }
+            let copyBodies = scene.bodyCount / worlds
+            func trackedPositions() -> [SIMD3<Float>] {
+                guard let task else { return [] }
+                // Every body's record, read once: the tracked body's position in each copy.
+                let records = poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount)
+                return records.withUnsafeBytes { bytes -> [SIMD3<Float>] in
+                    (0..<worlds).map { copy -> SIMD3<Float> in
+                        let body = copy * copyBodies + task.body
+                        let record: SIMD4<Float> = bytes.loadUnaligned(fromByteOffset: body * 32, as: SIMD4<Float>.self)
+                        return SIMD3<Float>(record.x, record.y, record.z)
+                    }
+                }
+            }
+            let trackedStart = trackedPositions()
+            var trackedPeak = trackedStart.map(\.z)
+            var wall = 0.0
+            let clock = ContinuousClock()
             if let tracked, tracked.body >= scene.bodyCount {
                 fail("--track: \(scene.name) has \(scene.bodyCount) bodies")
             }
             for index in 0..<(warmup + frames) {
                 if let pace { Thread.sleep(forTimeInterval: 1 / pace) }
+                let start = clock.now
                 let commands = try solver.step()
                 commands.waitUntilCompleted()
+                if index >= warmup {
+                    let elapsed = (clock.now - start).components
+                    wall += Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
+                }
+                if runsTask {
+                    for (copy, position) in trackedPositions().enumerated() {
+                        trackedPeak[copy] = max(trackedPeak[copy], position.z)
+                    }
+                }
                 if let error = commands.error {
                     fail("\(scene.name): frame \(index) failed: \(error.localizedDescription)")
                 }
@@ -120,6 +172,27 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     over,
                     scene.bodyCount, statistics.contacts, statistics.colors, statistics.sleepingNodes,
                     finite ? "" : "NOT FINITE"))
+            print(
+                String(
+                    format: "    wall %.2f ms per frame over %d frames, %.0f world-frames per second",
+                    wall * 1000 / Double(frames), frames, Double(worlds * frames) / wall))
+            if let task {
+                var passed = 0, worstError: Float = 0, leastRise = Float.infinity
+                for (copy, position) in trackedPositions().enumerated() {
+                    // A copy stands where its tracked body started, relative to the first copy's.
+                    let origin = trackedStart[copy] - trackedStart[0]
+                    let error = simd_length(position - origin - task.target),
+                        rise = trackedPeak[copy] - trackedStart[copy].z
+                    worstError = max(worstError, error.isFinite ? error : .infinity)
+                    leastRise = min(leastRise, rise)
+                    if error < 0.035 && rise > 0.25 { passed += 1 }
+                }
+                print(
+                    String(
+                        format:
+                            "    task: %d of %d copies placed the tracked body (worst error %.3f m, least rise %.3f m)%@",
+                        passed, worlds, worstError, leastRise, runsTask ? "" : "; --task runs the whole path"))
+            }
             solver.requireCapacity()
             if profiled > 0 {
                 print(

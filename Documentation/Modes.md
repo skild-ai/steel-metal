@@ -213,6 +213,14 @@ above.
 
 ## Batch throughput: serial against colored
 
+> **Being remeasured.** The serial rows of this table were taken before `steel-bench` played a
+> scene folder's baked joint path on the serial solvers, so the serial worlds were piles settling
+> with a still arm, over the first frames only. `steel-bench <folder> --task` (both modes) now runs
+> the whole path and checks every world against the scene's own task. One world of `cup_unpacking`
+> over its 901 frames, wall time per frame: serial immediate 91 ms, serial propagation 162 ms,
+> colored 3.5 ms; all three place the mug. `hand_stairs` is not the Wuji comparison asked for
+> (that is the arm with a Wuji hand doing the cup task).
+
 Measured 2026-11-15 on an Apple M5, GPU time per frame, world-frames per second (a frame is the
 scene's substeps and iterations). Serial is the resident loop with sleeping off
 (`steel-bench <folder> --no-sleep --worlds N --response immediate|propagation`); colored is N

@@ -41,7 +41,7 @@ let package = Package(
             name: "steel-bench",
             dependencies: [
                 "SteelCore", "SteelMetal", "SteelDemos", "SteelScene",
-                "SteelSceneIO", "SteelNewtonScene",
+                "SteelSceneIO", "SteelNewtonScene", "SteelControl",
             ],
             path: "Tools/steel-bench"),
         // The native scene description and its compiler to the Steel model and the contact producer

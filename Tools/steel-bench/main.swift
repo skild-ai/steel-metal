@@ -1,5 +1,7 @@
 import Foundation
 import Metal
+import simd
+import SteelControl
 import SteelCore
 import SteelDemos
 import SteelMetal
@@ -16,6 +18,9 @@ let usage = """
       --mode <m>         serial (default): the solver for batches of worlds;
                          colored: the colored step, one world on Metal; a scene folder gets
                          its own options (run it with --mode colored and no others to see them)
+      --task             scene folders: time the whole baked joint path from the start, once, and
+                         check each world against the scene's `info` (the tracked body ends
+                         at `placement_target` after rising 0.25 m)
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
                          propagation
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
@@ -75,6 +80,7 @@ var contactSource = SceneContactSource.automatic
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
+var runsTask = false
 while !arguments.isEmpty {
     let flag = arguments.removeFirst()
     func value() -> String {
@@ -87,6 +93,7 @@ while !arguments.isEmpty {
     }
     switch flag {
     case "--no-sleep": noSleep = true
+    case "--task": runsTask = true
     case "--response":
         switch value() {
         case "immediate": response = .immediate
@@ -135,6 +142,12 @@ struct Workload {
     var substeps: Int
     var dt: Float
     var iterations: String
+    /// Runs once a frame: a scene folder's baked joint targets.
+    var controller: Controller?
+    var pathFrames = 0
+    /// The scene's task: the index in a world's coordinates of the tracked body's position, and
+    /// where the body is to end.
+    var task: (coordinate: Int, target: SIMD3<Float>)?
 }
 
 func load() throws -> Workload {
@@ -146,12 +159,30 @@ func load() throws -> Workload {
         let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
         let compiled = try SceneCompiler.compile(
             replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource))
-        return Workload(
+        var workload = Workload(
             name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
             options: compiled.options, capacity: compiled.capacity,
             contacts: compiled.contacts.map(DemoContacts.init(binding:)),
             substeps: compiled.substeps, dt: Float(compiled.dt),
             iterations: "\(compiled.options.iterations)+\(compiled.options.velocityIterations)")
+        if !scene.targets.isEmpty {
+            workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
+            workload.pathFrames = scene.targets.frames
+        }
+        if case .number(let body)? = scene.document.info?["tracked_body"],
+            case .array(let target)? = scene.document.info?["placement_target"], target.count == 3,
+            let joint = scene.joints.child.firstIndex(of: Int(body))
+        {
+            let numbers = target.map { value -> Float in
+                if case .number(let number) = value { return Float(number) }
+                return .nan
+            }
+            workload.task = (
+                compiled.steelCoordOfSceneCoord[scene.joints.qStart[joint]], SIMD3(numbers[0], numbers[1], numbers[2])
+            )
+        }
+        for issue in compiled.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
+        return workload
     }
     guard let entry = DemoCatalog.entry(named: target) else { fail("no demo or scene folder named \(target)") }
     var configuration = DemoRunConfiguration()
@@ -268,12 +299,27 @@ func download() throws {
 }
 
 /// One frame as the viewer steps it; returns (wall seconds, GPU seconds).
+var framesRun = 0
+let controlLayout = ControlLayout(model: workload.model)
+do { try workload.controller?.prepare(for: controlLayout) } catch { fail("controller: \(error)") }
 func frame() throws -> (Double, Double) {
     let clock = ContinuousClock()
     for _ in 0..<8 {
         do {
             let start = clock.now
             var gpu = 0.0
+            if let controller = workload.controller {
+                let period = Double(workload.dt) * Double(workload.substeps)
+                controller.control(
+                    ControlTime(time: Double(framesRun) * period, step: framesRun, period: period), state: &hostState,
+                    layout: controlLayout)
+                switch solver {
+                case .resident(let r): try r.uploadControls(hostState)
+                case .metal(let m): m.uploadControls(hostState)
+                case .demo(let d): try d.uploadControls(hostState)
+                }
+            }
+            framesRun += 1
             if perSubstep {
                 for _ in 0..<workload.substeps {
                     gpu += try advance(1)
@@ -342,6 +388,21 @@ if let capturePath {
     exit(0)
 }
 
+if runsTask {
+    guard workload.pathFrames > 0 else { fail("--task: \(workload.name) has no baked joint path") }
+    (warmup, repeats, frames) = (0, 1, workload.pathFrames)
+}
+// The tracked body's greatest height and last position in every world.
+let coordinatesPerWorld = workload.state.q.count / workload.model.worldCount
+var trackedStart: [Float] = [], trackedPeak: [Float] = []
+func trackedPosition(_ world: Int) -> SIMD3<Float> {
+    let at = world * coordinatesPerWorld + workload.task!.coordinate
+    return SIMD3(hostState.q[at], hostState.q[at + 1], hostState.q[at + 2])
+}
+if workload.task != nil {
+    trackedStart = (0..<workload.model.worldCount).map { trackedPosition($0).z }
+    trackedPeak = trackedStart
+}
 var wall: [Double] = [], gpu: [Double] = []
 do {
     for _ in 0..<warmup { _ = try frame() }
@@ -364,6 +425,7 @@ do {
             let (w, g) = try frame()
             wall.append(w)
             gpu.append(g)
+            for world in trackedPeak.indices { trackedPeak[world] = max(trackedPeak[world], trackedPosition(world).z) }
         }
     }
 } catch {
@@ -381,6 +443,17 @@ func stateHash() -> String {
     return String(hash, radix: 16)
 }
 let finalHash = stateHash()
+// The scene's task, world by world: the tracked body within 35 mm of its place after rising 0.25 m
+// (Newton's check of the placement; `--task` runs the whole path this is meant for).
+var taskPassed = 0, taskWorstError: Float = 0, taskLeastRise = Float.infinity
+if let task = workload.task {
+    for world in trackedPeak.indices {
+        let error = simd_length(trackedPosition(world) - task.target), rise = trackedPeak[world] - trackedStart[world]
+        taskWorstError = max(taskWorstError, error.isFinite ? error : .infinity)
+        taskLeastRise = min(taskLeastRise, rise)
+        if error < 0.035 && rise > 0.25 { taskPassed += 1 }
+    }
+}
 let substeps = Double(workload.substeps)
 let path: String
 switch solver {
@@ -401,6 +474,9 @@ if json {
         "dofs_per_world": workload.model.dofCount / workload.model.worldCount,
         "bodies_per_world": workload.model.bodyCount / workload.model.worldCount,
         "rows_per_world": capacity.maxRowsPerWorld, "state_hash": finalHash,
+        "plays_joint_path": workload.controller != nil, "sleeping": options.sleepEnabled,
+        "task_worlds_passed": workload.task == nil ? -1 : taskPassed,
+        "task_worst_error_m": Double(taskWorstError), "task_least_rise_m": Double(taskLeastRise),
     ]
     let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
@@ -430,6 +506,12 @@ if json {
             wallFrame, percentile(wall, 0.1) * 1e3, percentile(wall, 0.9) * 1e3, gpuFrame, wall.count))
     print(String(format: "step        wall %.3f ms  GPU %.3f ms", wallFrame / substeps, gpuFrame / substeps))
     print("state       hash \(finalHash) after \(warmup + repeats * frames) frames")
+    if workload.task != nil {
+        print(
+            String(
+                format: "task        %d of %d worlds placed the tracked body (worst error %.3f m, least rise %.3f m)",
+                taskPassed, worlds, taskWorstError, taskLeastRise))
+    }
 }
 
 if profile {
