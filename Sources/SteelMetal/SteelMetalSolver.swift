@@ -198,6 +198,8 @@ public final class SteelMetalSolver {
     /// w = L qd): the immediate response, unless the linked flow or contact trees, which read the
     /// response M^-1 J^T, are compiled in.
     let factorRows: Bool
+    /// The most entries a factor row can have (two ancestor chains), or Int.max when unbounded.
+    let longestFactorRow: Int
     /// Lanes a world takes in the SIMD-group solve: 32, or 16 / 8 to share a SIMD group.
     let worldLanes: Int
 
@@ -427,6 +429,7 @@ public final class SteelMetalSolver {
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
             articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees
+        var rowEntriesMax = Int.max
         var blockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
         if factorRows {
             // A factor row keeps its nonzero entries, (value, dof) pairs, in its own 2 x blockDofs
@@ -450,8 +453,10 @@ public final class SteelMetalSolver {
             longest.sort(by: >)
             need = max(need, longest.count > 1 ? longest[0] + longest[1] : (longest.first ?? 0))
             while blockDofs < need { blockDofs *= 2 }
+            rowEntriesMax = need
         }
         rowBlockDofs = blockDofs
+        longestFactorRow = rowEntriesMax
         // Measurement override (Documentation/Modes.md): STEEL_WORLD_LANES = 8, 16 or 32.
         if let requested = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"] {
             guard let lanes = Int(requested), [8, 16, 32].contains(lanes) else {
@@ -515,7 +520,7 @@ public final class SteelMetalSolver {
             hasContactTree: useContactTrees,
             hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
             hasPropagation: articulatedContactResponse == .propagation, factorRows: factorRows,
-            worldLanes: worldLanes)
+            worldLanes: worldLanes, longestFactorRow: longestFactorRow)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -556,7 +561,7 @@ public final class SteelMetalSolver {
                 hasContactTree: useContactTrees,
                 hasPassiveMaterial: model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 },
                 hasPropagation: articulatedContactResponse == .propagation, factorRows: factorRows,
-                worldLanes: worldLanes, experiment: shadow)
+                worldLanes: worldLanes, longestFactorRow: longestFactorRow, experiment: shadow)
             gsShadow = try dev.makeLabeledPipeline(
                 shadowLibrary.makeFunction(name: "steel_gs_solve")!, variant: "shadow \(shadow)")
         }
@@ -1006,6 +1011,7 @@ public final class SteelMetalSolver {
         hasPropagation: Bool = false,
         factorRows: Bool = false,
         worldLanes: Int = 32,
+        longestFactorRow: Int = Int.max,
         experiment: Int = 0
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
@@ -1033,6 +1039,8 @@ public final class SteelMetalSolver {
             + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_EXPERIMENT \(experiment)\n"
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
+            // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
+            + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
             // Measurement (Documentation/Modes.md): count the solve's resident SIMD groups.
             + "#define STEEL_COUNT_RESIDENT \(ProcessInfo.processInfo.environment["STEEL_COUNT_RESIDENT"] == "1" ? 1 : 0)\n"
             + (try SteelShaderResources.source("steel"))
