@@ -615,10 +615,14 @@ public struct SteelOptions: Sendable {
     /// Seed contact and closure rows with the previous step's impulses
     /// (Newton `contact_warmstart`, default off there).
     public var contactWarmStart: Bool = true
-    /// Reduce contacts by body pair after staging (`steel_reduce_contacts`): bodies touching through
-    /// several shape pairs keep four points a normal group. Off by default: it drops contacts a
-    /// compound body needs (brick_pour loses bricks through its chutes); plate_rack keeps its task.
-    public var contactReduction: Bool = false
+    public var contactReductionPolicy: SteelContactReductionPolicy = .allWitnesses
+    /// Compatibility switch for compact compound-body support polygons.
+    public var contactReduction: Bool {
+        get { contactReductionPolicy != .allWitnesses }
+        set { contactReductionPolicy = newValue ? .supportPolygon : .allWitnesses }
+    }
+    /// Width of a body-pair reduction cell in meters.
+    public var contactReductionCellSize: Float = 0.06
     /// Contact friction law. `.newtonFixedNormal` is Newton's
     /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
     public var frictionModel: SteelFrictionModel = .steelMetal
@@ -754,6 +758,8 @@ public struct SteelModel: Sendable {
     /// colliders map to -1; disabled/invalid colliders map to Int32.min.
     /// Hand-built models leave this empty and use the built-in narrow phase.
     public var contactBodyOfShape: [Int32] = []
+    /// Shapes on the same body with identical material can contribute to the same manifold.
+    public var contactReductionGroups: [UInt32] = []
     public internal(set) var kinematicRotations: [SteelKinematicRotation] = []
     /// Replica-local collider mapping, absent in models without prescribed motion.
     public internal(set) var kinematicRotationOfShape: [Int32] = []

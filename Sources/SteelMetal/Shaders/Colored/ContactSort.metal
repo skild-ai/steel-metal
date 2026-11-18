@@ -14,12 +14,10 @@ constant uint merge_threads = MAXC / 4u;
 
 static inline uint4 sort_key(const device float4* raw, uint contact) {
     const float4 point = raw[contact * 5u];
-    const float4 ids = raw[contact * 5u + 2u];
-    const uint pair = uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
-    const uint feature = uint(ids.z) | (uint(ids.w) << 16);
+    const auto ids = ManifoldContactIDs::from_storage(raw[contact * 5u + 2u]);
     const uint bits = hash(hash(hash(as_type<uint>(point.x)) ^ as_type<uint>(point.y)) ^ as_type<uint>(point.z))
                       ^ as_type<uint>(point.w);
-    return uint4(pair, feature, bits, contact);
+    return uint4(ids.words.x, ids.words.w, bits, contact);
 }
 static inline bool key_greater(uint4 a, uint4 b) {
     if (a.x != b.x) {

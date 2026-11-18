@@ -264,6 +264,32 @@ final class SteelKinematicRotationTests: XCTestCase {
         }
     }
 
+    func testResidentPublishesPrescribedMotionEachSubstep() throws {
+        var scene = PhysicsScene(name: "resident rotating bar")
+        let bar = scene.addBody(size: F3(2, 0.1, 0.1), density: 0, friction: 0.5, position: .zero)
+        scene.addSpinner(SceneSpinner(body: bar, axis: F3(0, 0, 1), omega: 1))
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 1, friction: 0.5, position: F3(0, 0.7, 0))
+        let compiled = try SteelSceneCompiler.compile(from: scene)
+        let producer = try RigidContactGPUProducer(scene: scene)
+        var state = compiled.initialState
+        state.time = Double.pi / 2 - 0.01
+        let solver = try SteelResidentSolver(
+            model: compiled.model, initialState: state, producer: producer,
+            bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero],
+            options: SteelOptions(), capacity: SteelCapacity(maxRowsPerWorld: 64))
+        let snapshot = try solver.snapshot()
+        try solver.run(steps: 2, dt: 0.01)
+        let target = try producer.prepareRigidMotionTarget()
+        let orientation = target.rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)[bar]
+        let expected = compiled.model.kinematicRotations[0].pose(at: state.time + 2 * Double(Float(0.01)))
+        XCTAssertLessThan(simd_length(orientation - expected.rotation.vector), 1e-6)
+        XCTAssertGreaterThan(solver.lastRunContactPairDemand[0], 0)
+        let position = solver.state.coordinates.contents().assumingMemoryBound(to: Float.self)[1]
+        try solver.restore(snapshot)
+        try solver.run(steps: 2, dt: 0.01)
+        XCTAssertEqual(solver.state.coordinates.contents().assumingMemoryBound(to: Float.self)[1], position)
+    }
+
     func testTreadmillTransport() throws {
         let env = ProcessInfo.processInfo.environment
         guard let output = env["STEEL_TREADMILL_TRANSPORT_OUTPUT"] else {

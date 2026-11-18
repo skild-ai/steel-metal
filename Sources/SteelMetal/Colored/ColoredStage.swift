@@ -201,7 +201,12 @@ public struct ColoredShaders {
 
     /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
-        try (["Common.metal"] + stage.sourceFiles).map(Self.read).joined(separator: "\n")
+        var headers = ["ContactHistory", "ContactGeometry"]
+        if stage.sourceFiles.contains("Prepare.metal") {
+            headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
+        }
+        let source = try headers.map(SteelShaderResources.source) + (["Common.metal"] + stage.sourceFiles).map(Self.read)
+        return source.joined(separator: "\n")
     }
 
     public func function(_ stage: ColoredStage, device: MTLDevice) throws -> MTLFunction {

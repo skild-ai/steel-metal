@@ -1,0 +1,14 @@
+import Metal
+
+/// Contact geometry before solver-specific reduction and row construction.
+/// The native layout determines the count unit and interpretation of records.
+struct SteelMetalManifolds<Records> {
+    let records: Records
+    let capacity: Int
+    let count: Count
+
+    enum Count {
+        case host(Int)
+        case device(MTLBuffer, byteOffset: Int)
+    }
+}

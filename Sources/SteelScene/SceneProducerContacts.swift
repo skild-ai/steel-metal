@@ -291,6 +291,12 @@ extension CompileBuilder {
             groups.append(c.group)
         }
         model.contactBodyOfShape = bodyOfShape
+        model.contactReductionGroups = SteelContactReduction.groups(
+            for: plan.colliders, body: { $0.sceneBody ?? -1 },
+            material: { collider in
+                let m = d.shapes[collider.sceneShape].material
+                return [m.friction, m.restitution, m.torsionalFriction, m.rollingFriction]
+            })
         let filter = RigidCollisionFilter(groupRule: .newton(groups: groups), excludedShapePairs: plan.excludedPairs)
         return try RigidContactBinding(
             template: template, bodyOfSolverBody: Array(localBodies.indices),

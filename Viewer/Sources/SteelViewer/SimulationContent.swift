@@ -51,6 +51,7 @@ public struct SimulationContent {
     public var reload: ((ContentChoices) throws -> SimulationContent)?
     /// Of a packed scene: which bodies a pull may act on, from the scene's own policy.
     private var draggableBodies: [Bool] = []
+    private var detectsContactsEverySubstep = false
 
     /// Content from a compiled model, for the serial solvers or, in the colored mode, for the
     /// colored step packed from the model.
@@ -79,7 +80,7 @@ public struct SimulationContent {
     /// A scene packed for the colored step, which steps it a frame of the scene's at a time.
     public init(
         name: String, scene: ColoredSceneInput, visuals: VisualScene, collisionVisuals: VisualScene? = nil,
-        notes: [String] = []
+        notes: [String] = [], detectsContactsEverySubstep: Bool = false
     ) {
         self.name = name
         source = .scene(scene)
@@ -99,6 +100,7 @@ public struct SimulationContent {
         draggable = .undriven
         draggableBodies = scene.draggableBodies
         self.notes = notes
+        self.detectsContactsEverySubstep = detectsContactsEverySubstep
     }
 
     /// The compiled model, for content that has one.
@@ -163,6 +165,7 @@ public struct SimulationContent {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
                 }
                 let solver = try ColoredSolver(scene: ColoredScenePacker.pack(scene), device: device)
+                solver.detectsContactsEverySubstep = detectsContactsEverySubstep
                 guard solver.setOptions(settings.options(loaded: options)) else {
                     throw ViewerError.invalidArgument(
                         "\(name) compiles its velocity iterations, and the iteration its friction starts at, into the colored step's kernels"

@@ -40,7 +40,7 @@ read-backs.
 | prepare | `prepare`, and `prepare_wide` from 2400 bodies | every substep |
 | solve | `solve`, and `solve_wide` from 2400 bodies | every substep |
 
-The detection stages are encoded for a frame's first substep only. The narrow phase needs one
+By default the detection stages are encoded for a frame's first substep. The narrow phase needs one
 threadgroup per pair the broad phase finds, which the host cannot know while encoding: it dispatches
 as many as the last finished detection found, with a quarter to spare, and each threadgroup strides
 over the pairs, so every pair is examined whatever that number is.
@@ -120,8 +120,7 @@ substep it moves the witnesses with the bodies, takes the gap along the detectio
 writes each contact's point and gap in place: the contact list is the detection's sorted contacts,
 in the same places for the whole frame. Prepare builds a working
 row for a contact that is within its gap in that substep and an inert one, which the solve skips,
-for one that is not. The solver therefore gets the rows a detection in every substep would give it
-from the same contact points.
+for one that is not. The refreshed rows use the detection's contact points and normals.
 
 Because the list keeps its shape, the contacts are grouped into body pairs, reduced and given
 their rows once, at the detection. A pair that is asleep keeps its rows, inert and out of the
@@ -134,6 +133,10 @@ runs again within the frame when a body has left the path its motion at detectio
 than that fraction of its bounding radius. The detection stages are then encoded for every substep
 and return at once unless the solve asked for them. On scenes full of bouncing or pouring bodies
 the solve asks in most substeps, so the slack is off unless set.
+
+`ColoredSolver.detectsContactsEverySubstep` (bench `--contacts-every-substep`) rebuilds the
+candidate set and normals on every substep. Colored playback of exported scene folders uses
+this setting for thin geometry and contacts that change rapidly within a frame.
 
 ## Colors and batches
 

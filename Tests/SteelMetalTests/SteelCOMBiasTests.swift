@@ -102,12 +102,8 @@ final class SteelCOMBiasTests: XCTestCase {
                 "uniform boost \(boost) changes inertial acceleration")
         }
         let gpu = try SteelMetalSolver(model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 8))
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let shader =
-            ProcessInfo.processInfo.environment["STEEL_COM_BIAS_SHADER"].map { URL(fileURLWithPath: $0) }
-            ?? root.appendingPathComponent("Sources/SteelMetal/Shaders/steel.metal")
-        let original = try String(contentsOf: shader)
+        let override = ProcessInfo.processInfo.environment["STEEL_COM_BIAS_SHADER"].map { URL(fileURLWithPath: $0) }
+        let original = try SteelShaderResources.serialSource(overriding: override)
         // Probe acceleration directly. Subtracting the boosted velocity from
         // an Euler predictor would itself introduce the cancellation we test.
         let predictor = "vHat[g] = qdWork[g] + x[d] * dt;"

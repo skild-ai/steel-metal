@@ -15,11 +15,61 @@ generalized velocity blocks directly. The latency path (contacts of one world
 solved concurrently) is the colored step, for scene folders
 (Documentation/Colored.md).
 
-Use the resident state/control/contact interfaces to avoid per-step host
-round trips. External contact streams use the shared collision producer and
-retain contact identities for warm starting. See the
-[shader scheduling notes](../Sources/SteelMetal/Shaders/README.md) for storage
-invariants.
+### Metal collision and constraint stages
+
+Broad and narrow phase produce a bounded device batch of contact geometry.
+The general collision producer emits shape-pair records with two witnesses.
+The packed colored collision plan emits raw points with reduction tags and
+angular friction. Both describe their native storage and live counts through
+`SteelMetalManifolds`. Solver-specific stages consume the native records
+directly. The serial primitive kernel can write into serial staging directly.
+
+The model chooses a contact reduction policy. Both Metal schedules support
+all witnesses, compact support polygons for compound contacts, and spatial
+extremes grouped by material, direction, position and activation gap.
+The legacy serial reduction switch selects compact support polygons.
+Imported colored scene folders retain their spatial-extremes default.
+The serial model bridge carries its explicit policy into the colored solve.
+
+```mermaid
+flowchart TD
+    A["Geometry, poses, filters"] --> B["Broad and narrow phase"]
+    B --> C["Native manifolds and world-local shape and feature identities"]
+    C --> D["Contact reduction using the model policy"]
+    C --> E["Island motion, support and wake observations"]
+    E --> F["Shared sleep decision"]
+    D --> G["Constraint preparation"]
+    F --> G
+    H["Previous contact impulses"] --> G
+    G --> I["Serial ordered sweeps"]
+    G --> J["Conflict-free colored sweeps"]
+    I --> K["Store impulses by contact identity"]
+    J --> K
+```
+
+The diagram shows data dependencies. Serial staging retains both surface
+witnesses. Colored staging retains the midpoint, signed gap and source shape
+pair. The compact reducer runs the same witness selection on both views. The
+spatial reducer shares its grouping, extrema scores and tie rule across the
+serial and cooperative implementations. Compliant colored contacts keep all
+witnesses.
+
+Contact history matches a feature within its source shape pair and world.
+Serial indexes a pair first and assigns its features stable slots. Colored
+probes a table of rows from the previous substep and verifies the full
+identity before reading its impulse. Its world-space friction impulse is
+projected onto the new contact tangents. Serial point and patch histories use
+the row coordinates of their respective friction models.
+
+Both schedules gather island support and wake vetoes. Serial observes each
+link's center-of-mass and angular speeds, fixed-base support, authored drives,
+passive stiffness, applied force, closures and explicit wake holds. Colored
+also observes viewer picks. Serial counts quiet substeps and colored counts
+elapsed quiet time. Sleeping and prescribed rotation trigger fresh serial
+collision each substep. Colored refreshes its retained candidates.
+
+See the [shader scheduling notes](../Sources/SteelMetal/Shaders/README.md)
+for storage invariants.
 
 Finite-effort implicit drives warm-start their saved position-pass impulses,
 clamped to the current timestep's effort bounds. Their compiled row prefix is

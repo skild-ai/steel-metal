@@ -67,47 +67,21 @@ public struct DemoContacts {
 final class DemoContactFeed {
     private let contacts: DemoContacts
     private let kinematics: SteelCPUSolver
-    private let cpu: RigidContactCPUProducer?
-    private let gpu: RigidContactGPUProducer?
+    private let cpu: RigidContactCPUProducer
     private let contactCapacity: Int
 
-    init(
-        _ contacts: DemoContacts, model: SteelModel, options: SteelOptions, capacity: SteelCapacity,
-        backend: DemoBackend
-    ) throws {
+    init(_ contacts: DemoContacts, model: SteelModel, options: SteelOptions, capacity: SteelCapacity) throws {
         self.contacts = contacts
         kinematics = SteelCPUSolver(
             model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
         contactCapacity = capacity.maxContactPairsPerWorld * collisionContactsPerPair * model.worldCount
-        switch backend {
-        case .cpu:
-            cpu = try contacts.binding.makeCPUProducer()
-            gpu = nil
-        case .metal:
-            cpu = nil
-            gpu = try contacts.makeGPUProducer()
-        }
+        cpu = try contacts.binding.makeCPUProducer()
     }
 
-    private func poses(_ state: SteelState) -> BodyPoseStream {
-        kinematics.bodyPoseStream(state, sceneBodyOfSteelBody: contacts.binding.bodyTargets)
-    }
-
-    /// Contacts at `state` for the CPU oracle.
     func hostContacts(_ state: SteelState) throws -> RigidContactStream {
-        guard let cpu else { preconditionFailure("the Metal backend uses deviceContacts") }
-        return try cpu.detect(poses: poses(state), capacity: contactCapacity)
-    }
-
-    /// Contacts at `state` for the Metal solver, for one step of `dt`: the
-    /// speculative look-ahead covers exactly the step the contacts serve,
-    /// since they are regenerated before every solver step.
-    func deviceContacts(_ state: SteelState, dt: Float) throws -> RigidContactMetalStream {
-        guard let gpu else { preconditionFailure("the CPU backend uses hostContacts") }
-        gpu.timeStep = dt
-        try gpu.setBodyStates(poses(state).records)
-        return try gpu.detectRigidContactsMetal()
+        let poses = kinematics.bodyPoseStream(state, sceneBodyOfSteelBody: contacts.binding.bodyTargets)
+        return try cpu.detect(poses: poses, capacity: contactCapacity)
     }
 }
 

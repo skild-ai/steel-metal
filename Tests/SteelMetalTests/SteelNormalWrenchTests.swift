@@ -109,10 +109,8 @@ final class SteelNormalWrenchTests: XCTestCase {
     }
     private func solveMetal(_ cases: [Case]) throws -> [SIMD3<Float>] {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
         let source =
-            try String(contentsOf: root.appendingPathComponent("Sources/SteelMetal/Shaders/steel.metal"))
+            try SteelShaderResources.serialSource()
                 + """
                 kernel void normal_wrench_certificate_probe(const device float4* matrices [[buffer(0)]],
                     const device float4* linear [[buffer(1)]],const device float2* vertices [[buffer(2)]],

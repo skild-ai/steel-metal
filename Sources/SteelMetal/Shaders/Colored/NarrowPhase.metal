@@ -9,7 +9,7 @@
 // A contact written to `raw` is five float4:
 //   0: point (midway between the surfaces), signed distance
 //   1: normal from body a to body b, friction coefficient
-//   2: body a, body b (a < b), feature key low and high halves
+//   2: packed body pair, shape a, shape b, feature
 //   3: restitution, torsional friction, rolling friction, torsion radius
 //   4: compliance stiffness, compliance damping, reduction group of a, of b
 // and one float4 at MAXC * 5 holding the two shapes' own friction coefficients.
@@ -101,20 +101,6 @@ struct ManifoldJob {
     float3 witness_a, witness_b, normal;
     float threshold;
 };
-
-// 0 average, 1 min, 2 multiply, 3 max.
-static inline float combine(float a, float b, uint mode) {
-    if (mode == 1u) {
-        return min(a, b);
-    }
-    if (mode == 2u) {
-        return a * b;
-    }
-    if (mode == 3u) {
-        return max(a, b);
-    }
-    return 0.5f * (a + b);
-}
 
 static inline PointPair closest_on_segments(float3 a0, float3 a1, float3 b0, float3 b1) {
     const float3 d1 = a1 - a0, d2 = b1 - b0, r = a0 - b0;
@@ -616,7 +602,7 @@ struct NarrowPhase {
         }
         // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
         const float4 ma = shape_field(sa, 4u), mb = shape_field(sb, 4u);
-        const float mu = combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
+        const float mu = steel_combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
         // Angular coefficients: articulated contacts combine them when the scene enables torsional
         // and rolling friction; free-body contacts take the larger of the shapes' condim >= 4 (spin)
         // and 6 (rolling) values.
@@ -624,8 +610,8 @@ struct NarrowPhase {
         float torsional = 0, rolling = 0;
         if (articulated) {
             if (ANG_ART == 1u) {
-                torsional = combine(ma.y, mb.y, FRICTION_COMBINE);
-                rolling = combine(ma.z, mb.z, FRICTION_COMBINE);
+                torsional = steel_combine(ma.y, mb.y, FRICTION_COMBINE);
+                rolling = steel_combine(ma.z, mb.z, FRICTION_COMBINE);
             }
         } else {
             torsional = max(ma.w >= 4.0f ? ma.y : 0.0f, mb.w >= 4.0f ? mb.y : 0.0f);
@@ -640,7 +626,7 @@ struct NarrowPhase {
         // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
         const float torsion_radius = articulated ? max(shape_field(sa, 3u).w, shape_field(sb, 3u).w) : 0.0f;
         const float3 material =
-            float3(combine(clamp(ma.x, 0.0f, 1.0f), clamp(mb.x, 0.0f, 1.0f), RESTITUTION_COMBINE), torsional, rolling);
+            float3(steel_combine(clamp(ma.x, 0.0f, 1.0f), clamp(mb.x, 0.0f, 1.0f), RESTITUTION_COMBINE), torsional, rolling);
         int a = ba, b = bb;
         float3 normal = n;
         float2 shape_mu = float2(shape_field(sa, 0u).z, shape_field(sb, 0u).z);
@@ -657,7 +643,7 @@ struct NarrowPhase {
         raw[MAXC * 5u + k] = float4(shape_mu, gap, 0);
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
-        raw[k * 5u + 2u] = float4(float(a), float(b), float(key & 0xffffu), float(key >> 16));
+        raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
         raw[k * 5u + 3u] = float4(material, torsion_radius);
         // Contact compliance: the shapes' stiffnesses in series, dampings summed.
         const float ka = shape_field(sa, 5u).x, kb = shape_field(sb, 5u).x;

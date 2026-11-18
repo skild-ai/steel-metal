@@ -5,6 +5,13 @@ import SteelCore
 /// origins upload once; every publication evaluates the current GPU state.
 /// The caller owns command ordering and the destination's lifetime.
 final class SteelDeviceMotionPublication {
+    private struct PrescribedRotation {
+        let target: SIMD4<UInt32>
+        let origin, rotation, angularVelocity: SIMD4<Float>
+    }
+
+    private let prescribedRotations: MTLBuffer?
+    private let prescribedCount: Int
     private let solver: SteelMetalSolver
     private let targets, origins: MTLBuffer
     private let positions, rotations, linear, angular: MTLBuffer
@@ -12,13 +19,15 @@ final class SteelDeviceMotionPublication {
     init(
         solver: SteelMetalSolver, bodyTargets: [Int], worldOrigins: [F3],
         positions: MTLBuffer, rotations: MTLBuffer,
-        linear: MTLBuffer, angular: MTLBuffer
+        linear: MTLBuffer, angular: MTLBuffer,
+        prescribedMotion: [SteelKinematicRotation] = []
     ) throws {
-        let active = bodyTargets.filter { $0 >= 0 }
+        let active = bodyTargets.filter { $0 >= 0 } + prescribedMotion.map(\.sceneBody)
         guard bodyTargets.count == solver.model.bodyCount,
             worldOrigins.count == solver.model.worldCount,
             worldOrigins.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }),
             Set(active).count == active.count,
+            prescribedMotion.allSatisfy({ $0.sceneBody >= 0 && $0.sceneBody <= Int(UInt32.max) }),
             bodyTargets.allSatisfy({ $0 >= -1 && $0 <= Int(Int32.max) }),
             [positions, rotations, linear, angular].allSatisfy({ buffer in
                 buffer.device.registryID == solver.device.registryID
@@ -46,9 +55,15 @@ final class SteelDeviceMotionPublication {
         }
         targets = try buffer(bodyTargets.map(Int32.init))
         origins = try buffer(worldOrigins.map { SIMD4($0, 0) })
+        prescribedCount = prescribedMotion.count
+        prescribedRotations = prescribedMotion.isEmpty ? nil : try buffer(prescribedMotion.map {
+            PrescribedRotation(
+                target: SIMD4(UInt32($0.sceneBody), 0, 0, 0), origin: SIMD4($0.initialPose.position, 0),
+                rotation: $0.initialPose.rotation.vector, angularVelocity: SIMD4($0.angularVelocity, 0))
+        })
     }
 
-    func encode(into encoder: MTLComputeCommandEncoder) {
+    func encode(into encoder: MTLComputeCommandEncoder, time: Double = 0) {
         var parameters = solver.params(dt: 1, velocityPass: false)
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         let model = solver.bModel
@@ -64,5 +79,17 @@ final class SteelDeviceMotionPublication {
             MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(
                 width: min(64, solver.publishMotion.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        if let prescribedRotations, let pipeline = solver.publishPrescribedMotion {
+            var seconds = Float(time)
+            encoder.setBytes(&seconds, length: MemoryLayout<Float>.stride, index: 0)
+            for (index, buffer) in [prescribedRotations, positions, rotations, linear, angular].enumerated() {
+                encoder.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            encoder.setComputePipelineState(pipeline)
+            encoder.dispatchThreads(
+                MTLSize(width: prescribedCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(prescribedCount, pipeline.maxTotalThreadsPerThreadgroup),
+                                              height: 1, depth: 1))
+        }
     }
 }

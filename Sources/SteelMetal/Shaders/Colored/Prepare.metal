@@ -8,41 +8,7 @@
 // contacts. Each is one threadgroup, or on a scene of thousands of bodies a sequence of dispatches
 // the host issues, with the loops over contacts in reduce_wide and prepare_wide.
 
-constant float3 reduction_bins[20] = {float3(-0.57095543f, 0.75026579f, 0.33333337f),
-                                      float3(-0.64404845f, 0.17218052f, 0.74535593f),
-                                      float3(-0.86918069f, -0.36525859f, 0.33333330f),
-                                      float3(-0.93522697f, -0.11932883f, -0.33333339f),
-                                      float3(-0.75091368f, 0.57010308f, -0.33333336f),
-                                      float3(0.36427171f, 0.86959472f, -0.33333337f),
-                                      float3(-0.17291149f, 0.64385240f, -0.74535609f),
-                                      float3(0.47113684f, 0.47167205f, 0.74535599f),
-                                      float3(0.11826704f, 0.93536185f, 0.33333335f),
-                                      float3(0.17291155f, -0.64385245f, 0.74535603f),
-                                      float3(0.0f, 0.0f, 1.0f),
-                                      float3(-0.11826707f, -0.93536184f, -0.33333335f),
-                                      float3(-0.36427169f, -0.86959473f, 0.33333337f),
-                                      float3(0.0f, 0.0f, -1.0f),
-                                      float3(-0.47113677f, -0.47167196f, -0.74535609f),
-                                      float3(0.93522695f, 0.11932898f, 0.33333339f),
-                                      float3(0.75091367f, -0.57010306f, 0.33333340f),
-                                      float3(0.57095545f, -0.75026579f, -0.33333334f),
-                                      float3(0.64404840f, -0.17218051f, -0.74535597f),
-                                      float3(0.86918063f, 0.36525872f, -0.33333332f)};
 
-// A contact's reduction key: (smaller group, larger group, direction bin and cell), its position in
-// the bin's plane, signed gap and a 31-bit identity of the position.
-struct ReductionKey {
-    uint3 group;
-    float2 position;
-    float gap;
-    uint identity;
-};
-
-// Maps floats to unsigned integers that sort the same way.
-static inline uint sortable(float f) {
-    const uint i = as_type<uint>(f);
-    return i ^ (((i >> 31) != 0u ? 0xffffffffu : 0u) | 0x80000000u);
-}
 
 // What reaches a link in a substep. A link with either needs its response; only contacts count
 // toward the rows that links of one articulation share a sweep with.
@@ -308,10 +274,11 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint count = min(load(&counters[1]), uint(MAXC));
         for (uint c = worker; c < count; c += PWG) {
-            const float4 ids = contacts[c * 5u + 2u];
-            const int na = links.node_of(int(ids.x)), nb = links.node_of(int(ids.y));
-            if ((na < 0 || nb < 0) && max(na, nb) >= 0 && contacts[c * 5u].w <= 1e-5f && within_gap(c)) {
-                atomic_fetch_or_explicit(&schedule[S_UFF + uint(max(na, nb))], 1u,
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            const int na = links.node_of(ids.a()), nb = links.node_of(ids.b());
+            const int supported = sleep_supported_node(na, nb, sleep_is_supported_contact(contacts[c * 5u].w) && within_gap(c));
+            if (supported >= 0) {
+                atomic_fetch_or_explicit(&schedule[S_UFF + uint(supported)], sleep_supported,
                                          memory_order_relaxed); // rests on static geometry
             }
         }
@@ -322,8 +289,8 @@ struct Prepare {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint c = worker; c < count; c += PWG) {
-                const float4 ids = contacts[c * 5u + 2u];
-                const int na = links.node_of(int(ids.x)), nb = links.node_of(int(ids.y));
+                const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+                const int na = links.node_of(ids.a()), nb = links.node_of(ids.b());
                 if (na < 0 || nb < 0 || !within_gap(c)) {
                     continue;
                 }
@@ -350,7 +317,8 @@ struct Prepare {
                     continue;
                 }
                 if (art[A_SLP + n * 4u + 1u] < 0.5f) {
-                    moving = length(twists[n * 2u].xyz) > F_SLEEP_LIN || length(twists[n * 2u + 1u].xyz) > F_SLEEP_ANG;
+                    moving = !sleep_motion_quiet(
+                        twists[n * 2u].xyz, twists[n * 2u + 1u].xyz, F_SLEEP_LIN, F_SLEEP_ANG);
                 }
                 veto = params.pick_target.w > 0.5f && uint(params.pick_local.w) == n;
             } else {
@@ -360,7 +328,7 @@ struct Prepare {
                     const uint link = info.x + k;
                     const Spatial v = links.load_spatial(links.block(link) + link_velocity);
                     if (art[A_SLP + n * 4u + 1u] < 0.5f
-                        && (length(v.linear) > F_SLEEP_LIN || length(v.angular) > F_SLEEP_ANG)) {
+                        && !sleep_motion_quiet(v.linear, v.angular, F_SLEEP_LIN, F_SLEEP_ANG)) {
                         moving = true;
                     }
                     if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == uint(links.link_body(link))) {
@@ -377,7 +345,8 @@ struct Prepare {
                     veto = true;
                 }
             }
-            const uint flags = (fixed ? 1u : 0u) | ((moving || veto) ? 2u : 0u) | (load(&schedule[S_UFF + n]) & 1u);
+            const uint flags = sleep_node_flags(fixed, sleep_needs_support(params.gravity.xyz), moving || veto)
+                               | (load(&schedule[S_UFF + n]) & sleep_supported);
             atomic_fetch_or_explicit(&schedule[S_UFF + load(&schedule[S_UF + n])], flags, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -389,15 +358,10 @@ struct Prepare {
             }
             const uint root = load(&schedule[S_UF + n]);
             const uint flags = load(&schedule[S_UFF + root]);
-            float age = art[A_SLP + n * 4u];
-            if ((flags & 2u) != 0u || (flags & 1u) == 0u) {
-                age = 0;
-            } else {
-                age = min(age + params.dt, F_SLEEP_TIME);
-            }
+            const float age = sleep_advance_age(art[A_SLP + n * 4u], params.dt, F_SLEEP_TIME, flags);
             art[A_SLP + n * 4u] = age;
             if (age < F_SLEEP_TIME) {
-                atomic_fetch_or_explicit(&schedule[S_UFF + root], 4u, memory_order_relaxed);
+                atomic_fetch_or_explicit(&schedule[S_UFF + root], sleep_pending, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -406,7 +370,7 @@ struct Prepare {
             if (n < NB && table.kind(int(n)) != body_free) {
                 continue;
             }
-            const bool asleep = (load(&schedule[S_UFF + load(&schedule[S_UF + n])]) & 4u) == 0u;
+            const bool asleep = sleep_is_ready(load(&schedule[S_UFF + load(&schedule[S_UF + n])]));
             // A body that falls asleep or wakes changes which pairs have rows (run).
             if ((art[A_SLP + n * 4u + 1u] > 0.5f) != asleep) {
                 atomic_store_explicit(&islands_changed, 1u, memory_order_relaxed);
@@ -423,53 +387,17 @@ struct Prepare {
     // normal and a cell of the position in that bin's plane; each group keeps its extremes.
     ReductionKey reduction_key(uint contact) const {
         const float4 c0 = contacts[contact * 5u], c1 = contacts[contact * 5u + 1u];
-        const float4 ids = contacts[contact * 5u + 2u], c4 = contacts[contact * 5u + 4u];
-        const int a = int(ids.x), b = int(ids.y);
+        const float4 c4 = contacts[contact * 5u + 4u];
+        const auto ids = ManifoldContactIDs::from_storage(contacts[contact * 5u + 2u]);
+        const int a = ids.a(), b = ids.b();
         const uint ga = uint(c4.z), gb = uint(c4.w);
-        const float3 normal = gb < ga ? -c1.xyz : c1.xyz;
         const int reference = a >= 0 ? a : b;
         float3 origin = float3(0);
         if (reference >= 0) {
             const float4 q = poses[P_BODY + uint(reference) * 2u + 1u];
             origin = poses[P_BODY + uint(reference) * 2u].xyz - rotate(q, bodies().centre_local(reference));
         }
-        uint bin = 0u;
-        float best = -2.0f;
-        for (uint i = 0; i < 20u; i++) {
-            const float d = dot(normal, reduction_bins[i]);
-            if (d > best) {
-                best = d;
-                bin = i;
-            }
-        }
-        const float3 axis = reduction_bins[bin];
-        const float3 seed = abs(axis.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
-        const float3 u = normalize(seed - dot(seed, axis) * axis), v = cross(axis, u);
-        const float3 x = c0.xyz - origin;
-        const float2 position = float2(dot(x, u), dot(x, v));
-        const uint cx = uint(int(clamp(floor(position.x / F_BP_CELL + 0.5f), -31.0f, 31.0f)) + 31);
-        const uint cy = uint(int(clamp(floor(position.y / F_BP_CELL + 0.5f), -31.0f, 31.0f)) + 31);
-        const uint qx = uint(int(clamp(floor(position.x * 2000.0f), -32768.0f, 32767.0f)) + 32768);
-        const uint qy = uint(int(clamp(floor(position.y * 2000.0f), -8192.0f, 8191.0f)) + 8192);
-        // The candidates that are not within their gaps yet are reduced apart from
-        // those that are: they would take the extreme slots from the contacts that carry the
-        // bodies now, and a body resting on a rounded hull would rock between detections.
-        const uint approaching = c0.w > contacts[MAXC * 5u + contact].z ? 1u << 17 : 0u;
-        return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, c0.w,
-                            (qx << 15) | (qy << 1) | 1u};
-    }
-    // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
-    // directions 60 degrees apart, 6 the deepest, 7-12 the extremes over touching contacts
-    // (gap <= 0). Zero when the contact does not enter the slot.
-    uint2 reduction_score(ReductionKey key, uint q) const {
-        if (q == 6u) {
-            return uint2(sortable(-key.gap), key.identity);
-        }
-        if (q > 6u && key.gap > 0) {
-            return uint2(0u);
-        }
-        const float angle = float(q > 6u ? q - 7u : q) * 1.0471975511965976f;
-        return uint2(sortable(dot(key.position, float2(cos(angle), sin(angle)))), key.identity);
+        return contact_reduction_key(ManifoldWitness{c0, c1.xyz}, origin, ga, gb, contacts[MAXC * 5u + contact].z, F_BP_CELL);
     }
 
     // Schedule tables (in `schedule`): per unit its first row (S_USTART), size (S_USIZE) and body
@@ -494,8 +422,8 @@ struct Prepare {
     // The unshared friction coefficients of a contact's two shapes, in body-pair order.
     float2 shape_friction(uint contact) const { return contacts[MAXC * 5u + contact].xy; }
     uint contact_pair(uint contact) const {
-        const float4 ids = contacts[contact * 5u + 2u];
-        return uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
+        const auto ids = ManifoldContactIDs::from_storage(contacts[contact * 5u + 2u]);
+        return ids.words.x;
     }
     bool pair_asleep(int a, int b) const {
         if (SLEEP == 0u) {
@@ -623,12 +551,8 @@ struct Prepare {
             // Steel's placement: along the footprint's principal axis, each anchor at an axial
             // extreme with the transverse offset and height of the members near that end (no
             // diagonal couple on a strip).
-            float3 t0 = cross(ns, float3(1, 0, 0));
-            if (dot(t0, t0) < 1e-6f) {
-                t0 = cross(ns, float3(0, 1, 0));
-            }
-            t0 = normalize(t0);
-            const float3 t1 = normalize(cross(ns, t0));
+            float3 t0, t1;
+            contact_patch_basis(ns, t0, t1);
             float sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, members = 0;
             float3 sum = float3(0);
             for (uint i = first_row; i < end; i++) {
@@ -971,8 +895,8 @@ struct Prepare {
         uint heads = 0u, dense = 0u;
         uint previous = (first > 0u && first < end) ? contact_pair(first - 1u) : 0xffffffffu;
         for (uint c = first; c < end; c++) {
-            const float4 ids = contacts[c * 5u + 2u];
-            const int a = int(ids.x), b = int(ids.y);
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            const int a = ids.a(), b = ids.b();
             const uint pair = uint(a + 1) | (uint(b + 1) << 16);
             uint contact_class = 0u;
             if (table.same_articulation(a, b)) {
@@ -1018,8 +942,8 @@ struct Prepare {
             if (contact_class >= class_no_rows) {
                 continue;
             }
-            const float4 ids = contacts[c * 5u + 2u];
-            const int a = int(ids.x), b = int(ids.y);
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            const int a = ids.a(), b = ids.b();
             if (contact_class == class_head) {
                 unit++;
                 run_start = c;
@@ -1061,8 +985,8 @@ struct Prepare {
         uint dense = 0u;
         for (uint c = first; c < end; c++) {
             const uint contact_class = load(&schedule[S_CSLOT + c]);
-            const float4 ids = contacts[c * 5u + 2u];
-            const int a = int(ids.x), b = int(ids.y);
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            const int a = ids.a(), b = ids.b();
             if (contact_class == class_dense) {
                 const bool live = !links.node_asleep(links.node_of(a)) && within_gap(c);
                 if (live) {
@@ -1179,15 +1103,21 @@ struct Prepare {
                 store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
             }
         } else if (pass == 1u) {
+#if CONTACT_REDUCTION == 2
             for (uint p = first; p < listed; p += stride) {
                 const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
                 store(&schedule[S_RK0 + p], key.group.x);
                 store(&schedule[S_RK1 + p], key.group.y);
                 store(&schedule[S_RK2 + p], key.group.z);
             }
+#else
+            for (uint p = first; p < listed; p += stride)
+                store(&schedule[S_LEAD + p], 1u);
+#endif
             for (uint unit = first; unit < units; unit += stride) {
                 store(&schedule[S_OSTART + unit], unit_start(unit));
             }
+#if CONTACT_REDUCTION == 2
         } else if (pass == 2u) {
             for (uint p = first; p < listed; p += stride) {
                 const uint start = unit_start(unit_containing(p, units));
@@ -1233,6 +1163,19 @@ struct Prepare {
                     store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
                 }
             }
+#elif CONTACT_REDUCTION == 1
+        } else if (pass == 2u && COMPL == 0u) {
+            const FlatSupportPoints points{contacts, schedule + S_CORDER, schedule + S_LEAD};
+            for (uint unit = first; unit < units; unit += stride) {
+                const int start = int(unit_start(unit)), end = int(min(unit_start(unit) + unit_size(unit), listed));
+                if (end - start <= REDUCE_KEEP) continue;
+                const uint2 shapes = points.shapes(start);
+                bool compound = false;
+                for (int p = start + 1; p < end && !compound; ++p)
+                    compound = any(points.shapes(p) != shapes);
+                if (compound) reduce_support_polygon(points, start, end);
+            }
+#endif
         } else if (pass == 6u) {
             for (uint unit = first; unit < units; unit += stride) {
                 const uint n = unit_size(unit), start = unit_start(unit);
@@ -1248,7 +1191,7 @@ struct Prepare {
                 }
                 store(&schedule[S_USIZE + unit], kept);
             }
-        } else {
+        } else if (pass == 7u) {
             for (uint unit = first; unit < units; unit += stride) {
                 const uint start = load(&schedule[S_OSTART + unit]);
                 for (uint j = 0; j < unit_size(unit) && start + j < MAXC; j++) {
@@ -1278,21 +1221,14 @@ struct Prepare {
         return load(&schedule[S_KEPT + load(&schedule[S_OSTART + unit]) + row - unit_start(unit)]);
     }
     // The warm-start impulse of a contact from the previous substep's table: (normal, world friction).
-    float4 warm_start(uint key) const {
-        const uint base = params.parity * WH;
-        uint h = key % WH;
-        for (uint probe = 0; probe < WH; probe++) {
-            const uint k = warm_word(base + h);
-            if (k == 0u) {
-                break;
-            }
-            if (k == key) {
-                const uint vo = 2u * WH + (base + h) * 4u;
-                return float4(as_type<float>(warm_word(vo)), warm_vector(vo + 1u)) * params.warm_scale;
-            }
-            h = (h + 1u) % WH;
-        }
-        return float4(0);
+    float4 warm_start(uint contact, uint row) const {
+        const ContactIdentity id = ManifoldContactIDs::from_storage(contacts[5u * contact + 2u]).identity();
+        const ContactHistoryTable table = contact_history(warm);
+        table.identify(1u - params.parity, row, id);
+        const uint h = table.find(params.parity, id);
+        if (h == WH) return float4(0);
+        const uint vo = 2u * WH + (params.parity * WH + h) * 4u;
+        return float4(as_type<float>(warm_word(vo)), warm_vector(vo + 1u)) * params.warm_scale;
     }
     // The bias of a contact row: Baumgarte for penetration, capped by the bodies' depenetration
     // speed; a speculative approach for a gap.
@@ -1316,9 +1252,10 @@ struct Prepare {
     void build_row(uint row, uint unit) {
         const Bodies table = bodies();
         const uint c = contact_of_row(row, unit);
-        const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u], ids = contacts[c * 5u + 2u];
-        const int a = int(ids.x), b = int(ids.y);
-        const uint key = max(uint(ids.z) | (uint(ids.w) << 16), 1u);
+        const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u];
+        const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+        const int a = ids.a(), b = ids.b();
+        const uint key = ids.words.w;
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
         const float mu = phi <= F_FGAP ? c1.w * F_FSCALE : 0.0f;
@@ -1425,7 +1362,7 @@ struct Prepare {
                 bias = restitution * closing;
             }
         }
-        const float4 warm_impulse = warm_start(key);
+        const float4 warm_impulse = warm_start(c, row);
         const float ln = warm_impulse.x;
         float2 lt = float2(dot(warm_impulse.yzw, t1), dot(warm_impulse.yzw, t2));
         const float cone = mu * ln, slide = length(lt);
@@ -1793,9 +1730,10 @@ struct Prepare {
     void build_dense_contact(uint c, uint slot) {
         device float* art = links.art;
         const Bodies table = bodies();
-        const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u], ids = contacts[c * 5u + 2u];
-        const int a = int(ids.x), b = int(ids.y);
-        const uint key = max(uint(ids.z) | (uint(ids.w) << 16), 1u);
+        const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u];
+        const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+        const int a = ids.a(), b = ids.b();
+        const uint key = ids.words.w;
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
         const float mu = phi <= F_FGAP ? c1.w * F_FSCALE : 0.0f;
@@ -1851,7 +1789,7 @@ struct Prepare {
                 bias = restitution * closing;
             }
         }
-        const float4 warm_impulse = warm_start(key);
+        const float4 warm_impulse = warm_start(c, MAXC + slot);
         const float ln = warm_impulse.x;
         float2 lt = float2(dot(warm_impulse.yzw, t1), dot(warm_impulse.yzw, t2));
         if (length(lt) > mu * ln) {
@@ -1967,6 +1905,8 @@ struct Prepare {
         } // no detection this substep
         open_detection(worker);
         for (uint pass = 0; pass < reduce_passes; pass++) {
+            if ((CONTACT_REDUCTION != 2 && pass >= 3u && pass <= 5u) || (CONTACT_REDUCTION == 0 && pass == 2u))
+                continue;
             reduce_pass(pass, worker, PWG);
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);

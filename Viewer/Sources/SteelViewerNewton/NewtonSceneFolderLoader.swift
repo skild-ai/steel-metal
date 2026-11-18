@@ -72,8 +72,10 @@ public enum NewtonSceneFolderLoader {
             var input = try ColoredSceneInput(newtonScene: scene)
             // Without its controller the scene's drives hold the targets it starts with.
             if !request.runsController { input.bakedTargets = nil }
+            // Rebuild contacts at every substep during playback of exported scenes.
             return SimulationContent(
-                name: name, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes)
+                name: name, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes,
+                detectsContactsEverySubstep: true)
         } catch let error as ViewerError {
             throw error
         } catch {

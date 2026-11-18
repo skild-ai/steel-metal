@@ -194,6 +194,10 @@ public enum ColoredScenePacker {
     static func pack(_ input: ColoredSceneInput, capacities: Capacities?, sequenced: Bool?) throws -> ColoredPackedScene
     {
         let options = input.options, joints = input.joints
+        if options.contactReductionPolicy == .spatialExtremes,
+           !options.bodyPairCellSize.isFinite || Float(options.bodyPairCellSize) <= 0 || !Float(options.bodyPairCellSize).isFinite {
+            throw ColoredSceneError.unsupported("contact reduction requires a finite, positive cell size")
+        }
         let bodyCount = input.bodies.count, jointCount = joints.count
         let substeps = input.substeps, iterations = input.iterations
         guard substeps <= Capacity.substeps else {
@@ -491,14 +495,7 @@ public enum ColoredScenePacker {
         }
 
         // Reduction groups: each static shape its own, dynamic shapes by body and exact material.
-        var dynamicGroups: [[Double?]: Int] = [:], groupCount = 0
-        let reductionGroup: [Int] = shapes.map { shape in
-            let key = [Double(shape.body)] + shape.reductionKey
-            if shape.body >= 0, let group = dynamicGroups[key] { return group }
-            if shape.body >= 0 { dynamicGroups[key] = groupCount }
-            groupCount += 1
-            return groupCount - 1
-        }
+        let reductionGroup = SteelContactReduction.groups(for: shapes, body: \.body, material: \.reductionKey)
         func geometryScale(_ shape: ColoredSceneInput.Shape) -> [Double] {
             if shape.geometry == .sphere || shape.geometry == .capsule {
                 return [shape.round?.radius ?? .nan, shape.round?.halfHeight ?? .nan, 0]
@@ -808,6 +805,7 @@ public enum ColoredScenePacker {
             "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
             "PYRAMID": options.pyramidalAngularCone ? 1 : 0, "CO": Double(complianceOffset),
             "COMPL": compliance ? 1 : 0,
+            "CONTACT_REDUCTION": Double(options.contactReductionPolicy.rawValue),
             "F_CREEP": options.angularFrictionCreepSpeed, "F_BP_CELL": options.bodyPairCellSize,
             "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels),
             "F_GRID_CELL": grid.cell,
@@ -917,7 +915,7 @@ public enum ColoredScenePacker {
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
-            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 30) * 4, [UInt32]?.none),
+            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 30 + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),

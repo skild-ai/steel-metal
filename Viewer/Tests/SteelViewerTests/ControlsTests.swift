@@ -190,6 +190,20 @@ final class HUDAndCameraTests: XCTestCase {
         XCTAssertEqual(OrbitCamera(renderer: renderer), camera, "the renderer keeps the orbit and its lens")
     }
 
+    @MainActor
+    func testOrbitPreservesDepthForThinSurfaceOverlays() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try GPUSimRenderer(device: device, scene: nil)
+        OrbitCamera(VisualCamera(target: .zero, distance: 4)).apply(to: renderer)
+        let projection = renderer.projectionMatrix(aspect: 1)
+        let surface = projection * SIMD4<Float>(0, 0, -4, 1)
+        let label = projection * SIMD4<Float>(0, 0, -3.9999, 1)
+        let surfaceDepth = surface.z / surface.w
+        let labelDepth = label.z / label.w
+        // Leave space for rounding when projecting and rasterizing the two surfaces.
+        XCTAssertGreaterThanOrEqual(surfaceDepth - labelDepth, 4 * surfaceDepth.ulp)
+    }
+
     func testGesturesMapAsOrbitControls() {
         XCTAssertEqual(CameraGesture(button: .left, swapsRotateAndPan: false), .rotate)
         XCTAssertEqual(CameraGesture(button: .left, swapsRotateAndPan: true), .pan)

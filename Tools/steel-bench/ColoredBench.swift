@@ -10,6 +10,7 @@ import simd
 
 let coloredUsage = """
     usage: steel-bench --mode colored <scene folder>... [options]
+      --reduction <all|support|spatial>  choose the witnesses used to build constraints
       --frames <n>            timed frames (default 240)
       --profile-parts <n>     n more frames timed dispatch by dispatch inside the stages a large
                               scene sequences (prepare, solve, the reduction, the coloring)
@@ -25,6 +26,8 @@ let coloredUsage = """
       --pace <hz>             submit one frame per display interval, as a viewer does, instead of
                               back to back
       --no-keep-warm          let the GPU clock down between paced frames, to measure what that costs
+      --contacts-every-substep
+                              rebuild collision candidates at every substep
       --detection-slack <x>   detect contacts again within a frame when a body strays x bounding
                               radii from its assumed path (default: once per frame only)
       --profile <n>           then step n more frames one dispatch at a time and print each stage's
@@ -41,7 +44,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var arguments = commandLine
     var folders: [String] = [], frames = 240, warmup = 120
     var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0, profiledParts = 0
+    var reduction: SteelContactReductionPolicy?
     var detectionSlack: Float?
+    var detectsContactsEverySubstep = false
     var worlds = 1, spacing: Double?, runsTask = false, instances = 0
     var tracked: (body: Int, path: String)?
     while !arguments.isEmpty {
@@ -54,6 +59,8 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--frames":
             guard let count = Int(value()) else { fail("--frames needs a whole number") }
             frames = count
+        case "--reduce-contacts": reduction = .supportPolygon
+        case "--reduction": reduction = reductionPolicy(value())
         case "--task": runsTask = true
         case "--instances":
             guard let count = Int(value()), count >= 1 else { fail("--instances needs a whole number from 1") }
@@ -75,6 +82,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             guard let body = Int(value()) else { fail("--track needs a body index and a file") }
             tracked = (body, value())
         case "--no-keep-warm": keepWarm = false
+        case "--contacts-every-substep": detectsContactsEverySubstep = true
         case "--detection-slack":
             guard let slack = Float(value()), slack > 0 else { fail("--detection-slack needs a positive number") }
             detectionSlack = slack
@@ -92,8 +100,10 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     guard !folders.isEmpty else { fail(coloredUsage) }
     guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
 
+    let detectionCadence = detectsContactsEverySubstep ? "every substep"
+        : detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"
     print(
-        "colored step on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms"
+        "colored step on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionCadence); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms"
     )
     func reportMemory() {
         print(String(format: "allocated_mib=%.3f recommended_working_set_mib=%.3f",
@@ -103,7 +113,8 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     for folder in folders {
         do {
             let source = try SteelScene.load(from: URL(fileURLWithPath: folder))
-            let input = try ColoredSceneInput(newtonScene: source)
+            var input = try ColoredSceneInput(newtonScene: source)
+            if let reduction { input.options.contactReductionPolicy = reduction }
             let (scene, batch) = try ColoredScenePacker.packReplicas(
                 input, worlds: worlds, spacing: spacing,
                 sharedLayout: instances > 0)
@@ -112,7 +123,10 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             if instances > 0 {
                 // Independent worlds: every solver's frame is committed, then all are waited for.
                 let solvers = try (0..<instances).map { _ in
-                    try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
+                    let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
+                    solver.detectionSlack = detectionSlack
+                    solver.detectsContactsEverySubstep = detectsContactsEverySubstep
+                    return solver
                 }
                 reportMemory()
                 let clock = ContinuousClock()
@@ -137,6 +151,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm, batchWorlds: batch)
             reportMemory()
             solver.detectionSlack = detectionSlack
+            solver.detectsContactsEverySubstep = detectsContactsEverySubstep
             var times: [Double] = [], track = Data()
             // The scene's task: where the tracked body of each copy starts, how high it gets.
             let document = source.document

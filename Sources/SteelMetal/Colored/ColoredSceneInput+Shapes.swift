@@ -72,6 +72,8 @@ extension ColoredSceneInput.Options {
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
         frictionAnchorBeta = Double(solver.frictionAnchorBeta)
+        contactReductionPolicy = solver.contactReductionPolicy
+        bodyPairCellSize = Double(solver.contactReductionCellSize)
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
         restitutionCombine =
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average

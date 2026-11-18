@@ -31,14 +31,14 @@ let usage = """
                          at `placement_target` after rising 0.25 m)
       --dump-state <f>   write the final coordinates then velocities as float32 to <f>
       --no-patch-wrenches  point contacts only (SteelOptions.patchWrenchContacts off)
+      --reduction <all|support|spatial>  choose the witnesses used to build constraints
       --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
                          propagation
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
-      --no-sleep         turn free-body sleeping off (a sleeping scene otherwise runs the host
-                         contact feed, since the resident loop does not sleep)
+      --no-sleep         turn free-body sleeping off
       --frames <n>       timed frames per repeat (default 120)
       --warmup <n>       untimed frames before the first repeat (default 30)
       --repeats <n>      timed repeats; medians are over every timed frame (default 3)
@@ -101,7 +101,15 @@ var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 var showsRows = false
-var reducesContacts = false
+func reductionPolicy(_ name: String) -> SteelContactReductionPolicy {
+    switch name {
+    case "all": return .allWitnesses
+    case "support": return .supportPolygon
+    case "spatial": return .spatialExtremes
+    default: fail("--reduction expects all, support or spatial")
+    }
+}
+var reduction: SteelContactReductionPolicy?
 var noPatchWrenches = false
 /// Where to write the final coordinates and velocities (float32, q then qd).
 var dumpPath: String?
@@ -124,7 +132,8 @@ while !arguments.isEmpty {
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
     case "--memory": showsMemory = true
     case "--rows": showsRows = true
-    case "--reduce-contacts": reducesContacts = true
+    case "--reduce-contacts": reduction = .supportPolygon
+    case "--reduction": reduction = reductionPolicy(value())
     case "--no-patch-wrenches": noPatchWrenches = true
     case "--dump-state": dumpPath = value()
     case "--placement":
@@ -281,7 +290,7 @@ var options = workload.options
 if let massMatrixInterval { options.massMatrixInterval = massMatrixInterval }
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
-if reducesContacts { options.contactReduction = true }
+if let reduction { options.contactReductionPolicy = reduction }
 if noPatchWrenches { options.patchWrenchContacts = false }
 let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"
 
@@ -302,8 +311,7 @@ func makeSolver() throws -> Stepper {
                 backend: backend, contacts: workload.contacts, frameDuration: workload.dt * Float(workload.substeps),
                 substeps: workload.substeps, name: workload.name))
     }
-    let eligible = workload.model.kinematicRotations.isEmpty && !options.sleepEnabled
-    if let contacts = workload.contacts, eligible {
+    if let contacts = workload.contacts {
         let producer = try contacts.binding.makeGPUProducer(
             maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
         if let count = producer.precomputedPairCount {
@@ -316,17 +324,11 @@ func makeSolver() throws -> Stepper {
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)
     }
-    if workload.contacts == nil {
-        let solver = try SteelMetalSolver(
-            model: workload.model, options: options, capacity: capacity, articulatedContactResponse: response)
-        if everySubstep { solver.contactCadence = .everySubstep }
-        try solver.uploadChecked(hostState, resetSolverHistory: true)
-        return .metal(solver)
-    }
-    return .demo(
-        try DemoSolver.make(
-            model: workload.model, state: hostState, options: options, capacity: capacity,
-            backend: backend, contacts: workload.contacts, articulatedContactResponse: response))
+    let solver = try SteelMetalSolver(
+        model: workload.model, options: options, capacity: capacity, articulatedContactResponse: response)
+    if everySubstep { solver.contactCadence = .everySubstep }
+    try solver.uploadChecked(hostState, resetSolverHistory: true)
+    return .metal(solver)
 }
 // These time the serial solvers' own dispatches and cadences.
 if mode == .colored {
@@ -566,9 +568,10 @@ if json {
     )
     let cadence: String
     if case .resident(let r) = solver {
-        cadence = "\(r.contactCadence)"
+        cadence = options.sleepEnabled || !workload.model.kinematicRotations.isEmpty
+            ? "every substep" : "\(r.contactCadence)"
     } else if case .metal(let m) = solver {
-        cadence = "\(m.contactCadence)"
+        cadence = options.sleepEnabled ? "every substep" : "\(m.contactCadence)"
     } else {
         cadence = mode == .colored ? "once per frame" : "every substep (host feed)"
     }

@@ -56,8 +56,9 @@ final class SteelDeviceContactPreparation {
             + "#define CONTACT_ROWS \(SteelWarmLayout.rowsPerContact)\n"
             + "#define ANCHOR_WORDS \(SteelMetalSolver.patchFrictionAnchorStride / 4)\n"
             + "#define CLOSURE_WORDS \(SteelMetalSolver.closureWords)\n"
-        let library = try SteelShaderResources.library(
-            device: device, source: constants + SteelShaderResources.source("steel_contact_prepare"), options: nil)
+        let source = try [constants, SteelShaderResources.source("ContactHistory"),
+                          SteelShaderResources.source("steel_contact_prepare")].joined(separator: "\n")
+        let library = try SteelShaderResources.library(device: device, source: source, options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -159,13 +160,21 @@ final class SteelDeviceContactPreparation {
                 width: min(64, resetWorlds.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 
+    private func stagedInput(from batch: RigidContactMetalBatch) -> SteelStepContacts {
+        let storage = batch.storage
+        return .stream(.init(
+            records: storage.records, materials: storage.materials, pairContactCounts: storage.pairContactCounts,
+            capacity: solver.externalPairCapacity, deviceCount: totalPairs, indirectDispatch: solveDispatch))
+    }
+
     func resetHistory() {
         memset(occupied.contents(), 0, occupied.length)
     }
 
     /// Owner must clear errors on the GPU at batch start, and inspect only after
     /// completion. Never mix this identity domain with the host stream adapter.
-    func encode(_ batch: RigidContactMetalBatch, into encoder: MTLComputeCommandEncoder) throws {
+    @discardableResult
+    func encode(_ batch: RigidContactMetalBatch, into encoder: MTLComputeCommandEncoder) throws -> SteelStepContacts {
         let storage = batch.storage
         guard let worlds = storage.pairWorlds, storage.pairCapacity > 0,
             storage.pairCapacity <= min(Int(UInt32.max), Int.max / 512)
@@ -276,5 +285,6 @@ final class SteelDeviceContactPreparation {
             encoder.setBuffer(buffer, offset: 0, index: index + 1)
         }
         if pairParallel { dispatch(pairsCompact, worldCount * capacity) } else { dispatch(compact, worldCount) }
+        return stagedInput(from: batch)
     }
 }

@@ -124,13 +124,15 @@ public final class SteelResidentSnapshot {
     public let worlds: [Int]
     /// The solver step counter at capture (stamps in history are relative to it).
     public let step: Int
+    let time: Double
     let owner: ObjectIdentifier
     let buffers: [MTLBuffer]
     let failed: [Bool]
 
-    init(worlds: [Int], step: Int, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool]) {
+    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool]) {
         self.worlds = worlds
         self.step = step
+        self.time = time
         self.owner = owner
         self.buffers = buffers
         self.failed = failed
@@ -265,7 +267,11 @@ final class SteelResidentWorldOps {
                 S(name: "kinetic interval", buffer: flow.suggested, base: 0, stride: arts, width: arts),
             ]
         }
-        var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + linked
+        let sleeping = [
+            S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
+            S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
+        ]
+        var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
         if let preparation {
             clearList.append(
                 S(
@@ -307,7 +313,7 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2),
             ]
         }
-        carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + linked + extra)
+        carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
             .filter { $0.width > 0 }
 
         var starts: [UInt32] = []

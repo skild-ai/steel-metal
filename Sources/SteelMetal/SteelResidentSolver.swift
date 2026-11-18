@@ -208,12 +208,8 @@ public final class SteelResidentSolver {
         articulatedContactResponse: SteelArticulatedContactResponse,
         failurePolicy: SteelResidentFailurePolicy
     ) throws {
-        guard model.kinematicRotations.isEmpty else {
+        guard model.kinematicRotations.isEmpty || producer != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
-        }
-        guard !options.sleepEnabled else {
-            throw SteelResidentError.unsupported(
-                "sleeping is driven by the host contact stream and is not available in the resident loop")
         }
         try initialState.validateInput(for: model)
         self.model = model
@@ -253,7 +249,8 @@ public final class SteelResidentSolver {
             publication = try SteelDeviceMotionPublication(
                 solver: solver, bodyTargets: bodyTargets,
                 worldOrigins: worldOrigins ?? [], positions: target.positions, rotations: target.rotations,
-                linear: target.linearVelocities, angular: target.angularVelocities)
+                linear: target.linearVelocities, angular: target.angularVelocities,
+                prescribedMotion: model.kinematicRotations)
             preparation = try SteelDeviceContactPreparation(solver: solver)
             contactGuard = try SteelResidentContactGuard(
                 solver: solver,
@@ -374,8 +371,8 @@ public final class SteelResidentSolver {
     }
 
     /// Publish motion (to the producer, if any) and the body poses.
-    private func encodePoses(into encoder: MTLComputeCommandEncoder) {
-        publication.encode(into: encoder)
+    private func encodePoses(into encoder: MTLComputeCommandEncoder, time: Double? = nil) {
+        publication.encode(into: encoder, time: time ?? solver.simulationTime)
         if poses !== publication { poses.encode(into: encoder) }
     }
 
@@ -657,7 +654,7 @@ public final class SteelResidentSolver {
             encoder.endEncoding()
         }
         return SteelResidentSnapshot(
-            worlds: worlds, step: solver.stepCounter, owner: ObjectIdentifier(self),
+            worlds: worlds, step: solver.stepCounter, time: solver.simulationTime, owner: ObjectIdentifier(self),
             buffers: buffers, failed: worlds.map { failed[$0] })
     }
 
@@ -679,6 +676,11 @@ public final class SteelResidentSolver {
                 "restore into \(targets.count) worlds from a snapshot of \(snapshot.worlds.count)")
         }
         guard !targets.isEmpty else { return }
+        // Prescribed motion shares the simulation clock. A complete restore
+        // can rewind that clock without changing any other world's environment.
+        let restoreTime = !model.kinematicRotations.isEmpty
+            && Set(targets).count == model.worldCount && Set(snapshot.worlds).count == model.worldCount
+            ? snapshot.time : solver.simulationTime
         let rows = targets.indices.map { snapshot.worlds.count == 1 ? 0 : $0 }
         let delta = solver.stepCounter - snapshot.step
         let sources = try indexBuffer(rows, "snapshot rows")
@@ -689,9 +691,10 @@ public final class SteelResidentSolver {
                 ops.fromCompact(segments, snapshot.buffers),
                 buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
-            encodePoses(into: encoder)
+            encodePoses(into: encoder, time: restoreTime)
             encoder.endEncoding()
         }
+        solver.simulationTime = restoreTime
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
         if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
@@ -838,11 +841,13 @@ public final class SteelResidentSolver {
             // points at the current poses (the normal keeps its world
             // direction) and keeps the prepared pair identities. A reset mask
             // can move a world inside the run, so it collides every substep.
-            let interval = resetMask != nil || producer == nil ? 1 : contactCadence.interval(steps: steps)
+            let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
+                && !options.sleepEnabled
+            let interval = canReuse ? contactCadence.interval(steps: steps) : 1
             if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            var contacts: RigidContactMetalBatch?
+            var stepContacts = SteelStepContacts.primitives
             for step in 0..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
@@ -856,17 +861,18 @@ public final class SteelResidentSolver {
                         "substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")")
                 }
                 defer { if SteelGPUDebugLabels.enabled { command.popDebugGroup() } }
+                var batch: RigidContactMetalBatch?
                 if let producer, collides {
                     let poses = try stageEncoder("Steel publication", step)
-                    publication.encode(into: poses)
+                    publication.encode(into: poses, time: solver.simulationTime)
                     poses.endEncoding()
-                    contacts = try producer.encodeRigidContacts(into: command)
+                    batch = try producer.encodeRigidContacts(into: command)
                 }
-                var encoder = try stageEncoder(contacts == nil ? "Steel dynamics" : "Steel preparation", step)
+                var encoder = try stageEncoder(producer == nil ? "Steel dynamics" : "Steel preparation", step)
                 do {
-                    if collides, let contacts, let preparation {
-                        try contactGuard?.encode(contacts, into: encoder)
-                        try preparation.encode(contacts, into: encoder)
+                    if let batch, let preparation {
+                        try contactGuard?.encode(batch, into: encoder)
+                        stepContacts = try preparation.encode(batch, into: encoder)
                         if sampler != nil, step == 0 {
                             encoder.endEncoding()
                             encoder = try stageEncoder("Steel dynamics", step)
@@ -876,13 +882,8 @@ public final class SteelResidentSolver {
                         encoder,
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
-                        contactInterval: interval, reusesContacts: !collides && contacts != nil,
-                        externalPairCount: contacts == nil ? nil : solver.externalPairCapacity,
-                        externalRecords: contacts?.storage.records,
-                        externalMaterials: contacts?.storage.materials,
-                        externalPairCounts: contacts?.storage.pairContactCounts,
-                        devicePairCount: contacts == nil ? nil : preparation?.totalPairs,
-                        devicePairDispatch: contacts == nil ? nil : preparation?.solveDispatch)
+                        contactInterval: interval, reusesContacts: !collides && producer != nil,
+                        contacts: stepContacts)
                     last.endEncoding()
                 } catch {
                     // Without a stage callback encodeStep retains this encoder.
@@ -999,6 +1000,9 @@ public final class SteelResidentSolver {
         let status = solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
         return solver.rowCapacityUsage.enumerated().map { w, usage in max(usage.demanded, Int(status[w * 4])) }
     }
+
+    /// Number of sleeping articulations after a completed run.
+    public var sleepingArticulationCount: Int { solver.sleepingArticulationCount }
 
     /// Closures broken so far (all worlds).
     public var brokenClosureCount: Int { solver.brokenClosureCount }

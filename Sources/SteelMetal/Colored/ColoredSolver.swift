@@ -88,6 +88,10 @@ public final class ColoredSolver {
     /// pouring bodies that is most substeps. Nil: once per frame only, and such a contact is found
     /// at the next frame.
     public var detectionSlack: Float?
+    /// Rebuild the collision candidates each substep. Use this when the application needs
+    /// contacts for the current poses even after an unexpected impact or change in motion.
+    /// Takes precedence over adaptive detection slack.
+    public var detectsContactsEverySubstep = false
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
@@ -236,28 +240,18 @@ public final class ColoredSolver {
         bodyTable = try constant("SF_BODY")
         let shaders = ColoredShaders(constants: scene.constants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
-        let shapes = try constant("NS"), contacts = try constant("MAXC")
-        let plan: [(ColoredStage, [(Int, ColoredBuffer)], MTLSize?, MTLSize)] = [
-            (.shapePoses, [(0, .sceneFloats), (2, .poses)], size((shapes + 63) / 64), size(64)),
-            (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size((shapes + 63) / 64), size(64)),
-            (.gridOffsets, [(4, .counters)], size(1), size(Code.gridOffsetThreads)),
-            (.gridFill, [(4, .counters)], size((shapes + 63) / 64), size(64)),
-            // A thread per shape and grid level, and one more row for the large shapes.
+        let shapes = try constant("NS")
+        let collision = try ColoredContactDetection(
+            rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
+            shapes: shapes, gridLevels: constant("GRID_LEVELS"))
+        let contacts = collision.manifolds.capacity
+        let solvePlan: [ColoredStagePlan] = [
             (
-                .broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)],
-                size((shapes + 31) / 32, try constant("GRID_LEVELS") + 1), size(32, 1)
-            ),
-            (
-                .narrowPhase,
-                [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs), (6, .rawContacts)], nil,
-                size(32)
-            ),
-            (
-                .contactSortBlocks, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)],
+                .contactSortBlocks, [(6, .contacts), (13, .sortScratch)],
                 size(contacts / (try constant("CSB"))), size(try constant("CSB") / 2)
             ),
             (
-                .contactSortMerge, [(4, .counters), (6, .contacts), (13, .sortScratch), (14, .rawContacts)],
+                .contactSortMerge, [(6, .contacts), (13, .sortScratch)],
                 size(contacts / 1024), size(256)
             ),
             (
@@ -321,7 +315,7 @@ public final class ColoredSolver {
             ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
-        for (stage, uses, groups, threads) in plan where stages.compiled.contains(stage) {
+        for (stage, uses, groups, threads) in collision.stages + solvePlan where stages.compiled.contains(stage) {
             let descriptor = MTLComputePipelineDescriptor()
             descriptor.computeFunction = try shaders.function(stage, device: device)
             descriptor.maxTotalThreadsPerThreadgroup = threads.width * threads.height
@@ -333,6 +327,7 @@ public final class ColoredSolver {
                 throw ColoredShaderError.compile(stage: stage, message: "\(error)")
             }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
+            bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage == .solve || stage == .solveWide {
                 bindings += [
                     (index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 17, buffer: bodyResponse),
@@ -346,13 +341,6 @@ public final class ColoredSolver {
             if stage == .prepare || stage == .prepareWide || stage == .solve || stage == .solveWide {
                 bindings.append((index: 19, buffer: closureRows))
             }
-            if stage == .shapePoses || stage == .gridCount || stage == .broadPhase || stage == .narrowPhase {
-                bindings.append((index: 3, buffer: motion))
-            }
-            if stage == .gridCount || stage == .gridOffsets || stage == .gridFill {
-                bindings.append((index: 5, buffer: grid))
-            }
-            if stage == .broadPhase { bindings.append((index: 6, buffer: grid)) }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
             if stage == .contactRefresh || stage == .contactRefreshWide {
                 bindings.append((index: 5, buffer: coloringWork))
@@ -637,10 +625,10 @@ public final class ColoredSolver {
         return seconds
     }
 
-    /// The detection stages are dispatched in a frame's first substep. With a detection slack they
-    /// are dispatched in every substep, and return at once unless the solve asked for a detection.
+    /// Per-frame detection dispatches only in the first substep. Adaptive detection dispatches
+    /// throughout the frame and skips work unless the solve requested it.
     private func runs(_ stage: ColoredStage, inSubstep substep: Int) -> Bool {
-        substep == 0 || detectionSlack != nil || !stage.detectsContacts
+        substep == 0 || detectsContactsEverySubstep || detectionSlack != nil || !stage.detectsContacts
     }
 
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame
@@ -755,7 +743,11 @@ public final class ColoredSolver {
     /// reduction each run over many, and one threadgroup gives the contacts kept their rows.
     private func encodeSequencedReduce(_ one: Dispatch, _ loops: Dispatch, into encoder: MTLComputeCommandEncoder) {
         run(one, part: Code.ReducePart.group.rawValue, into: encoder)
-        for pass in 0..<Code.reducePasses { run(loops, part: UInt32(pass), groups: updateGroups, into: encoder) }
+        let policy = Int(scene.constants["CONTACT_REDUCTION"] ?? 2)
+        for pass in 0..<Code.reducePasses {
+            if policy != 2 && (3...5).contains(pass) || policy == 0 && pass == 2 { continue }
+            run(loops, part: UInt32(pass), groups: updateGroups, into: encoder)
+        }
         run(one, part: Code.ReducePart.rows.rawValue, into: encoder)
     }
 
@@ -893,7 +885,7 @@ public final class ColoredSolver {
         block.drivenDofs = scene.settings.drivenDofs
         block.integralCount = scene.settings.integralCount
         block.regularization = scene.settings.regularization
-        block.detectionSlack = detectionSlack ?? 0
+        block.detectionSlack = detectsContactsEverySubstep ? -1 : max(detectionSlack ?? 0, 0)
         block.narrowGroups = UInt32(narrowGroups)
         let destination = parameters.contents() + slot * parameterStride
         if batchWorlds > 1 {

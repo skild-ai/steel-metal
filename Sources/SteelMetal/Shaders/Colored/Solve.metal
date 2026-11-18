@@ -2210,18 +2210,9 @@ struct Solve {
     uint warm_rank(uint i, uint contact_rows) const {
         return min(as_type<uint>(max(warm_value(i, contact_rows).x, 0.0f)), 0xfffffffeu) + 1u;
     }
-    // The warm-start key of row i, or all ones for a row that stores none.
-    uint warm_key(uint i, uint contact_rows) const {
-        if (i < contact_rows) {
-            const uint o = i * ROWS;
-            // An inert row has no impulse to keep.
-            return rows[o + 1u].w == inert_bias ? 0xffffffffu : (uint(rows[o + 3u].w) | (uint(rows[o + 4u].w) << 16));
-        }
-        const uint o = A_DENSE + (i - contact_rows) * DPS;
-        if (links.art[o + 21u] > 0.5f) {
-            return 0xffffffffu;
-        }
-        return uint(links.art[o + 1u]) | (uint(links.art[o + 2u]) << 16);
+    bool writes_history(uint i, uint contact_rows) const {
+        if (i < contact_rows) return rows[i * ROWS + 1u].w != inert_bias;
+        return links.art[A_DENSE + (i - contact_rows) * DPS + 21u] <= 0.5f;
     }
 
     // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
@@ -2439,31 +2430,26 @@ struct Solve {
 
     // The warm-start table the next substep reads, in two passes over every `stride`-th row from
     // `first`: each row claims a slot for its key, then the row that won a slot writes its
-    // impulses. Rows sharing a key keep the largest normal impulse (a value, not a row position),
-    // so the table repeats from run to run.
+    // impulses. Duplicate identities keep the largest normal impulse. The
+    // earliest canonical row breaks a tie and writes all four impulse words.
     void claim_warm_slots(uint first, uint stride, uint contact_rows) {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
-        const uint base = (1u - params.parity) * WH;
         for (uint i = first; i < contact_rows + dense; i += stride) {
-            const uint key = warm_key(i, contact_rows);
             atomic_store_explicit(&schedule[S_WSLOT + i], 0xffffffffu, memory_order_relaxed);
-            if (key == 0xffffffffu) {
+            if (!writes_history(i, contact_rows)) {
                 continue;
             }
-            uint h = key % WH;
-            for (uint probe = 0; probe < WH; probe++) {
-                uint expected = 0u;
-                const bool claimed = atomic_compare_exchange_weak_explicit(&warm[base + h], &expected, key,
-                                                                           memory_order_relaxed, memory_order_relaxed);
-                if (claimed || expected == key) {
-                    atomic_fetch_max_explicit(&schedule[S_WWIN + h], warm_rank(i, contact_rows), memory_order_relaxed);
-                    atomic_store_explicit(&schedule[S_WSLOT + i], h, memory_order_relaxed);
-                    break;
+            const uint row = i < contact_rows ? i : MAXC + i - contact_rows;
+            const uint h = contact_history(warm).claim(1u - params.parity, row);
+            if (h < WH) {
+                uint previous = 0u;
+                while (!atomic_compare_exchange_weak_explicit(&schedule[S_WWIN + h], &previous, i + 1u,
+                                                              memory_order_relaxed, memory_order_relaxed)) {
+                    if (previous == 0u) continue;
+                    const uint oldRank = warm_rank(previous - 1u, contact_rows), rank = warm_rank(i, contact_rows);
+                    if (oldRank > rank || (oldRank == rank && previous <= i + 1u)) break;
                 }
-                if (expected == 0u) {
-                    continue;
-                } // a spurious failure: try the same slot again
-                h = (h + 1u) % WH;
+                atomic_store_explicit(&schedule[S_WSLOT + i], h, memory_order_relaxed);
             }
         }
     }
@@ -2471,13 +2457,11 @@ struct Solve {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         const uint base = (1u - params.parity) * WH;
         for (uint i = first; i < contact_rows + dense; i += stride) {
-            const uint key = warm_key(i, contact_rows);
-            if (key == 0xffffffffu) {
+            if (!writes_history(i, contact_rows)) {
                 continue;
             }
             const uint h = atomic_load_explicit(&schedule[S_WSLOT + i], memory_order_relaxed);
-            if (h >= WH || atomic_load_explicit(&warm[base + h], memory_order_relaxed) != key
-                || atomic_load_explicit(&schedule[S_WWIN + h], memory_order_relaxed) != warm_rank(i, contact_rows)) {
+            if (h >= WH || atomic_load_explicit(&schedule[S_WWIN + h], memory_order_relaxed) != i + 1u) {
                 continue;
             }
             const float4 v = warm_value(i, contact_rows);
@@ -2673,7 +2657,7 @@ struct Solve {
     // radius: its centre is that far from where its velocity then would have carried it, or its
     // spin has changed by enough to turn it that far in the rest of the frame. A contact the
     // candidates missed is then found while the bodies overlap by about that much at most.
-    // Without a slack such a contact is found at the next frame.
+    // With per-substep detection, the solve requests a new detection unconditionally.
     void publish_motion(uint first, uint stride) {
         const Bodies table = bodies();
         const float remaining = params.frame_dt * float(params.substeps - params.substep - 1u) / float(params.substeps);
@@ -2696,7 +2680,8 @@ struct Solve {
     }
     // Whether the next substep detects contacts, and what that detection starts from.
     void request_detection(uint worker) {
-        const bool detect = params.substep + 1u == params.substeps || load(&counters[3]) != 0u;
+        const bool detect = params.detection_slack < 0 || params.substep + 1u == params.substeps
+                            || load(&counters[3]) != 0u;
         if (detect) {
             for (uint b = worker; b < NB; b += solve_threads) {
                 motion[2u * NB + b * 2u] = body_twist[b * 2u];
