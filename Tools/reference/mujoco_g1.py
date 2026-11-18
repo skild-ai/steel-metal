@@ -101,6 +101,7 @@ def main():
             start = time.perf_counter()
             run(steps)
             seconds = time.perf_counter() - start
+        print("Timed work includes per-world data reset, starting state and controls, stepping and final-state readback.")
         if not np.isfinite(final).all() or not np.allclose(final[:, 0], state[0] + steps * model.opt.timestep, rtol=1e-10, atol=1e-12):
             raise SystemExit("invalid final G1 state or simulation clock")
     else:

@@ -46,7 +46,7 @@ discarded, world-frames per wall second were:
 | Steel spatial grid, full contacts, mass each step | 110,605 | 108,174 | 109,086 | 0.938× |
 | Steel precomputed pairs, reduction on, mass every four steps | 141,453 | 138,582 | 138,636 | 1.197× |
 
-Setup and compilation are outside the timers. Steel queued 68 control
+Model construction and compilation are outside both timers. MuJoCo reuses one data object per worker and times each world's reset, initial-state load and control initialization. Steel initializes its worlds before timing. Steel queued 68 control
 frames, synchronized and downloaded final state. MuJoCo issued native
 136-step calls on ten threads, retaining one final state per world. The
 Metal state was finite in every run. In two 400-frame, 128-world checks
@@ -59,7 +59,7 @@ respectively. The largest final hinge differences were 0.02263° and
 A separate final-state comparison retained **all contacts**. With the command
 above, Steel refreshed the mass matrix every step and reached 121,692 /
 122,422 / 121,333 world-frames/s. MuJoCo reached 115,009 / 114,582 /
-114,604. Steel was **1.062× MuJoCo** by the paired geometric mean. Setting
+114,604. The paired geometric mean was **1.062×** with the timing boundaries above. The cost of MuJoCo's timed initialization was not isolated, so the steady-state ratio remains unmeasured. Setting
 only `--mass-matrix-interval 4` gave 132,404 / 132,877 / 134,354, or
 **1.161× MuJoCo**. These four alternating rounds used 10 s cooldowns
 and discarded round 1. In both 400-frame standing checks (quiet and

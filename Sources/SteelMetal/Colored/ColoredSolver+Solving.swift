@@ -63,6 +63,7 @@ extension ColoredSolver: SteelSolving {
     /// The step applies a pull itself, on the GPU.
     public func setPull(_ pull: SteelPull?) -> Bool {
         if let pull {
+            guard (0..<scene.bodyCount).contains(pull.body) else { return false }
             setPick(body: pull.body, localPoint: pull.localPoint, target: pull.target)
         } else {
             releasePick()

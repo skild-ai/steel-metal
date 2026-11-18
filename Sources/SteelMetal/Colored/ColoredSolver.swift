@@ -140,7 +140,8 @@ public final class ColoredSolver {
     /// Coloring rounds dispatched over many threadgroups at a detection of the frame being encoded.
     private var coloringRounds = 32
     private let parameters: MTLBuffer
-    private let parameterStride = MemoryLayout<StepParameters>.stride
+    // Each slot holds the viewer world parameters followed by the common unpicked parameters.
+    private let parameterStride = 2 * MemoryLayout<StepParameters>.stride
     /// Frames whose parameter blocks may be in use by the GPU at once.
     private static let framesInFlight = 3
     private let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
@@ -438,6 +439,7 @@ public final class ColoredSolver {
     /// Body b's frame in the world, from its centre-of-mass pose: position and orientation
     /// (x, y, z, w). Reads the poses of the last completed frame.
     public func bodyFrame(_ body: Int, world: Int = 0) -> (position: SIMD3<Float>, orientation: SIMD4<Float>) {
+        precondition((0..<scene.bodyCount).contains(body), "body index outside scene")
         let pose = worldContents(poses, world).bindMemory(to: SIMD4<Float>.self, capacity: scene.bodyCount * 2)
         let centre = pose[body * 2], q = pose[body * 2 + 1]
         return (SIMD3(centre.x, centre.y, centre.z) - Self.rotate(q, centreOfMass(body)), q)
@@ -456,10 +458,14 @@ public final class ColoredSolver {
         return v + 2 * simd_cross(u, simd_cross(u, v) + q.w * v)
     }
 
+    public var jointCoordinateCount: Int { scene.jointLayout.coordinate.count }
+    public var jointDofCount: Int { scene.jointLayout.dof.count }
+
     /// The joint coordinates and rates of the last finished frame, in the input's layout and the
     /// serial model's conventions (`ColoredPackedScene.FreeRoot`). Call with no frame in flight.
-    func readJointState(coordinates: inout [Float], rates: inout [Float], world: Int = 0) {
+    public func readJointState(coordinates: inout [Float], rates: inout [Float], world: Int = 0) {
         let layout = scene.jointLayout
+        precondition(coordinates.count >= jointCoordinateCount && rates.count >= jointDofCount)
         let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
         let firstCoordinate = Int(scene.constants["A_Q"] ?? 0), firstRate = Int(scene.constants["A_QD"] ?? 0)
         for (index, packed) in layout.coordinate.enumerated() where packed >= 0 {
@@ -513,7 +519,8 @@ public final class ColoredSolver {
 
     /// Sets the drives' targets, one position and one velocity per dof in the input's layout. They
     /// hold until set again. Call with no frame in flight.
-    func setDriveTargets(positions: [Float], velocities: [Float], world: Int = 0) {
+    public func setDriveTargets(positions: [Float], velocities: [Float], world: Int = 0) {
+        precondition(positions.count >= jointDofCount && velocities.count >= jointDofCount)
         let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
         let firstPosition = Int(scene.constants["A_TGT"] ?? 0), firstVelocity = Int(scene.constants["A_TGTV"] ?? 0)
         for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
@@ -700,7 +707,7 @@ public final class ColoredSolver {
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
         sequenced = (dispatch.bindings, slot)
-        guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, into: encoder) }
+        guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, parameterSlot: slot, into: encoder) }
         switch dispatch.stage {
         case .contactReduce: encodeSequencedReduce(dispatch, loops, into: encoder)
         case .contactRefresh:
@@ -837,7 +844,7 @@ public final class ColoredSolver {
     }
 
     /// A stage that is one dispatch, with its buffers bound.
-    private func encodeWhole(_ dispatch: Dispatch, into encoder: MTLComputeCommandEncoder) {
+    private func encodeWhole(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
         var groups = dispatch.groups
         if dispatch.stage == .narrowPhase { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
@@ -847,7 +854,19 @@ public final class ColoredSolver {
             encoder.setBytes(&count, length: 4, index: 16)
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
         }
-        groups!.depth = batchWorlds
+        // A viewer pull belongs to world zero. Only prepare and solve consume it.
+        // Bind the other replicas as a contiguous batch starting at plane one.
+        if pick != nil, batchWorlds > 1, dispatch.stage == .prepare || dispatch.stage == .solve {
+            groups!.depth = 1
+            encoder.dispatchThreadgroups(groups!, threadsPerThreadgroup: dispatch.threads)
+            for binding in dispatch.bindings {
+                encoder.setBufferOffset(Int(dispatch.strides[binding.index]), index: binding.index)
+            }
+            encoder.setBufferOffset(slot * parameterStride + MemoryLayout<StepParameters>.stride, index: 15)
+            groups!.depth = batchWorlds - 1
+        } else {
+            groups!.depth = batchWorlds
+        }
         encoder.dispatchThreadgroups(groups!, threadsPerThreadgroup: dispatch.threads)
     }
 
@@ -876,11 +895,15 @@ public final class ColoredSolver {
         block.regularization = scene.settings.regularization
         block.detectionSlack = detectionSlack ?? 0
         block.narrowGroups = UInt32(narrowGroups)
+        let destination = parameters.contents() + slot * parameterStride
+        if batchWorlds > 1 {
+            (destination + MemoryLayout<StepParameters>.stride).storeBytes(of: block, as: StepParameters.self)
+        }
         if let pick {
             block.pickLocal = pick.local
             block.pickTarget = pick.target
         }
-        (parameters.contents() + slot * parameterStride).storeBytes(of: block, as: StepParameters.self)
+        destination.storeBytes(of: block, as: StepParameters.self)
     }
 }
 

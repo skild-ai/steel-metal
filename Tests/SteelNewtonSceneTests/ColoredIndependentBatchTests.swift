@@ -1,5 +1,5 @@
 import Metal
-@testable import SteelMetal
+import SteelMetal
 import SteelNewtonScene
 import SteelSceneIO
 import XCTest
@@ -15,21 +15,17 @@ final class ColoredIndependentBatchTests: XCTestCase {
             try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
         }
         for world in 0..<worlds {
-            let positions = [Float](repeating: Float(world) * 0.01, count: packed.jointLayout.dof.count)
+            let positions = [Float](repeating: Float(world) * 0.01, count: batch.jointDofCount)
             let velocities = [Float](repeating: 0, count: positions.count)
             batch.setDriveTargets(positions: positions, velocities: velocities, world: world)
             separate[world].setDriveTargets(positions: positions, velocities: velocities)
         }
-        // Explicitly divergent states catch accidental plane aliasing even where baked
-        // targets overwrite controls or the scene has no active drives.
+        // A viewer pull acts on world zero. Each single-world solver is its replica's oracle.
         if folder.lastPathComponent == "box_drop" {
-            for world in 0..<worlds {
-                let delta = Float(world) * 0.25
-                let plane = batch.poses.contents() + world * (batch.poses.length / worlds)
-                plane.assumingMemoryBound(to: Float.self)[2] += delta
-                separate[world].poses.contents().assumingMemoryBound(to: Float.self)[2] += delta
-            }
-            if worlds > 1 { XCTAssertNotEqual(batch.bodyPoses(world: 0), batch.bodyPoses(world: 1)) }
+            let target = batch.bodyFrame(0).position + SIMD3<Float>(1, 0, 0)
+            let pull = SteelPull(body: 0, localPoint: .zero, target: target)
+            XCTAssertTrue(batch.setPull(pull))
+            XCTAssertTrue(separate[0].setPull(pull))
         }
         for frame in 0..<8 {
             let commands = try batch.step()
@@ -42,8 +38,8 @@ final class ColoredIndependentBatchTests: XCTestCase {
                 let context = "\(folder.lastPathComponent), world \(world), frame \(frame)"
                 XCTAssertEqual(batch.bodyPoses(world: world), separate[world].bodyPoses(world: 0), context)
                 XCTAssertTrue(batch.bodyPoses(world: world).allSatisfy(\.isFinite), context)
-                var aq = [Float](repeating: 0, count: packed.jointLayout.coordinate.count)
-                var av = [Float](repeating: 0, count: packed.jointLayout.dof.count)
+                var aq = [Float](repeating: 0, count: batch.jointCoordinateCount)
+                var av = [Float](repeating: 0, count: batch.jointDofCount)
                 var bq = aq, bv = av
                 batch.readJointState(coordinates: &aq, rates: &av, world: world)
                 separate[world].readJointState(coordinates: &bq, rates: &bv)
@@ -55,6 +51,11 @@ final class ColoredIndependentBatchTests: XCTestCase {
                 separate[world].requireCapacity()
             }
             batch.requireCapacity()
+        }
+        if folder.lastPathComponent == "box_drop" {
+            XCTAssertNotEqual(batch.bodyPoses(world: 0), batch.bodyPoses(world: 1))
+            XCTAssertTrue(batch.setPull(nil))
+            XCTAssertTrue(separate[0].setPull(nil))
         }
         batch.reset()
         for world in 0..<worlds {

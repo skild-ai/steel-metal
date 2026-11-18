@@ -106,7 +106,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             let input = try ColoredSceneInput(newtonScene: source)
             let (scene, batch) = try ColoredScenePacker.packReplicas(
                 input, worlds: worlds, spacing: spacing,
-                sharedLayout: instances > 0 || posesPath != nil || tracked != nil)
+                sharedLayout: instances > 0)
             let independent = batch > 1
             print("colored layout: \(batch) independent buffer plane(s)")
             if instances > 0 {
@@ -171,8 +171,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             var trackedPeak = trackedStart.map(\.z)
             var wall = 0.0
             let clock = ContinuousClock()
-            if let tracked, tracked.body >= scene.bodyCount {
-                fail("--track: \(scene.name) has \(scene.bodyCount) bodies")
+            let bodyCount = scene.bodyCount * batch
+            if let tracked, !(0..<bodyCount).contains(tracked.body) {
+                fail("--track: \(scene.name) has \(bodyCount) bodies")
             }
             for index in 0..<(warmup + frames) {
                 if let pace { Thread.sleep(forTimeInterval: 1 / pace) }
@@ -236,6 +237,11 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                 if runsTask && passed != worlds { fail("placement task failed") }
             }
             solver.requireCapacity()
+            if let tracked, folder == folders.last { try track.write(to: URL(fileURLWithPath: tracked.path)) }
+            if let posesPath, folder == folders.last {
+                try poseRecords(of: solver, scene: scene, bodies: 0..<bodyCount).write(
+                    to: URL(fileURLWithPath: posesPath))
+            }
             if profiled > 0 {
                 print(
                     String(
@@ -274,11 +280,6 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                             part.dispatches / profiledParts, name))
                 }
             }
-            if let tracked, folder == folders.last { try track.write(to: URL(fileURLWithPath: tracked.path)) }
-            if let posesPath, folder == folders.last {
-                try poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount).write(
-                    to: URL(fileURLWithPath: posesPath))
-            }
         } catch {
             fail("\(folder): \(error)")
         }
@@ -289,17 +290,12 @@ func runColoredBench(_ commandLine: [String]) -> Never {
 /// Body poses as the bench writes them: per body, its origin's position (x, y, z, 0) and its
 /// orientation (x, y, z, w), eight floats.
 func poseRecords(of solver: ColoredSolver, scene: ColoredPackedScene, bodies: Range<Int>) -> Data {
-    let bytes = max(scene.bodyCount * 16, 16)
-    guard let positions = solver.device.makeBuffer(length: bytes, options: .storageModeShared),
-        let rotations = solver.device.makeBuffer(length: bytes, options: .storageModeShared)
-    else { return Data() }
-    solver.publishPoses(
-        into: SteelPoseTarget(positions: positions, rotations: rotations, posesPerWorld: scene.bodyCount))
-    let p = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-    let r = rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-    var data = Data()
-    for body in bodies {
-        for value in [p[body], r[body]] { withUnsafeBytes(of: value) { data.append(contentsOf: $0) } }
+    var data = Data(capacity: bodies.count * 32)
+    for index in bodies {
+        let frame = solver.bodyFrame(index % scene.bodyCount, world: index / scene.bodyCount)
+        let position = SIMD4(frame.position, 0)
+        withUnsafeBytes(of: position) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: frame.orientation) { data.append(contentsOf: $0) }
     }
     return data
 }
