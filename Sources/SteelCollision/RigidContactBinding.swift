@@ -129,8 +129,9 @@ public struct RigidContactBinding {
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody, filter: filter)
-        if let identities {
-            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins, broadPhase: broadPhase)
+        if identities != nil || broadPhase == .precomputed {
+            let shapes = identities ?? ContactExportLayout.identity(colliderCount: scene.colliders.count).identities
+            try producer.configureRigidContactExport(shapes: shapes, worldOrigins: worldOrigins, broadPhase: broadPhase)
         }
         return producer
     }

@@ -86,6 +86,21 @@ final class BatchedWorldTests: XCTestCase {
             })
     }
 
+    func testSingleWorldHonorsExplicitPrecomputedBroadPhase() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "single world")
+        CollisionTestSupport.addGround(&scene)
+        scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.099))
+        let binding = try RigidContactBinding(template: scene, bodyOfSolverBody: [1], worlds: 1)
+        let automatic = try binding.makeGPUProducer(maxPairsPerBody: 4)
+        let listed = try binding.makeGPUProducer(maxPairsPerBody: 4, broadPhase: .precomputed)
+        XCTAssertNil(automatic.precomputedPairCount)
+        XCTAssertEqual(listed.precomputedPairCount, 1)
+        let contacts = records(try listed.detectRigidContacts(capacity: 16), world: 0)
+        XCTAssertEqual(contacts.count, 4)
+        XCTAssertTrue(contacts.allSatisfy { Set([$0.shapeA, $0.shapeB]) == [0, 1] })
+    }
+
     func testEveryReplicaHonorsExclusionsAgainstSharedFloors() throws {
         try CollisionTestSupport.requireMetal()
         var template = PhysicsScene(name: "filtered floor")
