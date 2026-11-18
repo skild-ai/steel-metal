@@ -3,8 +3,63 @@ import Metal
 import simd
 import SteelCore
 @testable import SteelMetal
+import Darwin
 
 final class SteelSerialPackingTests: XCTestCase {
+    func testLargeNewtonFactorWorldsSelectLaneLayout() throws {
+        var model = SteelModel(
+            articulations: [SteelChainTests.chain(links: 25)], worlds: 1024, gravity: .zero)
+        model.groundEnabled = false
+        for w in 0..<model.worldCount {
+            model.targetKe[w * 25 + 24] = 50
+            model.targetKd[w * 25 + 24] = 2
+            model.limitLower[w * 25 + 24] = -0.01
+            model.limitUpper[w * 25 + 24] = 0.01
+        }
+        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        XCTAssertTrue(gpu.factorRows)
+        XCTAssertEqual(gpu.serialWorldDofs, 25)
+        var state = SteelState(model: model)
+        for w in 0..<model.worldCount { state.targetPos[w * 25 + 24] = 0.1 }
+        gpu.upload(state)
+        try gpu.run(steps: 2, dt: 1 / 240)
+        gpu.download(into: &state)
+        XCTAssertTrue((state.q + state.qd).allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(gpu.debugSnapshot().rowCount, 0)
+    }
+
+    func testSixtyFourDofLaneVelocityFitsThreadgroupMemory() throws {
+        var joints = [SteelJoint(type: .free, parent: -1, child: 0)]
+        for index in 1...19 {
+            joints.append(SteelJoint(type: .ball, parent: Int32(index - 1), child: Int32(index), armature: 0.001))
+        }
+        joints.append(SteelJoint(
+            type: .prismatic, parent: 19, child: 20, armature: 0.001,
+            targetKe: 50, targetKd: 2, targetPosition: 0.1,
+            limitLower: -0.01, limitUpper: 0.01))
+        let art = SteelArticulation(
+            bodies: (0..<21).map { _ in SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .none) },
+            joints: joints)
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        XCTAssertEqual(model.dofCount, 64)
+        let original = ProcessInfo.processInfo.environment["STEEL_LAYOUT"]
+        setenv("STEEL_LAYOUT", "lane", 1)
+        defer {
+            if let original { setenv("STEEL_LAYOUT", original, 1) }
+            else { unsetenv("STEEL_LAYOUT") }
+        }
+        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        XCTAssertTrue(gpu.factorRows)
+        XCTAssertEqual(gpu.serialWorldDofs, 64)
+        var state = SteelState(model: model)
+        gpu.upload(state)
+        try gpu.run(steps: 2, dt: 1 / 240)
+        gpu.download(into: &state)
+        XCTAssertTrue((state.q + state.qd).allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(gpu.debugSnapshot().rowCount, 0)
+    }
+
     func testUnequalArticulatedWorldsAndPartialGroupsRemainIndependent() throws {
         func run(_ worlds: Int, firstCase: Int = 0, steps: Int) throws -> (SteelState, Int, Int, [Int32]) {
             let model = SteelModel(

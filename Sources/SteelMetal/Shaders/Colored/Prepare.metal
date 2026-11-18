@@ -2248,7 +2248,24 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device float4* pin_rows [[buffer(19)]],
                     constant StepParams& params [[buffer(15)]],
                     constant PrepareStep& step [[buffer(16)]],
-                    uint thread_index [[thread_index_in_threadgroup]]) {
+                    uint thread_index [[thread_index_in_threadgroup]],
+                    uint3 batchGroup [[threadgroup_position_in_grid]],
+                    constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    responses = batch_plane(responses, planeStrides[13], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
@@ -2298,7 +2315,22 @@ kernel void prepare_wide(const device float4* scene_f [[buffer(0)]],
                          constant StepParams& params [[buffer(15)]],
                          constant PrepareStep& step [[buffer(16)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         uint thread_index [[thread_index_in_threadgroup]]) {
+                         uint thread_index [[thread_index_in_threadgroup]],
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_plane(poses, planeStrides[2], group.z);
+    twists = batch_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    contacts = batch_plane(contacts, planeStrides[6], group.z);
+    schedule = batch_plane(schedule, planeStrides[7], group.z);
+    rows = batch_plane(rows, planeStrides[8], group.z);
+    responses = batch_plane(responses, planeStrides[13], group.z);
+    warm = batch_plane(warm, planeStrides[9], group.z);
+    stats = batch_plane(stats, planeStrides[11], group.z);
+    art = batch_plane(art, planeStrides[10], group.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], group.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
@@ -2348,7 +2380,24 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                     device atomic_uint* body_scratch [[buffer(12)]],
                     device float4* pin_rows [[buffer(19)]],
                     constant StepParams& params [[buffer(15)]],
-                    uint thread_index [[thread_index_in_threadgroup]]) {
+                    uint thread_index [[thread_index_in_threadgroup]],
+                    uint3 batchGroup [[threadgroup_position_in_grid]],
+                    constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    responses = batch_plane(responses, planeStrides[13], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
@@ -2394,7 +2443,23 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                             device atomic_uint* body_scratch [[buffer(12)]],
                             constant StepParams& params [[buffer(15)]],
                             constant PrepareStep& step [[buffer(16)]],
-                            uint thread_index [[thread_index_in_threadgroup]]) {
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint3 batchGroup [[threadgroup_position_in_grid]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    responses = batch_plane(responses, planeStrides[13], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], batchGroup.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
@@ -2443,7 +2508,22 @@ kernel void reduce_wide(const device float4* scene_f [[buffer(0)]],
                         constant StepParams& params [[buffer(15)]],
                         constant PrepareStep& step [[buffer(16)]],
                         uint3 group [[threadgroup_position_in_grid]],
-                        uint thread_index [[thread_index_in_threadgroup]]) {
+                        uint thread_index [[thread_index_in_threadgroup]],
+                        constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_plane(poses, planeStrides[2], group.z);
+    twists = batch_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    contacts = batch_plane(contacts, planeStrides[6], group.z);
+    schedule = batch_plane(schedule, planeStrides[7], group.z);
+    rows = batch_plane(rows, planeStrides[8], group.z);
+    responses = batch_plane(responses, planeStrides[13], group.z);
+    warm = batch_plane(warm, planeStrides[9], group.z);
+    stats = batch_plane(stats, planeStrides[11], group.z);
+    art = batch_plane(art, planeStrides[10], group.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], group.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];
@@ -2487,7 +2567,23 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                             device float* art [[buffer(10)]],
                             device atomic_uint* body_scratch [[buffer(12)]],
                             constant StepParams& params [[buffer(15)]],
-                            uint thread_index [[thread_index_in_threadgroup]]) {
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint3 batchGroup [[threadgroup_position_in_grid]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    responses = batch_plane(responses, planeStrides[13], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[12], batchGroup.z);
     threadgroup uint scan_values[PWG];
     threadgroup atomic_uint color_count[NCOL + 2u];
     threadgroup uint group_sums[32];

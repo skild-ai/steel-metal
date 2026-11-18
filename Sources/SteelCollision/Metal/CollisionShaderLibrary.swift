@@ -9,7 +9,7 @@ final class CollisionShaderLibrary {
     let pipelines: [String: MTLComputePipelineState]
 
     static let kernelNames: Set<String> = [
-        "scan_blocks", "scan_block_sums", "scan_add_offsets",
+        "scan_blocks", "scan_block_sums", "scan_add_offsets", "scan_prepare_pairs",
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
         "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
         "bp_finalize_hierarchy_pairs", "np_collide_analytic", "np_collide_convex",

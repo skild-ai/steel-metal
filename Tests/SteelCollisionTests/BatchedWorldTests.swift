@@ -86,6 +86,73 @@ final class BatchedWorldTests: XCTestCase {
             })
     }
 
+    func testEveryReplicaHonorsExclusionsAgainstSharedFloors() throws {
+        try CollisionTestSupport.requireMetal()
+        var template = PhysicsScene(name: "filtered floor")
+        CollisionTestSupport.addGround(&template)
+        CollisionTestSupport.addGround(&template)
+        template.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.099))
+        let binding = try RigidContactBinding(
+            template: template, bodyOfSolverBody: [2], worlds: 3,
+            filter: RigidCollisionFilter(excludedShapePairs: [SIMD2(0, 2)]))
+        let cpu = try binding.makeCPUProducer()
+        let grid = try binding.makeGPUProducer(maxPairsPerBody: 4)
+        let listed = try binding.makeGPUProducer(maxPairsPerBody: 4, broadPhase: .precomputed)
+        XCTAssertNil(grid.precomputedPairCount)
+        XCTAssertEqual(listed.precomputedPairCount, 3)
+        let streams = [
+            try cpu.detect(poses: CollisionTestSupport.poses(binding.scene), capacity: 256),
+            try grid.detectRigidContacts(capacity: 256),
+            try listed.detectRigidContacts(capacity: 256),
+        ]
+        for stream in streams {
+            for w: Int32 in 0..<3 {
+                let contacts = records(stream, world: w)
+                XCTAssertEqual(contacts.count, 4)
+                XCTAssertTrue(contacts.allSatisfy { Set([$0.shapeA, $0.shapeB]) == [1, 2] })
+            }
+        }
+    }
+
+    func testPrecomputedPairsFollowPoseChangesAndRespectFilters() throws {
+        try CollisionTestSupport.requireMetal()
+        let (scene, ids) = Self.batchedScene()
+        let origins = [F3](repeating: .zero, count: Self.heights.count)
+        // The sphere in world zero cannot hit the shared floor.
+        let filter = RigidCollisionFilter(excludedShapePairs: [SIMD2(0, 2)])
+        let grid = try RigidContactGPUProducer(scene: scene, filter: filter)
+        let listed = try RigidContactGPUProducer(scene: scene, filter: filter)
+        try grid.configureRigidContactExport(shapes: ids, worldOrigins: origins)
+        try listed.configureRigidContactExport(shapes: ids, worldOrigins: origins, broadPhase: .precomputed)
+        XCTAssertEqual(listed.precomputedPairCount, 3 * origins.count - 1)
+        for z: Float in [0.3, 0.099, 0.5, 0.1] {
+            let pose = BodyPoseRecord(body: 1, position: F3(0, 0, z), rotation: CollisionTestSupport.identity)
+            try grid.setBodyStates([pose])
+            try listed.setBodyStates([pose])
+            let expected = try grid.detectRigidContacts(capacity: 256)
+            let actual = try listed.detectRigidContacts(capacity: 256)
+            XCTAssertEqual(actual.count, expected.count)
+            for i in 0..<expected.count {
+                let e = expected.records[i]
+                let matched = (0..<actual.count).contains { j in
+                    let a = actual.records[j]
+                    guard a.worldIndex == e.worldIndex else { return false }
+                    if a.shapeA == e.shapeA && a.shapeB == e.shapeB {
+                        return simd_distance(a.pointA, e.pointA) < 1e-6 && simd_distance(a.pointB, e.pointB) < 1e-6
+                            && simd_distance(a.normal, e.normal) < 1e-6
+                    }
+                    return a.shapeA == e.shapeB && a.shapeB == e.shapeA
+                        && simd_distance(a.pointB, e.pointA) < 1e-6 && simd_distance(a.pointA, e.pointB) < 1e-6
+                        && simd_length(a.normal + e.normal) < 1e-6
+                }
+                XCTAssertTrue(matched, "missing contact at height \(z), world \(e.worldIndex)")
+            }
+        }
+        try listed.configureRigidContactExport(shapes: ids, worldOrigins: origins)
+        XCTAssertNil(listed.precomputedPairCount)
+        XCTAssertEqual(try listed.detectRigidContacts(capacity: 256).count, try grid.detectRigidContacts(capacity: 256).count)
+    }
+
     /// Spatially separated worlds with origins: static witnesses come back in
     /// each world's local coordinates.
     func testWorldOriginsLocalizeStaticWitnesses() throws {

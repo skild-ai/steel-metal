@@ -461,6 +461,7 @@ struct NarrowPhase {
     const device uint2* pairs;
     device atomic_uint* counters;
     device float4* raw;
+    bool one_simd;
     // Shared by the pair's lanes.
     threadgroup float* lane_value;
     threadgroup uint* lane_index;
@@ -1396,6 +1397,8 @@ struct NarrowPhase {
 
     // Lane 0 publishes a value every lane computed identically, so all lanes branch together.
     bool agree(uint lane, bool value) {
+        if (one_simd)
+            return simd_broadcast(uint(value), 0u) != 0u;
         if (lane == 0u) {
             shared_flag = value ? 1u : 0u;
         }
@@ -1405,8 +1408,34 @@ struct NarrowPhase {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return agreed;
     }
+    // Preserve the serial scan's first-lane tie break. If lane zero starts
+    // with NaN, every ordered comparison against it is false.
+    uint winning_lane(uint lane, float value, bool smallest) {
+        if (one_simd) {
+            const float best = smallest ? simd_min(value) : simd_max(value);
+            const uint winner = simd_min(value == best ? lane : lanes);
+            return isnan(simd_broadcast(value, 0u)) ? 0u : winner;
+        }
+        lane_value[lane] = value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint best = 0u;
+            for (uint k = 1u; k < lanes; k++) {
+                if (smallest ? lane_value[k] < lane_value[best] : lane_value[k] > lane_value[best])
+                    best = k;
+            }
+            lane_index[0] = best;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return lane_index[0];
+    }
+
     // The best face over all lanes.
     FaceQuery reduce(uint lane, FaceQuery q) {
+        if (one_simd) {
+            const ushort winner = ushort(winning_lane(lane, q.separation, false));
+            return FaceQuery{simd_shuffle(q.separation, winner), simd_shuffle(q.face, winner)};
+        }
         lane_value[lane] = q.separation;
         lane_index[lane] = q.face;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1488,19 +1517,7 @@ struct NarrowPhase {
                 // Core outside the hull: face planes alone overstate overlap beside edges, so use
                 // the exact closest features.
                 const SegmentQuery mine = segment_hull_query(h, e0, e1, lane);
-                lane_value[lane] = mine.distance2;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane == 0u) {
-                    uint b = 0u;
-                    for (uint k = 1u; k < lanes; k++) {
-                        if (lane_value[k] < lane_value[b]) {
-                            b = k;
-                        }
-                    }
-                    lane_index[0] = b;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane == lane_index[0]) {
+                if (lane == winning_lane(lane, mine.distance2, true)) {
                     shared_segment = mine;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1570,19 +1587,7 @@ struct NarrowPhase {
             return;
         }
         const EdgeQuery mine = edge_query(ha, hb, rBA, tBA, lane);
-        lane_value[lane] = mine.separation;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-            uint b = 0u;
-            for (uint k = 1u; k < lanes; k++) {
-                if (lane_value[k] > lane_value[b]) {
-                    b = k;
-                }
-            }
-            lane_index[0] = b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == lane_index[0]) {
+        if (lane == winning_lane(lane, mine.separation, false)) {
             shared_edge = mine;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1606,7 +1611,17 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          device float4* raw [[buffer(6)]],
                          constant StepParams& params [[buffer(15)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         uint lane [[thread_index_in_threadgroup]]) {
+                         uint lane [[thread_index_in_threadgroup]],
+                         uint simd_width [[threads_per_simdgroup]],
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    twists = batch_const_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    pairs = batch_const_plane(pairs, planeStrides[5], group.z);
+    raw = batch_plane(raw, planeStrides[6], group.z);
     threadgroup float lane_value[32];
     threadgroup uint lane_index[32];
     threadgroup float2 shared_best;
@@ -1614,7 +1629,8 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup uint shared_flag;
     threadgroup SegmentQuery shared_segment;
     NarrowPhase narrow{scene_f,    scene_u,    poses,       twists,      params,      pairs,          counters,     raw,
-                       lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment, ManifoldJob{}};
+                       simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag,
+                       shared_segment, ManifoldJob{}};
     // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
     // broad phase found (reading that back would make the frame wait for the CPU). Each
     // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that

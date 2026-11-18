@@ -909,6 +909,12 @@ struct Solve {
     // The rows of the closures between bodies (Common.metal, ClosureRecord).
     device float4* pins = nullptr;
 
+    // Kernels with threadgroup storage cache per-world unit loads here.
+    // Other kernels read the loads directly from device memory.
+    threadgroup float* cached_unit_loads = nullptr;
+    threadgroup uint* torsion_colors = nullptr;
+    bool unit_cache_active = false;
+
     Bodies bodies() const { return Bodies{scene_f}; }
 
     // A body's twist at the start of the step, kept for the rows that need it.
@@ -953,8 +959,42 @@ struct Solve {
 
     // The pooled normal load of a unit's friction patch. A unit's rows share both bodies, so they
     // never run concurrently and plain updates suffice.
-    float unit_load(uint unit) const { return links.art[A_ULOAD + unit]; }
-    void add_unit_load(uint unit, float delta) { links.art[A_ULOAD + unit] += delta; }
+    float unit_load(uint unit) const {
+        return unit_cache_active ? cached_unit_loads[unit] : links.art[A_ULOAD + unit];
+    }
+    void add_unit_load(uint unit, float delta) {
+        if (unit_cache_active) cached_unit_loads[unit] += delta;
+        else links.art[A_ULOAD + unit] += delta;
+    }
+    void store_unit_load(uint unit, float value) {
+        if (unit_cache_active) cached_unit_loads[unit] = value;
+        else links.art[A_ULOAD + unit] = value;
+    }
+
+    // Called after begin(): the schedule and immutable slot table are now visible.
+    // The runtime decision is uniform across this world's threadgroup. Unit indices
+    // are compact [0, shared_pair.x); exceeding the bound keeps the original path.
+    void begin_unit_cache(uint worker) {
+        unit_cache_active = cached_unit_loads != nullptr && shared_pair.x <= 2048u;
+        if (!unit_cache_active) return;
+        for (uint unit = worker; unit < shared_pair.x; unit += solve_threads) {
+            cached_unit_loads[unit] = links.art[A_ULOAD + unit];
+        }
+        for (uint color = worker; color < NCOL; color += solve_threads) {
+            uint needs_device = 0u;
+            if (TORS == 1u && color < shared_pair.y) {
+                for (uint slot = color_start[color]; slot < color_start[color + 1u]; slot++) {
+                    const Slot row = slot_at(slot);
+                    if (rows[row.first * ROWS + TO].w > 0) {
+                        needs_device = 1u;
+                        break;
+                    }
+                }
+            }
+            torsion_colors[color] = needs_device;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     // Every `stride`-th unit from `first`: the unit's load is the sum of its members' normal impulses.
     void sum_unit_loads(uint first, uint stride, uint units) {
         for (uint unit = first; unit < units; unit += stride) {
@@ -966,7 +1006,7 @@ struct Solve {
                     sum += rows[m * ROWS + 6u].x;
                 }
             }
-            links.art[A_ULOAD + unit] = sum;
+            store_unit_load(unit, sum);
         }
     }
 
@@ -2078,8 +2118,16 @@ struct Solve {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
                 solve_row(slot_at(slot), mode, iteration);
             }
-            // Twists are in device memory on a scene too large for threadgroup memory.
-            threadgroup_barrier(mem_flags::mem_device);
+            // Exact colors exchange twists/link impulses and cached unit loads through
+            // TG memory. Torsion can read/rewrite another row's device impulses: fence
+            // both sides of every color containing any torsion-enabled unit. Batches
+            // retain the device fence for their atomic accumulators and fold_shared.
+            bool needs_device = true;
+            if (unit_cache_active && color < first_batch) {
+                needs_device = torsion_colors[color] != 0u
+                    || (color + 1u < min(colors, uint(NCOL)) && torsion_colors[color + 1u] != 0u);
+            }
+            if (needs_device) threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (color >= first_batch) {
                 fold_shared(worker);
@@ -2691,6 +2739,7 @@ struct Solve {
 
     void run(uint worker) {
         begin(worker);
+        begin_unit_cache(worker);
         dense_phase(worker, apply_warm_start, 0u, phase_all);
         const uint units = shared_pair.x, colors = shared_pair.y;
         sweep(worker, apply_warm_start, colors, 0u, phase_all);
@@ -2727,6 +2776,13 @@ struct Solve {
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
     void finish(uint worker, uint units) {
+        // The final sweep already synchronized TG state. Preserve the original art
+        // buffer contents, publishing with the existing barrier after warm claims.
+        if (unit_cache_active) {
+            for (uint unit = worker; unit < units; unit += solve_threads) {
+                links.art[A_ULOAD + unit] = cached_unit_loads[unit];
+            }
+        }
         const uint contact_rows = atomic_load_explicit(&schedule[S_USTART + units], memory_order_relaxed);
         claim_warm_slots(worker, solve_threads, contact_rows);
         threadgroup_barrier(mem_flags::mem_device);
@@ -2829,7 +2885,28 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
                   constant SolveStep& step [[buffer(16)]],
-                  uint worker [[thread_index_in_threadgroup]]) {
+                  uint worker [[thread_index_in_threadgroup]],
+                  uint3 batchGroup [[threadgroup_position_in_grid]],
+                  constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    momentum = batch_plane(momentum, planeStrides[5], batchGroup.z);
+    motion = batch_plane(motion, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], batchGroup.z);
+    body_response = batch_plane(body_response, planeStrides[17], batchGroup.z);
+    responses = batch_const_plane(responses, planeStrides[18], batchGroup.z);
+    joint_rate = batch_plane(joint_rate, planeStrides[13], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
     threadgroup uint2 shared_pair;
     threadgroup uint color_start[NCOL + 2u];
     threadgroup float reduction[solve_threads];
@@ -2889,7 +2966,26 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
                        constant StepParams& params [[buffer(15)]],
                        constant SolveStep& step [[buffer(16)]],
                        uint3 group [[threadgroup_position_in_grid]],
-                       uint worker [[thread_index_in_threadgroup]]) {
+                       uint worker [[thread_index_in_threadgroup]],
+                       constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_plane(poses, planeStrides[2], group.z);
+    twists = batch_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    momentum = batch_plane(momentum, planeStrides[5], group.z);
+    motion = batch_plane(motion, planeStrides[6], group.z);
+    schedule = batch_plane(schedule, planeStrides[7], group.z);
+    rows = batch_plane(rows, planeStrides[8], group.z);
+    warm = batch_plane(warm, planeStrides[9], group.z);
+    art = batch_plane(art, planeStrides[10], group.z);
+    stats = batch_plane(stats, planeStrides[11], group.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], group.z);
+    body_response = batch_plane(body_response, planeStrides[17], group.z);
+    responses = batch_const_plane(responses, planeStrides[18], group.z);
+    joint_rate = batch_plane(joint_rate, planeStrides[13], group.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], group.z);
     threadgroup uint2 shared_pair;
     threadgroup uint color_start[NCOL + 2u];
     threadgroup float reduction[solve_threads];
@@ -2989,7 +3085,26 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float4* body_scratch [[buffer(14)]],
                   device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
-                  uint worker [[thread_index_in_threadgroup]]) {
+                  uint worker [[thread_index_in_threadgroup]],
+                  uint3 batchGroup [[threadgroup_position_in_grid]],
+                  constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], batchGroup.z);
+    body_response = batch_plane(body_response, planeStrides[17], batchGroup.z);
+    responses = batch_const_plane(responses, planeStrides[18], batchGroup.z);
+    motion = batch_plane(motion, planeStrides[6], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
 #if BIG
     device float4* body_twist = body_scratch;
     device float4* link_impulse = body_scratch + NBP2;
@@ -3018,6 +3133,15 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 shared_bodies, exact_colors,
                 false};
     stage.pins = pin_rows;
+#if WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 && PATCH == 1 \
+    && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 <= 32768)
+    // At cup's NB=287, ND=8, NCOL=64 the packer's conservative existing footprint
+    // is 19,752 B. These arrays add 8,448 B => 28,200 B; validate compiled usage.
+    threadgroup float unit_load_cache[2048];
+    threadgroup uint torsion_color_mask[NCOL];
+    stage.cached_unit_loads = unit_load_cache;
+    stage.torsion_colors = torsion_color_mask;
+#endif
     stage.run(worker);
 }
 

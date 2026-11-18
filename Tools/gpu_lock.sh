@@ -15,11 +15,17 @@ mkdir -p "$(dirname "$LOCK")" || { echo "gpu_lock: cannot create $(dirname "$LOC
 waited=0
 until mkdir "$LOCK" 2>/dev/null; do
     owner=$(cat "$LOCK/owner" 2>/dev/null)
-    pid=$(echo "$owner" | awk '{print $2}')
-    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-        echo "gpu_lock: taking over a stale lock ($owner)" >&2
-        rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null
-        continue
+    pid=$(echo "$owner" | awk 'NR == 1 {print $2; exit}')
+    if [ -n "$pid" ]; then
+        # A denied process probe is not proof of a dead owner (e.g. another sandbox).
+        probe=$(LC_ALL=C kill -0 "$pid" 2>&1)
+        case "$probe" in
+            *"No such process"*)
+                echo "gpu_lock: taking over a stale lock ($owner)" >&2
+                rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null
+                continue
+                ;;
+        esac
     fi
     if [ "$waited" -ge "$WAIT" ]; then
         echo "gpu_lock: gave up after ${waited}s; held by: ${owner:-unknown}" >&2

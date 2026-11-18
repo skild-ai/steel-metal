@@ -19,7 +19,7 @@ let coloredUsage = """
       --instances <n>         n separate solvers of the scene, each its own command queue, a frame of
                               every one submitted before any is waited for: what the GPU gives
                               worlds that share nothing
-      --worlds <n>            copies of the scene side by side, solved as one colored system
+      --worlds <n>            replicas, automatically batched when their layout permits
       --spacing <m>           metres between the copies (default: the scene's extent plus 2)
       --warmup <n>            untimed frames first (default 120)
       --pace <hz>             submit one frame per display interval, as a viewer does, instead of
@@ -95,15 +95,26 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     print(
         "colored step on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms"
     )
+    func reportMemory() {
+        print(String(format: "allocated_mib=%.3f recommended_working_set_mib=%.3f",
+                     Double(device.currentAllocatedSize) / 1048576,
+                     Double(device.recommendedMaxWorkingSetSize) / 1048576))
+    }
     for folder in folders {
         do {
-            let scene = try ColoredScenePacker.pack(
-                sceneFolder: URL(fileURLWithPath: folder), worlds: worlds, spacing: spacing)
+            let source = try SteelScene.load(from: URL(fileURLWithPath: folder))
+            let input = try ColoredSceneInput(newtonScene: source)
+            let (scene, batch) = try ColoredScenePacker.packReplicas(
+                input, worlds: worlds, spacing: spacing,
+                sharedLayout: instances > 0 || posesPath != nil || tracked != nil)
+            let independent = batch > 1
+            print("colored layout: \(batch) independent buffer plane(s)")
             if instances > 0 {
                 // Independent worlds: every solver's frame is committed, then all are waited for.
                 let solvers = try (0..<instances).map { _ in
                     try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
                 }
+                reportMemory()
                 let clock = ContinuousClock()
                 var wall = 0.0
                 for index in 0..<(warmup + frames) {
@@ -115,6 +126,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                         wall += Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
                     }
                 }
+                print(String(format: "wall_mean_ms=%.6f", wall * 1000 / Double(frames)))
                 let steps = Double(instances * frames * scene.substeps) / wall
                 print(
                     String(
@@ -122,11 +134,12 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                         scene.name, instances, wall * 1000 / Double(frames), steps, scene.bodyCount))
                 continue
             }
-            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm)
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: keepWarm, batchWorlds: batch)
+            reportMemory()
             solver.detectionSlack = detectionSlack
             var times: [Double] = [], track = Data()
             // The scene's task: where the tracked body of each copy starts, how high it gets.
-            let document = try SteelScene.load(from: URL(fileURLWithPath: folder)).document
+            let document = source.document
             var task: (body: Int, target: SIMD3<Float>)?
             if case .number(let body)? = document.info?["tracked_body"],
                 case .array(let target)? = document.info?["placement_target"], target.count == 3
@@ -135,7 +148,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     if case .number(let number) = value { return Float(number) }
                     return .nan
                 }
-                task = (Int(body), SIMD3(numbers[0], numbers[1], numbers[2]))
+                if let index = Int(exactly: body), (0..<(independent ? scene.bodyCount : scene.bodyCount / worlds)).contains(index), numbers.allSatisfy(\.isFinite) {
+                    task = (index, SIMD3(numbers[0], numbers[1], numbers[2]))
+                }
             }
             var frames = frames, warmup = warmup
             if runsTask {
@@ -147,14 +162,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             let copyBodies = scene.bodyCount / worlds
             func trackedPositions() -> [SIMD3<Float>] {
                 guard let task else { return [] }
-                // Every body's record, read once: the tracked body's position in each copy.
-                let records = poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount)
-                return records.withUnsafeBytes { bytes -> [SIMD3<Float>] in
-                    (0..<worlds).map { copy -> SIMD3<Float> in
-                        let body = copy * copyBodies + task.body
-                        let record: SIMD4<Float> = bytes.loadUnaligned(fromByteOffset: body * 32, as: SIMD4<Float>.self)
-                        return SIMD3<Float>(record.x, record.y, record.z)
-                    }
+                return (0..<worlds).map { world in
+                    solver.bodyFrame(independent ? task.body : world * copyBodies + task.body,
+                                     world: independent ? world : 0).position
                 }
             }
             let trackedStart = trackedPositions()
@@ -187,8 +197,8 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                 }
             }
             times.sort()
-            let poses = poseRecords(of: solver, scene: scene, bodies: 0..<scene.bodyCount)
-            let finite = poses.withUnsafeBytes { $0.bindMemory(to: Float.self).allSatisfy(\.isFinite) }
+            let finite = (0..<batch).allSatisfy { solver.bodyPoses(world: $0).allSatisfy(\.isFinite) }
+            guard finite else { fail("\(scene.name) has nonfinite final poses") }
             let statistics = solver.statistics
             let name = scene.name.padding(toLength: 16, withPad: " ", startingAt: 0)
             let over = times.filter { $0 > 5 }.count
@@ -205,6 +215,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                 String(
                     format: "    wall %.2f ms per frame over %d frames, %.0f world-frames per second",
                     wall * 1000 / Double(frames), frames, Double(worlds * frames) / wall))
+            print(String(format: "wall_mean_ms=%.6f", wall * 1000 / Double(frames)))
             if let task {
                 var passed = 0, lifted = 0, worstError: Float = 0, leastRise = Float.infinity
                 for (copy, position) in trackedPositions().enumerated() {
@@ -222,6 +233,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                         format:
                             "    task: %d of %d copies lifted the tracked body 0.25 m, %d placed it (worst error %.3f m, least rise %.3f m)%@",
                         lifted, worlds, passed, worstError, leastRise, runsTask ? "" : "; --task runs the whole path"))
+                if runsTask && passed != worlds { fail("placement task failed") }
             }
             solver.requireCapacity()
             if profiled > 0 {
@@ -268,7 +280,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     to: URL(fileURLWithPath: posesPath))
             }
         } catch {
-            print("\(URL(fileURLWithPath: folder).lastPathComponent): \(error)")
+            fail("\(folder): \(error)")
         }
     }
     exit(0)

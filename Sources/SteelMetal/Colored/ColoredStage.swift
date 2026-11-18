@@ -116,7 +116,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
 enum ColoredStepCode {
     /// Threads of the solve's threadgroup, of the loops that run over many threadgroups, of the
     /// refresh stage's one threadgroup and of the grid's prefix sum.
-    static let solveThreads = 256, wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
+    static let solveThreads = 256
+    static let wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
     /// Passes of the body-pair reduction.
     static let reducePasses = 8
 

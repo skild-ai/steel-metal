@@ -69,7 +69,15 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
                        device atomic_uint* counters [[buffer(4)]],
                        device atomic_uint* grid [[buffer(5)]],
                        constant StepParams& params [[buffer(15)]],
-                       uint3 cell [[thread_position_in_grid]]) {
+                       uint3 cell [[thread_position_in_grid]],
+                       uint3 batchGroup [[threadgroup_position_in_grid]],
+                       constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    poses = batch_const_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_const_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    grid = batch_plane(grid, planeStrides[5], batchGroup.z);
     const uint shape = cell.x;
     if (shape >= NS || load(&counters[3]) == 0u) {
         return;
@@ -115,7 +123,12 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
 // Each bucket's first entry: the running sum of the counts, over one threadgroup.
 kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],
                          device atomic_uint* grid [[buffer(5)]],
-                         uint worker [[thread_index_in_threadgroup]]) {
+                         uint worker [[thread_index_in_threadgroup]],
+                         uint3 batchGroup [[threadgroup_position_in_grid]],
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    grid = batch_plane(grid, planeStrides[5], batchGroup.z);
     threadgroup uint group_sums[offset_threads / 32u];
     if (load(&counters[3]) == 0u) {
         return;
@@ -147,7 +160,12 @@ kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],
 
 kernel void grid_fill(device atomic_uint* counters [[buffer(4)]],
                       device atomic_uint* grid [[buffer(5)]],
-                      uint3 cell [[thread_position_in_grid]]) {
+                      uint3 cell [[thread_position_in_grid]],
+                      uint3 batchGroup [[threadgroup_position_in_grid]],
+                      constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    grid = batch_plane(grid, planeStrides[5], batchGroup.z);
     const uint shape = cell.x;
     if (shape >= NS || load(&counters[3]) == 0u) {
         return;
@@ -282,7 +300,17 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
                         device uint2* pairs [[buffer(5)]],
                         device atomic_uint* grid [[buffer(6)]],
                         constant StepParams& params [[buffer(15)]],
-                        uint3 cell [[thread_position_in_grid]]) {
+                        uint3 cell [[thread_position_in_grid]],
+                        uint3 batchGroup [[threadgroup_position_in_grid]],
+                        constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_const_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_const_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    pairs = batch_plane(pairs, planeStrides[5], batchGroup.z);
+    grid = batch_plane(grid, planeStrides[6], batchGroup.z);
     // counters[3] says whether contacts are detected this substep (Solve.metal); a host that
     // dispatches the detection stages in every substep relies on this.
     if (cell.x >= NS || cell.y > grid_levels || load(&counters[3]) == 0u) {

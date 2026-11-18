@@ -17,7 +17,13 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
                         device float4* poses [[buffer(2)]],
                         const device float4* twists [[buffer(3)]],
                         constant StepParams& params [[buffer(15)]],
-                        uint3 cell [[thread_position_in_grid]]) {
+                        uint3 cell [[thread_position_in_grid]],
+                        uint3 batchGroup [[threadgroup_position_in_grid]],
+                        constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_const_plane(twists, planeStrides[3], batchGroup.z);
     const uint shape = cell.x;
     if (shape >= NS) {
         return;

@@ -348,7 +348,20 @@ static inline void open_refresh(device atomic_uint* counters,
 // counted, then whatever the coloring rounds dispatched over many threadgroups left uncolored.
 kernel void contact_refresh(REFRESH_ARGUMENTS,
                             constant PrepareStep& step [[buffer(16)]],
-                            uint worker [[thread_index_in_threadgroup]]) {
+                            uint worker [[thread_index_in_threadgroup]],
+                            uint3 batchGroup [[threadgroup_position_in_grid]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    poses = batch_const_plane(poses, planeStrides[2], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    candidates = batch_plane(candidates, planeStrides[12], batchGroup.z);
+    color_scratch = batch_plane(color_scratch, planeStrides[13], batchGroup.z);
+    count_scratch = batch_plane(count_scratch, planeStrides[14], batchGroup.z);
+    coloring_work = batch_plane(coloring_work, planeStrides[5], batchGroup.z);
     threadgroup atomic_uint bodies_carrying[NCOL + 1u]; // bodies by the contacts they carry
     threadgroup uint palette;
     const Refresh stage{scene_f,      poses,         contacts,      schedule,
@@ -376,7 +389,19 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
 kernel void refresh_wide(REFRESH_ARGUMENTS,
                          constant PrepareStep& step [[buffer(16)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         uint worker [[thread_index_in_threadgroup]]) {
+                         uint worker [[thread_index_in_threadgroup]],
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    contacts = batch_plane(contacts, planeStrides[6], group.z);
+    schedule = batch_plane(schedule, planeStrides[7], group.z);
+    stats = batch_plane(stats, planeStrides[11], group.z);
+    candidates = batch_plane(candidates, planeStrides[12], group.z);
+    color_scratch = batch_plane(color_scratch, planeStrides[13], group.z);
+    count_scratch = batch_plane(count_scratch, planeStrides[14], group.z);
+    coloring_work = batch_plane(coloring_work, planeStrides[5], group.z);
     if (load(&schedule[S_META + 4u]) == 0u) {
         return;
     }
@@ -416,7 +441,20 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
 #else
 
 // One threadgroup of refresh_threads threads.
-kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_threadgroup]]) {
+kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_threadgroup]],
+                            uint3 batchGroup [[threadgroup_position_in_grid]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    poses = batch_const_plane(poses, planeStrides[2], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    candidates = batch_plane(candidates, planeStrides[12], batchGroup.z);
+    color_scratch = batch_plane(color_scratch, planeStrides[13], batchGroup.z);
+    count_scratch = batch_plane(count_scratch, planeStrides[14], batchGroup.z);
+    coloring_work = batch_plane(coloring_work, planeStrides[5], batchGroup.z);
 #if BIG
     device uint* body_colors = color_scratch;
     device atomic_uint* contacts_of_body = count_scratch;
@@ -462,7 +500,12 @@ kernel void contact_update(const device float4* poses [[buffer(2)]],
                            const device float4* candidates [[buffer(12)]],
                            constant uint& groups [[buffer(16)]],
                            uint3 group [[threadgroup_position_in_grid]],
-                           uint worker [[thread_index_in_threadgroup]]) {
+                           uint worker [[thread_index_in_threadgroup]],
+                           constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    contacts = batch_plane(contacts, planeStrides[6], group.z);
+    candidates = batch_const_plane(candidates, planeStrides[12], group.z);
     const uint found = uint(candidates[0].x), stride = groups * wide_threads;
     for (uint c = group.x * wide_threads + worker; c < found; c += stride) {
         const uint o = 1u + c * candidate_records;

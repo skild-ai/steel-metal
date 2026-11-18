@@ -56,6 +56,7 @@ let usage = """
                          command buffers, encoders, pipelines and per-stage debug groups are
                          labelled. Runs instead of the timing.
       --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
+      --mass-matrix-interval <n>  refresh the serial mass matrix every n physics substeps
       --iterations <n>   override the position iterations of the scene
       --substeps <n>     override the substeps of a frame (the frame keeps its length)
       --contacts-every-substep   collide before every substep (the historical cadence) instead of
@@ -91,6 +92,7 @@ var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
 var contactSource = SceneContactSource.automatic
+var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
@@ -150,6 +152,10 @@ while !arguments.isEmpty {
     case "--worlds": worlds = max(1, int())
     case "--capture-gputrace": capturePath = value()
     case "--capture-step": captureStep = int()
+    case "--mass-matrix-interval":
+        let interval = int()
+        guard interval >= 1 else { fail("--mass-matrix-interval must be positive") }
+        massMatrixInterval = interval
     case "--iterations": iterationOverride = max(1, int())
     case "--substeps": substepOverride = max(1, int())
     case "--contacts-every-substep": everySubstep = true
@@ -179,7 +185,6 @@ struct Workload {
     var contacts: DemoContacts?
     var substeps: Int
     var dt: Float
-    var iterations: String
     /// Runs once a frame: a scene folder's baked joint targets.
     var controller: Controller?
     var pathFrames = 0
@@ -201,8 +206,7 @@ func load() throws -> Workload {
             name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
             options: compiled.options, capacity: compiled.capacity,
             contacts: compiled.contacts.map(DemoContacts.init(binding:)),
-            substeps: compiled.substeps, dt: Float(compiled.dt),
-            iterations: "\(compiled.options.iterations)+\(compiled.options.velocityIterations)")
+            substeps: compiled.substeps, dt: Float(compiled.dt))
         if !scene.targets.isEmpty {
             workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
             workload.pathFrames = scene.targets.frames
@@ -236,8 +240,7 @@ func load() throws -> Workload {
     return Workload(
         name: entry.name, model: compiled.model, state: compiled.initialState, options: options,
         capacity: setup.initialCapacity(for: compiled), contacts: try setup.contacts(for: compiled),
-        substeps: configuration.substeps, dt: setup.solverDt,
-        iterations: "\(options.iterations)+\(options.velocityIterations)")
+        substeps: configuration.substeps, dt: setup.solverDt)
 }
 
 func median(_ values: [Double]) -> Double {
@@ -275,10 +278,12 @@ if rowsPerWorld != nil || contactPairsPerWorld != nil {
 var peakRows = 0, peakContactPairs = 0
 var hostState = workload.state
 var options = workload.options
+if let massMatrixInterval { options.massMatrixInterval = massMatrixInterval }
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
 if reducesContacts { options.contactReduction = true }
 if noPatchWrenches { options.patchWrenchContacts = false }
+let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"
 
 /// The solver a frame steps: the one `DemoSolver` makes (exactly what the viewer runs), or the
 /// resident loop and the Metal solver built the way `DemoSolver` builds them, which expose the
@@ -301,6 +306,9 @@ func makeSolver() throws -> Stepper {
     if let contacts = workload.contacts, eligible {
         let producer = try contacts.binding.makeGPUProducer(
             maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
+        if let count = producer.precomputedPairCount {
+            print("broad phase precomputed \(count) topology-allowed collider pairs")
+        }
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
@@ -330,7 +338,8 @@ if mode == .colored {
     }
 }
 var solver: Stepper
-do { solver = try makeSolver() } catch { fail("solver: \(error)") }
+// Drain temporary Metal ownership promptly, including the solver discarded on a capacity retry.
+do { solver = try autoreleasepool { try makeSolver() } } catch { fail("solver: \(error)") }
 
 func advance(_ steps: Int) throws -> Double {
     switch solver {
@@ -378,18 +387,18 @@ func frame() throws -> (Double, Double) {
             framesRun += 1
             if perSubstep {
                 for _ in 0..<workload.substeps {
-                    gpu += try advance(1)
+                    gpu += try autoreleasepool { try advance(1) }
                     try download()
                 }
             } else {
-                gpu = try advance(workload.substeps)
+                gpu = try autoreleasepool { try advance(workload.substeps) }
                 try download()
             }
             return (seconds(clock.now - start), gpu)
         } catch {
             guard let demanded = DemoSolver.rowOverflowDemand(error) else { throw error }
             capacity = DemoSetup.grown(capacity, demanded: demanded)
-            solver = try makeSolver()
+            solver = try autoreleasepool { try makeSolver() }
         }
     }
     throw DemoRunError.invalidConfiguration("row capacity kept overflowing")
@@ -471,7 +480,10 @@ do {
                 try r.run(steps: workload.substeps, dt: workload.dt, waitUntilCompleted: false)
             }
             try r.synchronize()
+            try download()
             let perFrame = seconds(clock.now - start) / Double(frames)
+            peakRows = max(peakRows, r.lastRunRowDemand.max() ?? 0)
+            peakContactPairs = max(peakContactPairs, r.lastRunContactPairDemand.max() ?? 0)
             wall += Array(repeating: perFrame, count: frames)
             gpu += Array(repeating: .nan, count: frames)
             continue
@@ -493,7 +505,7 @@ do {
 }
 
 /// FNV-1a over the bits of q and qd after the timed frames: equal hashes mean bitwise-equal
-/// trajectories for runs with the same frame counts.
+/// final states (subject to hash collisions).
 func stateHash() -> String {
     try? download()
     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -530,7 +542,7 @@ if json {
         "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": backend.description,
         "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
-        "iterations": workload.iterations, "path": path, "frames": wall.count,
+        "massMatrixInterval": options.massMatrixInterval, "iterations": reportedIterations, "path": path, "frames": wall.count,
         "wall_ms_per_frame": wallFrame, "gpu_ms_per_frame": gpuFrame,
         "wall_ms_per_step": wallFrame / substeps, "gpu_ms_per_step": gpuFrame / substeps,
         "wall_ms_per_frame_p10": percentile(wall, 0.1) * 1e3, "wall_ms_per_frame_p90": percentile(wall, 0.9) * 1e3,
@@ -565,7 +577,7 @@ if json {
             + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
             + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
     print(
-        "schedule    \(workload.substeps) substeps of \(workload.dt) s, iterations \(workload.iterations), "
+        "schedule    \(workload.substeps) substeps of \(workload.dt) s, iterations \(reportedIterations), mass matrix every \(options.massMatrixInterval) substep(s), "
             + "cadence \(perSubstep ? "one advance per substep" : "one advance per frame"), rows/world \(capacity.maxRowsPerWorld)"
     )
     print(

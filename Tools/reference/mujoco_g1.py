@@ -15,6 +15,7 @@ has at the end.
 import argparse
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mujoco
@@ -52,36 +53,83 @@ def main():
     parser.add_argument("--threads", type=int, default=os.cpu_count())
     parser.add_argument("--control-steps", type=int, default=50)
     parser.add_argument("--dt", type=float, default=0.005, help="physics step; a control step is 20 ms")
+    parser.add_argument("--final-state-only", action="store_true",
+                        help="step each world with native mj_step and retain only its final state")
+    parser.add_argument("--pelvis-height", type=float, default=0.79,
+                        help="initial pelvis height in metres (Steel g1_boxes uses 0.793)")
     arguments = parser.parse_args()
-    model = scene(arguments.g1, arguments.dt)
+    if min(arguments.worlds, arguments.threads, arguments.control_steps) < 1:
+        parser.error("worlds, threads and control steps must be positive")
+    if not np.isfinite(arguments.dt) or arguments.dt <= 0 or not np.isfinite(arguments.pelvis_height):
+        parser.error("dt must be positive and dt and pelvis height must be finite")
     per_control = round(0.02 / arguments.dt)
+    if per_control < 1 or not np.isclose(per_control * arguments.dt, 0.02, rtol=0, atol=1e-12):
+        parser.error("a 20 ms control frame must contain an integer number of physics steps")
+    model = scene(arguments.g1, arguments.dt)
     data = mujoco.MjData(model)
     # Stand: the pelvis at its standing height, every joint at zero, the servos holding that.
     mujoco.mj_resetData(model, data)
-    data.qpos[2] = 0.79
+    data.qpos[2] = arguments.pelvis_height
     mujoco.mj_forward(model, data)
     state_size = mujoco.mj_stateSize(model, mujoco.mjtState.mjSTATE_FULLPHYSICS)
     state = np.zeros(state_size)
     mujoco.mj_getState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
     hinge_q = data.qpos[7 : 7 + model.nu].copy()
     worlds, steps = arguments.worlds, per_control * arguments.control_steps
-    initial = np.tile(state, (worlds, 1))
-    control = np.tile(hinge_q, (worlds, steps, 1))
     datas = [mujoco.MjData(model) for _ in range(arguments.threads)]
-    with mujoco.rollout.Rollout(nthread=arguments.threads) as rollout:
-        rollout.rollout(model, datas, initial, control[:, :per_control], nstep=per_control)  # warm
-        start = time.perf_counter()
-        states, _ = rollout.rollout(model, datas, initial, control, nstep=steps)
-        seconds = time.perf_counter() - start
+    if arguments.final_state_only:
+        # The G1 controller holds a constant target. A native multistep call per
+        # world needs only the final state, like the resident Metal benchmark.
+        final = np.empty((worlds, state_size))
+
+        def advance(worker, count):
+            local = datas[worker]
+            for w in range(worker, worlds, len(datas)):
+                mujoco.mj_resetData(model, local)
+                mujoco.mj_setState(model, local, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
+                local.ctrl[:] = hinge_q
+                mujoco.mj_step(model, local, nstep=count)
+                mujoco.mj_getState(model, local, final[w], mujoco.mjtState.mjSTATE_FULLPHYSICS)
+
+        with ThreadPoolExecutor(max_workers=len(datas)) as pool:
+            def run(count):
+                jobs = [pool.submit(advance, i, count) for i in range(len(datas))]
+                for job in jobs:
+                    job.result()
+
+            run(per_control)
+            start = time.perf_counter()
+            run(steps)
+            seconds = time.perf_counter() - start
+        if not np.isfinite(final).all() or not np.allclose(final[:, 0], state[0] + steps * model.opt.timestep, rtol=1e-10, atol=1e-12):
+            raise SystemExit("invalid final G1 state or simulation clock")
+    else:
+        initial = np.tile(state, (worlds, 1))
+        control = np.tile(hinge_q, (worlds, steps, 1))
+        with mujoco.rollout.Rollout(nthread=arguments.threads) as rollout:
+            rollout.rollout(model, datas, initial, control[:, :per_control], nstep=per_control)
+            start = time.perf_counter()
+            states, _ = rollout.rollout(model, datas, initial, control, nstep=steps)
+            seconds = time.perf_counter() - start
+        # A divergent rollout can repeat its last good state. Validate outside
+        # the timed region, using bounded world batches.
+        clock = state[0] + np.arange(1, steps + 1) * model.opt.timestep
+        for batch in range(0, worlds, 64):
+            samples = states[batch:batch + 64]
+            if not np.isfinite(samples).all() or not np.allclose(samples[:, :, 0], clock, rtol=1e-10, atol=1e-12):
+                raise SystemExit(f"invalid G1 state or simulation clock in batch starting at world {batch}")
+        final = states[:, -1]
+    heights = final[:, 3]  # FULLPHYSICS begins with time followed by qpos.
     physics = worlds * steps / seconds
     probe = mujoco.MjData(model)
-    mujoco.mj_setState(model, probe, states[0, -1], mujoco.mjtState.mjSTATE_FULLPHYSICS)
+    mujoco.mj_setState(model, probe, final[0], mujoco.mjtState.mjSTATE_FULLPHYSICS)
     mujoco.mj_forward(model, probe)
     print(
         f"MuJoCo {mujoco.__version__}, G1 + floor + 2 boxes, nq {model.nq} nv {model.nv} ngeom {model.ngeom}, "
         f"dt {arguments.dt * 1000:g} ms, solver {mujoco.mjtSolver(model.opt.solver).name} iterations {model.opt.iterations}, "
-        f"{worlds} worlds on {arguments.threads} threads: {physics:,.0f} physics steps/s, "
-        f"{physics / per_control:,.0f} control steps/s; pelvis z {probe.qpos[2]:.3f}, contacts {probe.ncon}"
+        f"output {'final' if arguments.final_state_only else 'trajectory'}, {worlds} worlds on {arguments.threads} threads: {physics:,.0f} physics steps/s, "
+        f"{physics / per_control:,.0f} control steps/s; pelvis z {probe.qpos[2]:.3f}, contacts {probe.ncon}, "
+        f"all-world final pelvis z {heights.min():.6f}..{heights.max():.6f} m"
     )
 
 

@@ -72,3 +72,17 @@ extension ColoredSceneInput {
         return batch
     }
 }
+
+extension ColoredScenePacker {
+    /// Packs replicas into independent mutable buffer planes when their base fits a single
+    /// workgroup. Callers that need one spatial coordinate system can request a shared layout.
+    public static func packReplicas(
+        _ input: ColoredSceneInput, worlds: Int, spacing: Double? = nil, sharedLayout: Bool = false
+    ) throws -> (scene: ColoredPackedScene, batchWorlds: Int) {
+        if worlds > 1, !sharedLayout, spacing == nil, input.control == nil, input.replicas == 1 {
+            let base = try pack(input)
+            if base.constants["WIDE"] == 0 { return (base, worlds) }
+        }
+        return (try pack(input.replicated(worlds: worlds, spacing: spacing)), 1)
+    }
+}

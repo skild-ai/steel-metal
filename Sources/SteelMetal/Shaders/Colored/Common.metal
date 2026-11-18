@@ -9,6 +9,18 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Independent worlds occupy aligned buffer planes. Strides are bytes, indexed by
+// the kernel's buffer binding. Immutable scene tables use zero stride. Each
+// dispatch's z dimension is the world; the existing x/y indices remain local.
+template <typename T>
+inline device T* batch_plane(device T* base, ulong byte_stride, uint world) {
+    return reinterpret_cast<device T*>(reinterpret_cast<device uchar*>(base) + byte_stride * ulong(world));
+}
+template <typename T>
+inline const device T* batch_const_plane(const device T* base, ulong byte_stride, uint world) {
+    return reinterpret_cast<const device T*>(reinterpret_cast<const device uchar*>(base) + byte_stride * ulong(world));
+}
+
 // One block per substep. The host writes it; kernels only read it.
 struct StepParams {
     float dt;

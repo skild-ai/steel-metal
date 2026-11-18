@@ -1,6 +1,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef STEEL_EXPERIMENT
+#define STEEL_EXPERIMENT 0
+#endif
+
+#if !STEEL_FACTOR_ROWS                                                                                                 \
+    && (STEEL_EXPERIMENT == 60 || STEEL_EXPERIMENT == 61 || STEEL_EXPERIMENT == 68 || STEEL_EXPERIMENT == 69           \
+        || STEEL_EXPERIMENT == 70)
+#error Inline row experiments require STEEL_FACTOR_ROWS
+#endif
+
 #ifndef STEEL_HAS_LINKED_FLOW
 #define STEEL_HAS_LINKED_FLOW 0
 #endif
@@ -1263,7 +1273,7 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
 // deepest, the farthest from it, the widest triangle and the point across its
 // first edge. The rest are switched off (normal.w = 0) in place, so a kept
 // contact keeps its own pair, slot, warm start and anchor. Contacts in no group
-// stay on. One thread a world, in pair order: deterministic.
+// stay on. The first shape pair for each body pair owns its disjoint staged slots.
 constant constexpr int REDUCE_KEEP = 4;
 constant constexpr int REDUCE_GROUPS = 4;
 constant constexpr float REDUCE_COS = 0.95f;
@@ -1274,164 +1284,241 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
                                   const device int* pairBodyB [[buffer(3)]],
                                   device StagedPair* staged [[buffer(4)]],
                                   const device int* sourcePairOfPair [[buffer(5)]],
-                                  uint w [[thread_position_in_grid]]) {
-    if (w >= P.worldCount)
+                                  const device int* pairWorld [[buffer(6)]],
+                                  uint pair [[thread_position_in_grid]]) {
+    if (pair >= P.pairCount || sourcePairOfPair[pair] < 0)
         return;
+    int leader = int(pair);
+    int w = pairWorld[pair];
     const int first = worldPairStart[w], end = worldPairStart[w + 1];
-    for (int leader = first; leader < end; leader++) {
-        if (sourcePairOfPair[leader] < 0)
-            continue;
-        int lo = min(pairBodyA[leader], pairBodyB[leader]), hi = max(pairBodyA[leader], pairBodyB[leader]);
-        bool repeated = false;
-        for (int q = first; q < leader && !repeated; q++)
-            repeated = sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
-                       && max(pairBodyA[q], pairBodyB[q]) == hi;
-        if (repeated)
-            continue;
-        // The group's contacts: every active slot of the pairs between these two bodies, normals
-        // turned to point from `lo` to `hi`.
+    int lo = min(pairBodyA[leader], pairBodyB[leader]), hi = max(pairBodyA[leader], pairBodyB[leader]);
+    bool repeated = false;
+    for (int q = first; q < leader && !repeated; q++)
+        repeated = sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                   && max(pairBodyA[q], pairBodyB[q]) == hi;
+    if (repeated)
+        return;
+    // The group's contacts: every active slot of the pairs between these two bodies, normals
+    // turned to point from `lo` to `hi`.
 #define REDUCE_FOR_EACH(BODY)                                                                                          \
-    for (int q = leader; q < end; q++) {                                                                               \
-        if (sourcePairOfPair[q] < 0 || min(pairBodyA[q], pairBodyB[q]) != lo || max(pairBodyA[q], pairBodyB[q]) != hi) \
-            continue;                                                                                                  \
-        float flip = pairBodyA[q] == lo ? 1.0f : -1.0f;                                                                \
-        for (int k = 0; k < SLOTS_PER_PAIR; k++) {                                                                     \
-            device StagedContact& c = staged[q].contacts[k];                                                           \
-            if (c.normal.w == 0)                                                                                       \
-                continue;                                                                                              \
-            int id = q * SLOTS_PER_PAIR + k;                                                                           \
-            float3 n = flip * c.normal.xyz;                                                                            \
-            float3 point = 0.5f * (c.pointA.xyz + c.pointB.xyz);                                                       \
-            float gap = dot(c.normal.xyz, c.pointB.xyz - c.pointA.xyz);                                                \
-            BODY                                                                                                       \
-        }                                                                                                              \
-    }
-        // Only bodies touching through more than one shape pair: a single shape pair's manifold is
-        // already the narrow phase's (a box face on a box keeps its eight clipped points).
-        int active = 0, sources = 0;
-        for (int q = leader; q < end; q++)
-            sources += sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
-                       && max(pairBodyA[q], pairBodyB[q]) == hi;
-        REDUCE_FOR_EACH({ active++; (void)id; (void)n; (void)point; (void)gap; })
-        if (sources < 2 || active <= REDUCE_KEEP)
-            continue;
-        float3 groupNormal[REDUCE_GROUPS];
-        int kept[REDUCE_GROUPS * REDUCE_KEEP];
-        int groups = 0;
-        for (int i = 0; i < REDUCE_GROUPS * REDUCE_KEEP; i++)
-            kept[i] = -1;
-        // The group a contact belongs to: the first whose normal it is near (groups found so far).
-#define REDUCE_GROUP_OF(N, OUT)                                                                                        \
-    OUT = -1;                                                                                                          \
-    for (int g2 = 0; g2 < groups; g2++)                                                                                \
-        if (dot(N, groupNormal[g2]) >= REDUCE_COS) {                                                                   \
-            OUT = g2;                                                                                                  \
-            break;                                                                                                     \
+for (int q = leader; q < end; q++) {                                                                               \
+    if (sourcePairOfPair[q] < 0 || min(pairBodyA[q], pairBodyB[q]) != lo || max(pairBodyA[q], pairBodyB[q]) != hi) \
+        continue;                                                                                                  \
+    float flip = pairBodyA[q] == lo ? 1.0f : -1.0f;                                                                \
+    for (int k = 0; k < SLOTS_PER_PAIR; k++) {                                                                     \
+        device StagedContact& c = staged[q].contacts[k];                                                           \
+        if (c.normal.w == 0)                                                                                       \
+            continue;                                                                                              \
+        int id = q * SLOTS_PER_PAIR + k;                                                                           \
+        float3 n = flip * c.normal.xyz;                                                                            \
+        float3 point = 0.5f * (c.pointA.xyz + c.pointB.xyz);                                                       \
+        float gap = dot(c.normal.xyz, c.pointB.xyz - c.pointA.xyz);                                                \
+        BODY                                                                                                       \
+    }                                                                                                              \
+}
+    // Only bodies touching through more than one shape pair: a single shape pair's manifold is
+    // already the narrow phase's (a box face on a box keeps its eight clipped points).
+    int active = 0, sources = 0;
+    for (int q = leader; q < end; q++)
+        sources += sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                   && max(pairBodyA[q], pairBodyB[q]) == hi;
+    if (sources < 2)
+        return;
+    // Common compound-foot contacts all share the deepest point's normal group.
+    // For a small group, keep its witnesses in slot order while scoring the same
+    // four support points as the general multi-normal walk below.
+    constexpr int shortLimit = 16;
+    float3 points[shortLimit];
+    float3 normals[shortLimit];
+    int slots[shortLimit];
+    int deepestSlot = 0;
+    float minimumGap = INFINITY;
+    REDUCE_FOR_EACH({
+        if (active < shortLimit) {
+            points[active] = point;
+            normals[active] = n;
+            slots[active] = id;
+            if (gap < minimumGap) {
+                minimumGap = gap;
+                deepestSlot = active;
+            }
         }
-        for (; groups < REDUCE_GROUPS; groups++) {
-            // Deepest contact in no group yet: the next group's reference.
-            int deepest = -1;
-            float deepestGap = INFINITY;
-            float3 deepestNormal = 0, deepestPoint = 0;
-            REDUCE_FOR_EACH({
-                int g;
-                REDUCE_GROUP_OF(n, g)
-                if (g < 0 && gap < deepestGap) {
-                    deepestGap = gap;
-                    deepest = id;
-                    deepestNormal = n;
-                    deepestPoint = point;
-                }
-            })
-            if (deepest < 0)
-                break;
-            groupNormal[groups] = deepestNormal;
-            int me = groups;
-            thread int* keep = kept + me * REDUCE_KEEP;
-            keep[0] = deepest;
-            float3 nr = deepestNormal, p1 = deepestPoint;
-            // Farthest from the deepest, in the contact plane.
-            float best = -1;
-            float3 p2 = p1;
-            int groupsSoFar = groups + 1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                float3 d = point - p1;
-                d -= dot(d, nr) * nr;
-                float score = dot(d, d);
-                if (g == me && id != deepest && score > best) {
-                    best = score;
-                    keep[1] = id;
-                    p2 = point;
-                }
-            })
-            // Widest triangle with those two, then the point across its first edge.
-            float side = 0;
-            best = -1;
-            float3 edge = p2 - p1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                float area = dot(cross(edge, point - p1), nr);
-                if (g == me && id != keep[0] && id != keep[1] && fabs(area) > best) {
+        active++;
+    })
+    if (active <= REDUCE_KEEP)
+        return;
+    if (active <= shortLimit) {
+        float3 nr = normals[deepestSlot], origin = points[deepestSlot];
+        bool single = true;
+        int farthest = -1;
+        float farScore = -1;
+        for (int k = 0; k < active; k++) {
+            single = single && dot(normals[k], nr) >= REDUCE_COS;
+            float3 d = points[k] - origin;
+            d -= dot(d, nr) * nr;
+            float score = dot(d, d);
+            if (k != deepestSlot && score > farScore) {
+                farthest = k;
+                farScore = score;
+            }
+        }
+        if (single && farthest >= 0) {
+            float3 edge = points[farthest] - origin;
+            int widest = -1;
+            float best = -1, side = 0;
+            for (int k = 0; k < active; k++) {
+                float area = dot(cross(edge, points[k] - origin), nr);
+                if (k != deepestSlot && k != farthest && fabs(area) > best) {
                     best = fabs(area);
-                    keep[2] = id;
                     side = area;
+                    widest = k;
                 }
-            })
+            }
+            int across = -1, fallback = -1;
+            float far = -1;
             best = -1;
-            int fallback = -1;
-            float fallbackScore = -1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                if (g == me && id != keep[0] && id != keep[1] && id != keep[2]) {
-                    float area = dot(cross(edge, point - p1), nr);
-                    if (area * side < 0 && fabs(area) > best) {
-                        best = fabs(area);
-                        keep[3] = id;
-                    }
-                    float3 d = point - p1;
-                    d -= dot(d, nr) * nr;
-                    if (dot(d, d) > fallbackScore) {
-                        fallbackScore = dot(d, d);
-                        fallback = id;
-                    }
+            for (int k = 0; k < active; k++) {
+                if (k == deepestSlot || k == farthest || k == widest)
+                    continue;
+                float3 d = points[k] - origin;
+                float area = dot(cross(edge, d), nr);
+                if (area * side < 0 && fabs(area) > best) {
+                    best = fabs(area);
+                    across = k;
                 }
-            })
-            if (keep[3] < 0)
-                keep[3] = fallback;
+                d -= dot(d, nr) * nr;
+                if (dot(d, d) > far) {
+                    far = dot(d, d);
+                    fallback = k;
+                }
+            }
+            if (across < 0)
+                across = fallback;
+            for (int k = 0; k < active; k++) {
+                if (k == deepestSlot || k == farthest || k == widest || k == across)
+                    continue;
+                int id = slots[k];
+                staged[id / SLOTS_PER_PAIR].contacts[id % SLOTS_PER_PAIR].normal.w = 0;
+            }
+            return;
         }
-        // Switch off every grouped contact that was not kept.
+    }
+    float3 groupNormal[REDUCE_GROUPS];
+    int kept[REDUCE_GROUPS * REDUCE_KEEP];
+    int groups = 0;
+    for (int i = 0; i < REDUCE_GROUPS * REDUCE_KEEP; i++)
+        kept[i] = -1;
+    // The group a contact belongs to: the first whose normal it is near (groups found so far).
+#define REDUCE_GROUP_OF(N, OUT)                                                                                        \
+OUT = -1;                                                                                                          \
+for (int g2 = 0; g2 < groups; g2++)                                                                                \
+    if (dot(N, groupNormal[g2]) >= REDUCE_COS) {                                                                   \
+        OUT = g2;                                                                                                  \
+        break;                                                                                                     \
+    }
+    for (; groups < REDUCE_GROUPS; groups++) {
+        // Deepest contact in no group yet: the next group's reference.
+        int deepest = -1;
+        float deepestGap = INFINITY;
+        float3 deepestNormal = 0, deepestPoint = 0;
         REDUCE_FOR_EACH({
             int g;
             REDUCE_GROUP_OF(n, g)
-            if (g >= 0) {
-                bool keepIt = false;
-                for (int j = 0; j < REDUCE_KEEP; j++)
-                    keepIt = keepIt || kept[g * REDUCE_KEEP + j] == id;
-                if (!keepIt)
-                    c.normal.w = 0;
+            if (g < 0 && gap < deepestGap) {
+                deepestGap = gap;
+                deepest = id;
+                deepestNormal = n;
+                deepestPoint = point;
             }
-            (void)gap;
-            (void)point;
         })
+        if (deepest < 0)
+            break;
+        groupNormal[groups] = deepestNormal;
+        int me = groups;
+        thread int* keep = kept + me * REDUCE_KEEP;
+        keep[0] = deepest;
+        float3 nr = deepestNormal, p1 = deepestPoint;
+        // Farthest from the deepest, in the contact plane.
+        float best = -1;
+        float3 p2 = p1;
+        int groupsSoFar = groups + 1;
+        REDUCE_FOR_EACH({
+            int g = -1;
+            for (int g2 = 0; g2 < groupsSoFar; g2++)
+                if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                    g = g2;
+                    break;
+                }
+            float3 d = point - p1;
+            d -= dot(d, nr) * nr;
+            float score = dot(d, d);
+            if (g == me && id != deepest && score > best) {
+                best = score;
+                keep[1] = id;
+                p2 = point;
+            }
+        })
+        // Widest triangle with those two, then the point across its first edge.
+        float side = 0;
+        best = -1;
+        float3 edge = p2 - p1;
+        REDUCE_FOR_EACH({
+            int g = -1;
+            for (int g2 = 0; g2 < groupsSoFar; g2++)
+                if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                    g = g2;
+                    break;
+                }
+            float area = dot(cross(edge, point - p1), nr);
+            if (g == me && id != keep[0] && id != keep[1] && fabs(area) > best) {
+                best = fabs(area);
+                keep[2] = id;
+                side = area;
+            }
+        })
+        best = -1;
+        int fallback = -1;
+        float fallbackScore = -1;
+        REDUCE_FOR_EACH({
+            int g = -1;
+            for (int g2 = 0; g2 < groupsSoFar; g2++)
+                if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
+                    g = g2;
+                    break;
+                }
+            if (g == me && id != keep[0] && id != keep[1] && id != keep[2]) {
+                float area = dot(cross(edge, point - p1), nr);
+                if (area * side < 0 && fabs(area) > best) {
+                    best = fabs(area);
+                    keep[3] = id;
+                }
+                float3 d = point - p1;
+                d -= dot(d, nr) * nr;
+                if (dot(d, d) > fallbackScore) {
+                    fallbackScore = dot(d, d);
+                    fallback = id;
+                }
+            }
+        })
+        if (keep[3] < 0)
+            keep[3] = fallback;
+    }
+    // Switch off every grouped contact that was not kept.
+    REDUCE_FOR_EACH({
+        int g;
+        REDUCE_GROUP_OF(n, g)
+        if (g >= 0) {
+            bool keepIt = false;
+            for (int j = 0; j < REDUCE_KEEP; j++)
+                keepIt = keepIt || kept[g * REDUCE_KEEP + j] == id;
+            if (!keepIt)
+                c.normal.w = 0;
+        }
+        (void)gap;
+        (void)point;
+    })
 #undef REDUCE_GROUP_OF
 #undef REDUCE_FOR_EACH
-    }
 }
 
 // Contact reuse across substeps. After a detection, each active witness
@@ -2525,8 +2612,26 @@ inline void steel_contact_row(constant Params& P,
     bool sameArt = artA >= 0 && artA == artB;
     uint gi = w * MAX_ROWS + count;
     device float* Jr = rowJ + gi * ROW_STRIDE;
+#if STEEL_HAS_CONTACT_TREE
+    // Tree certificates can read a full six-coordinate endpoint block even
+    // for a static side. Keep their existing zero-padding contract.
     for (int d0 = 0; d0 < ROW_STRIDE; d0++)
         Jr[d0] = 0;
+#else
+    if (P.newtonFriction == 0) {
+        for (int d0 = 0; d0 < ROW_STRIDE; d0++)
+            Jr[d0] = 0;
+    } else {
+        // Ordinary row consumers use metadata widths. Clear each populated slot
+        // once before either side accumulates, including same-articulation pairs.
+        int firstWidth = artA >= 0 ? artDofCount[artA] : (artB >= 0 ? artDofCount[artB] : 0);
+        int secondWidth = artA >= 0 && artB >= 0 && !sameArt ? artDofCount[artB] : 0;
+        for (int d = 0; d < firstWidth; d++)
+            Jr[d] = 0;
+        for (int d = 0; d < secondWidth; d++)
+            Jr[BLOCK_DOFS + d] = 0;
+    }
+#endif
     if (P.propagation)
         rowBodies[gi] = int2(bodies[0], bodies[1]);
     rowBlockMeta[gi * 8 + 0] = -1;
@@ -2939,6 +3044,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     const device XForm* bodyQ,
                                     thread FrictionAnchorRecord* previous,
                                     thread bool* used,
+                                    int previousCount,
                                     bool hasPrevious,
                                     XForm previousA,
                                     XForm previousB,
@@ -2960,8 +3066,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     }
     int chosen = -1;
     float nearest = 1.0e30f;
-    for (int q = 0; q < SLOTS_PER_PAIR; q++) {
-        if (previous[q].meta.x == 0 || used[q] || previous[q].anchorA.w != sc.material.x)
+    for (int q = 0; q < previousCount; q++) {
+        if (used[q] || previous[q].anchorA.w != sc.material.x)
             continue;
         float3 oldNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
         if (!(dot(oldNormal, n) >= FP_NORMAL_COSINE))
@@ -2997,8 +3103,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                               + steel_world_point(b, bodyQ, previous[chosen].anchorB.xyz));
         // Two carried samples describe a planar rigid displacement; evaluate
         // that field at the new anchor.
-        for (int q = 0; q < SLOTS_PER_PAIR; q++) {
-            if (q == chosen || previous[q].meta.x == 0 || previous[q].meta.y != previous[chosen].meta.y)
+        for (int q = 0; q < previousCount; q++) {
+            if (q == chosen || previous[q].meta.y != previous[chosen].meta.y)
                 continue;
             float3 otherNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
             float otherGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
@@ -3091,11 +3197,14 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
     bool hasPrevious = withPatches && history.meta.x + 1u == P.stepIndex;
     FrictionAnchorRecord previous[SLOTS_PER_PAIR];
     bool used[SLOTS_PER_PAIR];
-    for (int k = 0; k < SLOTS_PER_PAIR; k++) {
-        previous[k] = history.records[k];
-        if (!hasPrevious)
-            previous[k].meta.x = 0;
-        used[k] = false;
+    int previousCount = 0;
+    if (hasPrevious) {
+        for (int k = 0; k < SLOTS_PER_PAIR; k++) {
+            if (history.records[k].meta.x == 0)
+                continue;
+            previous[previousCount] = history.records[k];
+            used[previousCount++] = false;
+        }
     }
     XForm previousA = history.poseA, previousB = history.poseB;
     int a = p.a, b = p.b;
@@ -3122,7 +3231,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                 int c = regions.anchorContact[2 * region + k];
                 anchorError[k] =
                     steel_friction_anchor(p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
-                                          staged[pair].contacts[p.slot[c]], bodyQ, previous, used, hasPrevious,
+                                          staged[pair].contacts[p.slot[c]], bodyQ, previous, used, previousCount, hasPrevious,
                                           previousA, previousB, supportGapLimit, history.records[c]);
             }
         }
@@ -7435,6 +7544,68 @@ inline void steel_tree_union(device atomic_int* roots, int a, int b) {
             return;
     }
 }
+inline TreeSix steel_tree_response(float3 shift,
+                                   bool homogeneous,
+                                   int count,
+                                   int world,
+                                   int stride,
+                                   int block,
+                                   int artBase,
+                                   const device int* queue,
+                                   const device int* parent,
+                                   const device int* edgeRows,
+                                   const device int* ends,
+                                   const device float* J,
+                                   const device float* rhs,
+                                   const device float* vhat,
+                                   const device int* artDofStart,
+                                   const device float* L,
+                                   const device int* artLStart,
+                                   device float* velocity,
+                                   device float* required,
+                                   device float* lambda) {
+    for (int k = 0; k < count; k++) {
+        int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
+        TreeSix upv;
+        for (int d = 0; d < 6; d++)
+            upv.x[d] = velocity[6 * up + d];
+        TreeSix b = steel_tree_mul(J + row * stride + (1 - side) * block, stride, upv);
+        for (int d = 0; d < 6; d++)
+            b.x[d] = (homogeneous ? 0.0f : -rhs[row + d]) - b.x[d];
+        if (up == world) {
+            b.x[1] += shift.x;
+            b.x[2] += shift.y;
+            b.x[5] += shift.z;
+        }
+        TreeSix v = steel_tree_inv(J + row * stride + side * block, stride, b);
+        for (int d = 0; d < 6; d++)
+            velocity[6 * child + d] = v.x[d];
+        TreeSix delta;
+        for (int d = 0; d < 6; d++)
+            delta.x[d] = v.x[d] - (homogeneous ? 0.0f : vhat[artDofStart[artBase + child] + d]);
+        TreeSix f = steel_tree_mul(L + artLStart[artBase + child], 6,
+                                   steel_tree_mul(L + artLStart[artBase + child], 6, delta), true);
+        for (int d = 0; d < 6; d++)
+            required[6 * child + d] = f.x[d];
+    }
+    TreeSix rootForce = {{0, 0, 0, 0, 0, 0}};
+    for (int k = count - 1; k >= 0; k--) {
+        int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
+        TreeSix b;
+        for (int d = 0; d < 6; d++)
+            b.x[d] = required[6 * child + d];
+        TreeSix f = steel_tree_inv(J + row * stride + side * block, stride, b, true);
+        for (int d = 0; d < 6; d++)
+            lambda[row + d] = f.x[d];
+        TreeSix reaction = steel_tree_mul(J + row * stride + (1 - side) * block, stride, f, true);
+        if (up != world)
+            for (int d = 0; d < 6; d++)
+                required[6 * up + d] -= reaction.x[d];
+        else
+            rootForce = f;
+    }
+    return rootForce;
+}
 kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                                 const device int* artDofStart [[buffer(1)]],
                                 const device int* artDofCount [[buffer(2)]],
@@ -7786,49 +7957,6 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                         lambda[row + d] = 0;
             }
         float3 boundaryShift = 0;
-        auto response = [&](float3 shift, bool homogeneous) {
-            for (int k = 0; k < count; k++) {
-                int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
-                TreeSix upv;
-                for (int d = 0; d < 6; d++)
-                    upv.x[d] = velocity[6 * up + d];
-                TreeSix b = steel_tree_mul(J + row * stride + (1 - side) * block, stride, upv);
-                for (int d = 0; d < 6; d++)
-                    b.x[d] = (homogeneous ? 0.0f : -rhs[row + d]) - b.x[d];
-                if (up == world) {
-                    b.x[1] += shift.x;
-                    b.x[2] += shift.y;
-                    b.x[5] += shift.z;
-                }
-                TreeSix v = steel_tree_inv(J + row * stride + side * block, stride, b);
-                for (int d = 0; d < 6; d++)
-                    velocity[6 * child + d] = v.x[d];
-                TreeSix delta;
-                for (int d = 0; d < 6; d++)
-                    delta.x[d] = v.x[d] - (homogeneous ? 0.0f : vhat[artDofStart[artBase + child] + d]);
-                TreeSix f = steel_tree_mul(L + artLStart[artBase + child], 6,
-                                           steel_tree_mul(L + artLStart[artBase + child], 6, delta), true);
-                for (int d = 0; d < 6; d++)
-                    required[6 * child + d] = f.x[d];
-            }
-            TreeSix rootForce = {{0, 0, 0, 0, 0, 0}};
-            for (int k = count - 1; k >= 0; k--) {
-                int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
-                TreeSix b;
-                for (int d = 0; d < 6; d++)
-                    b.x[d] = required[6 * child + d];
-                TreeSix f = steel_tree_inv(J + row * stride + side * block, stride, b, true);
-                for (int d = 0; d < 6; d++)
-                    lambda[row + d] = f.x[d];
-                TreeSix reaction = steel_tree_mul(J + row * stride + (1 - side) * block, stride, f, true);
-                if (up != world)
-                    for (int d = 0; d < 6; d++)
-                        required[6 * up + d] -= reaction.x[d];
-                else
-                    rootForce = f;
-            }
-            return rootForce;
-        };
         for (int k = 0; k < count; k++) {
             int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
             TreeSix upv;
@@ -7890,13 +8018,15 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
             int id = meta[2 * anchorRow + 1].x;
             float3 offset = float3(rhs[anchorRow + 1] + steel_surface_target(id, 0, rhs[anchorRow + 1], anchors),
                                    rhs[anchorRow + 2] + steel_surface_target(id, 1, rhs[anchorRow + 2], anchors), 0);
-            TreeSix base = response(offset, false);
+            TreeSix base = steel_tree_response(offset, false, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
             float3 load = float3(base.x[1], base.x[2], base.x[5]);
             float3x3 M;
             for (int c = 0; c < 3; c++) {
                 float3 trial = 0;
                 trial[c] = 1;
-                TreeSix f = response(trial, true);
+                TreeSix f = steel_tree_response(trial, true, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
                 M[c] = float3(f.x[1], f.x[2], f.x[5]);
             }
             M = (M + transpose(M)) * 0.5f;
@@ -7920,7 +8050,8 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                                <= 2e-5f * max(force.x[0] * mu[anchorRow + 1], 1e-6f))
                         break;
                     boundaryShift = offset + free + W * friction.impulse;
-                    force = response(boundaryShift, false);
+                    force = steel_tree_response(boundaryShift, false, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
                 }
                 float2 center = float2(-force.x[4], force.x[3]) / force.x[0];
                 SteelPatchFrictionResult friction =

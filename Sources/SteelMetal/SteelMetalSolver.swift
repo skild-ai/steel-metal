@@ -407,6 +407,12 @@ public final class SteelMetalSolver {
         maxRows = capacity.maxRowsPerWorld
         let packedDofs = model.dofCount / max(model.worldCount, 1)
         let widest = Int(model.articulationDofCount.max() ?? 0)
+        // Newton point friction cannot use the direct wrench-tree accelerator.
+        let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal
+        let linkedEligibility = SteelLinkedFlow.eligibility(model)
+        factorRows =
+            articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees
+            && ProcessInfo.processInfo.environment["STEEL_ROWS"] != "dense"
         // Independent narrow worlds can fill SIMD lanes with useful work.
         // Bound private velocity storage; wider articulations keep one SIMD
         // group per world (measured on Panda and H1).
@@ -421,14 +427,15 @@ public final class SteelMetalSolver {
             widest <= 16
             && (model.worldCount >= 32 && packedDofs <= 32
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
+        // Larger Newton batches benefit from coalesced factor rows even with a
+        // wider articulation. Keep small batches and closure systems cooperative.
+        let packWideFactorWorlds = factorRows && options.frictionModel == .newtonFixedNormal
+            && model.worldCount >= 1024 && packedDofs <= 64 && model.closureBodyA.isEmpty
         // Measurement override (Documentation/Modes.md): STEEL_LAYOUT=lane packs any world that fits.
         let laneLayout = ProcessInfo.processInfo.environment["STEEL_LAYOUT"] == "lane"
             && packedDofs <= Self.packedDofsLimit
-        serialWorldDofs = packWorlds || laneLayout ? packedDofs : 0
-        let useContactTrees = steelSupportsContactTreeLayout(model)
-        let linkedEligibility = SteelLinkedFlow.eligibility(model)
-        factorRows =
-            articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees
+        let simdLayout = ProcessInfo.processInfo.environment["STEEL_LAYOUT"] == "simd"
+        serialWorldDofs = !simdLayout && (packWorlds || packWideFactorWorlds || laneLayout) ? packedDofs : 0
         var rowEntriesMax = Int.max
         var blockDofs = widest <= 8 ? 8 : (widest <= 16 ? 16 : (widest <= 32 ? 32 : 64))
         if factorRows {
@@ -549,6 +556,10 @@ public final class SteelMetalSolver {
             unpackImpulses = try pipeline("steel_unpack_impulses")
         }
         if let shadow = ProcessInfo.processInfo.environment["STEEL_SHADOW"].flatMap(Int.init), shadow > 0 {
+            if !factorRows && [60, 61, 68, 69, 70].contains(shadow) {
+                throw SteelConfigurationError.unsupported(
+                    "STEEL_SHADOW=\(shadow) requires factor rows; this model uses dense response rows.")
+            }
             let shadowLibrary = try Self.makeLibrary(
                 device: dev, maxRows: capacity.maxRowsPerWorld,
                 blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -2351,13 +2362,13 @@ public final class SteelMetalSolver {
             } else {
                 dispatchPairs(externalContacts)
                 if options.contactReduction {
-                enc.setComputePipelineState(reduceContacts)
-                enc.setBuffer(bExternalWorldPairStart, offset: 0, index: 1)
-                enc.setBuffer(pairBodyA, offset: 0, index: 2)
-                enc.setBuffer(pairBodyB, offset: 0, index: 3)
-                enc.setBuffer(bStaged, offset: 0, index: 4)
-                enc.setBuffer(bExternalSourcePair, offset: 0, index: 5)
-                dispatch(enc, reduceContacts, threads: model.worldCount)
+                    enc.setBuffer(bExternalWorldPairStart, offset: 0, index: 1)
+                    enc.setBuffer(pairBodyA, offset: 0, index: 2)
+                    enc.setBuffer(pairBodyB, offset: 0, index: 3)
+                    enc.setBuffer(bStaged, offset: 0, index: 4)
+                    enc.setBuffer(bExternalSourcePair, offset: 0, index: 5)
+                    enc.setBuffer(pairWorld, offset: 0, index: 6)
+                    dispatchPairs(reduceContacts)
                 }
                 if contactInterval > 1, let local = bStagedLocal {
                     enc.setBuffer(pairBodyA, offset: 0, index: 1)
@@ -2695,9 +2706,15 @@ public final class SteelMetalSolver {
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
-                let threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
                 // World-minor lanes keep their velocity on chip, dof-major (steel_gs_solve).
                 let laneVelocity = packRows != nil && serialWorldDofs <= 64
+                var threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
+                if laneVelocity {
+                    let available = device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength - 32
+                    let budget = available / (serialWorldDofs * 4) / 32 * 32
+                    precondition(budget >= 32, "factor-lane velocity exceeds threadgroup memory")
+                    threads = min(threads, budget)
+                }
                 enc.setThreadgroupMemoryLength(laneVelocity ? threads * serialWorldDofs * 4 : 16, index: 0)
                 enc.setThreadgroupMemoryLength(16, index: 1)
                 enc.setThreadgroupMemoryLength(16, index: 2)

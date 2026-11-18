@@ -1,6 +1,11 @@
 import Metal
 import SteelCore
 
+/// Selects how the GPU producer obtains narrow-phase candidate pairs.
+public enum RigidBroadPhase: Sendable {
+    case automatic, spatialGrid, precomputed
+}
+
 /// A collision scene bound to a solver's body layout: everything a producer needs to serve a
 /// solver whose bodies are numbered differently from the collision scene (Steel's tree order) and
 /// batched into several worlds.
@@ -44,6 +49,11 @@ public struct RigidContactBinding {
         if case .newton(let groups) = filter.groupRule, groups.count != template.colliders.count {
             throw CollisionConfigurationError.invalidLayout(
                 "Newton groups need one entry per collider (\(groups.count) for \(template.colliders.count))")
+        }
+        for pair in filter.excludedShapePairs {
+            guard pair.x != pair.y, template.colliders.indices.contains(Int(pair.x)),
+                template.colliders.indices.contains(Int(pair.y))
+            else { throw CollisionConfigurationError.invalidLayout("shape filter pair \(pair) is out of range") }
         }
         worldCount = worlds
         guard worlds > 1 else {
@@ -92,7 +102,13 @@ public struct RigidContactBinding {
             replicatedFilter.groupRule = .newton(groups: replicas.flatMap { _ in groups })
         }
         replicatedFilter.excludedShapePairs = replicas.flatMap { replica in
-            filter.excludedShapePairs.map { $0 &+ Int32(replica.colliderBase) }
+            filter.excludedShapePairs.map { pair in
+                // All replicas meet the first copy of a shared static shape.
+                // Exclude that live collider instead of its disabled local copy.
+                let a = shared[Int(pair.x)] ? pair.x : pair.x + Int32(replica.colliderBase)
+                let b = shared[Int(pair.y)] ? pair.y : pair.y + Int32(replica.colliderBase)
+                return SIMD2(a, b)
+            }
         }
         self.filter = replicatedFilter
     }
@@ -108,13 +124,13 @@ public struct RigidContactBinding {
 
     /// The Metal producer, configured with the export identities.
     public func makeGPUProducer(
-        maxPairsPerBody: Int, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil
+        maxPairsPerBody: Int, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
     ) throws -> RigidContactGPUProducer {
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody, filter: filter)
         if let identities {
-            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins)
+            try producer.configureRigidContactExport(shapes: identities, worldOrigins: worldOrigins, broadPhase: broadPhase)
         }
         return producer
     }
