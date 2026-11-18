@@ -71,7 +71,7 @@ class Scene:
     def floats(self, r):
         return np.frombuffer(self.blob, "<f4", r["n"], r["off"])
 
-    def build(self, substeps=None, colored_task=False):
+    def build(self, substeps=None):
         d, j, b = self.doc, self.doc["joints"], self.doc["bodies"]
         solver = d.get("solver", {})
         substeps = substeps or d.get("substeps", solver.get("substeps", 1))
@@ -84,11 +84,7 @@ class Scene:
         spec.option.gravity = d["gravity"]
         if solver.get("enable_joint_velocity_limits"):
             self.notes.append("joint velocity limits: MuJoCo has none; left out")
-        if colored_task:
-            spec.option.iterations = d["iterations"]
-            if solver.get("enable_sleeping"):
-                spec.option.enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
-        elif solver.get("enable_sleeping"):
+        if solver.get("enable_sleeping"):
             self.notes.append("sleeping: left off in MuJoCo")
         if solver.get("enable_joint_friction"):
             self.notes.append("joint friction: becomes frictionloss")
@@ -156,11 +152,6 @@ class Scene:
             parent = bodies[s["body"]]
             xf = s["xf"]
             kw = dict(pos=xf[:3], quat=wxyz(xf[3:]), friction=[s["mu"], 0.005, 0.0001], margin=s.get("gap", 0.0))
-            if colored_task:
-                # MuJoCo 4 separates geometric inflation from the detection buffer.
-                kw.update(margin=0.0, gap=s.get("gap", 0.0))
-                radius = s.get("torsion_radius", 0.0)
-                kw.update(condim=4 if radius > 0 else 3, friction=[s["mu"], s["mu"] * radius, 0.0])
             t = s["type"]
             name = f"s{s['sid']}"
             if t == PLANE:
@@ -236,32 +227,9 @@ def main():
     p.add_argument("--substeps", type=int, default=0, help="physics steps a frame (default: the scene's)")
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--track", type=int, default=-1, help="scene body whose final pose is printed")
-    p.add_argument("--colored-task", action="store_true", help="match colored cup target sampling, sleeping, iteration budget and per-world task gates")
-    p.add_argument("--tuned-cup", action="store_true", help="use the calibrated MuJoCo cup contact and packing-material settings")
-    p.add_argument("--view", action="store_true", help="open a live, looping single-world replay (use mjpython on macOS)")
     a = p.parse_args()
-    if min(a.worlds, a.threads, a.repeats) < 1 or min(a.frames, a.substeps) < 0:
-        p.error("worlds, threads and repeats must be positive, and frames and substeps must be nonnegative")
     scene = Scene(a.scene)
-    if a.tuned_cup:
-        if a.scene.name != "cup_unpacking" or a.substeps not in (0, 4):
-            p.error("--tuned-cup requires cup_unpacking and four physics steps per frame")
-        a.colored_task = True
-        a.substeps = 4
-    model = scene.build(a.substeps or None, a.colored_task)
-    if a.tuned_cup:
-        model.opt.solver = mujoco.mjtSolver.mjSOL_PGS
-        model.opt.cone = mujoco.mjtCone.mjCONE_PYRAMIDAL
-        model.opt.iterations = 32
-        model.opt.sleep_tolerance = 0.05
-        for piece in scene.doc["info"]["unpack_pieces"]:
-            body = model.body(scene.body_names[piece]).id
-            vel = model.jnt_dofadr[model.body_jntadr[body]]
-            model.dof_damping[vel:vel + 3] = 6.0 * model.body_mass[body]
-            model.dof_damping[vel + 3:vel + 6] = 6.0 * model.body_inertia[body]
-        for finger in (9, 10):
-            body = model.body(scene.body_names[finger]).id
-            model.geom_friction[model.geom_bodyid == body, 0] = 2.5
+    model = scene.build(a.substeps or None)
     substeps = round(1 / (model.opt.timestep * scene.doc["fps"]))
     targets = scene.targets()
     if targets is None or targets.shape[1] != len(scene.actuated):
@@ -273,42 +241,7 @@ def main():
     state = np.zeros(mujoco.mj_stateSize(model, mujoco.mjtState.mjSTATE_FULLPHYSICS))
     mujoco.mj_getState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
     control = np.repeat(targets[:frames], substeps, axis=0)
-    if a.colored_task:
-        if scene.doc["fps"] != 60 or scene.doc.get("integral_count") or scene.doc.get("control") or frames != len(targets):
-            raise SystemExit("--colored-task requires an entire 60 Hz baked position path without feedback")
-        if not scene.doc.get("targets_held"):
-            phase = np.clip((np.arange(len(control)) + 0.5) / substeps - 0.5, 0, frames - 1)
-            low = phase.astype(int)
-            control = targets[low] + (phase - low)[:, None] * (targets[np.minimum(low + 1, frames - 1)] - targets[low])
-        info = scene.doc["info"]
-        bid = model.body(scene.body_names[info["tracked_body"]]).id
-        jid = model.body_jntadr[bid]
-        if jid < 0 or model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
-            raise SystemExit("task validation requires a free tracked body")
-        pos = 1 + model.jnt_qposadr[jid]  # FULLPHYSICS starts with time
-        start_z = data.xpos[bid, 2]
     steps = len(control)
-    if a.view:
-        from mujoco import viewer as mjviewer
-        with mjviewer.launch_passive(model, data) as viewer:
-            viewer.cam.lookat[:] = [0.02, -0.025, 0.21]
-            viewer.cam.distance = 1.42
-            viewer.cam.azimuth = 137
-            viewer.cam.elevation = -25
-            while viewer.is_running():
-                mujoco.mj_resetData(model, data)
-                mujoco.mj_setState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
-                mujoco.mj_forward(model, data)
-                start = time.perf_counter()
-                for step, target in enumerate(control):
-                    if not viewer.is_running():
-                        return
-                    data.ctrl[:] = target
-                    mujoco.mj_step(model, data)
-                    if (step + 1) % substeps == 0:
-                        viewer.sync()
-                        time.sleep(max(0, start + (step + 1) * model.opt.timestep - time.perf_counter()))
-        return
     initial = np.tile(state, (a.worlds, 1))
     controls = np.broadcast_to(control, (a.worlds, steps, control.shape[1]))
     datas = [mujoco.MjData(model) for _ in range(a.threads)]
@@ -318,32 +251,7 @@ def main():
         for _ in range(a.repeats):
             start = time.perf_counter()
             states, _ = r.rollout(model, datas, initial, controls, nstep=steps)
-            seconds = time.perf_counter() - start
-            best = max(best, a.worlds * steps / seconds)
-            if a.colored_task:
-                xyz = states[:, substeps - 1::substeps, pos:pos + 3]
-                rise = xyz[:, :, 2].max(axis=1) - start_z
-                error = np.linalg.norm(xyz[:, -1] - info["placement_target"], axis=1)
-                finite = all(np.isfinite(world).all() for world in states)
-                clock_ok = np.allclose(states[:, :, 0], model.opt.timestep * np.arange(1, steps + 1), rtol=0, atol=1e-8)
-                lifted = rise > 0.25
-                placed = lifted & (error < 0.035)
-                print(f"task: frames={frames} seconds={seconds:.4f} world_frames_s={a.worlds * frames / seconds:.3f} "
-                      f"lifted={lifted.sum()}/{a.worlds} placed={placed.sum()}/{a.worlds} "
-                      f"least_rise_m={rise.min():.6f} worst_error_m={error.max():.6f} finite={finite} clock_ok={clock_ok}", flush=True)
-                if not finite or not clock_ok:
-                    raise SystemExit("invalid rollout")
-                task_ok = bool(placed.all())
-                if a.tuned_cup:
-                    starts = [1 + model.jnt_qposadr[model.body_jntadr[model.body(scene.body_names[b]).id]]
-                              for b in info["unpack_pieces"]]
-                    indexes = np.asarray(starts)[:, None] + np.arange(3)
-                    travel = max(np.linalg.norm(np.ptp(world[-60 * substeps:, indexes], axis=0), axis=1).max()
-                                 for world in states)
-                    print(f"packing_pieces={len(starts)} max_position_span_last_second_m={travel:.8f}", flush=True)
-                    task_ok = task_ok and travel < 0.001
-                if not task_ok:
-                    break
+            best = max(best, a.worlds * steps / (time.perf_counter() - start))
     probe = mujoco.MjData(model)
     mujoco.mj_setState(model, probe, states[0, -1], mujoco.mjtState.mjSTATE_FULLPHYSICS)
     mujoco.mj_forward(model, probe)
@@ -358,9 +266,6 @@ def main():
     if a.track >= 0:
         bid = model.body(scene.body_names[a.track]).id
         print(f"body {a.track} at the end: pos {np.round(probe.xpos[bid], 4).tolist()} quat {np.round(probe.xquat[bid], 4).tolist()}")
-
-    if a.colored_task and not task_ok:
-        raise SystemExit("task quality gate failed")
 
 
 if __name__ == "__main__":

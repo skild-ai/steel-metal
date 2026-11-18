@@ -36,27 +36,3 @@ were 2.0327×, 1.9663× and 2.0039×. The mean just clears 2× on this workload,
 but individual runs straddle that threshold. All eight accepted and integrated
 pose dumps shared SHA-256
 `281cbea8c74f94fb53dec83034cfdb9e77141499a386692306fd1eb7fce11ce8`.
-
-## MuJoCo cup reference
-
-MuJoCo 4.0.1 ran the same 901-frame baked control path on ten CPU threads
-with 64 independent worlds. At the Steel budget of two 8.33 ms substeps
-and eight solver iterations, MuJoCo achieved 2,497 world-frames/s and
-lifted and placed zero cups. With four 4.17 ms substeps, 32 PGS iterations,
-pyramidal friction, calibrated fingertip friction and foam damping, it lifted
-and placed 64/64 cups in 439.61 s (131.17 world-frames/s). Minimum rise was
-0.32349 m and maximum placement error was 0.01143 m. Across all worlds, the
-275 packing pieces had zero measured position span during the last second.
-Both finite-state and simulation-clock checks passed.
-
-The tuned result measures successful task throughput at a different solver
-budget. Timing overlapped other activity on the Mac. The reference records
-the full state trajectory. Steel's 3,840 world-frames/s measures its colored
-GPU simulation. The 2.0008× result above compares two Steel implementations.
-
-```sh
-python Tools/reference/scene_mujoco.py ../steel-webgpu/assets/scenes/cup_unpacking \
-  --tuned-cup --worlds 64 --threads 10 --repeats 1
-# Native viewer on macOS with the same calibration
-mjpython Tools/reference/scene_mujoco.py ../steel-webgpu/assets/scenes/cup_unpacking --tuned-cup --view
-```
