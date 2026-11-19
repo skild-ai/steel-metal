@@ -1335,24 +1335,79 @@ struct NarrowPhase {
         const PointPair w = support_witnesses(ga, gb, rBA, tBA, n, reference_a);
         queue_manifold(sa, sb, ga, gb, pa, qa, rBA, tBA, w.a, w.b, n, threshold);
     }
-    // A plane against a convex hull: Newton turns the plane into a large box whose top face is the
-    // plane, centred under the hull.
-    void plane_hull(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
-        const Geometry gb = geometry(sb);
-        const float3 nw = rotate(qa, float3(0, 0, 1));
-        const float L = 10.0f * (length(hull_centre(gb.hull)) + length(hull_half(gb.hull)));
-        const float3 c = pb - nw * (dot(pb - pa, nw) + L);
-        const float4 rq = multiply(conjugate(qa), qb);
-        const float3 rt = rotate_inverse(qa, pb - c);
-        const float3 n = float3(0, 0, 1);
-        const float3 wb = rotate(rq, support(gb, rotate_inverse(rq, -n))) + rt;
-        const float sep = wb.z - L;
-        if (sep > threshold) {
+    // A planar support can contact both ends of a long thin hull even while it is
+    // tilted enough that feature sampling finds only one end. Keep the deepest
+    // vertex, then spread the remaining contacts over the near support patch.
+    // Vertex-based keys keep an impulse attached to the same physical point.
+    void hull_on_plane(uint sa, uint sb, uint hull, float3 pa, float3 pb, float4 qb, float3 n, float threshold,
+                       uint face) {
+        const float3 local_n = rotate_inverse(qb, n);
+        const float offset = dot(pb - pa, n);
+        const float deepest = support_min(hull, local_n) + offset;
+        if (deepest > threshold) {
             return;
         }
-        queue_manifold(sa, sb, Geometry{geometry_box, float3(L, L, L), 0u}, gb, c, qa, rq, rt, wb - n * sep, wb, n,
-                       threshold);
+        // Compare depths on the scale of the contact margin, independent of hull size.
+        const float depth_scale =
+            max(manifold_epsilon, 0.1f * (shape_field(sa, 0u).w + shape_field(sb, 0u).w));
+        const uint key = hash(sa * 7919u + sb * 104729u + face * 149u);
+        uint selected[4];
+        float3 projections[4];
+        for (uint count = 0; count < 4u; count++) {
+            float best = -INFINITY;
+            uint winner = UINT_MAX;
+            float3 projection = float3(0);
+            for (uint i = 0; i < vertex_count(hull); i++) {
+                const float3 v = hull_vertex(hull, i);
+                const float height = dot(local_n, v);
+                const float gap = height + offset;
+                if (gap > threshold) {
+                    continue;
+                }
+                const float3 tangent = v - height * local_n;
+                float score = count == 0u ? -gap : INFINITY;
+                for (uint j = 0; j < count; j++) {
+                    const float3 delta = tangent - projections[j];
+                    score = i == selected[j] ? -INFINITY : min(score, dot(delta, delta));
+                }
+                if (count != 0u) {
+                    // Prefer the lower vertex when two project to nearly the same place.
+                    const float depth_weight = 1.0f + max(0.0f, gap - deepest) / depth_scale;
+                    score /= depth_weight * depth_weight;
+                }
+                if (score > best) {
+                    best = score;
+                    winner = i;
+                    projection = tangent;
+                }
+            }
+            if (winner == UINT_MAX || (count != 0u && best <= manifold_epsilon * manifold_epsilon)) {
+                break;
+            }
+            selected[count] = winner;
+            projections[count] = projection;
+            const float3 support_vertex = hull_vertex(hull, winner);
+            const float gap = dot(local_n, support_vertex) + offset;
+            const float3 point = pb + rotate(qb, support_vertex) - 0.5f * gap * n;
+            emit(sa, sb, point, n, gap, hash(key ^ (winner + 0x6f584175u)));
+        }
     }
+
+    // Only take the planar path if the full hull projects onto this support face.
+    // Edge and corner contacts still use the general convex manifold.
+    bool hull_over_face(uint support, uint face, uint hull, float4 rotation, float3 translation, float3 normal) const {
+        const uint start = loop_start(face), count = loop_count(face);
+        for (uint k = 0; k < count; k++) {
+            const float3 a = hull_vertex(support, loop_vertex(start + k));
+            const float3 b = hull_vertex(support, loop_vertex(start + (k + 1u) % count));
+            const float3 outward = cross(b - a, normal);
+            if (dot(translation - a, outward) + support_max(hull, rotate_inverse(rotation, outward)) > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // A capsule (shape c, world pose pc, qc) against a hull shape h (pose wp, wq): witnesses and
     // normal in the hull frame, the manifold in the capsule's frame.
     void capsule_hull(
@@ -1469,7 +1524,7 @@ struct NarrowPhase {
         if (agree(lane, ka.x == 4.0f || kb.x == 4.0f)) {
             if (lane == 0u) {
                 if (geometry_type(sb) == geometry_convex) {
-                    plane_hull(sa, sb, pa, qa, pb, qb, threshold);
+                    hull_on_plane(sa, sb, hb, pa, pb, qb, rotate(qa, float3(0, 0, 1)), threshold, 0u);
                 } else {
                     plane_contacts(sa, sb, pa, qa, pb, qb, threshold, false);
                 }
@@ -1552,6 +1607,28 @@ struct NarrowPhase {
         const FaceQuery fb = reduce(lane, face_query(hb, ha, rAB, tAB, lane));
         if (agree(lane, fb.separation > threshold)) {
             return;
+        }
+        const Bodies bodies{scene_f};
+        const bool flip_support = geometry_type(sa) == geometry_convex && bodies.is_fixed(body_b);
+        if (geometry_type(sb) == geometry_convex && bodies.is_fixed(flip_support ? body_b : body_a)) {
+            const uint support = flip_support ? hb : ha;
+            const uint hull = flip_support ? ha : hb;
+            const FaceQuery f = flip_support ? fb : fa;
+            const uint face_index = first_face(support) + f.face;
+            const float4 face = face_plane(face_index);
+            const float3 normal = rotate(flip_support ? qb : qa, face.xyz);
+            const bool use_plane = lane == 0u && dot(normal, params.gravity.xyz) < -0.98f * length(params.gravity.xyz)
+                                   && f.separation >= (flip_support ? fa : fb).separation - sat_tie
+                                   && hull_over_face(support, face_index, hull, flip_support ? rAB : rBA,
+                                                     flip_support ? tAB : tBA, face.xyz);
+            if (agree(lane, use_plane)) {
+                if (lane == 0u) {
+                    hull_on_plane(flip_support ? sb : sa, flip_support ? sa : sb, hull,
+                                  (flip_support ? pb : pa) + face.w * normal,
+                                  flip_support ? pa : pb, flip_support ? qa : qb, normal, threshold, f.face + 1u);
+                }
+                return;
+            }
         }
         const EdgeQuery no_edge{-1e30f, float3(0), float3(0), float3(0), float3(0), float3(0), 0u};
         EdgeQuery eq = no_edge;
