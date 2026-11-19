@@ -8,7 +8,7 @@ This package is pure Python. It loads `libSteelC.dylib`, which SwiftPM builds fr
 `Sources/SteelC`, through ctypes. It looks for the library at `$STEEL_METAL_LIB`, then in
 `steel_metal/_lib/` (a copy staged by `stage_native.py`), then in this repository's
 `.build/release/` and `.build/debug/`. Set `STEEL_METAL_BUILD=debug` (or `release`) to pick
-one of the last two.
+a specific repository build even when a packaged library is present.
 
 ## Requirements
 

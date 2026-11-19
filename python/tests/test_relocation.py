@@ -43,7 +43,10 @@ def test_staged_library_loads_shaders_from_its_own_folder(tmp_path):
     assert result.returncode == 0, result.stderr
     loaded, shaders, height = result.stdout.split("\n")[:3]
     assert Path(loaded).resolve() == library.resolve()
-    assert Path(shaders).resolve() == (folder / stage_native.BUNDLE / "Shaders").resolve()
+    bundle = (folder / stage_native.BUNDLE).resolve()
+    relative = Path(shaders).resolve().relative_to(bundle)
+    assert relative in (Path("Shaders"), Path("Contents/Resources/Shaders"))
+    assert (bundle / relative / "steel.metal").is_file()
     assert 0.0 < float(height) < 0.5  # the box fell toward the ground
     assert (folder / "steel-metal_SteelCollision.bundle").is_dir()
 
@@ -52,3 +55,14 @@ def test_invalid_resource_override_is_an_error(tmp_path):
     result = run({"STEEL_METAL_RESOURCES": str(tmp_path / "missing")})
     assert result.returncode != 0
     assert "STEEL_METAL_RESOURCES" in result.stderr
+
+
+def test_explicit_build_selection(monkeypatch):
+    monkeypatch.delenv("STEEL_METAL_LIB", raising=False)
+    monkeypatch.setenv("STEEL_METAL_BUILD", "debug")
+    paths = _native._candidates()
+    assert len(paths) == 1
+    assert paths[0].parts[-3:] == (".build", "debug", "libSteelC.dylib")
+    monkeypatch.setenv("STEEL_METAL_BUILD", "deubg")
+    with pytest.raises(ImportError, match="STEEL_METAL_BUILD"):
+        _native._candidates()

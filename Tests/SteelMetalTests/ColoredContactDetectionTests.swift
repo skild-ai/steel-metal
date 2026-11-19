@@ -102,6 +102,29 @@ final class ColoredContactDetectionTests: XCTestCase {
         return input
     }
 
+    func testInvalidShapeFilterIsRejectedBeforePacking() throws {
+        var input = spheresOnPlane(3)
+        for invalid in [-1, input.shapes.count] {
+            input.excludedShapePairs = [(0, invalid)]
+            XCTAssertThrowsError(try ColoredScenePacker.pack(input)) { error in
+                XCTAssertTrue(String(describing: error).contains("excluded shape pair"))
+            }
+        }
+    }
+
+    func testReportedCadenceFollowsTheActiveDetectionPolicy() throws {
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(spheresOnPlane(3)),
+            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        XCTAssertTrue(solver.contactPath.contains("once per frame"))
+        solver.detectionSlack = 0.25
+        XCTAssertTrue(solver.contactPath.contains("0.25 body radii"))
+        solver.detectsContactsEverySubstep = true
+        XCTAssertTrue(solver.contactPath.contains("every substep"))
+        solver.detectsContactsEverySubstep = false
+        solver.detectionSlack = 0
+        XCTAssertTrue(solver.contactPath.contains("once per frame"))
+    }
+
     func testReductionKeepsTiedExtremesAtAndAcrossTheSIMDRunBoundary() throws {
         for count in [31, 32, 33] {
             let (solver, reference) = try solvers(spheresOnPlane(count), comparing: "REDUCE_RUNS")

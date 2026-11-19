@@ -422,7 +422,12 @@ public enum ColoredScenePacker {
                 sceneWords[filterWords + (k >> 5)] |= 1 << UInt32(k & 31)
             }
         }
-        for (a, b) in input.excludedShapePairs { exclude(a, b) }
+        for (a, b) in input.excludedShapePairs {
+            guard (0..<copyShapes).contains(a), (0..<copyShapes).contains(b) else {
+                throw ColoredSceneError.unsupported("excluded shape pair (\(a), \(b)) outside a replica of \(copyShapes) shapes")
+            }
+            exclude(a, b)
+        }
         // World and collision-group rules: shapes meet within a world (or with the shared world),
         // and a positive group meets itself and negative groups.
         let worlds = shapes.map(\.world), groups = shapes.map(\.group)

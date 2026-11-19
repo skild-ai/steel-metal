@@ -234,8 +234,7 @@ block's spectrum, which prepare stores with the row.
   one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
   joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
 - **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
-  one world. The demos are built as solver models and run serial only; asking for `--mode colored`
-  there is an error that says so. From a description the step takes initial joint velocities of
+  one world. The colored demo path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
   free roots only, and no cable joints.
 - **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
   which change every substep, and the packer refuses it.

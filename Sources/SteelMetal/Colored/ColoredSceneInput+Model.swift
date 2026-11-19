@@ -137,7 +137,7 @@ extension ColoredSceneInput {
             let breaks = model.closureFracture[k].isFinite && model.closureFracture[k] > 0
             let anchorA = SIMD3<Double>(model.closureRA[k]), anchorB = SIMD3<Double>(model.closureRB[k])
             if !weld, !breaks, !resists, let articulation = link(b), a < 0 || link(a) == articulation {
-                var pin = Joint(
+                let pin = Joint(
                     kind: .ball, parent: a, child: b, articulation: -1, parentFrame: Pose(position: anchorA),
                     childFrame: Pose(position: anchorB))
                 // A loop joint has no coordinates or rates of its own in the model's state.

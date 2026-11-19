@@ -57,7 +57,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         }
         switch argument {
         case "--frames":
-            guard let count = Int(value()) else { fail("--frames needs a whole number") }
+            guard let count = Int(value()), count > 0 else { fail("--frames must be positive") }
             frames = count
         case "--reduce-contacts": reduction = .supportPolygon
         case "--reduction": reduction = reductionPolicy(value())
@@ -69,13 +69,13 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             guard let count = Int(value()), count >= 1 else { fail("--worlds needs a whole number from 1") }
             worlds = count
         case "--spacing":
-            guard let metres = Double(value()), metres > 0 else { fail("--spacing needs metres") }
+            guard let metres = Double(value()), metres.isFinite, metres > 0 else { fail("--spacing needs metres") }
             spacing = metres
         case "--warmup":
-            guard let count = Int(value()) else { fail("--warmup needs a whole number") }
+            guard let count = Int(value()), count >= 0 else { fail("--warmup must be nonnegative") }
             warmup = count
         case "--pace":
-            guard let rate = Double(value()) else { fail("--pace needs a rate in hertz") }
+            guard let rate = Double(value()), rate.isFinite, rate > 0 else { fail("--pace needs a rate in hertz") }
             pace = rate
         case "--poses": posesPath = value()
         case "--track":
@@ -84,13 +84,13 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--no-keep-warm": keepWarm = false
         case "--contacts-every-substep": detectsContactsEverySubstep = true
         case "--detection-slack":
-            guard let slack = Float(value()), slack > 0 else { fail("--detection-slack needs a positive number") }
+            guard let slack = Float(value()), slack.isFinite, slack > 0 else { fail("--detection-slack needs a positive number") }
             detectionSlack = slack
         case "--profile-parts":
-            guard let count = Int(value()) else { fail("--profile-parts needs a whole number") }
+            guard let count = Int(value()), count > 0 else { fail("--profile-parts must be positive") }
             profiledParts = count
         case "--profile":
-            guard let count = Int(value()) else { fail("--profile needs a whole number") }
+            guard let count = Int(value()), count > 0 else { fail("--profile must be positive") }
             profiled = count
         default:
             if argument.hasPrefix("--") { fail("unknown option \(argument)") }
@@ -98,12 +98,15 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         }
     }
     guard !folders.isEmpty else { fail(coloredUsage) }
+    if instances > 0 && (runsTask || posesPath != nil || tracked != nil || pace != nil || profiled > 0 || profiledParts > 0) {
+        fail("--instances measures back-to-back throughput and does not support task, export, pacing or profiling options")
+    }
     guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
 
     let detectionCadence = detectsContactsEverySubstep ? "every substep"
         : detectionSlack.map { "once per frame and on a stray of \($0) radii" } ?? "once per frame"
     print(
-        "colored step on \(device.name), \(pace.map { "paced at \(Int($0)) Hz" } ?? "back to back"), keep-warm \(keepWarm ? "on" : "off"), contacts \(detectionCadence); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms"
+        "colored step on \(device.name), \(pace.map { "paced at \($0) Hz" } ?? "back to back"), keep-warm \(keepWarm && instances == 0 ? "on" : "off"), contacts \(detectionCadence); sim GPU time per frame over \(frames) frames after \(warmup): median, 99th percentile, worst, frames over 5 ms"
     )
     func reportMemory() {
         print(String(format: "allocated_mib=%.3f recommended_working_set_mib=%.3f",
@@ -134,14 +137,21 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                 for index in 0..<(warmup + frames) {
                     let start = clock.now
                     let pending = try solvers.map { try $0.step() }
-                    for commands in pending { commands.waitUntilCompleted() }
+                    for commands in pending {
+                        commands.waitUntilCompleted()
+                        if let error = commands.error { throw error }
+                    }
                     if index >= warmup {
                         let elapsed = (clock.now - start).components
                         wall += Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
                     }
                 }
+                for solver in solvers {
+                    try solver.checkCapacity()
+                    guard solver.bodyPoses(world: 0).allSatisfy(\.isFinite) else { fail("\(scene.name) has nonfinite final poses") }
+                }
                 print(String(format: "wall_mean_ms=%.6f", wall * 1000 / Double(frames)))
-                let steps = Double(instances * frames * scene.substeps) / wall
+                let steps = Double(instances) * Double(worlds) * Double(frames) * Double(scene.substeps) / wall
                 print(
                     String(
                         format: "%@ x%d solvers  %.2f ms a frame of all, %.0f world-steps a second (%d bodies each)",
@@ -212,6 +222,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                     track.append(poseRecords(of: solver, scene: scene, bodies: tracked.body..<tracked.body + 1))
                 }
             }
+            try solver.checkCapacity()
             times.sort()
             let finite = (0..<batch).allSatisfy { solver.bodyPoses(world: $0).allSatisfy(\.isFinite) }
             guard finite else { fail("\(scene.name) has nonfinite final poses") }
@@ -251,7 +262,6 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                         lifted, worlds, passed, worstError, leastRise, runsTask ? "" : "; --task runs the whole path"))
                 if runsTask && passed != worlds { fail("placement task failed") }
             }
-            solver.requireCapacity()
             if let tracked, folder == folders.last { try track.write(to: URL(fileURLWithPath: tracked.path)) }
             if let posesPath, folder == folders.last {
                 try poseRecords(of: solver, scene: scene, bodies: 0..<bodyCount).write(

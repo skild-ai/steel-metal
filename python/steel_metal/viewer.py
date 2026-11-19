@@ -27,6 +27,7 @@ from typing import Callable, Optional, Sequence
 
 import math
 
+from ._native import build_configurations
 from .errors import InvalidArgumentError, SteelError
 from .model import Box, Capsule, ConvexHull, Pose, Sphere, Torus, Vec3
 from .sim import Sim
@@ -90,10 +91,7 @@ _StepFn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctype
 
 def _candidates() -> list[Path]:
     viewer = Path(__file__).resolve().parents[2] / "Viewer" / ".build"
-    configs = ("release", "debug")
-    if os.environ.get("STEEL_METAL_BUILD") in configs:
-        configs = (os.environ["STEEL_METAL_BUILD"],)
-    return [viewer / config / "libSteelViewerC.dylib" for config in configs]
+    return [viewer / config / "libSteelViewerC.dylib" for config in build_configurations()]
 
 
 def _load() -> ctypes.CDLL:
