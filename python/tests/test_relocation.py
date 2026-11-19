@@ -43,7 +43,10 @@ def test_staged_library_loads_shaders_from_its_own_folder(tmp_path):
     assert result.returncode == 0, result.stderr
     loaded, shaders, height = result.stdout.split("\n")[:3]
     assert Path(loaded).resolve() == library.resolve()
-    assert Path(shaders).resolve() == (folder / stage_native.BUNDLE / "Shaders").resolve()
+    bundle = (folder / stage_native.BUNDLE).resolve()
+    relative = Path(shaders).resolve().relative_to(bundle)
+    assert relative in (Path("Shaders"), Path("Contents/Resources/Shaders"))
+    assert (bundle / relative / "steel.metal").is_file()
     assert 0.0 < float(height) < 0.5  # the box fell toward the ground
     assert (folder / "steel-metal_SteelCollision.bundle").is_dir()
 
