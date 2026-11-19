@@ -167,18 +167,24 @@ WORLD_FAILED, WORLD_LAST_CAPACITY, WORLD_LAST_NON_FINITE, WORLD_LAST_CONTACTS = 
 LIBRARY_ENV = "STEEL_METAL_LIB"
 
 
+def build_configurations() -> tuple[str, ...]:
+    config = os.environ.get("STEEL_METAL_BUILD")
+    if config is None:
+        return ("release", "debug")
+    if config not in ("release", "debug"):
+        raise ImportError(f"STEEL_METAL_BUILD must be release or debug, got {config!r}")
+    return (config,)
+
+
 def _candidates() -> list[Path]:
-    """Where libSteelC.dylib may be, in order: $STEEL_METAL_LIB, the copy staged
-    into this package (`stage_native.py`, as in a wheel), then the SwiftPM build
-    of this repository, release first."""
+    """An explicit library or build selection takes precedence over package discovery."""
     if os.environ.get(LIBRARY_ENV):
         return [Path(os.environ[LIBRARY_ENV])]
     package = Path(__file__).resolve().parent
-    repo = package.parents[1]
-    configs = ("release", "debug")
-    if os.environ.get("STEEL_METAL_BUILD") in configs:
-        configs = (os.environ["STEEL_METAL_BUILD"],)
-    return [package / "_lib" / "libSteelC.dylib"] + [repo / ".build" / config / "libSteelC.dylib" for config in configs]
+    builds = [package.parents[1] / ".build" / c / "libSteelC.dylib" for c in build_configurations()]
+    if "STEEL_METAL_BUILD" in os.environ:
+        return builds
+    return [package / "_lib" / "libSteelC.dylib", *builds]
 
 
 def _load() -> ctypes.CDLL:

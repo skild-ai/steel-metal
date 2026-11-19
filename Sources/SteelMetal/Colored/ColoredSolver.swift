@@ -111,8 +111,6 @@ public final class ColoredSolver {
     private let queue: MTLCommandQueue
     private var buffers: [ColoredBuffer: MTLBuffer] = [:]
     private let jointResponse: MTLBuffer
-    /// The contact candidates (ContactRefresh.metal): a header, then eight records each.
-    private let candidates: MTLBuffer
     /// Every body's twist after the last substep, every body's twist at the last detection, and
     /// the path that twist gives each body's centre
     /// (`request_detection` in Solve.metal).
@@ -150,6 +148,8 @@ public final class ColoredSolver {
     private static let framesInFlight = 3
     private let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
     private var substepCount = 0
+    private(set) var initialCoordinates: [Float] = []
+    private(set) var initialRates: [Float] = []
     private var phase: Double = 0
     private var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
     private let bodyTable: Int
@@ -211,7 +211,7 @@ public final class ColoredSolver {
             return Int(value)
         }
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
-        candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
+        let candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
         motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
         closureRows = try makeBuffer(max(try constant("NPIN"), 1) * constant("PINR") * 16, "closure rows")
         // Per-body scratch for scenes too large for threadgroup memory (Common.metal, BODY_SCRATCH).
@@ -350,10 +350,8 @@ public final class ColoredSolver {
             }
             if stage == .contactUpdate { bindings.append((index: 12, buffer: candidates)) }
             if stage == .contactRefresh || stage == .contactRefreshWide {
-                bindings.append((index: 5, buffer: coloringWork))
-            }
-            if stage == .contactRefresh || stage == .contactRefreshWide {
                 bindings += [
+                    (index: 5, buffer: coloringWork),
                     (index: 12, buffer: candidates), (index: 13, buffer: colorScratch),
                     (index: 14, buffer: countScratch),
                 ]
@@ -372,6 +370,13 @@ public final class ColoredSolver {
             if let owner = stages.encoded.first(where: { $0.loops == stage }) { loopDispatches[owner] = dispatch }
         }
         reset()
+        // All independent planes start with the same packed model. Keep one copy
+        // for validating an upload before it clears live state and contact history.
+        var q = [Float](repeating: 0, count: jointCoordinateCount)
+        var qd = [Float](repeating: 0, count: jointDofCount)
+        readJointState(coordinates: &q, rates: &qd)
+        initialCoordinates = q
+        initialRates = qd
     }
 
     /// Restores the scene's initial state. Call with no frame in flight.
@@ -477,14 +482,18 @@ public final class ColoredSolver {
     /// The joint coordinates and rates of the last finished frame, in the input's layout and the
     /// serial model's conventions (`ColoredPackedScene.FreeRoot`). Call with no frame in flight.
     public func readJointState(coordinates: inout [Float], rates: inout [Float], world: Int = 0) {
+        readJointState(coordinates: &coordinates, rates: &rates, world: world, coordinateOffset: 0, rateOffset: 0)
+    }
+
+    func readJointState(coordinates: inout [Float], rates: inout [Float], world: Int, coordinateOffset: Int, rateOffset: Int) {
         let layout = scene.jointLayout
-        precondition(coordinates.count >= jointCoordinateCount && rates.count >= jointDofCount)
+        precondition(coordinates.count >= coordinateOffset + jointCoordinateCount && rates.count >= rateOffset + jointDofCount)
         let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
         let firstCoordinate = Int(scene.constants["A_Q"] ?? 0), firstRate = Int(scene.constants["A_QD"] ?? 0)
         for (index, packed) in layout.coordinate.enumerated() where packed >= 0 {
-            coordinates[index] = state[firstCoordinate + packed]
+            coordinates[coordinateOffset + index] = state[firstCoordinate + packed]
         }
-        for (index, packed) in layout.dof.enumerated() where packed >= 0 { rates[index] = state[firstRate + packed] }
+        for (index, packed) in layout.dof.enumerated() where packed >= 0 { rates[rateOffset + index] = state[firstRate + packed] }
         let twists = worldContents(buffers[.twists]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
         func quaternion(_ q: SIMD4<Double>) -> simd_quatf { simd_quatf(vector: SIMD4<Float>(q)) }
         for root in layout.freeRoots {
@@ -508,16 +517,16 @@ public final class ColoredSolver {
                 let position = toParent.act(
                     frame.position + pose.act(SIMD3<Float>(root.childFrame.position))
                         - SIMD3<Float>(root.parentFrame.position))
-                for k in 0..<3 { coordinates[root.coordinate + k] = position[k] }
-                for k in 0..<4 { coordinates[root.coordinate + 3 + k] = rotation.vector[k] }
+                for k in 0..<3 { coordinates[coordinateOffset + root.coordinate + k] = position[k] }
+                for k in 0..<4 { coordinates[coordinateOffset + root.coordinate + 3 + k] = rotation.vector[k] }
                 linear = simd_make_float3(twists[root.body * 2])
                 angular = simd_make_float3(twists[root.body * 2 + 1])
             }
             linear = toParent.act(linear)
             angular = toParent.act(angular)
             for k in 0..<3 {
-                rates[root.dof + k] = linear[k]
-                rates[root.dof + 3 + k] = angular[k]
+                rates[rateOffset + root.dof + k] = linear[k]
+                rates[rateOffset + root.dof + 3 + k] = angular[k]
             }
         }
     }
@@ -525,34 +534,41 @@ public final class ColoredSolver {
     /// Closures between bodies that have broken since the last reset.
     var brokenClosures: Int {
         let count = Int(scene.constants["NPIN"] ?? 0), records = Int(scene.constants["PINR"] ?? 0)
-        let rows = closureRows.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+
         // The last record of a closure's row holds whether it has broken (Common.metal, ClosureRecord).
-        return (0..<count).filter { rows[$0 * records + records - 1].x != 0 }.count
+        return (0..<batchWorlds).reduce(0) { total, world in
+            let rows = worldContents(closureRows, world).assumingMemoryBound(to: SIMD4<Float>.self)
+            return total + (0..<count).filter { rows[$0 * records + records - 1].x != 0 }.count
+        }
     }
 
     /// Sets the drives' targets, one position and one velocity per dof in the input's layout. They
     /// hold until set again. Call with no frame in flight.
     public func setDriveTargets(positions: [Float], velocities: [Float], world: Int = 0) {
+        setDriveTargets(positions: positions[...], velocities: velocities[...], world: world)
+    }
+
+    func setDriveTargets(positions: ArraySlice<Float>, velocities: ArraySlice<Float>, world: Int) {
         precondition(positions.count >= jointDofCount && velocities.count >= jointDofCount)
         let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
         let firstPosition = Int(scene.constants["A_TGT"] ?? 0), firstVelocity = Int(scene.constants["A_TGTV"] ?? 0)
         for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
-            state[firstPosition + packed] = positions[index]
-            state[firstVelocity + packed] = velocities[index]
+            state[firstPosition + packed] = positions[positions.startIndex + index]
+            state[firstVelocity + packed] = velocities[velocities.startIndex + index]
         }
     }
 
     /// Applied forces in the public joint layout, held through the next advance.
-    func setJointForces(_ forces: [Float]) {
-        let state = worldContents(buffers[.articulations]!, 0).assumingMemoryBound(to: Float.self)
+    func setJointForces(_ forces: ArraySlice<Float>, world: Int) {
+        let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
         let firstJoint = Int(scene.constants["A_JF"] ?? 0)
         let firstBody = Int(scene.constants["A_BF"] ?? 0)
         for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
-            state[firstJoint + packed] = forces[index]
+            state[firstJoint + packed] = forces[forces.startIndex + index]
         }
         for root in scene.jointLayout.freeRoots where !root.floating {
             let axes = simd_quatf(vector: SIMD4<Float>(root.parentFrame.rotation))
-            let d = root.dof
+            let d = forces.startIndex + root.dof
             let force = axes.act(SIMD3(forces[d], forces[d + 1], forces[d + 2]))
             let torque = axes.act(SIMD3(forces[d + 3], forces[d + 4], forces[d + 5]))
             for k in 0..<3 {
@@ -569,12 +585,10 @@ public final class ColoredSolver {
     }
     func releasePick() { pick = nil }
 
-    /// Stops the process if a finished frame needed more than a capacity holds: the step would have
-    /// gone on without the excess pairs, contacts or rows, and simulated something else than the scene.
-    /// Every `step()` checks the frames before it; call this after the last one.
     /// The stages a frame encodes, for profiling (`stepProfiled`).
     public var stages: [ColoredStage] { ColoredStage.stages(constants: scene.constants).encoded }
 
+    /// Stops on capacity overflow. Use `checkCapacity()` to handle the error.
     public func requireCapacity() {
         do { try checkCapacity() } catch { fatalError(String(describing: error)) }
     }
@@ -680,7 +694,7 @@ public final class ColoredSolver {
     /// Per-frame detection dispatches only in the first substep. Adaptive detection dispatches
     /// throughout the frame and skips work unless the solve requested it.
     private func runs(_ stage: ColoredStage, inSubstep substep: Int) -> Bool {
-        substep == 0 || detectsContactsEverySubstep || detectionSlack != nil || !stage.detectsContacts
+        substep == 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 || !stage.detectsContacts
     }
 
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame

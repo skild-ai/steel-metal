@@ -396,8 +396,7 @@ extension Demos {
         cupPart(F3(0.14, 1.3, 0.42), tipW + out * 0.72 + up * 0.46)
         cupPart(F3(1.5, 0.12, 0.5), tipW + up * 0.5 + qArm.act(F3(0, 0.66, 0)))
         cupPart(F3(1.5, 0.12, 0.5), tipW + up * 0.5 + qArm.act(F3(0, -0.66, 0)))
-        _ = out
-        let boulder = s.addSphere(
+        _ = s.addSphere(
             diameter: boulderR * 2, density: 3,
             friction: 0.4,
             position: tipW + up * (0.3 + boulderR))
@@ -455,9 +454,7 @@ extension Demos {
             crenellated: Bool = true, gateW: Int = 0, gateH: Int = 0
         ) {
             let q = Quat(angle: yaw, axis: F3(0, 0, 1))
-            var below: [Int] = []
             for h in 0..<height {
-                var row: [Int] = []
                 let off: Float = h % 2 == 0 ? 0 : brick.x / 2
                 for i in 0..<len {
                     let lx = -Float(len - 1) / 2 * brick.x + Float(i) * brick.x + off
@@ -480,20 +477,17 @@ extension Demos {
                     let deep = height > 6 && h == height - 4
                     let bsize = deep ? F3(brick.x, brick.y * 1.4, brick.z) : brick
                     let p = at + q.act(F3(lx, 0, Float(h) * brick.z + brick.z / 2))
-                    let b = s.addBody(
+                    _ = s.addBody(
                         size: bsize * 0.93, density: 0.8,
                         friction: 0.85, position: p, rotation: q)
-
-                    row.append(b)
                 }
-                below = row
             }
             // battlements: merlons every other brick on top
             if crenellated {
                 for i in stride(from: 0, to: len, by: 2) {
                     let lx = -Float(len - 1) / 2 * brick.x + Float(i) * brick.x
                     let p = at + q.act(F3(lx, 0, Float(height) * brick.z + brick.z * 0.45))
-                    let m = s.addBody(
+                    _ = s.addBody(
                         size: F3(brick.x * 0.7, brick.y, brick.z * 0.9),
                         density: 0.6, friction: 0.85,
                         position: p, rotation: q)

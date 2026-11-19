@@ -33,7 +33,7 @@ at start-up, so `SteelViewer` itself does not depend on the Newton interop
 
 | Option | Meaning |
 | --- | --- |
-| `--mode <m>` | `serial` (default) or `colored`. `colored` is the colored step (Documentation/Colored.md): one world, on Metal, for files and scene folders (`steel-viewer scene <folder> --mode colored`, `steel-viewer urdf <file> --mode colored`); demos have no scene description and run serial only |
+| `--mode <m>` | `serial` (default) or `colored`. `colored` is the colored step (Documentation/Colored.md): one world, on Metal, for files and scene folders (`steel-viewer scene <folder> --mode colored`, `steel-viewer urdf <file> --mode colored`) and for demos supported by the colored model packer |
 | `--backend <b>` | `cpu` or `metal`; default `metal`. What runs the serial solver. It packs the folder itself, so the limits of the model-based solvers do not apply there |
 | `--paused` | Open paused |
 | `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |

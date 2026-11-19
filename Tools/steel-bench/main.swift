@@ -21,8 +21,7 @@ let usage = """
       --memory           list the largest GPU buffers by name
       --rows-per-world <n>, --contact-pairs-per-world <n>
                          the serial solver's capacities for a world (default: the scene
-                         compiler's, 60 rows a body and as many pairs); a frame that needs
-                         more rows restarts with more, one that needs more pairs fails
+                         compiler's, 60 rows a body and as many pairs); overflow fails the run
       --touching-pairs-per-body <n>
                          the resident contact producer's room for pairs with contacts (default 12)
       --pairs-per-body <n>  the resident contact producer's capacity, in body pairs per body
@@ -339,8 +338,7 @@ if mode == .colored {
         fail("\(option) times the serial solvers; for the colored step's stages use --mode colored on a scene folder")
     }
 }
-var solver: Stepper
-// Drain temporary Metal ownership promptly, including the solver discarded on a capacity retry.
+let solver: Stepper
 do { solver = try autoreleasepool { try makeSolver() } } catch { fail("solver: \(error)") }
 
 func advance(_ steps: Int) throws -> Double {
@@ -371,39 +369,30 @@ let controlLayout = ControlLayout(model: workload.model)
 do { try workload.controller?.prepare(for: controlLayout) } catch { fail("controller: \(error)") }
 func frame() throws -> (Double, Double) {
     let clock = ContinuousClock()
-    for _ in 0..<8 {
-        do {
-            let start = clock.now
-            var gpu = 0.0
-            if let controller = workload.controller {
-                let period = Double(workload.dt) * Double(workload.substeps)
-                controller.control(
-                    ControlTime(time: Double(framesRun) * period, step: framesRun, period: period), state: &hostState,
-                    layout: controlLayout)
-                switch solver {
-                case .resident(let r): try r.uploadControls(hostState)
-                case .metal(let m): m.uploadControls(hostState)
-                case .demo(let d): try d.uploadControls(hostState)
-                }
-            }
-            framesRun += 1
-            if perSubstep {
-                for _ in 0..<workload.substeps {
-                    gpu += try autoreleasepool { try advance(1) }
-                    try download()
-                }
-            } else {
-                gpu = try autoreleasepool { try advance(workload.substeps) }
-                try download()
-            }
-            return (seconds(clock.now - start), gpu)
-        } catch {
-            guard let demanded = DemoSolver.rowOverflowDemand(error) else { throw error }
-            capacity = DemoSetup.grown(capacity, demanded: demanded)
-            solver = try autoreleasepool { try makeSolver() }
+    let start = clock.now
+    var gpu = 0.0
+    if let controller = workload.controller {
+        let period = Double(workload.dt) * Double(workload.substeps)
+        controller.control(
+            ControlTime(time: Double(framesRun) * period, step: framesRun, period: period), state: &hostState,
+            layout: controlLayout)
+        switch solver {
+        case .resident(let r): try r.uploadControls(hostState)
+        case .metal(let m): m.uploadControls(hostState)
+        case .demo(let d): try d.uploadControls(hostState)
         }
     }
-    throw DemoRunError.invalidConfiguration("row capacity kept overflowing")
+    if perSubstep {
+        for _ in 0..<workload.substeps {
+            gpu += try autoreleasepool { try advance(1) }
+            try download()
+        }
+    } else {
+        gpu = try autoreleasepool { try advance(workload.substeps) }
+        try download()
+    }
+    framesRun += 1
+    return (seconds(clock.now - start), gpu)
 }
 
 if let capturePath {
@@ -503,7 +492,7 @@ do {
         }
     }
 } catch {
-    fail("step: frame \(framesRun - 1): \(error)")
+    fail("step: frame \(framesRun): \(error)")
 }
 
 /// FNV-1a over the bits of q and qd after the timed frames: equal hashes mean bitwise-equal

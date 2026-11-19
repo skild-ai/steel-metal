@@ -60,6 +60,7 @@ final class ColoredSessionTests: XCTestCase {
                 after.allSatisfy { $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite },
                 "\(name) is not finite")
             XCTAssertTrue(session.solverPath.hasPrefix("colored"), name)
+            XCTAssertTrue(session.solverPath.contains("every substep"), name)
             try session.reset()
             for (a, b) in zip(session.bodyPoses(), before) {
                 XCTAssertEqual(a.position, b.position, "\(name) did not reset")

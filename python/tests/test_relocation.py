@@ -52,3 +52,14 @@ def test_invalid_resource_override_is_an_error(tmp_path):
     result = run({"STEEL_METAL_RESOURCES": str(tmp_path / "missing")})
     assert result.returncode != 0
     assert "STEEL_METAL_RESOURCES" in result.stderr
+
+
+def test_explicit_build_selection(monkeypatch):
+    monkeypatch.delenv("STEEL_METAL_LIB", raising=False)
+    monkeypatch.setenv("STEEL_METAL_BUILD", "debug")
+    paths = _native._candidates()
+    assert len(paths) == 1
+    assert paths[0].parts[-3:] == (".build", "debug", "libSteelC.dylib")
+    monkeypatch.setenv("STEEL_METAL_BUILD", "deubg")
+    with pytest.raises(ImportError, match="STEEL_METAL_BUILD"):
+        _native._candidates()
