@@ -8,7 +8,7 @@ struct ColoredContactDetection {
     let manifolds: SteelMetalManifolds<MTLBuffer>
     let stages: [ColoredStagePlan]
 
-    init(rawPoints: MTLBuffer, counters: MTLBuffer, pointCapacity: Int, shapes: Int, gridLevels: Int) {
+    init(rawPoints: MTLBuffer, counters: MTLBuffer, pointCapacity: Int, shapes: Int, gridLevels: Int, usesCellMasks: Bool) {
         // Counter word 1 is the raw point demand, including overflow.
         manifolds = SteelMetalManifolds(
             records: rawPoints, capacity: pointCapacity,
@@ -16,21 +16,24 @@ struct ColoredContactDetection {
         func size(_ width: Int, _ height: Int = 1) -> MTLSize {
             MTLSize(width: width, height: height, depth: 1)
         }
+        let narrowInputs: [(Int, ColoredBuffer)] = [
+            (0, .sceneFloats), (1, .sceneWords), (2, .poses), (5, .pairs), (19, .contacts),
+        ]
         let shapeGroups = (shapes + 63) / 64
         stages = [
             (.shapePoses, [(0, .sceneFloats), (2, .poses)], size(shapeGroups), size(64)),
             (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size(shapeGroups), size(64)),
             (.gridOffsets, [(4, .counters)], size(1), size(ColoredStepCode.gridOffsetThreads)),
             (.gridFill, [(4, .counters)], size(shapeGroups), size(64)),
-            // A thread per shape and grid level, plus one row for the large shapes.
+            // Each row covers a shape's peers in the bit table, or a grid level on the bucket path.
             (
                 .broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)],
-                size((shapes + 31) / 32, gridLevels + 1), size(32, 1)
+                size((shapes + 31) / 32, usesCellMasks ? shapes : gridLevels + 1), size(32, 1)
             ),
             (
-                .narrowPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (5, .pairs)],
-                nil, size(32)
+                .narrowPhase, narrowInputs, nil, size(32)
             ),
+            (.buildManifolds, narrowInputs, nil, size(64)),
         ]
     }
 
@@ -42,7 +45,7 @@ struct ColoredContactDetection {
         case .gridCount: return [(3, motion), (5, grid)]
         case .gridOffsets, .gridFill: return [(5, grid)]
         case .broadPhase: return [(3, motion), (6, grid)]
-        case .narrowPhase: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
+        case .narrowPhase, .buildManifolds: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
         case .contactSortBlocks, .contactSortMerge: return manifoldBindings(pointsIndex: 14)
         default: return []
         }

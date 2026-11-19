@@ -26,6 +26,36 @@ final class ColoredSolverTests: XCTestCase {
         }
     }
 
+    func testContactWorkReuseMatchesFreshGridAfterMotionAndReset() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = try ColoredSceneInput(newtonScene: SteelScene.load(from: ColoredFixtures.scene("ragdoll")))
+        input.options.contactReductionPolicy = .spatialExtremes
+        let packed = try ColoredScenePacker.pack(input)
+        let optimized = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        var original = packed
+        for key in ["PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS"] {
+            XCTAssertEqual(original.constants[key], 1, key)
+            original.constants[key] = 0
+        }
+        let reference = try ColoredSolver(scene: original, device: device, keepsGPUWarm: false)
+        for pass in 0..<2 {
+            optimized.reset()
+            reference.reset()
+            for solver in [optimized, reference] {
+                solver.detectsContactsEverySubstep = true
+                solver.substeps = pass == 0 ? 4 : 8
+            }
+            for frame in 0..<32 {
+                for solver in [optimized, reference] {
+                    solver.gravity = frame < 16 ? SIMD3(0, 0, -9.81) : SIMD3(13, -7, 3)
+                    try step(solver, frames: 1)
+                }
+                XCTAssertEqual(poses(optimized), poses(reference), "pass \(pass), frame \(frame)")
+                XCTAssertEqual(optimized.statistics, reference.statistics)
+            }
+        }
+    }
+
     /// The same scene stepped twice gives the same poses bit for bit, and so does a reset.
     func testAStepRepeatsExactly() throws {
         for name in ["kinematic", "ragdoll", "linkages"] {

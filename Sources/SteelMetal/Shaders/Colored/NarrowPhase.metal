@@ -1572,6 +1572,40 @@ struct NarrowPhase {
             }
             return;
         }
+        // A point of one convex hull inside the other's eroded halfspaces
+        // bounds separation on every unit axis. For a positive cutoff, two
+        // points inside the respective hulls closer than cutoff also suffice.
+        const float limit = min(threshold, max(fa.separation, fb.separation) + sat_tie);
+        const bool other_side = lane >= 16u;
+        const uint home = other_side ? hb : ha, visitor = other_side ? ha : hb, vi = lane % 16u;
+        const float4 rot = other_side ? rAB : rBA;
+        const float3 offset = other_side ? tAB : tBA;
+        bool covered = false;
+        if (one_simd && vi < vertex_count(visitor)) {
+            float3 point = rotate(rot, hull_vertex(visitor, vi)) + offset;
+            const float scale = 1.0f + length(offset) + length(abs(hull_centre(home)) + hull_half(home))
+                                + length(abs(hull_centre(visitor)) + hull_half(visitor));
+            const float eps = scale * 2e-6f;
+            float erosion = max(0.0f, -limit) + eps;
+            float step = 0.0f;
+            if (limit > 0.0f) {
+                const float4 ref = face_plane(first_face(home) + (other_side ? fb.face : fa.face));
+                const float len = length(ref.xyz);
+                step = max(0.0f, (dot(ref.xyz, point) - ref.w) / len + 2.0f * eps);
+                point -= ref.xyz * (step / len);
+            }
+            covered = (limit <= 0.0f || step + eps < limit);
+            for (uint f = 0; covered && f < face_count(home); f++) {
+                const float4 plane = face_plane(first_face(home) + f);
+                covered = dot(plane.xyz, point) - plane.w < -erosion * length(plane.xyz);
+            }
+        }
+        const bool skip_edges = one_simd && simd_any(covered);
+        if (skip_edges) {
+            if (lane == 0u)
+                hull_pair(sa, sb, ha, hb, pa, qa, rBA, tBA, threshold, fa, fb, no_edge);
+            return;
+        }
         const EdgeQuery mine = edge_query(ha, hb, rBA, tBA, lane);
         if (lane == winning_lane(lane, mine.separation, false)) {
             shared_edge = mine;
@@ -1599,6 +1633,11 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]],
                          uint simd_width [[threads_per_simdgroup]],
+#if PACK_MANIFOLDS
+                         device ManifoldJob* jobs [[buffer(19)]],
+                         uint3 groups [[threadgroups_per_grid]],
+                         uint3 threads [[threads_per_threadgroup]],
+#endif
                          constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
     scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
@@ -1617,6 +1656,20 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     NarrowPhase narrow{scene_f,    scene_u,    poses,       twists,      params,      pairs,          counters,     raw,
                        simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag,
                        shared_segment, ManifoldJob{}};
+#if PACK_MANIFOLDS
+    // Sorting writes the new canonical contact list after all jobs have finished. When the
+    // queue fills, the pair's original lane finishes its own patch immediately.
+    jobs = batch_plane(jobs, planeStrides[19], group.z);
+    constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(ManifoldJob);
+#if BUILD_MANIFOLDS
+    const uint count = min(load(&counters[15]), capacity);
+    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
+        narrow.job = jobs[i];
+        narrow.run_manifold();
+    }
+    return;
+#endif
+#endif
     // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
     // broad phase found (reading that back would make the frame wait for the CPU). Each
     // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that
@@ -1626,6 +1679,13 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);
         if (narrow.job.pending) {
+#if PACK_MANIFOLDS
+            const uint slot = fetch_add(&counters[15], 1u);
+            if (slot < capacity) {
+                jobs[slot] = narrow.job;
+                continue;
+            }
+#endif
             narrow.run_manifold();
         }
     }

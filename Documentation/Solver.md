@@ -66,7 +66,10 @@ link's center-of-mass and angular speeds, fixed-base support, authored drives,
 passive stiffness, applied force, closures and explicit wake holds. Colored
 also observes viewer picks. Serial counts quiet substeps and colored counts
 elapsed quiet time. Sleeping and prescribed rotation trigger fresh serial
-collision each substep. Colored refreshes its retained candidates.
+collision each substep. Colored can detect on every substep, on the first
+substep of each frame, or when motion triggers a new detection. Between
+detections it updates the retained witnesses. See the [colored substep
+diagram](Colored.md#what-a-frame-is) for the detection and reuse paths.
 
 See the [shader scheduling notes](../Sources/SteelMetal/Shaders/README.md)
 for storage invariants.

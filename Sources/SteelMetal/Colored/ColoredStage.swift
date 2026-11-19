@@ -15,8 +15,11 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case gridFill
     case broadPhase
     case narrowPhase
+    case buildManifolds
     case contactSortBlocks
     case contactSortMerge
+    case reductionKeys
+    case reductionWinners
     /// Groups the detected contacts into body pairs, reduces each pair's contacts and gives the
     /// ones kept their rows. On a scene of thousands of bodies, its first and last parts.
     case contactReduce
@@ -46,7 +49,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         switch self {
         case .shapePoses: return ["Shapes.metal"]
         case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
-        case .narrowPhase: return ["NarrowPhase.metal"]
+        case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
+        case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
         case .contactReduce, .contactReduceWide: return ["Articulation.metal", "Prepare.metal"]
@@ -60,7 +64,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks,
-            .contactSortMerge, .contactReduce, .contactReduceWide:
+            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
             return true
         case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide:
             return false
@@ -82,8 +86,16 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// name: a sequenced step's loop stages are dispatched as part of the stage they belong to.
     public static func stages(constants: [String: Double]) -> (compiled: [ColoredStage], encoded: [ColoredStage]) {
         let loops = allCases.compactMap(\.loops)
-        let encoded = allCases.filter { !loops.contains($0) }
-        return (constants["WIDE"] == 1 ? allCases : encoded, encoded)
+        let available = allCases.filter { stage in
+            switch stage {
+            case .gridFill: return constants["PAIR_CELL_MASKS"] != 1
+            case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
+            case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
+            default: return true
+            }
+        }
+        let encoded = available.filter { !loops.contains($0) }
+        return (constants["WIDE"] == 1 ? available : encoded, encoded)
     }
 
     /// The kernel's name in the compiled library.
@@ -94,7 +106,9 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .gridOffsets: return "grid_offsets"
         case .gridFill: return "grid_fill"
         case .broadPhase: return "broad_phase"
-        case .narrowPhase: return "narrow_phase"
+        case .narrowPhase, .buildManifolds: return "narrow_phase"
+        case .reductionKeys: return "key_contact_runs"
+        case .reductionWinners: return "certify_contact_runs"
         case .contactSortBlocks: return "contact_sort_blocks"
         case .contactSortMerge: return "contact_sort_merge"
         case .contactRefresh: return "contact_refresh"
@@ -205,7 +219,12 @@ public struct ColoredShaders {
         if stage.sourceFiles.contains("Prepare.metal") {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
         }
-        let source = try headers.map(SteelShaderResources.source) + (["Common.metal"] + stage.sourceFiles).map(Self.read)
+        if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("ContactReduction") }
+        var files = ["Common.metal"]
+        if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
+            files.append("ReductionKey.metal")
+        }
+        let source = try headers.map(SteelShaderResources.source) + (files + stage.sourceFiles).map(Self.read)
         return source.joined(separator: "\n")
     }
 
@@ -218,6 +237,7 @@ public struct ColoredShaders {
             macros[constant.key] =
                 (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
         }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
+        options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: source(of: stage), options: options)

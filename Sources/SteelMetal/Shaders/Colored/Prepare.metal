@@ -385,20 +385,7 @@ struct Prepare {
     // Body-pair contact reduction (Newton's ContactReductionConfig with body pairs, no hysteresis).
     // Contacts of a body pair are grouped by the shapes' reduction groups, the direction bin of the
     // normal and a cell of the position in that bin's plane; each group keeps its extremes.
-    ReductionKey reduction_key(uint contact) const {
-        const float4 c0 = contacts[contact * 5u], c1 = contacts[contact * 5u + 1u];
-        const float4 c4 = contacts[contact * 5u + 4u];
-        const auto ids = ManifoldContactIDs::from_storage(contacts[contact * 5u + 2u]);
-        const int a = ids.a(), b = ids.b();
-        const uint ga = uint(c4.z), gb = uint(c4.w);
-        const int reference = a >= 0 ? a : b;
-        float3 origin = float3(0);
-        if (reference >= 0) {
-            const float4 q = poses[P_BODY + uint(reference) * 2u + 1u];
-            origin = poses[P_BODY + uint(reference) * 2u].xyz - rotate(q, bodies().centre_local(reference));
-        }
-        return contact_reduction_key(ManifoldWitness{c0, c1.xyz}, origin, ga, gb, contacts[MAXC * 5u + contact].z, F_BP_CELL);
-    }
+    ReductionKey reduction_key(uint contact) const { return colored_reduction_key(contacts, scene_f, poses, contact); }
 
     // Schedule tables (in `schedule`): per unit its first row (S_USTART), size (S_USIZE) and body
     // pair key (S_UKEY); S_OSTART and S_KEPT map a unit's rows back to their contacts.
@@ -2506,6 +2493,9 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                             device atomic_uint* stats [[buffer(11)]],
                             device float* art [[buffer(10)]],
                             device atomic_uint* body_scratch [[buffer(12)]],
+#if REDUCE_RUNS
+                            const device ReductionKey* keys [[buffer(14)]],
+#endif
                             constant StepParams& params [[buffer(15)]],
                             uint thread_index [[thread_index_in_threadgroup]],
                             uint3 batchGroup [[threadgroup_position_in_grid]],
@@ -2544,6 +2534,39 @@ kernel void reduce_detected(const device float4* scene_f [[buffer(0)]],
                   params,       scan_values,   color_count, group_sums,
                   link_touched, joint_sharing, shared_word, islands_changed,
                   unit_total,   shared_count};
+#if REDUCE_RUNS
+    if (load(counters + 3u) == 0u)
+        return;
+    if (load(counters + 14u) == 0u) {
+        keys = batch_const_plane(keys, planeStrides[14], batchGroup.z);
+        const device uint* survivors = reinterpret_cast<const device uint*>(keys + MAXC);
+        stage.open_detection(thread_index);
+        const uint units = load(schedule + S_META), count = load(schedule + S_META + 2u);
+        stage.reduce_pass(0u, thread_index, PWG);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (uint unit = thread_index; unit < units; unit += PWG) {
+            const uint start = stage.unit_start(unit);
+            const uint end = min(start + stage.unit_size(unit), uint(MAXC));
+            uint kept = 0u;
+            store(schedule + S_OSTART + unit, start);
+            for (uint p = start; p < end; ++p) {
+                const uint c = load(schedule + S_CORDER + p);
+                if (survivors[c] != 0u) {
+                    store(schedule + S_KEPT + start + kept++, c);
+                    store(schedule + S_ROWOF + c, 1u);
+                }
+            }
+            store(schedule + S_USIZE + unit, kept);
+        }
+        for (uint c = thread_index; c < count; c += PWG) {
+            if (load(schedule + S_CSLOT + c) == Prepare::class_dense)
+                store(schedule + S_ROWOF + c, 1u);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        stage.unit_starts_from_sizes(thread_index, units);
+        return;
+    }
+#endif
     stage.group_detection(thread_index);
 }
 

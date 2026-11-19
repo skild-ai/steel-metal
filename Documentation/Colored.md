@@ -1,15 +1,13 @@
 # The colored step
 
-The colored step is the solver's latency path: one world, stepped as fast as one frame can go,
-with contacts that share no body solved at the same time. It is `ColoredSolver` in the `SteelMetal`
-library (`Sources/SteelMetal/Colored`, kernels in `Sources/SteelMetal/Shaders/Colored`), next to
-`SteelMetalSolver`, which sweeps the rows of many worlds in order.
+`ColoredSolver` solves contacts of the same exact color in parallel within a world.
+It can also step independent replicas together. Each replica owns its poses, contacts and
+joint state. The code lives in `Sources/SteelMetal/Colored` and `Sources/SteelMetal/Shaders/Colored`.
+See [Colored Metal throughput](ColoredThroughput.md) for replica selection and shared settings.
 
-`ColoredScenePacker` packs a `ColoredSceneInput`: bodies, joints, shapes with their hulls and
-solver settings. Two front ends build one. `SceneCompiler.coloredInput` takes a scene description,
-which is what URDF, MJCF and USD files import to; `ColoredSceneInput(newtonScene:)` takes a Newton
-scene folder (`scene.json` + `scene.bin`) as exported, with nothing approximated. The demos are
-built directly as solver models, without a description, and run on the serial solvers only.
+`ColoredScenePacker` packs the bodies, joints, collision shapes and solver settings in a
+`ColoredSceneInput`. Inputs can come from an imported scene description, an exported Newton
+scene folder (`scene.json` and `scene.bin`), or a compiled `SteelModel` with its initial state.
 
 ```bash
 swift run -c release --package-path Viewer steel-viewer scene <folder> --mode colored
@@ -28,13 +26,44 @@ returns as soon as it is committed. Every dispatch in a frame has a size the hos
 encoding, so nothing in a frame waits for the CPU: there are no indirect dispatches and no
 read-backs.
 
+The diagram follows one substep of the colored solver. Lava Fall playback takes the fresh
+detection branch on all four substeps of a frame.
+
+```mermaid
+flowchart TD
+    start["Current body poses and velocities"] --> detect{"Fresh detection this substep?"}
+    detect -->|Yes| bounds["Update shape poses and swept bounds"]
+    bounds --> broad{"Broad phase selected at scene packing"}
+    broad -->|Pair bit table fits| cells["Reuse pair bits unless swept cell bounds or levels change"]
+    broad -->|Larger table| grid["Rebuild hierarchical grid buckets"]
+    cells --> pairs["Filter pairs and test current relative swept boxes"]
+    grid --> pairs
+    pairs --> narrow["Search for contacts at current poses"]
+    narrow --> raw["Build contact patches and emit raw points"]
+    raw --> reduce["Sort points and reduce by body pair"]
+    reduce --> refresh["Store local witnesses and build the color schedule"]
+    detect -->|No| saved["Use witnesses and colors from the last detection"]
+    refresh --> update["Update contact points and gaps from the witnesses"]
+    saved --> update
+    update --> prepare["Prepare constraint rows"]
+    prepare --> solve["Solve by color and integrate to the next substep"]
+```
+
+For small convex hulls the narrow phase skips the edge search when geometry proves an edge
+cannot change the winning face or reject the pair. Otherwise it tests the edges. When enough
+pairs can exist to fill a SIMD group, independent patches are queued so each lane can build
+one. A full queue sends the job back to the detecting lane. For spatial-extremes reduction
+on the single-threadgroup solve, short sorted body-pair runs can be evaluated in parallel.
+If any run exceeds one SIMD group's width, the grouped reducer handles that detection.
+Both paths use the same scores, tie rules and survivor order.
+
 | Stage | Kernel | Runs |
 |---|---|---|
 | shape poses | `shape_poses` | at a detection |
-| broad phase | `grid_count`, `grid_offsets`, `grid_fill`, `broad_phase` | at a detection |
-| narrow phase | `narrow_phase` | at a detection |
+| broad phase | `grid_count`, `grid_offsets`, `broad_phase`, with `grid_fill` before `broad_phase` on the bucket path | at a detection |
+| narrow phase | `narrow_phase`, with a second dispatch to build queued patches when enabled | at a detection |
 | contact sort | `contact_sort_blocks`, `contact_sort_merge` | at a detection |
-| contact reduction | `reduce_detected` | at a detection |
+| contact reduction | `reduce_detected`, preceded by `key_contact_runs` and `certify_contact_runs` when enabled | at a detection |
 | contact refresh | `contact_refresh` | every substep |
 | contact update | `contact_update` | every substep |
 | prepare | `prepare`, and `prepare_wide` from 2400 bodies | every substep |
@@ -99,12 +128,16 @@ dispatch bound by the memory its rows read.
 
 ## Broad phase
 
-Shape pairs come from a hash grid of twelve levels, each with cells twice the size of the level
-below. A shape is listed at the lowest level where its box touches two cells an axis at most, by a
-counting sort over the cells' hash buckets, and looks for partners in its own level and the ones
-above. A shape too large for the top level, as a plane is, is tested against every shape. Nothing
-in the grid has a capacity: every table is sized for all the shapes. The pairs are exactly those
-of testing every pair of boxes, and the simulation is the same bit for bit.
+The spatial grid has twelve levels. Each level doubles the cell size. A shape uses the lowest
+level where its swept box covers at most two cells on each axis. A shape too large for the top
+level, such as a plane, is tested against every other shape.
+
+When a pair bit table fits the existing bucket and entry storage, each bit records whether two
+shapes can share a cell at their coarser level. A change to either shape's integer bounds or
+level invalidates that pair's bit. The table can carry across frame boundaries. Larger scenes
+count and sort shapes into grid buckets at each detection and enumerate partners in the same
+or coarser levels. Both paths apply collision filters and the relative swept-box test at the
+current substep before sending a pair to the narrow phase.
 
 ## Contacts once per frame
 

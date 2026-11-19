@@ -162,7 +162,7 @@ public enum ColoredScenePacker {
         // links' response records, the broad phase's grid.
         constants: [
             "NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
-            "F_GRID_Z",
+            "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL",
         ],
@@ -885,6 +885,14 @@ public enum ColoredScenePacker {
         let wide = sequenced ?? options.sequenced ?? (bodyCount >= Capacity.wideSolveBodies || !jointRatesFit)
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
+        // A batch of patches can occupy a SIMD group only if enough pairs can exist.
+        let parallelPairs = min(capacity.pairs, shapes.count * (shapes.count - 1) / 2) >= 32
+        // One bit per shape and peer, held in the hash grid's unused bucket and entry storage.
+        // Larger scenes keep the hierarchical grid and its linear memory bound.
+        let maskWords = shapes.count * ((shapes.count + 31) / 32)
+        constants["PAIR_CELL_MASKS"] = maskWords <= 2 * grid.buckets + 1 + 16 * shapes.count ? 1 : 0
+        constants["PACK_MANIFOLDS"] = parallelPairs ? 1 : 0
+        constants["REDUCE_RUNS"] = parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
         guard wide || jointRatesFit else {
             throw ColoredSceneError.unsupported(
                 "\(dofCount) joint dofs with the step not sequenced: the one-threadgroup solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)"

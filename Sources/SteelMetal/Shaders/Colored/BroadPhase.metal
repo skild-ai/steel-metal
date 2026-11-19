@@ -44,6 +44,7 @@ struct GridShape {
     int3 low, high;
     uint level;
 };
+constant uint cell_level_mask = 0xffu, cells_valid = 1u << 8, cells_changed = 1u << 9;
 
 static inline GridShape grid_shape(device atomic_uint* grid, uint shape) {
     const uint o = grid_shapes + shape * 7u;
@@ -99,12 +100,23 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
         level++;
     }
     const uint o = grid_shapes + shape * 7u;
+#if PAIR_CELL_MASKS
+    const GridShape previous = grid_shape(grid, shape);
+    const bool dirty = any(previous.low != low) || any(previous.high != high)
+                       || (previous.level & cell_level_mask) != level || (previous.level & cells_valid) == 0u;
+#endif
     store(&grid[o], uint(low.x));
     store(&grid[o + 1u], uint(low.y));
     store(&grid[o + 2u], uint(low.z));
     store(&grid[o + 3u], uint(high.x));
     store(&grid[o + 4u], uint(high.y));
     store(&grid[o + 5u], uint(high.z));
+#if PAIR_CELL_MASKS
+    store(&grid[o + 6u], level | cells_valid | (dirty ? cells_changed : 0u));
+    if (level == grid_levels)
+        fetch_add(counters + 2u, 1u);
+    return;
+#endif
     store(&grid[o + 6u], level);
     if (level == grid_levels) {
         store(&grid[grid_large + fetch_add(&counters[2], 1u)], shape);
@@ -129,6 +141,17 @@ kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],
     // Select this world before any reads, writes, or stage-object construction.
     counters = batch_plane(counters, planeStrides[4], batchGroup.z);
     grid = batch_plane(grid, planeStrides[5], batchGroup.z);
+    if (worker == 0u) {
+#if PACK_MANIFOLDS
+        store(&counters[15], 0u); // pending manifold jobs
+#endif
+#if REDUCE_RUNS
+        store(&counters[14], 0u); // long sorted body-pair run
+#endif
+    }
+#if PAIR_CELL_MASKS
+    return;
+#endif
     threadgroup uint group_sums[offset_threads / 32u];
     if (load(&counters[3]) == 0u) {
         return;
@@ -301,6 +324,8 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
                         device atomic_uint* grid [[buffer(6)]],
                         constant StepParams& params [[buffer(15)]],
                         uint3 cell [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]],
+                        uint width [[threads_per_simdgroup]],
                         uint3 batchGroup [[threadgroup_position_in_grid]],
                         constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
@@ -313,9 +338,55 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
     grid = batch_plane(grid, planeStrides[6], batchGroup.z);
     // counters[3] says whether contacts are detected this substep (Solve.metal); a host that
     // dispatches the detection stages in every substep relies on this.
+    const BroadPhase stage{scene_f, scene_u, poses, counters, grid, pairs, twists, params.frame_dt};
+#if PAIR_CELL_MASKS
+    // A bit means the pair shares a cell at its coarser level (or involves a large
+    // shape). Only changes to the integer corners or the level can invalidate it.
+    // Motion, filters, and relative sweeping are evaluated on today's data for every set bit.
+    const uint i = cell.y, j = cell.x, block = batchGroup.x;
+    if (block * 32u + 31u <= i || load(counters + 3u) == 0u)
+        return;
+    const uint word = i * ((NS + 31u) / 32u) + block;
+    const uint bit = 1u << lane;
+    const uint previous = load(grid + word);
+    bool eligible = false;
+    if (j > i && j < NS) {
+        const uint li = load(grid + grid_shapes + i * 7u + 6u);
+        const uint lj = load(grid + grid_shapes + j * 7u + 6u);
+        if (((li | lj) & cells_changed) == 0u) {
+            eligible = (previous & bit) != 0u;
+        } else {
+            const uint level = max(li & cell_level_mask, lj & cell_level_mask);
+            if (level == grid_levels)
+                eligible = true;
+            else {
+                const GridShape a = grid_shape(grid, i), b = grid_shape(grid, j);
+                eligible = all(cell_at(a.low, level) <= cell_at(b.high, level))
+                           && all(cell_at(b.low, level) <= cell_at(a.high, level));
+            }
+        }
+    }
+    threadgroup uint bits[32];
+    if (width == 32u) {
+        const uint mask = simd_or(eligible ? bit : 0u);
+        if (lane == 0u && mask != previous)
+            store(grid + word, mask);
+    } else {
+        bits[lane] = eligible ? bit : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint mask = 0u;
+            for (uint n = 0u; n < 32u; ++n)
+                mask |= bits[n];
+            store(grid + word, mask);
+        }
+    }
+    if (eligible)
+        stage.test(i, j);
+#else
     if (cell.x >= NS || cell.y > grid_levels || load(&counters[3]) == 0u) {
         return;
     }
-    const BroadPhase stage{scene_f, scene_u, poses, counters, grid, pairs, twists, params.frame_dt};
     stage.run(cell.x, cell.y);
+#endif
 }

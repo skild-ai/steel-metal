@@ -243,8 +243,13 @@ public final class ColoredSolver {
         let shapes = try constant("NS")
         let collision = try ColoredContactDetection(
             rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
-            shapes: shapes, gridLevels: constant("GRID_LEVELS"))
+            shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
         let contacts = collision.manifolds.capacity
+        // The sorted list is complete before reduction. Its old raw buffer can hold the
+        // current keys and survivor flags.
+        let reductionInputs: [(Int, ColoredBuffer)] = [
+            (0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (14, .rawContacts),
+        ]
         let solvePlan: [ColoredStagePlan] = [
             (
                 .contactSortBlocks, [(6, .contacts), (13, .sortScratch)],
@@ -254,6 +259,8 @@ public final class ColoredSolver {
                 .contactSortMerge, [(6, .contacts), (13, .sortScratch)],
                 size(contacts / 1024), size(256)
             ),
+            (.reductionKeys, reductionInputs, nil, size(64)),
+            (.reductionWinners, reductionInputs, nil, size(64)),
             (
                 .contactReduce,
                 [
@@ -353,6 +360,9 @@ public final class ColoredSolver {
             }
             if stage == .prepare || stage == .prepareWide || stage == .contactReduce || stage == .contactReduceWide {
                 bindings += [(index: 12, buffer: prepareScratch), (index: 13, buffer: responses)]
+            }
+            if stage == .contactReduce, scene.constants["REDUCE_RUNS"] == 1 {
+                bindings.append((index: 14, buffer: buffers[.rawContacts]!))
             }
             var bindingStrides = [UInt64](repeating: 0, count: 20)
             for binding in bindings { bindingStrides[binding.index] = strides[ObjectIdentifier(binding.buffer)]! }
@@ -882,6 +892,9 @@ public final class ColoredSolver {
         encoder.setComputePipelineState(dispatch.pipeline)
         var groups = dispatch.groups
         if dispatch.stage == .narrowPhase { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
+        if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
+            groups = MTLSize(width: updateGroups, height: 1, depth: 1)
+        }
         if dispatch.stage == .contactUpdate {
             // The kernel strides over the candidates by the threads it is dispatched with.
             var count = UInt32(updateGroups)
