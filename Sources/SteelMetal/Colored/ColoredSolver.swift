@@ -129,6 +129,7 @@ public final class ColoredSolver {
     /// The stage being encoded, for `run`, and the parts' times while `stepProfiledParts` runs.
     private var sequenced: (bindings: [(index: Int, buffer: MTLBuffer)], slot: Int) = ([], 0)
     private var partSeconds: [String: (seconds: Double, dispatches: Int)]?
+    private var partError: Error?
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
     /// Solve.metal).
     private let sequencesSolve: Bool
@@ -658,13 +659,17 @@ public final class ColoredSolver {
     /// bodies): GPU seconds and dispatches by stage and part. The other stages are not in it.
     public func stepProfiledParts() throws -> [String: (seconds: Double, dispatches: Int)] {
         partSeconds = [:]
-        defer { partSeconds = nil }
+        defer {
+            partSeconds = nil
+            partError = nil
+        }
         _ = try stepProfiled()
         return partSeconds!
     }
 
     public func stepProfiled() throws -> [ColoredStage: Double] {
         waitUntilIdle()
+        try checkCapacity()
         var seconds: [ColoredStage: Double] = [:]
         chooseDispatchSizes()
         let block = frame % (Self.framesInFlight + 1)
@@ -679,6 +684,7 @@ public final class ColoredSolver {
                 }
                 encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
                 encoder.endEncoding()
+                if let partError { throw partError }
                 commands.commit()
                 commands.waitUntilCompleted()
                 if let error = commands.error { throw error }
@@ -688,6 +694,7 @@ public final class ColoredSolver {
         frame += 1
         phase += frameDuration
         time += frameDuration
+        try checkCapacity()
         return seconds
     }
 
@@ -778,9 +785,12 @@ public final class ColoredSolver {
     ) {
         var step = step
         // Timing the parts: each dispatch is its own command buffer, with the stage's buffers.
-        if partSeconds != nil, let commands = queue.makeCommandBuffer(),
-            let own = commands.makeComputeCommandEncoder()
-        {
+        if partSeconds != nil {
+            guard partError == nil else { return }
+            guard let commands = queue.makeCommandBuffer(), let own = commands.makeComputeCommandEncoder() else {
+                partError = ColoredSolverError.device("could not encode profiling dispatch for \(dispatch.stage.rawValue) \(name)")
+                return
+            }
             for binding in sequenced.bindings { own.setBuffer(binding.buffer, offset: 0, index: binding.index) }
             own.setBuffer(parameters, offset: sequenced.slot * parameterStride, index: 15)
             dispatch.strides.withUnsafeBytes { own.setBytes($0.baseAddress!, length: $0.count, index: 20) }
@@ -791,6 +801,10 @@ public final class ColoredSolver {
             own.endEncoding()
             commands.commit()
             commands.waitUntilCompleted()
+            if let error = commands.error {
+                partError = error
+                return
+            }
             let key = "\(dispatch.stage.rawValue) \(name)"
             partSeconds![key, default: (0, 0)].seconds += commands.gpuEndTime - commands.gpuStartTime
             partSeconds![key]!.dispatches += 1

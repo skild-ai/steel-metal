@@ -430,13 +430,11 @@ final class SteelFrictionLawTests: XCTestCase {
                             }
 
                         }
-                        print(
-                            "COUPLED_POINT_STATIC distribution=\(distribution) bodies=\(count) load=\(load) backend=\(backend) vx=\(state.qd[0]) expected=\(expected) support=\(support)"
-                        )
-                        XCTAssertEqual(support, Float(count) * 10 * h, accuracy: 2e-5)
+                        let context = "\(backend), \(distribution), \(count) bodies, load \(load)"
+                        XCTAssertEqual(support, Float(count) * 10 * h, accuracy: 2e-5, context)
                         for b in 0..<count {
-                            XCTAssertEqual(state.qd[b * 6], expected, accuracy: 2e-5)
-                            XCTAssertEqual(state.qd[b * 6 + 2], 0, accuracy: 2e-5)
+                            XCTAssertEqual(state.qd[b * 6], expected, accuracy: 2e-5, context)
+                            XCTAssertEqual(state.qd[b * 6 + 2], 0, accuracy: 2e-5, context)
                         }
                     }
                 }
@@ -532,12 +530,10 @@ final class SteelFrictionLawTests: XCTestCase {
                     }
                     let decay = Float(step) * 10 * dynamicFriction * h * lever
                     let expected: [Float] = [max(1 - decay, 0), max(slow - decay, 0), 0]
-                    print(
-                        "FRICTION_TRANSITION patch=\(patch) spin=\(spin) articulated=\(articulated) worlds=\(worlds) backend=\(backend) step=\(step) velocity=\([state.qd[coordinate],state.qd[dofs+coordinate],state.qd[2*dofs+coordinate]]) expected=\(expected)"
-                    )
                     for w in 0..<worlds {
-                        XCTAssertEqual(state.qd[w * dofs + coordinate], expected[w % 3], accuracy: 2e-5)
-                        XCTAssertEqual(state.qd[w * dofs + 2], 0, accuracy: 2e-5)
+                        let context = "\(backend), patch=\(patch), spin=\(spin), articulated=\(articulated), world \(w) of \(worlds), step \(step)"
+                        XCTAssertEqual(state.qd[w * dofs + coordinate], expected[w % 3], accuracy: 2e-5, context)
+                        XCTAssertEqual(state.qd[w * dofs + 2], 0, accuracy: 2e-5, context)
                     }
                 }
 
