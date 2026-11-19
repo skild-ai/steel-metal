@@ -9,7 +9,7 @@
 // A contact written to `raw` is five float4:
 //   0: point (midway between the surfaces), signed distance
 //   1: normal from body a to body b, friction coefficient
-//   2: body a, body b (a < b), feature key low and high halves
+//   2: packed body pair, shape a, shape b, feature
 //   3: restitution, torsional friction, rolling friction, torsion radius
 //   4: compliance stiffness, compliance damping, reduction group of a, of b
 // and one float4 at MAXC * 5 holding the two shapes' own friction coefficients.
@@ -101,20 +101,6 @@ struct ManifoldJob {
     float3 witness_a, witness_b, normal;
     float threshold;
 };
-
-// 0 average, 1 min, 2 multiply, 3 max.
-static inline float combine(float a, float b, uint mode) {
-    if (mode == 1u) {
-        return min(a, b);
-    }
-    if (mode == 2u) {
-        return a * b;
-    }
-    if (mode == 3u) {
-        return max(a, b);
-    }
-    return 0.5f * (a + b);
-}
 
 static inline PointPair closest_on_segments(float3 a0, float3 a1, float3 b0, float3 b1) {
     const float3 d1 = a1 - a0, d2 = b1 - b0, r = a0 - b0;
@@ -461,6 +447,7 @@ struct NarrowPhase {
     const device uint2* pairs;
     device atomic_uint* counters;
     device float4* raw;
+    bool one_simd;
     // Shared by the pair's lanes.
     threadgroup float* lane_value;
     threadgroup uint* lane_index;
@@ -615,7 +602,7 @@ struct NarrowPhase {
         }
         // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
         const float4 ma = shape_field(sa, 4u), mb = shape_field(sb, 4u);
-        const float mu = combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
+        const float mu = steel_combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
         // Angular coefficients: articulated contacts combine them when the scene enables torsional
         // and rolling friction; free-body contacts take the larger of the shapes' condim >= 4 (spin)
         // and 6 (rolling) values.
@@ -623,8 +610,8 @@ struct NarrowPhase {
         float torsional = 0, rolling = 0;
         if (articulated) {
             if (ANG_ART == 1u) {
-                torsional = combine(ma.y, mb.y, FRICTION_COMBINE);
-                rolling = combine(ma.z, mb.z, FRICTION_COMBINE);
+                torsional = steel_combine(ma.y, mb.y, FRICTION_COMBINE);
+                rolling = steel_combine(ma.z, mb.z, FRICTION_COMBINE);
             }
         } else {
             torsional = max(ma.w >= 4.0f ? ma.y : 0.0f, mb.w >= 4.0f ? mb.y : 0.0f);
@@ -639,7 +626,7 @@ struct NarrowPhase {
         // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
         const float torsion_radius = articulated ? max(shape_field(sa, 3u).w, shape_field(sb, 3u).w) : 0.0f;
         const float3 material =
-            float3(combine(clamp(ma.x, 0.0f, 1.0f), clamp(mb.x, 0.0f, 1.0f), RESTITUTION_COMBINE), torsional, rolling);
+            float3(steel_combine(clamp(ma.x, 0.0f, 1.0f), clamp(mb.x, 0.0f, 1.0f), RESTITUTION_COMBINE), torsional, rolling);
         int a = ba, b = bb;
         float3 normal = n;
         float2 shape_mu = float2(shape_field(sa, 0u).z, shape_field(sb, 0u).z);
@@ -656,7 +643,7 @@ struct NarrowPhase {
         raw[MAXC * 5u + k] = float4(shape_mu, gap, 0);
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
-        raw[k * 5u + 2u] = float4(float(a), float(b), float(key & 0xffffu), float(key >> 16));
+        raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
         raw[k * 5u + 3u] = float4(material, torsion_radius);
         // Contact compliance: the shapes' stiffnesses in series, dampings summed.
         const float ka = shape_field(sa, 5u).x, kb = shape_field(sb, 5u).x;
@@ -1348,24 +1335,79 @@ struct NarrowPhase {
         const PointPair w = support_witnesses(ga, gb, rBA, tBA, n, reference_a);
         queue_manifold(sa, sb, ga, gb, pa, qa, rBA, tBA, w.a, w.b, n, threshold);
     }
-    // A plane against a convex hull: Newton turns the plane into a large box whose top face is the
-    // plane, centred under the hull.
-    void plane_hull(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
-        const Geometry gb = geometry(sb);
-        const float3 nw = rotate(qa, float3(0, 0, 1));
-        const float L = 10.0f * (length(hull_centre(gb.hull)) + length(hull_half(gb.hull)));
-        const float3 c = pb - nw * (dot(pb - pa, nw) + L);
-        const float4 rq = multiply(conjugate(qa), qb);
-        const float3 rt = rotate_inverse(qa, pb - c);
-        const float3 n = float3(0, 0, 1);
-        const float3 wb = rotate(rq, support(gb, rotate_inverse(rq, -n))) + rt;
-        const float sep = wb.z - L;
-        if (sep > threshold) {
+    // A planar support can contact both ends of a long thin hull even while it is
+    // tilted enough that feature sampling finds only one end. Keep the deepest
+    // vertex, then spread the remaining contacts over the near support patch.
+    // Vertex-based keys keep an impulse attached to the same physical point.
+    void hull_on_plane(uint sa, uint sb, uint hull, float3 pa, float3 pb, float4 qb, float3 n, float threshold,
+                       uint face) {
+        const float3 local_n = rotate_inverse(qb, n);
+        const float offset = dot(pb - pa, n);
+        const float deepest = support_min(hull, local_n) + offset;
+        if (deepest > threshold) {
             return;
         }
-        queue_manifold(sa, sb, Geometry{geometry_box, float3(L, L, L), 0u}, gb, c, qa, rq, rt, wb - n * sep, wb, n,
-                       threshold);
+        // Compare depths on the scale of the contact margin, independent of hull size.
+        const float depth_scale =
+            max(manifold_epsilon, 0.1f * (shape_field(sa, 0u).w + shape_field(sb, 0u).w));
+        const uint key = hash(sa * 7919u + sb * 104729u + face * 149u);
+        uint selected[4];
+        float3 projections[4];
+        for (uint count = 0; count < 4u; count++) {
+            float best = -INFINITY;
+            uint winner = UINT_MAX;
+            float3 projection = float3(0);
+            for (uint i = 0; i < vertex_count(hull); i++) {
+                const float3 v = hull_vertex(hull, i);
+                const float height = dot(local_n, v);
+                const float gap = height + offset;
+                if (gap > threshold) {
+                    continue;
+                }
+                const float3 tangent = v - height * local_n;
+                float score = count == 0u ? -gap : INFINITY;
+                for (uint j = 0; j < count; j++) {
+                    const float3 delta = tangent - projections[j];
+                    score = i == selected[j] ? -INFINITY : min(score, dot(delta, delta));
+                }
+                if (count != 0u) {
+                    // Prefer the lower vertex when two project to nearly the same place.
+                    const float depth_weight = 1.0f + max(0.0f, gap - deepest) / depth_scale;
+                    score /= depth_weight * depth_weight;
+                }
+                if (score > best) {
+                    best = score;
+                    winner = i;
+                    projection = tangent;
+                }
+            }
+            if (winner == UINT_MAX || (count != 0u && best <= manifold_epsilon * manifold_epsilon)) {
+                break;
+            }
+            selected[count] = winner;
+            projections[count] = projection;
+            const float3 support_vertex = hull_vertex(hull, winner);
+            const float gap = dot(local_n, support_vertex) + offset;
+            const float3 point = pb + rotate(qb, support_vertex) - 0.5f * gap * n;
+            emit(sa, sb, point, n, gap, hash(key ^ (winner + 0x6f584175u)));
+        }
     }
+
+    // Only take the planar path if the full hull projects onto this support face.
+    // Edge and corner contacts still use the general convex manifold.
+    bool hull_over_face(uint support, uint face, uint hull, float4 rotation, float3 translation, float3 normal) const {
+        const uint start = loop_start(face), count = loop_count(face);
+        for (uint k = 0; k < count; k++) {
+            const float3 a = hull_vertex(support, loop_vertex(start + k));
+            const float3 b = hull_vertex(support, loop_vertex(start + (k + 1u) % count));
+            const float3 outward = cross(b - a, normal);
+            if (dot(translation - a, outward) + support_max(hull, rotate_inverse(rotation, outward)) > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // A capsule (shape c, world pose pc, qc) against a hull shape h (pose wp, wq): witnesses and
     // normal in the hull frame, the manifold in the capsule's frame.
     void capsule_hull(
@@ -1396,6 +1438,8 @@ struct NarrowPhase {
 
     // Lane 0 publishes a value every lane computed identically, so all lanes branch together.
     bool agree(uint lane, bool value) {
+        if (one_simd)
+            return simd_broadcast(uint(value), 0u) != 0u;
         if (lane == 0u) {
             shared_flag = value ? 1u : 0u;
         }
@@ -1405,8 +1449,34 @@ struct NarrowPhase {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return agreed;
     }
+    // Preserve the serial scan's first-lane tie break. If lane zero starts
+    // with NaN, every ordered comparison against it is false.
+    uint winning_lane(uint lane, float value, bool smallest) {
+        if (one_simd) {
+            const float best = smallest ? simd_min(value) : simd_max(value);
+            const uint winner = simd_min(value == best ? lane : lanes);
+            return isnan(simd_broadcast(value, 0u)) ? 0u : winner;
+        }
+        lane_value[lane] = value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint best = 0u;
+            for (uint k = 1u; k < lanes; k++) {
+                if (smallest ? lane_value[k] < lane_value[best] : lane_value[k] > lane_value[best])
+                    best = k;
+            }
+            lane_index[0] = best;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return lane_index[0];
+    }
+
     // The best face over all lanes.
     FaceQuery reduce(uint lane, FaceQuery q) {
+        if (one_simd) {
+            const ushort winner = ushort(winning_lane(lane, q.separation, false));
+            return FaceQuery{simd_shuffle(q.separation, winner), simd_shuffle(q.face, winner)};
+        }
         lane_value[lane] = q.separation;
         lane_index[lane] = q.face;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1454,7 +1524,7 @@ struct NarrowPhase {
         if (agree(lane, ka.x == 4.0f || kb.x == 4.0f)) {
             if (lane == 0u) {
                 if (geometry_type(sb) == geometry_convex) {
-                    plane_hull(sa, sb, pa, qa, pb, qb, threshold);
+                    hull_on_plane(sa, sb, hb, pa, pb, qb, rotate(qa, float3(0, 0, 1)), threshold, 0u);
                 } else {
                     plane_contacts(sa, sb, pa, qa, pb, qb, threshold, false);
                 }
@@ -1488,19 +1558,7 @@ struct NarrowPhase {
                 // Core outside the hull: face planes alone overstate overlap beside edges, so use
                 // the exact closest features.
                 const SegmentQuery mine = segment_hull_query(h, e0, e1, lane);
-                lane_value[lane] = mine.distance2;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane == 0u) {
-                    uint b = 0u;
-                    for (uint k = 1u; k < lanes; k++) {
-                        if (lane_value[k] < lane_value[b]) {
-                            b = k;
-                        }
-                    }
-                    lane_index[0] = b;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane == lane_index[0]) {
+                if (lane == winning_lane(lane, mine.distance2, true)) {
                     shared_segment = mine;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1550,6 +1608,28 @@ struct NarrowPhase {
         if (agree(lane, fb.separation > threshold)) {
             return;
         }
+        const Bodies bodies{scene_f};
+        const bool flip_support = geometry_type(sa) == geometry_convex && bodies.is_fixed(body_b);
+        if (geometry_type(sb) == geometry_convex && bodies.is_fixed(flip_support ? body_b : body_a)) {
+            const uint support = flip_support ? hb : ha;
+            const uint hull = flip_support ? ha : hb;
+            const FaceQuery f = flip_support ? fb : fa;
+            const uint face_index = first_face(support) + f.face;
+            const float4 face = face_plane(face_index);
+            const float3 normal = rotate(flip_support ? qb : qa, face.xyz);
+            const bool use_plane = lane == 0u && dot(normal, params.gravity.xyz) < -0.98f * length(params.gravity.xyz)
+                                   && f.separation >= (flip_support ? fa : fb).separation - sat_tie
+                                   && hull_over_face(support, face_index, hull, flip_support ? rAB : rBA,
+                                                     flip_support ? tAB : tBA, face.xyz);
+            if (agree(lane, use_plane)) {
+                if (lane == 0u) {
+                    hull_on_plane(flip_support ? sb : sa, flip_support ? sa : sb, hull,
+                                  (flip_support ? pb : pa) + face.w * normal,
+                                  flip_support ? pa : pb, flip_support ? qa : qb, normal, threshold, f.face + 1u);
+                }
+                return;
+            }
+        }
         const EdgeQuery no_edge{-1e30f, float3(0), float3(0), float3(0), float3(0), float3(0), 0u};
         EdgeQuery eq = no_edge;
         const bool small_hulls = agree(lane, vertex_count(ha) <= 16u && vertex_count(hb) <= 16u);
@@ -1569,20 +1649,42 @@ struct NarrowPhase {
             }
             return;
         }
-        const EdgeQuery mine = edge_query(ha, hb, rBA, tBA, lane);
-        lane_value[lane] = mine.separation;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-            uint b = 0u;
-            for (uint k = 1u; k < lanes; k++) {
-                if (lane_value[k] > lane_value[b]) {
-                    b = k;
-                }
+        // A point of one convex hull inside the other's eroded halfspaces
+        // bounds separation on every unit axis. For a positive cutoff, two
+        // points inside the respective hulls closer than cutoff also suffice.
+        const float limit = min(threshold, max(fa.separation, fb.separation) + sat_tie);
+        const bool other_side = lane >= 16u;
+        const uint home = other_side ? hb : ha, visitor = other_side ? ha : hb, vi = lane % 16u;
+        const float4 rot = other_side ? rAB : rBA;
+        const float3 offset = other_side ? tAB : tBA;
+        bool covered = false;
+        if (one_simd && vi < vertex_count(visitor)) {
+            float3 point = rotate(rot, hull_vertex(visitor, vi)) + offset;
+            const float scale = 1.0f + length(offset) + length(abs(hull_centre(home)) + hull_half(home))
+                                + length(abs(hull_centre(visitor)) + hull_half(visitor));
+            const float eps = scale * 2e-6f;
+            float erosion = max(0.0f, -limit) + eps;
+            float step = 0.0f;
+            if (limit > 0.0f) {
+                const float4 ref = face_plane(first_face(home) + (other_side ? fb.face : fa.face));
+                const float len = length(ref.xyz);
+                step = max(0.0f, (dot(ref.xyz, point) - ref.w) / len + 2.0f * eps);
+                point -= ref.xyz * (step / len);
             }
-            lane_index[0] = b;
+            covered = (limit <= 0.0f || step + eps < limit);
+            for (uint f = 0; covered && f < face_count(home); f++) {
+                const float4 plane = face_plane(first_face(home) + f);
+                covered = dot(plane.xyz, point) - plane.w < -erosion * length(plane.xyz);
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == lane_index[0]) {
+        const bool skip_edges = one_simd && simd_any(covered);
+        if (skip_edges) {
+            if (lane == 0u)
+                hull_pair(sa, sb, ha, hb, pa, qa, rBA, tBA, threshold, fa, fb, no_edge);
+            return;
+        }
+        const EdgeQuery mine = edge_query(ha, hb, rBA, tBA, lane);
+        if (lane == winning_lane(lane, mine.separation, false)) {
             shared_edge = mine;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1606,7 +1708,22 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          device float4* raw [[buffer(6)]],
                          constant StepParams& params [[buffer(15)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         uint lane [[thread_index_in_threadgroup]]) {
+                         uint lane [[thread_index_in_threadgroup]],
+                         uint simd_width [[threads_per_simdgroup]],
+#if PACK_MANIFOLDS
+                         device ManifoldJob* jobs [[buffer(19)]],
+                         uint3 groups [[threadgroups_per_grid]],
+                         uint3 threads [[threads_per_threadgroup]],
+#endif
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    twists = batch_const_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    pairs = batch_const_plane(pairs, planeStrides[5], group.z);
+    raw = batch_plane(raw, planeStrides[6], group.z);
     threadgroup float lane_value[32];
     threadgroup uint lane_index[32];
     threadgroup float2 shared_best;
@@ -1614,7 +1731,22 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup uint shared_flag;
     threadgroup SegmentQuery shared_segment;
     NarrowPhase narrow{scene_f,    scene_u,    poses,       twists,      params,      pairs,          counters,     raw,
-                       lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment, ManifoldJob{}};
+                       simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag,
+                       shared_segment, ManifoldJob{}};
+#if PACK_MANIFOLDS
+    // Sorting writes the new canonical contact list after all jobs have finished. When the
+    // queue fills, the pair's original lane finishes its own patch immediately.
+    jobs = batch_plane(jobs, planeStrides[19], group.z);
+    constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(ManifoldJob);
+#if BUILD_MANIFOLDS
+    const uint count = min(load(&counters[15]), capacity);
+    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
+        narrow.job = jobs[i];
+        narrow.run_manifold();
+    }
+    return;
+#endif
+#endif
     // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
     // broad phase found (reading that back would make the frame wait for the CPU). Each
     // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that
@@ -1624,6 +1756,13 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);
         if (narrow.job.pending) {
+#if PACK_MANIFOLDS
+            const uint slot = fetch_add(&counters[15], 1u);
+            if (slot < capacity) {
+                jobs[slot] = narrow.job;
+                continue;
+            }
+#endif
             narrow.run_manifold();
         }
     }

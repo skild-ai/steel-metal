@@ -282,7 +282,8 @@ enum { STEEL_FAILURE_STRICT = 0, STEEL_FAILURE_ISOLATE = 1, STEEL_FAILURE_AUTO_R
              max_contact_pairs_per_world; a world over it fails alone
              (STEEL_WORLD_LAST_CONTACTS), under the failure policy. */
 typedef int32_t steel_contacts;
-enum { STEEL_CONTACTS_AUTO = 0, STEEL_CONTACTS_BUILT_IN = 1, STEEL_CONTACTS_PIPELINE = 2 };
+enum { STEEL_CONTACTS_AUTO = 0, STEEL_CONTACTS_BUILT_IN = 1, STEEL_CONTACTS_PIPELINE = 2,
+       STEEL_CONTACTS_COLORED = 3 /* reported by get_info for a colored sim */ };
 
 typedef struct steel_sim_desc {
     uint32_t struct_size;
@@ -314,6 +315,13 @@ void steel_sim_desc_init(steel_sim_desc* desc);
    and the link shapes). link_friction replaces the friction of every shape
    of a link. */
 steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+
+/* Creates a single-world colored simulation for a model built from links and
+   colliders. Use default contacts, capacities, preset, failure policy and
+   contact_response. Device-bound controls, async steps, world-specific state
+   writes, branching and snapshots are unsupported. The same buffer layout,
+   synchronous step and full set_state/reset entry points apply. */
+steel_status steel_sim_create_colored(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
 void steel_sim_destroy(steel_sim* sim);
 
 typedef struct steel_sim_info {

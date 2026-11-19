@@ -98,46 +98,26 @@ final class CPUStepper: SteelSolving {
 final class MetalStepper: SteelSolving {
     private let solver: SteelMetalSolver
     private let model: SteelModel
-    private let contacts: DemoContactFeed?
-    /// The state read back for the contact feed.
-    private var readback: SteelState
     /// Publishes the solver's body poses on the GPU, created on first use.
     private var posePublisher: (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer)?
-    private var steppedGPUTime: Double?
     private(set) var peakRowDemand = 0
 
     init(
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
-        contacts: DemoContactFeed?,
         response: SteelArticulatedContactResponse
     ) throws {
         solver = try SteelMetalSolver(
             model: model, options: options, capacity: capacity, articulatedContactResponse: response)
         try solver.uploadChecked(state, resetSolverHistory: true)
         self.model = model
-        self.contacts = contacts
-        readback = state
     }
 
     var worldCount: Int { model.worldCount }
     var bodiesPerWorld: Int { model.bodyCount / max(model.worldCount, 1) }
 
     func advance(frames: Int, substeps: Int, dt: Float) throws {
-        steppedGPUTime = nil
-        guard let contacts else {
-            try solver.run(steps: frames * substeps, dt: dt)
-            peakRowDemand = solver.rowCapacityUsage.map(\.demanded).max() ?? 0
-            return
-        }
-        peakRowDemand = 0
-        var seconds = 0.0
-        for _ in 0..<frames * substeps {
-            solver.download(into: &readback)
-            try solver.run(steps: 1, dt: dt, metalContacts: try contacts.deviceContacts(readback, dt: dt))
-            seconds += solver.lastGPUTime
-            peakRowDemand = max(peakRowDemand, solver.rowCapacityUsage.map(\.demanded).max() ?? 0)
-        }
-        steppedGPUTime = seconds
+        try solver.run(steps: frames * substeps, dt: dt)
+        peakRowDemand = solver.rowCapacityUsage.map(\.demanded).max() ?? 0
     }
 
     func download(into state: inout SteelState) { solver.download(into: &state) }
@@ -172,11 +152,9 @@ final class MetalStepper: SteelSolving {
         return true
     }
 
-    var lastGPUTime: Double? { steppedGPUTime ?? solver.lastGPUTime }
+    var lastGPUTime: Double? { solver.lastGPUTime }
     var brokenClosureCount: Int { solver.brokenClosureCount }
-    var contactPath: String {
-        contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep"
-    }
+    var contactPath: String { "built-in contacts" }
 }
 
 /// `SteelResidentSolver`: Metal with SteelCollision's producer inside its loop, so no state comes

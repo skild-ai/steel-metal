@@ -12,6 +12,27 @@ using namespace metal;
 #define SCAN_GRAIN 4
 #define SCAN_BLOCK (SCAN_TG * SCAN_GRAIN)
 
+// Two counts followed by two MTLDispatchThreadgroupsIndirectArguments records.
+// CTR_PAIRS is the bounded active prefix; raw overflow demand stays in its
+// separate counter for the existing failure reporting.
+kernel void scan_prepare_pairs(device const atomic_uint* counters [[buffer(0)]],
+                               device uint* metadata [[buffer(1)]],
+                               constant uint& capacity [[buffer(2)]],
+                               uint gid [[thread_position_in_grid]]) {
+    if (gid != 0)
+        return;
+    uint count = min(atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed), capacity);
+    uint blocks = (count + SCAN_BLOCK - 1) / SCAN_BLOCK;
+    metadata[0] = count;
+    metadata[1] = blocks;
+    metadata[2] = blocks;
+    metadata[3] = 1;
+    metadata[4] = 1;
+    metadata[5] = (count + SCAN_TG - 1) / SCAN_TG;
+    metadata[6] = 1;
+    metadata[7] = 1;
+}
+
 kernel void scan_blocks(device const uint* input [[buffer(0)]],
                         device uint* output [[buffer(1)]],
                         device uint* blockSums [[buffer(2)]],

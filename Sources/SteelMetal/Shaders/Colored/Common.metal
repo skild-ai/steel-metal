@@ -1,3 +1,7 @@
+#ifndef CONTACT_REDUCTION
+#define CONTACT_REDUCTION 2
+#endif
+
 // Shared by every kernel of the colored step: the per-substep parameters, quaternion helpers and
 // the body table.
 //
@@ -8,6 +12,18 @@
 // source serves every scene.
 #include <metal_stdlib>
 using namespace metal;
+
+// Independent worlds occupy aligned buffer planes. Strides are bytes, indexed by
+// the kernel's buffer binding. Immutable scene tables use zero stride. Each
+// dispatch's z dimension is the world; the existing x/y indices remain local.
+template <typename T>
+inline device T* batch_plane(device T* base, ulong byte_stride, uint world) {
+    return reinterpret_cast<device T*>(reinterpret_cast<device uchar*>(base) + byte_stride * ulong(world));
+}
+template <typename T>
+inline const device T* batch_const_plane(const device T* base, ulong byte_stride, uint world) {
+    return reinterpret_cast<const device T*>(reinterpret_cast<const device uchar*>(base) + byte_stride * ulong(world));
+}
 
 // One block per substep. The host writes it; kernels only read it.
 struct StepParams {
@@ -26,7 +42,7 @@ struct StepParams {
     uint driven;
     uint integral_count;
     float regularization;
-    float detection_slack; // see request_detection in Solve.metal; 0 or less: never
+    float detection_slack; // negative: always detect; zero: once per frame; positive: adaptive slack
     uint narrow_groups;    // threadgroups the narrow phase is dispatched with
     float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index
     float4 pick_target;    // world target, w = 1 while dragging
@@ -77,6 +93,11 @@ static inline uint hash(uint x) {
 constant uint AK = 10u * WH;
 constant uint AV = 10u * WH + 2u * AH;
 constant uint AVN = 14u;
+
+inline ContactHistoryTable contact_history(device atomic_uint* warm) {
+    return ContactHistoryTable{warm, warm + AV + 2u * AH * AVN, WH, MAXC + MAXDENSE};
+}
+
 static inline uint anchor_hash(uint pair, uint k) {
     return max(hash(pair * 2u + k), 1u);
 }

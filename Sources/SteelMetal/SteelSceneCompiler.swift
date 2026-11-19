@@ -976,6 +976,11 @@ public enum SteelSceneCompiler {
             }
             return localOfScene[collider.body] ?? -1
         }
+        model.contactReductionGroups = SteelContactReduction.groups(
+            for: scene.colliders, body: { Int(localOfScene[$0.body] ?? -1) },
+            material: { c in
+                [Double(c.friction), Double(c.dynamicFriction), Double(c.restitution), Double(c.torsionalFriction)]
+            })
         model.kinematicRotations = scene.spinners.map { spinner in
             let body = scene.bodies[spinner.body]
             return SteelKinematicRotation(

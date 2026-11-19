@@ -12,6 +12,10 @@ import simd
 /// Classify a solver error into a C status code.
 func steelClassify(_ error: Error) -> steel_status {
     switch error {
+    case ColoredSolverError.capacity:
+        return steel_status(STEEL_ERROR_CAPACITY)
+    case is ColoredSceneError:
+        return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
         case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
@@ -500,10 +504,9 @@ func transform(_ t: steel_transform) -> Transform {
 
 // MARK: - Simulation
 
-/// A batched simulation over the resident solver. The buffers handed out
-/// through the C ABI are the solver's own memory: q, qd and body poses are
-/// outputs; the three control blocks of the solver's control buffer are
-/// inputs. Nothing is copied per step except device-bound inputs.
+/// A simulation with the common C state and control layout. Serial exposes
+/// resident buffers directly. Colored publishes its packed state into shared
+/// buffers after each synchronous step.
 final class SteelSimulation {
     static let inputIDs: [Int] = [
         Int(STEEL_BUFFER_TARGET_POS), Int(STEEL_BUFFER_TARGET_VEL), Int(STEEL_BUFFER_JOINT_TORQUE),
@@ -512,19 +515,43 @@ final class SteelSimulation {
     let device: MTLDevice
     let worlds, coordsPerWorld, dofsPerWorld, linksPerWorld: Int
     let dt: Float
-    let resident: SteelResidentSolver
+    private enum Backend {
+        case serial(SteelResidentSolver, contacts: steel_contacts)
+        case colored(SteelColoredSimulation)
+    }
+    private let backend: Backend
+
+    private var colored: SteelColoredSimulation? {
+        if case .colored(let solver) = backend { return solver }
+        return nil
+    }
+    var resident: SteelResidentSolver {
+        get throws {
+            guard case .serial(let serial, _) = backend else { throw Self.unsupportedColored("this operation") }
+            return serial
+        }
+    }
+
+    var contactPipeline: steel_contacts {
+        switch backend {
+        case .serial(_, let contacts): return contacts
+        case .colored: return steel_contacts(STEEL_CONTACTS_COLORED)
+        }
+    }
+
+    private static func unsupportedColored(_ feature: String) -> SteelCError {
+        SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "\(feature) is unavailable with the colored solver")
+    }
     private let model: SteelModel
     /// Link records, names and shapes as the model was when the sim was created.
     let links: [SteelLinkRecord]
     let shapeLinks: [Int]
     let names: SteelNameTable
-    /// The collision pipeline, when contacts come from it.
-    let pipeline: SteelCollisionPipeline?
     private var bindings: [Int: (buffer: MTLBuffer, offset: Int)] = [:]
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc, useColored: Bool = false) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -564,6 +591,35 @@ final class SteelSimulation {
         let capacity = SteelCapacity(
             maxRowsPerWorld: Int(desc.max_rows_per_world),
             maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
+        if useColored {
+            guard worlds == 1, builder.imported == nil, desc.contacts == STEEL_CONTACTS_AUTO,
+                desc.failure_policy == STEEL_FAILURE_STRICT, desc.contact_response == STEEL_RESPONSE_IMMEDIATE,
+                desc.options_preset == STEEL_PRESET_DEFAULT,
+                desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil
+            else { throw Self.unsupportedColored("the requested simulation configuration") }
+            var defaults = steel_sim_desc()
+            steel_sim_desc_init(&defaults)
+            guard desc.max_rows_per_world == defaults.max_rows_per_world,
+                desc.max_contact_pairs_per_world == defaults.max_contact_pairs_per_world
+            else { throw Self.unsupportedColored("serial contact and row capacities") }
+            let model = try builder.makeModel(worlds: 1, builtInShapes: false)
+            options.iterations = Int(desc.iterations)
+            options.velocityIterations = Int(desc.velocity_iterations)
+            backend = .colored(
+                try SteelColoredSimulation(
+                    builder: builder, model: model, options: options, dt: desc.dt, device: device))
+            links = builder.links
+            shapeLinks = builder.shapeLinks
+            names = builder.names
+            self.device = device
+            self.model = model
+            self.worlds = 1
+            coordsPerWorld = model.coordCount
+            dofsPerWorld = model.dofCount
+            linksPerWorld = model.bodyCount
+            dt = desc.dt
+            return
+        }
         if let imported = builder.imported {
             let contacts: SceneContactSource
             switch desc.contacts {
@@ -585,18 +641,19 @@ final class SteelSimulation {
             if let binding = compiled.contacts {
                 let pipeline = try SteelCollisionPipeline(
                     binding: binding, model: model, linkFriction: linkFriction, device: device)
-                resident = try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model),
-                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                    worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
-                    configuration: configuration, failurePolicy: policy)
-                self.pipeline = pipeline
+                backend = .serial(
+                    try SteelResidentSolver(
+                        model: model, initialState: SteelState(model: model),
+                        producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                        worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
+                        configuration: configuration, failurePolicy: policy),
+                    contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
             } else {
-                resident = try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model), options: options,
-                    capacity: capacity, configuration: configuration,
-                    failurePolicy: policy, device: device)
-                pipeline = nil
+                backend = .serial(
+                    try SteelResidentSolver(
+                        model: model, initialState: SteelState(model: model), options: options,
+                        capacity: capacity, configuration: configuration,
+                        failurePolicy: policy, device: device), contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
             }
             links = builder.links
             shapeLinks = builder.shapeLinks
@@ -633,18 +690,19 @@ final class SteelSimulation {
                 builder: builder, worlds: worlds, dt: desc.dt,
                 linkFriction: linkFriction, device: device)
             model.contactBodyOfShape = pipeline.contactBodyOfShape
-            resident = try SteelResidentSolver(
-                model: model, initialState: SteelState(model: model),
-                producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
-                configuration: configuration, failurePolicy: policy)
-            self.pipeline = pipeline
+            backend = .serial(
+                try SteelResidentSolver(
+                    model: model, initialState: SteelState(model: model),
+                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                    worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
+                    configuration: configuration, failurePolicy: policy),
+                contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
         } else {
-            resident = try SteelResidentSolver(
-                model: model, initialState: SteelState(model: model), options: options,
-                capacity: capacity, configuration: configuration,
-                failurePolicy: policy, device: device)
-            pipeline = nil
+            backend = .serial(
+                try SteelResidentSolver(
+                    model: model, initialState: SteelState(model: model), options: options,
+                    capacity: capacity, configuration: configuration,
+                    failurePolicy: policy, device: device), contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
         }
         links = builder.links
         shapeLinks = builder.shapes.map(\.link)
@@ -695,21 +753,31 @@ final class SteelSimulation {
 
     /// The MTLBuffer, byte offset, shape and direction of a buffer id.
     func view(_ id: Int) throws -> (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool) {
-        let state = resident.state
+        let buffers: (q: MTLBuffer, qd: MTLBuffer, inputs: MTLBuffer, xyz: MTLBuffer, xyzw: MTLBuffer)
+        if let colored {
+            buffers = (
+                colored.coordinates, colored.velocities, colored.controls, colored.poses.positions,
+                colored.poses.rotations
+            )
+        } else {
+            let state = try resident.state
+            buffers = (state.coordinates, state.velocities, state.controls, state.bodyPositions, state.bodyRotations)
+        }
         let dofBlock = worlds * dofsPerWorld * 4
         switch id {
-        case STEEL_BUFFER_JOINT_Q: return (state.coordinates, 0, [worlds, coordsPerWorld], false)
-        case STEEL_BUFFER_JOINT_QD: return (state.velocities, 0, [worlds, dofsPerWorld], false)
-        case STEEL_BUFFER_TARGET_POS: return (state.controls, 0, [worlds, dofsPerWorld], true)
-        case STEEL_BUFFER_TARGET_VEL: return (state.controls, dofBlock, [worlds, dofsPerWorld], true)
-        case STEEL_BUFFER_JOINT_TORQUE: return (state.controls, 2 * dofBlock, [worlds, dofsPerWorld], true)
-        case STEEL_BUFFER_BODY_POSITION: return (state.bodyPositions, 0, [worlds, linksPerWorld, 4], false)
-        case STEEL_BUFFER_BODY_ROTATION: return (state.bodyRotations, 0, [worlds, linksPerWorld, 4], false)
+        case STEEL_BUFFER_JOINT_Q: return (buffers.q, 0, [worlds, coordsPerWorld], false)
+        case STEEL_BUFFER_JOINT_QD: return (buffers.qd, 0, [worlds, dofsPerWorld], false)
+        case STEEL_BUFFER_TARGET_POS: return (buffers.inputs, 0, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_TARGET_VEL: return (buffers.inputs, dofBlock, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_JOINT_TORQUE: return (buffers.inputs, 2 * dofBlock, [worlds, dofsPerWorld], true)
+        case STEEL_BUFFER_BODY_POSITION: return (buffers.xyz, 0, [worlds, linksPerWorld, 4], false)
+        case STEEL_BUFFER_BODY_ROTATION: return (buffers.xyzw, 0, [worlds, linksPerWorld, 4], false)
         default: throw SteelCError.invalid("unknown buffer id \(id)")
         }
     }
 
     func bind(_ id: Int, buffer: MTLBuffer, offset: Int, length: Int) throws {
+        guard colored == nil else { throw Self.unsupportedColored("device-bound controls") }
         guard Self.inputIDs.contains(id) else { throw SteelCError.invalid("buffer \(id) is not an input") }
         guard buffer.device.registryID == device.registryID else {
             throw SteelCError.invalid("bound MTLBuffer belongs to a different Metal device")
@@ -731,6 +799,21 @@ final class SteelSimulation {
     }
 
     func step(_ substeps: Int, wait: Bool = true) throws {
+        if let colored {
+            guard wait else { throw Self.unsupportedColored("asynchronous stepping") }
+            guard (1...ColoredScenePacker.Capacity.substeps).contains(substeps) else {
+                throw SteelCError.invalid(
+                    "colored stepping requires 1–\(ColoredScenePacker.Capacity.substeps) substeps")
+            }
+            let before = colored.time
+            defer {
+                if colored.time > before {
+                    time = colored.time
+                    substepCount += UInt64(substeps)
+                }
+            }
+            return try colored.step(substeps: substeps, dt: dt)
+        }
         let bound = bindings
         bindings = [:]
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
@@ -815,9 +898,15 @@ final class SteelSimulation {
         var state = SteelState(model: model)
         state.q = q
         state.qd = qd
+        if let colored {
+            try colored.setState(state, dt: dt)
+            time = 0
+            substepCount = 0
+            return
+        }
         // Controls are caller-owned inputs: upload validates the zero
         // controls of `state`, then the caller's bytes are put back as they were.
-        let controls = resident.state.controls
+        let controls = try resident.state.controls
         let saved = Array(
             UnsafeBufferPointer(
                 start: controls.contents().assumingMemoryBound(to: Float.self),
@@ -835,7 +924,23 @@ final class SteelSimulation {
         substepCount = 0
     }
 
+    func synchronize() throws {
+        if case .serial(let serial, _) = backend { try serial.synchronize() }
+    }
+
+    func reset(mask: [Bool], historyOnly: Bool) throws {
+        if let colored {
+            if mask[0] { try colored.reset(dt: dt, historyOnly: historyOnly) }
+        } else if historyOnly {
+            try resident.resetHistory(worldMask: mask)
+        } else {
+            try resident.reset(worldMask: mask)
+        }
+    }
+
     func worldStatus() throws -> [UInt8] {
+        if let colored { return [colored.status] }
+        let resident = try resident
         try resident.synchronize()
         var status = [UInt8](repeating: 0, count: worlds)
         for w in resident.failedWorlds { status[w] |= UInt8(STEEL_WORLD_FAILED) }

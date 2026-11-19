@@ -42,31 +42,25 @@ public enum DemoSolver {
             try colored.uploadControls(state)
             return colored
         case .serial:
-            if backend == .metal, let contacts, Self.residentEligible(model: model, options: options) {
+            if backend == .metal, let contacts {
                 return try ResidentStepper(
                     model: model, state: state, options: options, capacity: capacity, contacts: contacts,
                     response: articulatedContactResponse)
             }
-            let feed = try contacts.map {
-                try DemoContactFeed($0, model: model, options: options, capacity: capacity, backend: backend)
-            }
             switch backend {
             case .cpu:
+                let feed = try contacts.map {
+                    try DemoContactFeed($0, model: model, options: options, capacity: capacity)
+                }
                 return try CPUStepper(
                     model: model, state: state, options: options, capacity: capacity, contacts: feed,
                     response: articulatedContactResponse)
             case .metal:
                 return try MetalStepper(
-                    model: model, state: state, options: options, capacity: capacity, contacts: feed,
+                    model: model, state: state, options: options, capacity: capacity,
                     response: articulatedContactResponse)
             }
         }
-    }
-
-    /// The resident loop takes the producer unless the scene has prescribed
-    /// rotating surfaces or sleeping, which need the host contact stream.
-    static func residentEligible(model: SteelModel, options: SteelOptions) -> Bool {
-        model.kinematicRotations.isEmpty && !options.sleepEnabled
     }
 
     /// The row demand behind a row-capacity error from either backend, or nil for any other error.

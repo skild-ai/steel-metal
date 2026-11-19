@@ -6,6 +6,26 @@ using namespace metal;
 struct PrepareParams {
     uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity;
 };
+inline void contact_assign_feature_slots(uint n, const device int* features, device int* slots,
+                                         device uint& occupied, device int* oldFeatures,
+                                         device float* warm, device uint* anchors) {
+    const auto changes = assign_feature_slots(features, oldFeatures, slots, n, occupied);
+    for (uint k = 0; k < n; ++k)
+        if (changes.added & (1u << slots[k])) oldFeatures[slots[k]] = features[k];
+    occupied = changes.active;
+    const uint reset = changes.evicted;
+    if (reset) {
+        for (uint k = 0; k < 8; ++k)
+            if (reset & (1u << k))
+                for (uint r = 0; r < CONTACT_ROWS; ++r)
+                    warm[k * CONTACT_ROWS + r] = 0;
+        for (uint r = POINT_ROWS; r < WARM_ROWS; ++r)
+            warm[r] = 0;
+        for (uint r = 0; r < ANCHOR_WORDS; ++r)
+            anchors[r] = 0;
+    }
+}
+
 kernel void contact_world_clear(device atomic_uint* counts [[buffer(0)]],
                                 const device uint* header [[buffer(1)]],
                                 device uint* dispatchArgs [[buffer(2)]],
@@ -183,7 +203,7 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
             valid = false;
         uint slot = contact_hash(key) & (p.hashCapacity - 1), hashBase = w * p.hashCapacity;
         while (lookup[hashBase + slot].y == epoch) {
-            if (all(shapes[lookup[hashBase + slot].x - 1] == key)) {
+            if (ContactIdentity::matches_pair(shapes[lookup[hashBase + slot].x - 1], key)) {
                 valid = false;
                 break;
             }
@@ -257,7 +277,7 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
         uint slot = contact_hash(key) & (p.hashCapacity - 1);
         while (lookup[hashBase + slot].y == epoch) {
             uint candidate = lookup[hashBase + slot].x - 1;
-            if (all(oldKeys[candidate] == key)) {
+            if (ContactIdentity::matches_pair(oldKeys[candidate], key)) {
                 found = int(candidate);
                 break;
             }
@@ -295,41 +315,9 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
             for (uint r = 0; r < ANCHOR_WORDS; ++r)
                 anchors[id * ANCHOR_WORDS + r] = 0;
         }
-        uint mask = occupied[id], claimed = 0, reset = 0, n = contactCounts[src];
-        for (uint k = 0; k < n; ++k) {
-            int slot = -1;
-            for (uint j = 0; j < 8; ++j)
-                if ((mask & (1u << j)) && oldFeatures[id * 8 + j] == features[src * 8 + k]) {
-                    slot = int(j);
-                    break;
-                }
-            slots[(base + i) * 8 + k] = slot;
-            if (slot >= 0)
-                claimed |= 1u << uint(slot);
-        }
-        for (uint k = 0; k < n; ++k)
-            if (slots[(base + i) * 8 + k] < 0) {
-                uint available = (~claimed) & (~mask) & 255u;
-                if (!available)
-                    available = (~claimed) & 255u;
-                uint slot = ctz(available), bit = 1u << slot;
-                if (mask & bit)
-                    reset |= bit;
-                slots[(base + i) * 8 + k] = int(slot);
-                oldFeatures[id * 8 + slot] = features[src * 8 + k];
-                claimed |= bit;
-            }
-        occupied[id] = claimed;
-        if (reset) {
-            for (uint k = 0; k < 8; ++k)
-                if (reset & (1u << k))
-                    for (uint r = 0; r < CONTACT_ROWS; ++r)
-                        warm[id * WARM_ROWS + k * CONTACT_ROWS + r] = 0;
-            for (uint r = POINT_ROWS; r < WARM_ROWS; ++r)
-                warm[id * WARM_ROWS + r] = 0;
-            for (uint r = 0; r < ANCHOR_WORDS; ++r)
-                anchors[id * ANCHOR_WORDS + r] = 0;
-        }
+        contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
+                                     occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
+                                     anchors + id * ANCHOR_WORDS);
     }
     for (uint j = 0; j < historyState[w].y; ++j)
         if (!reserved[base + j])
@@ -614,7 +602,7 @@ inline uint prep_insert(device atomic_uint* words,
         if (atomic_compare_exchange_weak_explicit(words + index, &expected, id + 1, memory_order_relaxed,
                                                   memory_order_relaxed))
             return slot;
-        if (expected != 0 && all(keyOf[expected - 1] == key)) {
+        if (expected != 0 && ContactIdentity::matches_pair(keyOf[expected - 1], key)) {
             found = true;
             return slot;
         }
@@ -687,7 +675,7 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
         uint id = atomic_load_explicit(lookupWords + (hashBase + slot) * 2, memory_order_relaxed);
         if (id == 0)
             break;
-        if (all(oldKeys[id - 1] == key)) {
+        if (ContactIdentity::matches_pair(oldKeys[id - 1], key)) {
             found = int(id - 1);
             break;
         }
@@ -793,41 +781,9 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
     int id = identity[base + i];
     if (id < 0)
         return;
-    uint mask = occupied[id], claimed = 0, reset = 0, n = contactCounts[src];
-    for (uint k = 0; k < n; ++k) {
-        int slot = -1;
-        for (uint j = 0; j < 8; ++j)
-            if ((mask & (1u << j)) && oldFeatures[id * 8 + j] == features[src * 8 + k]) {
-                slot = int(j);
-                break;
-            }
-        slots[(base + i) * 8 + k] = slot;
-        if (slot >= 0)
-            claimed |= 1u << uint(slot);
-    }
-    for (uint k = 0; k < n; ++k)
-        if (slots[(base + i) * 8 + k] < 0) {
-            uint available = (~claimed) & (~mask) & 255u;
-            if (!available)
-                available = (~claimed) & 255u;
-            uint slot = ctz(available), bit = 1u << slot;
-            if (mask & bit)
-                reset |= bit;
-            slots[(base + i) * 8 + k] = int(slot);
-            oldFeatures[id * 8 + slot] = features[src * 8 + k];
-            claimed |= bit;
-        }
-    occupied[id] = claimed;
-    if (reset) {
-        for (uint k = 0; k < 8; ++k)
-            if (reset & (1u << k))
-                for (uint r = 0; r < CONTACT_ROWS; ++r)
-                    warm[id * WARM_ROWS + k * CONTACT_ROWS + r] = 0;
-        for (uint r = POINT_ROWS; r < WARM_ROWS; ++r)
-            warm[id * WARM_ROWS + r] = 0;
-        for (uint r = 0; r < ANCHOR_WORDS; ++r)
-            anchors[id * ANCHOR_WORDS + r] = 0;
-    }
+    contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
+                                 occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
+                                 anchors + id * ANCHOR_WORDS);
 }
 
 kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],

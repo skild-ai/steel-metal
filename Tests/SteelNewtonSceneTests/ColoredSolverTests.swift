@@ -3,6 +3,7 @@ import Metal
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO
+import simd
 import XCTest
 
 final class ColoredSolverTests: XCTestCase {
@@ -22,6 +23,36 @@ final class ColoredSolverTests: XCTestCase {
             let commands = try solver.step()
             commands.waitUntilCompleted()
             XCTAssertNil(commands.error)
+        }
+    }
+
+    func testContactWorkReuseMatchesFreshGridAfterMotionAndReset() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = try ColoredSceneInput(newtonScene: SteelScene.load(from: ColoredFixtures.scene("ragdoll")))
+        input.options.contactReductionPolicy = .spatialExtremes
+        let packed = try ColoredScenePacker.pack(input)
+        let optimized = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        var original = packed
+        for key in ["PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS"] {
+            XCTAssertEqual(original.constants[key], 1, key)
+            original.constants[key] = 0
+        }
+        let reference = try ColoredSolver(scene: original, device: device, keepsGPUWarm: false)
+        for pass in 0..<2 {
+            optimized.reset()
+            reference.reset()
+            for solver in [optimized, reference] {
+                solver.detectsContactsEverySubstep = true
+                solver.substeps = pass == 0 ? 4 : 8
+            }
+            for frame in 0..<32 {
+                for solver in [optimized, reference] {
+                    solver.gravity = frame < 16 ? SIMD3(0, 0, -9.81) : SIMD3(13, -7, 3)
+                    try step(solver, frames: 1)
+                }
+                XCTAssertEqual(poses(optimized), poses(reference), "pass \(pass), frame \(frame)")
+                XCTAssertEqual(optimized.statistics, reference.statistics)
+            }
         }
     }
 
@@ -119,6 +150,90 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertGreaterThan(settled.z, 0.01)
         XCTAssertLessThan(settled.z, 1.0)
         XCTAssertEqual(settled.z, later.z, accuracy: 1e-3)
+    }
+
+    func testPerSubstepDetectionCollectsSweepPiecesAndSettlesTheLavaPile() throws {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
+            throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for collision cadence validation")
+        }
+        let folders = URL(fileURLWithPath: root)
+        let sweepFolder = folders.appendingPathComponent("bolt_sweep")
+        let sweep = try solver(sweepFolder)
+        sweep.detectsContactsEverySubstep = true
+        let document = try SteelScene.load(from: sweepFolder).document
+        let info = try XCTUnwrap(document.info)
+        guard case .array(let pile)? = info["pile_bodies"], case .array(let bounds)? = info["pile_bin_bounds"],
+            case .array(let centers)? = info["pile_piece_centers"], bounds.count == 2, centers.count == pile.count
+        else { throw XCTSkip("the bolt sweep scene lacks authored pile bounds") }
+        guard case .array(let lo) = bounds[0], case .array(let hi) = bounds[1], lo.count == 3, hi.count == 3
+        else { throw XCTSkip("the bolt sweep scene lacks authored pile bounds") }
+        let low = try lo.map { Float(try XCTUnwrap($0.doubleValue)) }
+        let high = try hi.map { Float(try XCTUnwrap($0.doubleValue)) }
+        let required = try XCTUnwrap(info["pile_required_count"]?.intValue)
+        try step(sweep, frames: document.targetFrames)
+        for (name, peak, capacity, _) in sweep.statistics.peaks(against: sweep.scene.capacity) {
+            XCTAssertLessThanOrEqual(peak, capacity, name)
+        }
+        let worldCenters = try zip(pile, centers).map { body, center in
+            guard case .array(let xyz) = center, xyz.count == 3 else {
+                throw XCTSkip("the bolt sweep scene lacks an authored piece center")
+            }
+            let local = try xyz.map { Float(try XCTUnwrap($0.doubleValue)) }
+            let frame = sweep.bodyFrame(try XCTUnwrap(body.intValue))
+            return frame.position + simd_quatf(vector: frame.orientation).act(SIMD3(local[0], local[1], local[2]))
+        }
+        let collected = worldCenters.filter { p in
+            (0..<3).allSatisfy { (low[$0]...high[$0]).contains(p[$0]) }
+        }
+        XCTAssertTrue(poses(sweep).allSatisfy(\.isFinite))
+        XCTAssertGreaterThanOrEqual(collected.count, required)
+        let deckHeight = Float(try XCTUnwrap(info["pile_deck_height"]?.doubleValue))
+        // Test the interior with clearance from the edges where a piece can hang over.
+        XCTAssertFalse(worldCenters.contains { p in
+            (low[0]...high[0]).contains(p.x) && (-0.63...0.18).contains(p.y)
+                && p.z > 0 && p.z < deckHeight - 0.001
+        })
+
+        let lava = try solver(folders.appendingPathComponent("lava_fall"))
+        lava.detectsContactsEverySubstep = true
+        try step(lava, frames: 900)
+        let resting = (0..<lava.scene.bodyCount).map { lava.bodyFrame($0).position }
+        try step(lava, frames: 10)
+        for (name, peak, capacity, _) in lava.statistics.peaks(against: lava.scene.capacity) {
+            XCTAssertLessThanOrEqual(peak, capacity, name)
+        }
+        let later = (0..<lava.scene.bodyCount).map { lava.bodyFrame($0).position }
+        XCTAssertTrue(poses(lava).allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(try XCTUnwrap(later.map(\.z).min()), 0)
+        let meanSpeed = zip(resting, later).map { simd_distance($0, $1) * 6 }.reduce(0, +) / Float(later.count)
+        XCTAssertLessThan(meanSpeed, 0.005)
+    }
+
+    func testPerSubstepDetectionLandsTheBeerPongBallInTheCup() throws {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
+            throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for collision cadence validation")
+        }
+        let folder = URL(fileURLWithPath: root).appendingPathComponent("beer_pong")
+        let document = try SteelScene.load(from: folder).document
+        let info = try XCTUnwrap(document.info)
+        let body = try XCTUnwrap(info["tracked_body"]?.intValue)
+        guard case .array(let center)? = info["pong_cup_center"], center.count == 2 else {
+            throw XCTSkip("the beer pong scene lacks an authored cup center")
+        }
+        let x = Float(try XCTUnwrap(center[0].doubleValue))
+        let y = Float(try XCTUnwrap(center[1].doubleValue))
+        let height = Float(try XCTUnwrap(info["pong_cup_height"]?.doubleValue))
+        let radius = Float(try XCTUnwrap(info["pong_ball_radius"]?.doubleValue))
+        let pong = try solver(folder)
+        pong.detectsContactsEverySubstep = true
+        try step(pong, frames: document.targetFrames)
+        for (name, peak, capacity, _) in pong.statistics.peaks(against: pong.scene.capacity) {
+            XCTAssertLessThanOrEqual(peak, capacity, name)
+        }
+        let ball = pong.bodyFrame(body).position
+        XCTAssertLessThan(simd_distance(SIMD2(ball.x, ball.y), SIMD2(x, y)), 0.04)
+        XCTAssertGreaterThan(ball.z, radius)
+        XCTAssertLessThan(ball.z, height - radius)
     }
 
     func testSubstepsAndIterationsChangeWhileRunning() throws {

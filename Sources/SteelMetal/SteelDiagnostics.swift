@@ -199,8 +199,10 @@ extension SteelMetalSolver {
                     let width = Int(widths[row][slot])
                     let start = Int(starts[row][slot])
                     guard width > 0 else { continue }
-                    guard let art = model.articulationDofStart.firstIndex(of: Int32(start)),
-                        Int(model.articulationDofCount[art]) == width
+                    guard let art = model.articulationDofStart.indices.first(where: {
+                        model.articulationDofStart[$0] == Int32(start)
+                            && Int(model.articulationDofCount[$0]) == width
+                    })
                     else { preconditionFailure("a row block is its articulation's block") }
                     let n = width
                     let lBase = artLStartHost[art]

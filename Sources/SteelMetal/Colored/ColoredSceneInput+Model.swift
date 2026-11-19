@@ -23,6 +23,7 @@ extension ColoredSceneInput {
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
+        try state.validateInput(for: model)
         self.init(name: name)
         sharedBodies = model.bodyCount
         gravity = SIMD3<Double>(model.gravity)

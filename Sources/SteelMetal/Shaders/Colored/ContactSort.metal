@@ -14,12 +14,10 @@ constant uint merge_threads = MAXC / 4u;
 
 static inline uint4 sort_key(const device float4* raw, uint contact) {
     const float4 point = raw[contact * 5u];
-    const float4 ids = raw[contact * 5u + 2u];
-    const uint pair = uint(int(ids.x) + 1) | (uint(int(ids.y) + 1) << 16);
-    const uint feature = uint(ids.z) | (uint(ids.w) << 16);
+    const auto ids = ManifoldContactIDs::from_storage(raw[contact * 5u + 2u]);
     const uint bits = hash(hash(hash(as_type<uint>(point.x)) ^ as_type<uint>(point.y)) ^ as_type<uint>(point.z))
                       ^ as_type<uint>(point.w);
-    return uint4(pair, feature, bits, contact);
+    return uint4(ids.words.x, ids.words.w, bits, contact);
 }
 static inline bool key_greater(uint4 a, uint4 b) {
     if (a.x != b.x) {
@@ -46,7 +44,13 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
                                 device uint4* sorted_keys [[buffer(13)]],
                                 const device float4* raw [[buffer(14)]],
                                 uint3 block [[threadgroup_position_in_grid]],
-                                uint t [[thread_index_in_threadgroup]]) {
+                                uint t [[thread_index_in_threadgroup]],
+                                constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    counters = batch_plane(counters, planeStrides[4], block.z);
+    contacts = batch_plane(contacts, planeStrides[6], block.z);
+    sorted_keys = batch_plane(sorted_keys, planeStrides[13], block.z);
+    raw = batch_const_plane(raw, planeStrides[14], block.z);
     threadgroup uint4 keys[CSB];
     const uint stride = CSB / 2u;
     const uint count = min(load(&counters[1]), uint(MAXC));
@@ -120,7 +124,14 @@ kernel void contact_sort_merge(device atomic_uint* counters [[buffer(4)]],
                                device float4* contacts [[buffer(6)]],
                                const device uint4* sorted_keys [[buffer(13)]],
                                const device float4* raw [[buffer(14)]],
-                               uint3 cell [[thread_position_in_grid]]) {
+                               uint3 cell [[thread_position_in_grid]],
+                               uint3 batchGroup [[threadgroup_position_in_grid]],
+                               constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    contacts = batch_plane(contacts, planeStrides[6], batchGroup.z);
+    sorted_keys = batch_const_plane(sorted_keys, planeStrides[13], batchGroup.z);
+    raw = batch_const_plane(raw, planeStrides[14], batchGroup.z);
     const uint count = min(load(&counters[1]), uint(MAXC));
     if (count <= CSB) {
         return;

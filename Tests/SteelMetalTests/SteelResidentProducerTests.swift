@@ -106,6 +106,61 @@ final class SteelResidentProducerTests: XCTestCase {
         Array(values[w * width..<(w + 1) * width])
     }
 
+    func testFixedBaseArticulationSleepsAndWakesOnDistalTorque() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let chain = SteelArticulation(bodies: [body, body], joints: [
+            SteelJoint(type: .revolute, parent: -1, child: 0),
+            SteelJoint(type: .revolute, parent: 0, child: 1),
+        ])
+        var model = SteelModel(articulations: [chain], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.sleepEnabled = true
+        options.sleepSteps = 3
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        gpu.upload(state)
+        try gpu.run(steps: 3, dt: Self.dt)
+        XCTAssertEqual(gpu.sleepingArticulationCount, 1)
+        state.appliedTau[1] = 10
+        gpu.uploadControls(state)
+        try gpu.run(steps: 1, dt: Self.dt)
+        gpu.download(into: &state)
+        XCTAssertEqual(gpu.sleepingArticulationCount, 0)
+        XCTAssertGreaterThan(state.qd[1], 0)
+    }
+
+    func testSleepingStackWakesAsAnIslandAndResetsPerWorld() throws {
+        var scene = PhysicsScene(name: "sleeping stack")
+        _ = scene.addBody(size: F3(4, 4, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
+        for z: Float in [0.1, 0.3] {
+            _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, z))
+        }
+        let setup = try Setup(scene, worlds: 2)
+        let producer = try setup.producer()
+        var options = SteelOptions()
+        options.sleepEnabled = true
+        options.sleepSteps = 20
+        let resident = try SteelResidentSolver(
+            model: setup.compiled.model, initialState: setup.compiled.initialState, producer: producer,
+            bodyTargets: setup.bodyTargets, worldOrigins: [.zero, .zero], options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 128, maxContactPairsPerWorld: 16))
+        try resident.run(steps: 180, dt: Self.dt)
+        XCTAssertEqual(resident.sleepingArticulationCount, 4)
+        let asleep = try resident.snapshot()
+
+        var controls = setup.compiled.initialState
+        controls.appliedTau[0] = 100
+        try resident.uploadControls(controls)
+        try resident.run(steps: 1, dt: Self.dt)
+        XCTAssertEqual(resident.sleepingArticulationCount, 2)
+        XCTAssertGreaterThan(abs(try state(resident, setup.compiled).qd[0]), 0)
+        try resident.restore(asleep)
+        XCTAssertEqual(resident.sleepingArticulationCount, 4)
+        try resident.reset(worlds: [1])
+        XCTAssertEqual(resident.sleepingArticulationCount, 2)
+    }
+
     func testSnapshotRestoreReplaysBitwiseWithProducer() throws {
         let setup = try Setup(Self.pile(), worlds: 3)
         let (resident, _) = try setup.resident()

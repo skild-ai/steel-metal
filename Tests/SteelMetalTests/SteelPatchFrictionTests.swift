@@ -194,10 +194,8 @@ final class SteelPatchFrictionTests: XCTestCase {
     }
     private func solveMetal(_ cases: [Fixture]) throws -> [SteelPatchFrictionResult] {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
         let source =
-            try String(contentsOf: root.appendingPathComponent("Sources/SteelMetal/Shaders/steel.metal")) + """
+            try SteelShaderResources.serialSource() + """
                 kernel void patch_friction_probe(const device float4* matrices [[buffer(0)]],
                     const device float4* linear [[buffer(1)]],const device float2* vertices [[buffer(2)]],
                     const device uint* counts [[buffer(3)]],const device float4* params [[buffer(4)]],

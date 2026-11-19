@@ -909,6 +909,12 @@ struct Solve {
     // The rows of the closures between bodies (Common.metal, ClosureRecord).
     device float4* pins = nullptr;
 
+    // Kernels with threadgroup storage cache per-world unit loads here.
+    // Other kernels read the loads directly from device memory.
+    threadgroup float* cached_unit_loads = nullptr;
+    threadgroup uint* torsion_colors = nullptr;
+    bool unit_cache_active = false;
+
     Bodies bodies() const { return Bodies{scene_f}; }
 
     // A body's twist at the start of the step, kept for the rows that need it.
@@ -953,8 +959,42 @@ struct Solve {
 
     // The pooled normal load of a unit's friction patch. A unit's rows share both bodies, so they
     // never run concurrently and plain updates suffice.
-    float unit_load(uint unit) const { return links.art[A_ULOAD + unit]; }
-    void add_unit_load(uint unit, float delta) { links.art[A_ULOAD + unit] += delta; }
+    float unit_load(uint unit) const {
+        return unit_cache_active ? cached_unit_loads[unit] : links.art[A_ULOAD + unit];
+    }
+    void add_unit_load(uint unit, float delta) {
+        if (unit_cache_active) cached_unit_loads[unit] += delta;
+        else links.art[A_ULOAD + unit] += delta;
+    }
+    void store_unit_load(uint unit, float value) {
+        if (unit_cache_active) cached_unit_loads[unit] = value;
+        else links.art[A_ULOAD + unit] = value;
+    }
+
+    // Called after begin(): the schedule and immutable slot table are now visible.
+    // The runtime decision is uniform across this world's threadgroup. Unit indices
+    // are compact [0, shared_pair.x); exceeding the bound keeps the original path.
+    void begin_unit_cache(uint worker) {
+        unit_cache_active = cached_unit_loads != nullptr && shared_pair.x <= 2048u;
+        if (!unit_cache_active) return;
+        for (uint unit = worker; unit < shared_pair.x; unit += solve_threads) {
+            cached_unit_loads[unit] = links.art[A_ULOAD + unit];
+        }
+        for (uint color = worker; color < NCOL; color += solve_threads) {
+            uint needs_device = 0u;
+            if (TORS == 1u && color < shared_pair.y) {
+                for (uint slot = color_start[color]; slot < color_start[color + 1u]; slot++) {
+                    const Slot row = slot_at(slot);
+                    if (rows[row.first * ROWS + TO].w > 0) {
+                        needs_device = 1u;
+                        break;
+                    }
+                }
+            }
+            torsion_colors[color] = needs_device;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     // Every `stride`-th unit from `first`: the unit's load is the sum of its members' normal impulses.
     void sum_unit_loads(uint first, uint stride, uint units) {
         for (uint unit = first; unit < units; unit += stride) {
@@ -966,7 +1006,7 @@ struct Solve {
                     sum += rows[m * ROWS + 6u].x;
                 }
             }
-            links.art[A_ULOAD + unit] = sum;
+            store_unit_load(unit, sum);
         }
     }
 
@@ -2078,8 +2118,16 @@ struct Solve {
             for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
                 solve_row(slot_at(slot), mode, iteration);
             }
-            // Twists are in device memory on a scene too large for threadgroup memory.
-            threadgroup_barrier(mem_flags::mem_device);
+            // Exact colors exchange twists/link impulses and cached unit loads through
+            // TG memory. Torsion can read/rewrite another row's device impulses: fence
+            // both sides of every color containing any torsion-enabled unit. Batches
+            // retain the device fence for their atomic accumulators and fold_shared.
+            bool needs_device = true;
+            if (unit_cache_active && color < first_batch) {
+                needs_device = torsion_colors[color] != 0u
+                    || (color + 1u < min(colors, uint(NCOL)) && torsion_colors[color + 1u] != 0u);
+            }
+            if (needs_device) threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (color >= first_batch) {
                 fold_shared(worker);
@@ -2162,18 +2210,9 @@ struct Solve {
     uint warm_rank(uint i, uint contact_rows) const {
         return min(as_type<uint>(max(warm_value(i, contact_rows).x, 0.0f)), 0xfffffffeu) + 1u;
     }
-    // The warm-start key of row i, or all ones for a row that stores none.
-    uint warm_key(uint i, uint contact_rows) const {
-        if (i < contact_rows) {
-            const uint o = i * ROWS;
-            // An inert row has no impulse to keep.
-            return rows[o + 1u].w == inert_bias ? 0xffffffffu : (uint(rows[o + 3u].w) | (uint(rows[o + 4u].w) << 16));
-        }
-        const uint o = A_DENSE + (i - contact_rows) * DPS;
-        if (links.art[o + 21u] > 0.5f) {
-            return 0xffffffffu;
-        }
-        return uint(links.art[o + 1u]) | (uint(links.art[o + 2u]) << 16);
+    bool writes_history(uint i, uint contact_rows) const {
+        if (i < contact_rows) return rows[i * ROWS + 1u].w != inert_bias;
+        return links.art[A_DENSE + (i - contact_rows) * DPS + 21u] <= 0.5f;
     }
 
     // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
@@ -2391,31 +2430,26 @@ struct Solve {
 
     // The warm-start table the next substep reads, in two passes over every `stride`-th row from
     // `first`: each row claims a slot for its key, then the row that won a slot writes its
-    // impulses. Rows sharing a key keep the largest normal impulse (a value, not a row position),
-    // so the table repeats from run to run.
+    // impulses. Duplicate identities keep the largest normal impulse. The
+    // earliest canonical row breaks a tie and writes all four impulse words.
     void claim_warm_slots(uint first, uint stride, uint contact_rows) {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
-        const uint base = (1u - params.parity) * WH;
         for (uint i = first; i < contact_rows + dense; i += stride) {
-            const uint key = warm_key(i, contact_rows);
             atomic_store_explicit(&schedule[S_WSLOT + i], 0xffffffffu, memory_order_relaxed);
-            if (key == 0xffffffffu) {
+            if (!writes_history(i, contact_rows)) {
                 continue;
             }
-            uint h = key % WH;
-            for (uint probe = 0; probe < WH; probe++) {
-                uint expected = 0u;
-                const bool claimed = atomic_compare_exchange_weak_explicit(&warm[base + h], &expected, key,
-                                                                           memory_order_relaxed, memory_order_relaxed);
-                if (claimed || expected == key) {
-                    atomic_fetch_max_explicit(&schedule[S_WWIN + h], warm_rank(i, contact_rows), memory_order_relaxed);
-                    atomic_store_explicit(&schedule[S_WSLOT + i], h, memory_order_relaxed);
-                    break;
+            const uint row = i < contact_rows ? i : MAXC + i - contact_rows;
+            const uint h = contact_history(warm).claim(1u - params.parity, row);
+            if (h < WH) {
+                uint previous = 0u;
+                while (!atomic_compare_exchange_weak_explicit(&schedule[S_WWIN + h], &previous, i + 1u,
+                                                              memory_order_relaxed, memory_order_relaxed)) {
+                    if (previous == 0u) continue;
+                    const uint oldRank = warm_rank(previous - 1u, contact_rows), rank = warm_rank(i, contact_rows);
+                    if (oldRank > rank || (oldRank == rank && previous <= i + 1u)) break;
                 }
-                if (expected == 0u) {
-                    continue;
-                } // a spurious failure: try the same slot again
-                h = (h + 1u) % WH;
+                atomic_store_explicit(&schedule[S_WSLOT + i], h, memory_order_relaxed);
             }
         }
     }
@@ -2423,13 +2457,11 @@ struct Solve {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         const uint base = (1u - params.parity) * WH;
         for (uint i = first; i < contact_rows + dense; i += stride) {
-            const uint key = warm_key(i, contact_rows);
-            if (key == 0xffffffffu) {
+            if (!writes_history(i, contact_rows)) {
                 continue;
             }
             const uint h = atomic_load_explicit(&schedule[S_WSLOT + i], memory_order_relaxed);
-            if (h >= WH || atomic_load_explicit(&warm[base + h], memory_order_relaxed) != key
-                || atomic_load_explicit(&schedule[S_WWIN + h], memory_order_relaxed) != warm_rank(i, contact_rows)) {
+            if (h >= WH || atomic_load_explicit(&schedule[S_WWIN + h], memory_order_relaxed) != i + 1u) {
                 continue;
             }
             const float4 v = warm_value(i, contact_rows);
@@ -2625,7 +2657,7 @@ struct Solve {
     // radius: its centre is that far from where its velocity then would have carried it, or its
     // spin has changed by enough to turn it that far in the rest of the frame. A contact the
     // candidates missed is then found while the bodies overlap by about that much at most.
-    // Without a slack such a contact is found at the next frame.
+    // With per-substep detection, the solve requests a new detection unconditionally.
     void publish_motion(uint first, uint stride) {
         const Bodies table = bodies();
         const float remaining = params.frame_dt * float(params.substeps - params.substep - 1u) / float(params.substeps);
@@ -2648,7 +2680,8 @@ struct Solve {
     }
     // Whether the next substep detects contacts, and what that detection starts from.
     void request_detection(uint worker) {
-        const bool detect = params.substep + 1u == params.substeps || load(&counters[3]) != 0u;
+        const bool detect = params.detection_slack < 0 || params.substep + 1u == params.substeps
+                            || load(&counters[3]) != 0u;
         if (detect) {
             for (uint b = worker; b < NB; b += solve_threads) {
                 motion[2u * NB + b * 2u] = body_twist[b * 2u];
@@ -2691,6 +2724,7 @@ struct Solve {
 
     void run(uint worker) {
         begin(worker);
+        begin_unit_cache(worker);
         dense_phase(worker, apply_warm_start, 0u, phase_all);
         const uint units = shared_pair.x, colors = shared_pair.y;
         sweep(worker, apply_warm_start, colors, 0u, phase_all);
@@ -2727,6 +2761,13 @@ struct Solve {
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
     void finish(uint worker, uint units) {
+        // The final sweep already synchronized TG state. Preserve the original art
+        // buffer contents, publishing with the existing barrier after warm claims.
+        if (unit_cache_active) {
+            for (uint unit = worker; unit < units; unit += solve_threads) {
+                links.art[A_ULOAD + unit] = cached_unit_loads[unit];
+            }
+        }
         const uint contact_rows = atomic_load_explicit(&schedule[S_USTART + units], memory_order_relaxed);
         claim_warm_slots(worker, solve_threads, contact_rows);
         threadgroup_barrier(mem_flags::mem_device);
@@ -2829,7 +2870,28 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
                   constant SolveStep& step [[buffer(16)]],
-                  uint worker [[thread_index_in_threadgroup]]) {
+                  uint worker [[thread_index_in_threadgroup]],
+                  uint3 batchGroup [[threadgroup_position_in_grid]],
+                  constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    momentum = batch_plane(momentum, planeStrides[5], batchGroup.z);
+    motion = batch_plane(motion, planeStrides[6], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], batchGroup.z);
+    body_response = batch_plane(body_response, planeStrides[17], batchGroup.z);
+    responses = batch_const_plane(responses, planeStrides[18], batchGroup.z);
+    joint_rate = batch_plane(joint_rate, planeStrides[13], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
     threadgroup uint2 shared_pair;
     threadgroup uint color_start[NCOL + 2u];
     threadgroup float reduction[solve_threads];
@@ -2889,7 +2951,26 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
                        constant StepParams& params [[buffer(15)]],
                        constant SolveStep& step [[buffer(16)]],
                        uint3 group [[threadgroup_position_in_grid]],
-                       uint worker [[thread_index_in_threadgroup]]) {
+                       uint worker [[thread_index_in_threadgroup]],
+                       constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_plane(poses, planeStrides[2], group.z);
+    twists = batch_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    momentum = batch_plane(momentum, planeStrides[5], group.z);
+    motion = batch_plane(motion, planeStrides[6], group.z);
+    schedule = batch_plane(schedule, planeStrides[7], group.z);
+    rows = batch_plane(rows, planeStrides[8], group.z);
+    warm = batch_plane(warm, planeStrides[9], group.z);
+    art = batch_plane(art, planeStrides[10], group.z);
+    stats = batch_plane(stats, planeStrides[11], group.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], group.z);
+    body_response = batch_plane(body_response, planeStrides[17], group.z);
+    responses = batch_const_plane(responses, planeStrides[18], group.z);
+    joint_rate = batch_plane(joint_rate, planeStrides[13], group.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], group.z);
     threadgroup uint2 shared_pair;
     threadgroup uint color_start[NCOL + 2u];
     threadgroup float reduction[solve_threads];
@@ -2989,7 +3070,26 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float4* body_scratch [[buffer(14)]],
                   device float4* pin_rows [[buffer(19)]],
                   constant StepParams& params [[buffer(15)]],
-                  uint worker [[thread_index_in_threadgroup]]) {
+                  uint worker [[thread_index_in_threadgroup]],
+                  uint3 batchGroup [[threadgroup_position_in_grid]],
+                  constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
+    poses = batch_plane(poses, planeStrides[2], batchGroup.z);
+    twists = batch_plane(twists, planeStrides[3], batchGroup.z);
+    counters = batch_plane(counters, planeStrides[4], batchGroup.z);
+    schedule = batch_plane(schedule, planeStrides[7], batchGroup.z);
+    rows = batch_plane(rows, planeStrides[8], batchGroup.z);
+    warm = batch_plane(warm, planeStrides[9], batchGroup.z);
+    art = batch_plane(art, planeStrides[10], batchGroup.z);
+    stats = batch_plane(stats, planeStrides[11], batchGroup.z);
+    joint_response = batch_plane(joint_response, planeStrides[12], batchGroup.z);
+    body_response = batch_plane(body_response, planeStrides[17], batchGroup.z);
+    responses = batch_const_plane(responses, planeStrides[18], batchGroup.z);
+    motion = batch_plane(motion, planeStrides[6], batchGroup.z);
+    body_scratch = batch_plane(body_scratch, planeStrides[14], batchGroup.z);
+    pin_rows = batch_plane(pin_rows, planeStrides[19], batchGroup.z);
 #if BIG
     device float4* body_twist = body_scratch;
     device float4* link_impulse = body_scratch + NBP2;
@@ -3018,6 +3118,15 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 shared_bodies, exact_colors,
                 false};
     stage.pins = pin_rows;
+#if WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 && PATCH == 1 \
+    && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 <= 32768)
+    // At cup's NB=287, ND=8, NCOL=64 the packer's conservative existing footprint
+    // is 19,752 B. These arrays add 8,448 B => 28,200 B; validate compiled usage.
+    threadgroup float unit_load_cache[2048];
+    threadgroup uint torsion_color_mask[NCOL];
+    stage.cached_unit_loads = unit_load_cache;
+    stage.torsion_colors = torsion_color_mask;
+#endif
     stage.run(worker);
 }
 

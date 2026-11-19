@@ -72,15 +72,12 @@ demo did with avbd-metal's AVBD pipeline:
 | external only | `treadmill` (moving surfaces) | producer |
 
 The contact source is chosen in `DemoSetup` and applied by `DemoSolver`, so `steel-demo` and
-`steel-viewer demo` behave alike. On Metal the producer runs inside the resident loop
-(`SteelResidentSolver` with `RigidContactGPUProducer`): poses are published, contacts detected and
-the step solved on the GPU, every substep, in one command buffer per `advance`, with no host
-round trip. Scenes the resident loop does not take (prescribed rotating surfaces: `treadmill`;
-sleeping) keep the host path (state read back each substep), as does the CPU oracle with
-`RigidContactCPUProducer`. In batched runs, static geometry that no joint, spring or exclusion
-refers to is shared by all worlds (one ground, not one per world). The Metal
-producer's speculative look-ahead (`timeStep`) is the solver substep, since contacts are
-regenerated before every solver step. With `--contacts built-in` the three approximated
+`steel-viewer demo` behave alike. Metal schedules the producer and solver in the same resident
+command buffer. The GPU publishes dynamic and prescribed motion, detects contacts and solves
+constraints. Sleeping updates the current contact islands before row assembly. Sleeping and
+prescribed rotating surfaces use fresh contacts every substep. The CPU oracle uses
+`RigidContactCPUProducer`. Batched scenes share static geometry when no joint, spring or
+exclusion refers to it. With `--contacts built-in` the three approximated
 demos run as before. What changed, 120 frames of 4 substeps, release build, 2026-11-13:
 
 | Demo | Built-in contacts | Producer contacts |

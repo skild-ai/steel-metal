@@ -1,6 +1,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef STEEL_EXPERIMENT
+#define STEEL_EXPERIMENT 0
+#endif
+
+#if !STEEL_FACTOR_ROWS                                                                                                 \
+    && (STEEL_EXPERIMENT == 60 || STEEL_EXPERIMENT == 61 || STEEL_EXPERIMENT == 68 || STEEL_EXPERIMENT == 69           \
+        || STEEL_EXPERIMENT == 70)
+#error Inline row experiments require STEEL_FACTOR_ROWS
+#endif
+
 #ifndef STEEL_HAS_LINKED_FLOW
 #define STEEL_HAS_LINKED_FLOW 0
 #endif
@@ -922,6 +932,39 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
     }
 }
 
+#if STEEL_HAS_KINEMATIC_ROTATION
+struct PrescribedRotation {
+    uint4 target;
+    float4 origin;
+    float4 rotation;
+    float4 angularVelocity;
+};
+
+kernel void steel_publish_prescribed_motion(
+    constant float& time [[buffer(0)]],
+    const device PrescribedRotation* motion [[buffer(1)]],
+    device float4* positions [[buffer(2)]],
+    device float4* rotations [[buffer(3)]],
+    device float4* linear [[buffer(4)]],
+    device float4* angular [[buffer(5)]],
+    uint index [[thread_position_in_grid]]) {
+    const PrescribedRotation spin = motion[index];
+    const uint body = spin.target.x;
+    const float3 omega = spin.angularVelocity.xyz;
+    const float speed = length(omega);
+    float4 rotation = spin.rotation;
+    if (speed > 0.0f) {
+        const float halfAngle = 0.5f * speed * time;
+        const float4 delta = float4(omega * (sin(halfAngle) / speed), cos(halfAngle));
+        rotation = normalize(qmul(delta, rotation));
+    }
+    positions[body] = float4(spin.origin.xyz, positions[body].w);
+    rotations[body] = rotation;
+    linear[body] = float4(0.0f);
+    angular[body] = spin.angularVelocity;
+}
+#endif
+
 #if STEEL_HAS_CENTROIDAL_TRANSLATION
 // Sum the COM Jacobian by subtree first moments. This uses O(joints + DOFs)
 // work and the same bounded per-articulation storage as fused dynamics.
@@ -1102,6 +1145,123 @@ struct StagedPair {
 #endif
 };
 
+// One owner per world builds sleep islands from the current staged contacts.
+inline uint steel_sleep_root(device uint4* state, uint art) {
+    while (state[art].z != art) {
+        state[art].z = state[state[art].z].z;
+        art = state[art].z;
+    }
+    return art;
+}
+
+inline bool steel_sleep_observe_pair(const device StagedPair& pair, thread bool& supported) {
+    bool active = false;
+    for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
+        const device StagedContact& point = pair.contacts[slot];
+        if (point.normal.w > 0.0f) {
+            active = true;
+            supported |= sleep_is_supported_contact(contact_gap(point.pointA.xyz, point.pointB.xyz, point.normal.xyz));
+        }
+    }
+    return active;
+}
+
+kernel void steel_update_sleep(
+    constant Params& p [[buffer(0)]],
+    const device int* pairStart [[buffer(1)]],
+    const device int* bodyA [[buffer(2)]],
+    const device int* bodyB [[buffer(3)]],
+    device StagedPair* staged [[buffer(4)]],
+    const device float* velocity [[buffer(5)]],
+    const device float* controls [[buffer(6)]],
+    const device int* bodyArt [[buffer(7)]],
+    const device int* dofStart [[buffer(8)]],
+    const device uint2* nodes [[buffer(9)]],
+    device uint4* state [[buffer(10)]],
+    device uint* asleep [[buffer(11)]],
+    constant float2& thresholds [[buffer(12)]],
+    constant uint& quietSteps [[buffer(13)]],
+    const device int* jointStart [[buffer(14)]],
+    const device int* child [[buffer(15)]],
+    const device int* ancestor [[buffer(16)]],
+    const device int* jointDofStart [[buffer(17)]],
+    const device float* motionAxis [[buffer(18)]],
+    const device float4* com [[buffer(19)]],
+    const device float4* origin [[buffer(20)]],
+    uint world [[thread_position_in_grid]]) {
+    const uint perWorld = p.articulationCount / p.worldCount;
+    const uint first = world * perWorld, end = first + perWorld;
+    for (uint art = first; art < end; ++art) {
+        asleep[art] = 0;
+        state[art].zw = uint2(art, 0);
+    }
+    if (quietSteps == 0) {
+        for (uint art = first; art < end; ++art)
+            state[art].xy = uint2(0);
+        return;
+    }
+
+    const int firstPair = pairStart[world], endPair = pairStart[world + 1];
+    for (int pair = firstPair; pair < endPair; ++pair) {
+        bool supported = false;
+        if (!steel_sleep_observe_pair(staged[pair], supported))
+            continue;
+        const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
+        const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
+        const int supportedNode = sleep_supported_node(a, b, supported);
+        if (supportedNode >= 0) state[supportedNode].w |= sleep_supported;
+#if STEEL_HAS_KINEMATIC_ROTATION
+        if (a >= 0 && any(staged[pair].motionB.angular.xyz != 0.0f)) state[a].w |= sleep_vetoed;
+        if (b >= 0 && any(staged[pair].motionA.angular.xyz != 0.0f)) state[b].w |= sleep_vetoed;
+#endif
+        if (a >= 0 && b >= 0) {
+            const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
+            state[max(ra, rb)].z = min(ra, rb);
+        }
+    }
+    const bool needsSupport = sleep_needs_support(float3(p.gravityX, p.gravityY, p.gravityZ));
+    // Gather support and wake vetoes at the island roots before aging any member.
+    for (uint art = first; art < end; ++art) {
+        bool quiet = nodes[art].x != 0 && state[art].y == 0;
+        for (int d = dofStart[art]; quiet && d < dofStart[art + 1]; ++d)
+            quiet = controls[2 * p.dofCount + d] == 0;
+        // Observe each link at its center of mass using the motion subspaces
+        // already computed by forward dynamics for this substep.
+        for (int j = jointStart[art]; quiet && j < jointStart[art + 1]; ++j) {
+            float3 v = 0, w = 0;
+            for (int parent = j; parent >= jointStart[art]; parent = ancestor[parent]) {
+                for (int d = jointDofStart[parent]; d < jointDofStart[parent + 1]; ++d) {
+                    const device float* axis = motionAxis + 6 * d;
+                    v += float3(axis[0], axis[1], axis[2]) * velocity[d];
+                    w += float3(axis[3], axis[4], axis[5]) * velocity[d];
+                }
+            }
+            v += cross(w, com[child[j]].xyz - origin[art].xyz);
+            quiet = sleep_motion_quiet(v, w, thresholds.x, thresholds.y);
+        }
+        if (state[art].y > 0) --state[art].y;
+        const uint flags = state[art].w | sleep_node_flags(nodes[art].y != 0, needsSupport, !quiet);
+        state[steel_sleep_root(state, art)].w |= flags;
+    }
+    for (uint art = first; art < end; ++art) {
+        const uint root = steel_sleep_root(state, art);
+        const uint age = state[art].x;
+        state[art].x = sleep_advance_age(age, uint(age < quietSteps), quietSteps, state[root].w);
+        if (state[art].x < quietSteps)
+            state[root].w |= sleep_pending;
+    }
+    for (uint art = first; art < end; ++art)
+        asleep[art] = sleep_is_ready(state[steel_sleep_root(state, art)].w) ? 1 : 0;
+    for (int pair = firstPair; pair < endPair; ++pair) {
+        const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
+        const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
+        if ((a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
+            for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot)
+                staged[pair].contacts[slot].normal.w = 0.0f;
+        }
+    }
+}
+
 constant constexpr uint ANCHOR_PATCH_POSITION = 1u;
 constant constexpr uint ANCHOR_POINT_POSITION = 2u;
 constant constexpr uint ANCHOR_POINT_HISTORY = 4u;
@@ -1143,33 +1303,16 @@ inline void steel_box_slots(int count,
                             thread int* slots,
                             device float* warm,
                             uint pair) {
-    uint occupied = 0, claimed = 0, reset = 0;
+    uint occupied = 0;
     for (int k = 0; k < 8; ++k)
-        if (previous[k] != 0)
-            occupied |= 1u << k;
-    for (int i = 0; i < count; ++i) {
-        slots[i] = -1;
-        for (int k = 0; k < 8; ++k)
-            if (previous[k] != 0 && previous[k] == features[i]) {
-                slots[i] = k;
-                claimed |= 1u << k;
-                break;
-            }
+        if (previous[k] != 0) occupied |= 1u << k;
+    const auto changes = assign_feature_slots(features, previous, slots, uint(count), occupied);
+    for (uint bits = changes.added; bits; bits &= bits - 1u) {
+        const uint k = ctz(bits);
+        for (int r = 0; r < 3; ++r)
+            warm[pair * WARM_ROWS_PER_PAIR + k * 3 + r] = 0;
     }
-    for (int i = 0; i < count; ++i)
-        if (slots[i] < 0) {
-            uint available = (~claimed) & (~occupied) & 255u;
-            if (!available)
-                available = (~claimed) & 255u;
-            int k = int(ctz(available));
-            slots[i] = k;
-            claimed |= 1u << k;
-            if (previous[k] != 0)
-                reset |= 1u << k;
-            for (int r = 0; r < 3; ++r)
-                warm[pair * WARM_ROWS_PER_PAIR + k * 3 + r] = 0;
-        }
-    if (reset)
+    if (changes.evicted)
         for (int r = 0; r < 6; ++r)
             warm[pair * WARM_ROWS_PER_PAIR + POINT_WARM_ROWS_PER_PAIR + r] = 0;
 }
@@ -1254,183 +1397,189 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
     }
 }
 
-// Contact reduction by body pair. The producer gives each pair of shapes its
-// own manifold, so two bodies built from many convex pieces (a plate of 193
-// hulls in a wire rack) touch through dozens of points where four carry the
-// same support. For every pair of bodies in a world, its staged contacts from
-// all its shape pairs are grouped by normal (within ~18 degrees of a group's
-// deepest contact, up to four groups) and each group keeps at most four: the
-// deepest, the farthest from it, the widest triangle and the point across its
-// first edge. The rest are switched off (normal.w = 0) in place, so a kept
-// contact keeps its own pair, slot, warm start and anchor. Contacts in no group
-// stay on. One thread a world, in pair order: deterministic.
-constant constexpr int REDUCE_KEEP = 4;
-constant constexpr int REDUCE_GROUPS = 4;
-constant constexpr float REDUCE_COS = 0.95f;
+struct SerialSupportPoints {
+    enum : int { slots = SLOTS_PER_PAIR };
+    const device int *a, *b, *source;
+    device StagedPair* staged;
+    int lo, hi;
 
-kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
+    bool includes(int q) const {
+        return source[q] >= 0 && min(a[q], b[q]) == lo && max(a[q], b[q]) == hi;
+    }
+    bool read(int id, thread float3& n, thread float3& p, thread float& gap) const {
+        const int q = id / slots;
+        const device StagedContact& c = staged[q].contacts[id % slots];
+        if (c.normal.w == 0) return false;
+        n = (a[q] == lo ? 1.0f : -1.0f) * c.normal.xyz;
+        p = contact_midpoint(c.pointA.xyz, c.pointB.xyz);
+        gap = contact_gap(c.pointA.xyz, c.pointB.xyz, c.normal.xyz);
+        return true;
+    }
+    void drop(int id) const { staged[id / slots].contacts[id % slots].normal.w = 0; }
+};
+
+kernel void steel_reduce_support_polygon(constant Params& P [[buffer(0)]],
                                   const device int* worldPairStart [[buffer(1)]],
                                   const device int* pairBodyA [[buffer(2)]],
                                   const device int* pairBodyB [[buffer(3)]],
                                   device StagedPair* staged [[buffer(4)]],
                                   const device int* sourcePairOfPair [[buffer(5)]],
-                                  uint w [[thread_position_in_grid]]) {
-    if (w >= P.worldCount)
+                                  const device int* pairWorld [[buffer(6)]],
+                                  uint pair [[thread_position_in_grid]]) {
+    if (pair >= P.pairCount || sourcePairOfPair[pair] < 0)
         return;
+    int leader = int(pair);
+    int w = pairWorld[pair];
     const int first = worldPairStart[w], end = worldPairStart[w + 1];
-    for (int leader = first; leader < end; leader++) {
-        if (sourcePairOfPair[leader] < 0)
-            continue;
-        int lo = min(pairBodyA[leader], pairBodyB[leader]), hi = max(pairBodyA[leader], pairBodyB[leader]);
-        bool repeated = false;
-        for (int q = first; q < leader && !repeated; q++)
-            repeated = sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
-                       && max(pairBodyA[q], pairBodyB[q]) == hi;
-        if (repeated)
-            continue;
-        // The group's contacts: every active slot of the pairs between these two bodies, normals
-        // turned to point from `lo` to `hi`.
-#define REDUCE_FOR_EACH(BODY)                                                                                          \
-    for (int q = leader; q < end; q++) {                                                                               \
-        if (sourcePairOfPair[q] < 0 || min(pairBodyA[q], pairBodyB[q]) != lo || max(pairBodyA[q], pairBodyB[q]) != hi) \
-            continue;                                                                                                  \
-        float flip = pairBodyA[q] == lo ? 1.0f : -1.0f;                                                                \
-        for (int k = 0; k < SLOTS_PER_PAIR; k++) {                                                                     \
-            device StagedContact& c = staged[q].contacts[k];                                                           \
-            if (c.normal.w == 0)                                                                                       \
-                continue;                                                                                              \
-            int id = q * SLOTS_PER_PAIR + k;                                                                           \
-            float3 n = flip * c.normal.xyz;                                                                            \
-            float3 point = 0.5f * (c.pointA.xyz + c.pointB.xyz);                                                       \
-            float gap = dot(c.normal.xyz, c.pointB.xyz - c.pointA.xyz);                                                \
-            BODY                                                                                                       \
-        }                                                                                                              \
+    int lo = min(pairBodyA[leader], pairBodyB[leader]), hi = max(pairBodyA[leader], pairBodyB[leader]);
+    bool repeated = false;
+    for (int q = first; q < leader && !repeated; q++)
+        repeated = sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                   && max(pairBodyA[q], pairBodyB[q]) == hi;
+    if (repeated)
+        return;
+    // Only bodies touching through more than one shape pair: a single shape pair's manifold is
+    // already the narrow phase's (a box face on a box keeps its eight clipped points).
+    int sources = 0;
+    for (int q = leader; q < end; q++)
+        sources += sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
+                   && max(pairBodyA[q], pairBodyB[q]) == hi;
+    if (sources < 2)
+        return;
+    reduce_support_polygon(SerialSupportPoints{pairBodyA, pairBodyB, sourcePairOfPair, staged, lo, hi}, leader, end);
+}
+
+struct SerialReductionEntry {
+    packed_uint3 group;
+    int next;
+    float2 position;
+    float gap;
+    uint identity;
+    ReductionKey key() const device { return ReductionKey{uint3(group), position, gap, identity}; }
+};
+static_assert(sizeof(SerialReductionEntry) == 32, "reduction scratch stride");
+
+struct SerialSpatialGroup {
+    device SerialReductionEntry* entries;
+    device StagedPair* staged;
+    int next(int i) const { return entries[i].next; }
+    ReductionKey key(int i) const { return entries[i].key(); }
+    void drop(int i) const { staged[i / SLOTS_PER_PAIR].contacts[i % SLOTS_PER_PAIR].normal.w = 0; }
+};
+
+// A primitive has one manifold per body pair and at most eight witnesses.
+// Its group list fits in the owning thread.
+struct PrimitiveSpatialGroup {
+    thread ReductionKey* keys;
+    thread int* nextSlot;
+    device StagedContact* contacts;
+    int next(int i) const { return nextSlot[i]; }
+    ReductionKey key(int i) const { return keys[i]; }
+    void drop(int i) const { contacts[i].normal.w = 0; }
+};
+kernel void steel_reduce_primitive_manifold(constant Params& p [[buffer(0)]],
+                                            const device int* bodyA [[buffer(1)]],
+                                            const device int* bodyB [[buffer(2)]],
+                                            const device XForm* poses [[buffer(3)]],
+                                            device StagedPair* staged [[buffer(4)]],
+                                            constant float& cell [[buffer(5)]],
+                                            uint pair [[thread_position_in_grid]]) {
+    if (pair >= p.pairCount) return;
+    const int a = bodyA[pair], b = bodyB[pair];
+    const int reference = b >= 0 ? min(a, b) : a;
+    const float3 origin = poses[reference].p.xyz;
+    // Built-in shapes are numbered in body order, followed by ground and statics.
+    const uint ga = uint(a), gb = b >= 0 ? uint(b) : p.bodyCount + uint(-1 - b);
+    thread ReductionKey keys[SLOTS_PER_PAIR];
+    int next[SLOTS_PER_PAIR];
+    uint remaining = 0;
+    device StagedContact* contacts = staged[pair].contacts;
+    for (int i = 0; i < SLOTS_PER_PAIR; ++i) {
+        if (contacts[i].normal.w == 0) continue;
+        const auto point = ManifoldWitness::from_surfaces(contacts[i].pointA.xyz, contacts[i].pointB.xyz, contacts[i].normal.xyz);
+        keys[i] = contact_reduction_key(point, origin, ga, gb, p.contactMargin, cell);
+        remaining |= 1u << i;
     }
-        // Only bodies touching through more than one shape pair: a single shape pair's manifold is
-        // already the narrow phase's (a box face on a box keeps its eight clipped points).
-        int active = 0, sources = 0;
-        for (int q = leader; q < end; q++)
-            sources += sourcePairOfPair[q] >= 0 && min(pairBodyA[q], pairBodyB[q]) == lo
-                       && max(pairBodyA[q], pairBodyB[q]) == hi;
-        REDUCE_FOR_EACH({ active++; (void)id; (void)n; (void)point; (void)gap; })
-        if (sources < 2 || active <= REDUCE_KEEP)
+    while (remaining) {
+        const int seed = ctz(remaining);
+        int head = -1;
+        for (uint bits = remaining; bits; bits &= bits - 1) {
+            const int i = ctz(bits);
+            if (any(keys[i].group != keys[seed].group)) continue;
+            remaining &= ~(1u << i);
+            next[i] = head;
+            head = i;
+        }
+        if (next[head] >= 0) retain_spatial_extremes(PrimitiveSpatialGroup{keys, next, contacts}, head);
+    }
+}
+
+// One thread owns all live slots of one body pair. Score candidates with the
+// same rule as the parallel reducer. Temporary flags live only in this dispatch.
+kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
+                                  const device int* worldPairStart [[buffer(1)]],
+                                  const device int* bodyA [[buffer(2)]],
+                                  const device int* bodyB [[buffer(3)]],
+                                  device StagedPair* staged [[buffer(4)]],
+                                  const device int* sources [[buffer(5)]],
+                                  const device int* pairWorld [[buffer(6)]],
+                                  const device RigidContactRecordGPU* records [[buffer(7)]],
+                                  const device XForm* poses [[buffer(8)]],
+                                  const device uint* groups [[buffer(9)]],
+                                  device SerialReductionEntry* keys [[buffer(10)]],
+                                  constant float& cellSize [[buffer(11)]],
+                                  constant uint& groupCount [[buffer(12)]],
+                                  uint pair [[thread_position_in_grid]]) {
+    if (pair >= P.pairCount || sources[pair] < 0)
+        return;
+    const int world = pairWorld[pair], first = worldPairStart[world], end = worldPairStart[world + 1];
+    const int lo = min(bodyA[pair], bodyB[pair]), hi = max(bodyA[pair], bodyB[pair]);
+    for (int q = first; q < int(pair); ++q)
+        if (sources[q] >= 0 && min(bodyA[q], bodyB[q]) == lo && max(bodyA[q], bodyB[q]) == hi)
+            return;
+
+    // Link only the slots owned by this body pair.
+    const int reference = lo >= 0 ? lo : hi;
+    const float3 origin = reference >= 0 ? poses[reference].p.xyz : float3(0);
+    int head = -1;
+    for (int q = end - 1; q >= int(pair); --q) {
+        if (sources[q] < 0 || min(bodyA[q], bodyB[q]) != lo || max(bodyA[q], bodyB[q]) != hi)
             continue;
-        float3 groupNormal[REDUCE_GROUPS];
-        int kept[REDUCE_GROUPS * REDUCE_KEEP];
-        int groups = 0;
-        for (int i = 0; i < REDUCE_GROUPS * REDUCE_KEEP; i++)
-            kept[i] = -1;
-        // The group a contact belongs to: the first whose normal it is near (groups found so far).
-#define REDUCE_GROUP_OF(N, OUT)                                                                                        \
-    OUT = -1;                                                                                                          \
-    for (int g2 = 0; g2 < groups; g2++)                                                                                \
-        if (dot(N, groupNormal[g2]) >= REDUCE_COS) {                                                                   \
-            OUT = g2;                                                                                                  \
-            break;                                                                                                     \
+        for (int k = SLOTS_PER_PAIR - 1; k >= 0; --k) {
+            const StagedContact c = staged[q].contacts[k];
+            if (c.normal.w == 0) continue;
+            const int slot = q * SLOTS_PER_PAIR + k;
+            const int2 shapes = records[sources[q] * SLOTS_PER_PAIR + k].metadata.xy;
+            const uint ga = uint(shapes.x) < groupCount ? groups[shapes.x] : 0xffffffffu;
+            const uint gb = uint(shapes.y) < groupCount ? groups[shapes.y] : 0xffffffffu;
+            const auto witness = ManifoldWitness::from_surfaces(c.pointA.xyz, c.pointB.xyz, c.normal.xyz);
+            const ReductionKey key = contact_reduction_key(witness, origin, ga, gb, P.contactMargin, cellSize);
+            keys[slot] = SerialReductionEntry{packed_uint3(key.group), head, key.position, key.gap, key.identity};
+            head = slot;
         }
-        for (; groups < REDUCE_GROUPS; groups++) {
-            // Deepest contact in no group yet: the next group's reference.
-            int deepest = -1;
-            float deepestGap = INFINITY;
-            float3 deepestNormal = 0, deepestPoint = 0;
-            REDUCE_FOR_EACH({
-                int g;
-                REDUCE_GROUP_OF(n, g)
-                if (g < 0 && gap < deepestGap) {
-                    deepestGap = gap;
-                    deepest = id;
-                    deepestNormal = n;
-                    deepestPoint = point;
-                }
-            })
-            if (deepest < 0)
-                break;
-            groupNormal[groups] = deepestNormal;
-            int me = groups;
-            thread int* keep = kept + me * REDUCE_KEEP;
-            keep[0] = deepest;
-            float3 nr = deepestNormal, p1 = deepestPoint;
-            // Farthest from the deepest, in the contact plane.
-            float best = -1;
-            float3 p2 = p1;
-            int groupsSoFar = groups + 1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                float3 d = point - p1;
-                d -= dot(d, nr) * nr;
-                float score = dot(d, d);
-                if (g == me && id != deepest && score > best) {
-                    best = score;
-                    keep[1] = id;
-                    p2 = point;
-                }
-            })
-            // Widest triangle with those two, then the point across its first edge.
-            float side = 0;
-            best = -1;
-            float3 edge = p2 - p1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                float area = dot(cross(edge, point - p1), nr);
-                if (g == me && id != keep[0] && id != keep[1] && fabs(area) > best) {
-                    best = fabs(area);
-                    keep[2] = id;
-                    side = area;
-                }
-            })
-            best = -1;
-            int fallback = -1;
-            float fallbackScore = -1;
-            REDUCE_FOR_EACH({
-                int g = -1;
-                for (int g2 = 0; g2 < groupsSoFar; g2++)
-                    if (dot(n, groupNormal[g2]) >= REDUCE_COS) {
-                        g = g2;
-                        break;
-                    }
-                if (g == me && id != keep[0] && id != keep[1] && id != keep[2]) {
-                    float area = dot(cross(edge, point - p1), nr);
-                    if (area * side < 0 && fabs(area) > best) {
-                        best = fabs(area);
-                        keep[3] = id;
-                    }
-                    float3 d = point - p1;
-                    d -= dot(d, nr) * nr;
-                    if (dot(d, d) > fallbackScore) {
-                        fallbackScore = dot(d, d);
-                        fallback = id;
-                    }
-                }
-            })
-            if (keep[3] < 0)
-                keep[3] = fallback;
-        }
-        // Switch off every grouped contact that was not kept.
-        REDUCE_FOR_EACH({
-            int g;
-            REDUCE_GROUP_OF(n, g)
-            if (g >= 0) {
-                bool keepIt = false;
-                for (int j = 0; j < REDUCE_KEEP; j++)
-                    keepIt = keepIt || kept[g * REDUCE_KEEP + j] == id;
-                if (!keepIt)
-                    c.normal.w = 0;
+    }
+    // Partition the live list by reduction key. Each group needs two linear
+    // passes, one to find its maxima and one to retain every exact winner.
+    while (head >= 0) {
+        const int firstMember = head;
+        const uint3 group(keys[head].group);
+        head = keys[head].next;
+        keys[firstMember].next = -1;
+        int previous = -1, members = firstMember;
+        for (int j = head; j >= 0;) {
+            const int next = keys[j].next;
+            if (all(uint3(keys[j].group) == group)) {
+                if (previous < 0) head = next;
+                else keys[previous].next = next;
+                keys[j].next = members;
+                members = j;
+            } else {
+                previous = j;
             }
-            (void)gap;
-            (void)point;
-        })
-#undef REDUCE_GROUP_OF
-#undef REDUCE_FOR_EACH
+            j = next;
+        }
+        if (members == firstMember) continue;
+        retain_spatial_extremes(SerialSpatialGroup{keys, staged}, members);
     }
 }
 
@@ -1495,7 +1644,7 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
         const float3 pointA = a >= 0 ? bodyQ[a].p.xyz + l.offsetA.xyz : l.offsetA.xyz;
         const float3 pointB = b >= 0 ? bodyQ[b].p.xyz + l.offsetB.xyz : l.offsetB.xyz;
         const float3 n = c.normal.xyz;
-        const float gap = dot(n, pointB - pointA);
+        const float gap = contact_gap(pointA, pointB, n);
         if (a >= 0) {
             c.pointA.xyz = pointA;
             c.pointB.xyz = pointA + n * gap + l.tangentSeparation.xyz;
@@ -1504,18 +1653,6 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
             c.pointA.xyz = pointB - n * gap - l.tangentSeparation.xyz;
         }
     }
-}
-
-// SteelMaterialCombine (Newton combine_coefficient_pair).
-constant constexpr uint COMBINE_MIN = 1, COMBINE_MULTIPLY = 2, COMBINE_MAX = 3;
-inline float steel_combine(float a, float b, uint mode) {
-    if (mode == COMBINE_MIN)
-        return min(a, b);
-    if (mode == COMBINE_MULTIPLY)
-        return a * b;
-    if (mode == COMBINE_MAX)
-        return max(a, b);
-    return 0.5f * (a + b);
 }
 
 kernel void steel_contacts(constant Params& P [[buffer(0)]],
@@ -2452,7 +2589,7 @@ inline bool steel_affine_patch_gap(
         if (sc.normal.w == 0)
             continue;
         float3 p = (sc.pointA.xyz + sc.pointB.xyz) * 0.5f - center;
-        mean += float3(dot(p, t0), dot(p, t1), dot(sc.normal.xyz, sc.pointB.xyz - sc.pointA.xyz));
+        mean += float3(dot(p, t0), dot(p, t1), contact_gap(sc.pointA.xyz, sc.pointB.xyz, sc.normal.xyz));
         count++;
     }
     mean /= float(count);
@@ -2462,7 +2599,7 @@ inline bool steel_affine_patch_gap(
         if (sc.normal.w == 0)
             continue;
         float3 p = (sc.pointA.xyz + sc.pointB.xyz) * 0.5f - center;
-        float3 d = float3(dot(p, t0), dot(p, t1), dot(sc.normal.xyz, sc.pointB.xyz - sc.pointA.xyz)) - mean;
+        float3 d = float3(dot(p, t0), dot(p, t1), contact_gap(sc.pointA.xyz, sc.pointB.xyz, sc.normal.xyz)) - mean;
         xx += d.x * d.x;
         xy += d.x * d.y;
         yy += d.y * d.y;
@@ -2482,7 +2619,7 @@ inline bool steel_affine_patch_gap(
             if (sc.normal.w == 0)
                 continue;
             float3 p = (sc.pointA.xyz + sc.pointB.xyz) * 0.5f - center;
-            float gap = dot(sc.normal.xyz, sc.pointB.xyz - sc.pointA.xyz);
+            float gap = contact_gap(sc.pointA.xyz, sc.pointB.xyz, sc.normal.xyz);
             if (fabs(intercept + gradient.x * dot(p, t0) + gradient.y * dot(p, t1) - gap) > END_GAP_SLOP)
                 return false;
         }
@@ -2525,8 +2662,26 @@ inline void steel_contact_row(constant Params& P,
     bool sameArt = artA >= 0 && artA == artB;
     uint gi = w * MAX_ROWS + count;
     device float* Jr = rowJ + gi * ROW_STRIDE;
+#if STEEL_HAS_CONTACT_TREE
+    // Tree certificates can read a full six-coordinate endpoint block even
+    // for a static side. Keep their existing zero-padding contract.
     for (int d0 = 0; d0 < ROW_STRIDE; d0++)
         Jr[d0] = 0;
+#else
+    if (P.newtonFriction == 0) {
+        for (int d0 = 0; d0 < ROW_STRIDE; d0++)
+            Jr[d0] = 0;
+    } else {
+        // Ordinary row consumers use metadata widths. Clear each populated slot
+        // once before either side accumulates, including same-articulation pairs.
+        int firstWidth = artA >= 0 ? artDofCount[artA] : (artB >= 0 ? artDofCount[artB] : 0);
+        int secondWidth = artA >= 0 && artB >= 0 && !sameArt ? artDofCount[artB] : 0;
+        for (int d = 0; d < firstWidth; d++)
+            Jr[d] = 0;
+        for (int d = 0; d < secondWidth; d++)
+            Jr[BLOCK_DOFS + d] = 0;
+    }
+#endif
     if (P.propagation)
         rowBodies[gi] = int2(bodies[0], bodies[1]);
     rowBlockMeta[gi * 8 + 0] = -1;
@@ -2611,15 +2766,6 @@ struct FrictionPatchPair {
     float4 extra; // x: the pair's body radius r
     FrictionAnchorRecord records[SLOTS_PER_PAIR];
 };
-
-// Newton's contact_tangent_basis.
-inline void steel_newton_tangent_basis(float3 n, thread float3& t0, thread float3& t1) {
-    t0 = cross(n, float3(1, 0, 0));
-    if (length_squared(t0) < 1.0e-12f)
-        t0 = cross(n, float3(0, 1, 0));
-    t0 = normalize(t0);
-    t1 = normalize(cross(n, t0));
-}
 
 inline float3 steel_world_point(int body, const device XForm* bodyQ, float3 p) {
     return body >= 0 ? xpoint(bodyQ[body], p) : p;
@@ -2733,7 +2879,7 @@ inline void steel_friction_regions(thread const float3* centers,
         float3 location0 = centers[first], location1 = centers[second];
         if (anchorCount == 2) {
             float3 origin = location0, normal = normals[seed], t0, t1;
-            steel_newton_tangent_basis(normal, t0, t1);
+            contact_patch_basis(normal, t0, t1);
             // Central moments in two passes (Newton accumulates raw moments in
             // double so that an isotropic footprint gets no spurious axis;
             // Metal has no double).
@@ -2842,7 +2988,7 @@ steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB
             continue;
         int c = p.count++;
         p.slot[c] = k;
-        p.center[c] = 0.5f * (sc.pointA.xyz + sc.pointB.xyz);
+        p.center[c] = contact_midpoint(sc.pointA.xyz, sc.pointB.xyz);
         p.normal[c] = p.flipped ? sc.normal.xyz : -sc.normal.xyz;
         p.mu[c] = sc.material.x;
     }
@@ -2939,6 +3085,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     const device XForm* bodyQ,
                                     thread FrictionAnchorRecord* previous,
                                     thread bool* used,
+                                    int previousCount,
                                     bool hasPrevious,
                                     XForm previousA,
                                     XForm previousB,
@@ -2960,8 +3107,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     }
     int chosen = -1;
     float nearest = 1.0e30f;
-    for (int q = 0; q < SLOTS_PER_PAIR; q++) {
-        if (previous[q].meta.x == 0 || used[q] || previous[q].anchorA.w != sc.material.x)
+    for (int q = 0; q < previousCount; q++) {
+        if (used[q] || previous[q].anchorA.w != sc.material.x)
             continue;
         float3 oldNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
         if (!(dot(oldNormal, n) >= FP_NORMAL_COSINE))
@@ -2997,8 +3144,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                               + steel_world_point(b, bodyQ, previous[chosen].anchorB.xyz));
         // Two carried samples describe a planar rigid displacement; evaluate
         // that field at the new anchor.
-        for (int q = 0; q < SLOTS_PER_PAIR; q++) {
-            if (q == chosen || previous[q].meta.x == 0 || previous[q].meta.y != previous[chosen].meta.y)
+        for (int q = 0; q < previousCount; q++) {
+            if (q == chosen || previous[q].meta.y != previous[chosen].meta.y)
                 continue;
             float3 otherNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
             float otherGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
@@ -3091,11 +3238,14 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
     bool hasPrevious = withPatches && history.meta.x + 1u == P.stepIndex;
     FrictionAnchorRecord previous[SLOTS_PER_PAIR];
     bool used[SLOTS_PER_PAIR];
-    for (int k = 0; k < SLOTS_PER_PAIR; k++) {
-        previous[k] = history.records[k];
-        if (!hasPrevious)
-            previous[k].meta.x = 0;
-        used[k] = false;
+    int previousCount = 0;
+    if (hasPrevious) {
+        for (int k = 0; k < SLOTS_PER_PAIR; k++) {
+            if (history.records[k].meta.x == 0)
+                continue;
+            previous[previousCount] = history.records[k];
+            used[previousCount++] = false;
+        }
     }
     XForm previousA = history.poseA, previousB = history.poseB;
     int a = p.a, b = p.b;
@@ -3122,7 +3272,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                 int c = regions.anchorContact[2 * region + k];
                 anchorError[k] =
                     steel_friction_anchor(p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
-                                          staged[pair].contacts[p.slot[c]], bodyQ, previous, used, hasPrevious,
+                                          staged[pair].contacts[p.slot[c]], bodyQ, previous, used, previousCount, hasPrevious,
                                           previousA, previousB, supportGapLimit, history.records[c]);
             }
         }
@@ -3338,7 +3488,7 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         if (active == 0)
             nRef = sc.normal.xyz;
         c += (sc.pointA.xyz + sc.pointB.xyz) * 0.5f;
-        float gap = dot(sc.normal.xyz, sc.pointB.xyz - sc.pointA.xyz);
+        float gap = contact_gap(sc.pointA.xyz, sc.pointB.xyz, sc.normal.xyz);
         minGap = min(minGap, gap);
         maxGap = max(maxGap, gap);
         canRebound = canRebound || sc.material.y > 0;
@@ -7112,19 +7262,10 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             const device float4* kineticCentroidal [[buffer(28)]],
 #endif
                             const device float* kineticVelocity [[buffer(29)]],
-                            const device uchar* artAsleep [[buffer(30)]],
+                            const device uint* artAsleep [[buffer(30)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
-    // A sleeping articulation keeps its pose exactly and accumulates no
-    // velocity, so gravity cannot sink it through its support while its
-    // contact rows are absent. The host owns the flag and the wake rules.
-    if (artAsleep[art] != 0) {
-        int ds = artDofStart[art], de = artDofStart[art + 1];
-        for (int d = ds; d < de; ++d)
-            qd[d] = 0;
-        return;
-    }
     const uint world = uint(artWorld[art]);
     // The first articulation records this world's first overflow. This
     // survives later steps with fewer contacts in the same command buffer.
@@ -7136,6 +7277,15 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             atomic_store_explicit(runDiagnostics + world * 4 + 1, emitted, memory_order_relaxed);
             atomic_store_explicit(runDiagnostics + world * 4 + 3, P.stepIndex, memory_order_relaxed);
         }
+    }
+    // A sleeping articulation keeps its pose exactly and accumulates no
+    // velocity, so gravity cannot sink it through its support while its
+    // contact rows are absent. The contact island update produces the flag.
+    if (artAsleep[art] != 0) {
+        int ds = artDofStart[art], de = artDofStart[art + 1];
+        for (int d = ds; d < de; ++d)
+            qd[d] = 0;
+        return;
     }
     const device float* finalVelocity = (artRootIsFree[art] & 8) != 0 ? kineticVelocity : solvedVelocity;
     const float dt = P.dt;
@@ -7434,6 +7584,68 @@ inline void steel_tree_union(device atomic_int* roots, int a, int b) {
                                                   memory_order_relaxed))
             return;
     }
+}
+inline TreeSix steel_tree_response(float3 shift,
+                                   bool homogeneous,
+                                   int count,
+                                   int world,
+                                   int stride,
+                                   int block,
+                                   int artBase,
+                                   const device int* queue,
+                                   const device int* parent,
+                                   const device int* edgeRows,
+                                   const device int* ends,
+                                   const device float* J,
+                                   const device float* rhs,
+                                   const device float* vhat,
+                                   const device int* artDofStart,
+                                   const device float* L,
+                                   const device int* artLStart,
+                                   device float* velocity,
+                                   device float* required,
+                                   device float* lambda) {
+    for (int k = 0; k < count; k++) {
+        int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
+        TreeSix upv;
+        for (int d = 0; d < 6; d++)
+            upv.x[d] = velocity[6 * up + d];
+        TreeSix b = steel_tree_mul(J + row * stride + (1 - side) * block, stride, upv);
+        for (int d = 0; d < 6; d++)
+            b.x[d] = (homogeneous ? 0.0f : -rhs[row + d]) - b.x[d];
+        if (up == world) {
+            b.x[1] += shift.x;
+            b.x[2] += shift.y;
+            b.x[5] += shift.z;
+        }
+        TreeSix v = steel_tree_inv(J + row * stride + side * block, stride, b);
+        for (int d = 0; d < 6; d++)
+            velocity[6 * child + d] = v.x[d];
+        TreeSix delta;
+        for (int d = 0; d < 6; d++)
+            delta.x[d] = v.x[d] - (homogeneous ? 0.0f : vhat[artDofStart[artBase + child] + d]);
+        TreeSix f = steel_tree_mul(L + artLStart[artBase + child], 6,
+                                   steel_tree_mul(L + artLStart[artBase + child], 6, delta), true);
+        for (int d = 0; d < 6; d++)
+            required[6 * child + d] = f.x[d];
+    }
+    TreeSix rootForce = {{0, 0, 0, 0, 0, 0}};
+    for (int k = count - 1; k >= 0; k--) {
+        int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
+        TreeSix b;
+        for (int d = 0; d < 6; d++)
+            b.x[d] = required[6 * child + d];
+        TreeSix f = steel_tree_inv(J + row * stride + side * block, stride, b, true);
+        for (int d = 0; d < 6; d++)
+            lambda[row + d] = f.x[d];
+        TreeSix reaction = steel_tree_mul(J + row * stride + (1 - side) * block, stride, f, true);
+        if (up != world)
+            for (int d = 0; d < 6; d++)
+                required[6 * up + d] -= reaction.x[d];
+        else
+            rootForce = f;
+    }
+    return rootForce;
 }
 kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                                 const device int* artDofStart [[buffer(1)]],
@@ -7786,49 +7998,6 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                         lambda[row + d] = 0;
             }
         float3 boundaryShift = 0;
-        auto response = [&](float3 shift, bool homogeneous) {
-            for (int k = 0; k < count; k++) {
-                int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
-                TreeSix upv;
-                for (int d = 0; d < 6; d++)
-                    upv.x[d] = velocity[6 * up + d];
-                TreeSix b = steel_tree_mul(J + row * stride + (1 - side) * block, stride, upv);
-                for (int d = 0; d < 6; d++)
-                    b.x[d] = (homogeneous ? 0.0f : -rhs[row + d]) - b.x[d];
-                if (up == world) {
-                    b.x[1] += shift.x;
-                    b.x[2] += shift.y;
-                    b.x[5] += shift.z;
-                }
-                TreeSix v = steel_tree_inv(J + row * stride + side * block, stride, b);
-                for (int d = 0; d < 6; d++)
-                    velocity[6 * child + d] = v.x[d];
-                TreeSix delta;
-                for (int d = 0; d < 6; d++)
-                    delta.x[d] = v.x[d] - (homogeneous ? 0.0f : vhat[artDofStart[artBase + child] + d]);
-                TreeSix f = steel_tree_mul(L + artLStart[artBase + child], 6,
-                                           steel_tree_mul(L + artLStart[artBase + child], 6, delta), true);
-                for (int d = 0; d < 6; d++)
-                    required[6 * child + d] = f.x[d];
-            }
-            TreeSix rootForce = {{0, 0, 0, 0, 0, 0}};
-            for (int k = count - 1; k >= 0; k--) {
-                int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
-                TreeSix b;
-                for (int d = 0; d < 6; d++)
-                    b.x[d] = required[6 * child + d];
-                TreeSix f = steel_tree_inv(J + row * stride + side * block, stride, b, true);
-                for (int d = 0; d < 6; d++)
-                    lambda[row + d] = f.x[d];
-                TreeSix reaction = steel_tree_mul(J + row * stride + (1 - side) * block, stride, f, true);
-                if (up != world)
-                    for (int d = 0; d < 6; d++)
-                        required[6 * up + d] -= reaction.x[d];
-                else
-                    rootForce = f;
-            }
-            return rootForce;
-        };
         for (int k = 0; k < count; k++) {
             int child = queue[k], arc = parent[child], side = arc & 1, row = edgeRows[arc / 2], up = ends[arc ^ 1];
             TreeSix upv;
@@ -7890,13 +8059,15 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
             int id = meta[2 * anchorRow + 1].x;
             float3 offset = float3(rhs[anchorRow + 1] + steel_surface_target(id, 0, rhs[anchorRow + 1], anchors),
                                    rhs[anchorRow + 2] + steel_surface_target(id, 1, rhs[anchorRow + 2], anchors), 0);
-            TreeSix base = response(offset, false);
+            TreeSix base = steel_tree_response(offset, false, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
             float3 load = float3(base.x[1], base.x[2], base.x[5]);
             float3x3 M;
             for (int c = 0; c < 3; c++) {
                 float3 trial = 0;
                 trial[c] = 1;
-                TreeSix f = response(trial, true);
+                TreeSix f = steel_tree_response(trial, true, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
                 M[c] = float3(f.x[1], f.x[2], f.x[5]);
             }
             M = (M + transpose(M)) * 0.5f;
@@ -7920,7 +8091,8 @@ kernel void steel_contact_trees(constant Params& P [[buffer(0)]],
                                <= 2e-5f * max(force.x[0] * mu[anchorRow + 1], 1e-6f))
                         break;
                     boundaryShift = offset + free + W * friction.impulse;
-                    force = response(boundaryShift, false);
+                    force = steel_tree_response(boundaryShift, false, count, world, stride, block, artBase, queue, parent,
+                                               edgeRows, ends, J, rhs, vhat, artDofStart, L, artLStart, velocity, required, lambda);
                 }
                 float2 center = float2(-force.x[4], force.x[3]) / force.x[0];
                 SteelPatchFrictionResult friction =

@@ -213,6 +213,7 @@ public struct ColoredSceneInput: Sendable {
         public var warmStartDecay = 1.0
         public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0
         public var speculativeScale = 1.0, gapGate = 1e30
+        public var contactReductionPolicy: SteelContactReductionPolicy = .spatialExtremes
         public var bodyPairCellSize = 0.06
         /// How soft a closure is: its compliance as a fraction of its bodies' response.
         public var closureCompliance = 0.02

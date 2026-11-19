@@ -73,6 +73,12 @@ public enum SteelShaderResources {
         return text
     }
 
+    /// Complete serial kernel source, also used by tests that append probe kernels.
+    static func serialSource(overriding url: URL? = nil) throws -> String {
+        let kernels = try url.map { try String(contentsOf: $0, encoding: .utf8) } ?? source("steel")
+        return try [source("ContactHistory"), source("ContactGeometry"), source("SleepPolicy"), source("ContactReduction"), source("SupportPolygon"), kernels].joined(separator: "\n")
+    }
+
     private static let libraryLock = NSLock()
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
 

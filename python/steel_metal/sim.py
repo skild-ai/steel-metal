@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import numpy as np
 
 from . import _dlpack, _native as native
-from .errors import InvalidArgumentError
+from .errors import InvalidArgumentError, NotAvailableError, UnsupportedModelError
 from .model import Model
 from .randomization import WorldParameters, model_dofs
 
@@ -211,8 +211,13 @@ class Sim:
     y, z, w), [worlds, links_per_world, 4]. Controls (inputs, caller-owned):
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
 
-    Solver configuration (Newton's names, Documentation/Modes.md): every world
-    sweeps its rows in order (Newton's ``solve_mode="serial"``);
+    ``solve_mode="serial"`` sweeps each world's rows in order. Single-world
+    ``solve_mode="colored"`` runs independent contacts together. Both use the
+    same synchronous control and pose buffers: ``step(n)`` holds inputs across
+    all n substeps, and ``step(1)`` exposes the state for the next control update.
+    See Documentation/PythonAPI.md for colored mode's feature limits.
+
+    Serial solver configuration (Newton's names, Documentation/Modes.md):
     ``contact_response`` "immediate" or "propagation", ``preset`` "default" or
     "newton" (``SteelOptions.newtonSteel``). ``on_failure`` is what a step does
     when a world fails (row capacity or non-finite state): "raise" (the step
@@ -242,12 +247,22 @@ class Sim:
                  iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
-                 world_parameters: Optional[WorldParameters] = None, contacts: str = "auto"):
+                 world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
+                 solve_mode: str = "serial"):
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
                                    ("contacts", contacts, native.CONTACTS),
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
             if value not in table:
                 raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
+        if solve_mode not in ("serial", "colored"):
+            raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
+        create = native.lib.steel_sim_create
+        if solve_mode == "colored":
+            create = getattr(native.lib, "steel_sim_create_colored", None)
+            if create is None:
+                raise NotAvailableError("Rebuild SteelC for colored simulations")
+            if not 1 <= substeps <= 32:
+                raise InvalidArgumentError("colored solver requires 1–32 substeps")
         if int(substeps) < 1:
             raise InvalidArgumentError("substeps must be at least 1")
         if worlds < 1:
@@ -281,10 +296,11 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
+        self.solve_mode = solve_mode
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
         self.world_parameters = world_parameters
@@ -556,10 +572,16 @@ class Sim:
         write inputs in place. Pass per-step inputs as MLX arrays, which are
         copied inside the step; a numpy input synchronizes first. Every other
         Sim call synchronizes first, and failures surface there."""
-        keep = self.set_inputs(**inputs)
+        self._check_open()
         n = self.substeps if substeps is None else int(substeps)
         if n < 1:
             raise InvalidArgumentError("substeps must be at least 1")
+        if self.solve_mode == "colored":
+            if not wait:
+                raise UnsupportedModelError("asynchronous stepping is unavailable with the colored solver")
+            if n > 32:
+                raise InvalidArgumentError("colored solver requires 1–32 substeps")
+        keep = self.set_inputs(**inputs)
         if wait:
             native.check(native.lib.steel_sim_step(self._handle, n))
             self._pending.clear()

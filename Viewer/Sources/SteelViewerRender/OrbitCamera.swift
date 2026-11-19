@@ -61,7 +61,9 @@ public struct OrbitCamera: Equatable {
         renderer.azimuth = orbit.azimuth
         renderer.elevation = orbit.elevation
         renderer.verticalFieldOfView = orbit.fieldOfView
-        renderer.nearClipDistance = max(orbit.distance * 0.002, 0.001)
+        // The perspective depth buffer needs enough precision around the orbit
+        // target to distinguish thin surface overlays from their backing meshes.
+        renderer.nearClipDistance = max(orbit.distance * 0.02, 0.001)
         renderer.farClipDistance = max(orbit.distance * 50, 100)
     }
 }

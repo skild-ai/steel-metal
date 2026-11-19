@@ -469,7 +469,7 @@ is a probe-style minimal kernel run in the shadow on the real packed rows, which
 for these rows.
 
 **Contact reduction by body pair** (`SteelOptions.contactReduction`, off by default;
-`steel-bench --reduce-contacts`; `steel_reduce_contacts`, after staging, one thread a world):
+`steel-bench --reduce-contacts`; `steel_reduce_support_polygon`, after staging, one owner per body pair):
 a body pair's contacts from all its shape pairs are grouped by normal (within ~18 degrees of a
 group's deepest contact, up to four groups) and each group keeps four (deepest, farthest from it,
 widest triangle, the point across its first edge); the rest are switched off in place, so kept

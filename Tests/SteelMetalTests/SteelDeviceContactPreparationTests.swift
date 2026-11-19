@@ -58,12 +58,9 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
                 candidatePairCount: frame.count, pairCapacity: pairs.count)
             try host.run(steps: 1, dt: 1 / 240, metalContacts: stream)
             let header = buffer([UInt32(frame.count), UInt32(frame.count), 0, 0], device: device)
-            try preparation.encode(RigidContactMetalBatch(storage: stream.storage, header: header), into: encoder)
-            _ = try gpu.encodeStep(
-                encoder, dt: 1 / 240, externalPairCount: gpu.externalPairCapacity,
-                externalRecords: stream.records, externalMaterials: stream.materials,
-                externalPairCounts: stream.pairContactCounts,
-                devicePairCount: preparation.totalPairs, devicePairDispatch: preparation.solveDispatch)
+            let batch = RigidContactMetalBatch(storage: stream.storage, header: header)
+            let contacts = try preparation.encode(batch, into: encoder)
+            _ = try gpu.encodeStep(encoder, dt: 1 / 240, contacts: contacts)
             gpu.stepCounter += 1
         }
         encoder.endEncoding()

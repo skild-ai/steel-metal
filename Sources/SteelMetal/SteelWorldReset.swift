@@ -138,13 +138,11 @@ extension SteelMetalSolver {
                 interval[art] = 0
             }
         }
-        if !sleepQuiet.isEmpty {
-            for art in arts {
-                sleepQuiet[art] = 0
-                sleepHold[art] = 0
-                sleeping[art] = false
-            }
-            publishSleepFlags()
+        let sleep = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
+        let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+        for art in arts {
+            sleep[art] = .zero
+            asleep[art] = 0
         }
     }
 }

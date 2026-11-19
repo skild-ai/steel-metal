@@ -4,8 +4,90 @@ import SteelCore
 @testable import SteelMetal
 import SteelDemos
 import SteelCollision
+import Darwin
 
 final class SteelFrictionLawTests: XCTestCase {
+    func testNewtonFrictionUsesFactorRowsWithoutDormantContactTrees() throws {
+        // Keep the anchor geometry away from Newton's isotropic-footprint
+        // threshold, where CPU/GPU float32 rounding may select different anchors.
+        let half = F3(0.15, 0.1, 0.07)
+        let inertia = F3(half.y * half.y + half.z * half.z,
+                         half.x * half.x + half.z * half.z,
+                         half.x * half.x + half.y * half.y) / 3
+        let art = SteelArticulation(
+            bodies: [SteelBody(mass: 1, inertia: inertia, shape: .box(half))],
+            joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [art, art], worlds: 33, gravity: F3(0, 0, -10))
+        XCTAssertTrue(steelSupportsContactTreeLayout(model))
+        for anchorBeta: Float in [0, 0.2] {
+            var options = SteelOptions.newtonSteel
+            options.frictionAnchorBeta = anchorBeta
+            options.iterations = 8
+            options.velocityIterations = 1
+            options.angularDamping = 0
+            func makeSolver(dense: Bool) throws -> SteelMetalSolver {
+                let original = ProcessInfo.processInfo.environment["STEEL_ROWS"]
+                if dense { setenv("STEEL_ROWS", "dense", 1) }
+                else { unsetenv("STEEL_ROWS") }
+                defer {
+                    if let original { setenv("STEEL_ROWS", original, 1) }
+                    else { unsetenv("STEEL_ROWS") }
+                }
+                return try SteelMetalSolver(model: model, options: options)
+            }
+            let gpu = try makeSolver(dense: false)
+            let dense = try makeSolver(dense: true)
+            XCTAssertNil(gpu.contactTrees)
+            XCTAssertTrue(gpu.factorRows)
+            XCTAssertFalse(dense.factorRows)
+            var denseState = SteelState(model: model)
+            for w in 0..<model.worldCount {
+                denseState.q[w * 14 + 2] = half.z
+                denseState.q[w * 14 + 7] = 3
+                denseState.q[w * 14 + 9] = half.z
+                denseState.qd[w * 12] = 0.03
+                denseState.appliedTau[w * 12] = 1
+            }
+            var gpuState = denseState
+            gpu.upload(gpuState)
+            dense.upload(denseState)
+            for frame in 0..<8 {
+                try dense.run(steps: 1, dt: 1 / 240)
+                dense.download(into: &denseState)
+                try gpu.run(steps: 1, dt: 1 / 240)
+                gpu.download(into: &gpuState)
+                let difference = zip(gpuState.q + gpuState.qd, denseState.q + denseState.qd)
+                    .map { abs($0 - $1) }.max() ?? 0
+                XCTAssertLessThanOrEqual(difference, 2e-4, "anchorBeta=\(anchorBeta), frame=\(frame)")
+            }
+        }
+    }
+
+    func testFactorSnapshotSkipsZeroDofArticulationAtSameStart() throws {
+        let fixed = SteelArticulation(
+            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .none)],
+            joints: [SteelJoint(type: .fixed, parent: -1, child: 0)])
+        let free = SteelArticulation(
+            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .none)],
+            joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [fixed, free, free], worlds: 1)
+        model.groundEnabled = false
+        model.contactBodyOfShape = [1, -1]
+        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        gpu.upload(SteelState(model: model))
+        var contacts = RigidContactStream(capacity: 1)
+        contacts.append(
+            RigidContactRecord(
+                shapeA: 0, shapeB: 1, worldIndex: 0,
+                pointA: .zero, thicknessA: 0, pointB: .zero, thicknessB: 0,
+                normal: F3(0, 0, -1), friction: 0.5),
+            material: RigidContactMaterial(restitution: 0, staticFriction: 0.5))
+        try gpu.run(steps: 1, dt: 1 / 240, contacts: contacts)
+        let snapshot = gpu.debugSnapshot()
+        XCTAssertGreaterThan(snapshot.rowCount, 0)
+        XCTAssertTrue(snapshot.response.allSatisfy(\.isFinite))
+    }
+
     func testOpposingForceOnCPU() throws { try checkOpposingForce(backends: ["cpu"]) }
     func testOpposingForceOnMetal() throws { try checkOpposingForce(backends: ["serial"]) }
 
