@@ -57,7 +57,7 @@ public struct PlayerStatus: Equatable {
     /// Wall-clock milliseconds to step one frame (all its substeps, all worlds), smoothed.
     public var millisecondsPerFrame: Double?
     /// Simulated seconds advanced per wall-clock second, measured while playing (1 = real time);
-    /// nil when not measured (paused, or an external loop). Not shown; it decides "behind real time".
+    /// nil when not measured (paused, or an external loop).
     public var realTimeFactor: Double?
     /// Milliseconds the renderer spends on a frame: CPU encoding plus GPU execution (set by the stage).
     public var renderMilliseconds: Double?
@@ -65,7 +65,7 @@ public struct PlayerStatus: Equatable {
     public var speed: Double
     /// The error that stopped the simulation, if any.
     public var error: String?
-    /// Approximations made when loading (the HUD shows their count; the settings panel the text).
+    /// Approximations made when loading, listed in the settings panel.
     public var notes: [String]
     /// The solver path actually running (backend, mode, response, contacts); nil when unknown.
     public var solverPath: String?
@@ -73,7 +73,7 @@ public struct PlayerStatus: Equatable {
     public var renderPath: String?
     /// What the simulation did on its own that changes what runs (for example row-capacity regrowth).
     public var notices: [String] = []
-    /// Whether the mouse spring may pull any body (the HUD then says how).
+    /// Whether the mouse spring may pull any body.
     public var canPull = false
 
     public init(

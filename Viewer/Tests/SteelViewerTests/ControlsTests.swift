@@ -100,49 +100,31 @@ final class HUDAndCameraTests: XCTestCase {
         var status = PlayerStatus(
             title: "pyramid", backend: "metal", worlds: 4, time: 1.5, frame: 90,
             isPlaying: false, speed: 1, error: nil, notes: [])
+        XCTAssertEqual(HUDText.lines(status), ["Frame 90 · 1.50 s"])
         status.substeps = 4
         status.millisecondsPerFrame = 5
-        XCTAssertEqual(
-            HUDText.lines(status),
-            [
-                "pyramid  ·  metal  ·  4 worlds",
-                "t 1.50 s  ·  frame 90  ·  paused",
-                "sim 5.0 ms (4 substeps)",
-            ])
+        XCTAssertEqual(HUDText.lines(status), ["Frame 90 · 1.50 s", "Sim 5.0 ms"])
     }
 
-    func testHUDShowsWorkPerFrameAndWhetherTheSimulationIsBehind() {
+    func testHUDShowsOnlyClockAndMeasuredTimes() {
         var status = PlayerStatus(
             title: "box_turn", backend: "metal", worlds: 1, time: 2, frame: 120,
             isPlaying: true, speed: 1, error: nil, notes: ["a", "b", "c"])
         status.substeps = 4
         status.millisecondsPerFrame = 2.4
         status.renderMilliseconds = 2.8
-        status.realTimeFactor = 0.62
-        XCTAssertTrue(status.isBehindRealTime)
-        XCTAssertEqual(
-            HUDText.lines(status),
-            [
-                "box_turn  ·  metal",
-                "t 2.00 s  ·  frame 120",
-                "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time",
-                "3 notes from loading (see Settings)",
-            ])
-        status.realTimeFactor = 0.99
-        XCTAssertFalse(status.isBehindRealTime)
-        XCTAssertEqual(HUDText.lines(status)[2], "sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms")
-        status.isPlaying = false
-        status.realTimeFactor = 0.1
-        XCTAssertFalse(status.isBehindRealTime, "a paused scene is not behind")
-
-        // What actually runs is spelled out: no silent substitutions.
         status.solverPath = "metal, immediate response, built-in contacts"
         status.renderPath = RenderQuality().summary
         status.notices = ["row capacity grew 1x"]
-        let lines = HUDText.lines(status)
-        XCTAssertEqual(lines[1], "solver: metal, immediate response, built-in contacts")
-        XCTAssertEqual(lines[4], "render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows")
-        XCTAssertEqual(lines[5], "row capacity grew 1x")
+        status.canPull = true
+        status.realTimeFactor = 0.62
+        XCTAssertTrue(status.isBehindRealTime)
+        XCTAssertEqual(HUDText.lines(status), ["Frame 120 · 2.00 s", "Sim 2.4 ms · Render 2.8 ms"])
+        status.realTimeFactor = 0.99
+        XCTAssertFalse(status.isBehindRealTime)
+        status.isPlaying = false
+        status.realTimeFactor = 0.1
+        XCTAssertFalse(status.isBehindRealTime, "a paused scene is not behind")
     }
 
     /// OrbitControls' rates: a drag across the view's height turns a full circle, dragging down

@@ -65,16 +65,12 @@ private struct HUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(HUDText.lines(status), id: \.self) { Text($0) }
-            if status.canPull {
-                Text(HUDText.pullHint).foregroundStyle(.secondary)
-            }
             if let error = status.error {
-                Text(error).foregroundStyle(.red).lineLimit(3)
+                Text(error).foregroundStyle(.red).frame(maxWidth: 240, alignment: .leading)
             }
         }
         .font(.system(.caption, design: .monospaced))
         .padding(8)
-        .frame(maxWidth: 520, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
     }
 }

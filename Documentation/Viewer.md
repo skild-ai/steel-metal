@@ -57,8 +57,8 @@ the view's height turns a full circle; the camera stays at least 0.03 rad above 
 drag pans (the point under the pointer follows it), middle drag dollies, and shift, control or
 command swaps orbit and pan. Scrolling dollies by 5% per 100 pixels (`WheelEvent.deltaY`: trackpad
 points, or 16 per wheel line); a pinch dollies as Chrome's control-wheel does (-100 ln(1 + m)
-pixels, times 10). The HUD says "Drag an object to pull it; scroll while dragging to change depth."
-whenever some body can be pulled. Space plays and pauses, the right arrow steps one frame, R resets
+pixels, times 10). Scrolling while pulling changes the grab depth.
+Space plays and pauses, the right arrow steps one frame, R resets
 the simulation, C resets the camera, S shows the settings panel, and a segmented control sets the
 speed (0.1x to 4x real time).
 
@@ -76,31 +76,15 @@ color, roughness 0.45. The renderer takes its textures when it is made (`SceneTe
 material library), so rebuilds from the settings panel reuse the stage's; an image that cannot be
 loaded, or UVs that do not match the mesh, fail the load.
 
-The HUD shows the work per frame, never an interval that includes waiting for the display:
+The top-left overlay shows the simulation clock and measured frame times.
 
 ```
-box_turn  ·  metal
-solver: metal, immediate response, producer contacts in the resident loop
-t 2.00 s  ·  frame 120
-sim 2.4 ms (4 substeps)  ·  render 2.8 ms  ·  total 5.2 ms  ·  behind real time
-render: Fast raster, 100%, edge AA, shadow map; off: GTAO, contact shadows
-3 notes from loading (see Settings)
+Frame 120 · 2.00 s
+Sim 2.4 ms · Render 2.8 ms
 ```
 
-`sim` is the wall-clock time to step one frame (all its substeps), `render` the renderer's time for
-one drawn frame (CPU encoding plus GPU execution), `total` their sum. "behind real time" appears
-while playing when the simulation advances more than 5% slower than the requested speed (measured
-over half-second windows). Notes from loading (approximations, ignored elements) are counted here
-and listed in the settings panel.
-
-Nothing is substituted silently. The `solver:` and `render:` lines name the path actually running,
-including the automatic choices: where contacts come from (the built-in narrow phase, the
-producer inside the resident loop, or the producer fed from the host every substep for scenes the
-resident loop does not take) and which render passes are on. Things the session does on its own
-are listed under them: a row-capacity overflow rebuilds the solver with more rows from the frame's
-start state (history cleared) and says so. A settings change that cannot be applied is refused
-with the reason, and the previous settings stay; one that rebuilds the solver (including an
-iteration change on the resident loop, which fixes its options at creation) says so in the panel.
+`Sim` measures all substeps of one simulation frame. `Render` measures CPU encoding and GPU
+execution for one drawn frame. Loading notes and settings errors appear in the settings panel.
 Headless capture differs from the window on purpose and is documented: it steps on the calling
 thread, takes poses from forward kinematics of the host state, and draws at the renderer's reference
 quality (GTAO and contact shadows on), so its images are unchanged.

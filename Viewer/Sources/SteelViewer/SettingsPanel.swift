@@ -94,16 +94,8 @@ struct SettingsPanel: View {
                 Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(
                     width: 44, alignment: .trailing)
             }
-            Text(
-                "Substeps and iterations apply from the next frame. Backend, contact response, options and gravity rebuild the solver from the current state (positions and velocities kept, warm starts cleared)."
-            )
-            .font(.caption).foregroundStyle(.secondary)
-            Text("Running: \(model.solverPath)").font(.caption)
-            if let applied = model.lastApplied {
-                Text("Last change: \(applied)").font(.caption).foregroundStyle(.secondary)
-            }
             if let error = model.settingsError {
-                Text("Not applied (previous settings kept): \(error)").font(.caption).foregroundStyle(.red)
+                Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)
             }
         }
     }
@@ -160,8 +152,6 @@ struct SettingsPanel: View {
                         get: { model.drawsCollision },
                         set: { model.reload(choices: model.choices, drawsCollision: $0) }))
             }
-            Text("These rebuild the scene and reset the simulation to its start.")
-                .font(.caption).foregroundStyle(.secondary)
             if let error = model.reloadError {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
@@ -179,13 +169,10 @@ struct SettingsPanel: View {
                 Text("100%").tag(1.0)
             }
             .pickerStyle(.segmented)
-            Toggle("Edge antialiasing (off: 4x multisampling)", isOn: $model.quality.edgeAntialiasing)
+            Toggle("Edge antialiasing", isOn: $model.quality.edgeAntialiasing)
             Toggle("Ground plane", isOn: $model.quality.groundPlane)
-            Toggle("Ambient occlusion (GTAO, about +5.6 ms)", isOn: $model.quality.ambientOcclusion)
-            Toggle("Contact shadows (about +0.9 ms)", isOn: $model.quality.contactShadows)
-            Text("Running: \(model.quality.summary)").font(.caption)
-            Text("GPU costs measured at 2560x1600 on an M5; the defaults keep a frame under 3 ms.")
-                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Ambient occlusion", isOn: $model.quality.ambientOcclusion)
+            Toggle("Contact shadows", isOn: $model.quality.contactShadows)
         }
     }
 
