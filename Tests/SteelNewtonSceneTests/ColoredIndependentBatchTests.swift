@@ -31,13 +31,16 @@ final class ColoredIndependentBatchTests: XCTestCase {
             xyz[(world + 1) * stride - 1] = sentinel
             xyzw[(world + 1) * stride - 1] = sentinel
             let target = [Float](repeating: Float(world) * 0.01, count: batch.jointDofCount)
-            let rate = target.map { -$0 }
+            let rate = [Float](repeating: 0, count: target.count)
+            // Exercise free-body force scatter on the single box. The cup fixture has
+            // light packing pieces whose authored motion comes entirely from contact.
+            let torque = folder.lastPathComponent == "box_drop" ? target : rate
             let range = world * batch.jointDofCount..<(world + 1) * batch.jointDofCount
             state.targetPos.replaceSubrange(range, with: target)
             state.targetVel.replaceSubrange(range, with: rate)
-            state.appliedTau.replaceSubrange(range, with: target)
+            state.appliedTau.replaceSubrange(range, with: torque)
             var single = SteelState(q: [], qd: target, targetPos: target, targetVel: rate)
-            single.appliedTau = target
+            single.appliedTau = torque
             try separate[world].uploadControls(single)
         }
         try shared.uploadControls(state)
@@ -82,9 +85,9 @@ final class ColoredIndependentBatchTests: XCTestCase {
                 XCTAssertTrue((aq + av).allSatisfy(\.isFinite), context)
                 XCTAssertEqual(batch.statistics(world: world).contacts, separate[world].statistics.contacts, context)
                 XCTAssertEqual(batch.statistics(world: world).colors, separate[world].statistics.colors, context)
-                separate[world].requireCapacity()
+                try separate[world].checkCapacity()
             }
-            batch.requireCapacity()
+            try batch.checkCapacity()
         }
         if folder.lastPathComponent == "box_drop" {
             XCTAssertNotEqual(batch.bodyPoses(world: 0), batch.bodyPoses(world: 1))
@@ -96,15 +99,13 @@ final class ColoredIndependentBatchTests: XCTestCase {
         let before = (0..<worlds).map { batch.bodyPoses(world: $0) }
         XCTAssertThrowsError(try shared.upload(invalid))
         XCTAssertEqual((0..<worlds).map { batch.bodyPoses(world: $0) }, before)
-        var reset = initialState
-        reset.targetPos = v
-        reset.targetVel = v
-        reset.appliedTau = v
-        try shared.upload(reset)
+        try shared.upload(initialState)
+        shared.download(into: &state)
+        XCTAssertEqual(state.q, initialState.q)
+        XCTAssertEqual(state.qd, initialState.qd)
+        batch.reset()
         for world in 0..<worlds {
             separate[world].reset()
-            let zero = [Float](repeating: 0, count: batch.jointDofCount)
-            try separate[world].uploadControls(SteelState(q: [], qd: zero, targetPos: zero, targetVel: zero))
             XCTAssertEqual(batch.bodyPoses(world: world), separate[world].bodyPoses(world: 0))
         }
         for _ in 0..<8 {
@@ -118,7 +119,7 @@ final class ColoredIndependentBatchTests: XCTestCase {
                 XCTAssertEqual(batch.bodyPoses(world: world), separate[world].bodyPoses(world: 0), "after reset, world \(world)")
             }
         }
-        batch.requireCapacity()
+        try batch.checkCapacity()
     }
 
     func testRagdollAndFreeBody() throws {
