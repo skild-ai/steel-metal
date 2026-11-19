@@ -153,7 +153,7 @@ JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4}
 SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
-CONTACT_NAMES = {code: name for name, code in CONTACTS.items()}
+CONTACT_NAMES = {code: name for name, code in CONTACTS.items()} | {3: "colored"}
 CONTACT_RESPONSE = {"immediate": 0, "propagation": 1}
 PRESET = {"default": 0, "newton": 1}
 FAILURE_POLICY = {"raise": 0, "isolate": 1, "reset": 2}
@@ -244,6 +244,9 @@ def _load() -> ctypes.CDLL:
     abi = lib.steel_abi_version()
     if abi != ABI_VERSION:
         raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
+    if hasattr(lib, "steel_sim_create_colored"):
+        lib.steel_sim_create_colored.argtypes = lib.steel_sim_create.argtypes
+        lib.steel_sim_create_colored.restype = lib.steel_sim_create.restype
     return lib
 
 

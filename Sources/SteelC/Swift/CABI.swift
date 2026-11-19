@@ -79,6 +79,19 @@ public func steelSimCreate(
     }
 }
 
+@_cdecl("steel_sim_create_colored")
+public func steelSimCreateColored(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
+        out.pointee = nil
+        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, useColored: true))
+    }
+}
+
 @_cdecl("steel_sim_destroy")
 public func steelSimDestroy(_ sim: OpaquePointer?) {
     release(sim, SteelSimulation.self)
@@ -99,10 +112,7 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.time = simulation.time
         info.substep_count = simulation.substepCount
         info.shapes_per_world = UInt32(simulation.shapeLinks.count)
-        info.contact_pipeline =
-            simulation.pipeline == nil
-            ? steel_contacts(STEEL_CONTACTS_BUILT_IN)
-            : steel_contacts(STEEL_CONTACTS_PIPELINE)
+        info.contact_pipeline = simulation.contactPipeline
         out.pointee = info
     }
 }
@@ -163,7 +173,7 @@ public func steelSimStep(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_sta
 public func steelSimReset(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        try simulation.resident.reset(worldMask: try simulation.mask(mask, count))
+        try simulation.reset(mask: try simulation.mask(mask, count), historyOnly: false)
     }
 }
 
@@ -172,7 +182,7 @@ public func steelSimResetHistory(_ sim: OpaquePointer?, _ mask: UnsafePointer<UI
 {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        try simulation.resident.resetHistory(worldMask: try simulation.mask(mask, count))
+        try simulation.reset(mask: try simulation.mask(mask, count), historyOnly: true)
     }
 }
 
@@ -312,7 +322,7 @@ public func steelSimStepAsync(_ sim: OpaquePointer?, _ substeps: UInt32) -> stee
 
 @_cdecl("steel_sim_synchronize")
 public func steelSimSynchronize(_ sim: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(sim, SteelSimulation.self).resident.synchronize() }
+    steelCall { try unbox(sim, SteelSimulation.self).synchronize() }
 }
 
 // MARK: - Shapes, names, layout, loading

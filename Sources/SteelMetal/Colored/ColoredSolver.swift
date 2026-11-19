@@ -366,8 +366,12 @@ public final class ColoredSolver {
 
     /// Restores the scene's initial state. Call with no frame in flight.
     public func reset() {
+        reset(using: scene)
+    }
+
+    private func reset(using packed: ColoredPackedScene) {
         waitUntilIdle()
-        for (buffer, contents) in scene.buffers {
+        for (buffer, contents) in packed.buffers {
             let target = buffers[buffer]!
             memset(target.contents(), 0, target.length)
             contents.initial?.withUnsafeBytes {
@@ -381,7 +385,7 @@ public final class ColoredSolver {
         // each body's twist, its twist at the detection, and the position that twist carries.
         memset(motion.contents(), 0, motion.length)
         let bodies = scene.bodyCount
-        scene.buffers[.twists]?.initial?.withUnsafeBytes { twists in
+        packed.buffers[.twists]?.initial?.withUnsafeBytes { twists in
             for copy in 0..<2 {
                 (motion.contents() + copy * bodies * 32).copyMemory(
                     from: twists.baseAddress!, byteCount: min(twists.count, bodies * 32))
@@ -408,6 +412,17 @@ public final class ColoredSolver {
         substepCount = 0
         phase = 0
         pick = nil
+    }
+
+    /// Load a different initial state of the same packed model without recompiling kernels.
+    public func reset(initialStateOf packed: ColoredPackedScene) throws {
+        // The spatial hash accepts positions relative to any fixed origin.
+        let origin = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z"])
+        guard packed.constants.filter({ !origin.contains($0.key) })
+                == scene.constants.filter({ !origin.contains($0.key) }),
+            packed.buffers.allSatisfy({ scene.buffers[$0.key]?.size == $0.value.size })
+        else { throw ColoredSolverError.scene("reset changed the packed scene layout") }
+        reset(using: packed)
     }
 
     /// The buffer holding body poses: for body b, its centre of mass at float4 index `2 b` and its
@@ -517,6 +532,26 @@ public final class ColoredSolver {
         }
     }
 
+    /// Applied forces in the public joint layout, held through the next advance.
+    func setJointForces(_ forces: [Float]) {
+        let state = worldContents(buffers[.articulations]!, 0).assumingMemoryBound(to: Float.self)
+        let firstJoint = Int(scene.constants["A_JF"] ?? 0)
+        let firstBody = Int(scene.constants["A_BF"] ?? 0)
+        for (index, packed) in scene.jointLayout.dof.enumerated() where packed >= 0 {
+            state[firstJoint + packed] = forces[index]
+        }
+        for root in scene.jointLayout.freeRoots where !root.floating {
+            let axes = simd_quatf(vector: SIMD4<Float>(root.parentFrame.rotation))
+            let d = root.dof
+            let force = axes.act(SIMD3(forces[d], forces[d + 1], forces[d + 2]))
+            let torque = axes.act(SIMD3(forces[d + 3], forces[d + 4], forces[d + 5]))
+            for k in 0..<3 {
+                state[firstBody + root.body * 8 + k] = force[k]
+                state[firstBody + root.body * 8 + 4 + k] = torque[k]
+            }
+        }
+    }
+
     /// Pulls a point of a body, given in the body's frame, toward a target with the mouse spring,
     /// until `releasePick`.
     func setPick(body: Int, localPoint: SIMD3<Float>, target: SIMD3<Float>) {
@@ -531,9 +566,13 @@ public final class ColoredSolver {
     public var stages: [ColoredStage] { ColoredStage.stages(constants: scene.constants).encoded }
 
     public func requireCapacity() {
+        do { try checkCapacity() } catch { fatalError(String(describing: error)) }
+    }
+
+    public func checkCapacity() throws {
         for world in 0..<batchWorlds {
             for (name, peak, capacity, key) in statistics(world: world).peaks(against: scene.capacity) where peak > capacity {
-                fatalError("steel colored, world \(world), scene \(scene.name): \(peak) \(name), capacity \(capacity); set solver.\(key)")
+                throw ColoredSolverError.capacity("world \(world), scene \(scene.name): \(peak) \(name), capacity \(capacity) (solver.\(key))")
             }
         }
     }
@@ -552,13 +591,16 @@ public final class ColoredSolver {
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
         inFlight.wait()
+        do { try checkCapacity() } catch {
+            inFlight.signal()
+            throw error
+        }
         guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
             inFlight.signal()
             throw ColoredSolverError.device("no command buffer")
         }
         commands.label = "steel frame \(frame)"
         encoder.label = "colored step"
-        requireCapacity()
         chooseDispatchSizes()
         let block = frame % (Self.framesInFlight + 1)
         for substep in 0..<substeps {
@@ -902,11 +944,12 @@ public final class ColoredSolver {
 public enum ColoredSolverError: Error, CustomStringConvertible {
     case device(String)
     case scene(String)
+    case capacity(String)
 
     public var description: String {
         switch self {
         case .device(let what): return "colored solver: \(what)"
-        case .scene(let what): return "colored solver: \(what)"
+        case .scene(let what), .capacity(let what): return "colored solver: \(what)"
         }
     }
 }

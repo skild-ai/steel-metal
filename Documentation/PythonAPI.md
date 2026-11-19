@@ -79,7 +79,7 @@ does not crash the process.
 sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_iterations=0,
              contact_response="immediate", preset="default",
              on_failure="raise", max_rows_per_world=64, max_contact_pairs_per_world=16,
-             world_parameters=None, contacts="auto")
+             world_parameters=None, contacts="auto", solve_mode="serial")
 ```
 
 `contacts`: `"auto"` (built-in narrow phase when every link has at most one centred sphere, box or
@@ -107,12 +107,11 @@ process, so a second sim of the same configuration takes about 20 ms.
 | `model`, `world_parameters` | | what the sim was built from |
 | `links`, `link_names`, `joint_names`, `shapes_per_world`, `contact_pipeline` | | layout and names, see [Joints by name](#joints-by-name) |
 
-The seven buffers are `Buffer` objects over the solver's own memory: `joint_q`, `joint_qd` and
-the three inputs are the resident solver's state and control buffers (the inputs are the three
-blocks of its control buffer, at a byte offset), and the body poses are written by its pose
-publication. Nothing is copied per step. The body poses are the forward kinematics of `joint_q`
-after every call that changes state; links are in model order. Their float4 layout is what the
-renderer reads, which is how `steel_metal.viewer` draws a live `Sim` (Documentation/Viewer.md).
+The seven `Buffer` objects expose stable Metal shared memory. Serial exposes its
+resident state and controls directly. Colored maps controls and publishes its
+packed results into the shared buffers at each synchronous step. Both modes
+publish body poses in model order with the same float4 layout after state
+changes. The renderer reads that layout to draw a live `Sim` (Documentation/Viewer.md).
 A `Buffer` exposes its memory in three ways: `numpy()` returns an ndarray view (read-only for
 outputs), `mlx()` returns an `mlx.core` array, and `__dlpack__` serves any DLPack consumer on
 the Metal device, or on the CPU when `dl_device=(1, 0)` is requested.
@@ -127,7 +126,7 @@ inputs (`target_pos=`, `target_vel=`, `joint_torque=`) are applied first, and
 
 - A numpy-compatible value is copied into the input buffer with one host memcpy. Scalars and
   broadcastable shapes are accepted.
-- An MLX array (float32, shape `[worlds, dofs]`) is evaluated, and its MTLBuffer is *bound* to
+- In serial mode an MLX array (float32, shape `[worlds, dofs]`) is evaluated, and its MTLBuffer is *bound* to
   the next step. That step copies it on the GPU, inside its own command buffer, into the
   solver's control buffer. Nothing goes through the CPU. A non-contiguous array is made
   contiguous first.
@@ -288,8 +287,26 @@ incomplete.
 
 ### Solve configuration
 
-Every sim runs Newton's `solve_mode="serial"` (one SIMD group per world, for large batches;
-Documentation/Modes.md). `contact_response` is Newton's `articulated_contact_response`:
+`solve_mode="serial"` is the default. `solve_mode="colored"` selects the colored
+Metal step for a single world. Both modes expose the same joint state, body poses,
+and controls in the same layout. A call to `step(n)` holds the supplied controls
+for all `n` substeps. A feedback controller can call `step(1)`, read
+`joint_q.numpy()` and `joint_qd.numpy()`, then issue the next step with fresh
+forces. The solvers can produce different trajectories with the same inputs.
+
+Colored mode supports programmatic models built from links with sphere, capsule,
+box and convex hull colliders, the model's ground plane, and collision filters.
+It uses its own contact generator and scene-sized capacities.
+`sim.contact_pipeline` reports `"colored"`. Synchronous stepping, full
+`set_state`, `reset` and `reset_history` use the same methods. Async steps,
+device-bound inputs, file imports, world parameters, selective state writes,
+branching and history snapshots are currently serial-only. Use the default
+contact, failure, preset, response and serial capacity arguments in colored
+mode. Both modes accept position and velocity iteration counts. Colored supports
+position and velocity drives on hinges and sliders and generalized forces
+on the model’s DOFs.
+
+For serial mode, `contact_response` is Newton's `articulated_contact_response`:
 `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"` (body-space rows
 propagated through the trees). `preset="newton"` selects
 `SteelOptions.newtonSteel`, Newton's equations for the golden-replay differences
@@ -695,7 +712,9 @@ ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `stee
 still accepted), `STEEL_ERROR_ASSET`, `STEEL_ERROR_UNSUPPORTED_FEATURE`,
 `steel_last_error_element` and `steel_model_get_import_report`; links and shapes added to a
 loaded model join its description. ABI 5 removed `steel_sim_desc.solve_mode` and
-`STEEL_SOLVE_SERIAL`/`STEEL_SOLVE_COLORED`: every sim runs the serial sweep.
+`STEEL_SOLVE_SERIAL`/`STEEL_SOLVE_COLORED`. The additive
+`steel_sim_create_colored` constructor uses the same descriptor and opaque
+`steel_sim` handle without changing the ABI layout.
 
 ## Distribution: finding the shaders
 

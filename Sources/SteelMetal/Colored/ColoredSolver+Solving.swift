@@ -9,6 +9,10 @@ extension ColoredSolver: SteelSolving {
     public var bodiesPerWorld: Int { scene.sharedBodyCount }
 
     public func advance(frames: Int, substeps count: Int, dt: Float) throws {
+        guard (1...ColoredScenePacker.Capacity.substeps).contains(count), frames >= 0 else {
+            throw ColoredSolverError.scene("invalid frame or substep count")
+        }
+        try steelValidateTimeStep(dt)
         substeps = count
         frameDuration = Double(count) * Double(dt)
         var seconds = 0.0
@@ -16,6 +20,7 @@ extension ColoredSolver: SteelSolving {
             let commands = try step()
             commands.waitUntilCompleted()
             if let error = commands.error { throw error }
+            try checkCapacity()
             seconds += commands.gpuEndTime - commands.gpuStartTime
         }
         lastAdvanceGPUSeconds = seconds
@@ -27,9 +32,11 @@ extension ColoredSolver: SteelSolving {
     }
 
     public func uploadControls(_ state: SteelState) throws {
-        guard state.appliedTau.allSatisfy({ $0 == 0 }) else {
-            throw ColoredSceneError.unsupported("applied joint forces: it takes drive targets")
+        let inputs = [state.targetPos, state.targetVel, state.appliedTau]
+        guard inputs.allSatisfy({ $0.count == jointDofCount && $0.allSatisfy(\.isFinite) }) else {
+            throw SteelInputError.stateLayout
         }
+        setJointForces(state.appliedTau)
         setDriveTargets(positions: state.targetPos, velocities: state.targetVel)
     }
 
