@@ -62,6 +62,15 @@ public struct SteelShapeAngularMaterial: Sendable {
     public var effective: SIMD2<Float> {
         SIMD2(resolvedDimension >= 4 ? coefficients.x : 0, resolvedDimension >= 6 ? coefficients.y : 0)
     }
+    func validateRows(available: Bool, fixedNormal: Bool) throws {
+        if resolvedDimension >= 4 && !available {
+            throw SteelConfigurationError.unsupported("angular friction rows require a shape with condim >= 4 or an override at construction")
+        }
+        if effective != .zero && !fixedNormal {
+            throw SteelConfigurationError.unsupported("torsional and rolling friction require the fixed-normal friction law")
+        }
+    }
+
     func applying(_ update: SteelShapeMaterialUpdate) -> Self {
         Self(SIMD2(update.torsionalFriction ?? coefficients.x, update.rollingFriction ?? coefficients.y),
              dimension: update.contactDimension ?? resolvedDimension)

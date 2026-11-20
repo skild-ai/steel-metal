@@ -130,6 +130,68 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+    func testLiveMaterialClearsOnlyItsResidentImpulseAndKeepsTheWitness() throws {
+        var scene = PhysicsScene(name: "two independent supports")
+        _ = scene.addBody(size: F3(6, 2, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
+        for x: Float in [-1, 1] {
+            _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(x, 0, 0.099))
+        }
+        let compiled = try SteelSceneCompiler.compile(from: scene)
+        let producer = try RigidContactGPUProducer(scene: scene)
+        var options = SteelOptions.newtonSteel
+        options.contactMatching = .latest
+        options.contactWarmStart = true
+        let resident = try SteelResidentSolver(
+            model: compiled.model, initialState: compiled.initialState,
+            producer: producer, bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero],
+            options: options)
+        try resident.run(steps: 3, dt: 1 / 240)
+        let preparation = try XCTUnwrap(resident.preparation)
+        let live = preparation.occupied.contents().assumingMemoryBound(to: UInt32.self)
+        let keys = preparation.keys.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
+        let slots = (0..<resident.solver.externalPairCapacity).filter { live[$0] != 0 }
+        XCTAssertEqual(slots.count, 2)
+        let shape = Int32(try compiled.model.editedCollider(body: 0, slot: 0).source)
+        let edited = try XCTUnwrap(slots.first { keys[$0].x == shape || keys[$0].y == shape })
+        let other = try XCTUnwrap(slots.first { $0 != edited })
+        let impulses = resident.solver.bWarmStore.contents().assumingMemoryBound(to: Float.self)
+        func anchor(_ slot: Int) -> UnsafeMutablePointer<SIMD4<Float>> {
+            let pair = resident.solver.bFrictionPatches.contents() + slot * SteelMetalSolver.frictionPatchPairStride
+            return (pair + 96).assumingMemoryBound(to: SIMD4<Float>.self)
+        }
+        // Seed every component so this detects a stale tangent even when the bodies are at rest.
+        for slot in slots {
+            impulses[slot * SteelWarmLayout.rowsPerPair] = 9
+            for i in 1...3 { anchor(slot)[i] = SIMD4(1, 2, 3, 4) }
+        }
+        let matcher = try XCTUnwrap(resident.solver.contactMatcher)
+        func matchedSamples(in slot: Int) -> [UnsafeMutablePointer<UInt32>] {
+            matcher.frames.flatMap { frame in
+                let base = frame.contents().assumingMemoryBound(to: UInt32.self)
+                return (0..<SteelMetalSolver.slotsPerPair).map {
+                    base + (slot * SteelMetalSolver.slotsPerPair + $0) * SteelContactMatcher.words
+                }.filter { $0[0] != 0 }
+            }
+        }
+        let editedSamples = matchedSamples(in: edited), otherSamples = matchedSamples(in: other)
+        XCTAssertFalse(editedSamples.isEmpty)
+        XCTAssertFalse(otherSamples.isEmpty)
+        for sample in editedSamples + otherSamples { sample[28] = Float(9).bitPattern }
+        try resident.updateShapeMaterial(body: 0, friction: 0.2)
+        for sample in editedSamples {
+            XCTAssertNotEqual(sample[0], 0)
+            XCTAssertEqual(sample[28], 0)
+        }
+        for sample in otherSamples { XCTAssertEqual(sample[28], Float(9).bitPattern) }
+        XCTAssertNotEqual(live[edited], 0)
+        XCTAssertEqual(impulses[edited * SteelWarmLayout.rowsPerPair], 0)
+        XCTAssertEqual(impulses[other * SteelWarmLayout.rowsPerPair], 9)
+        for i in 1...3 {
+            XCTAssertEqual(anchor(edited)[i], SIMD4(1, 2, 3, 0))
+            XCTAssertEqual(anchor(other)[i], SIMD4(1, 2, 3, 4))
+        }
+    }
+
     func testMalformedMetadataLeavesWarmHistoryUntouchedAndFailureIsSticky() throws {
         var scene = PhysicsScene(name: "resident-contact-errors")
         _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.1))

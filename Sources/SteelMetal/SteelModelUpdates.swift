@@ -136,6 +136,31 @@ public struct SteelJointDOFUpdate: Sendable {
         self.axis = axis
     }
 
+    func validateCoordinate(scalar: Bool, ball: Bool, currentLower: Float, currentUpper: Float, ballSpring: Bool = false,
+                            supportsPassiveDamping: Bool = true) throws {
+        if passiveDamping != nil, !supportsPassiveDamping {
+            throw SteelConfigurationError.unsupported("standalone free body has no passive joint damping row")
+        }
+        if lower != nil || upper != nil || velocityLimit != nil || effortLimit != nil || axis != nil {
+            guard scalar else { throw SteelConfigurationError.unsupported("joint axes, limits and drive effort require a scalar-coordinate DOF") }
+        }
+        if lower != nil || upper != nil {
+            guard (lower ?? currentLower) <= (upper ?? currentUpper) else {
+                throw SteelConfigurationError.unsupported("joint lower limit exceeds upper limit")
+            }
+        }
+        if friction != nil || frictionLoadCoefficient != nil {
+            guard scalar || ball else { throw SteelConfigurationError.unsupported("joint friction requires a hinge, slider, ball or D6 degree of freedom") }
+        }
+        if stiffness != nil || damping != nil || (passiveStiffness != nil && !ballSpring) || springReference != nil {
+            guard scalar else { throw SteelConfigurationError.unsupported("position drives and springs require a scalar-coordinate DOF") }
+        }
+    }
+
+    func massAndFriction(_ current: F3) -> F3 {
+        F3(armature ?? current.x, friction ?? current.y, frictionLoadCoefficient ?? current.z)
+    }
+
     func validate() throws {
         guard axis.map({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite && abs($0).max() > 0 }) ?? true else {
             throw SteelConfigurationError.unsupported("a joint axis must be a nonzero finite direction")
@@ -165,13 +190,12 @@ func steelValidateContactMaterial(friction: Float?, restitution: Float?) throws 
 extension SteelModel {
     /// A local body's collider slot (body -1 selects static colliders), expanded into the
     /// collision producer's leaf identities for terrains represented by multiple convex pieces.
-    func externalMaterialShapes(body: Int, slot: Int) throws -> Set<Int> {
-        let leaves = contactBodyOfShape.indices.filter { contactBodyOfShape[$0] == body }
-        var seen: Set<Int> = [], shapes: [Int] = []
-        func source(_ id: Int) -> Int { contactShapeSources.indices.contains(id) ? contactShapeSources[id] : id }
-        for leaf in leaves where seen.insert(source(leaf)).inserted { shapes.append(source(leaf)) }
-        guard shapes.indices.contains(slot) else { throw SteelConfigurationError.unsupported("collider slot outside the body") }
-        return Set(leaves.filter { source($0) == shapes[slot] })
+    func editedCollider(body: Int, slot: Int) throws -> SteelEditedCollider {
+        try SteelEditedCollider(body: body, slot: slot, owners: contactBodyOfShape, sources: contactShapeSources)
+    }
+
+    func builtinColliderID(body: Int, slot: Int) -> Int {
+        builtInShapeID(body: body >= 0 ? body : (groundEnabled ? -1 : -2) - slot)
     }
 
     fileprivate mutating func setBuiltinMaterial(body: Int, slot: Int, worlds: Set<Int>, friction: Float?, restitution: Float?) throws {
@@ -265,7 +289,7 @@ extension SteelModel {
         return edited
     }
 
-    fileprivate func replacingDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws -> Self {
+    fileprivate func replacingDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate, nativeBallSpring: Bool) throws -> Self {
         try update.validate()
         guard dofs.allSatisfy({ armature.indices.contains($0) }) else {
             throw SteelConfigurationError.unsupported("joint DOF out of range")
@@ -273,39 +297,26 @@ extension SteelModel {
         var edited = self
         let owner = dofJoint
         for d in dofs {
-            if update.lower != nil || update.upper != nil || update.velocityLimit != nil {
-                guard let type = SteelJointType(rawValue: jointType[Int(owner[d])]), type.hasScalarCoordinates else {
-                    throw SteelConfigurationError.unsupported("scalar joint limits require a hinge, slider or D6 coordinate")
-                }
-                if let v = update.lower { edited.limitLower[d] = v }
-                if let v = update.upper { edited.limitUpper[d] = v }
-                if let v = update.velocityLimit { edited.velocityLimit[d] = v }
-                guard edited.limitLower[d] <= edited.limitUpper[d] else {
-                    throw SteelConfigurationError.unsupported("joint lower limit exceeds upper limit")
-                }
+            let joint = Int(owner[d])
+            guard let type = SteelJointType(rawValue: jointType[joint]) else {
+                throw SteelConfigurationError.unsupported("unknown joint type for DOF update")
             }
-            if let v = update.armature {
-                if jointIsPrescribed(Int(owner[d])) { edited.prescribedDOFProperties[d]?.x = v }
-                else { edited.armature[d] = v }
-            }
-            if update.friction != nil || update.frictionLoadCoefficient != nil {
-                let joint = Int(owner[d])
-                guard let type = SteelJointType(rawValue: jointType[joint]), type.hasScalarCoordinates || type == .ball else {
-                    throw SteelConfigurationError.unsupported("joint friction requires a hinge, slider, ball or D6 degree of freedom")
-                }
-                if jointIsPrescribed(joint) {
-                    if let v = update.friction { edited.prescribedDOFProperties[d]?.y = v }
-                    if let v = update.frictionLoadCoefficient { edited.prescribedDOFProperties[d]?.z = v }
-                } else {
-                    if let v = update.friction { edited.jointFriction[d] = v }
-                    if let v = update.frictionLoadCoefficient { edited.jointFrictionLoadCoefficient[d] = v }
-                }
+            try update.validateCoordinate(scalar: type.hasScalarCoordinates, ball: type == .ball,
+                                          currentLower: limitLower[d], currentUpper: limitUpper[d],
+                                          ballSpring: type == .ball && nativeBallSpring)
+            if let v = update.lower { edited.limitLower[d] = v }
+            if let v = update.upper { edited.limitUpper[d] = v }
+            if let v = update.velocityLimit { edited.velocityLimit[d] = v }
+            if jointIsPrescribed(joint) {
+                if let raw = edited.prescribedDOFProperties[d] { edited.prescribedDOFProperties[d] = update.massAndFriction(raw) }
+            } else {
+                let value = update.massAndFriction(F3(armature[d], jointFriction[d], jointFrictionLoadCoefficient[d]))
+                edited.armature[d] = value.x
+                edited.jointFriction[d] = value.y
+                edited.jointFrictionLoadCoefficient[d] = value.z
             }
             if let axis = update.normalizedAxis {
-                let j = Int(owner[d])
-                guard let type = SteelJointType(rawValue: jointType[j]), type.hasScalarCoordinates else {
-                    throw SteelConfigurationError.unsupported("a live joint axis requires a hinge, slider or D6 coordinate")
-                }
+                let j = joint
                 if type == .d6 {
                     edited.jointDofAxis[d] = axis
                     if !edited.solveDofAxes.isEmpty { edited.solveDofAxes[d] = axis }
@@ -315,9 +326,6 @@ extension SteelModel {
                 }
             }
             if let cap = update.effortLimit {
-                guard SteelJointType(rawValue: jointType[Int(owner[d])])?.hasScalarCoordinates == true else {
-                    throw SteelConfigurationError.unsupported("drive effort requires a hinge, slider or D6 coordinate")
-                }
                 edited.effortLimit[d] = SteelModel.driveEffortBound(cap, augmented: clampsExplicitDriveEffort[d])
             }
             if let v = update.stiffness { edited.targetKe[d] = v }
@@ -328,36 +336,25 @@ extension SteelModel {
         }
         return try checkedSpecialization(edited)
     }
-    fileprivate func replacingPrescription(_ bodies: [Int], prescribed: Bool) throws -> Self {
+    fileprivate func replacingPrescription(_ bodies: [Int], edit: SteelBodyPrescriptionEdit) throws -> Self {
         var edited = self
         for b in bodies {
             guard bodyMass.indices.contains(b), let j = jointChild.firstIndex(of: Int32(b)) else {
                 throw SteelConfigurationError.unsupported("invalid prescribed body")
             }
-            guard jointIsPrescribed(j) != prescribed else { continue }
-            if !prescribed {
-                guard !initiallyElidedBodies.contains(b) else {
-                    throw SteelConfigurationError.unsupported("a response-elided prescribed articulation requires reconstruction")
-                }
-                for c in closureBodyA.indices where closureBodyA[c] == Int32(b) && closureBodyB[c] >= 0 {
-                    let child = Int(closureBodyB[c])
-                    if jointArticulation[child] != jointArticulation[j] {
-                        throw SteelConfigurationError.unsupported("a cross-articulation closure requires its prescribed parent")
-                    }
-                }
-            }
-            edited.bodyMotionParameters[b].w = prescribed ? 1 : 0
+            guard edit.changes(jointIsPrescribed(j)) else { continue }
+            try edit.validate(initiallyElided: initiallyElidedBodies.contains(b), crossArticulationParent:
+                closureBodyA.indices.contains { c in
+                    guard closureBodyA[c] == Int32(b), closureBodyB[c] >= 0 else { return false }
+                    return jointArticulation[Int(closureBodyB[c])] != jointArticulation[j]
+                })
+            edited.bodyMotionParameters[b].w = edit.prescribed ? 1 : 0
             for d in Int(jointQdStart[j])..<Int(jointQdStart[j + 1]) {
-                if prescribed {
-                    edited.prescribedDOFProperties[d] = F3(armature[d], jointFriction[d], jointFrictionLoadCoefficient[d])
-                    edited.armature[d] = Self.prescribedArmature
-                    edited.jointFriction[d] = 0
-                    edited.jointFrictionLoadCoefficient[d] = 0
-                } else if let original = edited.prescribedDOFProperties.removeValue(forKey: d) {
-                    edited.armature[d] = original.x
-                    edited.jointFriction[d] = original.y
-                    edited.jointFrictionLoadCoefficient[d] = original.z
-                }
+                let values = edit.response(current: F3(armature[d], jointFriction[d], jointFrictionLoadCoefficient[d]),
+                                           saved: &edited.prescribedDOFProperties[d])
+                edited.armature[d] = values.x
+                edited.jointFriction[d] = values.y
+                edited.jointFrictionLoadCoefficient[d] = values.z
             }
         }
         return try checkedSpecialization(edited)
@@ -449,7 +446,11 @@ extension SteelCPUSolver {
     }
 
     public func setBodyPrescribed(_ bodies: [Int], prescribed: Bool) throws {
-        model = try model.replacingPrescription(bodies, prescribed: prescribed)
+        let edit = SteelBodyPrescriptionEdit(prescribed: prescribed)
+        let updated = try model.replacingPrescription(bodies, edit: edit)
+        let bodies = bodies.filter { edit.changes(model.bodyMotionParameters[$0].w != 0) }
+        guard !bodies.isEmpty else { return }
+        model = updated
         bodyHasResponseDof = model.bodyHasResponseDof
         kinematicArticulations = model.kinematicArticulations
         frictionLoadArticulations = model.frictionLoadArticulations
@@ -457,8 +458,7 @@ extension SteelCPUSolver {
             Int(model.jointQdStart[$0])..<Int(model.jointQdStart[$0 + 1])
         }
         speedLimitedArticulations = model.speedLimitedArticulations
-        invalidateMassMatrix()
-        clearModelContactImpulses(bodies: bodies)
+        finishModelEdit(.prescription, bodies: bodies)
     }
 
     public func setBodyGravity(_ bodies: [Int], enabled: Bool) throws {
@@ -467,28 +467,25 @@ extension SteelCPUSolver {
 
     public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
         model = try model.replacingFrames(bodies, update)
-        invalidateMassMatrix()
-        if update.com != nil { clearModelContactImpulses(bodies: bodies) }
+        finishModelEdit(.frames(update), bodies: bodies)
     }
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, friction: Float? = nil, restitution: Float? = nil) throws {
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
         try model.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: friction, restitution: restitution)
-        clearModelContactImpulses(bodies: model.bodyWorld.indices.filter { worlds.contains(Int(model.bodyWorld[$0])) })
+        let edit = SteelLiveModelEdit.material(model.builtinColliderID(body: body, slot: slot))
+        edit.finish(refreshMass: invalidateMassMatrix, invalidate: { invalidateContactHistory($0, worlds: worlds) }, wake: {})
     }
 
     public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {
         guard !jointFrictionLoad.isEmpty || (update.frictionLoadCoefficient ?? 0) == 0 else {
             throw SteelConfigurationError.unsupported("load-dependent joint friction coefficients were zero at construction")
         }
-        model = try model.replacingDOFs(dofs, update)
+        model = try model.replacingDOFs(dofs, update, nativeBallSpring: options.integrator != .semiImplicitEuler)
         if update.frictionLoadCoefficient != nil { frictionLoadArticulations = model.frictionLoadArticulations }
         if update.velocityLimit != nil { speedLimitedArticulations = model.speedLimitedArticulations }
-        invalidateMassMatrix()
-        if update.armature != nil {
-            let owners = model.dofJoint
-            clearModelContactImpulses(bodies: dofs.map { Int(model.jointChild[Int(owners[$0])]) })
-        }
+        let owners = model.dofJoint
+        finishModelEdit(.joint(update), bodies: dofs.map { Int(model.jointChild[Int(owners[$0])]) })
     }
 
     public func setBodyInertia(_ bodies: [Int], mass: Float, tensor: simd_float3x3) throws {
@@ -502,12 +499,20 @@ extension SteelCPUSolver {
 
     private func setBodyInertia(_ bodies: [Int], mass: Float, inertia: F3, axes: Quat) throws {
         model = try model.replacingBodyInertia(bodies, mass: mass, inertia: inertia, axes: axes)
-        invalidateMassMatrix()
-        clearModelContactImpulses(bodies: bodies)
+        finishModelEdit(.inertia, bodies: bodies)
     }
 
-    private func clearModelContactImpulses(bodies: [Int]) {
-        let worlds = Set(bodies.map { Int(model.bodyWorld[$0]) })
+    private func finishModelEdit(_ edit: SteelLiveModelEdit, bodies: [Int]) {
+        edit.finish(refreshMass: invalidateMassMatrix, invalidate: {
+            invalidateContactHistory($0, worlds: Set(bodies.map { Int(model.bodyWorld[$0]) }))
+        }, wake: {})
+    }
+
+    private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        for i in previousMatchWitnesses.indices {
+            let pair = previousMatchWitnesses[i].pair
+            if worlds.contains(Int(pair.x)), edit.affects(Int(pair.y), Int(pair.z)) { previousMatchWitnesses[i].impulse = .zero }
+        }
         let rows = SteelWarmLayout.rowsPerPair
         func clearImpulse(_ identity: Int) {
             for i in identity * rows..<(identity + 1) * rows { warmLambda[i] = 0 }
@@ -515,8 +520,10 @@ extension SteelCPUSolver {
                 frictionPatchHistory[identity].records[i].tangentImpulse = .zero
             }
         }
-        for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p])) { clearImpulse(p) }
-        for (key, id) in externalPairIdentity where worlds.contains(Int(key.world)) { clearImpulse(id) }
+        for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p]))
+            && edit.affects(model.builtInShapeID(body: Int(pairBodyA[p])), model.builtInShapeID(body: Int(pairBodyB[p]))) { clearImpulse(p) }
+        for (key, id) in externalPairIdentity where worlds.contains(Int(key.world))
+            && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) { clearImpulse(id) }
     }
 }
 
@@ -543,14 +550,18 @@ extension SteelMetalSolver {
                 }
             }
         }
-        wake(bodies: bodies, holdSteps: 1)
+        finishModelEdit(.bodyMotion, bodies: bodies)
     }
 
     public func setBodyPrescribed(_ bodies: [Int], prescribed: Bool) throws {
         guard supportsPrescription else {
             throw SteelConfigurationError.unsupported("live prescription requires Newton integration")
         }
-        model = try model.replacingPrescription(bodies, prescribed: prescribed)
+        let edit = SteelBodyPrescriptionEdit(prescribed: prescribed)
+        let updated = try model.replacingPrescription(bodies, edit: edit)
+        let bodies = bodies.filter { edit.changes(model.bodyMotionParameters[$0].w != 0) }
+        guard !bodies.isEmpty else { return }
+        model = updated
         hasPrescribedMotion = model.bodyMotionParameters.contains { $0.w != 0 }
         bodyHasResponseDof = model.bodyHasResponseDof
         let response = bModel["bodyResponds"]!.contents().assumingMemoryBound(to: UInt32.self)
@@ -580,9 +591,7 @@ extension SteelMetalSolver {
             let records = bModel["sleepNodes"]!.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
             for (i, value) in model.sleepNodes.enumerated() { records[i] = value }
         }
-        invalidateMassMatrix()
-        wake(bodies: bodies, holdSteps: 1)
-        clearModelContactImpulses(bodies: bodies)
+        finishModelEdit(.prescription, bodies: bodies)
     }
 
     public func setBodyGravity(_ bodies: [Int], enabled: Bool) throws {
@@ -590,7 +599,7 @@ extension SteelMetalSolver {
         let records = bModel["bodyInertia"]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         for b in bodies { records[b].w = model.bodyGravityScale[b] }
         hasLiveBodyGravity = model.bodyGravityScale.contains { $0 != 1 }
-        wake(bodies: bodies, holdSteps: 1)
+        finishModelEdit(.gravity, bodies: bodies)
     }
 
     public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
@@ -606,9 +615,7 @@ extension SteelMetalSolver {
             if let c = update.child { write(c, "jointXc", j) }
             if let com = update.com { centres[b] = SIMD4(com, centres[b].w) }
         }
-        invalidateMassMatrix()
-        wake(bodies: bodies, holdSteps: 1)
-        if update.com != nil { clearModelContactImpulses(bodies: bodies) }
+        finishModelEdit(.frames(update), bodies: bodies)
     }
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, friction: Float? = nil, restitution: Float? = nil) throws {
@@ -621,13 +628,12 @@ extension SteelMetalSolver {
         var edited = model
         try edited.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: update.friction, restitution: update.restitution)
         if update.hasExtendedFields {
-            try checkLiveAdhesion(update.adhesion)
-            try checkLiveTorsionRadius(update.minTorsionalPatchRadius)
+            try checkMaterialRows(update)
             let count = edited.bodyCount / edited.worldCount
             let keys = body >= 0 ? worlds.map { $0 * count + body } : [-1 - slot - (edited.groundEnabled ? 0 : 1)]
             for key in keys {
                 let raw = edited.rawBuiltinAngular(key).applying(update)
-                try checkLiveAngular(raw)
+                try raw.validateRows(available: supportsFreeAngularMaterials, fixedNormal: options.frictionModel.coupledMode == 0)
                 edited.builtinAngularMaterial[key] = raw
                 if let radius = update.minTorsionalPatchRadius {
                     if key >= 0 {
@@ -689,18 +695,24 @@ extension SteelMetalSolver {
             bModel["staticFriction"]!.contents().assumingMemoryBound(to: Float.self)[index] = model.staticFriction[index]
             bModel["staticRestitution"]!.contents().assumingMemoryBound(to: Float.self)[index] = model.staticRestitution[index]
         }
-        invalidateContactMaterial(worlds: worlds, body: body)
+        finishShapeEdit(.material(model.builtinColliderID(body: body, slot: slot)), worlds: worlds, body: body)
     }
 
-    func invalidateContactMaterial(worlds: Set<Int>, body: Int) {
-        let all = model.bodyWorld.indices.filter { worlds.contains(Int(model.bodyWorld[$0])) }
-        clearModelContactImpulses(bodies: all)
+    func finishShapeEdit(_ edit: SteelLiveModelEdit, worlds: Set<Int>, body: Int) {
         let perWorld = model.bodyCount / model.worldCount
-        wake(bodies: body < 0 ? all : worlds.map { $0 * perWorld + body }, holdSteps: 1)
+        edit.finish(refreshMass: invalidateMassMatrix, invalidate: { invalidateContactHistory($0, worlds: worlds) }, wake: {
+            guard options.sleepEnabled else { return }
+            let targets = worlds.flatMap { w -> [Int] in
+                let first = w * perWorld, index = body < 0 ? -1 : first + body
+                let support = index < 0 || model.bodyMotionParameters[index].w != 0 || !bodyHasResponseDof[index]
+                return edit.wakeTargets(owner: index, isSupport: support) { Array(first..<(first + perWorld)) }
+            }
+            wake(bodies: targets, holdSteps: 1)
+        })
     }
 
     public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {
-        let edited = try model.replacingDOFs(dofs, update)
+        let edited = try model.replacingDOFs(dofs, update, nativeBallSpring: options.integrator != .semiImplicitEuler)
         guard hasCompiledPassiveMaterial || !edited.passiveStiffness.contains(where: { $0 > 0 })
             && !edited.passiveDamping.contains(where: { $0 > 0 }) else {
             throw SteelConfigurationError.unsupported("activating passive joint material requires rebuilding this solver")
@@ -755,10 +767,8 @@ extension SteelMetalSolver {
         if options.sleepEnabled {
             let records = bModel["sleepNodes"]!.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
             for (i, value) in model.sleepNodes.enumerated() { records[i] = value }
-            wake(bodies: bodies, holdSteps: 1)
         }
-        invalidateMassMatrix()
-        if update.armature != nil { clearModelContactImpulses(bodies: bodies) }
+        finishModelEdit(.joint(update), bodies: bodies)
     }
 
     /// Updates the model tables in place. Call between completed GPU runs. Factor refresh is
@@ -798,31 +808,54 @@ extension SteelMetalSolver {
             masses[b] = mass
             tensors[b] = SIMD4(inertia, tensors[b].w)
         }
-        invalidateMassMatrix()
-        wake(bodies: bodies, holdSteps: 1)
-        clearModelContactImpulses(bodies: bodies)
+        finishModelEdit(.inertia, bodies: bodies)
     }
 
-    private func clearModelContactImpulses(bodies: [Int]) {
-        let worlds = Set(bodies.map { Int(model.bodyWorld[$0]) })
+    private func finishModelEdit(_ edit: SteelLiveModelEdit, bodies: [Int]) {
+        edit.finish(refreshMass: invalidateMassMatrix, invalidate: {
+            invalidateContactHistory($0, worlds: Set(bodies.map { Int(model.bodyWorld[$0]) }))
+        }, wake: { wake(bodies: bodies, holdSteps: 1) })
+    }
+
+    private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        if let residentContactPreparation {
+            residentContactPreparation.invalidateContactHistory(edit, worlds: worlds)
+            return
+        }
+        contactMatcher?.invalidate(edit, worlds: worlds)
+        if lastRunUsedExternalContacts == true || contactStorage == .externalOnly {
+            for (key, id) in externalPairIdentities where worlds.contains(Int(key.world))
+                && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) {
+                invalidateContactHistory(pair: Int(id), edit: edit)
+            }
+        } else {
+            let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
+            let a = bModel["pairBodyA"]!.contents().assumingMemoryBound(to: Int32.self)
+            let b = bModel["pairBodyB"]!.contents().assumingMemoryBound(to: Int32.self)
+            for w in worlds {
+                for id in Int(starts[w])..<Int(starts[w + 1]) where
+                    edit.affects(model.builtInShapeID(body: Int(a[id])), model.builtInShapeID(body: Int(b[id]))) {
+                    invalidateContactHistory(pair: id, edit: edit)
+                }
+            }
+        }
+    }
+
+    func invalidateContactHistory(pair id: Int, edit: SteelEditedContactHistory) {
         let rows = SteelWarmLayout.rowsPerPair
-        let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        func clearImpulse(_ identity: Int) {
-            memset(warm + identity * rows, 0, rows * 4)
-            guard options.frictionModel != .steelMetal else { return }
-            // FrictionPatchPair stores the local tangent impulse in three spare components.
-            let pair = bFrictionPatches.contents() + identity * Self.frictionPatchPairStride
+        memset(bWarmStore.contents() + id * rows * 4, 0, rows * 4)
+        if edit.retireWitnesses {
+            clearPatchHistory(pair: id)
+            if let normals = bNewtonWarmNormals {
+                memset(normals.contents() + id * Self.slotsPerPair * 16, 0, Self.slotsPerPair * 16)
+            }
+        } else if options.frictionModel != .steelMetal {
+            // Clear the local impulse, keeping the anchor's displacement and supporting witnesses.
+            let pair = bFrictionPatches.contents() + id * Self.frictionPatchPairStride
             let records = (pair + 96).assumingMemoryBound(to: SIMD4<Float>.self)
             for slot in 0..<Self.slotsPerPair {
                 for field in 1...3 { records[7 * slot + field].w = 0 }
             }
         }
-        if contactStorage == .compatible {
-            let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
-            for world in worlds {
-                for id in Int(starts[world])..<Int(starts[world + 1]) { clearImpulse(id) }
-            }
-        }
-        for (key, id) in externalPairIdentities where worlds.contains(Int(key.world)) { clearImpulse(Int(id)) }
     }
 }

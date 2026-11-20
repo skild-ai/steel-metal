@@ -433,6 +433,7 @@ public final class SteelMetalSolver {
     var bInvalidExternalContact: MTLBuffer
 
     let pairCount: Int
+    weak var residentContactPreparation: SteelDeviceContactPreparation?
     let externalPairCapacity: Int
     var bodyHasResponseDof: [Bool]
     var warmPairCapacity = 0
@@ -1218,7 +1219,8 @@ public final class SteelMetalSolver {
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
         let pairWorkCapacity = max(warmPairCapacity, 1)
         if options.contactMatching != .disabled {
-            contactMatcher = try SteelContactMatcher(device: dev, capacity: pairWorkCapacity * Self.slotsPerPair, options: options)
+            contactMatcher = try SteelContactMatcher(device: dev, capacity: pairWorkCapacity * Self.slotsPerPair,
+                                                    options: options, storesWarmImpulses: options.contactWarmStart)
             let bodies = model.bodyCount / model.worldCount
             let builtin = (0..<bodies).map { Int32(model.builtInShapeID(body: $0)) } +
                 (0...model.staticShapes.count).map { Int32(model.builtInShapeID(body: -1 - $0)) }

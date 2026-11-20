@@ -180,9 +180,11 @@ final class SteelContactMatcher {
     var current = 0
     var parameters: SteelMatchParameters
     let capacity: Int
+    private let storesWarmImpulses: Bool
 
-    init(device: MTLDevice, capacity: Int, options: SteelOptions) throws {
+    init(device: MTLDevice, capacity: Int, options: SteelOptions, storesWarmImpulses: Bool) throws {
         self.capacity = capacity
+        self.storesWarmImpulses = storesWarmImpulses
         guard capacity > 0, capacity <= min(Int(Int32.max) / 2, device.maxBufferLength / (Self.words * 4)) else {
             throw SteelConfigurationError.unsupported("invalid geometric contact matching capacity")
         }
@@ -243,6 +245,20 @@ final class SteelContactMatcher {
                 (worlds == nil || worlds!.contains(Int(p[i * Self.words]) - 1)) &&
                 (shapes == nil || shapes!.contains(Int(p[i * Self.words + 1])) || shapes!.contains(Int(p[i * Self.words + 2]))) {
                 p[i * Self.words] = 0
+            }
+        }
+    }
+
+    func invalidate(_ edit: SteelEditedContactHistory, worlds: Set<Int>, slots: Range<Int>? = nil) {
+        guard edit.retireWitnesses || storesWarmImpulses else { return }
+        for frame in frames {
+            let p = frame.contents().assumingMemoryBound(to: UInt32.self)
+            for i in slots ?? 0..<capacity {
+                let row = p + i * Self.words
+                guard row[0] != 0, worlds.contains(Int(row[0]) - 1),
+                      edit.affects(Int(row[1]), Int(row[2])) else { continue }
+                if edit.retireWitnesses { row[0] = 0 }
+                else { memset(row + 28, 0, 3 * MemoryLayout<Float>.stride) } // MatchSample.impulse.xyz
             }
         }
     }

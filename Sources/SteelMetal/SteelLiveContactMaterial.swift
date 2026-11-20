@@ -11,30 +11,12 @@ extension SteelModel {
 }
 
 extension SteelMetalSolver {
-    func checkLiveTorsionRadius(_ radius: Float?) throws {
-        if let radius, radius > 0, articulatedTorsionK == nil {
-            throw SteelConfigurationError.unsupported("articulated contact torsion requires a positive patch radius at construction")
-        }
-    }
-
-    func checkLiveAdhesion(_ adhesion: Float?) throws {
-        guard let adhesion, adhesion > 0 else { return }
-        if let reason = options.metalContactUnsupportedReason(model: model, adhesive: true,
+    func checkMaterialRows(_ update: SteelShapeMaterialUpdate, terrain: Bool = false) throws {
+        if (update.adhesion ?? 0) > 0, let reason = options.metalContactUnsupportedReason(model: model, adhesive: true,
                 torsion: articulatedTorsionK != nil, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
         }
-        guard bModel["shapeAdhesion"] != nil else {
-            throw SteelConfigurationError.unsupported("positive adhesion requires adhesion enabled at construction")
-        }
-    }
-
-    func checkLiveAngular(_ angular: SteelShapeAngularMaterial) throws {
-        if angular.resolvedDimension >= 4 && !supportsFreeAngularMaterials {
-            throw SteelConfigurationError.unsupported("angular friction rows require a shape with condim >= 4 or an override at construction")
-        }
-        if angular.effective != .zero && options.frictionModel.coupledMode != 0 {
-            throw SteelConfigurationError.unsupported("torsional and rolling friction require the fixed-normal friction law")
-        }
+        try update.validateRows(adhesive: bModel["shapeAdhesion"] != nil, torsion: articulatedTorsionK != nil, terrain: terrain)
     }
 
     /// Both lookup planes split together on their first world-local edit. Allocate before
@@ -44,13 +26,9 @@ extension SteelMetalSolver {
         guard update.hasExtendedFields else {
             return try editReductionMaterials(body: body, shapes: shapes, worlds: worlds, update: update, applyProducer: applyProducer)
         }
-        try checkLiveAdhesion(update.adhesion)
-        try checkLiveTorsionRadius(update.minTorsionalPatchRadius)
-        if (update.minTorsionalPatchRadius ?? 0) > 0, shapes.contains(where: { s in
-            model.contactTerrainGrids.indices.contains(s) && model.contactTerrainGrids[s] != nil
-        }) {
-            throw SteelConfigurationError.unsupported("heightfield shapes do not support torsional patch radii")
-        }
+        try checkMaterialRows(update, terrain: (update.minTorsionalPatchRadius ?? 0) > 0 && shapes.contains {
+            model.contactTerrainGrids.indices.contains($0) && model.contactTerrainGrids[$0] != nil
+        })
         let editsAngular = update.contactDimension != nil || update.torsionalFriction != nil || update.rollingFriction != nil
         let count = model.contactBodyOfShape.count
         let split = externalMaterialWorldStride == 0 && worlds.count < model.worldCount
@@ -95,7 +73,7 @@ extension SteelMetalSolver {
                 }
                 let old = externalRawAngularEdits[key] ?? model.externalAngularMaterial[s] ?? inherited
                 let raw = old.applying(update)
-                try checkLiveAngular(raw)
+                try raw.validateRows(available: supportsFreeAngularMaterials, fixedNormal: options.frictionModel.coupledMode == 0)
                 changes.append((w, s, raw))
             }
         }

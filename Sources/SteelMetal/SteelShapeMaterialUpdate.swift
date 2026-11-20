@@ -22,6 +22,16 @@ public struct SteelShapeMaterialUpdate: Sendable {
         adhesion != nil || torsionalFriction != nil || rollingFriction != nil || contactDimension != nil || minTorsionalPatchRadius != nil || liveGenerationGap != nil
     }
 
+    func validateRows(adhesive: Bool, torsion: Bool, terrain: Bool) throws {
+        if (adhesion ?? 0) > 0 && !adhesive {
+            throw SteelConfigurationError.unsupported("positive adhesion requires adhesion enabled at construction")
+        }
+        if (minTorsionalPatchRadius ?? 0) > 0 {
+            guard torsion else { throw SteelConfigurationError.unsupported("articulated contact torsion requires a positive patch radius at construction") }
+            guard !terrain else { throw SteelConfigurationError.unsupported("heightfield shapes do not support torsional patch radii") }
+        }
+    }
+
     public func validate() throws {
         try steelValidateContactMaterial(friction: friction, restitution: restitution)
         guard adhesion.map({ $0.isFinite && $0 >= 0 && $0 <= .greatestFiniteMagnitude / 2 }) ?? true,

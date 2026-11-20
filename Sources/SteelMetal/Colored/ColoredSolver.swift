@@ -366,7 +366,9 @@ public final class ColoredSolver {
             shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
         let contacts = collision.manifolds.capacity
         if scene.runtimeOptions.contactMatching != .disabled {
-            contactMatcher = try SteelContactMatcher(device: device, capacity: contacts * batchWorlds, options: scene.runtimeOptions)
+            // The colored solver's point impulses live in ContactHistoryTable.
+            contactMatcher = try SteelContactMatcher(device: device, capacity: contacts * batchWorlds,
+                                                    options: scene.runtimeOptions, storesWarmImpulses: false)
         }
         // The sorted list is complete before reduction. Its old raw buffer can hold the
         // current keys and survivor flags.
@@ -864,25 +866,21 @@ public final class ColoredSolver {
         let records = sceneFloatRecords(world ?? 0), link = Int(records[start].w)
         let independent = scene.jointLayout.freeRoots.contains { $0.body == body && !$0.floating }
         guard link >= 0 || independent else { throw ColoredSolverError.scene("body has no retained joint") }
-        if !prescribed {
-            guard !scene.initiallyElidedBodies.contains(body) else {
-                throw ColoredSolverError.scene("a response-elided prescribed articulation requires reconstruction")
-            }
-            for location in scene.loopLayout {
-                if case .bodies(let slot) = location {
-                    let pin = records[Int(scene.constants["SF_PIN"]!) + 4 * slot]
-                    if Int(pin.x) == body, pin.y >= 0,
-                        Int(records[bodyTable + 8 * Int(pin.y)].z) != Int(records[start].z) || independent {
-                        throw ColoredSolverError.scene("a cross-articulation closure requires its prescribed parent")
-                    }
-                }
-            }
+        let edit = SteelBodyPrescriptionEdit(prescribed: prescribed)
+        let affected = (world.map { [$0] } ?? Array(0..<batchWorlds)).filter { w in
+            edit.changes(UInt32(sceneFloatRecords(w)[start + 7].w) & 1 != 0)
         }
+        guard !affected.isEmpty else { return }
+        try edit.validate(initiallyElided: scene.initiallyElidedBodies.contains(body), crossArticulationParent:
+            scene.loopLayout.contains { location in
+                guard case .bodies(let slot) = location else { return false }
+                let pin = records[Int(scene.constants["SF_PIN"]!) + 4 * slot]
+                guard Int(pin.x) == body, pin.y >= 0 else { return false }
+                return independent || Int(records[bodyTable + 8 * Int(pin.y)].z) != Int(records[start].z)
+            })
         if world != nil { try separateSceneFloatPlanes() }
-        let affected = world.map { [$0] } ?? Array(0..<batchWorlds)
         for plane in perWorldSceneFloats ? affected : [0] {
             let table = sceneFloatRecords(plane), flags = UInt32(table[start + 7].w)
-            guard (flags & 1 != 0) != prescribed else { continue }
             func store(_ i: Int, _ value: SIMD4<Float>) {
                 table[i] = value
                 runtimeModelFloats[plane, default: [:]][i] = value
@@ -907,16 +905,12 @@ public final class ColoredSolver {
                 for d in first..<(first + count) {
                     let i = Int(scene.constants["SF_DOF"]!) + 5 * d
                     var base = table[i], passive = table[i + 2], axis = table[i + 3]
-                    if prescribed {
-                        prescribedDOFs[plane, default: [:]][d] = SIMD3(base.x, passive.y, axis.w)
-                        base.x = SteelModel.prescribedArmature
-                        passive.y = 0
-                        axis.w = 0
-                    } else if let p = prescribedDOFs[plane]?[d] ?? scene.prescribedDOFProperties[d] {
-                        base.x = p.x
-                        passive.y = p.y
-                        axis.w = p.z
-                    }
+                    var saved = prescribedDOFs[plane]?[d] ?? scene.prescribedDOFProperties[d]
+                    let value = edit.response(current: F3(base.x, passive.y, axis.w), saved: &saved)
+                    prescribedDOFs[plane, default: [:]][d] = saved
+                    base.x = value.x
+                    passive.y = value.y
+                    axis.w = value.z
                     store(i, base)
                     store(i + 2, passive)
                     store(i + 3, axis)
@@ -928,7 +922,7 @@ public final class ColoredSolver {
                 store(i, linear)
             }
         }
-        for w in affected { invalidateModelChange(world: w, body: body, clearWarm: true, refreshMass: true) }
+        for w in affected { finishModelEdit(.prescription, world: w, body: body) }
     }
 
     public func updateBodyMotion(_ body: Int, _ update: SteelBodyMotionUpdate, world: Int? = nil) throws {
@@ -969,7 +963,7 @@ public final class ColoredSolver {
                 }
             }
         }
-        for w in affected { invalidateModelChange(world: w, body: body, clearWarm: false) }
+        for w in affected { finishModelEdit(.bodyMotion, world: w, body: body) }
     }
 
     public func setBodyGravity(_ body: Int, enabled: Bool, world: Int? = nil) throws {
@@ -985,7 +979,7 @@ public final class ColoredSolver {
             table[index].w = Float(enabled ? flags & ~2 : flags | 2)
             runtimeModelFloats[plane, default: [:]][index] = table[index]
         }
-        for w in affected { invalidateModelChange(world: w, body: body, clearWarm: false) }
+        for w in affected { finishModelEdit(.gravity, world: w, body: body) }
     }
 
     public func updateLinkFrames(_ body: Int, _ update: SteelLinkFrameUpdate, world: Int? = nil) throws {
@@ -1055,7 +1049,7 @@ public final class ColoredSolver {
             }
         }
         for w in affected {
-            invalidateModelChange(world: w, body: body, clearWarm: update.com != nil, refreshMass: true)
+            finishModelEdit(.frames(update), world: w, body: body)
         }
     }
 
@@ -1097,31 +1091,70 @@ public final class ColoredSolver {
             }
             for i in start..<(start + 8) { runtimeModelFloats[plane, default: [:]][i] = table[i] }
         }
-        for world in affected { invalidateModelChange(world: world, body: body, clearWarm: true, refreshMass: true) }
+        for world in affected { finishModelEdit(.inertia, world: world, body: body) }
     }
 
-    private func invalidateModelChange(world: Int, body: Int, clearWarm: Bool, refreshMass: Bool = false, wake: Bool = true) {
-        if refreshMass, let offset = scene.constants["A_MASS_DT"] {
+    private func finishModelEdit(_ edit: SteelLiveModelEdit, world: Int, body: Int, leaves: [Int] = []) {
+        edit.finish(refreshMass: {
+            if let offset = scene.constants["A_MASS_DT"] {
+                let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
+                memset(art + Int(offset), 0, Int(scene.constants["NA"] ?? 0) * MemoryLayout<Float>.stride)
+            }
+        }, invalidate: { invalidateContactHistory($0, batch: world) }, wake: {
+            guard scene.constants["SLEEP"] == 1 else { return }
+            let records = sceneFloatRecords(world)
+            let isSupport = body < 0 || UInt32(records[bodyTable + body * 8 + 7].w) & 1 != 0
+                || Int(records[bodyTable + body * 8].y) == 3
+            let targets = edit.wakeTargets(owner: body, isSupport: isSupport) {
+                visibleBodies(owner: body, leaves: leaves)
+            }
             let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
-            memset(art + Int(offset), 0, Int(scene.constants["NA"] ?? 0) * MemoryLayout<Float>.size)
+            let sleep = observationConstant("A_SLP")
+            for b in targets {
+                let articulation = Int(records[bodyTable + b * 8].z)
+                let node = articulation >= 0 ? scene.bodyCount + articulation : b
+                art[sleep + node * 4] = 0
+                art[sleep + node * 4 + 3] = 1
+            }
+        })
+    }
+
+    private func invalidateContactHistory(_ edit: SteelEditedContactHistory, batch: Int) {
+        let local = max(observationConstant("MATCH_WORLDS"), 1)
+        // colored_contact_match stores this replica in its own contiguous MAXC slots.
+        let count = scene.capacity.contacts
+        contactMatcher?.invalidate(edit, worlds: Set((batch * local)..<((batch + 1) * local)),
+                                   slots: (batch * count)..<((batch + 1) * count))
+        let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
+        let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
+        let rows = scene.capacity.contacts + scene.capacity.articulationRows
+        let anchorKeys = 10 * points, anchorValues = anchorKeys + 2 * anchors
+        let words = observationConstant("AVN")
+        let identities = anchorValues + 2 * anchors * words
+        // Geometrically matched point keys already use authored IDs. Unmatched keys store leaves.
+        let pointSources = contactMatcher == nil ? scene.contactShapeSources : []
+        if edit.source == nil {
+            memset(warm + 2 * points, 0, 8 * points * 4)
+        } else {
+            for g in 0..<2 {
+                let generation = g * points
+                forEachOccupiedContactSlot(warm + generation, count: points) { slot, key in
+                    let address = generation + slot, entry = Int(key)
+                    guard entry <= rows else { return }
+                    let id = identities + 3 * (g * rows + entry - 1)
+                    if edit.affects(Int(warm[id]), Int(warm[id + 1]), sources: pointSources) {
+                        // Clearing a hash key would break the probe chain of unrelated points.
+                        memset(warm + 2 * points + 4 * address, 0, 16)
+                    }
+                }
+            }
         }
-        let start = bodyTable + body * 8
-        if clearWarm {
-            let warm = worldContents(buffers[.warmStart]!, world).assumingMemoryBound(to: UInt32.self)
-            let contacts = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
-            // Both warm generations. Keep the carried anchor displacements and identities.
-            memset(warm + 2 * contacts, 0, 8 * contacts * 4)
-            let anchorValues = warm + 10 * contacts + 2 * anchors
-            let words = observationConstant("AVN")
-            for slot in 0..<(2 * anchors) { memset(anchorValues + slot * words + 8, 0, 3 * 4) }
-        }
-        if wake && scene.constants["SLEEP"] == 1 {
-            let records = sceneFloatRecords(world), articulation = Int(records[start].z)
-            let node = articulation >= 0 ? scene.bodyCount + articulation : body
-            let offset = Int(scene.constants["A_SLP"]!) + node * 4
-            let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
-            art[offset] = 0
-            art[offset + 3] = 1
+        guard scene.constants["PATCH"] == 1 else { return }
+        forEachOccupiedContactSlot(warm + anchorKeys, count: 2 * anchors) { slot, _ in
+            let record = anchorValues + slot * words
+            guard edit.affects(Int(warm[record + 20]), Int(warm[record + 21]), sources: scene.contactShapeSources) else { return }
+            if edit.retireWitnesses { warm[record] = UInt32.max }
+            else { memset(warm + record + 8, 0, 3 * 4) }
         }
     }
 
@@ -1130,32 +1163,18 @@ public final class ColoredSolver {
     public func updateShapeGeometry(body: Int, slot: Int = 0, pose: Transform? = nil,
                                     sourceBody: Int? = nil, sourceSlot: Int = 0, world: Int? = nil,
                                     gap: Float? = nil, margin: Float? = nil) throws {
-        guard pose != nil || sourceBody != nil || gap != nil || margin != nil,
-              [gap, margin].compactMap({ $0 }).allSatisfy({ $0.isFinite && abs($0) <= .greatestFiniteMagnitude / 4 }), world.map({ (0..<batchWorlds).contains($0) }) ?? true,
-              pose.map({ $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite
-                  && abs(simd_length_squared($0.rotation.vector) - 1) < 0.0001 }) ?? true else {
-            throw SteelConfigurationError.unsupported("invalid geometry edit, frame or world")
+        try SteelEditedCollider.validateGeometry(pose: pose, sourceBody: sourceBody, gap: gap, margin: margin)
+        guard world.map({ (0..<batchWorlds).contains($0) }) ?? true else {
+            throw SteelConfigurationError.unsupported("invalid world for shape geometry")
         }
-        func leaves(_ body: Int, _ slot: Int) throws -> [Int] {
-            guard (-1..<scene.bodyCount).contains(body) else { throw SteelConfigurationError.unsupported("invalid shape owner") }
-            let owned = scene.shapeBodies.indices.filter { scene.shapeBodies[$0] == body }
-            func source(_ i: Int) -> Int { scene.contactShapeSources.isEmpty ? i : scene.contactShapeSources[i] }
-            var seen: Set<Int> = []
-            let ids = owned.map(source).filter { seen.insert($0).inserted }
-            guard ids.indices.contains(slot) else { throw SteelConfigurationError.unsupported("invalid collider slot") }
-            return owned.filter { source($0) == ids[slot] }
-        }
-        let dest = try leaves(body, slot)
-        let donor = try sourceBody.map { try leaves($0, sourceSlot) } ?? dest
-        guard dest.count == donor.count else {
-            throw SteelConfigurationError.unsupported("different terrain leaf counts require reconstruction")
-        }
+        let collider = try scene.editedCollider(body: body, slot: slot)
+        let dest = collider.leaves
+        let donor = try collider.donorLeaves(sourceBody.map { try scene.editedCollider(body: $0, slot: sourceSlot) })
         waitUntilIdle()
         if world != nil { try separateSceneFloatPlanes() }
         let affected = world.map { [$0] } ?? Array(0..<batchWorlds)
         let shapes = observationConstant("SF_SHAPE"), terrain = observationConstant("SF_TERRAIN")
         let hasTerrain = scene.constants["HAS_TERRAIN"] == 1
-        let destID = scene.contactShapeSources.isEmpty ? dest[0] : scene.contactShapeSources[dest[0]]
         var changed: Set<Int> = []
         for plane in perWorldSceneFloats ? affected : [0] {
             let table = sceneFloatRecords(plane)
@@ -1199,7 +1218,7 @@ public final class ColoredSolver {
                 write(a + 2, simd_dot(rotation, table[a + 2]) < 0 ? -rotation : rotation)
                 if sourceGrid {
                     let da = terrain + 4 * dst, db = terrain + 4 * src
-                    write(da, SIMD4(destinationFrame.position, Float(destID + 1)))
+                    write(da, SIMD4(destinationFrame.position, Float(collider.source + 1)))
                     write(da + 1, destinationFrame.rotation.vector)
                     write(da + 2, table[db + 2])
                     write(da + 3, table[db + 3])
@@ -1237,60 +1256,29 @@ public final class ColoredSolver {
         }
         let updated = affected.filter { changed.contains(perWorldSceneFloats ? $0 : 0) }
         for batch in updated {
-            invalidateShapeGeometry(body: body, leaves: Set(dest), sourceID: destID, batch: batch)
+            finishModelEdit(.geometry(collider.source), world: batch, body: body, leaves: dest)
+            worldContents(buffers[.counters]!, batch).storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
         }
     }
 
-    private func invalidateShapeGeometry(body: Int, leaves: Set<Int>, sourceID: Int, batch: Int) {
-        let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
-        let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
-        let keys = 10 * points, values = keys + 2 * anchors
-        let anchorWords = observationConstant("AVN")
-        for slot in 0..<(2 * anchors) where warm[keys + slot] != 0 {
-            let record = values + anchorWords * slot, pair = warm[record]
-            let touchesChangedBody = body >= 0 && (Int(pair & 0xffff) == body + 1 || Int(pair >> 16) == body + 1)
-            let staticLeaf = Int(warm[record + 1] >> 1) - 1
-            if touchesChangedBody || body == -1 && leaves.contains(staticLeaf) {
-                warm[record] = UInt32.max
-            }
+    /// Collision visibility of a support, including global shapes in combined scenes.
+    private func visibleBodies(owner: Int, leaves: [Int]) -> [Int] {
+        let visible = Set(leaves.map { scene.shapeWorlds[$0] })
+        let checkDomains = (scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0) > 0
+        if visible.contains(-1) && !checkDomains { return Array(0..<scene.bodyCount) }
+        let words = buffers[.sceneWords]!.contents().assumingMemoryBound(to: UInt32.self)
+        let domains = observationConstant("SU_CONTACT_WORLD")
+        func domain(_ leaf: Int) -> UInt32 { checkDomains ? words[domains + leaf] >> 1 : 0 }
+        let supportDomain = leaves.first.map(domain) ?? 0
+        var owners: Set<Int> = owner < 0 ? [] : [owner]
+        for i in scene.shapeBodies.indices where scene.shapeBodies[i] >= 0 {
+            let w = scene.shapeWorlds[i]
+            guard w < 0 || visible.contains(-1) || visible.contains(w) else { continue }
+            let other = domain(i)
+            if min(supportDomain, other) == 1 && max(supportDomain, other) > 2 { continue }
+            owners.insert(scene.shapeBodies[i])
         }
-        let local = max(Int(scene.constants["MATCH_WORLDS"] ?? 1), 1)
-        contactMatcher?.reset(worlds: Set((batch * local)..<((batch + 1) * local)), shapes: [sourceID])
-        let records = sceneFloatRecords(batch)
-        let isSupport = body < 0 || UInt32(records[bodyTable + body * 8 + 7].w) & 1 != 0
-            || Int(records[bodyTable + body * 8].y) == 3
-        var bodies = body >= 0 ? [body] : []
-        if isSupport && scene.constants["SLEEP"] == 1 {
-            // Shape worlds determine collision visibility, including shared shapes in combined scenes.
-            // An expanded support can touch an island with no entry in the old contact graph.
-            let visible = Set(leaves.map { scene.shapeWorlds[$0] })
-            let checkDomains = (scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0) > 0
-            if visible.contains(-1) && !checkDomains {
-                bodies = Array(0..<scene.bodyCount)
-            } else {
-                let words = buffers[.sceneWords]!.contents().assumingMemoryBound(to: UInt32.self)
-                let domains = Int(scene.constants["SU_CONTACT_WORLD"] ?? 0)
-                func domain(_ leaf: Int) -> UInt32 { checkDomains ? words[domains + leaf] >> 1 : 0 }
-                let supportDomain = leaves.first.map(domain) ?? 0   // Every edited leaf has the same body.
-                var owners = Set(bodies)
-                for i in scene.shapeBodies.indices where scene.shapeBodies[i] >= 0 {
-                    let w = scene.shapeWorlds[i]
-                    guard w < 0 || visible.contains(-1) || visible.contains(w) else { continue }
-                    // The narrow phase rejects a retained global against a responding nonzero local world.
-                    let otherDomain = domain(i)
-                    if min(supportDomain, otherDomain) == 1 && max(supportDomain, otherDomain) > 2 { continue }
-                    owners.insert(scene.shapeBodies[i])
-                }
-                bodies = owners.sorted()
-            }
-        }
-        if bodies.isEmpty, scene.bodyCount > 0 {
-            // Static geometry still invalidates warm impulses with sleeping disabled.
-            invalidateModelChange(world: batch, body: 0, clearWarm: true, wake: false)
-        } else {
-            for (index, b) in bodies.enumerated() { invalidateModelChange(world: batch, body: b, clearWarm: index == 0) }
-        }
-        worldContents(buffers[.counters]!, batch).storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
+        return owners.sorted()
     }
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, friction: Float? = nil, restitution: Float? = nil) throws {
@@ -1300,37 +1288,33 @@ public final class ColoredSolver {
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, update: SteelShapeMaterialUpdate) throws {
         try update.validate()
-        if (update.minTorsionalPatchRadius ?? 0) > 0 && scene.constants["TORS"] != 1 {
-            throw SteelConfigurationError.unsupported("articulated contact torsion requires a positive patch radius at construction")
-        }
-        if (update.adhesion ?? 0) > 0 && scene.constants["ADHESION"] != 1 {
-            throw SteelConfigurationError.unsupported("positive adhesion requires adhesion enabled at construction")
-        }
-        if (update.contactDimension ?? 3) >= 4 && !scene.supportsFreeAngularMaterials {
-            throw SteelConfigurationError.unsupported("angular friction rows require a shape with condim >= 4 or an override at construction")
-        }
         guard body >= -1, body < scene.bodyCount, world.map({ (0..<batchWorlds).contains($0) }) ?? true else {
             throw ColoredSolverError.scene("invalid body or world for shape material")
         }
         waitUntilIdle()
         let base = observationConstant("SF_SHAPE"), original = sceneFloatRecords(world ?? 0)
-        let leaves = (0..<scene.shapeCount).filter { Int(original[base + $0 * 7].x) == body }
-        func source(_ leaf: Int) -> Int { scene.contactShapeSources.indices.contains(leaf) ? scene.contactShapeSources[leaf] : leaf }
-        var seen: Set<Int> = []
-        let shapes = leaves.map(source).filter { seen.insert($0).inserted }
-        guard shapes.indices.contains(slot) else { throw ColoredSolverError.scene("invalid collider slot") }
-        if (update.minTorsionalPatchRadius ?? 0) > 0, scene.constants["HAS_TERRAIN"] == 1 {
-            let terrain = observationConstant("SF_TERRAIN")
-            if leaves.contains(where: { source($0) == shapes[slot] && original[terrain + 4 * $0].w > 0 }) {
-                throw SteelConfigurationError.unsupported("heightfield shapes do not support torsional patch radii")
+        let collider = try scene.editedCollider(body: body, slot: slot)
+        let leaves = collider.leaves
+        let terrain = observationConstant("SF_TERRAIN")
+        let editsTerrain = (update.minTorsionalPatchRadius ?? 0) > 0 && scene.constants["HAS_TERRAIN"] == 1 &&
+            leaves.contains { original[terrain + 4 * $0].w > 0 }
+        try update.validateRows(adhesive: scene.constants["ADHESION"] == 1, torsion: scene.constants["TORS"] == 1, terrain: editsTerrain)
+        let affected = world.map { [$0] } ?? Array(0..<batchWorlds)
+        if update.contactDimension != nil || update.torsionalFriction != nil || update.rollingFriction != nil {
+            for plane in perWorldSceneFloats ? affected : [0] {
+                let table = sceneFloatRecords(plane)
+                for leaf in leaves {
+                    let row = table[base + 7 * leaf + 4]
+                    let current = SteelShapeAngularMaterial(SIMD2(row.y, row.z), dimension: Int(row.w))
+                    try current.applying(update).validateRows(available: scene.supportsFreeAngularMaterials, fixedNormal: scene.constants["FMODE"] == 0)
+                }
             }
         }
         if world != nil { try separateSceneFloatPlanes() }
-        let affected = world.map { [$0] } ?? Array(0..<batchWorlds)
         for plane in perWorldSceneFloats ? affected : [0] {
             let table = sceneFloatRecords(plane)
             var keys = materialKeys[plane] ?? scene.shapeMaterialKeys
-            for i in leaves where source(i) == shapes[slot] {
+            for i in leaves {
                 let index = base + i * 7
                 keys[i].apply(update)
                 if let value = update.friction { table[index].z = value }
@@ -1358,10 +1342,7 @@ public final class ColoredSolver {
             }
         }
         for batch in affected {
-            if body >= 0 { invalidateModelChange(world: batch, body: body, clearWarm: true) }
-            else {
-                for b in 0..<scene.bodyCount { invalidateModelChange(world: batch, body: b, clearWarm: b == 0) }
-            }
+            finishModelEdit(.material(collider.source), world: batch, body: body, leaves: leaves)
         }
     }
 
@@ -1374,12 +1355,8 @@ public final class ColoredSolver {
         let slot: Int, body: Int
         let free = scene.jointLayout.freeRoots.first { !$0.floating && (0..<6).contains(dof - $0.dof) }
         if let free {
-            guard update.friction == nil, update.frictionLoadCoefficient == nil,
-                  update.stiffness == nil, update.damping == nil, update.passiveStiffness == nil,
-                  update.passiveDamping == nil, update.springReference == nil,
-                  update.lower == nil, update.upper == nil, update.velocityLimit == nil, update.effortLimit == nil, update.axis == nil else {
-                throw ColoredSolverError.scene("standalone free body has no scalar joint drive or spring")
-            }
+            try update.validateCoordinate(scalar: false, ball: false, currentLower: -.infinity, currentUpper: .infinity,
+                                          supportsPassiveDamping: false)
             if freeRotorTable == nil && (update.armature ?? 0) == 0 { return }
             body = free.body
             slot = try activateFreeRotors() + 3 * body
@@ -1390,26 +1367,14 @@ public final class ColoredSolver {
             let link = Int(records[slot + 1].w)
             let linkRecord = records[observationConstant("SF_LINK") + 6 * link]
             body = Int(linkRecord.w)
-            if update.friction != nil || update.frictionLoadCoefficient != nil {
-                guard records[slot + 2].w != 0 || linkRecord.x == Float(scene.constants["JT_BALL"]!) else {
-                    throw ColoredSolverError.scene("joint friction requires a hinge, slider, ball or D6 degree of freedom")
-                }
-                if (update.frictionLoadCoefficient ?? 0) > 0 && scene.constants["JFL"] != 1 {
-                    throw SteelConfigurationError.unsupported("load-dependent joint friction coefficients were zero at construction")
-                }
+            if (update.frictionLoadCoefficient ?? 0) > 0 && scene.constants["JFL"] != 1 {
+                throw SteelConfigurationError.unsupported("load-dependent joint friction coefficients were zero at construction")
             }
-            if update.lower != nil || update.upper != nil || update.velocityLimit != nil || update.effortLimit != nil || update.axis != nil {
-                guard records[slot + 2].w != 0 else { throw ColoredSolverError.scene("joint limits need a scalar DOF") }
-                for plane in (world.map { [$0] } ?? Array(0..<batchWorlds)) {
-                    let limits = sceneFloatRecords(plane)[slot + 1]
-                    guard (update.lower ?? limits.x) <= (update.upper ?? limits.y) else {
-                        throw ColoredSolverError.scene("joint lower limit exceeds upper limit")
-                    }
-                }
-            }
-            guard records[slot + 2].w != 0 || update.stiffness == nil && update.damping == nil
-                && update.passiveStiffness == nil && update.springReference == nil else {
-                throw ColoredSolverError.scene("position drives and springs require a scalar-coordinate DOF")
+            let planes = perWorldSceneFloats ? (world.map { [$0] } ?? Array(0..<batchWorlds)) : [0]
+            for plane in planes {
+                let limits = sceneFloatRecords(plane)[slot + 1]
+                try update.validateCoordinate(scalar: records[slot + 2].w != 0, ball: linkRecord.x == Float(scene.constants["JT_BALL"]!),
+                                              currentLower: limits.x, currentUpper: limits.y)
             }
         }
         waitUntilIdle()
@@ -1427,15 +1392,13 @@ public final class ColoredSolver {
                 for i in slot...slot + 1 { runtimeModelFloats[plane, default: [:]][i] = table[i] }
             } else {
                 if UInt32(table[bodyTable + 8 * body + 7].w) & 1 == 0 {
-                    if let v = update.armature { table[slot].x = v }
-                    if let v = update.friction { table[slot + 2].y = v }
-                    if let v = update.frictionLoadCoefficient { table[slot + 3].w = v }
+                    let value = update.massAndFriction(F3(table[slot].x, table[slot + 2].y, table[slot + 3].w))
+                    table[slot].x = value.x
+                    table[slot + 2].y = value.y
+                    table[slot + 3].w = value.z
                 } else if update.armature != nil || update.friction != nil || update.frictionLoadCoefficient != nil {
-                    var original = prescribedDOFs[plane]?[packed] ?? scene.prescribedDOFProperties[packed] ?? .zero
-                    if let v = update.armature { original.x = v }
-                    if let v = update.friction { original.y = v }
-                    if let v = update.frictionLoadCoefficient { original.z = v }
-                    prescribedDOFs[plane, default: [:]][packed] = original
+                    let original = prescribedDOFs[plane]?[packed] ?? scene.prescribedDOFProperties[packed] ?? .zero
+                    prescribedDOFs[plane, default: [:]][packed] = update.massAndFriction(original)
                 }
                 if let axis = update.normalizedAxis {
                     let pair = scene.d6AngularPairs[packed] != nil ? packed : packed - 1
@@ -1476,7 +1439,7 @@ public final class ColoredSolver {
                 for i in slot...slot + 4 { runtimeModelFloats[plane, default: [:]][i] = table[i] }
             }
         }
-        for world in affected { invalidateModelChange(world: world, body: body, clearWarm: update.armature != nil, refreshMass: true) }
+        for world in affected { finishModelEdit(.joint(update), world: world, body: body) }
     }
 
     /// Load a different initial state of the same packed model without recompiling kernels.

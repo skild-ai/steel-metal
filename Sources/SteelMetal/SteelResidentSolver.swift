@@ -274,6 +274,7 @@ public final class SteelResidentSolver {
                 linear: target.linearVelocities, angular: target.angularVelocities,
                 prescribedMotion: model.kinematicRotations)
             preparation = try SteelDeviceContactPreparation(solver: solver)
+            solver.residentContactPreparation = preparation
             contactGuard = try SteelResidentContactGuard(
                 solver: solver,
                 producerFailures: try producer.rigidContactWorldFailures(worlds: model.worldCount))
@@ -341,12 +342,13 @@ public final class SteelResidentSolver {
             guard let editor = producer as? RigidContactMaterialEditing else {
                 throw SteelConfigurationError.unsupported("this collision producer has no live material input")
             }
-            let shapes = try model.externalMaterialShapes(body: body, slot: slot)
+            let collider = try model.editedCollider(body: body, slot: slot)
+            let shapes = Set(collider.leaves)
             try solver.editExternalShapeMaterial(body: body, shapes: shapes, worlds: worlds, update: update) {
                 try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
                                                    friction: update.friction, restitution: update.restitution)
             }
-            solver.invalidateContactMaterial(worlds: worlds, body: body)
+            solver.finishShapeEdit(.material(collider.source), worlds: worlds, body: body)
         } else {
             try solver.updateShapeMaterial(body: body, slot: slot, world: world, update: update)
         }
@@ -357,9 +359,7 @@ public final class SteelResidentSolver {
     public func updateShapeGeometry(body: Int, slot: Int = 0, pose: Transform? = nil, sourceBody: Int? = nil,
                                     sourceSlot: Int = 0, world: Int? = nil, gap: Float? = nil, margin: Float? = nil) throws {
         try checkUsable("shape geometry update")
-        guard [gap, margin].compactMap({ $0 }).allSatisfy({ $0.isFinite && abs($0) <= .greatestFiniteMagnitude / 4 }) else {
-            throw SteelConfigurationError.unsupported("shape gap and surface margin must be finite and representable")
-        }
+        try SteelEditedCollider.validateGeometry(pose: pose, sourceBody: sourceBody, gap: gap, margin: margin)
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
         let count = model.bodyCount / model.worldCount
         guard body >= -1, body < count, sourceBody.map({ $0 >= -1 && $0 < count }) != false,
@@ -369,11 +369,9 @@ public final class SteelResidentSolver {
         guard let editor = producer as? RigidContactGeometryEditing else {
             throw SteelConfigurationError.unsupported("this collision producer has no live geometry input")
         }
-        let shapes = try model.externalMaterialShapes(body: body, slot: slot).sorted()
-        let donor = try sourceBody.map { try model.externalMaterialShapes(body: $0, slot: sourceSlot).sorted() } ?? shapes
-        guard !shapes.isEmpty, donor.count == shapes.count else {
-            throw SteelConfigurationError.unsupported("different terrain leaf counts require rebuilding the collision topology")
-        }
+        let collider = try model.editedCollider(body: body, slot: slot)
+        let shapes = collider.leaves
+        let donor = try collider.donorLeaves(sourceBody.map { try model.editedCollider(body: $0, slot: sourceSlot) })
         let shapeSet = Set(shapes)
         var changedWorlds = worlds
         func apply(_ edits: [RigidContactGeometryEdit]) throws {
@@ -447,19 +445,7 @@ public final class SteelResidentSolver {
             try publish()
         }
         guard !changedWorlds.isEmpty else { return }
-        preparation?.invalidateGeometry(shapes: shapeSet, worlds: changedWorlds)
-        guard options.sleepEnabled else { return }
-        // A moving or expanding support may reach an island absent from the last contact stream.
-        var bodies: [Int] = []
-        for w in changedWorlds {
-            let first = w * count
-            if body < 0 || model.bodyMotionParameters[first + body].w != 0 || !solver.bodyHasResponseDof[first + body] {
-                bodies.append(contentsOf: first..<(first + count))
-            } else {
-                bodies.append(first + body)
-            }
-        }
-        solver.wake(bodies: bodies, holdSteps: 1)
+        solver.finishShapeEdit(.geometry(collider.source), worlds: changedWorlds, body: body)
     }
 
     public func setBodyPrescribed(_ bodies: [Int], prescribed: Bool) throws {

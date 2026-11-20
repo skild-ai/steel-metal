@@ -29,26 +29,22 @@ final class SteelDeviceContactPreparation {
     /// The header of the batch last prepared: [pairs kept, pairs demanded, failure bits, 0].
     private var producerHeader: MTLBuffer?
 
-    /// Cold-start only pairs touching an edited shape. Other contacts retain their
-    /// identities, warm impulses, friction anchors and matcher slots.
-    func invalidateGeometry(shapes: Set<Int>, worlds: Set<Int>) {
+    func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
         let keys = keys.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
         let live = occupied.contents().assumingMemoryBound(to: UInt32.self)
-        let stride = Int(parameters.capacity), rows = SteelWarmLayout.rowsPerPair
+        let stride = Int(parameters.capacity), sources = solver.model.contactShapeSources
         for w in worlds {
-            for id in (w * stride)..<((w + 1) * stride) where live[id] != 0 &&
-                (shapes.contains(Int(keys[id].x)) || shapes.contains(Int(keys[id].y))) {
-                live[id] = 0
-                memset(solver.bWarmStore.contents() + id * rows * 4, 0, rows * 4)
-                solver.clearPatchHistory(pair: id)
-                if let normals = solver.bNewtonWarmNormals {
-                    memset(normals.contents() + id * SteelMetalSolver.slotsPerPair * 16, 0, SteelMetalSolver.slotsPerPair * 16)
-                }
+            let base = w * stride
+            let slots = SteelMetalSolver.slotsPerPair
+            // The matcher uses the same persistent per-world identity to index its samples.
+            solver.contactMatcher?.invalidate(edit, worlds: [w], slots: (base * slots)..<((base + stride) * slots))
+            forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
+                let id = base + slot
+                guard edit.affects(Int(keys[id].x), Int(keys[id].y), sources: sources) else { return }
+                if edit.retireWitnesses { live[id] = 0 }
+                solver.invalidateContactHistory(pair: id, edit: edit)
             }
         }
-        let source = solver.model.contactShapeSources
-        let matched = Set(shapes.map { source.indices.contains($0) ? source[$0] : $0 })
-        solver.contactMatcher?.reset(worlds: worlds, shapes: matched)
     }
 
     /// What the producer's header says about a failed preparation (error bit 1: the header itself).
