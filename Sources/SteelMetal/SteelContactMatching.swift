@@ -139,7 +139,8 @@ extension SteelCPUSolver {
                 let base = SteelWarmLayout.point(pair: x.slot/8,slot: x.slot%8,row: 0)
                 let impulse=target?.impulse ?? .zero
                 for k in 0..<3 { warmLambda[base+k]=impulse[k] }
-                warmContactNormals[x.slot] = (target?.n ?? .zero) * (x.flip ? 1 : -1)
+                // Steel friction keeps no per-contact normals (the Metal matcher skips them too).
+                if !warmContactNormals.isEmpty { warmContactNormals[x.slot] = (target?.n ?? .zero) * (x.flip ? 1 : -1) }
             }
             if let y=target, options.contactMatching == .sticky, simd_dot(x.b-x.a,x.n) <= 0, simd_dot(x.n,y.n) >= dot {
                 let pa=x.poseA.point(y.localA), pb=x.poseB.point(y.localB)
