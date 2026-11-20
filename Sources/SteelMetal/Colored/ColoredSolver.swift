@@ -1572,6 +1572,20 @@ public final class ColoredSolver {
             } else {
                 clearSelectedWarmHistory(warm, worlds: worlds, global: global, bodyOwners: bodyOwners)
             }
+            // Closure rows carry warm-start impulses and, once fractured, the broken state.
+            if let table = scene.constants["SF_PIN"], let pins = scene.constants["NPIN"], pins > 0 {
+                let rows = worldContents(closureRows, batch).assumingMemoryBound(to: SIMD4<Float>.self)
+                let records = sceneFloatRecords(batch)
+                for i in 0..<Int(pins) {
+                    let head = records[Int(table) + 4 * i], a = Int(head.x), b = Int(head.y)
+                    guard (a >= 0 && selected(bodyOwners[a])) || selected(bodyOwners[b]) else { continue }
+                    let base = i * ColoredScenePacker.closureRecords
+                    rows[base + 39] = .zero
+                    rows[base + 40] = .zero
+                    if source != nil { rows[base + 41] = .zero }
+                }
+            }
+            if source != nil && all { invalidateForceObservations(worlds: [batch]) }
             let lastPose = Int(scene.constants["P_PREV"]!)
             let past = worldContents(motion, batch).assumingMemoryBound(to: SIMD4<Float>.self)
             let sleep = Int(scene.constants["A_SLP"]!)

@@ -112,6 +112,31 @@ final class SteelColoredRegressionTests: XCTestCase {
         }
     }
 
+    func testMaskedStateResetRestoresAFracturedClosure() throws {
+        let hung = SteelArticulation(bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.02))], joints: [
+            SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 1), rotation: identity))
+        ])
+        let model = SteelModel(articulations: [hung], worlds: 1, gravity: F3(0, 0, -10))
+        var input = try ColoredSceneInput(name: "fractured pin", model: model, state: SteelState(model: model),
+                                          options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
+        var pin = ColoredSceneInput.Closure(bodyA: -1, bodyB: 0, anchorA: SIMD3(0, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
+        pin.fracture = 50
+        pin.fractureCountsForce = true
+        input.closures = [pin]
+        let (colored, scene) = try solver(input)
+        try advance(colored, 30)
+        XCTAssertEqual(colored.bodyFrame(0).position.z, 1, accuracy: 1e-3)
+        // Ten times the weight breaks the 50 N pin, and the body falls.
+        try colored.setWorldGravity([SIMD3(0, 0, -100)])
+        try advance(colored, 1)
+        try colored.setWorldGravity([SIMD3(0, 0, -10)])
+        try advance(colored, 30)
+        XCTAssertLessThan(colored.bodyFrame(0).position.z, 0.95)
+        try colored.resetState(from: scene, worldMask: [true])
+        try advance(colored, 30)
+        XCTAssertEqual(colored.bodyFrame(0).position.z, 1, accuracy: 1e-3)
+    }
+
     func testSleepingArticulationRestsWhetherOrNotItsParentForceIsObserved() throws {
         // A slider held by friction against a tilted gravity falls asleep; its skipped contact must
         // not let gravity move it, with or without a parent-force observable compiled in.
