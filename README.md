@@ -26,7 +26,6 @@ swift run -c release --package-path Viewer steel-viewer demo robotdrop
 swift run -c release --package-path Viewer steel-viewer list
 swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf --worlds 4
 swift run -c release --package-path Viewer steel-viewer mjcf Tests/SteelAssetsTests/Fixtures/hopper.xml
-swift run -c release --package-path Viewer arm-push-box     # a URDF arm scripted by joint name
 swift run -c release --package-path Viewer steel-viewer scene Conformance/golden/floating_base
 swift run -c release --package-path Viewer steel-viewer scene <scene folder> --mode colored      # the colored step
 swift run -c release --package-path Viewer steel-viewer urdf Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf --mode colored

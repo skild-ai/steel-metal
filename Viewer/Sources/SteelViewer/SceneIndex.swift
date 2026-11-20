@@ -30,27 +30,6 @@ public struct SceneIndex {
     public let directory: URL
     public let entries: [Entry]
 
-    private var folders: [String: URL] = [:]
-
-    /// Website examples ship with the viewer. When a catalog is supplied, its own cards remain
-    /// available and take precedence if it supplies a scene with the same name.
-    public init(galleryDirectory: URL?) throws {
-        guard let resources = Bundle.module.url(forResource: "SkildExamples", withExtension: nil) else {
-            throw ViewerError.load("the viewer bundle is missing SkildExamples")
-        }
-        let bundled = try SceneIndex(directory: resources)
-        guard let galleryDirectory, galleryDirectory.standardizedFileURL != bundled.directory else {
-            self = bundled
-            return
-        }
-        let external = try SceneIndex(directory: galleryDirectory)
-        let existing = Set(external.entries.map(\.name))
-        let additions = bundled.entries.filter { !existing.contains($0.name) }
-        directory = external.directory
-        entries = additions + external.entries
-        for entry in additions { folders[entry.name] = bundled.folder(of: entry) }
-    }
-
     /// Reads `directory/index.json`.
     public init(directory: URL) throws {
         self.directory = directory.standardizedFileURL
@@ -70,7 +49,7 @@ public struct SceneIndex {
     }
 
     public func folder(of entry: Entry) -> URL {
-        folders[entry.name] ?? directory.appendingPathComponent(entry.name, isDirectory: true)
+        directory.appendingPathComponent(entry.name, isDirectory: true)
     }
 
     /// The entries grouped by category, categories in order of first appearance and entries in

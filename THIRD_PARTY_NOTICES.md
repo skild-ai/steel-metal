@@ -1,19 +1,5 @@
 # Third-party notices
 
-## Skild Steel example gallery
-
-The scene models and drive commands in `Viewer/Sources/SteelViewer/SkildExamples` are native scene-folder
-adaptations of the [Skild Steel example shelf](https://github.com/skild-ai/steel/tree/a8471c460ba7e36b1c4bb6e63eacd28e282b6e5a/examples/shelf).
-Geometry, authored joint parameters and Steel presets come from the upstream examples. The gallery frames
-Loop fourbar and DR Legs more closely for interactive viewing.
-The lead screw’s line guide is a visual mesh and the periodic controllers use sampled drive commands.
-Copyright (c) 2026 Skild AI, the Steel contributors and The Newton Developers. Licensed under the
-Apache License, Version 2.0, reproduced below.
-
-The DR Legs geometry comes from [Newton Assets at the shelf’s pinned revision](https://github.com/newton-physics/newton-assets/tree/261cd1f429619d8ef4f546bd788ab9dea906b5e1/disneyresearch/dr_legs).
-Disney’s terms limit use of these assets to research or software development, including benchmarking.
-The [full Disney notice](Viewer/Sources/SteelViewer/SkildExamples/DR-Legs-LICENSE.txt) ships with the viewer.
-
 ## Newton
 
 `Sources/SteelCollision/CPU/ConvexNarrowPhase.swift` and the generic convex path in

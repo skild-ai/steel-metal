@@ -13,7 +13,7 @@ public struct ViewerArguments {
         case load(String, URL)
         /// The scene folders listed in a directory's `index.json`, as cards that open in the
         /// same window (`SceneGallery`).
-        case gallery(URL?)
+        case gallery(URL)
     }
 
     /// Offscreen rendering instead of a window.
@@ -58,7 +58,7 @@ public struct ViewerArguments {
               steel-viewer list
               steel-viewer demo <name> [options]
             \(loaders)
-              steel-viewer gallery [directory]            bundled Skild examples and an optional scene catalog
+              steel-viewer gallery <directory>            the scenes listed in <directory>/index.json
 
             options:
               --mode <m>          serial (default): the solver for batches of worlds; colored: one world
@@ -110,11 +110,10 @@ public struct ViewerArguments {
             guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("demo needs a demo name") }
             parsed = ViewerArguments(command: .demo(target))
         case "gallery":
-            let target = rest.popFirst()
-            guard target?.hasPrefix("-") != true, rest.isEmpty else {
-                throw fail("gallery accepts one optional catalog directory")
+            guard let target = rest.popFirst(), !target.hasPrefix("-"), rest.isEmpty else {
+                throw fail("gallery requires one scene catalog directory")
             }
-            return ViewerArguments(command: .gallery(target.map { URL(fileURLWithPath: $0) }))
+            return ViewerArguments(command: .gallery(URL(fileURLWithPath: target)))
         default:
             guard ContentLoaders.entry(command) != nil else { throw fail("unknown command \(command)") }
             guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("\(command) needs a path") }

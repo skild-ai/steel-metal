@@ -69,8 +69,7 @@ final class ArgumentsTests: XCTestCase {
         XCTAssertEqual(
             try ViewerArguments.parse(["gallery", "/tmp/scenes"]).command, .gallery(URL(fileURLWithPath: "/tmp/scenes"))
         )
-        XCTAssertEqual(try ViewerArguments.parse(["gallery"]).command, .gallery(nil))
-        for bad in [["gallery", "--backend"], ["gallery", "/tmp/scenes", "--backend", "metal"]] {
+        for bad in [["gallery"], ["gallery", "--backend"], ["gallery", "/tmp/scenes", "--backend", "metal"]] {
             XCTAssertThrowsError(try ViewerArguments.parse(bad), "\(bad)")
         }
     }
@@ -83,7 +82,7 @@ final class ArgumentsTests: XCTestCase {
         try Data(
             """
             [{"name": "a", "title": "A", "about": "first", "category": "Robots", "short": "1"},
-             {"name": "b", "title": "B", "about": "second"},
+             {"name": "b", "title": "B", "about": "second", "mode": "serial"},
              {"name": "c", "title": "C", "about": "third", "category": "Robots"}]
             """.utf8
         ).write(to: directory.appendingPathComponent("index.json"))
@@ -93,14 +92,12 @@ final class ArgumentsTests: XCTestCase {
         XCTAssertEqual(index.entries[0].short, "1")
         XCTAssertEqual(index.folder(of: index.entries[1]).lastPathComponent, "b")
         XCTAssertThrowsError(try SceneIndex(directory: directory.appendingPathComponent("missing")))
-        let combined = try SceneIndex(galleryDirectory: directory)
-        XCTAssertEqual(combined.entries.suffix(3).map(\.name), ["a", "b", "c"])
-        XCTAssertEqual(combined.folder(of: index.entries[0]), index.folder(of: index.entries[0]))
-        let screw = try XCTUnwrap(combined.entries.first { $0.name == "skild-basic-mimic-joint" })
-        XCTAssertTrue(FileManager.default.fileExists(atPath: combined.folder(of: screw).appendingPathComponent("scene.bin").path))
+        XCTAssertEqual(index.entries.map(\.name), ["a", "b", "c"])
+        XCTAssertEqual(index.entries[0].solveMode, .colored)
+        XCTAssertEqual(index.entries[1].solveMode, .serial)
         try Data(#"[{"name":"x","title":"X","about":"test","mode":"typo"}]"#.utf8)
             .write(to: directory.appendingPathComponent("index.json"))
-        XCTAssertThrowsError(try SceneIndex(galleryDirectory: directory))
+        XCTAssertThrowsError(try SceneIndex(directory: directory))
     }
 }
 

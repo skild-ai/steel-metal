@@ -19,9 +19,7 @@ public struct ContentLoadRequest: Sendable {
     public init(url: URL) { self.url = url }
 }
 
-/// The file formats `steel-viewer` opens, by command (`steel-viewer urdf <file>`). URDF, MJCF and
-/// USDA are built in; other front ends (the Newton scene-folder adapter) register theirs, so this
-/// target does not depend on them.
+/// The file and scene-folder formats `steel-viewer` opens by command.
 public enum ContentLoaders {
     public typealias Loader = (ContentLoadRequest) throws -> SimulationContent
     /// Loads the same source as its own scene for the colored step, where the source describes
@@ -108,6 +106,8 @@ public enum ContentLoaders {
     }
 
     static let builtIn: [Entry] = [
+        Entry(command: "scene", summary: "a Newton scene folder (scene.json + scene.bin)",
+              loader: NewtonSceneFolderLoader.load, coloredLoader: NewtonSceneFolderLoader.loadColored),
         importer("urdf", summary: "a URDF robot (fixed base unless --floating)") { request in
             var options = URDFImporter.Options()
             options.base = request.base == .floating ? .floating : .fixed

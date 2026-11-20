@@ -172,39 +172,6 @@ file); a lookup accepts either name, or an index.
 The layout comes from the library (`steel_sim_get_link_info`), so it is right for loaded models
 too. An unknown name raises `KeyError` listing the known ones.
 
-#### An arm pushing a box
-
-`python/examples/push_box.py` (tested by `tests/test_controllers.py`): a two-joint arm follows
-keyframes and sweeps a box across the ground. The whole controller is the keyframe table and two
-named targets per step:
-
-```python
-import numpy as np
-import steel_metal as sm
-
-KEYFRAMES = np.array([[0.0, 1.3, 0.0],    # time, shoulder, elbow
-                      [0.5, 1.3, 0.0],
-                      [2.5, -0.4, 0.2],
-                      [3.0, -0.4, 0.2]])
-
-sim = sm.Sim(sm.pushing_arm(), worlds=1, dt=1 / 240, substeps=4)   # posed colliders: collision pipeline
-q = sim.joint_q.numpy().copy()
-q[:, sim.coord_slice("shoulder")] = 1.3                            # start clear of the box
-sim.set_state(q)
-
-def control():
-    t = sim.time
-    sim.set_targets({"shoulder": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 1]),
-                     "elbow": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 2])})
-    sim.step()
-    return t < 3.0
-
-while control():
-    pass
-print(sim.joint("box").q[0, :3])   # the box moved from y = 0.25 to about y = -0.33
-# from steel_metal import viewer; viewer.show(sim, control)   # the same loop, watched
-```
-
 ### Reset and state control
 
 These follow Newton's reset contract (Conformance/RESET.md). None of them advances physics; all
@@ -712,38 +679,7 @@ Newton scene folders load through the native scene reader. Pass the directory or
 
 ## Controllers
 
-A controller is any callable run once per control step before `sim.step()`: it reads state
-(zero-copy numpy or MLX views) and writes inputs. `python/examples/controllers.py` has three on
-the quadruped, which touches the ground every step, tested in `tests/test_controllers.py`:
-
-```python
-def run(sim, controller, steps):
-    for _ in range(steps):
-        controller(sim)
-        sim.step()
-
-class ScriptedPD:                       # keyframes / set-points by joint name
-    def __call__(self, sim):
-        phase = 2 * np.pi * sim.time / 0.6
-        sim.set_targets({"front_left_hip": 0.35 * np.sin(phase), ...})
-
-class NumpyPolicy:                      # observation -> action in numpy
-    def __call__(self, sim):
-        obs = np.concatenate([sim.joint_q.numpy(), sim.joint_qd.numpy()], axis=1)
-        sim.set_inputs(target_pos=self.mlp(obs))
-
-class MLXPolicy:                        # the same in MLX, no host copy either way
-    def __init__(self, sim):
-        self.q, self.qd = sim.joint_q.mlx(), sim.joint_qd.mlx()
-    def __call__(self, sim):
-        obs = mx.concatenate([self.q, self.qd], axis=1)
-        sim.set_inputs(target_pos=self.mlp(obs))   # bound to the next step, copied on the GPU
-```
-
-The policies are stubs with fixed random weights: the point is the plumbing. The viewer is
-optional: `viewer.show(sim, lambda: (controller(sim), sim.step()))` runs the same loop in a
-window, and draws the links' collision shapes (a torus as a ring of spheres, a hull as its
-bounding box).
+Call the controller before each `sim.step()`. It can read joint state through NumPy or MLX views and write named targets with `sim.set_targets` or batched actions with `sim.set_inputs`. [Controller tests](../python/tests/test_controllers.py)
 
 ## Design: a GPU-resident task hook (not built)
 

@@ -631,8 +631,7 @@ def quadruped(*, stiffness: float = 80.0, damping: float = 2.0, height: float = 
 def pushing_arm(*, stiffness: float = 300.0, damping: float = 30.0, box_position: Vec3 = (0.55, 0.25),
                 ground: Ground = Ground(friction=0.6)) -> Model:
     """A two-joint arm sweeping in the horizontal plane above a ground, and a
-    box on the ground within its reach: the worked example of name-based
-    control (Documentation/PythonAPI.md, "An arm pushing a box").
+    box on the ground within its reach.
 
     Joints (named): ``shoulder`` and ``elbow``, revolute about z and PD-driven,
     then ``box``, the box's free joint. Links (named): ``upper_arm`` (0.4 m),

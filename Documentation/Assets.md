@@ -19,40 +19,6 @@ attribute it did not carry (`ignored`) and every lossy conversion (`conversions`
 (`AssetImportError`) and name the file and the element (`robot/joint[@name='elbow']`,
 `worldbody/body[@name='torso']/geom[@name='foot']`, a USD prim path) or line.
 
-## Scripting an arm doing X
-
-The test of this layer is that a few lines make a robot do something. The worked example
-(`Viewer/Examples/ArmPushBox`, `swift run -c release --package-path Viewer arm-push-box`) imports a
-hand-written three-joint arm, adds a box to the scene and sweeps the box aside with keyframes
-addressed by joint name:
-
-```swift
-var asset = try URDFImporter().load(urdf)                         // welded base, position drives
-let box = asset.scene.bodies.count
-asset.scene.bodies.append(.box(name: "box", mass: 0.5, halfExtents: SIMD3(repeating: 0.07)))
-asset.scene.joints.append(.free("box", child: box, pose: .translation(0.45, -0.3, 0.07)))
-asset.scene.shapes.append(.init(name: "box", body: box, geometry: .box(halfExtents: SIMD3(repeating: 0.07))))
-
-let content = try SimulationContent.asset(asset, name: "arm-push-box") { compiled in
-    try KeyframeController(dofs: ["yaw", "shoulder", "elbow"].compactMap { compiled.dof(ofJoint: $0) },
-                           keyframes: [JointKeyframe(time: 0, positions: [0, 0, 0]),
-                                       JointKeyframe(time: 1, positions: [0.3, 0.6, 1.2]),
-                                       JointKeyframe(time: 2, positions: [0.3, 1.0, 1.5]),
-                                       JointKeyframe(time: 4, positions: [-1.0, 1.0, 1.5])])
-}
-let stage = try ViewerStage.session(content, backend: .metal, playing: true)
-ViewerWindow.run(stage: stage, title: "arm-push-box")
-```
-
-What makes it short: names survive import (`Body.name`, `Joint.name`, `Shape.name`;
-`SceneDescription.joint(named:)`), the compiled scene resolves a joint name to the per-world dof a
-controller writes (`CompiledScene.dof(ofJoint:)`, `dofs(ofJoint:)`, `body(named:)`), the source
-model's actuators are listed (`SceneDescription.actuators`: name, joint, dof, position / velocity
-/ force, gear, control range), and any `SteelControl` controller (set-points, keyframes, a
-closure) runs unchanged. `ImportedContentTests.testScriptedArmPushesTheBox` runs the same script
-and checks the box moved. `CompiledSceneRunner` (`SteelDemos`) steps any compiled scene headless,
-with producer contacts, for scripts and tests that do not want the viewer.
-
 ## The scene description
 
 `SceneDescription` (SI units, +Z up, `simd_quatd`; Documentation in the source):
@@ -259,11 +225,7 @@ adapter that depends on the main targets, never the reverse:
 | `Sources/SteelNewtonScene/` | `NewtonSceneConversion` (type codes, sentinels, solver-option names via `SolverOptionsMapping.swift`, visuals), `SceneCompiler.compile(SteelScene)` and the `newtonJointQ`-style names, `BakedTargetPlayback` |
 | `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, golden replays, Newton compiler tests, baked targets, the external scene corpus |
 | `Conformance/` | goldens, tolerances, exporter scripts |
-| `Viewer/Sources/SteelViewerNewton/`, `Viewer/Tests/SteelViewerNewtonTests/` | `steel-viewer scene`, registered by one line in `Viewer/Sources/steel-viewer/main.swift` |
-| `Package.swift` lines | the `SteelSceneIO`, `SteelNewtonScene` products and targets and their test targets; in `Viewer/Package.swift` the `SteelViewerNewton` target, its test target and the executable's dependency on it |
-
-Moving them out leaves every other target building: nothing in SteelScene, SteelAssets,
-SteelDemos, SteelControl, SteelC or the viewer's `SteelViewer` imports `SteelSceneIO`.
+| `Viewer/Sources/SteelViewer/NewtonSceneFolderLoader.swift` | Loads scene folders for the viewer and gallery. |
 
 The conversion keeps indices (body, joint and shape `i` stay `i`) and Newton's coordinate and dof
 layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. The adapter maps finite-effort drives, joint friction, contact dimensions and torsional
@@ -389,7 +351,6 @@ swift run -c release steel-viewer urdf ../Tests/SteelAssetsTests/Fixtures/two_li
 swift run -c release steel-viewer mjcf ../Tests/SteelAssetsTests/Fixtures/hopper.xml --fixed
 swift run -c release steel-viewer usd ../Tests/SteelAssetsTests/Fixtures/pendulum_and_cube.usda
 swift run -c release steel-viewer scene <steel-webgpu>/assets/scenes/box_turn --worlds 2 --headless --frames 120 --output box_turn.png
-swift run -c release arm-push-box
 ```
 
 ## Historical component requests from the November 13 survey

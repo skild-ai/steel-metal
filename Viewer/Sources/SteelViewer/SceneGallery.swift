@@ -2,7 +2,7 @@ import Foundation
 import SteelViewerRender
 import SwiftUI
 
-/// The native gallery shows the bundled scenes and an optional external index as cards, grouped
+/// The native gallery shows the scenes in a supplied index as cards, grouped
 /// by category, as in the WebGPU viewer's gallery. A card opens its scene with its selected solver in
 /// the same window; the scene's Menu button comes back here, with the scene paused, and Close (or
 /// Escape, or the scene's own card) returns to it.

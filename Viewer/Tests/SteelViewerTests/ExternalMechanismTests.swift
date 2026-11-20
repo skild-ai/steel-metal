@@ -3,13 +3,18 @@ import simd
 import SteelCore
 import SteelSceneIO
 import SteelViewer
-import SteelViewerNewton
 import XCTest
 
-final class SkildGalleryTests: XCTestCase {
+final class ExternalMechanismTests: XCTestCase {
+    private func catalog() throws -> SceneIndex {
+        guard let path = ProcessInfo.processInfo.environment["STEEL_MECHANISM_SCENES"] else {
+            throw XCTSkip("Set STEEL_MECHANISM_SCENES to the exported mechanism catalog to run this check")
+        }
+        return try SceneIndex(directory: URL(fileURLWithPath: path, isDirectory: true))
+    }
+
     private func session(_ name: String) throws -> SimulationSession {
-        NewtonSceneFolderLoader.register()
-        let index = try SceneIndex(galleryDirectory: nil)
+        let index = try catalog()
         let entry = try XCTUnwrap(index.entries.first { $0.name == name })
         let loader = try XCTUnwrap(ContentLoaders.entry("scene"))
         let content = try loader.content(ContentLoadRequest(url: index.folder(of: entry)), mode: entry.solveMode)
@@ -46,7 +51,7 @@ final class SkildGalleryTests: XCTestCase {
 
     func testFloatingFourbarLandsWithItsClosingHingeIntact() throws {
         let sim = try session("skild-loop-fourbar")
-        let scene = try SceneIndex(galleryDirectory: nil)
+        let scene = try catalog()
         let entry = try XCTUnwrap(scene.entries.first { $0.name == "skild-loop-fourbar" })
         let folder = try SteelScene.load(from: scene.folder(of: entry))
         let hinge = try XCTUnwrap(folder.joints.articulation.firstIndex(of: -1))

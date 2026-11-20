@@ -5,30 +5,13 @@ import SteelCore
 import SteelDemos
 import SteelMetal
 @testable import SteelViewer
-@testable import SteelViewerNewton
 import SteelNewtonScene
 @testable import SteelViewerRender
 import XCTest
 
-/// The Newton scene folders of Conformance/golden and Tests/SteelSceneIOTests/Fixtures through
-/// `steel-viewer scene` (the Newton adapter), moved from SteelViewerTests with the adapter.
-enum NewtonFixtures {
-    static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
-    static func sceneIO(_ name: String) -> URL {
-        repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
-    }
+extension Fixtures {
     static func folder(_ url: URL) throws -> SimulationContent {
         try NewtonSceneFolderLoader.load(ContentLoadRequest(url: url))
-    }
-
-    static func configuration(_ backend: DemoBackend = .metal, worlds: Int = 1) -> DemoRunConfiguration {
-        var config = DemoRunConfiguration()
-        config.backend = backend
-        config.substeps = 2
-        config.worlds = worlds
-        return config
     }
 
     /// A headless render of `content` is not blank and changes after `frames` frames (as
@@ -58,7 +41,7 @@ final class SceneFolderTests: XCTestCase {
 
     func testSceneFolderShapesFallBackToCollisionGeometry() throws {
         // floating_base: a ground plane, a box hull torso and two capsule legs; no visuals.
-        let content = try NewtonFixtures.folder(NewtonFixtures.golden("floating_base"))
+        let content = try Fixtures.folder(Fixtures.golden("floating_base"))
         let visuals = content.visuals
         XCTAssertTrue(visuals.showsGround)
         XCTAssertEqual(visuals.shapes.count, 3)
@@ -75,7 +58,7 @@ final class SceneFolderTests: XCTestCase {
     }
 
     func testBodiesWithoutGeometryGetInertiaBoxes() throws {
-        let content = try NewtonFixtures.folder(NewtonFixtures.golden("chain_limits_drive"))
+        let content = try Fixtures.folder(Fixtures.golden("chain_limits_drive"))
         XCTAssertEqual(content.visuals.shapes.count, content.visuals.bodiesPerWorld)
         XCTAssertFalse(content.visuals.showsGround)
         for shape in content.visuals.shapes {
@@ -86,7 +69,7 @@ final class SceneFolderTests: XCTestCase {
 
     func testSceneVisualsAndCamera() throws {
         // synthetic_driven: mesh visuals on both bodies and a world hull, a camera in info.
-        let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("synthetic_driven"))
+        let content = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
         let visuals = content.visuals
         XCTAssertEqual(
             visuals.shapes.count, 4, "two body meshes, the world hull, and the one collider the scene marks visible")
@@ -100,7 +83,7 @@ final class SceneFolderTests: XCTestCase {
     @MainActor
     func testRenderSceneCountsAnchorAndGrid() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let folder = try NewtonFixtures.folder(NewtonFixtures.sceneIO("synthetic_driven"))
+        let folder = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
         let session = try SimulationSession(content: folder, backend: .cpu)
         let scene = try RenderScene(device: device, visuals: folder.visuals, worlds: 1, poses: session.bodyPoses())
         XCTAssertEqual(scene.anchorBody, folder.visuals.bodiesPerWorld, "the world hull hangs off an anchor body")
@@ -108,7 +91,7 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertEqual(scene.scene.primitiveCount, 1, "the collider the scene marks visible")
         XCTAssertEqual(scene.scene.bodiesPerWorld, folder.visuals.bodiesPerWorld + 1)
 
-        let demo = try SimulationContent.demo(named: "pyramid", configuration: NewtonFixtures.configuration(worlds: 4))
+        let demo = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration(worlds: 4))
         let demoSession = try SimulationSession(content: demo, backend: .metal)
         let grid = try RenderScene(device: device, visuals: demo.visuals, worlds: 4, poses: demoSession.bodyPoses())
         XCTAssertNil(grid.anchorBody)
@@ -120,13 +103,13 @@ final class SceneFolderTests: XCTestCase {
 
     func testDragPolicyFollowsTheScene() throws {
         // floating_base sets mouse_drag false.
-        let folder = try NewtonFixtures.folder(NewtonFixtures.golden("floating_base"))
+        let folder = try Fixtures.folder(Fixtures.golden("floating_base"))
         XCTAssertEqual(folder.draggable, .none)
         let session = try SimulationSession(content: folder, backend: .cpu)
         XCTAssertFalse(session.canGrab(body: 0))
         XCTAssertThrowsError(try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
         // actuatorload's arms are driven: only .all may pull them.
-        let demo = try SimulationContent.demo(named: "actuatorload", configuration: NewtonFixtures.configuration())
+        let demo = try SimulationContent.demo(named: "actuatorload", configuration: Fixtures.configuration())
         XCTAssertTrue(try XCTUnwrap(demo.model).isDraggable(0, policy: .all))
         XCTAssertFalse(try XCTUnwrap(demo.model).isDraggable(0, policy: .undriven))
         XCTAssertEqual(NewtonSceneFolderLoader.dragPolicy(nil), .undriven)
@@ -134,12 +117,12 @@ final class SceneFolderTests: XCTestCase {
 
     @MainActor
     func testSceneFolderRenders() throws {
-        try NewtonFixtures.assertRenderChanges(
-            try NewtonFixtures.folder(NewtonFixtures.golden("floating_base")), frames: 20)
+        try Fixtures.assertRenderChanges(
+            try Fixtures.folder(Fixtures.golden("floating_base")), frames: 20)
     }
 
     func testSceneFolderPlaysItsBakedTargetsPerSubstep() throws {
-        let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("synthetic_driven"))
+        let content = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
         let playback = try XCTUnwrap(content.controller as? BakedTargetPlayback)
         XCTAssertEqual(content.controlSubsteps, 1)
         XCTAssertTrue(content.notes.contains { $0.contains("control") }, "the unsupported fader is reported")
@@ -154,7 +137,7 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertNil(
             try NewtonSceneFolderLoader.load(
                 {
-                    var r = ContentLoadRequest(url: NewtonFixtures.sceneIO("synthetic_driven"))
+                    var r = ContentLoadRequest(url: Fixtures.sceneIO("synthetic_driven"))
                     r.runsController = false
                     return r
                 }()
@@ -162,7 +145,7 @@ final class SceneFolderTests: XCTestCase {
     }
 
     func testSceneFolderRunsRagdollWithD6Joints() throws {
-        let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("ragdoll"))
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         let model = try XCTUnwrap(content.model)
         XCTAssertEqual(model.jointType.filter { $0 == SteelJointType.d6.rawValue }.count, 5)
         let session = try SimulationSession(content: content, backend: .metal)
@@ -173,15 +156,14 @@ final class SceneFolderTests: XCTestCase {
     }
 
     func testSceneFolderLoadErrorsAreReported() {
-        let missing = NewtonFixtures.repository.appendingPathComponent("missing")
-        XCTAssertThrowsError(try NewtonFixtures.folder(missing)) { error in
+        let missing = Fixtures.repository.appendingPathComponent("missing")
+        XCTAssertThrowsError(try Fixtures.folder(missing)) { error in
             guard case .load(let message) = error as? ViewerError else { return XCTFail("\(error)") }
             XCTAssertTrue(message.contains(missing.path), message)
         }
     }
 
-    func testParsesTheSceneCommandOnceRegistered() throws {
-        NewtonSceneFolderLoader.register()
+    func testParsesTheSceneCommand() throws {
         let parsed = try ViewerArguments.parse(["scene", "/tmp/s", "--worlds", "4"])
         XCTAssertEqual(parsed.command, .load("scene", URL(fileURLWithPath: "/tmp/s")))
         XCTAssertEqual(parsed.loadRequest?.worlds, 4)

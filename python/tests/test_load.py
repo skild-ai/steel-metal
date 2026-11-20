@@ -9,7 +9,6 @@ import steel_metal as sm
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "Tests" / "SteelAssetsTests" / "Fixtures"
-ARM = REPO / "Viewer" / "Examples" / "ArmPushBox" / "arm.urdf"
 
 
 def test_urdf_names_layout_and_report():
@@ -109,7 +108,7 @@ def test_unsupported_features_are_typed_and_lenient_reports_them(tmp_path):
 
 
 def test_links_added_to_a_loaded_model_join_its_description():
-    model = sm.load(ARM, fixed_base=True)
+    model = sm.load(FIXTURES / "two_link_arm.urdf", fixed_base=True)
     before = model.link_count
     model.add_articulation([sm.Link(joint="free", name="box", joint_name="box", mass=0.5,
                                     inertia=(1.6e-3,) * 3, shape=sm.Box((0.07, 0.07, 0.07)),

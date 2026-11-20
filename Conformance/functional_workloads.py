@@ -35,7 +35,6 @@ def step_samples(sim, frames, controls, observe):
 
 
 def arm_push(mode, worlds, active):
-    # The same 2R paddle and box used by the shipped push_box example.
     keys = np.array([[0, 1.3, 0], [.5, 1.3, 0], [2.5, -.4, .2], [3, -.4, .2]])
     model = sm.pushing_arm()
     with sm.Sim(model, worlds, solve_mode=mode, dt=DT, substeps=SUBSTEPS, iterations=12) as sim:

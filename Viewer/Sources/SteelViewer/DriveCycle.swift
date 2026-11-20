@@ -1,9 +1,8 @@
 import Foundation
 import SteelControl
 import SteelSceneIO
-import SteelViewer
 
-/// The shelf mechanisms command a few actuators every substep. Each track stores targets at the
+/// Samples joint targets every substep. Each track stores targets at the
 /// ends of consecutive sampling intervals, with an optional lead-in before the repeating part.
 final class DriveCycle: Controller, Decodable {
     struct Track: Decodable {
