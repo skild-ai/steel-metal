@@ -66,7 +66,12 @@ final class SteelColoredSimulation {
 
     private static func makeColliders(_ builder: SteelModelBuilder, gap: Double) throws -> ColoredSceneInput {
         if let imported = builder.imported {
-            var input = try SceneCompiler.coloredInput(imported.description)
+            // The compile already rejected (strict) or reported (lenient) unconverted equalities.
+            var description = imported.description
+            for i in description.importedEqualities.indices where !description.importedEqualities[i].hasProjection {
+                description.importedEqualities[i].enabled = false
+            }
+            var input = try SceneCompiler.coloredInput(description)
             for i in input.shapes.indices where input.shapes[i].body >= 0 {
                 let body = imported.layout.steelBodyOfSceneBody[input.shapes[i].body]
                 let change = simd_quatd(vector: SIMD4<Double>(imported.layout.principalRotation[body].vector)).inverse

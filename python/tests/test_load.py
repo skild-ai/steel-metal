@@ -209,3 +209,23 @@ def test_free_armature_on_a_link_added_to_a_loaded_model():
         sim.step(1, joint_torque=torque)
         # One newton metre about z against the body's 0.01 plus the 0.09 armature.
         assert sim.joint_qd.numpy()[0, box.dofs.stop - 1] == pytest.approx(10. / 240, rel=.05)
+
+
+UNCONVERTED_EQUALITY_MJCF = """<mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/>
+<geom type="sphere" size=".1"/><body name="tip" pos="1 0 0"><joint name="slider" type="slide"/>
+<geom type="sphere" size=".1"/></body></body></worldbody>
+<equality><tendon tendon1="cable"/><joint joint1="slider" joint2="hinge"/></equality></mujoco>
+"""
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_unconverted_active_mjcf_equality_is_left_disabled_when_lenient(tmp_path, mode):
+    path = tmp_path / "equality.xml"
+    path.write_text(UNCONVERTED_EQUALITY_MJCF)
+    model = sm.load(path, lenient=True)
+    assert any(e.element == "equalities[0]" for e in model.import_report)
+    with sm.Sim(model, 1, solve_mode=mode) as sim:
+        sim.step(1)
+        assert np.isfinite(sim.joint_q.numpy()).all()
+    with pytest.raises(sm.UnsupportedFeatureError, match="equalities\\[0\\]"):
+        sm.Sim(sm.load(path), 1, solve_mode=mode)

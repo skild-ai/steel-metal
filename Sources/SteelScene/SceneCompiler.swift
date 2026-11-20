@@ -98,7 +98,7 @@ struct CompileBuilder {
         // An importer lists every equality it read, converted or not. One that is active but has no
         // loop joint or mimic is unsupported: strict mode stops, lenient mode leaves it disabled.
         for (i, row) in d.importedEqualities.enumerated() where row.enabled && !row.hasProjection {
-            try report(.loopJoint, "equalities[\(i)]", "active equality has no Newton loop joint or mimic; it stays disabled")
+            try report(.loopJoint, "equalities[\(i)]", "active equality has no Newton loop joint or mimic (lenient: left disabled)")
             d.importedEqualities[i].enabled = false
         }
         do { try d.validate() } catch let error as SceneDescriptionError {
