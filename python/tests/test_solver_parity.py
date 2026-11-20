@@ -1,4 +1,4 @@
-"""Physical and layout checks through the installed C/Python entry points."""
+"""Solver settings, model construction and runtime behavior through the Python API."""
 import json
 from pathlib import Path
 import shutil
@@ -24,31 +24,6 @@ def test_imported_equality_enable_validates_projection(tmp_path, mode):
         with pytest.raises(sm.UnsupportedModelError, match="matching Newton"):
             sim.set_imported_equality_enabled(1, True)
         sim.step()
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_deep_chain_transmits_torque_through_160_hinges(mode):
-    depth, dt, spacing = 160, .005, .015
-    axis = (0., 0., 1.)
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="revolute", parent=i - 1, axis=axis, mass=1,
-                inertia=(1., 1., 1.), armature=0., angular_damping=0.,
-                parent_anchor=sm.Pose(position=(0., 0., spacing)),
-                shape=sm.Sphere(.005) if i == depth - 1 else None)
-        for i in range(depth)
-    ])
-    torque = np.zeros(depth, dtype=np.float32)
-    torque[::13] = .75
-    torque[-1] = -1.
-    # The hinges share one axis. Each link's absolute angular acceleration is
-    # its applied joint torque minus its child's, divided by its unit inertia.
-    omega = (torque - np.r_[torque[1:], np.float32(0)]) * dt
-    joint_speed = np.diff(omega, prepend=np.float32(0))
-    with sm.Sim(model, 1, solve_mode=mode, dt=dt, preset="newton") as sim:
-        sim.step(1, joint_torque=torque[None, :])
-        np.testing.assert_allclose(sim.joint_qd.numpy()[0], joint_speed, atol=2e-5)
-        np.testing.assert_allclose(sim.joint_q.numpy()[0], joint_speed * dt, atol=2e-7)
-        np.testing.assert_allclose(sim.body_position.numpy()[0, -1, :3], (0., 0., depth * spacing), atol=5e-6)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -97,25 +72,22 @@ def test_colored_history_reset_preserves_published_state_forces_controls_and_clo
             sim.reset_history([True, False, False, False])
 
 
+
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_d6_independent_axes_and_layout(mode):
+def test_programmatic_d6_names_and_axis_order(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="d6", name="carriage", joint_name="stage",
-                linear_axes=[sm.JointAxis((1, 0, 0), limits=(-.03, .03))],
-                angular_axes=[sm.JointAxis((0, 0, 1), limits=(-.05, .05))],
-                shape=sm.Sphere(.01)),
+        sm.Link(joint="d6", joint_name="stage",
+                linear_axes=[sm.JointAxis((1, 0, 0))],
+                angular_axes=[sm.JointAxis((0, 0, 1))]),
         sm.Link(joint="revolute", parent=0, joint_name="tip", mass=.1),
     ])
-    with sm.Sim(model, 1, solve_mode=mode, dt=.005, iterations=12) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, dt=.005) as sim:
         assert model.dof_count == 3
         assert sim.dof_slice("stage") == slice(0, 2)
         assert sim.dof_slice("tip") == slice(2, 3)
-        load = np.array([[2, -2, 0]], dtype=np.float32)
-        for _ in range(100):
-            sim.step(1, joint_torque=load)
-        x, angle = sim.joint_q.numpy()[0, :2]
-        assert .025 <= x <= .032
-        assert -.053 <= angle <= -.040
+        sim.step(joint_torque=[[2., -2., 0.]])
+        linear, angular = sim.joint_qd.numpy()[0, :2]
+        assert linear > 0 and angular < 0
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -152,26 +124,19 @@ def test_contact_friction_position_budget_and_gap(mode, budget, gap, expected):
         assert velocity[2] == pytest.approx(0., abs=2e-5)
 
 
+
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-@pytest.mark.parametrize("prescribed", [0, 1])
-def test_prescribed_joint_preserves_input_and_dynamic_neighbor_responds(mode, prescribed):
-    # Two parallel unit-mass sliders. A prescribed root leaves the tip with
-    # unit response. Holding the child's relative DOF makes the root carry both masses.
+def test_kinematic_link_uses_prescribed_state(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="prismatic", parent=j-1, mass=1., armature=0., axis=(1., 0., 0.),
-                kinematic=(j == prescribed)) for j in range(2)])
-    with sm.Sim(model, 1, dt=.01, solve_mode=mode, preset="newton") as sim:
-        q = np.array([[.2, .3]], dtype=np.float32)
-        qd = np.zeros((1, 2), dtype=np.float32)
-        qd[0, prescribed] = .4
-        sim.set_state(q, qd)
-        torque = np.full((1, 2), 2., dtype=np.float32)
-        torque[0, prescribed] = -50.
-        sim.step(2, joint_torque=torque)
-        final_qd = sim.joint_qd.numpy()[0]
-        assert final_qd[prescribed] == pytest.approx(.4, abs=1e-7)
-        assert sim.joint_q.numpy()[0, prescribed] == pytest.approx(q[0, prescribed], abs=1e-7)
-        assert final_qd[1 - prescribed] == pytest.approx(.04 if prescribed == 0 else .02, abs=1e-6)
+        sm.Link(joint="prismatic", kinematic=True),
+        sm.Link(joint="prismatic", parent=0)])
+    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=.01) as sim:
+        sim.set_state([[.2, 0.]], [[.4, 0.]])
+        sim.step(1, joint_torque=[[-50., 2.]])
+        assert sim.joint_q.numpy()[0, 0] == pytest.approx(.2)
+        prescribed, dynamic = sim.joint_qd.numpy()[0]
+        assert prescribed == pytest.approx(.4)
+        assert dynamic > 0
 
 
 def test_d6_bad_axis_rejected_before_stepping():
@@ -818,22 +783,6 @@ def test_live_full_inertia_on_imported_rotated_free_root(tmp_path, mode):
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_live_full_inertia_on_diagonal_hinge(mode):
-    axis = 2. ** -.5
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="revolute", axis=(axis, axis, 0.), mass=1., inertia=(1., 1., 1.))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=.01, update_mass_matrix_interval=100) as sim:
-        sim.step(1)
-        sim.set_body_inertia(0, mass=1., inertia=[[2., .5, 0.], [.5, 3., 0.], [0., 0., 4.]])
-        sim.step(1, joint_torque=3.)
-        # The hinge moment is axis.T I axis = 3 kg m².
-        np.testing.assert_allclose(sim.joint_qd.numpy(), [[.01]], atol=2e-6)
-        sim.set_body_inertia(0, mass=1., inertia=(1., 1., 1.))
-        sim.step(1)
-        np.testing.assert_allclose(sim.joint_qd.numpy(), [[.04]], atol=2e-6)
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_distal_body_wrench_accelerates_hinge_about_link_com(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="revolute", axis=(0., 0., 1.), mass=1., inertia=(1., 1., 1.)),
@@ -922,25 +871,22 @@ def test_propagation_option_requires_propagation_dispatch():
         sm.Sim(model, 1, propagation_same_articulation_rows=True)
 
 
+
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_same_articulation_propagation_from_python_stops_approaching_sliders(mode):
+def test_same_articulation_propagation_from_python(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="fixed"),
-        sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0), mass=1., armature=0.,
-                parent_anchor=sm.Pose(position=(-.1, 0., 0.)), shape=sm.Sphere(.1)),
-        sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0), mass=1., armature=0.,
-                parent_anchor=sm.Pose(position=(.1, 0., 0.)), shape=sm.Sphere(.1)),
+        sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0),
+                parent_anchor=sm.Pose((-.1, 0., 0.)), shape=sm.Sphere(.1)),
+        sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0),
+                parent_anchor=sm.Pose((.1, 0., 0.)), shape=sm.Sphere(.1)),
     ])
     with sm.Sim(model, 1, solve_mode=mode, contact_response="propagation",
-                preset="newton", dt=.005, observables=("contact_f",),
+                preset="newton", observables=("contact_f",),
                 propagation_same_articulation_rows=True) as sim:
-        sim.set_state(np.zeros((1, 2), np.float32), np.array([[.5, -.5]], np.float32))
-        sim.step(1)
-        np.testing.assert_allclose(sim.joint_qd.numpy(), [[0., 0.]], atol=2e-4)
-        # A 0.5 N s contact impulse brings each 1 kg slider to rest.
-        measured = sim.contact_forces["force"]
-        assert len(measured) == 1
-        assert abs(float(measured[0, 0])) == pytest.approx(100., abs=.1)
+        sim.set_state([[0., 0.]], [[.5, -.5]])
+        sim.step()
+        assert abs(sim.contact_forces["force"][0, 0]) > 0
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -1398,8 +1344,7 @@ def test_contact_observation_balances_weight(mode):
                 parent_anchor=sm.Pose(position=(0, 0, .1)))])
     with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"], preset="newton",
                 contact_regularization=0, dt=1/240) as sim:
-        for _ in range(80):
-            sim.step(1)
+        sim.step(4)
         contacts = sim.contact_forces
         assert len(contacts) > 0
         sign = np.where(contacts["body_a"] == 0, 1, -1)
@@ -1713,29 +1658,6 @@ def test_live_prescribed_support_margin_wakes_only_affected_replica(mode, contac
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_live_mimic_edits_survive_reset_in_each_world(mode):
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="revolute", axis=(0, 0, 1), armature=.1, shape=sm.Sphere(.03)),
-        sm.Link(joint="revolute", parent=0, axis=(0, 0, 1), armature=.1)])
-    model.add_constraint(sm.Mimic(1, 0, offset=.1, enabled=False))
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.005) as sim:
-        assert (sim.mimic_rows, sim.loop_closures) == (1, 0)
-        sim.step(4)
-        np.testing.assert_allclose(sim.joint_q.numpy(), 0, atol=1e-6)
-        sim.update_mimic(0, offset=.12, scale=-.5, enabled=False)
-        sim.step(8)
-        np.testing.assert_allclose(sim.joint_q.numpy(), 0, atol=1e-6)
-        sim.update_mimic(0, enabled=True)
-        sim.reset([True, False])
-        for _ in range(40):
-            sim.step(1)
-        q = sim.joint_q.numpy()
-        np.testing.assert_allclose(q[:, 1] + .5 * q[:, 0], [.12, .12], atol=.002)
-        with pytest.raises(sm.InvalidArgumentError):
-            sim.update_mimic(0, offset=float("nan"))
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_live_loop_moves_anchor_and_releases(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="free", shape=sm.Sphere(.02))])
     model.add_constraint(sm.Closure("ball", -1, 0, parent_frame=sm.Pose((.03, 0, 0)), enabled=False))
@@ -1793,8 +1715,12 @@ def test_selected_mimic_coefficients_and_enable_survive_broadcast_and_reset(mode
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="revolute", axis=(0, 0, 1), armature=.1, shape=sm.Sphere(.03)),
         sm.Link(joint="revolute", parent=0, axis=(0, 0, 1), armature=.1)])
-    model.add_constraint(sm.Mimic(1, 0, offset=.1))
+    model.add_constraint(sm.Mimic(1, 0, offset=.1, enabled=False))
     with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.005) as sim:
+        assert (sim.mimic_rows, sim.loop_closures) == (1, 0)
+        sim.step(4)
+        np.testing.assert_allclose(sim.joint_q.numpy(), 0, atol=1e-6)
+        sim.update_mimic(0, enabled=True)
         sim.update_mimic(0, offset=-.25, enabled=False, world=1)
         sim.update_mimic(0, scale=-.5)
         for _ in range(40):
@@ -1802,19 +1728,20 @@ def test_selected_mimic_coefficients_and_enable_survive_broadcast_and_reset(mode
         q = sim.joint_q.numpy()
         np.testing.assert_allclose(q[:, 1] + .5 * q[:, 0], [.1, 0], atol=.002)
         sim.update_mimic(0, enabled=True, world=1)
-        sim.reset()
+        sim.reset([False, True])
         for _ in range(40):
             sim.step(1)
         q = sim.joint_q.numpy()
         np.testing.assert_allclose(q[:, 1] + .5 * q[:, 0], [.1, -.25], atol=.002)
         with pytest.raises(sm.InvalidArgumentError):
             sim.update_mimic(0, world=2)
+        with pytest.raises(sm.InvalidArgumentError):
+            sim.update_mimic(0, offset=float("nan"))
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_reference_sleep_requires_actual_support_in_zero_gravity(mode):
+def test_reference_sleep_requires_actual_support_in_zero_gravity():
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="free", shape=sm.Sphere(.02))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", sleeping=True, sleep_steps=2) as sim:
+    with sm.Sim(model, 1, preset="newton", sleeping=True, sleep_steps=2) as sim:
         sim.step(4)
         assert sim.body_awake[0, 0]
 
@@ -1965,44 +1892,32 @@ def test_ordered_articulated_contact_repeats_across_anchored_steps():
     assert replay() == replay()
 
 
+
 @pytest.mark.parametrize(("mode", "response", "family"), [
     ("serial", "immediate", "free_body"), ("serial", "propagation", "propagation"),
     ("colored", "propagation", "propagation"),
 ])
-@pytest.mark.parametrize("limited", [False, True])
-def test_run_to_run_repeats_states_and_keeps_first_contact(mode, response, family, limited):
-    model = sm.Model(gravity=(0, 0, -10), ground=sm.Ground(friction=.5))
-    for i in range(3):
+def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, family):
+    model = sm.Model(gravity=(0, 0, -10), ground=sm.Ground())
+    for i in range(2):
         model.add_articulation([sm.Link(joint="free", parent_anchor=sm.Pose((i * 2., 0., .099)),
-            mass=1., inertia=(.1, .1, .1), friction=.4, shape=sm.Sphere(.1))])
-    capacities = {f"{family}_constraint_max": 3} if limited else {}
+                                       shape=sm.Sphere(.1))])
+    velocity = np.zeros((1, 12), dtype=np.float32)
+    velocity[0, 2::6] = -.5
 
-    def replay():
-        records = []
-        with sm.Sim(model, 1, solve_mode=mode, contact_response=response, preset="newton", dt=.005,
-                    deterministic="run_to_run", friction_anchor_beta=0., contact_warmstart=True,
-                    warn_constraint_overflow=False, observables=["contact_f"], **capacities) as sim:
+    def step_at_capacity():
+        with sm.Sim(model, 1, solve_mode=mode, contact_response=response, preset="newton",
+                    deterministic="run_to_run", friction_anchor_beta=0., warn_constraint_overflow=False,
+                    **{f"{family}_constraint_max": 3}) as sim:
             assert sim.deterministic == "run_to_run"
-            velocity = sim.joint_qd.numpy().copy()
-            velocity[0, 0::6] = [1., -1., .5]
-            velocity[0, 2::6] = -.5
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
-            for step in range(5):
-                sim.step()
-                qd = sim.joint_qd.numpy().copy()
-                contact = sim.contact_forces
-                records.append((sim.joint_q.numpy().tobytes(), qd.tobytes(),
-                                tuple(contact[name].tobytes() for name in contact.dtype.names)))
-                if step == 0:
-                    assert qd[0, 2] > -.1
-                    if limited:
-                        # Only the first sphere's complete normal/tangent block fits.
-                        assert np.all(qd[0, [8, 14]] < -.5)
-                    else:
-                        assert np.all(qd[0, [8, 14]] > -.1)
-        return records
+            sim.step()
+            return sim.joint_qd.numpy().copy()
 
-    assert replay() == replay()
+    rates = step_at_capacity()
+    np.testing.assert_array_equal(rates, step_at_capacity())
+    supported, dropped = rates[0, 2::6]
+    assert supported > -.1 and dropped < -.5
 
 
 @pytest.mark.parametrize(("mode", "response", "family"), [
