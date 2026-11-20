@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 import SteelDemos
 import SteelNewtonScene
@@ -102,6 +103,50 @@ final class SceneCorpusCoverageTests: XCTestCase {
             XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite), context)
             let final = compiled.bodyStates(kinematics.worldBodyStates(state))
             check(initial[tracked].position, final[tracked].position, context)
+        }
+    }
+
+    func testStockPlateRackSeatsInAuthoredSlotAtBothContactCadences() throws {
+        let scene = try stockScene("plate_rack")
+        let info = try XCTUnwrap(scene.document.info)
+        let plate = try XCTUnwrap(info["tracked_body"]?.intValue)
+        let slot = Float(try XCTUnwrap(info["plate_slot_x"]?.doubleValue))
+        let halfWidth = Float(try XCTUnwrap(info["plate_slot_half_width"]?.doubleValue))
+        func components(_ key: String, count: Int) throws -> [Float] {
+            let values = try XCTUnwrap(info[key]?.arrayValue).compactMap(\.doubleValue).map(Float.init)
+            return try XCTUnwrap(values.count == count ? values : nil, key)
+        }
+        let center = try components("plate_center_local", count: 3)
+        let rack = try components("rack_origin", count: 3)
+        let rotation = try components("plate_goal_rotation", count: 4)
+        let goalNormal = simd_quatf(ix: rotation[0], iy: rotation[1], iz: rotation[2], r: rotation[3])
+            .act(SIMD3(0, 0, 1))
+        let packed = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene))
+        let solver = try ColoredSolver(
+            scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        for fresh in [true, false] {
+            solver.reset()
+            solver.detectsContactsEverySubstep = fresh
+            var peak = solver.bodyFrame(plate).position.z
+            for _ in 0..<scene.document.targetFrames {
+                let command = try solver.step()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                peak = max(peak, solver.bodyFrame(plate).position.z)
+            }
+            try solver.checkCapacity()
+            let pose = solver.bodyFrame(plate)
+            let q = simd_quatf(vector: pose.orientation)
+            let point = pose.position + q.act(SIMD3(center[0], center[1], center[2]))
+            let normal = q.act(SIMD3(0, 0, 1))
+            let velocity = try solver.bodyTwists(world: 0)[plate]
+            let context = fresh ? "fresh contacts" : "refreshed contacts"
+            XCTAssertGreaterThan(peak, 0.25, context)
+            XCTAssertLessThan(abs(point.x - slot), halfWidth, context)
+            XCTAssertLessThan(abs(pose.position.y - rack[1]), 0.04, context)
+            XCTAssertTrue((0.07..<0.16).contains(pose.position.z), context)
+            XCTAssertGreaterThan(abs(simd_dot(normal, goalNormal)), cos(15 * .pi / 180), context)
+            XCTAssertLessThan(simd_length_squared(velocity.linear) + simd_length_squared(velocity.angular), 0.25 * 0.25, context)
         }
     }
 
