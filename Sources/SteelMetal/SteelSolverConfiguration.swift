@@ -1,7 +1,7 @@
 import Foundation
 
 /// Newton `SolverSteel(solve_mode=...)`: how a substep's rows are swept.
-public enum SteelSolveMode: String, Sendable, CaseIterable, Hashable {
+public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// Each world's rows in order, one SIMD group per world: batches of worlds. `SteelMetalSolver`
     /// and `SteelCPUSolver`, on a compiled model.
     case serial

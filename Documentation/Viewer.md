@@ -23,7 +23,7 @@ steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
 steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
 steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
 steel-viewer scene <folder> [options]   # a Newton scene folder (scene.json + scene.bin), optional interop
-steel-viewer gallery <directory>        # the scene folders a directory's index.json lists, as cards
+steel-viewer gallery [directory]        # bundled Skild examples and an optional scene catalog
 ```
 
 File commands come from a loader registry (`ContentLoaders`): `urdf`, `mjcf` and `usd` are built
@@ -92,24 +92,37 @@ quality (GTAO and contact shadows on), so its images are unchanged.
 ### Scene gallery
 
 ```bash
+steel-viewer gallery
 steel-viewer gallery ../steel-webgpu/assets/scenes
 ```
 
-The WebGPU viewer's gallery in the Metal viewer: the scenes of `<directory>/index.json` (the file
-the WebGPU gallery and scene picker read, written by steel-webgpu's `tools/scenes.py` with curated
-titles, categories and short descriptions) as cards, grouped by category in index order, with the
-same colours, spacing and monospaced type (`galleryStyles.ts`). A card shows the scene's initial
-state, its title, and its short description (the full one on hover). Folders the index does not list
-are not shown; the gallery takes no options.
+**Skild · joints and drives** contains playable ports from the [Steel examples shelf](https://steel.skild.ai/examples/).
+Open the parallelogram gripper, delta robot or lead screw to see driven joints working against loop
+closures or a mimic constraint. Their position and velocity commands repeat while Metal integrates
+the mechanism. Loop fourbar shows a floating linkage landing under gravity. DR Legs lands on its feet with the shelf’s stance servos active. Two joint-motor cards use the shelf’s row and augmented presets on the same three
+loaded arms. The remaining cards demonstrate D6 motion, joint speed caps and load-dependent
+bearing friction. The viewer bundles the scenes and renders their thumbnails locally.
+Supplying another catalog adds its cards to the same window.
 
-Clicking a card opens the scene on the colored step in the same window, with its own settings
+| Website demo | What to watch in Steel Metal |
+| --- | --- |
+| [Basic mimic joint](https://steel.skild.ai/examples/basic_mimic_joint/) | The shaft reverses every three seconds. The nut moves 1.2 m per revolution. |
+| [Loop fourbar](https://steel.skild.ai/examples/loop_fourbar/) | The floating linkage lands on the ground with the fourth hinge closing the chain. |
+| [DR Legs](https://steel.skild.ai/examples/loop_dr_legs/) | The 31-body robot lands and the stance servos support the pelvis through six closing hinges. This card uses the shelf’s default stance. |
+
+External galleries use the WebGPU scene index format. The viewer groups the cards by category
+in index order and renders the initial state of each scene. Hover over a description to read it in full.
+
+DR Legs uses the serial Metal solver for its landing. The delta robot and parallel gripper use
+the colored Metal solver to track the shelf’s reference trajectories. An external index can specify `mode` as `serial` or `colored` on a card (default `colored`).
+Clicking a card opens the scene in the same window, with its own settings
 and baked targets; the folder is read, packed and compiled off the main thread while "Loading
 scene..." shows. Menu (first in the control bar) brings the cards back with the scene paused and its
 card outlined; Close, Escape or the scene's own card return to it, playing again if it was. Picking
 another card stops the open scene.
 
 Thumbnails are rendered, not shipped (the WebGPU gallery renders its previews live too): each is
-`steel-viewer scene <folder> --mode colored --headless --frames 0 --size 720x450`, run as a
+`steel-viewer scene <folder> --mode <card mode> --headless --frames 0 --size 720x450`, run as a
 child process one scene at a time, cards that came into view first, and paused while a scene is
 open. They are cached in `~/Library/Caches/steel-viewer/thumbnails/<directory>-<hash>/` and used
 while newer than the scene's `scene.json` and `scene.bin`; delete that folder to render them again

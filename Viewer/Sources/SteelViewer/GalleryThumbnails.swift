@@ -4,7 +4,7 @@ import Foundation
 import SteelViewerRender
 
 /// The gallery's card images: each scene's initial state, rendered by the viewer's own headless
-/// capture (`steel-viewer scene <folder> --mode colored --headless --frames 0`) and cached as a
+/// capture (`steel-viewer scene <folder> --mode <card mode> --headless --frames 0`) and cached as a
 /// PNG under the user's caches directory. A cached image is used while it is newer than the
 /// scene's `scene.json` and `scene.bin`; delete the cache folder to render every scene again.
 ///
@@ -99,7 +99,7 @@ final class GalleryThumbnails: ObservableObject {
         let process = Process()
         process.executableURL = viewer
         process.arguments = [
-            "scene", index.folder(of: entry).path, "--mode", "colored", "--headless", "--frames", "0",
+            "scene", index.folder(of: entry).path, "--mode", entry.solveMode.rawValue, "--headless", "--frames", "0",
             "--size", "\(Self.width)x\(Self.height)", "--output", partial.path,
         ]
         process.standardOutput = FileHandle.nullDevice

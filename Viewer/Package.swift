@@ -47,7 +47,7 @@ let package = Package(
                 .product(name: "SteelAssets", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),
                 .product(name: "SteelDemos", package: "steel-metal"),
-            ]),
+            ], resources: [.copy("SkildExamples")]),
         // `steel-viewer scene <folder>`: the Newton scene-folder adapter, registered by the
         // executable. The only viewer target that depends on the Newton interop.
         .target(
@@ -55,6 +55,7 @@ let package = Package(
             dependencies: [
                 "SteelViewer",
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
+                .product(name: "SteelControl", package: "steel-metal"),
                 .product(name: "SteelSceneIO", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),
             ]),
@@ -86,6 +87,8 @@ let package = Package(
             name: "SteelViewerNewtonTests",
             dependencies: [
                 "SteelViewerNewton", "SteelViewer", "SteelViewerRender",
+                .product(name: "SteelCore", package: "steel-metal"),
+                .product(name: "SteelSceneIO", package: "steel-metal"),
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
             ]),
     ],

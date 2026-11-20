@@ -36,12 +36,7 @@ func run(_ arguments: ViewerArguments) throws {
             throw ViewerError.rendering(
                 "cannot find the steel-viewer executable, which renders the gallery's thumbnails")
         }
-        let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
-            guard let scenes = ContentLoaders.entry("scene") else {
-                throw ViewerError.invalidArgument("no loader for scene folders")
-            }
-            return try scenes.content(ContentLoadRequest(url: folder), mode: .colored)
-        }
+        let gallery = try SceneGallery(index: SceneIndex(galleryDirectory: directory), viewer: viewer)
         ViewerWindow.run(title: "Scenes — steel-viewer") { window in
             gallery.onTitleChange = { [weak window] title in window?.title = "\(title) — steel-viewer" }
             return SceneGalleryView(gallery: gallery)

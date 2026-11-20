@@ -184,7 +184,7 @@ struct SceneValidator {
         if let modes = j.targetMode,
             let (i, bad) = modes.enumerated().first(where: { SceneTargetMode(rawValue: $0.element) == nil })
         {
-            throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad) (0-3)")
+            throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad)")
         }
         if let starts = j.articulationStart, !starts.isEmpty {
             guard starts.first == 0, starts.last == n, zip(starts, starts.dropFirst()).allSatisfy({ $0 <= $1 }) else {
