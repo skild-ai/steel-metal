@@ -3178,8 +3178,10 @@ public final class SteelMetalSolver {
             dispatch(enc, copyDofs, threads: model.dofCount)
         }
         func encodeContactTrees(_ pp: inout Params, rhs: MTLBuffer) {
+            // The trees were classified when no body was prescribed; a live prescription
+            // makes a six-DOF owner immovable, so its rows return to the PGS path.
             guard let contactTrees, pp.contactRegularization == 0, pp.frictionEnabled != 0,
-                pp.patchWrench != 0, pp.iterations > 0
+                pp.patchWrench != 0, pp.iterations > 0, pp.hasPrescribedMotion == 0
             else { return }
             enc.setComputePipelineState(contactTrees)
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)

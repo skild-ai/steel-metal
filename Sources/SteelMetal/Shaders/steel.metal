@@ -6111,6 +6111,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
     bool canImpact = rowType[gi] == ROW_CONTACT || rowType[gi] == ROW_JOINT_LIMIT;
     float incident = 0, initial = 0;
 #if STEEL_FACTOR_ROWS
+    // A prescribed articulation has no factor entries: its fixed velocity enters the row
+    // as a constant, as its dense J did against its unchanged velocity.
+    float prescribedVelocity = 0;
     // The row's nonzero entries, (value, world dof), replace its dense Z.
     device float2* entries = (device float2*)Y;
     int entryCount = 0;
@@ -6139,6 +6142,11 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
         for (int k = 0; k < n; k++)
             y[k] = prescribed ? 0.0f : J[slot * BLOCK_DOFS + k];
+#if STEEL_FACTOR_ROWS
+        if (prescribed)
+            for (int k = 0; k < n; k++)
+                prescribedVelocity += J[slot * BLOCK_DOFS + k] * vHat[start + k];
+#endif
         for (int r = n - 1; r >= 0; r--) {
             if (y[r] == 0)
                 continue;
@@ -6306,6 +6314,10 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                 rowContactFlags[base + 4] = incomingSlip.z;
         }
     }
+#if STEEL_FACTOR_ROWS
+    rhs += prescribedVelocity;
+    velocityRhs += prescribedVelocity;
+#endif
     rowRhs[gi] = rhs;
     rowRhsU[gi] = velocityRhs;
 #if STEEL_COUPLED_MODE
