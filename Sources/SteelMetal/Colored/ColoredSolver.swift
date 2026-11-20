@@ -2091,12 +2091,14 @@ public final class ColoredSolver {
     }
 
     private func checkTorsionMaterials() throws {
-        for world in 0..<batchWorlds {
+        // Reported once, as the serial run diagnostics are: a later step that no longer meets the
+        // condition runs normally. Every world's status is taken before any is reported.
+        let statuses = (0..<batchWorlds).map { world in
             let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
-            // Reported once, as the serial run diagnostics are: a later step that no longer meets
-            // the condition runs normally.
-            let status = words[torsionStatus]
-            words[torsionStatus] = 0
+            defer { words[torsionStatus] = 0 }
+            return words[torsionStatus]
+        }
+        for (world, status) in statuses.enumerated() {
             if status & 1 != 0 {
                 throw ColoredSceneError.unsupported("world \(world): " + SteelContactTorsion.mixedPatch)
             }
