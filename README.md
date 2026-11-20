@@ -15,7 +15,7 @@ engineering on Apple silicon.
 - **Viewer:** the nested `Viewer/` package, on the separate `metal-sim-renderer` repository.
 
 For Newton Steel compatibility, see the [feature-by-feature comparison](Documentation/NewtonFeatureParity.md)
-and the [accuracy, stability and performance measurements](Documentation/ParityQualification.md).
+and the [accuracy and stability summary](Documentation/ParityQualification.md).
 
 The root package is simulation only: nothing in it imports the renderer.
 

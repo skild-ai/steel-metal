@@ -161,26 +161,6 @@ on 98%, exactly 95%, the float below 95%, the speed threshold and the adjacent o
 rest, assisting velocity and loss of supporting load. The sustained-contact test checks translation,
 rotation, final height and creep over 240 substeps under a lateral load. [Newton patch construction and finish](https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/_src/solvers/steel/friction_patches.py)
 
-On Apple M5, eight interleaved release-build pairs compared this change with `23213bf`. Four boxes
-started in translation and rotation on a plane. Each frame used four 1/240 s substeps, eight position
-sweeps, contact detection every substep and warm starts. With sleeping disabled, the first 16 frames
-warmed the GPU and the next 96 frames supplied the per-run median GPU time. The percentage is the
-median of the eight paired timing changes.
-
-| Metal solver and load | Previous ms/substep | Shared history ms/substep | Paired GPU change |
-| --- | ---: | ---: | ---: |
-| Serial, holding | 0.3022 | 0.3015 | −0.21% |
-| Serial, sliding | 0.3069 | 0.3072 | +0.08% |
-| Colored, holding | 0.1749 | 0.1804 | +3.08% |
-| Colored, sliding | 0.1770 | 0.1779 | +0.79% |
-
-Two interleaved pairs of complete colored tasks measured 3.027 → 3.080 ms/frame for the 901-frame
-cup and 5.429 → 5.436 ms/frame for the 841-frame drawer. The cup rose 0.328 m and finished
-4.25 mm from its placement target. The drawer's 1,676 fork witnesses retained 35.08 mm of pad
-clearance and zero final drift. The cup's Metal allocation rose from 22.734 to 24.047 MiB. The
-drawer's point-friction allocation remained 26.297 MiB. These whole-task times include the changed
-cup trajectory.
-
 Other numerical differences include the following.
 
 - **Row order of several regions.** Serial emits each region's rows together. Newton emits rows in

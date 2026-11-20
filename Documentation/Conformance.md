@@ -37,7 +37,7 @@ with a fresh run and the other worlds with an uninterrupted run, bit for bit.
 
 ## Current replay status
 
-The [qualification report](ParityQualification.md) gives the measured errors, full-suite results and performance on the current PR.
+See the [qualification summary](ParityQualification.md) for mechanism accuracy, workload coverage and known limits.
 
 **Update (ws/friction):** the preset now also selects Newton's `fixed_normal` friction with persistent
 friction patches (D6 closed), Steel's rebound target for restitution, and Newton's free-root

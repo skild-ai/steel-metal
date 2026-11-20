@@ -279,9 +279,7 @@ include the native scalar-DOF effort clamp in a WebGPU padding lane and a one-bi
 radius difference on some cylinders reconstructed from hulls. The row-drive limit gate follows
 the pinned Newton rule. [Packing tests](../Tests/SteelNewtonSceneTests/ColoredScenePackerTests.swift)
 
-The previous whole-layout comparison matched 0 of 46 scenes on both `4728251` and this PR.
-Main already reserves extra warm-start space. The PR also stores body linear damping before
-the shape table when enabled. With the same external inputs all 46 semantic comparisons pass.
+Native warm-start storage and optional body damping change the table offsets. The packing tests compare each field at its format’s offset across all 46 reference scenes.
 
 ## Copies of a scene (batches)
 
