@@ -111,4 +111,34 @@ final class SteelColoredRegressionTests: XCTestCase {
             XCTAssertEqual(match.previousIndex < 0, match.world == 0, "world \(match.world)")
         }
     }
+
+    func testSleepingArticulationRestsWhetherOrNotItsParentForceIsObserved() throws {
+        // A slider held by friction against a tilted gravity falls asleep; its skipped contact must
+        // not let gravity move it, with or without a parent-force observable compiled in.
+        let body = SteelBody(mass: 2, inertia: F3(repeating: 1), shape: .sphere(radius: 0.25), friction: 1)
+        let slide = SteelJoint(type: .prismatic, parent: -1, child: 0,
+                               parentAnchor: Transform(position: F3(0, 0, 0.25), rotation: identity),
+                               axis: F3(1, 0, 0), armature: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [slide])], worlds: 1, gravity: F3(0.5, 0, -10))
+        model.groundEnabled = true
+        var traces: [[Float]] = []
+        for observed in [false, true] {
+            var options = SteelOptions.newtonSteel
+            options.observables = observed ? [.bodyParentForce] : []
+            options.sleepEnabled = true
+            options.sleepSteps = 1
+            let input = try ColoredSceneInput(name: "sleeping slider", model: model, state: SteelState(model: model),
+                                              options: options, frameDuration: Double(dt), substeps: 1)
+            let (colored, _) = try solver(input)
+            var trace: [Float] = []
+            for _ in 0..<120 {
+                try advance(colored, 1)
+                trace.append(colored.bodyFrame(0).position.x)
+            }
+            XCTAssertEqual(colored.bodyAwake(), [false], "observed \(observed)")
+            XCTAssertEqual(trace[10], trace[119], "observed \(observed)")
+            traces.append(trace)
+        }
+        XCTAssertEqual(traces[0], traces[1])
+    }
 }
