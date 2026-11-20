@@ -2421,7 +2421,11 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
         float3 incCenter = xi2.p.xyz + axesI[incAxis] * halfI[incAxis] * incSign;
         int u = (incAxis + 1) % 3, v = (incAxis + 2) % 3;
         float3 poly[8];
-        uint boundary[8] = {9, 3, 6, 12, 0, 0, 0, 0};
+        // Side planes use six bits per body, independent of which face is clipped.
+        uint incidentOffset = refIsA ? 6u : 0u;
+        uint up = 1u << (incidentOffset + 2u * u), vp = 1u << (incidentOffset + 2u * v);
+        uint un = up << 1, vn = vp << 1;
+        uint boundary[8] = {up | vp, un | vp, un | vn, up | vn};
         int polyN = 4;
         poly[0] = incCenter + axesI[u] * halfI[u] + axesI[v] * halfI[v];
         poly[1] = incCenter - axesI[u] * halfI[u] + axesI[v] * halfI[v];
@@ -2445,11 +2449,12 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
             }
         }
         float3 refCenter = xr.p.xyz + axesR[refAxis] * halfR[refAxis] * refSign;
-        uint clipPlane = 4;
+        uint referenceOffset = refIsA ? 0u : 6u;
         for (int k = 0; k < 3; k++) {
             if (k == refAxis)
                 continue;
             for (int sside = 0; sside < 2; sside++) {
+                uint clipPlane = referenceOffset + 2u * k + sside;
                 float3 planeN = axesR[k] * (sside == 0 ? 1.0f : -1.0f);
                 float planeD = dot(planeN, xr.p.xyz) + halfR[k];
                 float3 outPoly[8];
@@ -2474,7 +2479,6 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
                     poly[idx] = outPoly[idx];
                     boundary[idx] = outBoundary[idx];
                 }
-                ++clipPlane;
                 if (polyN == 0)
                     return;
             }
@@ -2483,14 +2487,15 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
         float planeD = dot(planeN, refCenter);
         // Keep every clipped support vertex (at most eight), even when
         // the entire footprint lies inside one reference-face quadrant.
-        uint face = 1u + uint(refIsA ? 0 : 1) + (uint(refAxis) << 1) + uint(refSign < 0 ? 8 : 0) + (uint(incAxis) << 4)
-                    + uint(incSign < 0 ? 64 : 0);
+        uint refFace = 2u * refAxis + uint(refSign < 0);
+        uint incFace = 2u * incAxis + uint(incSign < 0);
+        uint face = refIsA ? 6u * refFace + incFace : 6u * incFace + refFace;
         uint features[8];
         int kept[8], slots[8], count = 0;
         for (int idx = 0; idx < polyN; ++idx) {
             float depth = dot(planeN, poly[idx]) - planeD;
             if (depth < margin) {
-                features[count] = (face << 8) | boundary[idx];
+                features[count] = (face << 12) | boundary[idx];
                 kept[count++] = idx;
             }
         }

@@ -8,7 +8,7 @@ the batch-throughput path, for large batches of small worlds. The contact respon
 | Newton | steel-metal |
 | --- | --- |
 | `solve_mode="serial"` (default) | the only solve mode of `SteelMetalSolver` and `SteelCPUSolver` |
-| `solve_mode="colored"` | `ColoredSolver`, the colored step, for scene folders (Documentation/Colored.md); the scene compiler for the model-based solvers refuses it with `SceneCompileError.unsupported` at `solver.solve_mode` |
+| `solve_mode="colored"` | `ColoredSolver` packs a scene folder, scene description or Swift model. Python and the C API also expose this mode. |
 | `articulated_contact_response`: `"immediate"` (default) or `"propagation"` | `SteelArticulatedContactResponse`: `.immediate`, `.propagation`, carried by `SteelSolverConfiguration` |
 
 ```swift
@@ -17,13 +17,9 @@ let bodySpace = try SteelMetalSolver(model: model, configuration: .propagation)
 let oracle   = try SteelCPUSolver(model: model, configuration: .propagation)
 ```
 
-**The colored mode** (`SteelSolveMode.colored`, Newton's `solve_mode="colored"`: contacts that
-share no responding body solved at the same time, for one world with many contacts) is
-`ColoredSolver` (Documentation/Colored.md), in the same library. It runs a scene packed from a
-scene description or a Newton scene folder: `steel-viewer <command> <path> --mode colored` and
-`steel-bench --mode colored <folder>`. It is a second solver, not an option of `SteelMetalSolver`:
-the demos, the C ABI and Python build solver models and stay serial, a scene compiled to a model
-that asks for colored is refused, and nothing falls back to serial in its place.
+The colored solver groups contacts that can be solved in parallel. Select it in Python with
+`solve_mode="colored"`, in the Viewer with `--mode colored`, or in `steel-bench` with
+`--mode colored`. [Colored solver](Colored.md)
 
 References below are `file:line` at the commits of this change. Newton sources are `skild-ai/newton`
 commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):
@@ -48,6 +44,24 @@ solver takes (the colored step packs it, `ColoredSceneInput(model:)`), or a scen
 colored step from its own source (a scene folder, a scene description), which may have no model.
 
 ## Parity matrix
+
+### Feature coverage
+
+This table compares the Metal implementation with `skild-ai/newton` at `8e248b6`.
+The evidence column distinguishes analytical checks, integration tests and trajectory replays.
+
+| Feature | Steel Metal behavior | Evidence or remaining limit |
+| --- | --- | --- |
+| Tree joints and drives | Fixed, free, ball, revolute, prismatic, D6 and distance joints. D6 supports per-axis targets and bounds. Distance bounds preserve tangential motion. | The five-D6 ragdoll loads and steps in the Viewer. Both solvers exclude cable joints. [Joint tests](../Tests/SteelMetalTests/SteelGeneralJointTests.swift) |
+| Mimics and loops | Scalar mimic rows and ball, revolute and weld closures, including edits to enabled rows. A hinge leaves axial rotation free. | Serial and colored tests exercise authored constraints. Colored replicas sharing one constraint table share edits. [Constraint edits](#editing-authored-constraints) |
+| Contact friction | Fixed-normal, bisection, De Saxcé and Coulomb-Newton on Metal. As in Newton, dense articulated rows use bisection for De Saxcé and fixed-normal for Coulomb-Newton. | Analytical tests check normal speed, impulse magnitude and slip direction. The CPU reference supports fixed-normal friction. [Contact tests](../Tests/SteelMetalTests/SteelContactParityTests.swift) |
+| Adhesion and angular friction | Metal supports tensile contact impulses and free-rigid rolling and torsional friction. | Holding and pull-off are tested. Articulated torsion and compliant contacts are available in colored mode. Serial still lacks both and Newton’s patch-impulse warm start. [Friction coverage](Friction.md) |
+| Articulated response | Serial immediate and propagation responses, plus colored propagation with contacts between links of one articulation. | Self-contact tests check the combined impulse and reaction. Colored supports contact-order coloring. Newton also offers longest-first ordering. The floating-base propagation replay differs at first contact. [Self-contact tests](../Tests/SteelMetalTests/SteelColoredSameArticulationPropagationTests.swift) |
+| Solver acceleration | Nesterov momentum and optional bilateral pre-elimination. Serial pre-elimination uses immediate response with zero velocity iterations. | Newton and Steel Metal both cap pre-elimination at eight rows per articulation. [Serial constraint tests](../Tests/SteelMetalTests/SteelSerialConstraintParityTests.swift) |
+| Sleeping | Supported contact islands sleep and wake. Closure owners and independent bodies are tracked separately. | Serial propagation with sleeping is rejected by both implementations. [Closure and sleep tests](../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift) |
+| Articulation size | Serial and colored Metal handle the tested 256-joint, 256-DOF articulation. | The 160-DOF analytical check covers both modes. The Metal model validator rejects an articulation exceeding its supported dimensions. [Boundary tests](../Tests/SteelMetalTests/SteelGeneralJointTests.swift) |
+| Python and force readback | Model construction, both solve modes, live mimic and loop edits, per-contact forces and parent-body wrenches. | Python tests exercise force signs, reset behavior and constraint edits. [Python parity tests](../python/tests/test_solver_parity.py) |
+| Trajectory agreement | Newton scene replays and one-step checks cover selected fixtures. | The passive and driven chains retain small one-step velocity residuals. The suite records these as expected failures. [Replay tests](../Tests/SteelNewtonSceneTests/GoldenReplayTests.swift) |
 
 Status: **same** (same algorithm), **equivalent** (same algorithm structure, differences listed),
 **missing**.

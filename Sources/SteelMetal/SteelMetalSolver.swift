@@ -502,7 +502,7 @@ public final class SteelMetalSolver {
             // two longest chains of different articulations, or one articulation's dofs.
             let parents = model.dofParentLocal
             var chain = [Int](repeating: 0, count: model.dofCount)
-            var longest = [Int]()
+            var longestInWorld = [Int](repeating: 0, count: model.worldCount)
             var need = 0
             for art in 0..<model.articulationCount {
                 let base = Int(model.articulationDofStart[art]), n = Int(model.articulationDofCount[art])
@@ -512,11 +512,11 @@ public final class SteelMetalSolver {
                     chain[d] = 1 + (parent >= 0 ? chain[base + parent] : 0)
                     deepest = max(deepest, chain[d])
                 }
-                longest.append(deepest)
-                need = max(need, min(n, 2 * deepest))
+                // A row can join two articulations only within the same world.
+                let world = Int(model.articulationWorld[art])
+                need = max(need, min(n, 2 * deepest), longestInWorld[world] + deepest)
+                longestInWorld[world] = max(longestInWorld[world], deepest)
             }
-            longest.sort(by: >)
-            need = max(need, longest.count > 1 ? longest[0] + longest[1] : (longest.first ?? 0))
             while blockDofs < need { blockDofs *= 2 }
             rowEntriesMax = need
         }

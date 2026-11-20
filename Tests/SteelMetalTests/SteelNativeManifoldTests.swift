@@ -63,6 +63,51 @@ final class SteelNativeManifoldTests: XCTestCase {
         }
     }
 
+    func testBoxWitnessSlotsSurviveExchangeOfReferenceFaces() throws {
+        let half = F3(repeating: 0.2)
+        let a = SteelSystemTests.freeBox(half: half, mass: 1, at: .zero)
+        let b = SteelSystemTests.freeBox(half: half, mass: 1, at: F3(0.04, 0.03, 0.399))
+        var model = SteelModel(articulations: [a, b], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.iterations = 0
+        let cpu = SteelCPUSolver(model: model, options: options)
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        let pair = try XCTUnwrap(cpu.pairBodyA.indices.first { cpu.pairBodyA[$0] == 0 && cpu.pairBodyB[$0] == 1 })
+        var state = SteelState(model: model)
+        gpu.upload(state)
+        let staged = gpu.bStaged.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        var previous: [Int: F3] = [:]
+        for angle: Float in [-0.001, 0.001, -0.001] {
+            let q = Quat(angle: angle, axis: F3(0, 1, 0))
+            state.q.replaceSubrange(10..<14, with: [q.imag.x, q.imag.y, q.imag.z, q.real])
+            // Move the box without clearing its contact history.
+            _ = state.q.withUnsafeBytes { memcpy(gpu.bQ.contents(), $0.baseAddress!, $0.count) }
+            gpu.invalidateMassMatrix()
+            cpu.prepareStep(state, dt: 1 / 120)
+            let contacts = cpu.collide(state)
+            try gpu.run(steps: 1, dt: 1 / 120)
+            XCTAssertEqual(contacts.count, 4)
+            let normal = angle < 0 ? F3(0, 0, 1) : q.act(F3(0, 0, 1))
+            var current: [Int: F3] = [:]
+            for contact in contacts {
+                XCTAssertLessThan(length(contact.normal - normal), 1e-6)
+                let entry = 4 * contact.identity
+                XCTAssertEqual(staged[entry + 2].w, 1)
+                let p = staged[entry]
+                XCTAssertLessThan(length(contact.pointA - F3(p.x, p.y, p.z)), 2e-6)
+                current[contact.identity - 8 * pair] = contact.pointA
+            }
+            if !previous.isEmpty {
+                XCTAssertEqual(Set(current.keys), Set(previous.keys))
+                for (slot, point) in current {
+                    XCTAssertLessThan(length(point - (try XCTUnwrap(previous[slot]))), 0.001)
+                }
+            }
+            previous = current
+        }
+    }
+
     func testClippingFeaturesSurviveReorderingAndReset() throws {
         let a = SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 10, at: F3(0, 0, 1))
         var b = SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 1.2))

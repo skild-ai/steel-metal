@@ -935,7 +935,12 @@ extension SteelCPUSolver {
         ]
         // Each vertex carries its two incident boundary planes. Clipping
         // preserves the common edge and adds the new reference side plane.
-        var boundary: [Int32] = [9, 3, 6, 12]
+        // Identify side planes by body and local axis so exchanging reference
+        // and incident faces preserves the identity of an overlap vertex.
+        let incidentOffset = refIsA ? 6 : 0
+        let up = Int32(1) << (incidentOffset + 2 * u), vp = Int32(1) << (incidentOffset + 2 * v)
+        let un = up << 1, vn = vp << 1
+        var boundary = [up | vp, un | vp, un | vn, up | vn]
         // Reference face axes/planes.
         var refAxis = 0
         var maxDot = -Float.greatestFiniteMagnitude
@@ -954,9 +959,10 @@ extension SteelCPUSolver {
             }
         }
         let refCenter = xr.position + axesR[refAxis] * halfR[refAxis] * refSign
-        var clipPlane = 4
+        let referenceOffset = refIsA ? 0 : 6
         for k in 0..<3 where k != refAxis {
             for sgn in [Float(1), -1] {
+                let clipPlane = referenceOffset + 2 * k + (sgn < 0 ? 1 : 0)
                 let planeN = axesR[k] * sgn
                 let planeD = simd_dot(planeN, xr.position) + halfR[k]
                 var out: [F3] = []
@@ -977,7 +983,6 @@ extension SteelCPUSolver {
                 }
                 poly = out
                 boundary = outBoundary
-                clipPlane += 1
                 if poly.isEmpty { return }
             }
         }
@@ -987,15 +992,15 @@ extension SteelCPUSolver {
         // The intersection of two quadrilaterals has at most eight vertices.
         // Retain every support extremum; a face quadrant is not a physical
         // reduction region when a small footprint lies entirely inside it.
-        var face: Int32 = refIsA ? 1 : 2
-        face += Int32(refAxis << 1) + (refSign < 0 ? 8 : 0)
-        face += Int32(incAxis << 4) + (incSign < 0 ? 64 : 0)
+        let refFace = 2 * refAxis + (refSign < 0 ? 1 : 0)
+        let incFace = 2 * incAxis + (incSign < 0 ? 1 : 0)
+        let face = Int32(refIsA ? 6 * refFace + incFace : 6 * incFace + refFace)
         var features = SIMD8<Int32>(repeating: 0)
         var kept: [(F3, Float)] = []
         for (i, point) in poly.enumerated() {
             let depth = simd_dot(planeN, point) - planeD
             if depth < margin {
-                features[kept.count] = (face << 8) | boundary[i]
+                features[kept.count] = (face << 12) | boundary[i]
                 kept.append((point, depth))
             }
         }

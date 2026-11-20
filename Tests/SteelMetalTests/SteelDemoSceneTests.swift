@@ -504,11 +504,28 @@ final class SteelDemoSceneTests: XCTestCase {
             Int(environment["STEEL_SCENE_STEPS"] ?? "")
             ?? (big ? 720 : 1200)
         let chunks = max(1, totalSteps / chunk)
-        // Preserve the original gate for ordinary scenes while allowing
-        // authored high-speed fixtures such as spinflight. Bounds remain
-        // per DOF so a fast rotor cannot mask an unrelated body's explosion.
-        let velocityCaps = compiled.initialState.qd.map {
-            max(Float(100), abs($0) * 1.05)
+        var velocityCaps = state.qd.map { max(Float(100), abs($0) * 1.05) }
+        // An asymmetric free rotor can exchange spin between world axes without
+        // gaining energy. Bound its speed using initial energy and angular momentum.
+        let rotors = model.freeRotationFlows.enumerated().filter { art, eligible in
+            let spin = Int(model.articulationDofStart[art]) + 3
+            return eligible && state.qd[spin..<spin + 3].contains { $0 != 0 }
+        }
+        if !rotors.isEmpty {
+            let initial = SteelCPUSolver(model: model, options: options).worldBodyStates(state)
+            for (art, _) in rotors {
+                let joint = Int(model.articulationJointStart[art])
+                let body = Int(model.jointChild[joint])
+                let spin = Int(model.jointQdStart[joint]) + 3
+                let inertia = model.bodyInertia[body] + F3(repeating: model.armature[spin])
+                let w = initial[body].pose.rotation.inverse.act(initial[body].angularVelocity)
+                // I² <= (Imin + Imax) I - Imin Imax for every principal moment.
+                // Thus ((Imin + Imax) * 2E - |L|²) / (Imin Imax) bounds |w|².
+                let lo = inertia.min(), hi = inertia.max()
+                let weight = (inertia / hi) * ((hi - inertia + F3(repeating: lo)) / lo)
+                let cap = max(100, 1.05 * sqrt(dot(weight, w * w)))
+                for axis in spin..<spin + 3 { velocityCaps[axis] = cap }
+            }
         }
 
         func checkChunk(_ done: Int) {
