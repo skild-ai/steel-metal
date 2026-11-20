@@ -22,26 +22,30 @@ final class SteelLiveEditRegressionTests: XCTestCase {
                                worlds: 1, gravity: F3(0, 0, -10))
         model.groundEnabled = true
         model.groundFriction = 0
-        let options = SteelOptions.newtonSteel
-        let gpu = try SteelMetalSolver(model: model, options: options)
-        // Both bodies were free when the solver was built, so its rows use the factored layout.
-        XCTAssertTrue(gpu.factorRows)
-        let cpu = SteelCPUSolver(model: model, options: options)
-        try gpu.setBodyPrescribed([0], prescribed: true)
-        try cpu.setBodyPrescribed([0], prescribed: true)
-        var expected = SteelState(model: model)
-        expected.qd[0] = 1
-        gpu.upload(expected)
-        var actual = expected
-        for _ in 0..<60 { try cpu.stepChecked(&expected, dt: dt) }
-        try gpu.run(steps: 60, dt: dt)
-        gpu.download(into: &actual)
-        XCTAssertEqual(expected.qd[0], 1, accuracy: 1e-6)
-        XCTAssertEqual(actual.qd[0], 1, accuracy: 1e-6)
-        // Friction (0.5 g) brings the box up to the platform's speed within 0.2 s.
-        XCTAssertEqual(expected.qd[6], 1, accuracy: 0.02)
-        XCTAssertEqual(actual.qd[6], expected.qd[6], accuracy: 0.02)
-        XCTAssertEqual(actual.q[7], expected.q[7], accuracy: 0.005)
+        var trees = SteelOptions()
+        trees.integrator = .semiImplicitEuler
+        for options in [SteelOptions.newtonSteel, trees] {
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            // Both bodies were free when the solver was built, so its rows use the factored layout
+            // (Newton friction) or the contact-tree accelerator (Steel friction).
+            XCTAssertTrue(options.frictionModel == .steelMetal ? gpu.contactTrees != nil : gpu.factorRows)
+            let cpu = SteelCPUSolver(model: model, options: options)
+            try gpu.setBodyPrescribed([0], prescribed: true)
+            try cpu.setBodyPrescribed([0], prescribed: true)
+            var expected = SteelState(model: model)
+            expected.qd[0] = 1
+            gpu.upload(expected)
+            var actual = expected
+            for _ in 0..<60 { try cpu.stepChecked(&expected, dt: dt) }
+            try gpu.run(steps: 60, dt: dt)
+            gpu.download(into: &actual)
+            XCTAssertEqual(expected.qd[0], 1, accuracy: 1e-6)
+            XCTAssertEqual(actual.qd[0], 1, accuracy: 1e-6)
+            // Friction (0.5 g) brings the box up to the platform's speed within 0.2 s.
+            XCTAssertEqual(expected.qd[6], 1, accuracy: 0.02)
+            XCTAssertEqual(actual.qd[6], expected.qd[6], accuracy: 0.02)
+            XCTAssertEqual(actual.q[7], expected.q[7], accuracy: 0.005)
+        }
     }
 
     func testCPUMatchingUnderSteelFrictionKeepsNoWarmNormals() throws {
