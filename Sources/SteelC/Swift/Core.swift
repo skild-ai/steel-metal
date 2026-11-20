@@ -925,7 +925,7 @@ final class SteelSimulation {
                 for (index, terrain) in builder.heightfields.enumerated() {
                     let leaves = 2 * (terrain.field.columns - 1) * (terrain.field.rows - 1)
                     model.contactShapeSources.append(contentsOf: repeatElement(start + index, count: leaves))
-                    model.contactTerrainGrids.append(contentsOf: repeatElement(terrain.field.contactGrid(frame: terrain.pose.transform), count: leaves))
+                    model.contactTerrainGrids.append(contentsOf: repeatElement(terrain.field.contactGrid(frame: terrain.pose.transform) as SteelTerrainContactGrid?, count: leaves))
                 }
             }
             if options.speculativeContactGapMax != nil || builder.groundContactGap != nil || builder.shapes.contains(where: { $0.contactGap != nil })

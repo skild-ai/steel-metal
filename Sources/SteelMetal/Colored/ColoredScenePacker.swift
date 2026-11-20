@@ -694,7 +694,7 @@ public enum ColoredScenePacker {
         // Bounding radius about the centre of mass, the scale friction anchors are matched at.
         let hullRadii = hulls.map { hull in
             let v = hull.vertices
-            return (0..<hull.vertexCount).reduce(0.0) { reach, i in
+            return (0..<hull.vertexCount).reduce(0.0) { (reach: Double, i: Int) -> Double in
                 max(reach, length(Double(v[3 * i]), Double(v[3 * i + 1]), Double(v[3 * i + 2])))
             }
         }
