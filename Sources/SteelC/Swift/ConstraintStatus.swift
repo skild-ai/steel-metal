@@ -52,6 +52,7 @@ public func steelConstraintOverflow(_ sim: OpaquePointer?, _ flags: UnsafeMutabl
         let solver = try unbox(sim, SteelSimulation.self)
         guard let flags, Int(count) == solver.worlds + 1 else { throw SteelCError.invalid("expected worlds + 1 overflow flags") }
         let values = try solver.capacityFlags(snapshot: false)
+        guard values.count == Int(count) else { throw SteelCError.invalid("the solver has \(values.count) overflow flags, expected \(count)") }
         flags.update(from: values, count: values.count)
     }
 }

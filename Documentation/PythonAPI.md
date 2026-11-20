@@ -676,6 +676,9 @@ kind `"approximated"`), `NotAvailableError` (no importer for the suffix). Suppor
 format and what each ignores: Documentation/Assets.md.
 
 Newton scene folders load through the native scene reader. Pass the directory or its `scene.json` file.
+A folder with several worlds requires `world=k`, which loads that world (with the shared scenery) as a
+one-world model; `Sim(model, worlds=N)` replicates it. Loading such a folder without `world=` raises
+`InvalidArgumentError`.
 
 ## Controllers
 

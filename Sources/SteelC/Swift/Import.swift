@@ -92,6 +92,11 @@ final class SteelImportedModel {
             do {
                 let scene = try SteelScene.load(from: url)
                 let converted = try NewtonSceneConversion.description(of: scene, lenient: lenient, acceptsColoredSolveMode: true)
+                let worlds = converted.description.worldCount
+                guard sourceWorld != nil || worlds <= 1 else {
+                    throw SteelCError.invalid(
+                        "this scene folder has \(worlds) worlds; load one with world=k (0..<\(worlds)) and replicate it with Sim(worlds=...)")
+                }
                 let local = try sourceWorld.map { try converted.description.localWorld($0) } ?? converted.description
                 return try SteelImportedModel(
                     description: local.scaled(by: Double(scale)),

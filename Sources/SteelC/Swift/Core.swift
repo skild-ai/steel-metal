@@ -859,6 +859,10 @@ final class SteelSimulation {
             case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
             default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
             }
+            // Loading selects one world of a multi-world folder, so the sim's worlds are replicas.
+            guard imported.description.worldCount == 1 else {
+                throw SteelCError.invalid("a loaded model must hold one world; load a scene folder with world=k")
+            }
             let compiled = try compileImported(imported, worlds: worlds, contacts: contacts)
             var model = compiled.model
             principalRotation = compiled.principalRotation
