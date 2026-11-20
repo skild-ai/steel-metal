@@ -20,8 +20,6 @@ extension steel_solver_overrides {
         }
         if !contact_matching_pos_threshold.isNaN { options.matchPositionThreshold = contact_matching_pos_threshold }
         if !contact_matching_normal_dot_threshold.isNaN { options.matchNormalDotThreshold = contact_matching_normal_dot_threshold }
-        guard options.matchPositionThreshold.isFinite && options.matchPositionThreshold >= 0,
-              (-1...1).contains(options.matchNormalDotThreshold) else { throw SteelCError.invalid("invalid contact_matching thresholds") }
         if body_pair_reduction != -1 {
             guard (0...1).contains(body_pair_reduction) else { throw SteelCError.invalid("invalid body_pair_reduction") }
             options.contactReductionPolicy = body_pair_reduction == 1 ? .spatialExtremes : .allWitnesses
@@ -31,9 +29,9 @@ extension steel_solver_overrides {
             options.reduceHeightfieldContacts = reduce_heightfield_contacts == 1
         }
         if !body_pair_cell_size.isNaN {
-            guard body_pair_cell_size.isFinite && body_pair_cell_size > 0 else { throw SteelCError.invalid("body_pair_cell_size must be finite and positive") }
             options.contactReductionCellSize = body_pair_cell_size
         }
+        if let reason = options.contactPreparationError { throw SteelCError.invalid(reason) }
         if deterministic != -1 {
             guard let mode = SteelDeterminism(rawValue: deterministic) else {
                 throw SteelCError.invalid("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")

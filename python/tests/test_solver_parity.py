@@ -1024,6 +1024,21 @@ def test_predictive_terrain_bounds_contacts_and_rejects_departure(mode):
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
+@pytest.mark.parametrize("settings, message", [
+    ({"contact_matching_body_frame": True}, "contact_matching_body_frame"),
+    ({"contact_matching_pos_threshold": .02}, "contact_matching_pos_threshold"),
+    ({"contact_matching_normal_dot_threshold": .9}, "contact_matching_normal_dot_threshold"),
+    ({"contact_matching": "latest", "contact_matching_pos_threshold": 1e30}, "contact_matching_pos_threshold"),
+    ({"contact_matching": "latest", "contact_matching_pos_threshold": 1e-100}, "contact_matching_pos_threshold"),
+    ({"body_pair_reduction": False, "body_pair_cell_size": .5}, "body_pair_cell_size"),
+])
+def test_contact_preparation_rejects_inactive_or_unrepresentable_settings(mode, settings, message):
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
+    with pytest.raises(sm.InvalidArgumentError, match=message):
+        sm.Sim(model, 1, solve_mode=mode, **settings)
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
 @pytest.mark.parametrize("matching", ["latest", "sticky"])
 def test_geometric_match_reports_persistence_and_reset(mode, matching):
     model = sm.Model(ground=sm.Ground(), gravity=(0., 0., 0.)).add_articulation([
@@ -1089,7 +1104,7 @@ def test_compound_body_reduction_keeps_material_boundaries(mode):
         model = sm.Model(ground=sm.Ground()).add_articulation([sm.Link(joint="free", parent_anchor=sm.Pose((0.,0.,.097)),
             colliders=[sm.Collider(sm.Sphere(.1), pose=sm.Pose((x,y,0.)), friction=middle if i==4 else .1)
                        for i,(x,y) in enumerate(positions)])])
-        with sm.Sim(model, 1, solve_mode=mode, preset="newton", body_pair_cell_size=2., body_pair_reduction=grouped,
+        with sm.Sim(model, 1, solve_mode=mode, preset="newton", body_pair_cell_size=2. if grouped else None, body_pair_reduction=grouped,
                     observables=["contact_f"]) as sim:
             sim.step()
             return len(sim.contact_forces)
@@ -1133,7 +1148,7 @@ def test_heightfield_reduction_preserves_large_support_patch(mode):
     def measure(reduced, grouped):
         capacity = {"max_contact_pairs_per_world": 256, "max_rows_per_world": 1024} if mode == "serial" else {}
         with sm.Sim(model,1, dt=.005, solve_mode=mode, preset="newton", iterations=20, observables=["contact_f"],
-                    reduce_heightfield_contacts=reduced, body_pair_reduction=grouped, body_pair_cell_size=2., **capacity) as sim:
+                    reduce_heightfield_contacts=reduced, body_pair_reduction=grouped, body_pair_cell_size=2. if grouped else None, **capacity) as sim:
             sim.step()
             c = sim.contact_forces
             assert set(np.where(c["body_a"] == 0, c["shape_b"], c["shape_a"])) == {1}

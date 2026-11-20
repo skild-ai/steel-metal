@@ -64,6 +64,29 @@ final class SteelContactParityTests: XCTestCase {
         XCTAssertEqual(try detect([(0.0002, 5)]).current.map(\.previousIndex), [-1])
     }
 
+    func testContactMatchingUsesLiveDistanceAndRejectsChangingAllocation() throws {
+        var model = freeBody()
+        model.contactBodyOfShape = [0, -1]
+        var options = SteelOptions.newtonSteel
+        options.contactMatching = .latest
+        let solver = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+        solver.upload(SteelState(model: model))
+        func detect(at x: Float) throws -> [Int] {
+            let point = F3(x, 0, 0)
+            try solver.run(steps: 1, dt: dt, contacts: pointContact(bodyPoint: point, worldPoint: point))
+            return try solver.contactMatchReport().current.map(\.previousIndex)
+        }
+        XCTAssertEqual(try detect(at: 0), [-1])
+        XCTAssertEqual(try detect(at: 0.002), [-2])
+        solver.options.matchPositionThreshold = 0.003
+        XCTAssertEqual(try detect(at: 0.004), [0])
+        solver.options.matchPositionThreshold = SteelContactMatching.defaultPositionThreshold
+        solver.options.contactMatching = .disabled
+        XCTAssertThrowsError(try detect(at: 0.004)) {
+            XCTAssertTrue(String(describing: $0).contains("at solver construction"))
+        }
+    }
+
     func testStickyReplaysBothBodyWitnessesOnlyOnTouchingContacts() throws {
         var model = freeBody()
         model.contactBodyOfShape = [0, -1]

@@ -312,11 +312,12 @@ extension ColoredSceneInput.Options {
             if mode == .sticky && value("body_pair_reduction") == nil { contactReductionPolicy = .allWitnesses }
         }
         matchBodyFrame = isOn("contact_matching_body_frame")
-        matchPositionThreshold = Float(try number("contact_matching_pos_threshold", or: 0.0005))
-        matchNormalDotThreshold = Float(try number("contact_matching_normal_dot_threshold", or: 0.995))
+        matchPositionThreshold = try solver.matchPositionThreshold()
+        if let dot = solver.number("contact_matching_normal_dot_threshold") { matchNormalDotThreshold = Float(dot) }
         if value("body_pair_reduction") != nil { contactReductionPolicy = isOn("body_pair_reduction") ? .spatialExtremes : .allWitnesses }
         reduceHeightfieldContacts = value("reduce_heightfield_contacts") == nil || isOn("reduce_heightfield_contacts")
-        bodyPairCellSize = try number("body_pair_cell_size", or: 0.06)
+        if let cell = solver.number("body_pair_cell_size") { bodyPairCellSize = cell }
+        if let reason = contactPreparationError { throw ColoredSceneError.unsupported(reason) }
 
         momentum = isOn("nesterov_momentum")
         propagationSameArticulationRows = try number("propagation_same_articulation_rows", or: 0) != 0

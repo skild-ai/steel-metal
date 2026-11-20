@@ -35,6 +35,18 @@ extension SteelScene {
     }
 }
 
+extension SceneSolverOptions {
+    func matchPositionThreshold() throws -> Float {
+        guard let value = number("contact_matching_pos_threshold") else { return SteelContactMatching.defaultPositionThreshold }
+        let position = Float(value)
+        guard value == 0 || position != 0 else {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver.contact_matching_pos_threshold",
+                                                      "value underflows the solver's Float distance"))
+        }
+        return position
+    }
+}
+
 extension SteelRowSchedule {
     init?(newtonName: String) {
         switch newtonName {
@@ -172,15 +184,15 @@ extension SceneCompiler {
         }
         if let value = string("contact_matching") {
             if let mode = SteelContactMatching(newton: value) { o.contactMatching = mode }
-            else { try reject("contact_matching", "expected disabled, latest or sticky") }
+            else { throw SceneCompileError.unsupported(.init(.solverOption, "solver.contact_matching", "expected disabled, latest or sticky")) }
         }
         o.matchBodyFrame = bool("contact_matching_body_frame") ?? false
-        o.matchPositionThreshold = Float(number("contact_matching_pos_threshold") ?? 0.0005)
-        o.matchNormalDotThreshold = Float(number("contact_matching_normal_dot_threshold") ?? 0.995)
+        o.matchPositionThreshold = try scene.solver.matchPositionThreshold()
+        if let dot = number("contact_matching_normal_dot_threshold") { o.matchNormalDotThreshold = Float(dot) }
         if let grouped = bool("body_pair_reduction") { o.contactReductionPolicy = grouped ? .spatialExtremes : .allWitnesses }
-        if let cell = number("body_pair_cell_size") {
-            if Float(cell).isFinite && Float(cell) > 0 { o.contactReductionCellSize = Float(cell) }
-            else { try reject("body_pair_cell_size", "must be finite and positive") }
+        if let cell = number("body_pair_cell_size") { o.contactReductionCellSize = Float(cell) }
+        if let reason = o.contactPreparationError {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver", reason))
         }
         o.reduceHeightfieldContacts = bool("reduce_heightfield_contacts") ?? true
         o.iterations = scene.document.iterations

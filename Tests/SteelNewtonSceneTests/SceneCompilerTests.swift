@@ -594,6 +594,29 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
+    func testContactMatchingAndReductionRejectIneffectiveSettingsOnBothImporters() throws {
+        let cases: [(JSON, String)] = [
+            (["contact_matching": "nearest"], "contact_matching"),
+            (["contact_matching_body_frame": true], "contact_matching_body_frame"),
+            (["contact_matching_pos_threshold": 0.01], "contact_matching_pos_threshold"),
+            (["contact_matching_normal_dot_threshold": 0.9], "contact_matching_normal_dot_threshold"),
+            (["contact_matching": "latest", "contact_matching_pos_threshold": 1e30], "contact_matching_pos_threshold"),
+            (["contact_matching": "latest", "contact_matching_pos_threshold": 1e-100], "contact_matching_pos_threshold"),
+            (["body_pair_reduction": false, "body_pair_cell_size": 0.5], "body_pair_cell_size"),
+        ]
+        for (settings, key) in cases {
+            let input = try scene("box_drop") { $0["solver"] = settings }
+            for lenient in [false, true] {
+                XCTAssertThrowsError(try NewtonSceneConversion.description(of: input, lenient: lenient)) {
+                    XCTAssertTrue(String(describing: $0).contains(key), "\($0)")
+                }
+            }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: input)) {
+                XCTAssertTrue(String(describing: $0).contains(key), "\($0)")
+            }
+        }
+    }
+
     func testTorsionDeviceSelectionFailsClosedOnBothNewtonImporters() throws {
         for mode in ["colored", "serial"] {
             for enabled: Bool? in [false, nil, true] {

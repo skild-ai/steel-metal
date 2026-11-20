@@ -38,6 +38,16 @@ public enum SteelContactReductionPolicy: Int, Sendable {
     case allWitnesses
     case supportPolygon
     case spatialExtremes
+
+    public static let defaultCellSize = 0.06
+
+    func cellSizeError(_ size: Float) -> String? {
+        guard size.isFinite, size > 0 else { return "body_pair_cell_size must be finite and positive" }
+        if self != .spatialExtremes && size != Float(Self.defaultCellSize) {
+            return "body_pair_cell_size requires spatial body-pair reduction"
+        }
+        return nil
+    }
 }
 
 /// Raw shape coefficients retained when a contact dimension suppresses angular rows.

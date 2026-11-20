@@ -121,13 +121,7 @@ extension SteelModel {
         _ options: SteelOptions, response: SteelArticulatedContactResponse
     ) -> String? {
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
-        if options.contactMatching != .disabled {
-            guard options.matchPositionThreshold.isFinite && options.matchPositionThreshold >= 0,
-                  (-1...1).contains(options.matchNormalDotThreshold) else { return "invalid contact matching thresholds" }
-            if options.contactMatching == .sticky && options.contactReductionPolicy == .spatialExtremes {
-                return "sticky contact matching is incompatible with body-pair reduction"
-            }
-        }
+        if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
         if !contactShapeAngularFriction.isEmpty && (contactShapeAngularFriction.count != contactBodyOfShape.count
             || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {

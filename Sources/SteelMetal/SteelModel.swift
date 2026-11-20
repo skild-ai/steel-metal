@@ -773,15 +773,20 @@ public struct SteelOptions: Sendable {
         set { contactReductionPolicy = newValue ? .supportPolygon : .allWitnesses }
     }
     /// Width of a body-pair reduction cell in meters.
-    public var contactReductionCellSize: Float = 0.06
+    public var contactReductionCellSize = Float(SteelContactReductionPolicy.defaultCellSize)
     /// Reduce each heightfield/convex pair across all of its terrain triangles.
     public var reduceHeightfieldContacts = true
     /// Maximum clearance admitted by Newton's witness-velocity prediction, in metres.
     public var speculativeContactGapMax: Float? = nil
     public var contactMatching: SteelContactMatching = .disabled
-    public var matchPositionThreshold: Float = 0.0005
-    public var matchNormalDotThreshold: Float = 0.995
+    public var matchPositionThreshold = SteelContactMatching.defaultPositionThreshold
+    public var matchNormalDotThreshold = SteelContactMatching.defaultNormalDotThreshold
     public var matchBodyFrame = false
+    public var contactPreparationError: String? {
+        contactMatching.configurationError(position: matchPositionThreshold, normalDot: matchNormalDotThreshold,
+                                           bodyFrame: matchBodyFrame, reduction: contactReductionPolicy)
+            ?? contactReductionPolicy.cellSizeError(contactReductionCellSize)
+    }
     /// Contact friction law. `.newtonFixedNormal` is Newton's
     /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
     public var frictionModel: SteelFrictionModel = .steelMetal

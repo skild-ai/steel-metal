@@ -219,10 +219,7 @@ public enum ColoredScenePacker {
         guard joints.allSatisfy({ $0.articulation < 0 || $0.loopEnabled }) else {
             throw ColoredSceneError.unsupported("disabling an articulation tree joint")
         }
-        if options.contactReductionPolicy == .spatialExtremes,
-           !options.bodyPairCellSize.isFinite || Float(options.bodyPairCellSize) <= 0 || !Float(options.bodyPairCellSize).isFinite {
-            throw ColoredSceneError.unsupported("contact reduction requires a finite, positive cell size")
-        }
+        if let reason = options.contactPreparationError { throw ColoredSceneError.unsupported(reason) }
         let bodyCount = input.bodies.count, jointCount = joints.count
         let substeps = input.substeps, iterations = input.iterations
         guard substeps <= Capacity.substeps else {
@@ -503,9 +500,6 @@ public enum ColoredScenePacker {
             throw ColoredSolverError.scene("speculative_contact_gap_max must be finite and nonnegative")
         }
         let matching = options.contactMatching != .disabled
-        if options.contactMatching == .sticky && options.contactReductionPolicy == .spatialExtremes {
-            throw ColoredSceneError.unsupported("sticky contact matching is incompatible with body-pair reduction")
-        }
         let matchShapeTable = reserve("SF_MATCH_SHAPE", matching ? shapeCount : 0, in: &floatOffsets)
         let terrainTable = reserve("SF_TERRAIN", hasTerrain ? shapeCount * 4 : 0, in: &floatOffsets)
         let shapeTable = reserve("SF_SHAPE", shapeCount * 7, in: &floatOffsets)

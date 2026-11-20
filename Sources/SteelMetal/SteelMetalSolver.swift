@@ -1218,9 +1218,6 @@ public final class SteelMetalSolver {
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
         let pairWorkCapacity = max(warmPairCapacity, 1)
         if options.contactMatching != .disabled {
-            if options.contactMatching == .sticky && options.contactReductionPolicy == .spatialExtremes {
-                throw SteelConfigurationError.unsupported("sticky contact matching is incompatible with body-pair reduction")
-            }
             contactMatcher = try SteelContactMatcher(device: dev, capacity: pairWorkCapacity * Self.slotsPerPair, options: options)
             let bodies = model.bodyCount / model.worldCount
             let builtin = (0..<bodies).map { Int32(model.builtInShapeID(body: $0)) } +
@@ -2321,6 +2318,14 @@ public final class SteelMetalSolver {
         }
         if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
+        }
+        guard (options.contactMatching != .disabled) == (contactMatcher != nil) else {
+            throw SteelConfigurationError.unsupported("enable or disable contact_matching at solver construction")
+        }
+        if let matcher = contactMatcher {
+            matcher.parameters.squaredDistance = options.matchPositionThreshold * options.matchPositionThreshold
+            matcher.parameters.normalDot = options.matchNormalDotThreshold
+            matcher.parameters.bodyFrame = options.matchBodyFrame ? 1 : 0
         }
         if let reason = model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)

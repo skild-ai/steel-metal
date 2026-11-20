@@ -259,12 +259,18 @@ public struct ColoredSceneInput: Sendable {
         public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0
         public var speculativeScale = 1.0, gapGate = 1e30
         public var contactReductionPolicy: SteelContactReductionPolicy = .spatialExtremes
-        public var bodyPairCellSize = 0.06
+        public var bodyPairCellSize = SteelContactReductionPolicy.defaultCellSize
         public var reduceHeightfieldContacts = true
         public var speculativeContactGapMax: Float?
         public var contactMatching: SteelContactMatching = .disabled
-        public var matchPositionThreshold: Float = 0.0005, matchNormalDotThreshold: Float = 0.995
+        public var matchPositionThreshold = SteelContactMatching.defaultPositionThreshold
+        public var matchNormalDotThreshold = SteelContactMatching.defaultNormalDotThreshold
         public var matchBodyFrame = false
+        public var contactPreparationError: String? {
+            contactMatching.configurationError(position: matchPositionThreshold, normalDot: matchNormalDotThreshold,
+                                               bodyFrame: matchBodyFrame, reduction: contactReductionPolicy)
+                ?? contactReductionPolicy.cellSizeError(Float(bodyPairCellSize))
+        }
         /// How soft a closure is: its compliance as a fraction of its bodies' response.
         public var closureCompliance = 0.02
 

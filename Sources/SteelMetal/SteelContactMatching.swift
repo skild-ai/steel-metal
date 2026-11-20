@@ -5,6 +5,27 @@ import SteelCore
 public enum SteelContactMatching: Int32, Sendable {
     case disabled, latest, sticky
 
+    public static let defaultPositionThreshold: Float = 0.0005
+    public static let defaultNormalDotThreshold: Float = 0.995
+
+    func configurationError(position: Float, normalDot: Float, bodyFrame: Bool,
+                            reduction: SteelContactReductionPolicy) -> String? {
+        // Both the CPU and Metal compare squared distances in Float.
+        guard position >= 0, position == 0 || (position * position).isNormal else {
+            return "contact_matching_pos_threshold must be nonnegative with a representable squared distance"
+        }
+        guard (-1...1).contains(normalDot) else { return "contact_matching_normal_dot_threshold must lie in [-1, 1]" }
+        if self == .disabled {
+            if bodyFrame { return "contact_matching_body_frame requires latest or sticky contact_matching" }
+            if position != Self.defaultPositionThreshold { return "contact_matching_pos_threshold requires latest or sticky contact_matching" }
+            if normalDot != Self.defaultNormalDotThreshold { return "contact_matching_normal_dot_threshold requires latest or sticky contact_matching" }
+        }
+        if self == .sticky && reduction == .spatialExtremes {
+            return "sticky contact matching is incompatible with body-pair reduction"
+        }
+        return nil
+    }
+
     public init?(newton value: String) {
         switch value {
         case "disabled": self = .disabled
@@ -162,10 +183,8 @@ final class SteelContactMatcher {
 
     init(device: MTLDevice, capacity: Int, options: SteelOptions) throws {
         self.capacity = capacity
-        guard capacity > 0, capacity <= min(Int(Int32.max) / 2, device.maxBufferLength / (Self.words * 4)),
-              options.matchPositionThreshold.isFinite && options.matchPositionThreshold >= 0,
-              (-1...1).contains(options.matchNormalDotThreshold) else {
-            throw SteelConfigurationError.unsupported("invalid geometric contact matching thresholds or capacity")
+        guard capacity > 0, capacity <= min(Int(Int32.max) / 2, device.maxBufferLength / (Self.words * 4)) else {
+            throw SteelConfigurationError.unsupported("invalid geometric contact matching capacity")
         }
         parameters = SteelMatchParameters(capacity: UInt32(capacity), squaredDistance: options.matchPositionThreshold * options.matchPositionThreshold,
                                          normalDot: options.matchNormalDotThreshold, bodyFrame: options.matchBodyFrame ? 1 : 0)

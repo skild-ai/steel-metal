@@ -360,8 +360,10 @@ class Sim:
             raise InvalidArgumentError("speculative_contact_gap_max must be finite and nonnegative")
         if contact_matching is not None and contact_matching not in matching_modes:
             raise InvalidArgumentError("contact_matching must be 'disabled', 'latest' or 'sticky'")
-        if contact_matching_pos_threshold is not None and not (np.isfinite(contact_matching_pos_threshold) and contact_matching_pos_threshold >= 0):
-            raise InvalidArgumentError("contact_matching_pos_threshold must be finite and nonnegative")
+        if contact_matching_pos_threshold is not None:
+            position = ctypes.c_float(contact_matching_pos_threshold).value
+            if not np.isfinite(position) or position < 0 or (position == 0 and contact_matching_pos_threshold != 0):
+                raise InvalidArgumentError("contact_matching_pos_threshold must be a representable nonnegative float")
         if contact_matching_normal_dot_threshold is not None and not (-1 <= contact_matching_normal_dot_threshold <= 1):
             raise InvalidArgumentError("contact_matching_normal_dot_threshold must lie in [-1, 1]")
         if contact_matching == "sticky" and body_pair_reduction:

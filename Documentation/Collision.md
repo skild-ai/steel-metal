@@ -321,6 +321,10 @@ convex face manifolds fit the eight slots per narrow-phase pair. Heightfields co
 across triangle pairs and reduce them by authored terrain/convex pair, using six extreme points
 and the deepest point in each occupied normal bin, plus the deepest point per terrain-local voxel.
 The optional body-pair reducer groups touching points by material, contact normal and position.
+A custom `body_pair_cell_size` requires spatial body-pair reduction. Selecting `latest` or
+`sticky` matching enables the body-frame and distance/normal threshold settings. Both Metal
+routes reject nondefault settings for a disabled matcher. The position threshold is measured in
+metres and its square must fit the solver's Float distance comparison. Zero is valid.
 
 For sampled convex face manifolds, the colored detector follows Newton’s feature-scale clipping
 rule. It estimates each face width as projected area divided by its longest bounding-box extent
