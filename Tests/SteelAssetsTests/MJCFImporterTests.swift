@@ -61,6 +61,20 @@ final class MJCFImporterTests: XCTestCase {
         }
     }
 
+    func testGeomGapAndMarginMapIndependently() throws {
+        let xml = """
+            <mujoco><worldbody>
+                <geom name="both" type="box" size=".1 .1 .01" gap=".003" margin=".02"/>
+                <geom name="margin" type="box" size=".1 .1 .01" margin="-.004"/>
+                <geom name="gap" type="box" size=".1 .1 .01" gap=".005"/>
+            </worldbody></mujoco>
+            """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let geoms = ["both", "margin", "gap"].map { name in scene.shapes.first { $0.name == name }! }
+        XCTAssertEqual(geoms.map(\.gap), [0.003, 0.001, 0.005])
+        XCTAssertEqual(geoms.map(\.surfaceMargin), [0.02, -0.004, 0])
+    }
+
     func testImportsAdhesiveGeomDefaults() throws {
         let xml = """
             <mujoco>

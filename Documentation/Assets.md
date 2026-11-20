@@ -157,7 +157,7 @@ cylinders and boxes between two points; `autolimits` (default true) turns a rang
 | inertia from geoms when `<inertial>` is absent | density (default 1000) or `mass`; closed meshes by their volume, open ones by their hull |
 | `<joint>` hinge, slide, ball, free; `<freejoint>` | revolute, prismatic, ball, free; range, limited, damping, armature, stiffness, springref, ref, frictionloss (Coulomb joint friction) |
 | several joints in one body | a chain through massless frames (reported) |
-| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid, mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide, and torsional/rolling with condim > 3), margin -> gap, rgba / material color; contype = conaffinity = 0 -> drawn only |
+| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid, mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide, and torsional/rolling with condim > 3), gap -> gap, margin -> surface margin, rgba / material color; contype = conaffinity = 0 -> drawn only |
 | `<actuator>` `position` (kp, kv, forcerange), `velocity` (kv), `motor` (gear, ctrlrange) on joints | position or velocity drives on the dof; motors are listed as force actuators |
 | `<equality>` `connect` and `weld` | body or named site endpoints, explicit weld reference position/orientation and initial enabled state. A zero torque scale leaves rotation free. |
 | `<equality><joint>` between scalar joints | toggleable mimic with constant and linear polynomial terms, including slide scaling |

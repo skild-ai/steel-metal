@@ -165,8 +165,9 @@ extension MJCFBuilder {
             report.convert(path, "condim", "frictionless contact (condim 1) collides with friction 0")
             s.material.friction = 0
         }
+        // As Newton's import_mjcf: gap is the detection distance, margin the surface offset.
         if let gap = try a.number("gap") { s.gap = max(gap, 0) }
-        else if let margin = try a.number("margin") { s.gap = max(margin, 0) }
+        if let margin = try a.number("margin") { s.surfaceMargin = margin }
         if let force = try a.number("adhesion") {
             guard force >= 0 && force <= Double(Float.greatestFiniteMagnitude) / 2 else {
                 throw a.invalid("adhesion", "must be finite and non-negative [N]")
