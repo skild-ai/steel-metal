@@ -63,4 +63,29 @@ final class SteelLiveEditRegressionTests: XCTestCase {
         for _ in 0..<2 { try cpu.step(&state, contacts: stream, dt: dt) }
         XCTAssertEqual(try cpu.contactMatchReport().current.map(\.previousIndex), [0])
     }
+
+    func testInfiniteLiveDepenetrationSpeedRemovesTheGlobalCap() throws {
+        let ball = SteelBody(mass: 1, inertia: F3(repeating: 0.004), shape: .sphere(radius: 0.1))
+        var model = SteelModel(articulations: [free(ball, at: F3(0, 0, 0.08))], worlds: 2, gravity: .zero)
+        model.groundEnabled = true
+        var options = SteelOptions.newtonSteel
+        options.maxDepenetrationVelocity = 0.1
+        let initial = SteelState(model: model)
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        let cpu = SteelCPUSolver(model: model, options: options)
+        for edit: Float in [.infinity, 0] {
+            try gpu.updateBodyMotion([1], SteelBodyMotionUpdate(maxDepenetrationSpeed: edit))
+            try cpu.updateBodyMotion([1], SteelBodyMotionUpdate(maxDepenetrationSpeed: edit))
+            gpu.upload(initial)
+            try gpu.run(steps: 1, dt: dt)
+            var actual = initial, expected = initial
+            gpu.download(into: &actual)
+            try cpu.stepChecked(&expected, dt: dt)
+            for state in [expected, actual] {
+                // World 0 keeps the global 0.1 m/s cap; world 1 recovers its 2 cm at the bias rate.
+                XCTAssertEqual(state.qd[2], 0.1, accuracy: 1e-4, "edit \(edit)")
+                XCTAssertGreaterThan(state.qd[8], 0.15, "edit \(edit)")
+            }
+        }
+    }
 }

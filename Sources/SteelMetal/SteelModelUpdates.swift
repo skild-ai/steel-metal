@@ -52,6 +52,11 @@ public struct SteelBodyMotionUpdate: Sendable {
 
     // The native body tables use zero for an unbounded speed.
     static func bound(_ v: Float) -> Float { v.isFinite ? v : 0 }
+
+    // Zero in the depenetration column means "the global cap", so an unbounded edit stores a
+    // large finite cap (fast math keeps away from infinities), as colored's no-cap value does.
+    static let unboundedDepenetration: Float = 1e20
+    static func depenetrationBound(_ v: Float) -> Float { v > 0 && v.isFinite ? v : unboundedDepenetration }
 }
 
 /// Optional changes to the body-local center of mass and the two joint attachment frames.
@@ -394,7 +399,7 @@ extension SteelModel {
         for b in bodies {
             if let v = update.linearDamping { edited.bodyMotionParameters[b].y = v }
             if let v = update.angularDamping { edited.bodyMotionParameters[b].x = v }
-            if let v = update.maxDepenetrationSpeed { edited.bodyMotionParameters[b].z = SteelBodyMotionUpdate.bound(v) }
+            if let v = update.maxDepenetrationSpeed { edited.bodyMotionParameters[b].z = SteelBodyMotionUpdate.depenetrationBound(v) }
             if let v = update.maxLinearSpeed { edited.bodySpeedLimits[b].x = SteelBodyMotionUpdate.bound(v) }
             if let v = update.maxAngularSpeed { edited.bodySpeedLimits[b].y = SteelBodyMotionUpdate.bound(v) }
             guard update.maxLinearSpeed != nil || update.maxAngularSpeed != nil,
