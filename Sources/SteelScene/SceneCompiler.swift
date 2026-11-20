@@ -40,7 +40,7 @@ public enum SceneCompiler {
 
 /// One compilation: the description, the options, and the issues found so far.
 struct CompileBuilder {
-    let d: SceneDescription
+    var d: SceneDescription
     let options: SceneCompileOptions
     var lenient: Bool { options.lenient }
     var issues: [SceneCompileIssue] = []
@@ -95,6 +95,12 @@ struct CompileBuilder {
     // MARK: build
 
     mutating func build() throws -> CompiledScene {
+        // An importer lists every equality it read, converted or not. One that is active but has no
+        // loop joint or mimic is unsupported: strict mode stops, lenient mode leaves it disabled.
+        for (i, row) in d.importedEqualities.enumerated() where row.enabled && !row.hasProjection {
+            try report(.loopJoint, "equalities[\(i)]", "active equality has no Newton loop joint or mimic; it stays disabled")
+            d.importedEqualities[i].enabled = false
+        }
         do { try d.validate() } catch let error as SceneDescriptionError {
             throw fail(.malformed, error.path, error.message)
         }

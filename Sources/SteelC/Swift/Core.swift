@@ -762,7 +762,10 @@ final class SteelSimulation {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
         }
-        importedEqualities = builder.imported?.description.importedEqualities ?? []
+        // An unconverted equality compiles (leniently) disabled.
+        importedEqualities = (builder.imported?.description.importedEqualities ?? []).map {
+            $0.hasProjection ? $0 : .init(hasProjection: false, enabled: false, world: $0.world)
+        }
         guard desc.worlds >= 1 else { throw SteelCError.invalid("worlds must be at least 1") }
         guard desc.dt.isFinite && desc.dt > 0 else {
             throw SteelCError.invalid("dt must be finite and positive (got \(desc.dt))")

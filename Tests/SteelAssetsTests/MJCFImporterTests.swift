@@ -40,6 +40,27 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(compiled.model.closureEnabled.first))
     }
 
+    func testUnconvertedActiveEqualityIsLeftDisabledLenientlyAndRejectedStrictly() throws {
+        let xml = """
+        <mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/><geom type="sphere" size=".1"/>
+        <body name="tip" pos="1 0 0"><joint name="slider" type="slide"/><geom type="sphere" size=".1"/></body>
+        </body></worldbody><equality>
+        <tendon tendon1="cable"/>
+        <joint joint1="slider" joint2="hinge"/>
+        </equality></mujoco>
+        """
+        let imported = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures)
+        XCTAssertTrue(imported.report.ignored.contains { $0.element.contains("tendon") })
+        let lenient = try SceneCompiler.compile(imported.scene, options: SceneCompileOptions(lenient: true))
+        XCTAssertEqual(lenient.issues.map(\.location), ["equalities[0]"])
+        XCTAssertTrue(try XCTUnwrap(lenient.model.mimicConstraints.first).enabled)
+        XCTAssertThrowsError(try SceneCompiler.compile(imported.scene)) { error in
+            guard case SceneCompileError.unsupported(let issue) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(issue.location, "equalities[0]")
+            XCTAssertEqual(issue.feature, .loopJoint)
+        }
+    }
+
     func testImportsAdhesiveGeomDefaults() throws {
         let xml = """
             <mujoco>
