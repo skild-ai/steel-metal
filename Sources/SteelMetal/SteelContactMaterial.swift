@@ -45,11 +45,10 @@ package enum SteelContactTorsion {
     static let mixedPatch = "a persistent friction patch mixes contacts with positive and zero torsional radii; set a radius on every participating pair or select point friction with friction_anchor_beta=0"
     static let needsArticulation = "articulated contact torsion needs an articulated contact partner; use torsional friction for independent free bodies"
 
-    static func unsupportedReason(fixedNormal: Bool, warmStart: Bool, adhesive: Bool, compliant: Bool,
+    static func unsupportedReason(fixedNormal: Bool, adhesive: Bool, compliant: Bool,
                                   schedule: SteelRowSchedule, propagation: Bool, iterations: Int, velocityIterations: Double) -> String? {
         if iterations <= 0 { return "articulated contact torsion requires positive solver iterations" }
         if !fixedNormal { return "articulated contact torsion requires fixed-normal Newton friction" }
-        if warmStart { return "articulated contact torsion requires contact_warmstart=false" }
         if adhesive || compliant { return "articulated contact torsion requires rigid contacts without adhesion" }
         if schedule != .interleaved { return "articulated contact torsion requires row_schedule=interleaved" }
         if propagation && velocityIterations != 0 { return "propagated articulated contact torsion requires velocity_iterations=0" }
@@ -66,9 +65,10 @@ extension SteelOptions {
         }
         if torsion && !frictionEnabled { return "articulated contact torsion requires frictionEnabled=true" }
         if torsion, let reason = SteelContactTorsion.unsupportedReason(
-            fixedNormal: frictionModel == .newtonFixedNormal, warmStart: contactWarmStart, adhesive: adhesive,
+            fixedNormal: frictionModel == .newtonFixedNormal, adhesive: adhesive,
             compliant: contactCompliance, schedule: rowSchedule, propagation: response == .propagation,
             iterations: iterations, velocityIterations: Double(velocityIterations)) { return reason }
+        if torsion && contactWarmStart { return "serial articulated contact torsion requires contact_warmstart=false" }
         if adhesive {
             if frictionModel == .steelMetal {
                 return "adhesion requires a Newton friction law. The Steel Metal pressure patch uses compressive loads"

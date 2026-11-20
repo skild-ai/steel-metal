@@ -885,8 +885,7 @@ struct NarrowPhase {
         return float4(n, d1);
     }
 
-    // Sphere and capsule pairs (sphere first): Newton's collide_sphere_sphere, collide_sphere_capsule
-    // and collide_capsule_capsule (two contacts only for exactly parallel capsules).
+    // Sphere and capsule pairs (sphere first). A shared capsule contact line can support both ends.
     void primitive_pair(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
         const float4 A = shape_field(sa, 6u), B = shape_field(sb, 6u);
         const float3 ua = rotate(qa, float3(0, 0, A.z)), ub = rotate(qb, float3(0, 0, B.z));
@@ -901,6 +900,27 @@ struct NarrowPhase {
             const float ma = dot(ua, ua), mb = -dot(ua, ub), mc = dot(ub, ub);
             const float u = -dot(ua, dif), v = dot(ub, dif);
             const float det = ma * mc - mb * mb;
+            // When there is a contact line, sample the overlapping capsule axes at both ends.
+            // Keep the exact closest pair for skew or end-to-end geometry.
+            if (ma > 0.0f && mc > 0.0f && mb * mb > 0.96f * ma * mc) {
+                const float3 axis = ua * rsqrt(ma);
+                const float ha = sqrt(ma), hb = abs(dot(ub, axis));
+                const float offset = dot(pb - pa, axis);
+                const float lo = max(-ha, offset - hb), hi = min(ha, offset + hb);
+                if (hi - lo > 1e-5f) {
+                    const float3 a0 = pa + lo * axis, a1 = pa + hi * axis;
+                    const float3 b0 = pb + ub * clamp((lo - offset) / dot(ub, axis), -1.0f, 1.0f);
+                    const float3 b1 = pb + ub * clamp((hi - offset) / dot(ub, axis), -1.0f, 1.0f);
+                    const SphereContact c0 = sphere_sphere(a0, A.y, b0, B.y);
+                    const SphereContact c1 = sphere_sphere(a1, A.y, b1, B.y);
+                    const float gap = shape_field(sa, 0u).w + shape_field(sb, 0u).w;
+                    if (max(c0.point.w, c1.point.w) <= min(gap, threshold) && dot(c0.normal, c1.normal) >= 0.995f) {
+                        emit(sa, sb, c0.point.xyz, c0.normal, c0.point.w, hash(base ^ 13u));
+                        emit(sa, sb, c1.point.xyz, c1.normal, c1.point.w, hash(base ^ 990u));
+                        return;
+                    }
+                }
+            }
             if (abs(det) >= 1e-15f) {
                 const float inv_det = 1.0f / det;
                 float x1 = (mc * u - mb * v) * inv_det, x2 = (ma * v - mb * u) * inv_det;
@@ -1763,6 +1783,9 @@ struct NarrowPhase {
             }
             const float3 wp = flip ? pb : pa;
             const float4 wq = flip ? qb : qa;
+            // A box has a rectangular support face. Clipping the centerline gives
+            // distinct, exact support points without sampling a tangent polygon.
+            const bool clip_capsule = pr.x == 2.0f && geometry_type(hull_shape) == geometry_box;
             // A capsule core crossing a face plane can still miss the hull past an edge.
             if (agree(lane, fq.separation + pr.y > 1e-6f || (pr.x == 2.0f && !segment_hits_hull(h, e0, e1)))) {
                 // Core outside the hull: face planes alone overstate overlap beside edges, so use
@@ -1772,7 +1795,7 @@ struct NarrowPhase {
                     shared_segment = mine;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (lane == 0u && pr.x == 2.0f) {
+                if (lane == 0u && pr.x == 2.0f && !clip_capsule) {
                     const SegmentQuery q = shared_segment;
                     const float d = sqrt(q.distance2);
                     if (d >= 1e-9f) {
@@ -1786,8 +1809,10 @@ struct NarrowPhase {
                     const float phi = d - pr.y;
                     const float3 n = (q.on_segment - q.on_hull) / max(d, 1e-9f);
                     if (phi > threshold || d < 1e-9f) {
-                    } else if (dot(n, face_plane(first_face(h) + fq.face).xyz) > 0.999f) {
-                        segment_on_face(hull_shape, primitive_shape, h, fq.face, e0, e1, pr.y, wp, wq, threshold, flip);
+                    } else if (dot(n, face_plane(first_face(h) + (clip_capsule ? q.face : fq.face)).xyz) >
+                               (clip_capsule ? 0.9999f : 0.999f)) {
+                        segment_on_face(hull_shape, primitive_shape, h, clip_capsule ? q.face : fq.face, e0, e1,
+                                        pr.y, wp, wq, threshold, flip);
                     } else {
                         const uint sa2 = flip ? primitive_shape : hull_shape, sb2 = flip ? hull_shape : primitive_shape;
                         const float3 nw = rotate(wq, n);
@@ -1798,7 +1823,7 @@ struct NarrowPhase {
                 }
                 return;
             }
-            if (lane == 0u && pr.x == 2.0f) {
+            if (lane == 0u && pr.x == 2.0f && !clip_capsule) {
                 // Core inside the hull: the deeper endpoint against the least-penetrated face.
                 const float4 plane = face_plane(first_face(h) + fq.face);
                 const float3 x = dot(plane.xyz, e0) <= dot(plane.xyz, e1) ? e0 : e1;

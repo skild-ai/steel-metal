@@ -512,7 +512,8 @@ struct Prepare {
         for (uint i = first; i < end; ++i) {
             const uint o = i * ROWS;
             rows[o + TO + 5u] = float4(end, end, i, end);
-            rows[o + TO + 2u].w = 0; // No previous spin impulse survives rebuilding or a row change.
+            // Normal and sliding can warm-start. Recompute spin from their current load budget.
+            rows[o + TO + 2u].w = 0;
             if (!articulated || rows[o + 1u].w == inert_bias) continue;
             const bool touching = rows[o + 6u].w <= 1.0e-5f;
             const bool pooled = PATCH && rows[o + PO].w != 1;

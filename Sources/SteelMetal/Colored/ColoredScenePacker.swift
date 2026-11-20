@@ -743,7 +743,7 @@ public enum ColoredScenePacker {
             }
             guard !articulations.isEmpty else { throw ColoredSceneError.unsupported(SteelContactTorsion.needsArticulation) }
             if let reason = SteelContactTorsion.unsupportedReason(
-                fixedNormal: options.frictionMode == .fixedNormal, warmStart: options.warmStart, adhesive: adhesive,
+                fixedNormal: options.frictionMode == .fixedNormal, adhesive: adhesive,
                 compliant: options.compliance, schedule: options.rowSchedule, propagation: true,
                 iterations: iterations, velocityIterations: options.velocityIterations) { throw ColoredSceneError.unsupported(reason) }
 

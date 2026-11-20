@@ -150,6 +150,38 @@ final class SceneCorpusCoverageTests: XCTestCase {
         }
     }
 
+    func testStockCupFoamSettlesInTheTrayAtBothContactCadences() throws {
+        let scene = try stockScene("cup_unpacking")
+        let foam = try XCTUnwrap(scene.document.info?["unpack_pieces"]?.arrayValue).compactMap(\.intValue)
+        XCTAssertFalse(foam.isEmpty)
+        let input = try ColoredSceneInput(newtonScene: scene)
+        XCTAssertTrue(input.options.warmStart)
+        XCTAssertTrue(input.shapes.contains { $0.torsionRadius > 0 })
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                       device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        for fresh in [true, false] {
+            let context = fresh ? "fresh contacts" : "refreshed contacts"
+            solver.reset()
+            solver.detectsContactsEverySubstep = fresh
+            for _ in 0..<scene.document.targetFrames {
+                let command = try solver.step()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+            }
+            try solver.checkCapacity()
+            let inTray = foam.filter { body in
+                let p = solver.bodyFrame(body).position
+                return (0...0.36).contains(p.x) && (0...0.36).contains(p.y)
+            }
+            // The authored bins sit on the tabletop. Allow a few ejected pieces;
+            // every piece remaining within the tray must be above its floor and asleep.
+            XCTAssertGreaterThanOrEqual(inTray.count, foam.count - 6, context)
+            XCTAssertTrue(inTray.allSatisfy { solver.bodyFrame($0).position.z >= 0.02 }, context)
+            let awake = solver.bodyAwake()
+            XCTAssertTrue(inTray.allSatisfy { !awake[$0] }, context)
+        }
+    }
+
     func testStockLavaFigureLandsInsidePotAtBothContactCadences() throws {
         let scene = try stockScene("lava_fall")
         let base = try XCTUnwrap(scene.shapes.firstIndex { $0.body < 0 && $0.geoType == .cylinder })

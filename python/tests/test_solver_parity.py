@@ -1287,19 +1287,18 @@ def test_live_articulated_patch_radius_controls_spin_per_world(mode, contacts):
         spin_after_contact([.1, 0.])
 
 
-@pytest.mark.parametrize("option,reason", [
-    ({"contact_warmstart": True}, "warmstart"),
-    ({"velocity_iterations": 1}, "velocity_iterations"),
-    ({"contact_compliance": True}, "torsion"),
-    ({"row_schedule": "phased"}, "row_schedule"),
+@pytest.mark.parametrize("mode,option,reason", [
+    ("serial", {"contact_warmstart": True}, "warmstart"),
+    ("colored", {"velocity_iterations": 1}, "velocity_iterations"),
+    ("colored", {"contact_compliance": True}, "torsion"),
+    ("colored", {"row_schedule": "phased"}, "row_schedule"),
 ])
-def test_colored_torsion_rejects_incompatible_configuration(option, reason):
+def test_torsion_rejects_incompatible_configuration(mode, option, reason):
     model = sm.Model(ground=sm.Ground()).add_articulation([
         sm.Link(joint="free"),
         sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
     with pytest.raises(sm.SteelError, match=reason):
-        sm.Sim(model, 1, solve_mode="colored", preset="newton", contact_response="propagation",
-               **option)
+        sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_response="propagation", **option)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])

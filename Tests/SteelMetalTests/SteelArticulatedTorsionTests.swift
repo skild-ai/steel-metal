@@ -1,3 +1,4 @@
+import Metal
 import SteelCore
 import XCTest
 @testable import SteelMetal
@@ -47,6 +48,42 @@ final class SteelArticulatedTorsionTests: XCTestCase {
                 XCTAssertEqual(sliding.1, 1)
                 XCTAssertEqual(sliding.0, 3, accuracy: 0.0002)
             }
+        }
+    }
+
+    func testColoredWarmStartRetainsTheArticulatedSpinBudget() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
+        let art = SteelArticulation(bodies: [body, body], joints: [
+            .init(type: .free, parent: -1, child: 0, armature: 0),
+            .init(type: .fixed, parent: 0, child: 1),
+        ])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.q[2] = 0.1
+        state.qd[5] = 3
+        var options = SteelOptions.newtonSteel
+        options.angularDamping = 0
+        options.iterations = 12
+        for warm in [false, true] {
+            options.contactWarmStart = warm
+            var input = try ColoredSceneInput(name: "supported spin", model: model, state: state, options: options,
+                                              frameDuration: 0.01, substeps: 1)
+            input.shapes.removeAll { $0.body == 0 }
+            var floor = ColoredSceneInput.plane(friction: 0.5)
+            floor.torsionRadius = 0.2
+            input.shapes.append(floor)
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            for _ in 0..<8 {
+                let command = try solver.step()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+            }
+            try solver.checkCapacity()
+            // radius × friction × mass × gravity × duration / spin inertia = 0.08 rad/s.
+            XCTAssertEqual(try solver.bodyTwists(world: 0)[1].angular.z, 2.92, accuracy: 0.002,
+                           warm ? "warm contacts" : "cold contacts")
         }
     }
 

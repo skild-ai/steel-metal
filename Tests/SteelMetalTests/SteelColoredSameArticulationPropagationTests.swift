@@ -232,15 +232,5 @@ final class SteelColoredSameArticulationPropagationTests: XCTestCase {
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene)) { error in
             XCTAssertTrue(String(describing: error).contains("loop closure"))
         }
-
-        let (model, initial) = fixture(otherBody: false, friction: false)
-        scene = try ColoredSceneInput(name: "unsupported warm torsion", model: model, state: initial,
-            options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
-        scene.shapes[0].torsionRadius = 0.01
-        scene.options.warmStart = true
-        scene.options.propagationSameArticulationRows = true
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene)) { error in
-            XCTAssertTrue(String(describing: error).contains("contact_warmstart=false"))
-        }
     }
 }

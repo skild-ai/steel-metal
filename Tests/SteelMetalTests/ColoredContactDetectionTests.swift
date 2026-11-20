@@ -145,6 +145,30 @@ final class ColoredContactDetectionTests: XCTestCase {
         }
     }
 
+    func testCapsulePairSupportsBothEndsOfAContactLine() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for (tilt, count) in [(0.005, 2), (0.35, 1)] {
+            var input = ColoredSceneInput(name: "capsule contact line")
+            input.gravity = .zero
+            input.substeps = 1
+            input.options.contactReductionPolicy = .allWitnesses
+            input.bodies = [body(at: SIMD3(0.0309, 0, 0))]
+            let rotation = SIMD4(0, sin(tilt / 2), 0, cos(tilt / 2))
+            var moving = input.capsule(body: 0, pose: .init(rotation: rotation), radius: 0.0155,
+                                       halfHeight: 0.014, friction: 0.5)
+            var support = input.capsule(body: -1, pose: .init(), radius: 0.0155,
+                                        halfHeight: 0.014, friction: 0.5)
+            moving.gap = 0.00015
+            support.gap = 0.00015
+            moving.group = 1
+            support.group = 1
+            input.shapes = [support, moving]
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try advance(solver)
+            XCTAssertEqual(solver.statistics.contacts, count, "capsule tilt \(tilt)")
+        }
+    }
+
     func testSphereRestsOnFlatCylinderCapAtOnePoint() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let start = SIMD3<Double>(0.123, -0.4, 0.045)

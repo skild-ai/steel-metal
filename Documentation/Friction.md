@@ -55,7 +55,8 @@ A positive minimum torsional patch radius on either collider enables resistance 
 | --- | --- |
 | Serial Metal, immediate response | Supports touching contact groups, including a velocity pass. |
 | Serial or colored Metal, propagation response | Requires zero velocity iterations. A Newton export selecting propagation requires `contact_torsion_device=true`. Metal prepares these rows on the GPU. An explicit request for host preparation fails. |
-| Any Metal torsion solve | Requires fixed-normal Newton friction, positive solver iterations, interleaved rows, rigid contacts, no adhesion and contact warm starting off. |
+| Any Metal torsion solve | Requires fixed-normal Newton friction, positive solver iterations, interleaved rows, rigid contacts and no adhesion. |
+| Contact warm starting with torsion | Colored Metal warm-starts normal and sliding impulses. The spin impulse is solved from zero against the current patch load. Serial Metal requires warm starting off. |
 | Two movable links of the same articulation in colored mode | An actual touching, frictional self-contact with a positive patch radius requires same-articulation propagation. The dense path raises on that step, including after live edits. Separated links can still grasp other objects. |
 | CPU, a scene containing only independent free bodies, or a radius authored on a heightfield | Rejected. A supported articulated shape can still carry a radius when its partner is terrain. |
 | Mixed radii within one persistent friction patch | If a touching patch pools marked and unmarked shape pairs, its shared sliding load cannot be assigned to the marked pairs. The step raises. Give each participating pair a positive radius or use point friction. |

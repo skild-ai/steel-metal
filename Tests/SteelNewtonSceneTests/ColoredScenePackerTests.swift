@@ -40,10 +40,7 @@ final class ColoredScenePackerTests: XCTestCase {
             var input = try ColoredSceneInput(
                 newtonScene: SteelScene.load(from: URL(fileURLWithPath: scenes).appendingPathComponent(name)))
             if input.options.warmStart && input.shapes.contains(where: { $0.torsionRadius > 0 }) {
-                XCTAssertThrowsError(try ColoredScenePacker.pack(input, capacities: .reference, sequenced: nil), name) {
-                    guard case ColoredSceneError.unsupported(let reason) = $0 else { return XCTFail("\(name): \($0)") }
-                    XCTAssertEqual(reason, "articulated contact torsion requires contact_warmstart=false", name)
-                }
+                // The corresponding reference snapshot was exported with cold contacts.
                 input.options.warmStart = false
                 folder = folder.appendingPathComponent("cold-contacts")
                 variants += 1
@@ -54,7 +51,7 @@ final class ColoredScenePackerTests: XCTestCase {
             let differences = try Self.differences(packed, ref, folder: folder)
             if differences.isEmpty { matched += 1 } else { XCTFail("\(name): " + differences.joined(separator: "; ")) }
         }
-        print("packer: \(matched) of \(names.count) references matched, including \(variants) cold-contact variants of rejected authored scenes")
+        print("packer: \(matched) of \(names.count) references matched, including \(variants) cold-contact reference variants")
     }
 
     // The WebGPU offsets define the reference table lengths. SF and pose offsets count float4s,

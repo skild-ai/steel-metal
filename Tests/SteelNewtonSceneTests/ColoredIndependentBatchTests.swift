@@ -5,10 +5,9 @@ import SteelSceneIO
 import XCTest
 
 final class ColoredIndependentBatchTests: XCTestCase {
-    private func compare(_ folder: URL, disableContactWarmStart: Bool = false) throws {
+    private func compare(_ folder: URL) throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        var input = try ColoredSceneInput(newtonScene: SteelScene.load(from: folder))
-        if disableContactWarmStart { input.options.warmStart = false }
+        let input = try ColoredSceneInput(newtonScene: SteelScene.load(from: folder))
         let (packed, worlds) = try ColoredScenePacker.packReplicas(input, worlds: 3)
         XCTAssertEqual(worlds, 3)
         let batch = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: worlds)
@@ -134,10 +133,10 @@ final class ColoredIndependentBatchTests: XCTestCase {
         XCTAssertEqual(result.scene.bodyCount, 3 * input.bodies.count)
     }
 
-    func testCupWithColdContacts() throws {
+    func testCupWithAuthoredContacts() throws {
         guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
             throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for cup validation")
         }
-        try compare(URL(fileURLWithPath: root).appendingPathComponent("cup_unpacking"), disableContactWarmStart: true)
+        try compare(URL(fileURLWithPath: root).appendingPathComponent("cup_unpacking"))
     }
 }
