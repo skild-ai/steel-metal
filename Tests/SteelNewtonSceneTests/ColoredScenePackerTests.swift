@@ -98,13 +98,14 @@ final class ColoredScenePackerTests: XCTestCase {
         // Scratch layout differs by backend. Check its native contracts in addition to the
         // zero initial state below, including the gravity slot after the poses and AABBs.
         func size(_ buffer: ColoredBuffer) -> Double { Double(packed.buffers[buffer]?.size ?? -1) }
-        if let rows = nc["ROWS"], let contacts = rc["MAXC"], let dense = rc["MAXDENSE"],
-            let warm = rc["WH"], let anchors = rc["AH"]
+        if let rows = nc["ROWS"], let contacts = rc["MAXC"], size(.rows) != contacts * (rows + 3) * 16 {
+            differences.append("rows capacity")
+        }
+        if let issue = warmLayoutDifference(
+            reference: rc, referenceBytes: ref.buffers[ColoredBuffer.warmStart.rawValue]?.size,
+            native: nc, nativeBytes: packed.buffers[.warmStart]?.size)
         {
-            if size(.rows) != contacts * (rows + 3) * 16 { differences.append("rows capacity") }
-            if size(.warmStart) != 4 * (10 * warm + 30 * anchors + 6 * (contacts + dense)) {
-                differences.append("warm capacity")
-            }
+            differences.append(issue)
         }
         if let bytes = ref.buffers["poses"]?.size {
             if nc["P_WORLD_GRAVITY"] != Double(bytes) / 16 || size(.poses) != Double(bytes + 16) {
@@ -211,6 +212,46 @@ final class ColoredScenePackerTests: XCTestCase {
             }
         }
         return differences
+    }
+
+    static func warmLayoutDifference(
+        reference: [String: Double], referenceBytes: Int?, native: [String: Double], nativeBytes: Int?
+    ) -> String? {
+        guard let points = reference["WH"], let anchors = reference["AH"],
+            let contacts = reference["MAXC"], let dense = reference["MAXDENSE"],
+            let patches = reference["PATCH"], patches == 0 || patches == 1,
+            let referenceBytes, let nativeBytes else { return "warm layout inputs" }
+        // WebGPU's wgsl.js puts two generations of keys after the point histories, then
+        // a 14-word value for each key. sim.js allocates exactly that many bytes.
+        let slots = 2 * anchors
+        let valuesStart = 10 * points + slots
+        let referenceWords = valuesStart + slots * 14
+        if Double(referenceBytes) != 4 * referenceWords { return "WebGPU warm capacity" }
+
+        // Native patch records append two float3 support witnesses, two leaf IDs and
+        // two material coefficients. Its contact identity table follows both generations.
+        guard let stride = native["AVN"], stride == 14 + patches * (6 + 2 + 2) else {
+            return "native warm anchor stride"
+        }
+        let identityStart = valuesStart + slots * stride
+        return Double(nativeBytes) == 4 * (identityStart + 6 * (contacts + dense)) ? nil : "native warm capacity"
+    }
+
+    func testWarmLayoutDetectsCorruptReferenceAndNativeAllocations() {
+        // 20 point-history words, four keys and four WebGPU anchor records; native also
+        // reserves 18 words for the identities of two ordinary rows and one dense row.
+        var reference: [String: Double] = ["WH": 2, "AH": 2, "MAXC": 2, "MAXDENSE": 1, "PATCH": 0]
+        func issue(_ stride: Double, _ nativeBytes: Int, referenceBytes: Int = 320) -> String? {
+            Self.warmLayoutDifference(reference: reference, referenceBytes: referenceBytes,
+                                      native: ["AVN": stride], nativeBytes: nativeBytes)
+        }
+        XCTAssertNil(issue(14, 392))
+        reference["PATCH"] = 1
+        XCTAssertNil(issue(24, 552))
+        XCTAssertEqual(issue(24, 552, referenceBytes: 336), "WebGPU warm capacity")
+        XCTAssertEqual(issue(24, 552 - 72), "native warm capacity")  // missing identity suffix
+        XCTAssertEqual(issue(24, 552 - 40), "native warm capacity")  // one unextended slot
+        XCTAssertEqual(issue(14, 392), "native warm anchor stride")  // size and stride corrupted together
     }
 
     static func words(_ data: Data?, bytes: Int) -> [UInt32] {
