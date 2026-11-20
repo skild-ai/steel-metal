@@ -2030,8 +2030,10 @@ struct Prepare {
                 const uint c = load(&schedule[S_WALK + i]);
 #endif
                 const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
-                const int a = bodies().is_fixed(ids.a()) ? -1 : ids.a();
-                const int b = bodies().is_fixed(ids.b()) ? -1 : ids.b();
+                // The same conflicts as the greedy colouring (ContactRefresh): a kinematic link whose
+                // rows still move its articulation must claim its colour like any other link.
+                const int a = bodies().contact_conflict_body(ids.a());
+                const int b = bodies().contact_conflict_body(ids.b());
                 uint color = SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH;
                 for (uint w = 0; w * 32u < exact_colors; ++w) {
                     const uint ma = a < 0 ? 0u : load(&schedule[S_COLMASK + uint(a) * NCOLW + w]);
