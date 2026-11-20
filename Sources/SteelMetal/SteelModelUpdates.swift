@@ -55,7 +55,7 @@ public struct SteelBodyMotionUpdate: Sendable {
 }
 
 /// Optional changes to the body-local center of mass and the two joint attachment frames.
-public struct SteelLinkFrameUpdate: Sendable {
+public struct SteelLinkFrameUpdate: Sendable, Equatable {
     public var parent: Transform?, child: Transform?, com: F3?
     public init(parent: Transform? = nil, child: Transform? = nil, com: F3? = nil) {
         self.parent = parent

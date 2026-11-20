@@ -1365,11 +1365,31 @@ final class SteelSimulation {
             throw SteelCError.invalid("body or world is out of range")
         }
         if let colored {
-            try colored.solver.updateLinkFrames(body, update, world: world)
+            try colored.solver.updateLinkFrames(body, principalFrames(update, body: body), world: world)
         } else {
-            let selected = world.map { [$0] } ?? Array(0..<worlds)
-            try resident.updateLinkFrames(selected.map { $0 * linksPerWorld + body }, update)
+            let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
+            // Authored worlds may differ in their principal frames; replicas share one edit.
+            let frames = bodies.map { principalFrames(update, body: $0) }
+            if frames.allSatisfy({ $0 == frames[0] }) {
+                try resident.updateLinkFrames(bodies, frames[0])
+            } else {
+                for (b, frame) in zip(bodies, frames) { try resident.updateLinkFrames([b], frame) }
+            }
         }
+    }
+
+    /// An imported model's joint frames and COM are compiled in each body's principal frame;
+    /// edits arrive in the description frames, as shape poses and closure anchors do.
+    private func principalFrames(_ update: SteelLinkFrameUpdate, body: Int) -> SteelLinkFrameUpdate {
+        guard !principalRotation.isEmpty, let j = model.jointChild.firstIndex(of: Int32(body)) else { return update }
+        let parentBody = Int(model.jointParent[j])
+        let parent = parentBody >= 0 ? principalRotation[parentBody].inverse : Quat(ix: 0, iy: 0, iz: 0, r: 1)
+        let child = principalRotation[body].inverse
+        func frame(_ q: Quat, _ x: Transform) -> Transform {
+            Transform(position: q.act(x.position), rotation: (q * x.rotation).normalized)
+        }
+        return SteelLinkFrameUpdate(parent: update.parent.map { frame(parent, $0) },
+                                    child: update.child.map { frame(child, $0) }, com: update.com.map(child.act))
     }
 
     func setBodyInertia(_ body: Int, mass: Float, inertia: SIMD3<Float>, world: Int?) throws {
