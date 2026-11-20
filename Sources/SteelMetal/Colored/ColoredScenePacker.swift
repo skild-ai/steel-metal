@@ -1134,7 +1134,7 @@ public enum ColoredScenePacker {
         if observeParent {
             _ = reserve("A_OBQD", dofCount * 2, in: &articulationOffsets)
             _ = reserve("A_OBLINK", linkCount * 25, in: &articulationOffsets)
-            _ = reserve("A_OBPIN", input.closures.count * 6, in: &articulationOffsets)
+            _ = reserve("A_OBPIN", bodyClosures.count * 6, in: &articulationOffsets)
             _ = reserve("A_OBREACT", linkCount * 6, in: &articulationOffsets)
             // Per standalone FREE body: applied joint wrench then joint reaction, both in world axes.
             _ = reserve("A_OBFREE", bodyKind.contains(BodyKind.free) ? 12 * bodyCount : 0, in: &articulationOffsets)
