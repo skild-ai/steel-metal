@@ -881,13 +881,15 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("contact_friction_scale", -0.5)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
-        _ = try compile("box_drop") { json in
+        let watermarked = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_mode"] = "fixed_normal"
                 $0["deterministic"] = 1
                 $0["row_watermark"] = true
             }
         }
+        // Watermarks alone keep Steel's single row capacity rather than Newton's family budgets.
+        XCTAssertNil(watermarked.options.constraintFamilies)
     }
 
     func testImportsCoupledModesAndAdhesiveShapeMaterials() throws {

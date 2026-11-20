@@ -1828,3 +1828,10 @@ def test_live_joint_friction_under_load(mode):
     with sm.Sim(initially_dry, 1, solve_mode=mode, preset="newton") as sim:
         with pytest.raises(sm.UnsupportedModelError, match="zero at construction"):
             sim.set_joint_friction(0, load_coefficient=.1)
+
+
+def test_row_watermark_alone_keeps_the_single_row_capacity():
+    # Watermarks need a per-family budget; asking for them alone must not switch to one.
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
+    with pytest.raises(sm.InvalidArgumentError, match="row_watermark requires"):
+        sm.Sim(model, 1, row_watermark=True)

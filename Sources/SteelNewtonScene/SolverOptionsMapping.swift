@@ -263,7 +263,9 @@ extension SceneCompiler {
         try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
         o.warnConstraintOverflow = bool("warn_constraint_overflow") ?? true
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
-        if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) || bool("row_watermark") == true {
+        // Watermarks need the per-family accounting; without an authored budget they are not kept,
+        // and asking for them does not switch Steel to Newton's per-family capacities.
+        if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
                 let key = capacityKeys[index]
                 guard let value = raw[key], !value.isNull else { return fallback }

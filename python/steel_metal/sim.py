@@ -408,7 +408,10 @@ class Sim:
         if warn_constraint_overflow is None and hasattr(native.lib, "steel_sim_get_warn_constraint_overflow"):
             warning_flag = 0xffffffff  # Inherit the scene or preset when overriding row budgets.
         capacities = (articulation_constraint_max, free_body_constraint_max, propagation_constraint_max)
-        if row_watermark or any(value is not None for value in capacities):
+        if row_watermark and all(value is None for value in capacities):
+            raise InvalidArgumentError("row_watermark requires a per-family row budget "
+                                       "(articulation_, free_body_ or propagation_constraint_max)")
+        if any(value is not None for value in capacities):
             if not hasattr(native.lib, "steel_sim_create_with_constraint_limits"):
                 raise NotAvailableError("Rebuild SteelC to use per-family constraint budgets")
             for value in capacities:
