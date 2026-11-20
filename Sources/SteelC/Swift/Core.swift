@@ -407,7 +407,6 @@ final class SteelModelBuilder {
     }
 
     func setFreeArmature(_ diagonal: [Float], link: Int) throws {
-        try checkEditable()
         guard links.indices.contains(link), links[link].desc.joint_type == STEEL_JOINT_FREE,
               diagonal.count == 6, diagonal.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
             throw SteelCError.invalid("expected a free root and six finite nonnegative armatures")

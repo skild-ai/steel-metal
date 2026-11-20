@@ -143,3 +143,17 @@ def test_multi_world_scene_folder_loads_one_world_to_replicate():
         assert not np.allclose(sim.body_position.numpy()[0, :, :3], authored[:, :3])
         sim.reset()
         check()
+
+
+def test_free_armature_on_a_link_added_to_a_loaded_model():
+    model = sm.load(ARM, fixed_base=True)
+    model.add_articulation([sm.Link(joint="free", name="box", mass=1., inertia=(.01, .01, .01),
+                                    armature=(0., 0., 0., 0., 0., .09), shape=sm.Box((.05, .05, .05)),
+                                    parent_anchor=sm.Pose((2., 2., 1.)))])
+    with sm.Sim(model, 1, dt=1 / 240) as sim:
+        box = next(l for l in sim.links if l.name == "box")
+        torque = np.zeros((1, sim.dofs_per_world), np.float32)
+        torque[0, box.dofs.stop - 1] = 1.
+        sim.step(1, joint_torque=torque)
+        # One newton metre about z against the body's 0.01 plus the 0.09 armature.
+        assert sim.joint_qd.numpy()[0, box.dofs.stop - 1] == pytest.approx(10. / 240, rel=.05)
