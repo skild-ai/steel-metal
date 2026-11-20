@@ -27,6 +27,23 @@ inline float3 npcSafeNormalize(float3 v, float3 fallback) {
     return finite3(n) ? n : fallback;
 }
 
+// Exact support in the shape frame. Cylinder dimensions are end radius, half-height and barrel radius.
+inline float3 npcCurvedSupport(uint kind, float3 s, float3 d) {
+    if (kind == SHAPE_ELLIPSOID)
+        return s * npcSafeNormalize(s * d, float3(1, 0, 0));
+    float lateral = length(d.xy);
+    float2 radial = lateral > 0 ? d.xy / lateral : float2(1, 0);
+    if (kind == SHAPE_CONE)
+        return 2 * s.y * d.z >= s.x * lateral ? float3(0, 0, s.y) : float3(s.x * radial, -s.y);
+    if (s.z == 0)
+        return float3(s.x * radial, sign(d.z) * s.y);
+    float len = length(d);
+    float z = len > 0 ? clamp(s.z * d.z / len, -s.y, s.y) : 0;
+    float den = sqrt(max(0.0f, (s.z - z) * (s.z + z))) + sqrt(max(0.0f, (s.z - s.y) * (s.z + s.y)));
+    float radius = den > 0 ? s.x + (s.y - z) * (s.y + z) / den : s.x;
+    return float3(radius * radial, z);
+}
+
 inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                                      float3 worldDirection,
                                      device const uint2* colliderHullRange,
@@ -89,6 +106,12 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
     if (s.kind == 1u) {
         result.point = s.center + normal * (s.dimensions.x * 0.5f);
         result.feature = NPC_FEATURE_SMOOTH | 1u;
+        return result;
+    }
+
+    if (s.kind >= SHAPE_CYLINDER) {
+        result.point = s.center + q_rotate(s.rotation, npcCurvedSupport(s.kind, s.dimensions.xyz, localDirection));
+        result.feature = NPC_FEATURE_SMOOTH | s.kind;
         return result;
     }
 
@@ -173,6 +196,62 @@ inline NPCVertex npcMinkowskiSupport(thread const NPCShape& a,
     return npcMinkowskiSupport(a, b, direction, colliderHullRange, convexHullVertices, 0.0f, false);
 }
 
+// Closest point in the closed flat-ended cylinder, in its local frame.
+inline float3 npcCylinderProjection(float3 p, float radius, float halfHeight) {
+    float radial = length(p.xy);
+    return float3(radial > radius ? p.xy * (radius / radial) : p.xy, clamp(p.z, -halfHeight, halfHeight));
+}
+
+// For an exterior capsule axis, its nearest point to the solid cylinder is also
+// the center of its spherical witness. The derivative of half the squared distance
+// is dot(axis, p - projection(p)); monotonicity brackets the minimizing segment point.
+inline bool npcRoundCylinderWitness(thread const NPCShape& a, thread const NPCShape& b,
+                                    device const uint2* ranges, device const float4* vertices, thread NPCResult& result) {
+    const bool cylinderFirst = a.kind == SHAPE_CYLINDER;
+    const NPCShape cylinder = cylinderFirst ? a : b, round = cylinderFirst ? b : a;
+    if (cylinder.kind != SHAPE_CYLINDER || cylinder.dimensions.z != 0.0f ||
+        (round.kind != SHAPE_SPHERE && round.kind != SHAPE_CAPSULE)) return false;
+    const float4 inverse = q_conj(cylinder.rotation);
+    const float3 middle = q_rotate(inverse, round.center - cylinder.center);
+    const float3 axis = q_rotate(inverse, q_rotate(round.rotation, float3(0, 0, 1)));
+    const float halfLength = round.kind == SHAPE_CAPSULE ? round.dimensions.x * 0.5f : 0.0f;
+    const float radius = round.kind == SHAPE_CAPSULE ? round.dimensions.y : round.dimensions.x * 0.5f;
+    const float cr = cylinder.dimensions.x, ch = cylinder.dimensions.y;
+    float lo = -halfLength, hi = halfLength;
+    float3 p = middle + lo * axis;
+    float3 nearest = npcCylinderProjection(p, cr, ch);
+    if (halfLength > 0 && dot(axis, p - nearest) < 0) {
+        p = middle + hi * axis;
+        nearest = npcCylinderProjection(p, cr, ch);
+        if (dot(axis, p - nearest) > 0) {
+            for (uint i = 0; i < 24u; ++i) {
+                float t = (lo + hi) * 0.5f;
+                p = middle + t * axis;
+                nearest = npcCylinderProjection(p, cr, ch);
+                float derivative = dot(axis, p - nearest);
+                if (derivative == 0) break;
+                if (derivative < 0) lo = t;
+                else hi = t;
+            }
+        }
+    }
+    const float distance = length(p - nearest);
+    if (!finite_bits(distance) || distance <= 1e-7f) return false;
+    const float3 n = (p - nearest) / distance;
+    const float3 cylinderPoint = cylinder.center + q_rotate(cylinder.rotation, nearest);
+    const float3 roundPoint = cylinder.center + q_rotate(cylinder.rotation, p - radius * n);
+    result.pointA = cylinderFirst ? cylinderPoint : roundPoint;
+    result.pointB = cylinderFirst ? roundPoint : cylinderPoint;
+    result.normalAB = q_rotate(cylinder.rotation, cylinderFirst ? n : -n);
+    result.signedDistance = distance - radius;
+    result.overlap = result.signedDistance <= 0;
+    const NPCVertex features = npcMinkowskiSupport(a, b, result.normalAB, ranges, vertices);
+    result.featureA = features.featureA;
+    result.featureB = features.featureB;
+    result.valid = true;
+    return true;
+}
+
 inline void npcSwap(thread NPCVertex& a, thread NPCVertex& b) {
     NPCVertex t = a;
     a = b;
@@ -213,24 +292,26 @@ inline void npcCaptureFailureStage(device atomic_uint* poison, uint stage, float
 }
 
 // A support point whose perpendicular projection lies strictly inside a
-// box face supplies an exact separated closest-point pair: the face normal
+// box face or flat cylinder cap supplies an exact separated closest-point pair: the face normal
 // is a separating axis and the witness reaches that lower distance bound.
 // This bounded feature query also works inside the speculative contact band.
-inline NPCResult npcBoxFaceWitness(thread const NPCShape& shape,
-                                   thread const NPCShape& box,
+inline NPCResult npcFlatFaceWitness(thread const NPCShape& shape,
+                                   thread const NPCShape& flat,
                                    device const uint2* colliderHullRange,
                                    device const float4* convexHullVertices) {
     NPCResult out;
     out.valid = false;
     out.overlap = false;
-    if (box.kind != 0u)
+    const bool cylinder = flat.kind == SHAPE_CYLINDER && flat.dimensions.z == 0;
+    if (flat.kind != SHAPE_BOX && !cylinder)
         return out;
-    NPCShape localBox, localShape;
+    NPCShape localFlat, localShape;
     float3 origin;
     float4 rotation;
-    npcMakeAFrame(box, shape, localBox, localShape, origin, rotation);
-    float3 halfExtent = localBox.dimensions.xyz * 0.5f;
-    for (uint axis = 0u; axis < 3u; ++axis) {
+    npcMakeAFrame(flat, shape, localFlat, localShape, origin, rotation);
+    float3 halfExtent = cylinder ? float3(flat.dimensions.x, flat.dimensions.x, flat.dimensions.y)
+                                 : localFlat.dimensions.xyz * 0.5f;
+    for (uint axis = cylinder ? 2u : 0u; axis < 3u; ++axis) {
         for (uint side = 0u; side < 2u; ++side) {
             float3 normal = float3(0);
             normal[axis] = side == 0u ? -1.0f : 1.0f;
@@ -239,12 +320,14 @@ inline NPCResult npcBoxFaceWitness(thread const NPCShape& shape,
             float error = 1.0e-5f
                           + 32.0f * FLT_EPSILON
                                 * (length(point.point) + length(localShape.center) + length(shape.dimensions.xyz)
-                                   + length(box.dimensions.xyz));
+                                   + length(flat.dimensions.xyz));
             if (!finite3(point.point) || !finite_bits(gap) || !finite_bits(error) || gap <= error)
                 continue;
             float3 projected = point.point - normal * gap;
             uint u = (axis + 1u) % 3u, v = (axis + 2u) % 3u;
-            if (fabs(projected[u]) >= halfExtent[u] - error || fabs(projected[v]) >= halfExtent[v] - error)
+            bool inside = cylinder ? length(projected.xy) < halfExtent.x - error
+                                   : fabs(projected[u]) < halfExtent[u] - error && fabs(projected[v]) < halfExtent[v] - error;
+            if (!inside)
                 continue;
             out.valid = true;
             out.pointA = point.point;
@@ -252,8 +335,7 @@ inline NPCResult npcBoxFaceWitness(thread const NPCShape& shape,
             out.normalAB = -normal;
             out.signedDistance = gap;
             out.featureA = point.feature;
-            // Box-face feature namespace used by the manifold helpers below.
-            out.featureB = 0x20000000u | (2u * axis + side);
+            out.featureB = cylinder ? NPC_FEATURE_SMOOTH | SHAPE_CYLINDER : 0x20000000u | (2u * axis + side);
             NPCResult world = npcResultFromAFrame(out, origin, rotation);
             world.valid = finite3(world.pointA) && finite3(world.pointB) && finite3(world.normalAB)
                           && fabs(dot(world.normalAB, world.normalAB) - 1.0f) <= 5.0e-5f;
@@ -261,6 +343,62 @@ inline NPCResult npcBoxFaceWitness(thread const NPCShape& shape,
         }
     }
     return out;
+}
+
+// A convex segment joining the hull's axial extrema spans the cap plane
+// until the hull has moved the nearer axial escape distance. If both ends
+// are at least that far inside the rim, no shorter translation can remove
+// the segment from the cylinder, including a translation across the side.
+inline NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
+                                               thread const NPCShape& b,
+                                               device const uint2* ranges,
+                                               device const float4* vertices) {
+    NPCResult out;
+    out.valid = false;
+    const bool capA = a.kind == SHAPE_CYLINDER && a.dimensions.z == 0 && b.kind == SHAPE_HULL;
+    const bool capB = b.kind == SHAPE_CYLINDER && b.dimensions.z == 0 && a.kind == SHAPE_HULL;
+    if (!capA && !capB) return out;
+    NPCShape cap = capA ? a : b, hull = capA ? b : a, localCap, localHull;
+    float3 origin;
+    float4 rotation;
+    npcMakeAFrame(cap, hull, localCap, localHull, origin, rotation);
+    const float3 z = float3(0, 0, 1);
+    const NPCShapePoint lo = npcShapeSupport(localHull, -z, ranges, vertices);
+    const NPCShapePoint hi = npcShapeSupport(localHull, z, ranges, vertices);
+    const float top = cap.dimensions.y - lo.point.z, bottom = hi.point.z + cap.dimensions.y;
+    const float depth = min(top, bottom);
+    const float rimClearance = cap.dimensions.x - max(length(lo.point.xy), length(hi.point.xy));
+    const float error = 16 * FLT_EPSILON * (1 + cap.dimensions.x + length(localHull.center) + hull.dimensions.w);
+    if (!finite3(lo.point) || !finite3(hi.point) || depth <= error || rimClearance <= depth + error) return out;
+    const NPCShapePoint point = top <= bottom ? lo : hi;
+    const float3 normal = top <= bottom ? z : -z;
+    const float3 onCap = point.point + depth * normal;
+    out.overlap = true;
+    out.valid = true;
+    out.pointA = capA ? onCap : point.point;
+    out.pointB = capA ? point.point : onCap;
+    out.normalAB = capA ? normal : -normal;
+    out.signedDistance = -depth;
+    const uint capFeature = NPC_FEATURE_SMOOTH | SHAPE_CYLINDER;
+    out.featureA = capA ? capFeature : point.feature;
+    out.featureB = capA ? point.feature : capFeature;
+    return npcResultFromAFrame(out, origin, rotation);
+}
+
+// Certify separation in either feature order and return points in the caller's A/B order.
+inline NPCResult npcEitherFlatFaceWitness(thread const NPCShape& a, thread const NPCShape& b,
+                                            device const uint2* ranges, device const float4* vertices) {
+    NPCResult face = npcFlatFaceWitness(a, b, ranges, vertices);
+    if (face.valid) return face;
+    NPCResult reverse = npcFlatFaceWitness(b, a, ranges, vertices);
+    if (!reverse.valid) return reverse;
+    face = reverse;
+    face.pointA = reverse.pointB;
+    face.pointB = reverse.pointA;
+    face.normalAB = -reverse.normalAB;
+    face.featureA = reverse.featureB;
+    face.featureB = reverse.featureA;
+    return face;
 }
 
 // Port of Newton/Jitter's XenoCollide portal refinement. It supplies stable

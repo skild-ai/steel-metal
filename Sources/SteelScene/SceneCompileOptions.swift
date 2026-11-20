@@ -21,19 +21,21 @@ public struct SceneCompileOptions: Sendable {
     /// `CompiledScene.issues`. Features with no approximation at all (topology the tree cannot
     /// hold, CABLE joints, ...) throw in both modes.
     public var lenient: Bool
+    /// Select one authored world, keeping shared static and prescribed scenery.
+    public var sourceWorld: Int?
     /// Where contacts come from. Default `.automatic`.
     public var contacts: SceneContactSource
     /// Largest convex hull the producer gets; bigger hulls are reduced from inside (reported as
-    /// `hullSize`). Default `SceneCompiler.defaultMaxHullVertices` (64), which both producers
-    /// accept; a Metal-only run can raise it to 256.
+    /// `hullSize`). By default the full raw support map is retained.
     public var maxHullVertices: Int
 
     public init(
         lenient: Bool = false, contacts: SceneContactSource = .automatic,
-        maxHullVertices: Int = SceneCompiler.defaultMaxHullVertices
+        maxHullVertices: Int = SceneCompiler.defaultMaxHullVertices, sourceWorld: Int? = nil
     ) {
         self.lenient = lenient
+        self.sourceWorld = sourceWorld
         self.contacts = contacts
-        self.maxHullVertices = max(8, maxHullVertices)
+        self.maxHullVertices = min(SceneCompiler.defaultMaxHullVertices, max(8, maxHullVertices))
     }
 }

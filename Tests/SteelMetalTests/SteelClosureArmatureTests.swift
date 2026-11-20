@@ -47,6 +47,25 @@ final class SteelClosureArmatureTests: XCTestCase {
         return o
     }
 
+    func testReservedRowsLargerThanThreadgroupApplyClosureImpulses() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let m = model(armature: 4)
+        var initial = SteelState(model: m)
+        for w in 0..<m.worldCount { initial.appliedTau[w * 12 + 11] = 1 }
+        let h: Float = 0.01
+        let cap = SteelCapacity(maxRowsPerWorld: device.maxThreadgroupMemoryLength / 4 + 1)
+        let gpu = try SteelMetalSolver(model: m, options: options(), capacity: cap, device: device)
+        gpu.upload(initial)
+        try gpu.run(steps: 1, dt: h)
+        var actual = initial
+        gpu.download(into: &actual)
+        for w in 0..<m.worldCount {
+            // Invert the two bodies' angular mass matrix [[6, -4], [-4, 7]].
+            XCTAssertEqual(actual.qd[w * 12 + 5], h * 4 / 26, accuracy: 2e-6)
+            XCTAssertEqual(actual.qd[w * 12 + 11], h * 6 / 26, accuracy: 2e-6)
+        }
+    }
+
     func testRotorFractureUsesPhysicalTorqueAndResets() throws {
         for threshold: Float in [5, 10] {
             var m = model(armature: 4, worldPin: true)

@@ -1,8 +1,9 @@
 """Per-world model parameters: the simulation-side seam for domain randomization.
 
 The simulator draws nothing itself. ``randomize`` draws per-world values from
-a seeded numpy generator; any other source works as long as it fills a
-``WorldParameters``. They are fixed when the Sim is created.
+a seeded NumPy generator. A caller can also fill ``WorldParameters`` directly.
+These values initialize the model. A simulation can update supported body, joint,
+shape and gravity properties between steps.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from .model import Model
 class WorldParameters:
     """Per-world overrides of a Model's parameters, world-major. None keeps the model's values.
 
+    * ``gravity`` [worlds, 3], acceleration in world axes [m/s²].
     * ``link_mass_scale`` [worlds, links_per_world], > 0: scales each link's mass and inertia.
     * ``link_friction`` [worlds, links_per_world], >= 0: replaces each link's friction coefficient.
     * ``drive_gain_scale`` [worlds, dofs_per_world], >= 0: scales each DOF's drive stiffness and damping.
@@ -27,6 +29,7 @@ class WorldParameters:
     link_mass_scale: Optional[np.ndarray] = None
     link_friction: Optional[np.ndarray] = None
     drive_gain_scale: Optional[np.ndarray] = None
+    gravity: Optional[np.ndarray] = None
 
 
 def model_dofs(model: Model) -> int:

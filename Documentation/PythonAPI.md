@@ -1,5 +1,7 @@
 # Python API
 
+`sim.imported_equality_count` and `sim.set_imported_equality_enabled(row, enabled)` expose the original MuJoCo equality records from an MJCF or Newton scene. Enabling a row without a matching Newton constraint raises an error. Use `update_mimic` or `update_loop_closure` to change the constraint that applies forces.
+
 Python is the front door to steel-metal. Experiments are written in Python, and learning code
 uses Python MLX (`mlx.core`). The simulator core (Swift and Metal) does not depend on MLX. The two
 share memory: state, observation and action arrays are the solver's own shared-storage Metal
@@ -16,6 +18,16 @@ SteelResidentSolver on Metal                            Sources/SteelMetal
 
 The package is pure Python. DLPack capsules are built with ctypes, so no compiled extension is
 needed. Build and test commands are in [python/README.md](../python/README.md).
+
+## Contact identity and reduction
+
+Set `speculative_contact_gap_max` to a nonnegative distance in metres to enable Newton's predictive contact test. A pair within its authored shape gaps remains present. A more distant witness must close within the detection interval at the current linear and angular velocities, with its distance bounded by the cap. Zero retains contacts within the authored gaps. Omitting the option preserves the native detection policy.
+
+Both Metal modes accept `contact_matching="latest"` or `"sticky"`. Latest matches new witnesses to the nearest previous witness on the same authored shape pair. Sticky also restores the previous local witnesses and normal for touching contacts within both thresholds. Set `contact_matching_pos_threshold` (default 0.0005 m), `contact_matching_normal_dot_threshold` (default 0.995), and `contact_matching_body_frame=True` to include body-local motion in the distance test. Matching is disabled by default.
+
+After `sim.step()`, `sim.contact_matches` returns structured arrays named `current`, `new`, and `broken`. Each current row includes the world, shape IDs, feature, and index in the previous detection. A previous index of −1 means the pair is new. A value of −2 means the pair existed but the witness moved beyond a threshold or another witness claimed the match. World resets clear the selected worlds' history.
+
+`reduce_heightfield_contacts` controls terrain shape-pair reduction. `body_pair_reduction=True` separately reduces ordinary compound contacts with equal materials, using the spatial cell width in `body_pair_cell_size`. Sticky matching requires body-pair reduction to be disabled.
 
 ## Status
 
@@ -58,7 +70,7 @@ for t in range(1000):
 | `Pose(position=(x,y,z), rotation=(x,y,z,w))` | A rigid transform. |
 | `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit, shape=None, friction=0.8, restitution=0.0)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. `shape` is its collision shape. |
 | `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes; a capsule runs along local z and `half_length` excludes the caps. As `Link.shape` they are centred on the body frame. A link never collides with its parent. |
-| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of 4 to 256 points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
+| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of four or more points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
 | `Collider(shape, pose=Pose(), friction=None, restitution=None, group=0)` | A shape placed by `pose` in the link's body frame. Material defaults to the link's. `group` 0 collides with everything; nonzero groups collide only with the same group. |
 | `Link(..., name="", joint_name="", colliders=())` | Names of the body and of its joint (unique when set), and more collision shapes. A link's shapes are `shape` (if any) then `colliders`, in that order. |
 | `Model.filter((link, k), (link, k))` | Two shapes never collide; `link` is a name or model-wide index, `k` indexes that link's shapes. `Model.links`, `link_index(name)`, `link_count`, `dof_count`. |
@@ -304,9 +316,10 @@ model-wide. `-1` identifies the world on a closure's parent side.
 `sim.mimic_rows` and `sim.loop_closures` give the per-world counts. Between steps,
 `sim.update_mimic(row, offset=..., scale=..., enabled=...)` edits one scalar row.
 `sim.update_loop_closure(index, ...)` accepts an enable flag, endpoint anchors,
-hinge axes and a weld rest quaternion. Each edit applies to all replicas and
-survives a state reset. Anchors and axes use the authored endpoint body frames.
-A world parent uses world coordinates.
+hinge axes and a weld rest quaternion. Both methods accept `world=i` to select
+one replica. Omitting `world` applies the supplied fields to every replica and
+preserves each replica's remaining fields. Edits survive a state reset. Anchors
+and axes use the authored endpoint body frames. A world parent uses world coordinates.
 
 `load(path)` accepts a scene folder containing `scene.json` and `scene.bin`,
 as well as URDF, MJCF and USDA files. For a folder, `preset="scene"` takes
@@ -354,6 +367,58 @@ propagated through the trees). `preset="newton"` selects
 (semi-implicit Euler, Steel bias, no warm start, ...); `iterations` and `velocity_iterations`
 apply on top of either preset.
 
+### Between-step updates
+
+`sim.update_step_settings(baumgarte=0.2, relaxation=1.0, contact_gap_gate=None)` changes the
+next step and preserves the clock, state buffers and contact history. Other accepted keys are
+`velocity_drive_mode`, `contact_warmstart_decay`, `restitution_velocity_threshold`,
+`contact_speculative_scale`, `contact_friction_gap_max` and `warn_constraint_overflow`.
+A contact gap gate of `None` removes the normal-row cutoff. The friction cutoff can move within
+its configured layout. Switching between finite cutoff and every-contact friction requires
+constructing a new simulation. Use `set_body_inertia`, `update_joint_dof`, `set_joint_limits`
+and `update_shape_material` for supported physical changes in selected worlds.
+`sim.set_body_inertia(link, mass=..., inertia=..., world=...)` accepts three moments in
+the compiled principal axes or a symmetric positive definite 3×3 matrix in the authored
+link frame. Both forms measure inertia about the center of mass. The Newton preset allows
+the principal axes to change while the simulation is running.
+`sim.set_joint_axis(dof, direction, world=...)` changes a slider, hinge or individual
+D6 direction in its joint frame. Other authored directions and the live coordinates remain
+available across a reset.
+
+`sim.set_joint_limits(dof, effort=..., world=...)` changes the maximum drive force or
+torque between steps. A positive finite cap limits the applied force in augmented mode
+and the step impulse in row mode. A nonpositive or infinite cap removes the bound.
+
+`sim.set_joint_friction(dof, friction=..., load_coefficient=..., world=...)` changes dry
+or load-dependent joint friction. A positive load coefficient must be present on at least one
+DOF at construction to enable the load calculation. It can then be turned off and on between
+steps. Omitting `world` applies the edit to every replica.
+
+Use `sim.update_shape_geometry(link, slot, pose=..., source=(donor_link, donor_slot), world=...)`
+to move a collider in its owner’s frame or select a different authored primitive or convex hull.
+A donor supplies geometry while the destination retains its material and collision filters.
+The serial solver exposes this through `contacts="pipeline"`. Colored uses its native collision
+path. Both routes keep simulation time and joint state during the edit.
+
+Pass `gap=` to change how far a collider searches and `margin=` to move its physical support surface.
+Positive margins extend the surface and negative margins inset it. The serial collision pipeline and
+native colored accept either edit per replica, including after reset.
+
+`sim.update_shape_material(link, slot, world=..., adhesion=..., torsional_friction=...,
+rolling_friction=..., contact_dimension=...)` changes the selected properties of an authored
+collider. Omitted values persist. State resets retain the edited material. Adhesion is a force
+in newtons. A positive adhesion value on at least one shape at construction enables later
+release and reattachment. Torsional and rolling coefficients are lengths in metres.
+Author `contact_dimension=6` on a `Link`, `Collider` or `Ground` to allocate angular rows
+with zero initial coefficients. Between steps use dimension 3 for point friction, 4 for spin
+resistance, or 6 for spin and rolling resistance. A solver-wide coefficient overrides the
+corresponding shape coefficient.
+
+For articulated contact torsion, `sim.update_shape_material(link, min_torsional_patch_radius=r,
+world=w)` changes the effective spin radius in metres. Give at least one shape a positive radius
+at construction. The larger radius of the two contacting shapes sets the spin impulse bound.
+Setting both radii to zero disables their contact's torsion.
+
 ### Per-world model parameters
 
 `world_parameters=sm.WorldParameters(link_mass_scale=..., link_friction=..., drive_gain_scale=...)`
@@ -371,7 +436,7 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 | Exception | When | State afterwards |
 | --- | --- | --- |
 | `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, unknown configuration value, closed sim | Unchanged |
-| `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 256 joints or 256 DOFs in one serial articulation; a free root counts 6) | No sim is created |
+| `UnsupportedModelError` | A valid model or request beyond what this build supports (for example, a serial immediate world whose DOF rates exceed the Metal device’s threadgroup memory) | No sim is created |
 | `CapacityError` | Constraint rows exceeded `max_rows_per_world`, or contact pairs exceeded `max_contact_pairs_per_world` (strict policy). The message names the worlds and the demand. | Those worlds are failed |
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
 | `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
@@ -382,15 +447,22 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 
 ### Determinism and seeds
 
+Set `Sim(..., deterministic="run_to_run")` to request bitwise repeatability for identical
+inputs, including contact-buffer order, on the same GPU model, driver and build. Read
+`sim.deterministic` for the active mode. The default is `"not_guaranteed"`. Ordered runs
+reserve joint rows in articulation order and retain the earliest complete contact blocks
+when a row-family capacity is exhausted. Colored orders contact ties and warm-start table
+claims, and processes contact, longest-first or rotating color walks reproducibly.
+Newton excludes `body_parent_f` from its repeatability guarantee.
+
 The simulator has no random number generator and takes no seed. Randomness belongs to the
 experiment: draw initial states, actions and model parameters with `mx.random` or numpy under
 your own seed, and pass them in with `set_state`, `set_reset_state`, the inputs and
-`world_parameters`. The same inputs on the same machine and build give bitwise-identical
-trajectories, also after `reset`, `branch` and `restore`. Each world
+`world_parameters`. The reset, branch and restore tests compare repeated trajectories bitwise.
+Each independent world
 depends only on its own inputs, so changing one world's actions leaves every other world bitwise
 unchanged. Pipelined steps give the same results as blocking ones. The tests check all of this.
 
-What is not guaranteed: bitwise equality across GPU families or OS and driver versions.
 `step(substeps=4)` and four `step(substeps=1)` calls agree to within float rounding (the test
 uses 1e-6).
 
@@ -562,6 +634,16 @@ class SteelVectorEnv:
 
 ## Collision
 
+`sm.Plane()` represents the unbounded local XY plane with +Z as its outward normal.
+Use `sm.Plane(half_width, half_length)` for a bounded rectangular sheet.
+Place either on a link with `sm.Collider(shape, pose=...)`. Set `gap` on `Link`,
+`Collider`, or `Ground` to define that shape’s contribution to contact generation distance.
+
+Add a sampled heightfield with `sm.Model(heightfields=[sm.Heightfield(heights, (hx, hy))])`.
+Rows run along local Y and columns along local X. Each cell is split along its lower-left to
+upper-right diagonal. The half extents and heights are in metres. The optional `pose` locates
+the grid in the world. Both Metal modes report the terrain's shape ID for contacts on any cell.
+
 Two contact sources, chosen per sim (`contacts=`), both inside the resident loop every substep:
 
 - **Built-in**: the solver's analytic narrow phase, the generator `SteelMetalSolver.run(steps:dt:)`
@@ -569,7 +651,7 @@ Two contact sources, chosen per sim (`contacts=`), both inside the resident loop
   world except a link and its parent, with friction and restitution averaged.
 - **Collision pipeline**: SteelCollision's `RigidContactGPUProducer` (Documentation/Collision.md)
   built from the model: one collision scene holds every world (shape ids are the model-wide shape
-  indices, the world is the export identity), the ground is a static 400 m box whose top is
+  indices, the world is the export identity), the ground is an unbounded XY plane at
   z = 0, shared by all worlds; links never collide with their parent; `Model.filters` become
   shape-pair filters; groups follow SteelCore's rule; friction and restitution are averaged like
   the built-in path, and `WorldParameters.link_friction` replaces the friction of every shape of
@@ -583,8 +665,9 @@ bitwise: the producer keeps no state between queries (tested), and the contact i
 world. A world that needs more contact pairs than `max_contact_pairs_per_world` in a substep fails
 alone (`CapacityError` under `"raise"`); the other worlds are bitwise unaffected (tested).
 
-What the pipeline does not do: cylinders, cones, meshes other than convex hulls (decompose them),
-heightfields, per-shape contact gaps, torsional or rolling friction, a hull touching a torus.
+Cylinders, cones, ellipsoids, sampled heightfields and per-shape contact gaps are supported.
+For arbitrary solids use convex hulls or compound convex shapes. The serial producer rejects
+a torus paired with a convex hull.
 
 ## Loading robot descriptions
 
@@ -701,15 +784,11 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## Deliberately left out
 
-- **Contact forces, body velocities (maximal state).** Body poses are exposed; body velocities
-  and contact forces are not yet.
 - **Simulator-side observation, reward and termination.** Those belong to the experiment, in
   MLX; see the task hook design above for the GPU-resident form.
 - **Selecting a subset of worlds to step, CPU fallback, a gym adapter.** Out of scope.
   Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
   (Documentation/Viewer.md).
-- **Changing gains or solver options at runtime.** Create a new sim (`world_parameters` covers
-  per-world masses, frictions and gains at creation).
 
 ## C ABI
 

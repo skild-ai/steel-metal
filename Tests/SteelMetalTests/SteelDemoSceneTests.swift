@@ -24,6 +24,26 @@ final class SteelDemoSceneTests: XCTestCase {
         }
     }
 
+    func testRecommendedRowsReflectInitialManifoldDensityAndHonorExplicitCapacity() throws {
+        let tight = Demos.boxOfBoxes()
+        var spaced = tight
+        for i in spaced.bodies.indices where spaced.bodies[i].isDynamic {
+            spaced.bodies[i].position.x += Float(i) * 3
+        }
+        let dense = try SteelSceneCompiler.compile(from: tight, worlds: 1, budget: .cpu)
+        let sparse = try SteelSceneCompiler.compile(from: spaced, worlds: 1, budget: .cpu)
+        XCTAssertEqual(dense.model.bodyCount, sparse.model.bodyCount)
+        XCTAssertEqual(sparse.recommendedRowsPerWorld, sparse.model.bodyCount * 60)
+        XCTAssertGreaterThan(dense.recommendedRowsPerWorld, sparse.recommendedRowsPerWorld)
+        let replicas = try SteelSceneCompiler.compile(from: tight, worlds: 2, budget: .cpu)
+        XCTAssertEqual(replicas.recommendedRowsPerWorld, dense.recommendedRowsPerWorld)
+
+        var config = DemoRunConfiguration()
+        config.rowsPerWorld = 128
+        let setup = try DemoSetup(scene: tight, name: tight.name, configuration: config)
+        XCTAssertEqual(setup.initialCapacity(for: dense).maxRowsPerWorld, 128)
+    }
+
     func testCompilerAcceptsSomeDemos() {
         let names = supportedDemos().map(\.0)
         print("Steel-supported demos: \(names)")

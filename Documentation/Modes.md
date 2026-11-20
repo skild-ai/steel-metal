@@ -59,7 +59,7 @@ The evidence column distinguishes analytical checks, integration tests and traje
 | Articulated response | Serial immediate and propagation responses, plus colored propagation with contacts between links of one articulation. | Self-contact tests check the combined impulse and reaction. Colored supports contact-order coloring. Newton also offers longest-first ordering. The floating-base propagation replay differs at first contact. [Self-contact tests](../Tests/SteelMetalTests/SteelColoredSameArticulationPropagationTests.swift) |
 | Solver acceleration | Nesterov momentum and optional bilateral pre-elimination. Serial pre-elimination uses immediate response with zero velocity iterations. | Newton and Steel Metal both cap pre-elimination at eight rows per articulation. [Serial constraint tests](../Tests/SteelMetalTests/SteelSerialConstraintParityTests.swift) |
 | Sleeping | Supported contact islands sleep and wake. Closure owners and independent bodies are tracked separately. | Serial propagation with sleeping is rejected by both implementations. [Closure and sleep tests](../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift) |
-| Articulation size | Serial and colored Metal handle the tested 256-joint, 256-DOF articulation. | The 160-DOF analytical check covers both modes. The Metal model validator rejects an articulation exceeding its supported dimensions. [Boundary tests](../Tests/SteelMetalTests/SteelGeneralJointTests.swift) |
+| Articulation size | CPU, serial and colored Metal step the tested 300-joint, 300-DOF chain. | Large serial workspaces use device buffers. Device buffer length, signed factor offsets and the immediate solver's threadgroup budget bound the problem size. |
 | Python and force readback | Model construction, both solve modes, live mimic and loop edits, per-contact forces and parent-body wrenches. | Python tests exercise force signs, reset behavior and constraint edits. [Python parity tests](../python/tests/test_solver_parity.py) |
 | Trajectory agreement | Newton scene replays and one-step checks cover selected fixtures. | The passive and driven chains retain small one-step velocity residuals. The suite records these as expected failures. [Replay tests](../Tests/SteelNewtonSceneTests/GoldenReplayTests.swift) |
 
@@ -101,7 +101,8 @@ pre-elimination pass rebuilds its factor from enabled rows and current Jacobians
 A closure edit clears that closure's retained impulse. An enable flag is independent of a
 closure's physical fracture. State resets preserve constraint edits. The colored solver
 uses the input's closure order even when it packs several constraint kinds separately.
-An edit applies to every replica when the colored batch shares one compiled constraint table.
+Omitting `world` applies the edit to all replicas. Editing one replica preserves the other
+replicas’ current constraint parameters and closure impulses.
 
 ## Propagation options
 
@@ -613,9 +614,9 @@ lean loop and the calibration, is the next thing to read in the shader profiler 
   1.16 times at 256 worlds: with 9 dofs the body-space response is cheap and the contact rows are
   most of the work.
 - Limits met: serial fails to allocate at 1,024 worlds of `plate_rack` (`rigidContactRecords`) and
-  slows 12 times from 1,024 to 4,096 worlds of `hand_stairs`; colored holds 256 articulations and
-  65,534 bodies in all, so 128 copies of `plate_rack`, 256 of `hand_stairs`, 228 of
-  `cup_unpacking`.
+  slows 12 times from 1,024 to 4,096 worlds of `hand_stairs`. The measured colored build had a
+  256-articulation ceiling and a 65,534-body index limit, admitting 128 copies of `plate_rack`,
+  256 of `hand_stairs`, and 228 of `cup_unpacking`. Current colored workers stride across trees.
 - Colored at 64 copies of `cup_unpacking` (33 ms summed over stages): solve 34%, prepare 26%,
   narrow phase 16%, broad phase 7%, contact reduction 6%. Serial at 64 worlds: the row solve
   (`steel_gs_solve`) is 69%.

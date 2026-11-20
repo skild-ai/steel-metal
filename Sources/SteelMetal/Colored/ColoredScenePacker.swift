@@ -15,7 +15,8 @@ public enum ColoredScenePacker {
         public static let substeps = 32
         /// Metal's limit on a kernel's threadgroup memory.
         public static let threadgroupBytes = 32768
-        public static let articulations = 256
+        /// Every tree has at least one body in the same packed-index domain.
+        public static let articulations = bodies
         /// Contact and limit rows inside articulations, unless the scene sets `max_articulation_rows`.
         public static let articulationRows = 512
         /// Bodies from which the host sequences prepare and the solve over many threadgroups. The
@@ -46,7 +47,7 @@ public enum ColoredScenePacker {
         )
 
         /// The capacities for a scene of this size, with whatever its `solver` block sets.
-        init(bodies: Int, shapes: Int, options: ColoredSceneInput.Options) throws {
+        init(bodies: Int, shapes: Int, staticShapes: Int = 0, options: ColoredSceneInput.Options) throws {
             func powerOfTwo(atLeast count: Int, from floor: Int) -> Int {
                 var size = floor
                 while size < count { size *= 2 }
@@ -60,13 +61,14 @@ public enum ColoredScenePacker {
                 }
                 return value
             }
-            let everyPair = max(shapes * (shapes - 1) / 2, 1)
+            let moving = shapes - staticShapes
+            let everyPair = max(moving * staticShapes + moving * (moving - 1) / 2, 1)
             pairs = try setting(
                 options.maxPairs, Self.sceneKeys.pairs,
                 or: everyPair <= 4 << 20 ? everyPair : powerOfTwo(atLeast: 512 * shapes, from: 16384))
             // The contact sort works in blocks of 1024, and the hash tables are twice a capacity.
             contacts = powerOfTwo(
-                atLeast: try setting(options.maxContacts, Self.sceneKeys.contacts, or: 32 * shapes), from: 8192)
+                atLeast: try setting(options.maxContacts, Self.sceneKeys.contacts, or: min(32 * shapes, 8 * everyPair)), from: 8192)
             units = powerOfTwo(
                 atLeast: try setting(options.maxBodyPairs, Self.sceneKeys.units, or: 16 * bodies), from: 2048)
             articulationRows = try setting(
@@ -166,10 +168,11 @@ public enum ColoredScenePacker {
         // Constants the reference has no counterpart for: the batches, the forms of the step, the
         // links' response records, the broad phase's grid.
         constants: [
-            "NBATCH", "BIG", "WIDE", "RSP", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
+            "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
-            "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
-            "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
+            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "A_OBFREE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_MARKS", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
+            "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -201,6 +204,9 @@ public enum ColoredScenePacker {
     static func pack(_ input: ColoredSceneInput, capacities: Capacities?, sequenced: Bool?) throws -> ColoredPackedScene
     {
         let options = input.options
+        guard (1...Int(Int32.max)).contains(options.massMatrixInterval) else {
+            throw ColoredSceneError.unsupported("update_mass_matrix_interval requires a positive 32-bit integer")
+        }
         var joints = input.joints
         if options.propagationSameArticulationRows {
             guard !options.momentum else {
@@ -272,6 +278,9 @@ public enum ColoredScenePacker {
         var packedCoordinate: [Int: Int] = [:], packedDof: [Int: Int] = [:]
         var loopJoints: [Int] = []
         var freeRoots: [ColoredPackedScene.FreeRoot] = []
+        var independentFreeJoints: [Int] = []
+        var d6AngularPairs: [Int: SteelD6AngularPair] = [:]
+        var prescribedProperties: [Int: SIMD3<Float>] = [:]
         let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
         let velocityLimitsEnabled = options.jointVelocityLimits
 
@@ -285,6 +294,7 @@ public enum ColoredScenePacker {
             // An unconnected free joint can use the independent rigid-body solver.
             if members.count == 1, joints[members[0]].kind == .free {
                 let joint = joints[members[0]]
+                independentFreeJoints.append(members[0])
                 freeRoots.append(
                     .init(
                         coordinate: coordinateStart[members[0]], dof: dofStart[members[0]], body: joint.child,
@@ -306,10 +316,16 @@ public enum ColoredScenePacker {
                 for (k, source) in joint.dofs.enumerated() {
                     let coincident = zeroDistance && k < 3
                     let radial = type == JointType.distance && !zeroDistance && k == 0
+                    if isKinematic(body) {
+                        prescribedProperties[dofs.count] = SIMD3(Float(source.armature), jointFrictionEnabled ? Float(source.friction) : 0,
+                            jointFrictionEnabled && (scalar || type == JointType.ball) ? Float(source.frictionLoadCoefficient) : 0)
+                    }
                     dofs.append(
                         Dof(
-                            armature: isKinematic(body) ? 1e9 : source.armature,
-                            stiffness: source.stiffness, damping: source.damping, effort: source.effort,
+                            armature: isKinematic(body) ? Double(SteelModel.prescribedArmature) : source.armature,
+                            stiffness: source.stiffness, damping: source.damping,
+                            effort: source.clampsExplicitDriveEffort && !(source.effort > 0 && source.effort.isFinite)
+                                ? Double(Float.greatestFiniteMagnitude) : source.effort,
                             lower: coincident ? 0 : source.lower, upper: coincident ? 0 : source.upper,
                             // A radial row reads the distance and the first three translational
                             // response columns, instead of one signed coordinate.
@@ -318,19 +334,26 @@ public enum ColoredScenePacker {
                                     || (source.upper >= 0 && source.upper < 1e10)) ? 2
                                 : limitsEnabled && scalar && (source.lower > -1e10 || source.upper < 1e10) ? 1 : 0,
                             driveAsRow: source.driveAsRow,
-                            clampsExplicitDriveEffort: source.clampsExplicitDriveEffort
-                                && !(source.driveAsRow ?? options.driveRows) && source.effort > 0
-                                && source.effort.isFinite && (source.stiffness > 0 || source.damping > 0),
+                            clampsExplicitDriveEffort: source.clampsExplicitDriveEffort && scalar
+                                && !(source.driveAsRow ?? options.driveRows),
                             link: link,
                             passiveDamping: source.passiveDamping,
-                            friction: jointFrictionEnabled ? source.friction : 0,
+                            friction: jointFrictionEnabled && !isKinematic(body) ? source.friction : 0,
                             axis: array(source.axis), scalar: scalar,
                             springStiffness: scalar ? source.springStiffness : 0,
                             springReference: source.springReference,
-                            loadCoefficient: jointFrictionEnabled && (scalar || type == JointType.ball) ? source.frictionLoadCoefficient : 0,
+                            loadCoefficient: jointFrictionEnabled && !isKinematic(body) && (scalar || type == JointType.ball) ? source.frictionLoadCoefficient : 0,
                             velocityLimit: scalar && velocityLimitsEnabled && source.velocityLimit > 0 && source.velocityLimit < 1e6
                                 ? source.velocityLimit : -1))
                     targetVelocities.append(source.targetVelocity)
+                }
+                if options.usesNewtonIntegration && type == JointType.d6 && dofCount - joint.linearDofs == 2 {
+                    let k = joint.linearDofs, first = dof + k
+                    let authored = SteelD6AngularPair(SIMD3<Float>(joint.dofs[k].axis), SIMD3<Float>(joint.dofs[k + 1].axis))
+                    d6AngularPairs[first] = authored
+                    let basis = authored.basis
+                    dofs[first].axis = array(SIMD3<Double>(basis.first))
+                    dofs[first + 1].axis = array(SIMD3<Double>(basis.second))
                 }
                 for (k, value) in joint.coordinates.enumerated() {
                     packedCoordinate[coordinateStart[j] + k] = initialCoordinates.count
@@ -357,11 +380,6 @@ public enum ColoredScenePacker {
                     linkStart: firstLink, linkCount: links.count - firstLink, dofStart: firstDof,
                     dofCount: dofs.count - firstDof))
         }
-        guard articulations.count <= Capacity.articulations else {
-            throw ColoredSceneError.unsupported(
-                "\(articulations.count) articulations (the solve handles at most \(Capacity.articulations))")
-        }
-
         var mimics: [Mimic] = []
         for mimic in input.mimics {
             let follower = mimic.follower, leader = mimic.leader
@@ -431,6 +449,9 @@ public enum ColoredScenePacker {
 
         // Collision shapes and their hulls; shapes sharing vertex data share a hull.
         let shapes = input.shapes, hulls = input.hulls
+        guard shapes.allSatisfy({ Float($0.surfaceMargin).isFinite && Float($0.gap).isFinite }) else {
+            throw ColoredSceneError.unsupported("shape surface margins and gaps must be finite")
+        }
         let shapeCount = shapes.count, hullCount = hulls.count
         guard input.replicas >= 1, shapeCount % input.replicas == 0, input.bodies.count % input.replicas == 0 else {
             throw ColoredSceneError.unsupported("\(input.replicas) copies that are not alike")
@@ -464,9 +485,29 @@ public enum ColoredScenePacker {
             cursor += records
             return table[table.count - 1].1
         }
+        let fields = input.localWorldGravities
+        guard fields.isEmpty || fields.count == input.localWorldCount && fields.allSatisfy({
+            $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
+        }) else { throw ColoredSceneError.unsupported("one finite gravity vector per local world is required") }
+        let hasLocalGravity = fields.contains { $0 != input.gravity } || input.bodies.contains { $0.sourceGravity != nil }
+        let localGravityTable = reserve("SF_LOCAL_GRAVITY", hasLocalGravity ? bodyCount : 0, in: &floatOffsets)
         let bodyTable = reserve("SF_BODY", bodyCount * 8, in: &floatOffsets)
-        let hasLinearDamping = input.bodies.contains { $0.linearDamping > 0 }
+        let hasFreeArmature = independentFreeJoints.contains { j in
+            joints[j].dofs.contains { $0.armature > 0 }
+        }
+        let freeArmatureTable = reserve("SF_FREE_ARMATURE", hasFreeArmature ? 3 * bodyCount : 0, in: &floatOffsets)
+        let hasLinearDamping = options.usesNewtonIntegration || input.bodies.contains { $0.linearDamping > 0 }
         let linearDampingTable = reserve("SF_LINEAR_DAMPING", hasLinearDamping ? (bodyCount + 3) / 4 : 0, in: &floatOffsets)
+        let hasTerrain = shapes.contains { $0.terrainContactGrid != nil }
+        if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 {
+            throw ColoredSolverError.scene("speculative_contact_gap_max must be finite and nonnegative")
+        }
+        let matching = options.contactMatching != .disabled
+        if options.contactMatching == .sticky && options.contactReductionPolicy == .spatialExtremes {
+            throw ColoredSceneError.unsupported("sticky contact matching is incompatible with body-pair reduction")
+        }
+        let matchShapeTable = reserve("SF_MATCH_SHAPE", matching ? shapeCount : 0, in: &floatOffsets)
+        let terrainTable = reserve("SF_TERRAIN", hasTerrain ? shapeCount * 4 : 0, in: &floatOffsets)
         let shapeTable = reserve("SF_SHAPE", shapeCount * 7, in: &floatOffsets)
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
         var hullDiagonals = [Double](repeating: 0, count: hullCount)
@@ -496,6 +537,18 @@ public enum ColoredScenePacker {
         let hasHinges = bodyClosures.contains { $0.hingeAxes != nil }
         let closureAxisTable = reserve("SF_PIN_AXIS", hasHinges ? bodyClosures.count * 2 : 0, in: &floatOffsets)
         var sceneFloats = FloatTable(records: cursor)
+        if hasFreeArmature {
+            for j in independentFreeJoints {
+                let joint = joints[j], o = 4 * (freeArmatureTable + 3 * joint.child)
+                let rotor = joint.dofs.map(\.armature)
+                guard rotor.count == 6, rotor.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                    throw ColoredSceneError.unsupported("free joint \(j) requires six finite nonnegative armatures")
+                }
+                let active = !isKinematic(joint.child) && rotor.contains { $0 > 0 }
+                sceneFloats.set(Array(rotor[0..<3]) + [active ? 1 : 0] + Array(rotor[3..<6]) + [0]
+                    + quaternion(array(joint.parentFrame)), at: o)
+            }
+        }
 
         // Static word tables.
         var wordOffsets: [(String, Int)] = []
@@ -510,7 +563,62 @@ public enum ColoredScenePacker {
         // A bit per ordered shape pair that must not collide.
         // The collision filter is one copy's: shapes of different copies never meet.
         let copyShapes = shapeCount / input.replicas
-        let filterWords = reserve("SU_FILTER", (copyShapes * copyShapes + 31) / 32, in: &wordOffsets)
+        let sparseFilters = copyShapes > 1024
+        var offsets = [Int](), partners = [Int]()
+        if sparseFilters {
+            var excluded = [Set<Int>](repeating: [], count: copyShapes)
+            for (a, b) in input.excludedShapePairs {
+                guard excluded.indices.contains(a), excluded.indices.contains(b) else {
+                    throw ColoredSceneError.unsupported("shape filter outside the replica")
+                }
+                excluded[min(a, b)].insert(max(a, b))
+            }
+            for row in excluded { offsets.append(partners.count); partners.append(contentsOf: row.sorted()) }
+            offsets.append(partners.count)
+        }
+        let groupPlanes = input.usesNativeCollisionGroups ? 3 : 2
+        let filterSize = sparseFilters ? (groupPlanes + 1) * copyShapes + 1 + partners.count : (copyShapes * copyShapes + 31) / 32
+        let filterWords = reserve("SU_FILTER", filterSize, in: &wordOffsets)
+        guard input.localWorldCount > 0 && input.bodies.allSatisfy({ (-1..<input.localWorldCount).contains($0.world) }) else {
+            throw ColoredSceneError.unsupported("body world outside the local world count")
+        }
+        // Newton solves responsive globals together with world zero. Only a scene with a global
+        // that retains DOFs needs the cross-world check. A stand-alone prescribed free support
+        // has no response DOFs and can contact every local world.
+        func hasResponseDOFs(_ body: Int) -> Bool {
+            let articulation = bodyArticulation[body]
+            return articulation < 0 ? !isKinematic(body) : articulations[articulation].dofCount > 0
+        }
+        let checksGlobal = input.localWorldCount > 1 && input.bodies.indices.contains {
+            input.bodies[$0].world < 0 && hasResponseDOFs($0)
+        }
+        func groupsMeet(_ a: Int, _ sharesA: Bool, _ b: Int, _ sharesB: Bool) -> Bool {
+            if input.usesNativeCollisionGroups {
+                return a == b || (a == 0 && sharesB) || (b == 0 && sharesA)
+            }
+            return a != 0 && b != 0 && (a > 0 ? (a == b || b < 0) : a != b)
+        }
+        var unsolvableGlobalArticulations = Set<Int>()
+        if checksGlobal {
+            // Newton checks collision groups at construction even when shapes are far apart.
+            var localGroups: [Int: Bool] = [:]
+            for shape in shapes where shape.body >= 0 && input.bodies[shape.body].world > 0 && hasResponseDOFs(shape.body) {
+                localGroups[shape.group] = (localGroups[shape.group] ?? false) || shape.collidesWithSharedGeometry
+            }
+            var sourceArticulation = [Int](repeating: -1, count: bodyCount)
+            for joint in joints where joint.articulation >= 0 { sourceArticulation[joint.child] = joint.articulation }
+            for shape in shapes where shape.body >= 0 && input.bodies[shape.body].world < 0 && hasResponseDOFs(shape.body) {
+                let art = sourceArticulation[shape.body]
+                if art >= 0 && localGroups.contains(where: { groupsMeet(shape.group, shape.collidesWithSharedGeometry, $0.key, $0.value) }) {
+                    unsolvableGlobalArticulations.insert(art)
+                }
+            }
+        }
+        let globalWorlds = checksGlobal ? input.localWorldCount : 0
+        let logical = input.localWorldCount
+        let familyOwners = options.constraintFamilies != nil && logical > 1
+        let ownerWords = reserve("SU_FAMILY_OWNER", familyOwners ? bodyCount : 0, in: &wordOffsets)
+        let worldWords = reserve("SU_CONTACT_WORLD", checksGlobal ? shapeCount : 0, in: &wordOffsets)
         let closureColorWords = reserve("SU_PINCOL", bodyClosures.isEmpty ? 0 : closureColors + 1, in: &wordOffsets)
         var sceneWords = [UInt32](repeating: 0, count: cursor)
         func exclude(_ a: Int, _ b: Int) {
@@ -518,21 +626,41 @@ public enum ColoredScenePacker {
                 sceneWords[filterWords + (k >> 5)] |= 1 << UInt32(k & 31)
             }
         }
-        for (a, b) in input.excludedShapePairs {
-            guard (0..<copyShapes).contains(a), (0..<copyShapes).contains(b) else {
-                throw ColoredSceneError.unsupported("excluded shape pair (\(a), \(b)) outside a replica of \(copyShapes) shapes")
+        if sparseFilters {
+            for i in 0..<copyShapes {
+                let shape = shapes[i]
+                let group = input.usesNativeCollisionGroups ? UInt32(exactly: shape.group)
+                    : Int32(exactly: shape.group).map { UInt32(bitPattern: $0) }
+                guard let world = Int32(exactly: shape.world), let group else {
+                    throw ColoredSceneError.unsupported("shape world or group outside its 32-bit range")
+                }
+                sceneWords[filterWords + i] = UInt32(bitPattern: world)
+                sceneWords[filterWords + copyShapes + i] = group
+                if input.usesNativeCollisionGroups {
+                    sceneWords[filterWords + 2 * copyShapes + i] = shape.collidesWithSharedGeometry ? 1 : 0
+                }
             }
-            exclude(a, b)
-        }
-        // World and collision-group rules: shapes meet within a world (or with the shared world),
-        // and a positive group meets itself and negative groups.
-        let worlds = shapes.map(\.world), groups = shapes.map(\.group)
-        for a in 0..<copyShapes {
-            for b in (a + 1)..<max(copyShapes, a + 1) {
-                let sameWorld = worlds[a] < 0 || worlds[b] < 0 || worlds[a] == worlds[b]
-                let ga = groups[a], gb = groups[b]
-                let groupsMeet = ga != 0 && gb != 0 && (ga > 0 ? (ga == gb || gb < 0) : ga != gb)
-                if !(sameWorld && groupsMeet) { exclude(a, b) }
+            let start = filterWords + groupPlanes * copyShapes
+            for i in offsets.indices { sceneWords[start + i] = UInt32(offsets[i]) }
+            for i in partners.indices { sceneWords[start + offsets.count + i] = UInt32(partners[i]) }
+        } else {
+            for (a, b) in input.excludedShapePairs {
+                guard (0..<copyShapes).contains(a), (0..<copyShapes).contains(b) else {
+                    throw ColoredSceneError.unsupported("excluded shape pair (\(a), \(b)) outside a replica of \(copyShapes) shapes")
+                }
+                exclude(a, b)
+            }
+            // World and collision-group rules: shapes meet within a world (or with the shared world),
+            // and a positive group meets itself and negative groups.
+            let worlds = shapes.map(\.world), groups = shapes.map(\.group)
+            for a in 0..<copyShapes {
+                for b in (a + 1)..<max(copyShapes, a + 1) {
+                    let sameWorld = worlds[a] < 0 || worlds[b] < 0 || worlds[a] == worlds[b]
+                    let ga = groups[a], gb = groups[b]
+                    if !(sameWorld && groupsMeet(ga, shapes[a].collidesWithSharedGeometry, gb, shapes[b].collidesWithSharedGeometry)) {
+                        exclude(a, b)
+                    }
+                }
             }
         }
 
@@ -566,29 +694,33 @@ public enum ColoredScenePacker {
             { bodyPoses[b * 8 + k] = Float(value) }
         }
         // Bounding radius about the centre of mass, the scale friction anchors are matched at.
+        let hullRadii = hulls.map { hull in
+            let v = hull.vertices
+            return (0..<hull.vertexCount).reduce(0.0) { reach, i in
+                max(reach, length(Double(v[3 * i]), Double(v[3 * i + 1]), Double(v[3 * i + 2])))
+            }
+        }
         var radius = [Float](repeating: 0, count: bodyCount)
         for shape in shapes {
             let body = shape.body
             if body < 0 || shape.geometry == .plane { continue }
             let centre = array(input.bodies[body].centreOfMass), frame = array(shape.pose)
-            var reach = shape.round.map { $0.isCapsule ? $0.radius + $0.halfHeight : $0.radius } ?? 0
-            if let hull = shape.hull, shape.round == nil {
-                let vertices = hulls[hull].vertices
-                for i in 0..<hulls[hull].vertexCount {
-                    reach = max(
-                        reach, length(Double(vertices[i * 3]), Double(vertices[i * 3 + 1]), Double(vertices[i * 3 + 2]))
-                    )
-                }
-            }
+            let reach = shape.round.map { $0.isCapsule ? $0.radius + $0.halfHeight : $0.radius }
+                ?? shape.hull.map { hullRadii[$0] } ?? 0
             let distance = length(frame[0] - centre[0], frame[1] - centre[1], frame[2] - centre[2])
             radius[body] = Float(max(Double(radius[body]), distance + reach))
         }
         for b in 0..<bodyCount {
             let o = (bodyTable + b * 8) * 4
+            if hasLocalGravity {
+                let world = input.bodies[b].world
+                let g = input.bodies[b].sourceGravity ?? (fields.indices.contains(world) ? fields[world] : input.gravity)
+                sceneFloats.set([g.x, g.y, g.z, 0], at: (localGravityTable + b) * 4)
+            }
             sceneFloats.values[o + 11] = radius[b]
             // Flags: 1 kinematic (prescribed twist, infinite mass), 2 gravity disabled.
             let body = input.bodies[b]
-            sceneFloats.values[o + 31] = Float((body.kinematic ? 1 : 0) | (body.gravityDisabled ? 2 : 0))
+            sceneFloats.values[o + 31] = Float((body.kinematic ? 1 : 0) | (body.gravityDisabled ? 2 : 0) | (body.advancesKinematicPose ? 4 : 0))
             sceneFloats.values[o + 15] = Float(body.angularDamping)
             if hasLinearDamping {
                 sceneFloats.values[4 * linearDampingTable + b] = Float(body.linearDamping)
@@ -608,10 +740,18 @@ public enum ColoredScenePacker {
                         || shapes.contains(where: { $0.torsionRadius > 0 })) {
             throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, regularization and torsion patches to be disabled")
         }
-        let reductionGroup = SteelContactReduction.groups(for: shapes, body: \.body, material: { shape in
-            adhesive ? shape.reductionKey + [shape.adhesion, shape.gap] : shape.reductionKey
-        })
+        let materialKeys = shapes.map { shape in
+            var key = shape.authoredMaterial ?? ColoredMaterialKey(
+                friction: shape.friction, restitution: shape.restitution, torsionalFriction: shape.torsionalFriction,
+                rollingFriction: shape.rollingFriction, contactDimension: Double(shape.contactDimension),
+                adhesion: shape.adhesion, torsionRadius: shape.torsionRadius, other: [shape.stiffness, shape.damping] + shape.reductionKey)
+            if adhesive { key.generationGap = shape.gap }
+            return key
+        }
+        let reductionGroup = SteelContactReduction.groups(for: Array(shapes.indices), body: { shapes[$0].body },
+                                                          material: { materialKeys[$0].components })
         func geometryScale(_ shape: ColoredSceneInput.Shape) -> [Double] {
+            if let s = shape.curvedScale { return [s.x, s.y, s.z] }
             if shape.geometry == .sphere || shape.geometry == .capsule {
                 return [shape.round?.radius ?? .nan, shape.round?.halfHeight ?? .nan, 0]
             }
@@ -626,14 +766,32 @@ public enum ColoredScenePacker {
         // Shapes: (body, hull, friction, gap), position, orientation, (primitive kind, radius, half
         // height, torsion radius), (restitution, torsional, rolling, condim), (stiffness, damping,
         // reduction group, adhesion in N), (geometry type, scale).
+        if familyOwners {
+            for i in input.bodies.indices { sceneWords[ownerWords + i] = UInt32(max(input.bodies[i].world, 0)) }
+        }
         var boundedShapes: [(hull: Int, gap: Double)] = []
         for (i, shape) in shapes.enumerated() {
             let o = (shapeTable + i * 7) * 4
+            if checksGlobal && shape.body >= 0 && hasResponseDOFs(shape.body) {
+                let b = shape.body, a = bodyArticulation[b]
+                let responds = !isKinematic(b) && (a < 0 || links[bodyLink[b]].movable)
+                // Zero is neutral. Owner 1 is global; owners 2 and above are local worlds 0 and up.
+                sceneWords[worldWords + i] = UInt32((input.bodies[b].world + 2) * 2 + (responds ? 1 : 0))
+            }
+            if matching {
+                sceneFloats.set([Double(shape.sourceShape ?? i), Double(shape.world), 0, 0], at: 4*(matchShapeTable+i))
+            }
+            if let grid = shape.terrainContactGrid {
+                let records = grid.packed(source: shape.sourceShape ?? i)
+                for (j, v) in records.enumerated() {
+                    sceneFloats.set([Double(v.x), Double(v.y), Double(v.z), Double(v.w)], at: 4 * (terrainTable + 4 * i + j))
+                }
+            }
             let frame = array(shape.pose), plane = shape.geometry == .plane
             let hull = shape.hull ?? 0
             sceneFloats.set([Double(shape.body), Double(hull), shape.friction, shape.gap], at: o)
-            if !plane { boundedShapes.append((hull, shape.gap)) }
-            sceneFloats.set([frame[0], frame[1], frame[2], 0, frame[3], frame[4], frame[5], frame[6]], at: o + 4)
+            if !plane { boundedShapes.append((hull, max(0, shape.gap + shape.surfaceMargin))) }
+            sceneFloats.set([frame[0], frame[1], frame[2], shape.surfaceMargin, frame[3], frame[4], frame[5], frame[6]], at: o + 4)
             // The primitive kind: 1 a sphere, 2 a capsule, 4 a plane, 0 a hull only.
             let kind: Double = plane ? 4 : (shape.round.map { $0.isCapsule ? 2 : 1 } ?? 0)
             sceneFloats.set(
@@ -812,8 +970,14 @@ public enum ColoredScenePacker {
         let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
         let freeTorsional = options.freeTorsionalFriction, freeRolling = options.freeRollingFriction
         let angularShape = shapes.contains { $0.contactDimension >= 4 }
-        let angular = angularArticulated || freeTorsional > 0 || freeRolling > 0 || angularShape
+        let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
+        let angular = angularArticulated || freeAngular
         let torsion = shapes.contains { $0.torsionRadius > 0 }
+        if compliance && (iterations <= 0 || options.velocityIterations != 0 || options.warmStart
+            || options.regularization != 0 || options.sharedAnchor || options.sharedFrictionAnchor
+            || options.frictionPositionIterations != -1) {
+            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no warm starting, shared anchors or delayed friction")
+        }
         if options.propagationSameArticulationRows && torsion
             && (compliance || options.warmStart || options.velocityIterations > 0)
         {
@@ -858,13 +1022,18 @@ public enum ColoredScenePacker {
 
         let poseOffsets = [
             ("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2),
-            ("P_PREV", bodyCount * 2 + shapeCount * 4),
+            ("P_PREV", bodyCount * 2 + shapeCount * 4), ("P_WORLD_GRAVITY", bodyCount * 4 + shapeCount * 4),
         ]
         let grid = BroadPhaseGrid(
             shapeDiagonals: boundedShapes.map { hullDiagonals[$0.hull] + 2 * $0.gap }, bodyPoses: bodyPoses,
             bodyCount: bodyCount, shapeCount: shapeCount)
-        let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount, options: options)
+        let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount,
+            staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
+        let colorsEveryStep = options.propagationColorOrder != .contact || options.deterministic == .runToRun
+        if options.propagationColorOrder == .rotating && maxContacts >= 1_048_583 {
+            throw ColoredSceneError.unsupported("rotating contact order requires capacity below 1048583 contacts")
+        }
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
         for (name, words) in [
@@ -884,6 +1053,8 @@ public enum ColoredScenePacker {
             // shared bodies' accumulators.
             ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches),
             ("S_SHACC", max(bodyCount, 1) * 12),
+            ("S_WALK", colorsEveryStep ? maxContacts : 0),
+            ("S_COLMASK", colorsEveryStep ? bodyCount * Capacity.colorWords : 0),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
@@ -911,11 +1082,19 @@ public enum ColoredScenePacker {
         ] {
             _ = reserve(name, max(floats, 1), in: &articulationOffsets)
         }
+        if options.massMatrixInterval > 1 {
+            _ = reserve("A_MASS_DT", articulationCount, in: &articulationOffsets)
+            _ = reserve("A_MASS_AXES", dofCount * 6, in: &articulationOffsets)
+            _ = reserve("A_MASS_ARM", linkCount * 3, in: &articulationOffsets)
+            _ = reserve("A_MASS_DIAG", dofCount, in: &articulationOffsets)
+        }
         if observeParent {
             _ = reserve("A_OBQD", dofCount * 2, in: &articulationOffsets)
             _ = reserve("A_OBLINK", linkCount * 25, in: &articulationOffsets)
             _ = reserve("A_OBPIN", input.closures.count * 6, in: &articulationOffsets)
             _ = reserve("A_OBREACT", linkCount * 6, in: &articulationOffsets)
+            // Per standalone FREE body: applied joint wrench then joint reaction, both in world axes.
+            _ = reserve("A_OBFREE", bodyKind.contains(BodyKind.free) ? 12 * bodyCount : 0, in: &articulationOffsets)
             if options.sleeping {
                 _ = reserve("A_OBVALID", bodyCount + articulationCount, in: &articulationOffsets)
             }
@@ -930,7 +1109,9 @@ public enum ColoredScenePacker {
             "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),
             "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches),
-            "NS": Double(shapeCount), "NSC": Double(max(copyShapes, 1)),
+            "GLOBAL_CONTACT_WORLDS": Double(globalWorlds),
+            "NATIVE_FILTER_GROUPS": input.usesNativeCollisionGroups && sparseFilters ? 1 : 0,
+            "SPARSE_FILTERS": sparseFilters ? 1 : 0, "NS": Double(shapeCount), "NSC": Double(max(copyShapes, 1)),
             // Copies of the scene, and the coordinates and dofs of one copy's articulations.
             "NCOPY": Double(input.replicas), "NQC": Double(initialCoordinates.count / input.replicas),
             "NDC": Double(dofCount / input.replicas),
@@ -946,6 +1127,7 @@ public enum ColoredScenePacker {
             "ADHESION": adhesive ? 1 : 0, "ADHO": Double(adhesionOffset), "DADH": Double(denseAdhesionOffset),
             "OBSERVE": observe ? 1 : 0, "OBS_CONTACT": options.observables.contains(.contactForce) ? 1 : 0,
             "OBS_PARENT": observeParent ? 1 : 0, "DOBS": Double(denseObservationOffset),
+            "PRESCRIBED_JOINTS": links.isEmpty ? 0 : 1,
             "SAME_ART_PROPAGATION": options.propagationSameArticulationRows ? 1 : 0,
             "DENSE_CONE": denseCone ? 1 : 0, "DCONE": Double(denseConeOffset),
             "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits),
@@ -956,13 +1138,13 @@ public enum ColoredScenePacker {
             "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
             "SHARED": options.sharedAnchor ? 1 : 0, "FSHARED": sharedFrictionAnchor ? 1 : 0,
             "F_CFM": options.cfm, "F_OMEGA": options.relaxation, "F_SPEC": options.speculativeScale,
-            "F_GAP_GATE": options.gapGate, "F_FGAP": options.frictionGapMax,
+            "F_GAP_GATE": options.gapGate, "F_FGAP": min(max(options.frictionGapMax, -1e30), 1e30),
             "F_FSCALE": options.frictionScale, "F_REST_SPEED": options.restitutionSpeedThreshold,
             "REST": options.restitution && !compliance ? 1 : 0,
             // Threads of the prepare threadgroup, and keys per contact-sort block.
             "PWG": 1024, "CSB": 1024,
             "CTI": options.contactsThenJoints ? 1 : 0,
-            "SLEEP": options.sleeping ? 1 : 0, "REQUIRE_SLEEP_SUPPORT": options.sleepRequiresPhysicalSupport ? 1 : 0, "F_SLEEP_LIN": options.sleepLinearThreshold,
+            "SLEEP": options.sleeping ? 1 : 0, "SKIP_SLEEP_CONSTRAINTS": options.sleepSkipConstraints ? 1 : 0, "REQUIRE_SLEEP_SUPPORT": options.sleepRequiresPhysicalSupport ? 1 : 0, "F_SLEEP_LIN": options.sleepLinearThreshold,
             "F_SLEEP_ANG": options.sleepAngularThreshold, "F_SLEEP_TIME": options.sleepQuietTime,
             "DRIVE_ROWS": options.driveRows ? 1 : 0, "VEL_DRIVE_ACTIVE": options.activeVelocityDrives ? 1 : 0,
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
@@ -971,23 +1153,31 @@ public enum ColoredScenePacker {
             "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
             "F_FR_MUR": freeRolling,
-            "JFL": dofs.contains { $0.loadCoefficient > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
+            "JFL": dofs.contains { $0.loadCoefficient > 0 } || prescribedProperties.values.contains { $0.z > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
             "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
             "PYRAMID": options.pyramidalAngularCone ? 1 : 0, "CO": Double(complianceOffset),
             "COMPL": compliance ? 1 : 0,
             "CONTACT_REDUCTION": Double(options.contactReductionPolicy.rawValue),
+            "HAS_PREDICT_CONTACTS": options.speculativeContactGapMax == nil ? 0 : 1,
+            "F_PREDICT_CAP": Double(options.speculativeContactGapMax ?? 0),
+            "MATCH_CONTACTS": Double(options.contactMatching.rawValue), "MATCH_WORLDS": Double(input.localWorldCount),
+            "REFRESH_SPHERE_PLANE": shapes.contains { $0.geometry == .sphere } && shapes.contains { $0.geometry == .plane } ? 1 : 0,
+            "HAS_TERRAIN": hasTerrain ? 1 : 0, "REDUCE_TERRAIN": hasTerrain && options.reduceHeightfieldContacts ? 1 : 0,
             "F_CREEP": options.angularFrictionCreepSpeed, "F_BP_CELL": options.bodyPairCellSize,
             "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels),
             "F_GRID_CELL": grid.cell,
             "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
             "F_VLIM_FRAC": options.velocityLimitActivationFraction,
-            "F_JL_GAP": min(options.jointLimitActivationGap ?? 0.05, 1e30),
-            "F_JL_SPEED": options.jointLimitActivationGap == nil ? 2 : 0,
+            "RUN_TO_RUN": options.deterministic == .runToRun ? 1 : 0,
+            "COLOR_ORDER": Double(options.propagationColorOrder.rawValue + 1),
+            "F_JL_GAP": min(options.jointLimitActivationGap ?? (options.driveRows ? 1e30 : 0.05), 1e30),
+            "F_JL_SPEED": options.jointLimitActivationSpeedScale ?? (options.jointLimitActivationGap == nil && !options.driveRows ? 2 : 0),
             "VLIM_FREE": input.bodies.contains { $0.maxLinearSpeed > 0 || $0.maxAngularSpeed > 0 } ? 1 : 0,
             "JT_REVOLUTE": JointType.revolute, "JT_PRISMATIC": JointType.prismatic, "JT_BALL": JointType.ball,
             "JT_FIXED": JointType.fixed, "JT_FREE": JointType.free, "JT_D6": JointType.d6, "JT_DISTANCE": JointType.distance,
             "DISTANCE_ROWS": dofs.contains { $0.limitKind == 2 } ? 1 : 0,
             "BODY_LINEAR_DAMPING": hasLinearDamping ? 1 : 0,
+            "NEWTON_INTEGRATION": options.usesNewtonIntegration ? 1 : 0,
             "PER_DOF_DRIVE_MODE": dofs.contains { $0.driveAsRow != nil } ? 1 : 0,
             "CLIP_AUGMENTED_DRIVE": dofs.contains { $0.clampsExplicitDriveEffort } ? 1 : 0,
             "FRICTION_COMBINE": Double(options.frictionCombine.rawValue),
@@ -1003,6 +1193,19 @@ public enum ColoredScenePacker {
 
         // Initial articulation state: coordinates, targets, and the rates of floating bases.
         var articulationState = [Float](repeating: 0, count: articulationFloats)
+        var hasInitialBodyWrenches = false
+        let bodyForces = offset("A_BF", in: articulationOffsets)
+        for (body, record) in input.bodies.enumerated() where record.appliedWrench != SteelSpatialForce() {
+            hasInitialBodyWrenches = true
+            for k in 0..<3 {
+                let force = record.appliedWrench.force[k], torque = record.appliedWrench.torque[k]
+                guard force.isFinite && torque.isFinite else {
+                    throw ColoredSceneError.unsupported("body \(body) has a non-finite applied wrench")
+                }
+                articulationState[bodyForces + body * 8 + k] = force
+                articulationState[bodyForces + body * 8 + 4 + k] = torque
+            }
+        }
         for (k, value) in initialCoordinates.enumerated() {
             articulationState[offset("A_Q", in: articulationOffsets) + k] = Float(value)
         }
@@ -1031,14 +1234,12 @@ public enum ColoredScenePacker {
             // origin, then the angular velocity.
             for link in links where link.type == JointType.free && link.parent < 0 {
                 guard let given = input.bodies[link.body].twist else { continue }
-                let twist = array(given.linear) + array(given.angular), frame = array(input.bodies[link.body].pose)
-                let arm = rotated(quaternion(frame), array(input.bodies[link.body].centreOfMass))
-                let w = Array(twist[3..<6])
-                let v = [
-                    twist[0] - (w[1] * arm[2] - w[2] * arm[1]), twist[1] - (w[2] * arm[0] - w[0] * arm[2]),
-                    twist[2] - (w[0] * arm[1] - w[1] * arm[0]),
-                ]
-                for (k, value) in (v + w).enumerated() {
+                let body = input.bodies[link.body], joint = joints[link.joint]
+                let toParent = simd_quatd(vector: joint.parentFrame.rotation).inverse
+                let arm = simd_quatd(vector: body.pose.rotation).act(joint.childFrame.position - body.centreOfMass)
+                let v = toParent.act(given.linear + simd_cross(given.angular, arm))
+                let w = toParent.act(given.angular)
+                for (k, value) in (array(v) + array(w)).enumerated() {
                     articulationState[offset("A_QD", in: articulationOffsets) + link.dof + k] = Float(value)
                 }
             }
@@ -1057,6 +1258,25 @@ public enum ColoredScenePacker {
         // too. `wide_solve` in the scene's solver block chooses for the scene.
         let jointRatesFit = max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes
         let wide = sequenced ?? options.sequenced ?? (bodyCount >= Capacity.wideSolveBodies || !jointRatesFit)
+        let hasCurved = shapes.contains { $0.curvedScale != nil }
+        let curvedQueryStatus = 16 + (checksGlobal ? globalWorlds + 1 : 0)
+        constants["MASS_INTERVAL"] = Double(options.massMatrixInterval)
+        constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
+        constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
+        constants["HAS_CURVED"] = hasCurved ? 1 : 0
+        let family = options.constraintFamilies
+        let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
+        let flagsOffset = familyStart + 18 + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
+        constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
+        constants["FAMILY_WORLDS"] = Double(logical)
+        constants["FAMILY_FLAGS"] = family != nil ? Double(flagsOffset) : 0
+        constants["FAMILY_RESPONDS_GLOBAL"] = input.bodies.indices.contains { input.bodies[$0].world < 0 && hasResponseDOFs($0) } ? 1 : 0
+        constants["FAMILY_MARKS"] = family?.rowWatermark == true ? 1 : 0
+        constants["FAMILY_PROP"] = options.constraintFamilyResponse == .propagation ? 1 : 0
+        constants["FAMILY_A"] = Double(family?.articulation ?? 0)
+        constants["FAMILY_F"] = Double(family?.freeBody ?? 0)
+        constants["FAMILY_P"] = Double(family?.effectivePropagation ?? 0)
+        constants["CURVED_QUERY_STATUS"] = Double(curvedQueryStatus)
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
         // A batch of patches can occupy a SIMD group only if enough pairs can exist.
@@ -1066,7 +1286,7 @@ public enum ColoredScenePacker {
         let maskWords = shapes.count * ((shapes.count + 31) / 32)
         constants["PAIR_CELL_MASKS"] = maskWords <= 2 * grid.buckets + 1 + 16 * shapes.count ? 1 : 0
         constants["PACK_MANIFOLDS"] = parallelPairs ? 1 : 0
-        constants["REDUCE_RUNS"] = parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
+        constants["REDUCE_RUNS"] = !hasTerrain && parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
         guard wide || jointRatesFit else {
             throw ColoredSceneError.unsupported(
                 "\(dofCount) joint dofs with the step not sequenced: the one-threadgroup solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)"
@@ -1086,12 +1306,12 @@ public enum ColoredScenePacker {
         let buffers: [ColoredBuffer: ColoredPackedScene.Contents] = [
             .sceneFloats: contents(sceneFloats.values.count * 4, sceneFloats.values),
             .sceneWords: contents(sceneWords.count * 4, sceneWords),
-            .poses: contents((bodyCount * 4 + shapeCount * 4) * 16, bodyPoses),
+            .poses: contents((bodyCount * 4 + shapeCount * 4 + 1) * 16, bodyPoses),
             .twists: contents(bodyCount * 2 * 16, twists),
-            .counters: contents(64, [UInt32]?.none),
+            .counters: contents(4 * (family != nil ? flagsOffset + logical + 1 : familyStart), [UInt32]?.none),
             .pairs: contents(capacity.pairs * 8, [UInt32]?.none),
             // Contact records, then the shapes' friction pair per contact.
-            .contacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
+            .contacts: contents(maxContacts * (matching ? 7 : 6) * 16, [UInt32]?.none),
             .rawContacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .schedule: contents(scheduleWords * 4, [UInt32]?.none),
             // Row records, then the slot table (three records per scheduled row).
@@ -1114,7 +1334,9 @@ public enum ColoredScenePacker {
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,
             capacity: capacity)
+        packed.unsolvableGlobalArticulations = unsolvableGlobalArticulations.sorted()
         packed.mimicLayout = mimicLayout
+        packed.d6AngularPairs = d6AngularPairs
         var loopLocations: [ColoredSceneInput.AuthoredLoop: ColoredPackedScene.LoopLocation] = [:]
         for (index, joint) in loopJoints.enumerated() { loopLocations[.joint(joint)] = .dense(index) }
         for (slot, index) in closureOrder.enumerated() { loopLocations[bodyClosureSources[index]] = .bodies(slot) }
@@ -1134,7 +1356,60 @@ public enum ColoredScenePacker {
                     parentFrame: joint.parentFrame, childFrame: joint.childFrame))
         }
         packed.jointLayout.freeRoots = freeRoots
+        for j in loopJoints {
+            for (k, value) in joints[j].coordinates.enumerated() {
+                packed.jointLayout.closureCoordinates[coordinateStart[j] + k] = Float(value)
+            }
+            for (k, value) in joints[j].rates.enumerated() {
+                packed.jointLayout.closureRates[dofStart[j] + k] = Float(value)
+            }
+        }
+        packed.positionLimitsEnabled = limitsEnabled
+        packed.prescribedDOFProperties = prescribedProperties
+        packed.bodyWorlds = input.bodies.map(\.world)
+        packed.shapeWorlds = shapes.map(\.world)
+        packed.shapeBodies = shapes.map(\.body)
+        packed.articulationState = articulations.map { a in
+            let first = links[a.linkStart], end = a.linkStart + a.linkCount
+            let endCoordinate = end < links.count ? links[end].coordinate : initialCoordinates.count
+            return .init(world: input.bodies[first.body].world, coordinates: first.coordinate..<endCoordinate,
+                         rates: a.dofStart..<(a.dofStart + a.dofCount))
+        }
+        var retainedWorlds = Set(articulations.filter { $0.dofCount > 0 }.map {
+            max(input.bodies[links[$0.linkStart].body].world, 0)
+        })
+        for j in independentFreeJoints where !isKinematic(joints[j].child) {
+            retainedWorlds.insert(max(input.bodies[joints[j].child].world, 0))
+        }
+        packed.initiallyElidedBodies = Set(independentFreeJoints.map { joints[$0].child }.filter {
+            let world = input.bodies[$0].world
+            return isKinematic($0) && (world < 0 ? !retainedWorlds.isEmpty : retainedWorlds.contains(world))
+        })
+        packed.hullRadii = hullRadii.map(Float.init)
+        packed.supportsFreeAngularMaterials = freeAngular
+        packed.shapeMaterialKeys = materialKeys
         packed.sharedBodyCount = input.sharedBodies ?? bodyCount
+        packed.hasInitialBodyWrenches = hasInitialBodyWrenches
+        if shapes.contains(where: { $0.sourceShape != nil }) {
+            packed.contactShapeSources = shapes.enumerated().map { $0.element.sourceShape ?? $0.offset }
+        }
+        for (b, body) in input.bodies.enumerated() {
+            if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
+        }
+        packed.runtimeOptions.constraintFamilies = options.constraintFamilies
+        packed.runtimeOptions.contactMatching = options.contactMatching
+        packed.runtimeOptions.matchPositionThreshold = options.matchPositionThreshold
+        packed.runtimeOptions.matchNormalDotThreshold = options.matchNormalDotThreshold
+        packed.runtimeOptions.matchBodyFrame = options.matchBodyFrame
+        packed.runtimeOptions.beta = Float(options.baumgarte)
+        packed.runtimeOptions.omega = Float(options.relaxation)
+        packed.runtimeOptions.contactWarmStart = options.warmStart
+        packed.runtimeOptions.contactWarmStartDecay = Float(options.warmStartDecay)
+        packed.runtimeOptions.restitutionVelocityThreshold = Float(options.restitutionSpeedThreshold)
+        packed.runtimeOptions.contactSpeculativeScale = Float(options.speculativeScale)
+        packed.runtimeOptions.contactGapGate = Float(options.gapGate)
+        packed.runtimeOptions.contactFrictionGapMax = Float(options.frictionGapMax)
+        packed.runtimeOptions.activeVelocityDrives = options.activeVelocityDrives
         return packed
     }
 

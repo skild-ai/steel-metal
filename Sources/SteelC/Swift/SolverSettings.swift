@@ -2,6 +2,121 @@ import CSteel
 import SteelMetal
 import SteelScene
 
+extension steel_solver_overrides {
+    func apply(to options: inout SteelOptions) throws {
+        if !speculative_contact_gap_max.isNaN {
+            guard speculative_contact_gap_max.isFinite && speculative_contact_gap_max >= 0 else {
+                throw SteelCError.invalid("speculative_contact_gap_max must be finite and nonnegative")
+            }
+            options.speculativeContactGapMax = speculative_contact_gap_max
+        }
+        if contact_matching != -1 {
+            guard let mode = SteelContactMatching(rawValue: contact_matching) else { throw SteelCError.invalid("invalid contact_matching") }
+            options.contactMatching = mode
+        }
+        if contact_matching_body_frame != -1 {
+            guard (0...1).contains(contact_matching_body_frame) else { throw SteelCError.invalid("invalid contact_matching_body_frame") }
+            options.matchBodyFrame = contact_matching_body_frame == 1
+        }
+        if !contact_matching_pos_threshold.isNaN { options.matchPositionThreshold = contact_matching_pos_threshold }
+        if !contact_matching_normal_dot_threshold.isNaN { options.matchNormalDotThreshold = contact_matching_normal_dot_threshold }
+        guard options.matchPositionThreshold.isFinite && options.matchPositionThreshold >= 0,
+              (-1...1).contains(options.matchNormalDotThreshold) else { throw SteelCError.invalid("invalid contact_matching thresholds") }
+        if body_pair_reduction != -1 {
+            guard (0...1).contains(body_pair_reduction) else { throw SteelCError.invalid("invalid body_pair_reduction") }
+            options.contactReductionPolicy = body_pair_reduction == 1 ? .spatialExtremes : .allWitnesses
+        }
+        if reduce_heightfield_contacts != -1 {
+            guard (0...1).contains(reduce_heightfield_contacts) else { throw SteelCError.invalid("invalid reduce_heightfield_contacts") }
+            options.reduceHeightfieldContacts = reduce_heightfield_contacts == 1
+        }
+        if !body_pair_cell_size.isNaN {
+            guard body_pair_cell_size.isFinite && body_pair_cell_size > 0 else { throw SteelCError.invalid("body_pair_cell_size must be finite and positive") }
+            options.contactReductionCellSize = body_pair_cell_size
+        }
+        if deterministic != -1 {
+            guard let mode = SteelDeterminism(rawValue: deterministic) else {
+                throw SteelCError.invalid("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
+            }
+            options.deterministic = mode
+        }
+        if update_mass_matrix_interval != -1 {
+            guard update_mass_matrix_interval >= 1 else { throw SteelCError.invalid("update_mass_matrix_interval must be >= 1") }
+            options.massMatrixInterval = Int(update_mass_matrix_interval)
+        }
+        if fuse_joint_velocity_limits != -1 {
+            guard fuse_joint_velocity_limits == 0 || fuse_joint_velocity_limits == 1 else {
+                throw SteelCError.invalid("fuse_joint_velocity_limits must be zero or one")
+            }
+            options.fuseJointVelocityLimits = fuse_joint_velocity_limits != 0
+        }
+        if row_schedule != -1 {
+            guard let schedule = SteelRowSchedule(rawValue: row_schedule) else { throw SteelCError.invalid("invalid row_schedule") }
+            options.rowSchedule = schedule
+        }
+        if propagation_color_order != -1 {
+            guard let order = SteelPropagationColorOrder(rawValue: propagation_color_order) else { throw SteelCError.invalid("invalid propagation_color_order") }
+            options.propagationColorOrder = order
+        }
+        if !joint_limit_activation_gap.isNaN {
+            guard joint_limit_activation_gap >= 0 else { throw SteelCError.invalid("joint_limit_activation_gap must be nonnegative") }
+            options.jointLimitActivationGap = joint_limit_activation_gap
+            options.jointLimitActivationSpeedScale = 0
+        }
+        if !contact_gap_gate.isNaN {
+            guard contact_gap_gate.isFinite && contact_gap_gate >= 0 else {
+                throw SteelCError.invalid("contact_gap_gate must be finite and nonnegative")
+            }
+            options.contactGapGate = contact_gap_gate
+        }
+        if sleep_skip_constraints != -1 {
+            guard sleep_skip_constraints == 0 || sleep_skip_constraints == 1 else {
+                throw SteelCError.invalid("sleep_skip_constraints must be zero or one")
+            }
+            options.sleepSkipConstraints = sleep_skip_constraints != 0
+        }
+        if !free_rigid_torsional_friction.isNaN {
+            guard free_rigid_torsional_friction.isFinite && free_rigid_torsional_friction >= 0 else {
+                throw SteelCError.invalid("invalid free_rigid_torsional_friction")
+            }
+            options.freeRigidTorsionalFriction = free_rigid_torsional_friction
+        }
+        if !free_rigid_rolling_friction.isNaN {
+            guard free_rigid_rolling_friction.isFinite && free_rigid_rolling_friction >= 0 else {
+                throw SteelCError.invalid("invalid free_rigid_rolling_friction")
+            }
+            options.freeRigidRollingFriction = free_rigid_rolling_friction
+        }
+        if contact_compliance != -1 {
+            guard contact_compliance == 0 || contact_compliance == 1 else { throw SteelCError.invalid("invalid contact_compliance") }
+            options.contactCompliance = contact_compliance != 0
+        }
+        if contact_warmstart != -1 {
+            guard contact_warmstart == 0 || contact_warmstart == 1 else { throw SteelCError.invalid("invalid contact_warmstart") }
+            options.contactWarmStart = contact_warmstart == 1
+        }
+        if contact_warmstart_decay != -1 {
+            guard contact_warmstart_decay.isFinite, contact_warmstart_decay >= 0 else { throw SteelCError.invalid("invalid contact_warmstart_decay") }
+            options.contactWarmStartDecay = contact_warmstart_decay
+        }
+        if friction_anchor_beta != -1 {
+            guard friction_anchor_beta.isFinite, friction_anchor_beta >= 0 else { throw SteelCError.invalid("invalid friction_anchor_beta") }
+            options.frictionAnchorBeta = friction_anchor_beta
+        }
+        if contact_friction_position_iterations != -2 {
+            guard contact_friction_position_iterations >= -1 else { throw SteelCError.invalid("invalid contact_friction_position_iterations") }
+            options.contactFrictionPositionIterations = Int(contact_friction_position_iterations)
+        }
+        if !contact_friction_gap_max.isNaN { options.contactFrictionGapMax = contact_friction_gap_max }
+        if options.contactCompliance && options.contactFrictionPositionIterations >= 0 {
+            throw SteelCError.invalid("contact_compliance requires contact_friction_position_iterations=-1")
+        }
+        if options.contactWarmStart && options.contactFrictionPositionIterations >= 0 {
+            throw SteelCError.invalid("delayed friction requires contact_warmstart=false")
+        }
+    }
+}
+
 extension steel_sim_desc {
     func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse

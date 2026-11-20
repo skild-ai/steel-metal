@@ -156,7 +156,7 @@ struct Refresh {
     device uint4* work;
 
     // Store every candidate with its two witness points, each in its body's frame.
-    void store_candidates(uint first, uint stride, uint found) const {
+    void store_candidates(uint first, uint stride, uint found, bool reuse) const {
         for (uint c = first; c < found; c += stride) {
             const uint o = 1u + c * candidate_records;
             for (uint q = 0; q < 5u; q++) {
@@ -169,6 +169,32 @@ struct Refresh {
             const float4 point = contacts[c * 5u];
             const float3 normal = contacts[c * 5u + 1u].xyz;
             const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+#if REFRESH_SPHERE_PLANE
+            if (reuse) {
+                const uint sa = ids.words.y, sb = ids.words.z;
+                const uint ra = SF_SHAPE + sa * 7u, rb = SF_SHAPE + sb * 7u;
+                const float ka = scene_f[ra + 3u].x, kb = scene_f[rb + 3u].x;
+                if ((ka == 1 && kb == 4) || (ka == 4 && kb == 1)) {
+                    // A sphere's support follows its center and the plane normal under rotation.
+                    // Store the center and plane equation in their owners' frames. The signed
+                    // radius records which body owns the sphere; ordinary point witnesses use zero.
+                    const uint shape = ka == 1 ? sa : sb, record = ka == 1 ? ra : rb;
+                    const float radius = scene_f[record + 3u].y + scene_f[record + 1u].w;
+                    if (radius > 0) {
+                        const int sphere = int(scene_f[record].x);
+                        const bool sphereA = sphere == ids.a();
+                        const int plane = sphereA ? ids.b() : ids.a();
+                        const float3 outward = sphereA ? -normal : normal;
+                        const float3 planePoint = point.xyz - outward * (0.5f * point.w);
+                        const float3 localNormal = plane < 0 ? outward : rotate_inverse(poses[P_BODY + uint(plane)*2u+1u], outward);
+                        candidates[o + 6u] = float4(to_local(poses, sphere, poses[P_SHAPE + shape*2u].xyz),
+                                                    sphereA ? radius : -radius);
+                        candidates[o + 7u] = float4(localNormal, dot(localNormal, to_local(poses, plane, planePoint)));
+                        continue;
+                    }
+                }
+            }
+#endif
             candidates[o + 6u] = float4(to_local(poses, ids.a(), point.xyz - normal * (0.5f * point.w)), 0);
             candidates[o + 7u] = float4(to_local(poses, ids.b(), point.xyz + normal * (0.5f * point.w)), 0);
         }
@@ -213,8 +239,18 @@ struct Refresh {
             const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
             const bool live = candidates[o].w <= candidates[o + 5u].z;
             const bool colored = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
-#if SAME_ART_PROPAGATION
-            const uint bid = (live ? 0x80000000u : 0u) | (0x7fffffffu - c);
+#if SAME_ART_PROPAGATION || COLOR_ORDER == 1
+            uint bid = (live ? 0x80000000u : 0u) | (0x7fffffffu - c);
+#if COLOR_ORDER == 1
+            // Consecutive witnesses with identical conflicts and priority class can take their
+            // colors in one visit. No earlier conflicting job can occur between them.
+            if (colored && c > 0u) {
+                const uint prev = o - candidate_records;
+                const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
+                if (old.a() == ids.a() && old.b() == ids.b() && candidates[prev + 5u].z != never &&
+                    live == (candidates[prev].w <= candidates[prev + 5u].z)) { bid = 0u; }
+            }
+#endif
 #else
             const uint bid = priority(bodies, c, a, b, live);
 #endif
@@ -234,42 +270,106 @@ struct Refresh {
             atomic_store_explicit(&contacts_of_body[body], 0u, memory_order_relaxed);
         }
     }
+    uint run_end(uint first, uint found) const {
+        uint end = first + 1u;
+#if COLOR_ORDER == 1
+        while (end < found && work[end].z == 0u) { ++end; }
+#endif
+        return end;
+    }
+    // Device rounds publish through work. Local rounds already hold the end of the run
+    // and can commit the final colors straight to the candidates.
+    template<bool publish, bool saturated>
+    void finish_run(uint4 w, uint first, uint bound, uint exact) const {
+        const int a = int(w.x) - 1, b = int(w.y) - 1;
+        const uint end = publish ? bound : run_end(first, bound);
+        for (uint c = first; c < end; ++c) {
+            const uint next = saturated ? uint(NCOL) : first_free_color(body_colors, a, b, exact);
+            const uint color = next == NCOL ? overflow_color(exact, c) : next;
+            if (publish) { candidates[1u + c * candidate_records + 5u].w = float(color); }
+            else         { work[c].w = color; }
+        }
+    }
+    template<bool publish>
+    bool bid_run(uint4 w, uint c, uint bound, uint exact) const {
+        const int a = int(w.x) - 1, b = int(w.y) - 1;
+        if ((a >= 0 && holds_every_color(body_colors, a, exact)) ||
+            (b >= 0 && holds_every_color(body_colors, b, exact))) {
+            finish_run<publish, true>(w, c, bound, exact);
+            return false;
+        }
+        if (a >= 0) { atomic_fetch_max_explicit(&contacts_of_body[uint(a)], w.z, memory_order_relaxed); }
+        if (b >= 0) { atomic_fetch_max_explicit(&contacts_of_body[uint(b)], w.z, memory_order_relaxed); }
+        return true;
+    }
+    template<bool publish>
+    bool take_run(uint4 w, uint c, uint bound, uint exact) const {
+        const int a = int(w.x) - 1, b = int(w.y) - 1;
+        if ((a >= 0 && atomic_load_explicit(&contacts_of_body[uint(a)], memory_order_relaxed) != w.z) ||
+            (b >= 0 && atomic_load_explicit(&contacts_of_body[uint(b)], memory_order_relaxed) != w.z)) {
+            return false;
+        }
+        finish_run<publish, false>(w, c, bound, exact);
+        return true;
+    }
     void bid(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
+#if COLOR_ORDER == 1
+            if (work[c].z == 0u) { continue; }
+#endif
             const uint4 w = work[c];
-            if (w.w != uncolored) {
-                continue;
-            }
-            const int a = int(w.x) - 1, b = int(w.y) - 1;
-            if ((a >= 0 && holds_every_color(body_colors, a, exact))
-                || (b >= 0 && holds_every_color(body_colors, b, exact))) {
-                work[c].w = overflow_color(exact, c);
-                continue;
-            }
-            if (a >= 0) {
-                atomic_fetch_max_explicit(&contacts_of_body[uint(a)], w.z, memory_order_relaxed);
-            }
-            if (b >= 0) {
-                atomic_fetch_max_explicit(&contacts_of_body[uint(b)], w.z, memory_order_relaxed);
-            }
+            if (w.w == uncolored) { bid_run<false>(w, c, found, exact); }
         }
     }
     void take_colors(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
+#if COLOR_ORDER == 1
+            if (work[c].z == 0u) { continue; }
+#endif
             const uint4 w = work[c];
-            if (w.w != uncolored) {
-                continue;
-            }
-            const int a = int(w.x) - 1, b = int(w.y) - 1;
-            if ((a >= 0 && atomic_load_explicit(&contacts_of_body[uint(a)], memory_order_relaxed) != w.z)
-                || (b >= 0 && atomic_load_explicit(&contacts_of_body[uint(b)], memory_order_relaxed) != w.z)) {
+            if (w.w == uncolored && !take_run<false>(w, c, found, exact)) {
                 atomic_fetch_add_explicit(&waiting[0], 1u, memory_order_relaxed);
-                continue;
             }
-            const uint color = first_free_color(body_colors, a, b, exact);
-            work[c].w = color != NCOL ? color : overflow_color(exact, c);
         }
     }
+#if COLOR_ORDER == 1 && !BIG && !WIDE
+    // Keep each lane's contact-order runs through the bidding rounds. Only its owner
+    // can change the run, and the disjoint runs can publish their final colors directly.
+    void color_local_runs(uint worker, uint found, uint exact, threadgroup atomic_uint& left) const {
+        uint4 jobs[refresh_runs_per_thread] = {};
+        for (uint i = 0; i < refresh_runs_per_thread; ++i) {
+            const uint c = worker + i * refresh_threads;
+            if (c >= found) { continue; }
+            const uint4 w = work[c];
+            if (w.w == no_color) {
+                candidates[1u + c * candidate_records + 5u].w = 0;
+            } else if (w.z != 0u) {
+                jobs[i] = uint4(w.xyz, run_end(c, found));
+            }
+        }
+        while (true) {
+            reset_bids(worker, refresh_threads);
+            if (worker == 0u) { atomic_store_explicit(&left, 0u, memory_order_relaxed); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < refresh_runs_per_thread; ++i) {
+                const uint4 w = jobs[i];
+                if (w.z == 0u) { continue; }
+                if (!bid_run<true>(w, worker + i * refresh_threads, w.w, exact)) { jobs[i].z = 0u; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < refresh_runs_per_thread; ++i) {
+                const uint4 w = jobs[i];
+                if (w.z == 0u) { continue; }
+                if (take_run<true>(w, worker + i * refresh_threads, w.w, exact)) { jobs[i].z = 0u; }
+                else { atomic_fetch_add_explicit(&left, 1u, memory_order_relaxed); }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint pending = atomic_load_explicit(&left, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (pending == 0u) { return; }
+        }
+    }
+#endif
     // The colors go to the candidates, where each substep's contact list takes them from.
     void store_colors(uint first, uint stride, uint found) const {
         for (uint c = first; c < found; c += stride) {
@@ -349,6 +449,9 @@ static inline void open_refresh(device atomic_uint* counters,
         candidates[0] = float4(float(min(emitted, uint(MAXC))), float(emitted), 0, 0);
         // The host reads the peak number of contacts detected: past MAXC the rest were dropped.
         atomic_fetch_max_explicit(&stats[10], emitted, memory_order_relaxed);
+#if FAMILY_STATUS
+        if (emitted > MAXC) flag_global_contact_loss(counters);
+#endif
     }
     store(&counters[1], uint(candidates[0].x));
     store(&schedule[S_META + 4u], detected);
@@ -425,7 +528,7 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
     const uint found = uint(candidates[0].x), exact = load(&schedule[S_META + 7u]);
     device atomic_uint* finished = count_scratch + NBP + 1u;
     if (step.part == refresh_store) {
-        stage.store_candidates(first, stride, found);
+        stage.store_candidates(first, stride, found, params.detection_slack >= 0);
         stage.clear_bodies(first, stride);
     } else if (step.part == refresh_count) {
         stage.count_touching(first, stride, found);
@@ -489,7 +592,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
                         candidates,   body_colors, contacts_of_body, count_scratch + NBP,
                         coloring_work};
     const uint found = uint(candidates[0].x);
-    stage.store_candidates(worker, refresh_threads, found);
+    stage.store_candidates(worker, refresh_threads, found, params.detection_slack >= 0);
     stage.clear_bodies(worker, refresh_threads);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -498,6 +601,13 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
     stage.mark_uncolored(worker, refresh_threads, found);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if COLOR_ORDER == 1 && !BIG && !WIDE
+    threadgroup atomic_uint local_left;
+    if (found <= refresh_runs_per_thread * refresh_threads) {
+        stage.color_local_runs(worker, found, exact, local_left);
+        return;
+    }
+#endif
     stage.color_remaining(worker, found, exact);
     stage.store_colors(worker, refresh_threads, found);
 }
@@ -524,6 +634,23 @@ kernel void contact_update(const device float4* poses [[buffer(2)]],
         const uint o = 1u + c * candidate_records;
         const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
         const float3 normal = candidates[o + 1u].xyz;
+#if REFRESH_SPHERE_PLANE
+        const float4 support = candidates[o + 6u];
+        if (support.w != 0) {
+            const bool sphereA = support.w > 0;
+            const int sphere = sphereA ? ids.a() : ids.b(), plane = sphereA ? ids.b() : ids.a();
+            const float4 equation = candidates[o + 7u];
+            const float3 outward = plane < 0 ? equation.xyz : rotate(poses[P_BODY + uint(plane)*2u+1u], equation.xyz);
+            const float3 origin = plane < 0 ? float3(0) : poses[P_BODY + uint(plane)*2u].xyz;
+            const float3 center = to_world(poses, sphere, support.xyz);
+            const float radius = abs(support.w);
+            const float gap = dot(outward, center - origin) - equation.w - radius;
+            contacts[c * 5u] = float4(center - outward * (radius + 0.5f * gap), gap);
+            contacts[c * 5u + 1u].xyz = sphereA ? -outward : outward;
+            contacts[MAXC * 5u + c] = candidates[o + 5u];
+            continue;
+        }
+#endif
         const float3 on_a = to_world(poses, ids.a(), candidates[o + 6u].xyz);
         const float3 on_b = to_world(poses, ids.b(), candidates[o + 7u].xyz);
         contacts[c * 5u] = float4(contact_midpoint(on_a, on_b), contact_gap(on_a, on_b, normal));

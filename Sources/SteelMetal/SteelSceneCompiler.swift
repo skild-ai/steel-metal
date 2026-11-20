@@ -1,5 +1,6 @@
 import simd
 import SteelCore
+import SteelCollision
 
 public struct SteelSupportIssue: Sendable, Equatable {
     public enum Code: Sendable, Equatable {
@@ -273,9 +274,10 @@ public enum SteelSceneCompiler {
             self.joints = joints
         }
 
-        /// The widest representable Metal tree, including its reserved root.
+        /// The static budget follows the topology's Int32 indices. At construction
+        /// Metal also checks the selected device's factor and threadgroup storage.
         public static let maximumMetal = TreeBudget(
-            jointDofs: SteelMetalSolver.maxDofs - 6, joints: SteelMetalSolver.maxJoints - 1)
+            jointDofs: Int(Int32.max) - 6, joints: Int(Int32.max) - 1)
         /// Synthesize compact trees inside closed mechanisms. An open chain keeps its full depth.
         public static let metal: TreeBudget = {
             var budget = maximumMetal
@@ -283,7 +285,7 @@ public enum SteelSceneCompiler {
             return budget
         }()
         fileprivate static let compactMetal = TreeBudget(jointDofs: 64 - 6, joints: 32 - 1)
-        public static let cpu = TreeBudget(jointDofs: SteelCPUSolver.maxBlockDofs - 6, joints: 256)
+        public static let cpu = maximumMetal
     }
     /// Two distinct hard point coincidences between the same bodies leave
     /// exactly rotation about their common line. Use that minimal coordinate
@@ -479,9 +481,9 @@ public enum SteelSceneCompiler {
             }
             tree.append(j)
         }
-        // Each root with a tree joint occupies a colored articulation slot. Isolated
-        // free bodies use independent rigid-body storage and are absent from this count.
-        if usedCompactCut && treeJoints.count > ColoredScenePacker.Capacity.articulations {
+        // A lane owns an active articulation in the colored solve. Prefer larger trees
+        // when compact cuts would make one lane revisit several coupled components.
+        if usedCompactCut && treeJoints.count > ColoredStepCode.solveThreads {
             var expanded = budget
             expanded.compactCycles = false
             return spanningForest(scene, budget: expanded)
@@ -656,6 +658,9 @@ public enum SteelSceneCompiler {
                     mc * (h * h / 12 + r * r / 4)
                     + ms * (0.4 * r * r + h * h / 4 + 3 / 8 * r * h)
                 return (m, F3(ix, ix, iz))
+            case .cylinder, .cone, .ellipsoid:
+                let moments = body.shape.curvedMassProperties(size: SIMD3<Double>(body.size))
+                return (Float(moments.volume) * body.density, F3(moments.inertia) * body.density)
             case .torus:
                 let major = body.size.x
                 let minor = body.size.y
@@ -691,7 +696,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus: return .none
+            case .torus, .cylinder, .cone, .ellipsoid: return .none
             }
         }
         func steelBody(_ i: Int) -> SteelBody {
@@ -906,8 +911,21 @@ public enum SteelSceneCompiler {
         let closureRows = compiled.closures.reduce(0) {
             $0 + ($1.lockRotation || $1.armature > 0 || $1.passiveDamping > 0 ? 6 : 3)
         }
-        let recommendedRowsPerWorld = max(
-            64, bodiesPerWorld * 60 + closureRows)
+        // Keep the existing allowance for collisions that develop later. A packed starting
+        // configuration can already have more face contacts than the per-body estimate.
+        // Three rows encode a normal and its two tangent directions. Small scenes whose
+        // entire pair graph fits in the allowance need no initial broad phase.
+        let baseline = bodiesPerWorld * 60
+        let colliders = scene.colliders.count
+        var contactRows = baseline
+        let rowsPerPoint = 3
+        let rowsPerFacePair = rowsPerPoint * RigidContactCPUProducer.faceManifoldPoints
+        if colliders * max(0, colliders - 1) / 2 * rowsPerFacePair > baseline,
+            let producer = try? RigidContactCPUProducer(scene: scene)
+        {
+            contactRows = max(baseline, rowsPerPoint * producer.initialManifoldPointEstimate())
+        }
+        let recommendedRowsPerWorld = max(64, contactRows + closureRows)
         let state = SteelState(model: model)
         return SteelCompiledScene(
             model: model, initialState: state,
@@ -940,7 +958,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus: return .none
+            case .torus, .cylinder, .cone, .ellipsoid: return .none
             }
         }
 
@@ -1037,11 +1055,10 @@ public enum SteelSceneCompiler {
             }
             return localOfScene[collider.body] ?? -1
         }
-        model.contactReductionGroups = SteelContactReduction.groups(
-            for: scene.colliders, body: { Int(localOfScene[$0.body] ?? -1) },
-            material: { c in
-                [Double(c.friction), Double(c.dynamicFriction), Double(c.restitution), Double(c.torsionalFriction)]
-            })
+        model.setContactReductionMaterials(scene.colliders.map { c in
+            SteelContactReductionMaterial(friction: c.friction, dynamicFriction: c.dynamicFriction,
+                                          restitution: c.restitution, angular: .init(SIMD2(c.torsionalFriction, 0)))
+        })
         model.kinematicRotations = scene.spinners.map { spinner in
             let body = scene.bodies[spinner.body]
             return SteelKinematicRotation(

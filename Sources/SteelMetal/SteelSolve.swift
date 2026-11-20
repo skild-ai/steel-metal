@@ -157,6 +157,8 @@ extension SteelCPUSolver {
         var restitution: Float
         /// Stable warm-start identity: pairIndex * 8 + slot.
         var identity: Int = -1
+        var externalShapes: SIMD2<Int32>? = nil
+        var producerFeature: UInt32? = nil
         var motionA = SteelSurfaceRotation()
         var motionB = SteelSurfaceRotation()
     }
@@ -194,13 +196,22 @@ extension SteelCPUSolver {
             }
             let a = Int(pairBodyA[pair])
             let bRaw = Int(pairBodyB[pair])
+            guard steelContactCanRespond(a, bRaw, bodyHasResponseDof) else { continue }
             let identityBase = pair * 8
             let world = Int(model.bodyWorld[a])
             // Tight resting band + this step's closing distance
             // (see SteelOptions.contactMargin).
-            let margin =
-                options.contactMargin + options.contactSpeculativeScale
-                * dt * (bodySpeedBound[a] + (bRaw >= 0 ? bodySpeedBound[bRaw] : 0))
+            let gapA = model.shapeContactGap(a), gapB = model.shapeContactGap(bRaw)
+            let margin: Float
+            if let cap = options.speculativeContactGapMax {
+                let base = (gapA ?? options.contactMargin / 2) + (gapB ?? options.contactMargin / 2)
+                margin = max(base, min(cap, dt * (bodySpeedBound[a] + (bRaw >= 0 ? bodySpeedBound[bRaw] : 0)))).nextUp
+            } else if gapA != nil || gapB != nil {
+                margin = ((gapA ?? options.contactMargin / 2) + (gapB ?? options.contactMargin / 2)).nextUp
+            } else {
+                margin = options.contactMargin + options.contactSpeculativeScale
+                    * dt * (bodySpeedBound[a] + (bRaw >= 0 ? bodySpeedBound[bRaw] : 0))
+            }
             let poseA = bodyQ[a]
             let shapeA = model.bodyShape[a]
             let fA = model.bodyFriction[a]
@@ -236,6 +247,22 @@ extension SteelCPUSolver {
                 friction: options.frictionCombine.combine(fA, model.bodyFriction[b]),
                 restitution: options.restitutionCombine.combine(rA, model.bodyRestitution[b]),
                 into: &contacts)
+        }
+        if let cap = options.speculativeContactGapMax {
+            func velocity(_ body: Int, _ point: F3) -> F3 {
+                guard body >= 0 else { return .zero }
+                let art = Int(model.jointArticulation[jointOfBody(body)])
+                let v = bodyV[body]
+                return v.lin + simd_cross(v.ang, point-articulationOrigin[art])
+            }
+            contacts.removeAll { c in
+                let pair = c.identity / SteelWarmLayout.contactsPerPair
+                let base = (model.shapeContactGap(Int(pairBodyA[pair])) ?? options.contactMargin/2)
+                    + (model.shapeContactGap(Int(pairBodyB[pair])) ?? options.contactMargin/2)
+                let gap = simd_dot(c.pointB-c.pointA,c.normal)
+                let closing = simd_dot(c.normal,velocity(c.bodyA,c.pointA)-velocity(c.bodyB,c.pointB))
+                return gap > max(base,min(cap,max(0,closing)*dt))
+            }
         }
         return contacts
     }
@@ -495,6 +522,7 @@ extension SteelCPUSolver {
                         restitution: stream.materials[contactIndex].restitution,
                         identity: pairIdentity
                             * SteelWarmLayout.contactsPerPair + featureSlot,
+                        externalShapes: SIMD2(record.shapeA, record.shapeB), producerFeature: UInt32(bitPattern: record.feature),
                         motionA: model.surfaceRotation(shape: Int(record.shapeA)),
                         motionB: model.surfaceRotation(shape: Int(record.shapeB))))
             }
@@ -1112,12 +1140,22 @@ extension SteelCPUSolver {
         return min(speed(bodyA), speed(bodyB))
     }
 
-    func buildRows(_ state: SteelState, contacts: [ContactPoint], dt: Float) {
+    func buildRows(_ state: SteelState, contacts detected: [ContactPoint], dt: Float) {
+        let contacts = options.contactGapGate.isFinite ? detected.filter {
+            dot($0.pointB - $0.pointA, $0.normal) <= options.contactGapGate
+        } : detected
         if !options.contactWarmStart {
             for i in warmLambda.indices { warmLambda[i] = 0 }
+        } else if options.frictionModel != .steelMetal && warmContactNormals.isEmpty {
+            warmContactNormals = Array(repeating: .zero, count: contactPairWarmCapacity * SteelWarmLayout.contactsPerPair)
         }
         for w in 0..<model.worldCount {
             rows[w].clear()
+            if !familyRequested.isEmpty {
+                familyRequested[w] = .zero
+                familyRetained[w] = .zero
+                familyDropped[w] = .zero
+            }
             rowCapacityUsage[w] = SteelRowCapacityUsage(
                 capacity: capacity.maxRowsPerWorld, demanded: 0, emitted: 0)
         }
@@ -1223,6 +1261,9 @@ extension SteelCPUSolver {
                     r.blockWidth[i] = SIMD2(model.articulationDofCount[art], 0)
                     r.J[i * rowStride + d - base] = 1
                     r.type[i] = .drive
+                    // Only contact rows use the depenetration column. Drive rows keep
+                    // the speed bound there for the stateless post-sweep projection.
+                    r.depenetration[i] = model.velocityLimit[d]
                     r.mu[i] = 1 / (dt * gain)
                     r.restitution[i] = dt * cap
                     r.targetVelocity[i] = (ke * error + kd * state.targetVel[d]) / gain
@@ -1436,19 +1477,45 @@ extension SteelCPUSolver {
         func seedContactRows(_ contact: ContactPoint, slot: Int, rowsInContact: [Int]) {
             guard contact.identity >= 0 else { return }
             let w = contact.world
+            let newton = options.contactWarmStart && options.frictionModel != .steelMetal
+            let scale = newton ? options.contactWarmStartDecay * dt / (previousWarmDt ?? dt) : 1
             for (offset, row) in rowsInContact.enumerated() where slot + offset < rows[w].count {
                 let id = SteelWarmLayout.point(
                     pair: contact.identity / SteelWarmLayout.contactsPerPair,
                     slot: contact.identity % SteelWarmLayout.contactsPerPair,
                     row: row)
                 rowIdentity[w][slot + offset] = id
-                rows[w].lambda[slot + offset] = warmLambda[id]
+                rows[w].lambda[slot + offset] = scale * warmLambda[id]
             }
+            if newton {
+                let n = -contact.normal, old = warmContactNormals[contact.identity]
+                warmContactNormals[contact.identity] = n
+                let r = rows[w]
+                if dot(n, old) <= 0 { r.lambda[slot] = 0 }
+                r.lambda[slot] = max(0, r.lambda[slot])
+                if rowsInContact.count == 3 {
+                    if dot(n, old) <= 0 { r.lambda[slot + 1] = 0; r.lambda[slot + 2] = 0; return }
+                    let (oldU, oldV) = tangentBasis(old), (u, v) = tangentBasis(n)
+                    let world = oldU * r.lambda[slot + 1] + oldV * r.lambda[slot + 2]
+                    var value = SIMD2(dot(u, world), dot(v, world))
+                    let radius = max(0, r.mu[slot + 1] * r.lambda[slot]), length = simd_length(value)
+                    if length > radius { value *= radius / length }
+                    r.lambda[slot + 1] = value.x
+                    r.lambda[slot + 2] = value.y
+                }
+            }
+        }
+        func contactFamily(_ contact: ContactPoint) -> Int {
+            guard capacity.constraintFamilies != nil else { return 0 }
+            let a = contact.bodyA, b = contact.bodyB
+            let same = a >= 0 && b >= 0 && model.jointArticulation[jointOfBody(a)] == model.jointArticulation[jointOfBody(b)]
+            if articulatedContactResponse == .propagation && (!same || options.propagationSameArticulationRows) { return 2 }
+            return isFreeRigidOrStatic(a) && isFreeRigidOrStatic(b) ? 1 : 0
         }
         func classicRows(_ contact: ContactPoint, bias: F3 = .zero, retained: Bool = false) {
             let w = contact.world
             let slotsNeeded = options.frictionEnabled ? 3 : 1
-            guard reserveRows(world: w, count: slotsNeeded) else { return }
+            guard reserveRows(world: w, count: slotsNeeded, contactFamily: contactFamily(contact)) else { return }
             // Internal convention is B→A (Newton negates on ingest).
             let n = -contact.normal
             let phi = simd_dot(n, contact.pointA - contact.pointB)
@@ -1500,23 +1567,28 @@ extension SteelCPUSolver {
                 ?? contacts.indices.map {
                     SteelFrictionRegion(
                         members: [$0],
-                        anchors: options.frictionEnabled
+                        anchors: options.frictionEnabled && simd_dot(-contacts[$0].normal, contacts[$0].pointA - contacts[$0].pointB) <= options.contactFrictionGapMax
                             ? [(contact: $0, location: .zero)] : [])
                 }
             let w = contacts[0].world
             for region in regions {
-                let firstAnchor = region.anchors.map(\.contact).min()
+                let activeAnchors = region.carryOnly ? [] : region.anchors
+                let firstAnchor = activeAnchors.map(\.contact).min()
                 let angularRows =
                     firstAnchor.map { c -> Int in
                         let angular = freeRigidAngularFriction(contacts[c], pairId: pairId)
                         return (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0)
                     } ?? 0
-                guard reserveRows(world: w, count: region.members.count + 2 * region.anchors.count + angularRows)
-                else { continue }
+                if capacity.constraintFamilies == nil &&
+                    !reserveRows(world: w, count: region.members.count + 2 * activeAnchors.count + angularRows) { continue }
                 let regionStart = rows[w].count
                 var normalMask: Int32 = 0
                 for c in region.members {
                     let contact = contacts[c]
+                    if capacity.constraintFamilies != nil {
+                        let width = 1 + (activeAnchors.contains(where: { $0.contact == c }) ? 2 : 0) + (c == firstAnchor ? angularRows : 0)
+                        guard reserveRows(world: w, count: width, contactFamily: contactFamily(contact)) else { continue }
+                    }
                     let n = -contact.normal
                     let phi = simd_dot(n, contact.pointA - contact.pointB)
                     let slot = rows[w].count
@@ -1536,7 +1608,7 @@ extension SteelCPUSolver {
                         r.depenetration[i] = depenetrationSpeed(bodyA: contact.bodyA, bodyB: contact.bodyB)
                         r.mu[i] = contact.friction
                     }
-                    guard region.anchors.contains(where: { $0.contact == c }) else {
+                    guard activeAnchors.contains(where: { $0.contact == c }) else {
                         seedContactRows(contact, slot: slot, rowsInContact: [0])
                         continue
                     }
@@ -1590,6 +1662,11 @@ extension SteelCPUSolver {
                     }
                 }
                 if patches != nil {
+                    if region.carryOnly {
+                        for (c, _) in region.anchors {
+                            frictionPatchHistory[pairId].records[c].supportRows = SIMD2(Int32(regionStart), normalMask)
+                        }
+                    }
                     for i in regionStart..<rows[w].count
                     where [.friction, .rolling, .spin].contains(rows[w].type[i]) {
                         rows[w].frictionLoad[i] = SIMD2(Int32(regionStart), normalMask)
@@ -1677,7 +1754,7 @@ extension SteelCPUSolver {
             let first = group.first!
             let w = first.world
             let slotsNeeded = options.frictionEnabled ? 6 : 4
-            guard reserveRows(world: w, count: slotsNeeded) else { return }
+            guard reserveRows(world: w, count: slotsNeeded, contactFamily: contactFamily(first)) else { return }
             // Internal B→A normal; patch gap = deepest contact.
             var nSum = F3.zero
             var cA = F3.zero
@@ -2177,8 +2254,9 @@ extension SteelCPUSolver {
                     !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite
                     && model.effortLimit[d] > 0
                     && model.targetKe[d] * dt + model.targetKd[d] > 0
+                if frac == .infinity || (boundedDrive && options.fuseJointVelocityLimits) { continue }
                 if !boundedDrive, frac > 0, abs(vHat[d]) < frac * limit { continue }
-                guard reserveRows(world: w, count: 2) else { continue }
+                guard reserveRows(world: w, count: 2, jointFamily: isFreeRigidOrStatic(Int(model.jointChild[j])) ? 1 : 0) else { continue }
                 for sign in [Float(1), -1] {
                     appendRow(world: w, reserved: true) { r, i in
                         r.blockStart[i] = SIMD2(Int32(artBase), -1)
@@ -2190,9 +2268,44 @@ extension SteelCPUSolver {
                 }
             }
         }
+        if let limits = capacity.constraintFamilies {
+            let caps = [limits.articulation, limits.freeBody, limits.effectivePropagation]
+            for w in 0..<model.worldCount {
+                for f in 0..<3 {
+                    let raw = familyRequested[w][f], used = familyRetained[w][f], dropped = familyDropped[w][f]
+                    if raw > used {
+                        constraintOverflow[w] = true
+                        if warnConstraintOverflow && (familyWarnings & (1 << f)) == 0 {
+                            let name = ["articulation", "matrix-free", "propagation"][f]
+                            print("Warning: Steel \(name) constraint-row overflow in world \(w): contact or constraint rows exceeded capacity.")
+                            familyWarnings |= 1 << f
+                        }
+                    }
+                    if limits.rowWatermark {
+                        let i = 5 * f
+                        constraintRowWatermarks[i] = max(constraintRowWatermarks[i], used)
+                        constraintRowWatermarks[i + 1] = max(constraintRowWatermarks[i + 1], raw)
+                        constraintRowWatermarks[i + 2] = max(constraintRowWatermarks[i + 2], dropped)
+                        constraintRowWatermarks[i + 3] = max(constraintRowWatermarks[i + 3], raw - caps[f])
+                        if raw > caps[f] { constraintRowWatermarks[i + 4] += 1 }
+                    }
+                }
+            }
+            if limits.rowWatermark { constraintRowWatermarks[15] = max(constraintRowWatermarks[15], detected.count) }
+        }
     }
 
-    private func reserveRows(world: Int, count: Int) -> Bool {
+    private func reserveRows(world: Int, count: Int, contactFamily: Int? = nil, jointFamily: Int = 0) -> Bool {
+        if let limits = capacity.constraintFamilies {
+            let f = contactFamily ?? jointFamily
+            let limit = f == 0 ? limits.articulation : (f == 1 ? limits.freeBody : limits.effectivePropagation)
+            familyRequested[world][f] += count
+            if familyRetained[world][f] + count > limit {
+                if contactFamily != nil { familyDropped[world][f] += count }
+                return false
+            }
+            familyRetained[world][f] += count
+        }
         let old = rowCapacityUsage[world]
         let demanded = old.demanded + count
         guard rows[world].count + count <= capacity.maxRowsPerWorld else {
@@ -3040,7 +3153,11 @@ extension SteelCPUSolver {
                 // the full-row and explicitly budgeted closure sweeps.
                 /// Solve the row (or coupled row block) starting at `i`; returns the
                 /// next row to visit. One copy of the row law serves every schedule.
+                var frictionActive = true
+                let frictionStart = unbiased || options.contactFrictionPositionIterations < 0
+                    ? 0 : max(0, iterations - options.contactFrictionPositionIterations)
                 func solveRow(_ i: Int) -> Int {
+                    if !frictionActive && (r.type[i] == .friction || r.type[i] == .rolling || r.type[i] == .spin) { return i + 1 }
                     // Freeze position-pass actuator impulses during relaxation,
                     // preserving their explicit force budget.
                     if unbiased, r.type[i] == .drive, !options.activeVelocityDrives { return i + 1 }
@@ -3191,6 +3308,20 @@ extension SteelCPUSolver {
                     return i + 1
                 }
 
+                func clampDrivenSpeeds() {
+                    guard options.fuseJointVelocityLimits, options.velocityLimitActivationFraction.isFinite,
+                          !speedLimitedArticulations.isEmpty else { return }
+                    for i in 0..<r.limitEnd where r.type[i] == .drive {
+                        let limit = r.depenetration[i]
+                        guard limit > 0, limit.isFinite else { continue }
+                        let speed = jv(i)
+                        if abs(speed) <= limit { continue }
+                        let diagonal = coupling(test: i, response: i) + options.cfm
+                        if diagonal > 0 { applyRow(i, delta: (min(max(speed, -limit), limit) - speed) / diagonal) }
+                    }
+                }
+                let schedule = options.rowSchedule
+                let sweepCount = schedule == .interleaved ? iterations : 3 * iterations
                 if propagationWorld {
                     // Newton's propagation iteration: dense rows (limits, drives and
                     // same-articulation contacts), then the propagation rows against
@@ -3199,14 +3330,20 @@ extension SteelCPUSolver {
                     // propagation row (the tree propagation), then velocity limits.
                     var startLambda = [Float](repeating: 0, count: m)
                     let bodies = propagationBodies[w]
-                    for _ in 0..<iterations {
+                    for sweep in 0..<sweepCount {
+                        let (iteration, phase) = schedule.phase(sweep: sweep, iterations: iterations)
+                        frictionActive = iteration >= frictionStart
                         var i = 0
                         while i < m {
-                            if r.isPropagation[i] || r.type[i] == .velocityLimit {
+                            if r.isPropagation[i] || (phase.map { r.type[i].phase != $0 } ?? (r.type[i] == .velocityLimit)) {
                                 i += 1
                                 continue
                             }
                             i = solveRow(i)
+                        }
+                        if let phase, phase != .contact {
+                            if phase == .velocityLimit { clampDrivenSpeeds() }
+                            continue
                         }
                         if let pv {
                             for body in bodies {
@@ -3231,20 +3368,25 @@ extension SteelCPUSolver {
                         for row in 0..<m where r.isPropagation[row] {
                             applyRow(row, delta: r.lambda[row] - startLambda[row])
                         }
-                        for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
+                        if phase == nil {
+                            for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
+                            clampDrivenSpeeds()
+                        }
                     }
                 } else {
                     let accelerate = options.nesterovMomentum && articulatedContactResponse == .immediate
                     var previous = accelerate ? (0..<m).map { r.lambda[$0] } : []
                     var extrapolation = [Float](repeating: 0, count: previous.count)
                     var momentumStep = 0
-                    for iteration in 0..<iterations {
+                    for sweep in 0..<sweepCount {
+                        let (iteration, phase) = schedule.phase(sweep: sweep, iterations: iterations)
+                        frictionActive = iteration >= frictionStart
                         if accelerate && iteration > 0 {
                             var alignment: Float = 0
                             for i in 0..<m {
                                 alignment += (r.lambda[i] - previous[i] - extrapolation[i]) * extrapolation[i]
                             }
-                            momentumStep = alignment < 0 ? 0 : momentumStep + 1
+                            momentumStep = alignment < 0 || iteration == frictionStart ? 0 : momentumStep + 1
                             let momentum = momentumStep > 1 ? Float(momentumStep - 1) / Float(momentumStep + 2) : 0
                             for i in 0..<m {
                                 let impulse = r.lambda[i]
@@ -3258,7 +3400,7 @@ extension SteelCPUSolver {
                         }
                         var i = 0
                         while i < m {
-                            if solvedRows.contains(i) {
+                            if solvedRows.contains(i) || (phase != nil && r.type[i].phase != phase) {
                                 i += 1
                                 continue
                             }
@@ -3273,8 +3415,11 @@ extension SteelCPUSolver {
                             }
                             i = solveRow(i)
                         }
-                        closureBlockSweep()
-                        for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
+                        if phase == nil || phase == .internalRows {
+                            closureBlockSweep()
+                            for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
+                        }
+                        if phase == nil || phase == .velocityLimit { clampDrivenSpeeds() }
                     }
                 }
             }  // vOut.withUnsafeMutableBufferPointer
@@ -3332,7 +3477,7 @@ extension SteelCPUSolver {
         lastStageTimings.contactProduction +=
             Double(
                 DispatchTime.now().uptimeNanoseconds - start) * 1e-9
-        solveConstraints(&state, contacts: contacts, dt: dt)
+        solveConstraints(&state, contacts: matchPoints(contacts), dt: dt)
     }
 
     func solveConstraints(
@@ -3341,6 +3486,7 @@ extension SteelCPUSolver {
         preparedRows: Bool = false
     ) {
         var start = DispatchTime.now().uptimeNanoseconds
+        defer { previousWarmDt = dt; saveMatchImpulses() }
         if !preparedRows { buildRows(state, contacts: contacts, dt: dt) }
         var now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.contactRowAssembly += Double(now - start) * 1e-9
@@ -3363,7 +3509,7 @@ extension SteelCPUSolver {
                     let invalidHistory =
                         r.contactFlags[i]
                         & Self.contactInvalidHistory != 0
-                    if invalidHistory {
+                    if invalidHistory && !(options.contactWarmStart && options.frictionModel != .steelMetal) {
                         // Tangent and patch-moment rows belong to the same
                         // support event. Applying any of them after dropping
                         // its normal would create a stale lateral/spin kick.
@@ -3387,6 +3533,9 @@ extension SteelCPUSolver {
                     }
                 }
             }
+        }
+        if options.contactWarmStart && options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 {
+            seedFrictionPatchImpulses(dt: dt)
         }
         // Realize warm-started impulses in the velocity state so the first
         // GS residuals see them (PGS accumulates against the live v).
@@ -3511,6 +3660,15 @@ extension SteelCPUSolver {
                     closureIterationsPerIteration:
                         budget.closureIterationsPerIteration,
                     unbiased: true, resetLambda: false, dt: dt, solvedRows: solvedRows)
+            }
+            if options.contactWarmStart && options.frictionModel != .steelMetal {
+                for w in 0..<model.worldCount {
+                    let r = rows[w]
+                    for i in 0..<r.count where r.type[i] == .contact || r.type[i] == .friction {
+                        let id = rowIdentity[w][i]
+                        if id >= 0 { warmLambda[id] = r.lambda[i] }
+                    }
+                }
             }
             now = DispatchTime.now().uptimeNanoseconds
             lastStageTimings.velocityPGS = Double(now - start) * 1e-9

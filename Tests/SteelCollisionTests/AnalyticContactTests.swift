@@ -13,6 +13,44 @@ final class AnalyticContactTests: XCTestCase {
         ]
     }
 
+    func testRoundSupportsAndSignedMarginsInBothShapeOrders() throws {
+        try CollisionTestSupport.requireMetal()
+        for shape in [BodyShape.sphere, .capsule] {
+            for roundFirst in [false, true] {
+                let halfSegment: Float = shape == .capsule ? 0.2 : 0
+                let radius: Float = 0.1
+                let offset = F3(0.07, -0.02, 0)
+                var scene = PhysicsScene(name: "round-support")
+                if !roundFirst { CollisionTestSupport.addGround(&scene) }
+                let round = scene.addBody(
+                    size: shape == .capsule ? F3(2 * halfSegment, radius, radius) : F3(repeating: 2 * radius),
+                    density: 100, friction: 0.5, position: F3(0, 0, halfSegment + radius + 0.003),
+                    rotation: CollisionTestSupport.rotation(.pi / 2, F3(0, 0, 1)), shape: shape)
+                if roundFirst { CollisionTestSupport.addGround(&scene) }
+                scene.colliders[round].localPosition = offset
+                let roundMargin: Float = roundFirst ? 0.02 : -0.01
+                let groundMargin: Float = roundFirst ? -0.01 : 0.02
+                scene.colliders[round].surfaceMargin = roundMargin
+                scene.colliders[1 - round].surfaceMargin = groundMargin
+                scene.colliders[1 - round].contactGap = 0.01
+                let streams = [try CollisionTestSupport.cpuContacts(scene), try CollisionTestSupport.gpuContacts(scene)]
+                for stream in streams {
+                    XCTAssertEqual(stream.count, 1)
+                    guard stream.count == 1 else { continue }
+                    let record = stream.records[0]
+                    let roundIsA = record.shapeA == Int32(round)
+                    let core = roundIsA ? record.pointA : record.pointB
+                    XCTAssertLessThan(simd_distance(core, offset - F3(0, 0, halfSegment)), 1e-5)
+                    XCTAssertEqual(roundIsA ? record.thicknessA : record.thicknessB, radius + roundMargin, accuracy: 1e-6)
+                    XCTAssertEqual(roundIsA ? record.thicknessB : record.thicknessA, groundMargin, accuracy: 1e-6)
+                    let physical = CollisionTestSupport.world(stream, scene: scene)[0]
+                    XCTAssertEqual(physical.depth, 0.007, accuracy: 1e-5)
+                    XCTAssertEqual((roundIsA ? physical.pointA : physical.pointB).z, 0.003 - roundMargin, accuracy: 1e-5)
+                }
+            }
+        }
+    }
+
     /// Sphere resting 3 mm into the ground plane (a static box top at z = 0).
     func testSphereOnGroundDepthAndNormal() throws {
         var scene = PhysicsScene(name: "sphere-plane")

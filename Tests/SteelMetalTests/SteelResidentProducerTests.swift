@@ -315,6 +315,23 @@ final class SteelResidentProducerTests: XCTestCase {
         XCTAssertEqual(world(reset.q, 1, nq), world(start, 1, nq))
     }
 
+    func testProducerCapacityWithConstraintStatusKeepsOtherWorldsAndSnapshot() throws {
+        let setup = try Setup(Self.pile(), worlds: 3)
+        let initial = try splitStart(setup)
+        let capacity = SteelCapacity(
+            maxRowsPerWorld: 256, maxContactPairsPerWorld: 64,
+            constraintFamilies: .init(articulation: 64, freeBody: 512, warnConstraintOverflow: false))
+        let (resident, _) = try setup.resident(capacity: capacity, worldPairCapacity: 3)
+        try resident.upload(initial)
+        try resident.run(steps: 5, dt: Self.dt)
+        XCTAssertEqual(try resident.constraintOverflow(), [0, 8, 0, 0])
+        XCTAssertTrue(resident.failedWorlds.isEmpty)
+        try resident.snapshotConstraintStatus()
+        try resident.reset(worlds: [1])
+        XCTAssertEqual(try resident.constraintOverflow(snapshot: true), [0, 8, 0, 0])
+        XCTAssertEqual(try resident.constraintOverflow(), [0, 0, 0, 0])
+    }
+
     func testProducerWorldPairCapacityIsIsolatedPerWorld() throws {
         let setup = try Setup(Self.pile(), worlds: 3)
         let model = setup.compiled.model

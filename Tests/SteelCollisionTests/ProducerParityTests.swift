@@ -121,6 +121,92 @@ final class ProducerParityTests: XCTestCase {
         "capsule-sphere", "sphere-capsule", "capsule-capsule",
     ]
 
+    func testTransformedInfinitePlaneUsesEachShapesReach() throws {
+        try CollisionTestSupport.requireMetal()
+        // The plane is X = 2, and all the shapes are far outside a finite ground box.
+        var scene = PhysicsScene(name: "wall")
+        let local = Quat(angle: .pi / 2, axis: F3(0, 1, 0))
+        scene.addBody(size: F3(repeating: 1), density: 0, friction: 0.5,
+                      position: F3(2, 0, 0), rotation: local)
+        scene.colliders[0].isInfinitePlane = true
+        scene.colliders[0].contactGap = 0.003
+        for (i, gap) in [Float(0.02), 0.002].enumerated() {
+            Self.addShape(.sphere, to: &scene, at: F3(2.218, 33_000, Float(i)), dynamic: true)
+            scene.colliders[i + 1].contactGap = gap
+        }
+        for records in [try CollisionTestSupport.cpuContacts(scene), try CollisionTestSupport.gpuContacts(scene)] {
+            let hits = CollisionTestSupport.world(records, scene: scene)
+            XCTAssertEqual(hits.count, 1)
+            guard let hit = hits.first else { continue }
+            XCTAssertEqual(Set([hit.shapeA, hit.shapeB]), [0, 1])
+            XCTAssertEqual(hit.depth, -0.018, accuracy: 2e-4)
+            XCTAssertEqual(abs(hit.normal.x), 1, accuracy: 1e-5)
+        }
+    }
+
+    func testRectangularPlaneMeetsHullOnlyInsideItsExtent() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "bounded sheet")
+        let owner = scene.addBody(size: F3(repeating: 1), density: 0, friction: 0.5,
+                                  position: .zero, collisionEnabled: false)
+        scene.addCollider(body: owner, size: F3(1.2, 1, 0), friction: 0.5, shape: .box, convexAssetID: nil)
+        Self.addShape(.hull, to: &scene, at: F3(0, 0, 0.19), dynamic: true)
+        Self.addShape(.hull, to: &scene, at: F3(2, 0, 0.19), dynamic: true)
+        for records in [try CollisionTestSupport.cpuContacts(scene), try CollisionTestSupport.gpuContacts(scene)] {
+            let hits = CollisionTestSupport.world(records, scene: scene)
+            XCTAssertFalse(hits.isEmpty)
+            for hit in hits {
+                XCTAssertEqual(Set([hit.shapeA, hit.shapeB]), [0, 1])
+                XCTAssertEqual(hit.depth, 0.01, accuracy: 0.001)
+            }
+        }
+    }
+
+    func testSeparatedBoxesUseTheSumOfTheirGaps() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = Self.pairScene(.box, .box, gap: 0.03)
+        scene.colliders[0].contactGap = 0.01
+        scene.colliders[1].contactGap = 0.021
+        for records in [try CollisionTestSupport.cpuContacts(scene), try CollisionTestSupport.gpuContacts(scene)] {
+            let hits = CollisionTestSupport.world(records, scene: scene)
+            XCTAssertEqual(hits.count, 4)
+            for hit in hits { XCTAssertEqual(hit.depth, -0.03, accuracy: 1e-5) }
+        }
+        scene.colliders[1].contactGap = 0.019
+        XCTAssertEqual(try CollisionTestSupport.cpuContacts(scene).count, 0)
+        XCTAssertEqual(try CollisionTestSupport.gpuContacts(scene).count, 0)
+    }
+
+    func testCurvedPrimitivesRestOnUnboundedPlane() throws {
+        try CollisionTestSupport.requireMetal()
+        let cases: [(BodyShape, F3, Float, Int)] = [
+            (.cylinder, F3(0.1, 0.2, 0), 0.2, 4), (.cylinder, F3(0.1, 0.2, 0.3), 0.2, 4),
+            (.cone, F3(0.1, 0.2, 0), 0.2, 4), (.ellipsoid, F3(0.2, 0.3, 0.4), 0.4, 1),
+        ]
+        for (shape, size, height, count) in cases {
+            var scene = PhysicsScene(name: "curved plane footprints")
+            scene.addBody(size: F3(repeating: 1), density: 0, friction: 0.5, position: .zero)
+            scene.colliders[0].isInfinitePlane = true
+            let owner = scene.addBody(size: F3(repeating: 0.2), density: 500, friction: 0.5,
+                                      position: F3(0, 320, height - 0.01), collisionEnabled: false)
+            scene.addCollider(body: owner, size: size, friction: 0.5, shape: shape, convexAssetID: nil)
+            for records in [try CollisionTestSupport.cpuContacts(scene), try CollisionTestSupport.gpuContacts(scene)] {
+                let hits = CollisionTestSupport.world(records, scene: scene)
+                XCTAssertEqual(hits.count, count, "\(shape) \(size)")
+                for hit in hits { XCTAssertEqual(hit.depth, 0.01, accuracy: 1e-5) }
+            }
+        }
+    }
+
+    func testUnrelatedColliderDoesNotWidenDefaultPairGap() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = Self.pairScene(.sphere, .sphere, gap: 0.03)
+        Self.addShape(.sphere, to: &scene, at: F3(0, 5, 0), dynamic: true)
+        scene.colliders[2].contactGap = 0.2
+        XCTAssertEqual(try CollisionTestSupport.cpuContacts(scene).count, 0)
+        XCTAssertEqual(try CollisionTestSupport.gpuContacts(scene).count, 0)
+    }
+
     func testSeparatedPairsProduceNoContacts() throws {
         try CollisionTestSupport.requireMetal()
         for a in Kind.allCases {

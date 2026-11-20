@@ -39,6 +39,9 @@ inline float3 bpBVHWorldCenter(thread const ColliderBVHNodeGPU& node,
 inline float
 bpBVHPairRadius(float radiusA, float radiusB, uint flagsA, uint flagsB, float speedBound, constant CollisionParams& P) {
     float result = radiusA + radiusB;
+#if NPC_PREDICT
+    return result + max(P.collisionMargin, min(P.predictiveMax, speedBound * P.dt));
+#endif
     if (((flagsA | flagsB) & BVH_HULL) != 0u) {
         float cap = bpSpeculativeCap(radiusA, radiusB, P);
         result += P.collisionMargin + min(cap, speedBound * P.dt);
@@ -68,6 +71,7 @@ inline uint bpExpandHierarchyPair(uint2 proxyPair,
     uint2 stack[BP_BVH_STACK_CAPACITY];
     uint stackCount = 1u;
     stack[0] = uint2(proxies[proxyPair.x].node, proxies[proxyPair.y].node);
+    const bool planePair = ((proxies[proxyPair.x].flags | proxies[proxyPair.y].flags) & ITEM_PLANE) != 0;
     uint count = 0u;
     while (stackCount > 0u) {
         uint2 nodePair = stack[--stackCount];
@@ -88,7 +92,7 @@ inline uint bpExpandHierarchyPair(uint2 proxyPair,
         // bound below.
         float sphereRadius =
             bpBVHPairRadius(nodeA.centerRadius.w, nodeB.centerRadius.w, nodeA.links.w, nodeB.links.w, FLT_MAX, P);
-        if (distance_squared(centerA, centerB) > sphereRadius * sphereRadius)
+        if (!planePair && distance_squared(centerA, centerB) > sphereRadius * sphereRadius)
             continue;
         // Tight compound bounds reject distant shelves/walls that overlap a
         // large enclosing sphere. Every pair keeps the narrow phase's
@@ -101,7 +105,7 @@ inline uint bpExpandHierarchyPair(uint2 proxyPair,
                     + abs(q_rotate(posAng[bodyB], float3(0, 0, hb.z)));
         float speculative = min(speedBound * P.dt, bpSpeculativeCap(nodeA.centerRadius.w, nodeB.centerRadius.w, P));
         float padding = max(radius - nodeA.centerRadius.w - nodeB.centerRadius.w, speculative);
-        if (any(abs(centerA - centerB) > ea + eb + padding))
+        if (!planePair && any(abs(centerA - centerB) > ea + eb + padding))
             continue;
 
         bool leafA = (nodeA.links.w & BVH_LEAF) != 0u;

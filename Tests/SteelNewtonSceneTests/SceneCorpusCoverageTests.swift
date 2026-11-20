@@ -1,5 +1,5 @@
 import Foundation
-import SteelNewtonScene
+import simd
 import SteelDemos
 import SteelNewtonScene
 import SteelMetal
@@ -58,6 +58,86 @@ final class SceneCorpusCoverageTests: XCTestCase {
         // Every scene must load: a load failure is a reader bug, not a coverage gap.
         XCTAssertTrue(
             rows.allSatisfy { $0.load == "yes" }, rows.filter { $0.load != "yes" }.map(\.name).joined(separator: ", "))
+    }
+
+    private func stockScene(_ name: String) throws -> SteelScene {
+        let env = ProcessInfo.processInfo.environment
+        guard let root = env["STEEL_WEBGPU_SCENES"] else {
+            throw XCTSkip("set STEEL_WEBGPU_SCENES to a steel-webgpu assets/scenes folder")
+        }
+        if let subset = env["STEEL_COVERAGE_SCENES"], !subset.split(separator: ",").contains(Substring(name)) {
+            throw XCTSkip("\(name) is outside the selected corpus subset")
+        }
+        return try SteelScene.load(from: URL(fileURLWithPath: root).appendingPathComponent(name))
+    }
+
+    /// Rebuild contacts on each of 480 individual calls, then replay from the authored initial
+    /// state with one contact set per four-step frame, as in the stock serial viewer.
+    private func checkTrackedBody(
+        _ scene: SteelScene, check: (SIMD3<Float>, SIMD3<Float>, String) -> Void
+    ) throws {
+        let tracked = try XCTUnwrap(scene.document.info?["tracked_body"]?.intValue)
+        let compiled = try SceneCompiler.compile(scene, options: .init(lenient: true))
+        let binding = try XCTUnwrap(compiled.contacts)
+        let kinematics = SteelCPUSolver(model: compiled.model, options: compiled.options)
+        let initial = compiled.bodyStates(kinematics.worldBodyStates(compiled.initialState))
+        XCTAssertEqual(compiled.substeps, 4)
+        XCTAssertTrue(initial.indices.contains(tracked))
+        guard initial.indices.contains(tracked) else { return }
+        for steps in [1, compiled.substeps] {
+            let producer = try binding.makeGPUProducer(maxPairsPerBody: DemoContacts.producerPairsPerBody)
+            let solver = try SteelResidentSolver(
+                model: compiled.model, initialState: compiled.initialState, producer: producer,
+                bodyTargets: binding.bodyTargets, worldOrigins: binding.worldOrigins,
+                options: compiled.options, capacity: compiled.capacity,
+                articulatedContactResponse: compiled.articulatedContactResponse)
+            solver.contactCadence = .perRun(maxSubsteps: steps)
+            for _ in stride(from: 0, to: Self.frames * compiled.substeps, by: steps) {
+                try solver.run(steps: steps, dt: Float(compiled.dt))
+            }
+            let context = "\(scene.folder.lastPathComponent), \(steps) substeps per detection"
+            XCTAssertGreaterThan(producer.lastWorldPairDemand[0], 0, context)
+            var state = compiled.initialState
+            try solver.download(into: &state)
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite), context)
+            let final = compiled.bodyStates(kinematics.worldBodyStates(state))
+            check(initial[tracked].position, final[tracked].position, context)
+        }
+    }
+
+    func testStockLavaFigureLandsInsidePotAtBothContactCadences() throws {
+        let scene = try stockScene("lava_fall")
+        let base = try XCTUnwrap(scene.shapes.firstIndex { $0.body < 0 && $0.geoType == .cylinder })
+        let center = SIMD3<Float>(scene.shapes[base].xf.position)
+        let baseHalfHeight = Float(try XCTUnwrap(scene.curvedScale(ofShape: base)).y)
+        let radius = Float(try XCTUnwrap(scene.document.info?["pot_radius"]?.doubleValue))
+        let rimHeight = Float(try XCTUnwrap(scene.document.info?["pot_height"]?.doubleValue))
+        try checkTrackedBody(scene) { start, end, context in
+            XCTAssertGreaterThan(start.z, rimHeight, context)
+            XCTAssertLessThan(simd_length(SIMD2(end.x - center.x, end.y - center.y)), radius, context)
+            XCTAssertGreaterThan(end.z, center.z + baseHalfHeight, context)
+            XCTAssertLessThan(end.z, rimHeight, context)
+        }
+    }
+
+    func testStockToyTrainRollsAlongItsLaneAtBothContactCadences() throws {
+        let scene = try stockScene("toy_train")
+        // Newton shape IDs 103 and 104 are the two parallel curb boxes along the parking lane.
+        let rails = scene.shapes.indices.filter { [103, 104].contains(scene.shapes[$0].sid ?? -1) }
+        XCTAssertEqual(rails.count, 2)
+        guard rails.count == 2 else { return }
+        let x = rails.map { Float(scene.shapes[$0].xf.position.x) }.sorted()
+        let railHull = try XCTUnwrap(scene.hull(ofShape: rails[0]))
+        let laneStart = Float(scene.shapes[rails[0]].xf.position.y) + (try XCTUnwrap(railHull.vertices.map(\.y).min()))
+        let wheelRadius = Float(try XCTUnwrap(scene.document.info?["wheel_radius"]?.doubleValue))
+        try checkTrackedBody(scene) { start, end, context in
+            XCTAssertGreaterThan(end.x, x[0], context)
+            XCTAssertLessThan(end.x, x[1], context)
+            XCTAssertGreaterThan(end.y, laneStart, context)
+            XCTAssertLessThan(end.y, start.y - wheelRadius, context)
+            // The tracked chassis origin is at ground level when supported by its free wheels.
+            XCTAssertLessThan(abs(end.z), 0.1 * wheelRadius, context)
+        }
     }
 
     func coverage(of folder: URL, name: String) -> Row {

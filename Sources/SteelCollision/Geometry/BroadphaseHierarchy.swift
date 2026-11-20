@@ -33,9 +33,11 @@ struct RigidBroadphaseHierarchy {
         var body: Int
         var group: Int32
         var shared: Bool
+        var plane: Int
 
         static func < (lhs: Self, rhs: Self) -> Bool {
             if lhs.body != rhs.body { return lhs.body < rhs.body }
+            if lhs.plane != rhs.plane { return lhs.plane < rhs.plane }
             if lhs.group != rhs.group { return lhs.group < rhs.group }
             return !lhs.shared && rhs.shared
         }
@@ -51,6 +53,7 @@ struct RigidBroadphaseHierarchy {
             }
             switch collider.shape {
             case .sphere: return collider.size.x * 0.5
+            case .cylinder, .cone, .ellipsoid: return collider.shape.curvedBoundingRadius(size: collider.size)
             case .torus: return collider.size.x + collider.size.y
             case .capsule: return collider.size.x * 0.5 + collider.size.y
             case .box: return simd_length(collider.size * 0.5)
@@ -62,7 +65,7 @@ struct RigidBroadphaseHierarchy {
         where collider.collisionEnabled && policy.participates(index) {
             let key = GroupKey(
                 body: collider.body, group: policy.groups[index],
-                shared: policy.sharedGeometry[index])
+                shared: policy.sharedGeometry[index], plane: collider.isInfinitePlane ? index : -1)
             groups[key, default: []].append(index)
         }
         guard groups.values.contains(where: { $0.count > 1 }) else { return nil }
@@ -97,7 +100,7 @@ struct RigidBroadphaseHierarchy {
                     node.halfExtent = SIMD4(extent + F3(repeating: 1e-6), 0)
                     node.links = SIMD4(
                         UInt32.max, UInt32.max, UInt32(collider),
-                        ColliderBVHNodeGPU.leaf | (hull ? ColliderBVHNodeGPU.hull : 0))
+                        ColliderBVHNodeGPU.leaf | (hull || source.shape.isCurvedConvex ? ColliderBVHNodeGPU.hull : 0))
                     nodes.append(node)
                     return UInt32(nodes.count - 1)
                 }

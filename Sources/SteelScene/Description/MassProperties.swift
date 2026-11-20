@@ -1,4 +1,5 @@
 import simd
+import SteelCore
 
 /// Mass properties of solids at unit density: volume, centroid, and the inertia tensor about the
 /// centroid (row-major 3x3, kg m^2 per kg/m^3). Multiply the inertia by the density (or by
@@ -65,10 +66,12 @@ public enum MassProperties {
             let v = 8 * h.x * h.y * h.z
             let s = 4 * h * h
             return (v, .zero, diagonal(v / 12 * SIMD3(s.y + s.z, s.x + s.z, s.x + s.y)))
-        case let .cylinder(r, h):
-            let v = Double.pi * r * r * 2 * h
-            let side = v * (3 * r * r + 4 * h * h) / 12
-            return (v, .zero, diagonal(SIMD3(side, side, 0.5 * v * r * r)))
+        case let .cylinder(r, h, b):
+            let m = BodyShape.cylinder.curvedMassProperties(size: SIMD3(r, h, b))
+            return (m.volume, .zero, diagonal(m.inertia))
+        case let .ellipsoid(r):
+            let m = BodyShape.ellipsoid.curvedMassProperties(size: r)
+            return (m.volume, .zero, diagonal(m.inertia))
         case let .capsule(r, h):
             // Cylinder plus two hemispheres, each hemisphere's inertia moved to its offset centroid.
             let vc = Double.pi * r * r * 2 * h
@@ -86,7 +89,7 @@ public enum MassProperties {
             return (v, SIMD3(0, 0, -h + height / 4), diagonal(SIMD3(side, side, 0.3 * v * r * r)))
         case .convexHull(let hull):
             return hull.massProperties
-        case .plane:
+        case .heightfield, .rectangularPlane, .plane:
             return nil
         }
     }

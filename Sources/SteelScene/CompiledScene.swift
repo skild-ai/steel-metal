@@ -60,6 +60,8 @@ public struct CompiledScene {
     public let steelCoordOfSceneCoord: [Int]
     /// Description dof -> Steel dof, -1 for dofs of loop closures.
     public let steelDofOfSceneDof: [Int]
+    /// Source slots belonging to loop joints have no independent dynamics.
+    let closureCoordinates, closureRates: [Int: Float]
     /// World of every description coordinate / dof.
     public let worldOfSceneCoord: [Int]
     public let worldOfSceneDof: [Int]
@@ -109,15 +111,14 @@ public struct CompiledScene {
 
     // MARK: Layout maps
 
-    /// Joint coordinates in the description's layout from an Steel state. Loop-closure coordinates
-    /// are 0.
+    /// Joint coordinates in the authored layout. Loop-only slots retain their source values.
     public func jointQ(_ state: SteelState) -> [Float] {
-        steelCoordOfSceneCoord.map { $0 >= 0 ? state.q[$0] : 0 }
+        steelCoordOfSceneCoord.enumerated().map { i, c in c >= 0 ? state.q[c] : closureCoordinates[i, default: 0] }
     }
 
     /// Joint velocities in the description's dof layout from an Steel state.
     public func jointQd(_ state: SteelState) -> [Float] {
-        steelDofOfSceneDof.map { $0 >= 0 ? state.qd[$0] : 0 }
+        steelDofOfSceneDof.enumerated().map { i, d in d >= 0 ? state.qd[d] : closureRates[i, default: 0] }
     }
 
     /// Writes description-layout coordinates and velocities into `state` for the coordinates/dofs of

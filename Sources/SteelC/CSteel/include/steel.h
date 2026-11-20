@@ -127,13 +127,17 @@ enum {
 /* Collision shape types. Sizes are in the shape's own frame. */
 typedef int32_t steel_shape_type;
 enum {
+    STEEL_SHAPE_CYLINDER = 6,    /* end radius, half-height along local Z, barrel radius (0 for flat sides) */
+    STEEL_SHAPE_CONE = 7,        /* base radius, half-height along local Z, unused */
+    STEEL_SHAPE_ELLIPSOID = 8,   /* local semi-axes */
+    STEEL_SHAPE_PLANE = 9,       /* Local XY plane. size[0:2] are half extents, both zero for an infinite plane. */
     STEEL_SHAPE_NONE = 0,
     STEEL_SHAPE_SPHERE = 1,     /* size[0] = radius */
     STEEL_SHAPE_BOX = 2,        /* size = half extents */
     STEEL_SHAPE_CAPSULE = 3,    /* size[0] = radius, [1] = half length along local z, caps excluded */
     STEEL_SHAPE_TORUS = 4,      /* size[0] = major radius, [1] = minor radius; axis local z.
                                 steel_model_add_shape only */
-    STEEL_SHAPE_CONVEX_HULL = 5 /* the convex hull of `vertices` (4 to 256 points, shape frame).
+    STEEL_SHAPE_CONVEX_HULL = 5 /* the convex hull of `vertices` (at least four points, shape frame).
                                    steel_model_add_shape only */
 };
 
@@ -170,7 +174,7 @@ typedef struct steel_link_desc {
     float limit_lower, limit_upper; /* -INFINITY / INFINITY = unlimited */
     float velocity_limit;           /* INFINITY = unlimited */
     steel_shape_type shape_type;    /* one primitive centred on the body frame (SPHERE, BOX,
-                                      CAPSULE), or NONE; more with steel_model_add_shape.
+                                      CAPSULE, CYLINDER, CONE, ELLIPSOID), or NONE; more with steel_model_add_shape.
                                       A link never collides with its parent. */
     float shape_size[3];
     float friction;         /* Coulomb coefficient, >= 0 */
@@ -194,7 +198,7 @@ void steel_link_desc_init(steel_link_desc* desc);
 /* One collision shape on a link, placed by `pose` in the link's body frame. */
 typedef struct steel_shape_desc {
     uint32_t struct_size;
-    steel_shape_type type; /* SPHERE, BOX, CAPSULE, TORUS or CONVEX_HULL */
+    steel_shape_type type; /* any collision shape type except NONE */
     float size[3];         /* as steel_shape_type; unused for CONVEX_HULL */
     steel_transform pose;  /* shape frame in the link's body frame */
     float friction;        /* >= 0 */
@@ -214,6 +218,20 @@ void steel_shape_desc_init(steel_shape_desc* desc);
 steel_status steel_model_create(steel_model** out);
 void steel_model_destroy(steel_model* model);
 steel_status steel_model_set_gravity(steel_model* model, const float gravity[3]);
+/* The collider slot is local to the model-wide link. Link -1 addresses a static ground plane. */
+/* Per-collider search gap and outward physical surface margin, in metres. */
+steel_status steel_model_set_shape_gap(steel_model* model, int32_t link, int32_t slot, float gap);
+steel_status steel_model_set_shape_surface_margin(steel_model* model, int32_t link, uint32_t slot, float margin);
+/* Newton steel:min_torsional_patch_radius [m]. */
+steel_status steel_model_set_shape_torsion_radius(steel_model* model, int32_t link, int32_t slot, float radius);
+/* Standalone or articulated FREE root. First three diagonals are translational, last three angular,
+   in the joint parent-anchor axes. Replaces the link descriptor's scalar armature for this joint. */
+steel_status steel_model_set_free_armature(steel_model* model, int32_t link, const float diagonal[6]);
+
+/* Set Newton contact dimension independently of the initially authored angular coefficients. */
+steel_status steel_model_set_shape_contact_dimension(steel_model* model, int32_t link, int32_t slot, int32_t dimension);
+/* Free-rigid spin and rolling material coefficients [m]. */
+steel_status steel_model_set_shape_angular_friction(steel_model* model, int32_t link, int32_t slot, float spin, float roll);
 /* Tensile force in newtons per retained ground contact. */
 steel_status steel_model_set_ground_adhesion(steel_model* model, float force);
 /* The analytic ground plane z = 0 of every world. Off by default. */
@@ -236,6 +254,20 @@ steel_status steel_model_add_link(steel_model* model, const steel_link_desc* des
    (several shapes, a pose, a torus or a hull, a nonzero group) or that has
    shape-pair filters needs the collision pipeline (steel_sim_desc.contacts). */
 steel_status steel_model_add_shape(steel_model* model, int32_t link, const steel_shape_desc* desc, int32_t* out_shape);
+/* Shared static terrain, centered at pose. heights holds rows*columns samples in metres.
+   hx and hy are positive half extents. Pass -1 for the default speculative contact gap. */
+steel_status steel_model_add_heightfield(steel_model* model, uint32_t rows, uint32_t columns, float hx, float hy,
+                                         const float* heights, uint64_t count, const steel_transform* pose,
+                                         float friction, float restitution, float gap);
+
+/* Optional step settings. A null field pointer leaves that setting unchanged. */
+typedef struct steel_step_settings {
+    const float *baumgarte, *relaxation, *warmstart_decay, *restitution_speed;
+    const float *speculative_scale, *contact_gap, *friction_gap;
+    const int32_t *active_velocity_drives;
+} steel_step_settings;
+steel_status steel_sim_update_step_settings(steel_sim* sim, const steel_step_settings* update);
+
 /* Shapes `a` and `b` (model-wide shape indices) never collide. */
 steel_status steel_model_filter_shape_pair(steel_model* model, int32_t a, int32_t b);
 /* Number of links (model-wide) and shapes added so far. */
@@ -263,6 +295,8 @@ void steel_load_options_init(steel_load_options* options);
    the solver cannot represent; the element is the description path),
    STEEL_ERROR_NOT_AVAILABLE (no importer for the extension). */
 steel_status steel_model_load(const char* path, const steel_load_options* options, steel_model** out);
+/* Select one authored world from a heterogeneous Newton scene folder, retaining its shared scenery. */
+steel_status steel_model_load_world(const char* path, const steel_load_options* options, uint32_t world, steel_model** out);
 /* What the import did not carry or approximated, one entry per line:
    kind TAB element TAB attribute TAB reason, kind being "ignored",
    "converted" or "approximated" (lenient compilation). "" for models not
@@ -361,6 +395,42 @@ steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* de
    controls, async steps, branching and snapshots are unsupported. The same buffer layout,
    synchronous step and full set_state/reset entry points apply. */
 steel_status steel_sim_create_colored(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+/* Optional solver overrides, shared by serial (colored=0) and colored (colored=1).
+   Initialize before use. Negative enum/flag values inherit the preset. */
+typedef struct steel_solver_overrides {
+    uint32_t struct_size;
+    int32_t contact_warmstart;
+    float contact_warmstart_decay, friction_anchor_beta; /* -1 inherits */
+    int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */
+    float contact_friction_gap_max; /* NaN inherits; positive infinity disables the gate */
+    int32_t contact_compliance, row_schedule, propagation_color_order, sleep_skip_constraints;
+    float contact_gap_gate, joint_limit_activation_gap; /* NaN inherits */
+    int32_t fuse_joint_velocity_limits; /* -1 inherits */
+    float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
+    int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
+    int32_t deterministic; /* -1 inherits, 0 = not guaranteed, 1 = run to run */
+    int32_t body_pair_reduction, reduce_heightfield_contacts; /* -1 inherits, 0 disables, 1 enables */
+    float body_pair_cell_size; /* NaN inherits; positive cell width in metres */
+    int32_t contact_matching, contact_matching_body_frame; /* -1 inherits; modes 0 disabled, 1 latest, 2 sticky */
+    float contact_matching_pos_threshold, contact_matching_normal_dot_threshold; /* NaN inherits */
+    float speculative_contact_gap_max; /* NaN inherits, otherwise a nonnegative prediction distance in metres */
+} steel_solver_overrides;
+void steel_solver_overrides_init(steel_solver_overrides* options);
+steel_status steel_sim_create_with_options(const steel_model* model, const steel_sim_desc* desc,
+                                           uint32_t colored, const steel_solver_overrides* options, steel_sim** out);
+/* Per-world row budgets and optional lifetime telemetry. A zero propagation limit inherits
+   articulation + free_body. Additive descriptor leaves existing clients' storage untouched. */
+typedef struct steel_constraint_limits {
+    uint32_t struct_size, articulation, free_body, propagation, row_watermark, warn_constraint_overflow;
+} steel_constraint_limits;
+steel_status steel_sim_create_with_constraint_limits(const steel_model* model, const steel_sim_desc* desc,
+    uint32_t colored, const steel_solver_overrides* options, const steel_constraint_limits* limits, steel_sim** out);
+steel_status steel_sim_set_warn_constraint_overflow(steel_sim* sim, uint32_t enabled);
+steel_status steel_sim_snapshot_constraint_status(steel_sim* sim);
+steel_status steel_sim_check_constraint_capacity(steel_sim* sim, uint32_t snapshot);
+/* flags: one uint per world plus a final global entry. Marks: five per family plus global contact peak. */
+steel_status steel_sim_constraint_overflow(steel_sim* sim, uint32_t* flags, uint32_t count);
+steel_status steel_sim_constraint_watermarks(steel_sim* sim, uint32_t* marks, uint32_t count);
 void steel_sim_destroy(steel_sim* sim);
 
 typedef struct steel_sim_info {
@@ -378,6 +448,7 @@ typedef struct steel_sim_info {
 } steel_sim_info;
 
 steel_status steel_sim_get_info(const steel_sim* sim, steel_sim_info* out);
+steel_status steel_sim_get_determinism(const steel_sim* sim, int32_t* mode);
 
 /* Names and layout of one link (model-wide index) and its joint. Name
    pointers belong to the model or sim and live as long as it does; ""
@@ -415,7 +486,10 @@ enum {
     /* output [worlds, links_per_world, 4]: each link's orientation, a unit
        quaternion (x, y, z, w). Same layout as the renderer's pose buffers. */
     STEEL_BUFFER_BODY_ROTATION = 6,
-    STEEL_BUFFER_COUNT = 7
+    /* input [worlds, links_per_world, 6]: world force xyz [N] and torque xyz
+       about the body centre of mass [N m]. Held until overwritten. */
+    STEEL_BUFFER_BODY_WRENCH = 7,
+    STEEL_BUFFER_COUNT = 8
 };
 
 typedef int32_t steel_dtype;
@@ -467,6 +541,72 @@ steel_status steel_sim_step_async(steel_sim* sim, uint32_t substeps);
    (CAPACITY / NON_FINITE under the strict policy). Returns at once with
    STEEL_OK when nothing is queued. */
 steel_status steel_sim_synchronize(steel_sim* sim);
+
+/* Runtime gravity in m/s². Supply one xyz vector to broadcast, or one xyz
+   vector per local world. Pending steps complete before the update. */
+steel_status steel_sim_set_world_gravity(steel_sim* sim, const float* gravity_xyz, uint32_t vector_count);
+/* Set the local shape pose or select the geometry (kind, dimensions, cooked hull) of
+   another collider in this world. Source link -2 retains geometry, -1 denotes a static
+   collider. Link -1 targets static geometry. World -1 selects all replicas. */
+steel_status steel_sim_update_shape_geometry(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
+                                             const steel_transform* pose, int32_t source_link, uint32_t source_slot);
+/* Optional per-side Newton generation gap and outward physical surface margin, metres. */
+steel_status steel_sim_update_shape_geometry_properties(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
+                                             const steel_transform* pose, int32_t source_link, uint32_t source_slot, const float* gap, const float* margin);
+/* Update one collider. link=-1 selects static colliders. slot selects among that link's
+ * collision shapes. world=-1 updates all replicas. A shared static material updates globally. */
+steel_status steel_sim_update_shape_material(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
+                                             const float* friction, const float* restitution);
+/* Null fields retain their authored or last set value. Adhesion is in N, angular
+ * coefficients are in m, and contact_dimension selects point (3), spin (4) or rolling (6). */
+typedef struct steel_shape_material_update {
+    const float *friction, *restitution, *adhesion, *torsional_friction, *rolling_friction;
+    const int32_t* contact_dimension;
+} steel_shape_material_update;
+steel_status steel_sim_update_shape_properties(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
+                                             const steel_shape_material_update* update);
+/* Adds the articulated contact patch's minimum spin radius (m). A null radius retains it. */
+steel_status steel_sim_update_shape_properties_v2(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
+                                                 const steel_shape_material_update* update,
+                                                 const float* min_torsional_patch_radius);
+/* Switch an existing link between dynamic and prescribed response between steps. */
+steel_status steel_sim_set_body_kinematic(steel_sim* sim, int32_t world, uint32_t link, uint32_t enabled);
+/* Enable or disable world gravity for one body, independently of other bodies and worlds. */
+/* Change the supplied free-root drag and speed/correction bounds between steps.
+ * Each nullable pointer selects one property. Zero or positive infinity removes a speed bound. */
+steel_status steel_sim_update_body_motion(steel_sim* sim, int32_t world, uint32_t link,
+                                         const float* linear_damping, const float* angular_damping,
+                                         const float* max_linear_speed, const float* max_angular_speed,
+                                         const float* max_depenetration_speed);
+steel_status steel_sim_set_body_gravity(steel_sim* sim, int32_t world, uint32_t link, uint32_t enabled);
+/* Change attachment transforms or the local COM (three floats). Null keeps the old value. */
+steel_status steel_sim_update_link_frames(steel_sim* sim, int32_t world, uint32_t link, const steel_transform* parent,
+                                          const steel_transform* child, const float* com_xyz);
+/* Scalar position and speed caps. Null retains the current value. +/-infinity opens a bound. */
+steel_status steel_sim_set_joint_limits(steel_sim* sim, int32_t world, uint32_t dof, const float* lower,
+                                        const float* upper, const float* velocity_limit);
+/* Each optional pointer supplies one new value for this joint DOF, in every world (-1)
+ * or the selected world. Unspecified parameters retain their values. */
+steel_status steel_sim_update_joint_dof(steel_sim* sim, int32_t world, uint32_t dof, const float* armature,
+                                        const float* stiffness, const float* damping, const float* passive_stiffness,
+                                        const float* passive_damping, const float* spring_reference);
+/* Edit dry and load-dependent joint friction. NULL retains a coefficient, world = -1 edits all replicas. */
+/* Direction of one hinge, slider or D6 coordinate in its joint frame. */
+steel_status steel_sim_set_joint_axis(steel_sim* sim, int32_t world, uint32_t dof, const float axis_xyz[3]);
+/* Atomic position/speed/effort edit. Nonpositive or infinite effort removes the drive bound. */
+steel_status steel_sim_set_joint_limits_and_effort(steel_sim* sim, int32_t world, uint32_t dof,
+                                                   const float* lower, const float* upper, const float* velocity,
+                                                   float effort);
+steel_status steel_sim_set_joint_friction(steel_sim* sim, int32_t world, uint32_t dof,
+                                          const float* friction, const float* load_coefficient);
+/* Replace one link's mass and principal moments about its COM in its compiled principal axes.
+ * world = -1 applies the edit to every independent replica. Keeps live state and time. */
+steel_status steel_sim_set_body_inertia(steel_sim* sim, int32_t world, uint32_t link,
+                                        float mass, const float principal_inertia[3]);
+/* Positive definite symmetric 3x3 tensor about the COM, row-major in the authored link frame. */
+steel_status steel_sim_set_body_inertia_tensor(steel_sim* sim, int32_t world, uint32_t link,
+                                               float mass, const float inertia_row_major[9]);
+steel_status steel_sim_set_gravity_at_world(steel_sim* sim, uint32_t world, const float gravity_xyz[3]);
 
 /* Restore the masked worlds (mask; NULL = every world) to their reset state
    now, without advancing physics: joint_q and joint_qd from their reset
@@ -541,6 +681,14 @@ enum {
 };
 /* out receives one status byte per world; count must equal worlds. */
 enum { STEEL_OBSERVE_CONTACT_FORCE = 1u, STEEL_OBSERVE_BODY_PARENT_FORCE = 2u };
+typedef struct steel_contact_match {
+    int32_t world, shape_a, shape_b, index, previous_index;
+    uint32_t feature;
+} steel_contact_match;
+/* Current rows or broken rows of the preceding detection, in canonical shape/feature order. */
+steel_status steel_sim_get_contact_matches(steel_sim* sim, uint32_t broken, steel_contact_match* out,
+                                           uint64_t capacity, uint64_t* count);
+
 typedef struct steel_contact_force {
     int32_t world, body_a, body_b, shape_a, shape_b;
     uint32_t feature;
@@ -549,14 +697,27 @@ typedef struct steel_contact_force {
 
 /* Snapshots of the last completed substep, in world axes. Query contact count with out=NULL.
    Parent wrench is six floats per body, force followed by moment at the body COM. */
+/* Write one wrench per supplied (world, shape_a, shape_b, feature) key, preserving input slots.
+ * Each wrench is float force xyz followed by three zeros. Dropped, missing and unused slots are zero. */
+steel_status steel_sim_get_indexed_contact_forces(steel_sim* sim, const int32_t* keys_xyzw,
+                                                  uint64_t count, float* wrench);
 steel_status steel_sim_get_contact_forces(steel_sim* sim, steel_contact_force* out, uint64_t capacity, uint64_t* count);
 steel_status steel_sim_get_body_parent_forces(steel_sim* sim, float* out, uint64_t float_count);
+steel_status steel_sim_imported_equality_count(steel_sim* sim, uint32_t* count);
+/// The source table is independent of its solver projection. Enabling an unprojected row fails.
+steel_status steel_sim_set_imported_equality_enabled(steel_sim* sim, uint32_t row, uint32_t enabled);
 /* Runtime edits apply to the template constraint in every replica. Null fields retain the current values.
  * Enabled is -1 (retain), 0 or 1. Anchors and unit hinge axes are local to the authored body frame.
  * A world parent uses world coordinates. A weld rest quaternion is xyzw, child frame relative to parent. */
 steel_status steel_sim_constraint_counts(steel_sim* sim, uint32_t* mimic_rows, uint32_t* loop_closures);
 steel_status steel_sim_update_mimic(steel_sim* sim, uint32_t row, const float* offset, const float* scale, int32_t enabled);
 steel_status steel_sim_update_loop_closure(steel_sim* sim, uint32_t index, int32_t enabled,
+    const float* parent_anchor_xyz, const float* child_anchor_xyz,
+    const float* parent_hinge_axis_xyz, const float* child_hinge_axis_xyz, const float* rest_rotation_xyzw);
+/* Pass a local replica index, or -1 to update all replicas. */
+steel_status steel_sim_update_mimic_world(steel_sim* sim, int32_t world, uint32_t row, const float* offset,
+    const float* scale, int32_t enabled);
+steel_status steel_sim_update_loop_closure_world(steel_sim* sim, int32_t world, uint32_t index, int32_t enabled,
     const float* parent_anchor_xyz, const float* child_anchor_xyz,
     const float* parent_hinge_axis_xyz, const float* child_hinge_axis_xyz, const float* rest_rotation_xyzw);
 steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t count);

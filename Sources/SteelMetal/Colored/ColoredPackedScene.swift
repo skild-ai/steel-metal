@@ -81,6 +81,11 @@ public struct ColoredPackedScene: Sendable {
     public var capacity: ColoredScenePacker.Capacities
     /// Where the input's joint coordinates and dofs are in the step's own numbering.
     var jointLayout = JointLayout()
+    /// Global articulation indices with shapes that can meet responsive bodies outside world zero.
+    public internal(set) var unsolvableGlobalArticulations: [Int] = []
+    var contactShapeSources: [Int] = []
+    var runtimeOptions = SteelOptions()
+    var passthroughTwists: [Int: SteelBodyTwist] = [:]
 
     enum LoopLocation: Sendable {
         case dense(Int)
@@ -101,6 +106,7 @@ public struct ColoredPackedScene: Sendable {
         /// The free joints rooted in the world: those the step holds as free bodies, and the
         /// floating bases of articulations.
         public var freeRoots: [FreeRoot] = []
+        var closureCoordinates: [Int: Float] = [:], closureRates: [Int: Float] = [:]
         public init() {}
     }
 
@@ -115,9 +121,27 @@ public struct ColoredPackedScene: Sendable {
         public var floating: Bool
         public var parentFrame: ColoredSceneInput.Pose, childFrame: ColoredSceneInput.Pose
     }
-    /// The leading bodies that belong to the shared layout; the step may hold more after them
-    /// (bodies on a prescribed rotation).
+    var positionLimitsEnabled = true
+    /// Newton material values retain the distinction between omitted and explicitly supplied values.
+    var hullRadii: [Float] = []
+    var supportsFreeAngularMaterials = false
+    var shapeMaterialKeys: [ColoredMaterialKey] = []
+    /// Unmasked rotor and dry/load friction coefficients for a DOF initially prescribed.
+    var d6AngularPairs: [Int: SteelD6AngularPair] = [:]
+    var prescribedDOFProperties: [Int: SIMD3<Float>] = [:]
+    var initiallyElidedBodies: Set<Int> = []
+    struct ArticulationState: Sendable {
+        var world: Int
+        var coordinates, rates: Range<Int>
+    }
+    var bodyWorlds: [Int] = []
+    var shapeWorlds: [Int] = []
+    var shapeBodies: [Int] = []
+    var articulationState: [ArticulationState] = []
+
+    /// The leading bodies that belong to the shared layout. Other slots can represent prescribed rotations.
     var sharedBodyCount = 0
+    var hasInitialBodyWrenches = false
 
     init(
         name: String, constants: [String: Double], buffers: [ColoredBuffer: Contents], framesPerSecond: Double,

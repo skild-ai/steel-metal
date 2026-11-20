@@ -70,6 +70,13 @@ def test_mlx_actions_bind_without_host_copy(sim):
     del keep
 
 
+def test_mlx_body_wrench_copies_all_worlds_and_axes(sim):
+    source = mx.arange(WORLDS * LINKS * 6, dtype=mx.float32).reshape(WORLDS, 6, LINKS)
+    wrenches = mx.transpose(source, (0, 2, 1)) * .001
+    sim.step(body_wrench=wrenches)
+    np.testing.assert_array_equal(sim.body_wrench.numpy(), np.array(wrenches))
+
+
 def test_mlx_and_numpy_actions_give_identical_trajectories(sim):
     torque = np.sin(np.arange(WORLDS * LINKS, dtype=np.float32)).reshape(WORLDS, LINKS)
     for _ in range(5):

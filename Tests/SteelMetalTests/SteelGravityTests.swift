@@ -54,6 +54,31 @@ final class SteelGravityTests: XCTestCase {
         }
     }
 
+    func testDifferentGravityDirectionsPerWorldOnCPUAndSerialMetal() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let joint = SteelJoint(type: .free, parent: -1, child: 0, armature: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 3)
+        model.groundEnabled = false
+        let gravity = [F3(0, -4, 0), F3(0, 0, 9), F3(-3, 0, 0)]
+        try model.setWorldGravity(gravity)
+        let dt: Float = 0.01
+        let cpu = SteelCPUSolver(model: model, options: .newtonSteel)
+        var host = SteelState(model: model), device = host
+        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        gpu.upload(device)
+        try cpu.stepChecked(&host, dt: dt)
+        try gpu.run(steps: 1, dt: dt)
+        gpu.download(into: &device)
+        for world in gravity.indices {
+            for k in 0..<3 {
+                XCTAssertEqual(host.qd[world * 6 + k], gravity[world][k] * dt, accuracy: 1e-6)
+                XCTAssertEqual(device.qd[world * 6 + k], host.qd[world * 6 + k], accuracy: 1e-6)
+            }
+        }
+        XCTAssertThrowsError(try model.setWorldGravity([.zero, .zero]))
+        XCTAssertThrowsError(try cpu.setWorldGravity([F3(.infinity, 0, 0)]))
+    }
+
     func testGravityOnWeldedDescendantPropagatesThroughHinge() throws {
         var scene = PhysicsScene(name: "gravity-through-arm")
         let upper = scene.addBody(

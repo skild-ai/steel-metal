@@ -155,11 +155,6 @@ extension CompileBuilder {
                 parentLocal = -1
             }
             let type = try jointType(j, isRoot: joint.parent == nil)
-            if type == .free && !joint.parentFrame.isIdentity {
-                throw fail(
-                    .freeJoint, "\(loc).parentFrame",
-                    "free root with a non-identity parent frame; the solver keeps the world pose in q")
-            }
             local[joint.child] = Int32(k)
             let scalar = type == .revolute || type == .prismatic
             let parentAnchor =
@@ -195,7 +190,7 @@ extension CompileBuilder {
             let angular = plan.angularFriction[b] ?? .zero
             fbodies[fbodies.count - 1].torsionalFriction = angular.x
             fbodies[fbodies.count - 1].rollingFriction = angular.y
-            fbodies[fbodies.count - 1].kinematic = body.kinematic && supportsKinematicBody(b)
+            fbodies[fbodies.count - 1].kinematic = body.kinematic
             fbodies[fbodies.count - 1].angularDamping = Float(body.angularDamping ?? -1)
             fbodies[fbodies.count - 1].linearDamping = Float(body.linearDamping)
             fbodies[fbodies.count - 1].maxLinearSpeed = Float(body.maxLinearSpeed ?? 0)

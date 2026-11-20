@@ -54,7 +54,10 @@ extension CompileBuilder {
                 "torsional/rolling friction must be finite and non-negative (lenient: 0)")
             return .zero
         }
-        return SIMD2(Float(m.torsionalFriction), Float(m.rollingFriction))
+        guard [3, 4, 6].contains(m.angular.resolvedDimension) else {
+            throw fail(.contactMaterial, "shapes[\(i)].material.contactDimension", "expected 3, 4, or 6")
+        }
+        return m.angular.effective
     }
 
     mutating func planShapes(frames: [BodyFrame]) throws -> ShapePlan {
@@ -63,6 +66,9 @@ extension CompileBuilder {
         for (i, s) in d.shapes.enumerated() {
             let loc = "shapes[\(i)] (\(s.name))"
             if s.collisionGroup == 0 { continue }  // collides with nothing
+            if s.surfaceMargin != 0 || s.gap < 0 {
+                try report(.shapeOffset, loc, "physical surface margins and negative generation gaps require the external producer")
+            }
             let angular = try angularFriction(i)
             let friction = Float(s.material.friction)
             let restitution = Float(s.material.restitution)
@@ -81,13 +87,11 @@ extension CompileBuilder {
                 } else {
                     try report(
                         .plane, loc,
-                        "plane not at z = 0 with +Z normal; the built-in ground is the z = 0 plane (lenient: a 200 m x 200 m x 2 m static box under it)"
-                    )
+                        "a transformed plane requires the analytic producer (lenient forced built-in mode uses a 200 m wide box)")
                     let below = Transform(position: F3(0, 0, -1), rotation: Quat(real: 1, imag: .zero))
                     plan.statics.append(
-                        .init(
-                            world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
-                            friction: friction, restitution: restitution, sceneShape: i))
+                        .init(world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
+                              friction: friction, restitution: restitution, sceneShape: i))
                 }
                 gaps.insert(s.gap)
                 plan.active.insert(i)
@@ -95,7 +99,7 @@ extension CompileBuilder {
             case .sphere(let r): shape = .sphere(radius: Float(r))
             case let .capsule(r, h): shape = .capsule(radius: Float(r), halfLength: Float(h))
             case .box(let h): shape = .box(SIMD3<Float>(h))
-            case .cylinder, .cone, .convexHull:
+            case .rectangularPlane, .heightfield, .cylinder, .cone, .ellipsoid, .convexHull:
                 try report(
                     .shapeType, "\(loc).geometry",
                     "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only"
@@ -131,12 +135,6 @@ extension CompileBuilder {
             plan.bodyShape[body] = .init(shape: aligned, friction: friction, restitution: restitution, sceneShape: i)
             plan.angularFriction[body] = angular
             plan.active.insert(i)
-        }
-        if gaps.count > 1 {
-            try report(
-                .contactGap, "shapes[].gap",
-                "shapes use different contact gaps \(gaps.sorted()); the solver has one margin (lenient: twice the largest)"
-            )
         }
         // A pair's gap is the sum of the two shapes' gaps.
         if let g = gaps.max() { plan.margin = Float(2 * g) }
@@ -241,10 +239,16 @@ extension CompileBuilder {
                 )
             }
             model.groundEnabled = true
+            model.groundContactShape = Int32(g.sceneShape)
             model.groundFriction = g.friction
             model.groundRestitution = g.restitution
+            model.groundContactGap = Float(d.shapes[g.sceneShape].gap)
             model.groundAdhesion = Float(d.shapes[g.sceneShape].adhesion)
+            model.groundTorsionRadius = Float(d.shapes[g.sceneShape].minTorsionalPatchRadius)
             model.groundAngularFriction = plan.staticAngularFriction[g.sceneShape] ?? .zero
+            if d.shapes[g.sceneShape].material.contactDimension != nil {
+                model.builtinAngularMaterial[-1] = d.shapes[g.sceneShape].material.angular
+            }
         } else {
             model.groundEnabled = false
         }
@@ -265,10 +269,16 @@ extension CompileBuilder {
             }
         }
         for s in plan.statics where worldCount == 1 || s.world <= 0 {
+            model.contactShapeOfStatic.append(Int32(s.sceneShape))
+            if d.shapes[s.sceneShape].material.contactDimension != nil {
+                model.builtinAngularMaterial[-2 - model.staticShapes.count] = d.shapes[s.sceneShape].material.angular
+            }
             model.staticShapes.append(s.shape)
             model.staticPoses.append(s.pose)
             model.staticFriction.append(s.friction)
             model.staticRestitution.append(s.restitution)
+            model.staticTorsionRadius.append(Float(d.shapes[s.sceneShape].minTorsionalPatchRadius))
+            model.staticContactGaps.append(Float(d.shapes[s.sceneShape].gap))
             model.staticAdhesion.append(Float(d.shapes[s.sceneShape].adhesion))
             model.staticAngularFriction.append(plan.staticAngularFriction[s.sceneShape] ?? .zero)
         }

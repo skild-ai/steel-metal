@@ -1,5 +1,7 @@
 # Scene folder format
 
+The optional `equalities` array retains the original MuJoCo rows alongside their Newton loop joints and mimics. An enabled connect or weld must reference a loop of the matching type and bodies. A zero-torque weld references a ball closure. A scalar joint equality must reference the mimic with the same follower and leader. Disabled unprojected rows can be loaded and queried.
+
 A scene is a folder holding `scene.json` and `scene.bin`, written by Newton's exporter for the
 WebGPU port of Steel. One exported folder runs in the browser (steel-webgpu) and is read here by
 `SteelSceneIO`. This document describes the format as verified against:
@@ -203,7 +205,8 @@ index differ in general; `filters` uses the array index.
 | `xf` | transform | yes | Shape frame in the body frame (world for body -1). |
 | `type` | int | yes | Newton `GeoType` of the source shape (below). |
 | `plane` | bool | for planes | `true` marks an infinite plane: the XY plane of `xf`, normal +Z of `xf`. Planes have no hull. |
-| `hull` | hull ref | for non-planes | The collision geometry (below). |
+| `hull` | hull ref | for polygonal geometry | The collision geometry (below). |
+| `heightfield` | object | for sampled terrain | `rows`, `columns`, positive XY half extents `hx`, `hy`, and a binary `heights` range of `rows × columns` Float32 elevations in metres. Columns vary fastest. |
 | `prim` | `{kind, r, h}` | no | Analytic form kept for spheres (`kind` 1, radius `r`, `h` 0) and capsules (`kind` 2, radius `r`, cylinder half height `h` along local Z, caps excluded). |
 | `visible` | bool | no | Newton VISIBLE flag (viewer only). |
 | `color` | vec3 | yes (exporter) | RGB in [0, 1] (viewer only). |
@@ -220,6 +223,10 @@ index differ in general; `filters` uses the array index.
 Some material keys (`restitution` through `world`) are missing from older exports; d6's plane has no
 `group`, so it collides as group -1.
 
+An optional `worlds.gravity` array stores a separate acceleration vector in m/s² for each
+local world. The top-level `gravity` supplies the uniform default and the global gravity vector.
+A global articulation interacts with world zero using its own acceleration.
+
 ### Geometry type codes (Newton `GeoType`)
 
 0 NONE, 1 PLANE, 2 HFIELD, 3 SPHERE, 4 CAPSULE, 5 ELLIPSOID, 6 CYLINDER, 7 BOX, 8 MESH, 9 CONE,
@@ -234,7 +241,9 @@ convex mesh's vertices (scaled). Exported scenes contain types 1, 3, 4, 6, 7, 8 
 - A box's half extents are not stored; sim.js recovers them from the hull's bounding box (and a
   cylinder's radius and half height likewise). The hull is centred on the shape frame.
 - Spheres and capsules also carry `prim`, and sim.js collides them analytically.
-- Ellipsoid, cone, height field and Gaussian types make the exporter raise.
+- The original WebGPU exporter rejects ellipsoid, cone, heightfield and Gaussian shapes. Steel's
+  conformance exporter preserves analytic scale for cylinder, cone and ellipsoid and stores the
+  original grid for heightfields. The terrain uses the shape transform and finite XY bounds.
 
 ### Hulls
 
@@ -323,9 +332,10 @@ sim.js also reads, with these defaults: `body_pair_cell_size` 0.06, `cfm` 1e-6, 
 true, `sleep_linear_threshold` 0.05, `sleep_angular_threshold` 0.15, `sleep_quiet_time` 0.5,
 `torsional_rolling_friction_cone`, `torsional_rolling_friction_creep_speed` 0,
 `free_rigid_torsional_friction` / `free_rigid_rolling_friction` -1 (off),
-`propagation_color_order` "contact" or "longest_first". It refuses
-`enable_bilateral_preelimination` true, `propagation_same_articulation_rows` true and
-`update_mass_matrix_interval` other than 1. `SteelSceneIO` checks the JSON type of each of these
+`propagation_color_order` "contact" or "longest_first", `deterministic` (0 for the default, 1 for same-GPU run-to-run repeatability), and `update_mass_matrix_interval`
+(a positive integer, default 1). With interval greater than one, current forces and contact Jacobians
+use the last mass factor until the next scheduled refresh, reset, inertial edit or time-step change.
+The direct colored importer rejects `enable_bilateral_preelimination` true. `SteelSceneIO` checks the JSON type of each of these
 names and keeps any other key readable through `SceneSolverOptions.raw`.
 
 ## `visuals` (rendering only)
@@ -390,6 +400,4 @@ Between the exporter, the loader and Newton:
 11. **`sceneTypes.ts`** types only the subset the viewer reads; it omits most physics keys and does
     not mark which are optional. This document and `SceneDocument` follow the exporter instead.
 
-Not verified here: the exporter was read, not run (no Newton installation was used); behaviour for
-CABLE joints, multi-world models (`world` >= 0) and non-identity free-joint frames is described from
-the code, not from an exported example.
+The current exporter runs against pinned Newton. Multiple worlds and rotated free-joint parent and child frames have round-trip coverage. A CABLE trajectory comparison remains open. [Source and trajectory results](NewtonFeatureParity.md)

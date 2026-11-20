@@ -17,10 +17,12 @@ final class SteelColoredSimulation {
     private(set) var status: [UInt8]
     var time: Double { state.time }
 
+    var readsBodyWrenches = false
     let coordinates, velocities, controls: MTLBuffer
     let poses: SteelPoseTarget
 
-    init(builder: SteelModelBuilder, model: SteelModel, options: SteelOptions, worlds: Int, dt: Float, device: MTLDevice) throws {
+    init(builder: SteelModelBuilder, model: SteelModel, options: SteelOptions, worlds: Int, dt: Float, device: MTLDevice,
+         familyLimits: SteelConstraintFamilyLimits?, response: SteelArticulatedContactResponse) throws {
         for link in builder.links where link.desc.target_ke != 0 || link.desc.target_kd != 0 {
             let type = SteelJointType(rawValue: link.desc.joint_type)!
             guard type == .revolute || type == .prismatic || type == .d6 else {
@@ -35,7 +37,9 @@ final class SteelColoredSimulation {
                            targetVel: copies(initial.targetVel))
         resetState = state
         status = Array(repeating: 0, count: worlds)
-        let colliders = try Self.makeColliders(builder, gap: Double(options.contactMargin) / 2)
+        var colliders = try Self.makeColliders(builder, gap: Double(options.contactMargin) / 2)
+        colliders.options.constraintFamilies = familyLimits
+        colliders.options.constraintFamilyResponse = response
         self.colliders = colliders
 
         func buffer(_ count: Int) throws -> MTLBuffer {
@@ -46,7 +50,7 @@ final class SteelColoredSimulation {
 
         coordinates = try buffer(model.coordCount)
         velocities = try buffer(model.dofCount)
-        controls = try buffer(3 * model.dofCount)
+        controls = try buffer(3 * model.dofCount + 6 * model.bodyCount)
         poses = SteelPoseTarget(
             positions: try buffer(4 * model.bodyCount), rotations: try buffer(4 * model.bodyCount),
             posesPerWorld: model.bodyCount)
@@ -74,12 +78,21 @@ final class SteelColoredSimulation {
             return input
         }
         var input = ColoredSceneInput(name: "C model")
+        input.usesNativeCollisionGroups = true
         for source in builder.shapes {
             let pose = ColoredSceneInput.Pose(
                 position: SIMD3<Double>(source.pose.position), rotation: SIMD4<Double>(source.pose.rotation.vector))
             let body = source.link, friction = Double(source.friction)
             var shape: ColoredSceneInput.Shape
             switch source.type {
+            case steel_shape_type(STEEL_SHAPE_PLANE):
+                if source.size.x == 0 && source.size.y == 0 {
+                    shape = ColoredSceneInput.plane(pose: pose, friction: friction)
+                    shape.body = body
+                } else {
+                    shape = input.box(body: body, pose: pose, halfExtents: SIMD3(Double(source.size.x), Double(source.size.y), 0),
+                                      friction: friction)
+                }
             case steel_shape_type(STEEL_SHAPE_BOX):
                 shape = input.box(body: body, pose: pose, halfExtents: SIMD3<Double>(source.size), friction: friction)
             case steel_shape_type(STEEL_SHAPE_CAPSULE):
@@ -88,6 +101,10 @@ final class SteelColoredSimulation {
                     friction: friction)
             case steel_shape_type(STEEL_SHAPE_SPHERE):
                 shape = input.sphere(body: body, pose: pose, radius: Double(source.size.x), friction: friction)
+            case steel_shape_type(STEEL_SHAPE_CYLINDER), steel_shape_type(STEEL_SHAPE_CONE), steel_shape_type(STEEL_SHAPE_ELLIPSOID):
+                let kind: BodyShape = source.type == steel_shape_type(STEEL_SHAPE_CYLINDER) ? .cylinder
+                    : (source.type == steel_shape_type(STEEL_SHAPE_CONE) ? .cone : .ellipsoid)
+                shape = input.curved(body: body, pose: pose, kind: kind, size: SIMD3<Double>(source.size), friction: friction)
             case steel_shape_type(STEEL_SHAPE_CONVEX_HULL):
                 let hull = try ConvexHullBuilder.hull(of: source.vertices)
                 shape = ColoredSceneInput.Shape(body: body, pose: pose, geometry: .convexHull, friction: friction)
@@ -98,31 +115,43 @@ final class SteelColoredSimulation {
                 throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "unsupported colored collision shape")
             }
             shape.adhesion = Double(source.adhesion)
-            shape.gap = gap
+            shape.torsionRadius = Double(source.torsionRadius)
+            shape.torsionalFriction = Double(source.angularFriction.x)
+            shape.rollingFriction = Double(source.angularFriction.y)
+            shape.contactDimension = source.contactDimension ?? (source.angularFriction.y > 0 ? 6 : (source.angularFriction.x > 0 ? 4 : 3))
+            shape.gap = source.contactGap.map(Double.init) ?? gap
+            shape.surfaceMargin = Double(source.surfaceMargin)
             shape.restitution = Double(source.restitution)
-            shape.group = 1
-            shape.reductionKey = [shape.friction, shape.restitution, shape.adhesion]
+            shape.group = Int(source.group)
             input.shapes.append(shape)
         }
         input.excludedShapePairs = builder.filters
-        for (i, a) in builder.shapes.enumerated() {
-            for j in 0..<i {
-                let b = builder.shapes[j]
-                let differentGroups = a.group != 0 && b.group != 0 && a.group != b.group
-                let parentPair = builder.links[a.link].parent == b.link || builder.links[b.link].parent == a.link
-                if differentGroups || parentPair { input.excludedShapePairs.append((j, i)) }
-            }
+        let shapesByLink = Dictionary(grouping: builder.shapes.indices, by: { builder.shapes[$0].link })
+        for (i, shape) in builder.shapes.enumerated() {
+            let parent = builder.links[shape.link].parent
+            for other in shapesByLink[parent] ?? [] { input.excludedShapePairs.append((i, other)) }
         }
         if builder.ground.enabled {
             var ground = ColoredSceneInput.plane(friction: Double(builder.ground.friction))
             ground.adhesion = Double(builder.groundAdhesion)
-            ground.group = 1
-            ground.gap = gap
+            ground.torsionRadius = Double(builder.groundTorsionRadius)
+            ground.torsionalFriction = Double(builder.groundAngularFriction.x)
+            ground.rollingFriction = Double(builder.groundAngularFriction.y)
+            ground.contactDimension = builder.groundContactDimension ?? (ground.rollingFriction > 0 ? 6 : (ground.torsionalFriction > 0 ? 4 : 3))
+            ground.group = 0
+            ground.gap = builder.groundContactGap.map(Double.init) ?? gap
+            ground.surfaceMargin = Double(builder.groundSurfaceMargin)
             ground.restitution = Double(builder.ground.restitution)
             input.shapes.append(ground)
-            for (index, shape) in builder.shapes.enumerated() where shape.group != 0 {
-                input.excludedShapePairs.append((index, input.shapes.count - 1))
-            }
+        }
+        for (index, terrain) in builder.heightfields.enumerated() {
+            let pose = ColoredSceneInput.Pose(position: terrain.pose.position, rotation: terrain.pose.rotation.vector)
+            var shape = ColoredSceneInput.Shape(body: -1, pose: pose, geometry: .convexHull, friction: Double(terrain.friction))
+            shape.sourceShape = builder.shapes.count + (builder.ground.enabled ? 1 : 0) + index
+            shape.restitution = Double(terrain.restitution)
+            shape.gap = terrain.gap.map(Double.init) ?? gap
+            shape.group = 0
+            try input.appendHeightfield(terrain.field, shape: shape)
         }
         return input
     }
@@ -133,6 +162,9 @@ final class SteelColoredSimulation {
         var input = try ColoredSceneInput(
             name: colliders.name, model: model, state: state, options: options,
             frameDuration: Double(dt), substeps: 1)
+        input.options.constraintFamilies = colliders.options.constraintFamilies
+        input.options.constraintFamilyResponse = colliders.options.constraintFamilyResponse
+        input.usesNativeCollisionGroups = colliders.usesNativeCollisionGroups
         input.shapes = colliders.shapes
         input.hulls = colliders.hulls
         input.excludedShapePairs = colliders.excludedShapePairs
@@ -234,10 +266,15 @@ final class SteelColoredSimulation {
         }
     }
 
-    func reset(mask: [Bool], dt: Float, historyOnly: Bool) throws {
+    func reset(mask: [Bool], dt: Float, historyOnly: Bool, allWorlds: Bool) throws {
         let selected = status.indices.filter { mask[$0] }
+        if historyOnly {
+            try solver.resetHistory(worldMask: allWorlds ? nil : mask)
+            for world in selected { status[world] = 0 }
+            return
+        }
         guard !selected.isEmpty else { return }
-        let source = historyOnly ? state : resetState
+        let source = resetState
         var packed: [Int: ColoredPackedScene] = [:]
         for world in selected { packed[world] = try repack(source, world: world, dt: dt) }
         if status.count == 1 {
@@ -266,6 +303,9 @@ final class SteelColoredSimulation {
         input.targetPos = Array(UnsafeBufferPointer(start: control, count: n))
         input.targetVel = Array(UnsafeBufferPointer(start: control + n, count: n))
         input.appliedTau = Array(UnsafeBufferPointer(start: control + 2 * n, count: n))
+        if readsBodyWrenches {
+            input.bodyWrenches = Array(UnsafeBufferPointer(start: control + 3 * n, count: 6 * model.bodyCount * status.count))
+        }
         try solver.uploadControls(input)
         do {
             try solver.advance(frames: 1, substeps: substeps, dt: dt)

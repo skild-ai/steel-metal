@@ -138,17 +138,31 @@ extension VisualScene {
         case .sphere(let r): return .sphere(radius: Float(r))
         case let .capsule(r, h): return .capsule(length: Float(2 * h), radius: Float(r))
         case .box(let h): return .box(size: SIMD3<Float>(2 * h))
-        case let .cylinder(r, h), let .cone(r, h):
-            var points: [SIMD3<Float>] = []
-            for k in 0..<32 {
-                let a = 2 * Double.pi * Double(k) / 32
-                points.append(SIMD3<Float>(Float(r * cos(a)), Float(r * sin(a)), Float(-h)))
-                if case .cylinder = g { points.append(SIMD3<Float>(Float(r * cos(a)), Float(r * sin(a)), Float(h))) }
+        case .cylinder, .cone, .ellipsoid:
+            let kind: BodyShape, size: F3
+            switch g {
+            case let .cylinder(r, h, b): (kind, size) = (.cylinder, F3(Float(r), Float(h), Float(b)))
+            case let .cone(r, h): (kind, size) = (.cone, F3(Float(r), Float(h), 0))
+            case let .ellipsoid(r): (kind, size) = (.ellipsoid, F3(r))
+            default: preconditionFailure()
             }
-            if case .cone = g { points.append(SIMD3(0, 0, Float(h))) }
-            guard let hull = try? ConvexHull(points: points) else { return .sphere(radius: Float(r)) }
-            return .mesh(vertices: hull.vertices, triangles: hull.triangles, flat: true)
+            // Only the drawing is tessellated. Sample exact local support points.
+            var points: [F3] = []
+            for latitude in 0...12 {
+                let elevation = Float.pi * (Float(latitude) / 12 - 0.5)
+                for k in 0..<32 {
+                    let a = 2 * Float.pi * Float(k) / 32
+                    let d = F3(cos(elevation) * cos(a), cos(elevation) * sin(a), sin(elevation))
+                    points.append(kind.curvedSupport(direction: d, size: size))
+                }
+            }
+            guard let hull = try? ConvexHull(points: points) else { return .sphere(radius: size.x) }
+            return .mesh(vertices: hull.vertices, triangles: hull.triangles, flat: false)
+        case .heightfield(let field):
+            let surface = field.surface
+            return .mesh(vertices: surface.positions, triangles: surface.triangles, flat: true)
         case .convexHull(let hull): return .mesh(vertices: hull.vertices, triangles: hull.triangles, flat: true)
+        case .rectangularPlane(let h): return .box(size: F3(Float(2 * h.x), Float(2 * h.y), 0))
         case .plane: return .box(size: SIMD3(2.4, 2.4, 0.02))
         }
     }

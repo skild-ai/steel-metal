@@ -24,6 +24,20 @@ def settle(sim: sm.Sim, steps: int = 180) -> np.ndarray:
     return sim.joint_q.numpy().copy()
 
 
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_large_raw_convex_hull_supports_its_body(mode):
+    # A point ring on each end of a prism, beyond the cooked asset format's vertex budget.
+    n = 139
+    rim = [(0.15 * math.cos(2 * math.pi * i / n), 0.15 * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    prism = sm.ConvexHull([(x, y, z) for z in (-0.05, 0.05) for x, y in rim])
+    model = sm.Model(ground=sm.Ground())
+    model.add_articulation([free_body(prism, height=0.10)])
+    with sm.Sim(model, worlds=1, dt=DT, substeps=SUBSTEPS, solve_mode=mode,
+                contacts="pipeline" if mode == "serial" else "auto") as sim:
+        state = settle(sim, 100)
+        assert state[0, 2] == pytest.approx(0.05, abs=0.008)
+
+
 def test_auto_selects_the_pipeline_and_built_in_names_the_obstacle():
     arm = sm.pushing_arm()
     with sm.Sim(arm, worlds=1) as sim:
@@ -70,10 +84,12 @@ def stacked_spheres(filtered: bool = False, groups=(0, 0)) -> sm.Model:
 
 
 @pytest.mark.parametrize("variant", ["plain", "filtered", "groups"])
-def test_filters_and_groups(variant):
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_filters_and_groups(variant, mode):
     model = {"plain": stacked_spheres(), "filtered": stacked_spheres(filtered=True),
              "groups": stacked_spheres(groups=(1, 2))}[variant]
-    with sm.Sim(model, worlds=1, dt=DT, substeps=SUBSTEPS, contacts="pipeline") as sim:
+    with sm.Sim(model, worlds=1, dt=DT, substeps=SUBSTEPS,
+                contacts="auto" if mode == "colored" else "pipeline", solve_mode=mode) as sim:
         settle(sim, 120)
         high = sim.joint("high").q[0, 2]
         if variant == "plain":
@@ -151,3 +167,40 @@ def test_per_world_friction_reaches_the_pipeline():
         settle(sim, 60)
         x = sim.joint("box").q[:, 0]
         assert x[0] > x[1] + 0.1, x
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_curved_primitive_contacts_resolve_subfacet_penetration(mode):
+    # The old inscribed 24-gon loses almost 0.009 radius at this azimuth.
+    azimuth = np.pi / 24
+    radial = np.array([np.cos(azimuth), np.sin(azimuth), 0.0])
+    cone_n = (radial + [0, 0, 1]) / np.sqrt(2)
+    axes = np.array([1.1, .65, .4])
+    ell_n = radial + [0, 0, .3]
+    ell_n /= np.linalg.norm(ell_n)
+    barrel_mid = 1 + .25 / (1.4 + np.sqrt(1.4**2 - .25))
+    shapes = [(sm.Cylinder(1, .5), radial, radial),
+              (sm.Cylinder(1, .5, 1.4), barrel_mid * radial, radial),
+              (sm.Cone(1, .5), .5 * radial, cone_n),
+              (sm.Ellipsoid(tuple(axes)), axes**2 * ell_n / np.linalg.norm(axes * ell_n), ell_n)]
+    model = sm.Model(gravity=(0, 0, 0))
+    expected = {}
+    for i, (shape, witness, normal) in enumerate(shapes):
+        for j, gap in enumerate((-.003, .008)):
+            tile = 2 * i + j
+            origin = np.array([0., tile * 4., 0.])
+            model.add_articulation([sm.Link(joint="fixed", parent_anchor=sm.Pose(tuple(origin)), shape=shape, gap=0)])
+            model.add_articulation([sm.Link(joint="free", parent_anchor=sm.Pose(tuple(origin + witness + (.1 + gap) * normal)),
+                                            shape=sm.Sphere(.1), gap=0)])
+            if gap < 0:
+                expected[tile] = normal
+    with sm.Sim(model, 1, solve_mode=mode, preset="newton", observables=["contact_f"], dt=.001) as sim:
+        sim.step()
+        rows = sim.contact_forces
+        hit = set()
+        for row in rows:
+            tile = max(int(row["body_a"]), int(row["body_b"])) // 2
+            assert tile in expected, (mode, tile)
+            assert abs(np.dot(row["normal"], expected[tile])) > .985
+            hit.add(tile)
+        assert hit == set(expected)

@@ -20,6 +20,7 @@ constant uint lanes = 32u;
 constant uint geometry_plane = 1u;
 constant uint geometry_sphere = 3u;
 constant uint geometry_capsule = 4u;
+constant uint geometry_ellipsoid = 5u;
 constant uint geometry_cylinder = 6u;
 constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
@@ -66,6 +67,31 @@ struct Geometry {
     float3 scale;
     uint hull;
 };
+#if HAS_CURVED
+inline bool is_curved(uint t) {
+    return t == geometry_cylinder || t == geometry_cone || t == geometry_ellipsoid;
+}
+
+inline uint curved_kind(uint t) {
+    return t == geometry_cylinder ? SHAPE_CYLINDER : (t == geometry_cone ? SHAPE_CONE : SHAPE_ELLIPSOID);
+}
+
+// NPC hull ranges are uint2. Each four-word colored hull header begins with (first vertex, count).
+inline NPCShape query_shape(Geometry g, float3 position, float4 rotation) {
+    NPCShape s;
+    s.collider = 2u * g.hull;
+    s.center = position;
+    s.rotation = rotation;
+    s.kind = is_curved(g.type) ? curved_kind(g.type) : SHAPE_HULL;
+    float3 dims = g.scale;
+    if (g.type == geometry_sphere) { s.kind = SHAPE_SPHERE; dims = float3(2 * g.scale.x); }
+    if (g.type == geometry_box) { s.kind = SHAPE_BOX; dims = 2 * g.scale; }
+    if (g.type == geometry_capsule) { s.kind = SHAPE_CAPSULE; dims = float3(2 * g.scale.y, g.scale.x, 0); }
+    s.dimensions = float4(dims, length(dims));
+    return s;
+}
+#endif
+
 struct Polygon {
     float2 v[10];
 };
@@ -284,14 +310,29 @@ static inline int clip_polygons(thread Polygon& trim, int tn, thread Polygon& lo
     return count;
 }
 
-static inline int remove_zero_edges(thread Polygon& loop, int count) {
+// Newton multicontact.polygon_width: half the double area over the largest extent.
+static inline float sampled_polygon_width(thread const Polygon& p, int count) {
+    if (count < 3) return 0.0f;
+    float2 lo = p.v[0], hi = p.v[0];
+    float twice_area = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        const float2 a = p.v[i], b = p.v[i + 1 == count ? 0 : i + 1];
+        lo = min(lo, a);
+        hi = max(hi, a);
+        twice_area += a.x * b.y - b.x * a.y;
+    }
+    const float2 size = hi - lo;
+    return max(size.x, size.y) > 0.0f ? 0.5f * abs(twice_area) / max(size.x, size.y) : 0.0f;
+}
+
+static inline int remove_zero_edges(thread Polygon& loop, int count, float distance) {
     if (count < 2) {
         return 0;
     }
     int w = 0;
     for (int r = 1; r < count; r++) {
         const float2 d = loop.v[r] - loop.v[w];
-        if (dot(d, d) > manifold_epsilon * manifold_epsilon) {
+        if (dot(d, d) > distance * distance) {
             w++;
             loop.v[w] = loop.v[r];
         }
@@ -299,7 +340,7 @@ static inline int remove_zero_edges(thread Polygon& loop, int count) {
     int n = w + 1;
     if (w > 0) {
         const float2 d = loop.v[w] - loop.v[0];
-        if (dot(d, d) < manifold_epsilon * manifold_epsilon) {
+        if (dot(d, d) < distance * distance) {
             n = w;
         }
     }
@@ -430,6 +471,52 @@ static inline float3 project_along(Plane plane, float3 x, float3 n) {
     }
     return x + n * (-(dot(x, plane.n) + plane.d) / den);
 }
+// A projected sample on an edge belongs to the face within Newton's length tolerance.
+static inline bool contact_polygon_contains(thread const Polygon& polygon, int count, float2 point) {
+    if (count < 3) return false;
+    float side = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        const float2 start = polygon.v[i];
+        const float2 edge = polygon.v[(i + 1 == count) ? 0 : i + 1] - start;
+        const float2 offset = point - start;
+        const float cross2 = edge.x * offset.y - edge.y * offset.x;
+        if (cross2 * cross2 > manifold_epsilon * manifold_epsilon * dot(edge, edge)) {
+            if (side == 0.0f) side = sign(cross2);
+            else if (side * cross2 < 0.0f) return false;
+        }
+    }
+    return true;
+}
+
+// Newton's sampled vertex–face case. Each retained point projects onto a verified flat
+// supporting face. The caller adds the deepest witness separately and applies the contact gap.
+static inline uint vertex_face_contacts(thread Manifold& out, bool face_on_b, Plane face, float3 n,
+                                        float3 deepest, thread const float3* samples,
+                                        thread const Polygon& vertices, int sample_count,
+                                        thread const Polygon& polygon, int face_count) {
+    float depths[5];
+    int shallowest = 0, candidates = 0;
+    for (int i = 0; i < sample_count; ++i) {
+        depths[i] = 1e30f;
+        const float3 delta = samples[i] - deepest;
+        if (dot(delta, delta) <= manifold_epsilon * manifold_epsilon ||
+            !contact_polygon_contains(polygon, face_count, vertices.v[i])) continue;
+        const float3 on_face = project_along(face, samples[i], n);
+        const float distance = dot(on_face - samples[i], n);
+        depths[i] = face_on_b ? distance : -distance;
+        if (candidates == 0 || depths[i] > depths[shallowest]) shallowest = i;
+        ++candidates;
+    }
+    if (candidates > 4) depths[shallowest] = 1e30f;
+    uint count = 0;
+    for (int i = 0; i < sample_count; ++i) {
+        if (depths[i] >= 1e30f) continue;
+        out.point[count] = 0.5f * (samples[i] + project_along(face, samples[i], n));
+        out.depth[count++] = depths[i];
+    }
+    return count;
+}
+
 static inline bool is_planar(Geometry g) {
     return g.type == geometry_box || g.type == geometry_convex;
 }
@@ -590,16 +677,38 @@ struct NarrowPhase {
         const int ba = int(shape_field(sa, 0u).x);
         const int bb = int(shape_field(sb, 0u).x);
         const Bodies bodies{scene_f};
+        const float ma_surface = shape_field(sa, 1u).w, mb_surface = shape_field(sb, 1u).w;
+        phi -= ma_surface + mb_surface;
+        p += (0.5f * (ma_surface - mb_surface)) * n;
         // A candidate (ContactRefresh.metal): within the shapes' gaps, or closing fast enough at
         // the contact point to get there before the next detection. Half a frame of free fall
         // covers a pair that starts closing from rest.
-        const float gap = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, F_GAP_GATE);
+        const float gap = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, params.contact_gap);
         const float closing = dot(n, point_velocity(ba, p) - point_velocity(bb, p));
+#if HAS_PREDICT_CONTACTS
+        const float candidateGap = min(params.contact_gap, max(gap, min(F_PREDICT_CAP, max(0.0f,closing)*params.frame_dt)));
+        if (phi > candidateGap) return;
+        const float impact = phi > gap ? max(0.0f, params.frame_dt-phi/closing) : -1.0f;
+#else
         const float reach = max(closing, 0.0f) * params.frame_dt
-                            + 0.5f * length(params.gravity.xyz) * params.frame_dt * params.frame_dt;
+                            + 0.5f * max(length(world_gravity(params, poses, scene_f, ba)), length(world_gravity(params, poses, scene_f, bb))) * params.frame_dt * params.frame_dt;
         if (phi > gap + reach) {
             return;
         }
+        const float candidateGap = gap, impact = 0;
+#endif
+#if GLOBAL_CONTACT_WORLDS
+        const uint domain_a = scene_u[SU_CONTACT_WORLD + sa], domain_b = scene_u[SU_CONTACT_WORLD + sb];
+        const uint low = min(domain_a >> 1, domain_b >> 1), high = max(domain_a >> 1, domain_b >> 1);
+        const bool responds = (domain_a != 0u && !bodies.is_fixed(ba)) || (domain_b != 0u && !bodies.is_fixed(bb));
+        if (low == 1u && high > 2u && responds) {
+            if (phi <= params.contact_gap) {
+                store(&counters[16u + high - 2u], 1u);
+                store(&counters[16u + GLOBAL_CONTACT_WORLDS], 1u);
+            }
+            return;
+        }
+#endif
         // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
         const float4 ma = shape_field(sa, 4u), mb = shape_field(sb, 4u);
         const float mu = steel_combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
@@ -640,7 +749,7 @@ struct NarrowPhase {
         if (k >= MAXC) {
             return;
         }
-        raw[MAXC * 5u + k] = float4(shape_mu, gap, 0);
+        raw[MAXC * 5u + k] = float4(shape_mu, candidateGap, impact);
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
         raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
@@ -877,6 +986,26 @@ struct NarrowPhase {
                     }
                 }
             }
+#if HAS_CURVED
+        } else if (type == geometry_ellipsoid || type == geometry_cone || (type == geometry_cylinder && g.w > 0)) {
+            const float3 direction = rotate_inverse(oq, -n);
+            float3 local[4];
+            local[0] = npcCurvedSupport(curved_kind(type), g.yzw, direction);
+            count = 1u;
+            // A horizontal disk carries load through its rim, including a cone resting on its base.
+            if (type != geometry_ellipsoid && abs(direction.z) > 0.99999f && (type == geometry_cylinder || direction.z < 0)) {
+                const float z = direction.z < 0 ? -g.z : g.z;
+                local[0] = float3(g.y, 0, z);
+                local[1] = float3(-0.5f * g.y, 0.8660254f * g.y, z);
+                local[2] = float3(-0.5f * g.y, -0.8660254f * g.y, z);
+                count = 3u;
+            }
+            for (uint k = 0; k < count; k++) {
+                float3 p = op + rotate(oq, local[k]);
+                d[k] = dot(n, p - pp);
+                x[k] = p - n * (0.5f * d[k]);
+            }
+#endif
         } else if (type == geometry_cylinder) {
             // Deepest rim point, then three cap points (within 22.5 degrees of upright) or the
             // opposite rim and the cap's side point (rolling).
@@ -1082,6 +1211,9 @@ struct NarrowPhase {
             }
             return p;
         }
+#if HAS_CURVED
+        if (is_curved(g.type)) return npcCurvedSupport(curved_kind(g.type), g.scale, d);
+#endif
         if (g.type == geometry_cylinder) {
             const float3 xy = float3(d.x, d.y, 0);
             const float l2 = dot(xy, xy);
@@ -1124,6 +1256,17 @@ struct NarrowPhase {
     // witness contact.
     Manifold build_manifold(Geometry ga, Geometry gb, float4 rq, float3 rt, float3 wa, float3 wb, float3 n) const {
         Manifold out = {};
+#if HAS_CURVED
+        // Curved queries carry the full sphere radius. Its support feature at a
+        // fixed normal is a single point; a polygon of tilted sphere samples
+        // invents lever arms and rolls a stationary sphere off a flat cap.
+        if ((ga.type == geometry_sphere && is_curved(gb.type)) || (gb.type == geometry_sphere && is_curved(ga.type))) {
+            out.count = 1;
+            out.point[0] = 0.5f * (wa + wb);
+            out.depth[0] = dot(wb - wa, n);
+            return out;
+        }
+#endif
         float3 feature_normal = n;
         if (ga.type == geometry_cylinder && gb.type == geometry_cylinder && ga.scale.z == 0 && gb.scale.z == 0) {
             const float3 axis_b = rotate(rq, float3(0, 0, 1));
@@ -1140,6 +1283,7 @@ struct NarrowPhase {
         const bool planar_a = is_planar(ga), planar_b = is_planar(gb);
         const float3 centre = 0.5f * (wa + wb);
         Polygon A = {}, B = {};
+        float3 points_a[5], points_b[5];
         int ac = 0, bc = 0;
         Tracker ta{float3(0), float3(0), float3(0), 0, false};
         Tracker tbk = ta;
@@ -1150,20 +1294,41 @@ struct NarrowPhase {
             const float3 x = feature_support(ga, n * cos_tilt + cs.x * tb.u + cs.y * tb.v, feature_normal);
             const float3 xa = x - centre;
             if (add_distinct(A, ac, float2(dot(tb.u, xa), dot(tb.v, xa)))) {
+                points_a[ac] = x;
                 ac++;
                 ta = track(ta, x, uint(ac - 1), planar_a);
             }
             const float3 y = rotate(rq, feature_support(gb, lnb * cos_tilt + cs.x * lta + cs.y * ltb, lfb)) + rt;
             const float3 yb = y - centre;
             if (add_distinct(B, bc, float2(dot(tb.u, yb), dot(tb.v, yb)))) {
+                points_b[bc] = y;
                 bc++;
                 tbk = track(tbk, y, uint(bc - 1), planar_b);
             }
         }
         uint count = 0u;
         float ndot = 0;
-        if (ac >= 2 && bc >= 2 && !(planar_a && !on_tracked_plane(ta, wa))
-            && !(planar_b && !on_tracked_plane(tbk, wb))) {
+        const bool flat_a = !planar_a || on_tracked_plane(ta, wa);
+        const bool flat_b = !planar_b || on_tracked_plane(tbk, wb);
+        if (planar_a && planar_b && flat_a != flat_b) {
+            // A tessellated surface can span several planes while resting against one flat face.
+            const bool face_b = flat_b;
+            const Tracker face = face_b ? tbk : ta;
+            if (face.area2 > 0.0f) {
+                const float3 fn = face.normal * rsqrt(face.area2);
+                const float fd = -dot(face_b ? wb : wa, fn);
+                const bool flip = face_b ? dot(fn, n) > 0 : dot(fn, n) < 0;
+                const float3 dir = flip ? -fn : fn;
+                const float d = flip ? -fd : fd;
+                if (abs(dot(fn, n)) >= cos_tilt &&
+                    (face_b ? plane_supports(gb, rotate_inverse(rq, dir), d + dot(dir, rt))
+                            : plane_supports(ga, dir, d))) {
+                    count = vertex_face_contacts(out, face_b, Plane{fd, fn}, n, face_b ? wa : wb,
+                                                 face_b ? points_a : points_b, face_b ? A : B, face_b ? ac : bc,
+                                                 face_b ? B : A, face_b ? bc : ac);
+                }
+            }
+        } else if (ac >= 2 && bc >= 2 && flat_a && flat_b) {
             const PlanePair pr = feature_planes(ta, wa, tbk, wb, n);
             bool ok = abs(dot(n, pr.a.n)) >= cos_tilt && abs(dot(n, pr.b.n)) >= cos_tilt;
             if (ok && planar_a && (ta.area2 == 0 || dot(cross(n, pr.a.n), cross(n, pr.a.n)) > 0)) {
@@ -1178,7 +1343,10 @@ struct NarrowPhase {
             }
             if (ok) {
                 ndot = abs(dot(pr.a.n, pr.b.n));
-                int lc = remove_zero_edges(B, clip_polygons(A, ac, B, bc));
+                // Limit merging by the original feature widths before clipping overwrites B.
+                const float merge = clamp(0.5f * min(sampled_polygon_width(A, ac), sampled_polygon_width(B, bc)),
+                                          manifold_epsilon, 0.0031622776601683794f);
+                int lc = remove_zero_edges(B, clip_polygons(A, ac, B, bc), merge);
                 if (lc > 1) {
                     int4 idx = int4(0, 1, 2, 3);
                     if (lc > 4) {
@@ -1229,10 +1397,15 @@ struct NarrowPhase {
         const Manifold m =
             build_manifold(j.a, j.b, j.relative_rotation, j.relative_position, j.witness_a, j.witness_b, j.normal);
         const float3 nw = rotate(j.orientation, j.normal);
+#if HAS_CURVED
+        const bool core = !is_curved(j.a.type) && !is_curved(j.b.type);
+#else
+        constexpr bool core = true;
+#endif
         const float ra =
-            (j.a.type == geometry_sphere || j.a.type == geometry_capsule) ? shape_field(j.shape_a, 6u).y : 0.0f;
+            core && (j.a.type == geometry_sphere || j.a.type == geometry_capsule) ? shape_field(j.shape_a, 6u).y : 0.0f;
         const float rb =
-            (j.b.type == geometry_sphere || j.b.type == geometry_capsule) ? shape_field(j.shape_b, 6u).y : 0.0f;
+            core && (j.b.type == geometry_sphere || j.b.type == geometry_capsule) ? shape_field(j.shape_b, 6u).y : 0.0f;
         const bool axial_a = j.a.type == geometry_cylinder || j.a.type == geometry_cone;
         const bool axial_b = j.b.type == geometry_cylinder || j.b.type == geometry_cone;
         bool roll = false;
@@ -1513,8 +1686,9 @@ struct NarrowPhase {
         const float3 vb = body_b >= 0 ? twists[uint(body_b) * 2u].xyz : float3(0);
         const float closing =
             poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
-            + (length(vb - va) + 0.5f * length(params.gravity.xyz) * params.frame_dt) * params.frame_dt;
-        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, F_GAP_GATE);
+            + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * params.frame_dt) * params.frame_dt;
+        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
+                                + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
         const float4 rBA = multiply(conjugate(qa), qb);
         const float3 tBA = rotate_inverse(qa, pb - pa);
         const float4 rAB = conjugate(rBA);
@@ -1531,6 +1705,42 @@ struct NarrowPhase {
             }
             return;
         }
+#if HAS_CURVED
+        if (agree(lane, is_curved(geometry_type(sa)) || is_curved(geometry_type(sb)))) {
+            if (lane == 0u) {
+                Geometry a = geometry(sa), b = geometry(sb);
+                a.scale = shape_field(sa, 6u).yzw;
+                b.scale = shape_field(sb, 6u).yzw;
+                NPCShape shapeA = query_shape(a, float3(0), float4(0, 0, 0, 1)), shapeB = query_shape(b, tBA, rBA);
+                device const uint2* ranges = reinterpret_cast<device const uint2*>(scene_u + SU_HULL);
+                device const float4* vertices = scene_f + SF_VERTS;
+                NPCResult w;
+                const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE)
+                    && npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w);
+                if (!analytic) w = npcMPR(shapeA, shapeB, ranges, vertices);
+                if (!analytic && !npcCorrectedMPRIsConsistent(w)) {
+                    w = npcGJKWithIterationLimit(shapeA, shapeB, threshold, ranges, vertices, 64);
+                    if (!w.valid || w.overlap) {
+                        w = npcMPR(shapeB, shapeA, ranges, vertices);
+                        if (npcCorrectedMPRIsConsistent(w)) {
+                            float3 tmp = w.pointA; w.pointA = w.pointB; w.pointB = tmp; w.normalAB = -w.normalAB;
+                        } else {
+                            w = npcMPRWithEnlarge(shapeA, shapeB, ranges, vertices, max(0.001f, min(0.05f, threshold)));
+                            if (!npcCorrectedMPRIsConsistent(w) &&
+                                !npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w)) {
+                                store(&counters[CURVED_QUERY_STATUS], 1u);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if (w.valid && w.signedDistance <= threshold) {
+                    queue_manifold(sa, sb, a, b, pa, qa, rBA, tBA, w.pointA, w.pointB, w.normalAB, threshold);
+                }
+            }
+            return;
+        }
+#endif
         if (agree(lane, ka.x != 0.0f && kb.x != 0.0f)) {
             if (lane == 0u) {
                 primitive_pair(sa, sb, pa, qa, pb, qb, threshold);
@@ -1617,7 +1827,8 @@ struct NarrowPhase {
             const uint face_index = first_face(support) + f.face;
             const float4 face = face_plane(face_index);
             const float3 normal = rotate(flip_support ? qb : qa, face.xyz);
-            const bool use_plane = lane == 0u && dot(normal, params.gravity.xyz) < -0.98f * length(params.gravity.xyz)
+            const float3 supportedGravity = world_gravity(params, poses, scene_f, flip_support ? body_a : body_b);
+            const bool use_plane = lane == 0u && dot(normal, supportedGravity) < -0.98f * length(supportedGravity)
                                    && f.separation >= (flip_support ? fa : fb).separation - sat_tie
                                    && hull_over_face(support, face_index, hull, flip_support ? rAB : rBA,
                                                      flip_support ? tAB : tBA, face.xyz);

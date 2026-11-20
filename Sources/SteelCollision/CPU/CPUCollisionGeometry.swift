@@ -42,6 +42,8 @@ struct CPUContactPoint {
 
 /// Scene validation failures that make a collision scene unusable.
 public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvertible {
+    case invalidCurvedDimensions(collider: Int)
+    case invalidContactGap(collider: Int)
     case invalidColliderOwner(collider: Int, body: Int)
     case invalidAssetReference(collider: Int, asset: Int)
     case conflictingAssetSources(collider: Int)
@@ -52,6 +54,8 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
 
     public var description: String {
         switch self {
+        case let .invalidCurvedDimensions(collider): return "collider \(collider) has invalid curved dimensions"
+        case let .invalidContactGap(collider): return "collider \(collider) surface margin and gap must be finite"
         case let .invalidColliderOwner(collider, body):
             return "collider \(collider) has invalid body owner \(body)"
         case let .invalidAssetReference(collider, asset):
@@ -70,6 +74,7 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
 /// local bounds used by the broad phase.
 struct CPUCollider {
     let index: Int
+    let isInfinitePlane: Bool
     let body: Int
     var size: F3
     var localPosition: F3
@@ -86,8 +91,19 @@ struct CPUCollider {
         convexAssetID != nil || !convexHullVertices.isEmpty
     }
 
+    /// Radius swept around the shape's contact support point or segment.
+    var contactCoreRadius: Float {
+        guard !hasConvexHull, !isInfinitePlane else { return 0 }
+        switch shape {
+        case .sphere: return size.x * 0.5
+        case .capsule: return size.y
+        default: return 0
+        }
+    }
+
     init(index: Int, collider: SceneCollider, assets: [ConvexHullAsset]) {
         self.index = index
+        isInfinitePlane = collider.isInfinitePlane
         body = collider.body
         size = collider.size
         localPosition = collider.localPosition
@@ -124,6 +140,9 @@ struct CPUCollider {
             case .sphere:
                 localBoundsHalf = F3(repeating: collider.size.x * 0.5)
                 boundingRadius = collider.size.x * 0.5
+            case .cylinder, .cone, .ellipsoid:
+                localBoundsHalf = collider.shape.curvedBoundsHalf(size: collider.size)
+                boundingRadius = collider.shape.curvedBoundingRadius(size: collider.size)
             case .torus:
                 localBoundsHalf = F3(
                     collider.size.x + collider.size.y,
@@ -145,6 +164,7 @@ struct CPUCollider {
     }
 
     func worldBounds(_ owner: CollisionProxy) -> (min: F3, max: F3) {
+        if isInfinitePlane { return (F3(repeating: -.infinity), F3(repeating: .infinity)) }
         let pose = worldPose(owner)
         let center = pose.position + pose.orientation.act(localBoundsCenter)
         let axisX = simd_abs(pose.orientation.act(F3(1, 0, 0)))
@@ -164,6 +184,15 @@ extension PhysicsScene {
     /// on the export worlds and is checked by `validateTorusHullPairs`.
     func validateCollisionGeometry() throws {
         for (index, collider) in colliders.enumerated() {
+            if collider.shape.isCurvedConvex, !collider.shape.validCurvedSize(collider.size) {
+                throw CollisionSceneError.invalidCurvedDimensions(collider: index)
+            }
+            if !collider.surfaceMargin.isFinite {
+                throw CollisionSceneError.invalidContactGap(collider: index)
+            }
+            if let gap = collider.contactGap, !gap.isFinite {
+                throw CollisionSceneError.invalidContactGap(collider: index)
+            }
             guard bodies.indices.contains(collider.body) else {
                 throw CollisionSceneError.invalidColliderOwner(collider: index, body: collider.body)
             }
@@ -185,7 +214,7 @@ extension PhysicsScene {
     func validateTorusHullPairs(policy: CollisionPairPolicy) throws {
         let hulls = colliders.indices.filter {
             colliders[$0].collisionEnabled
-                && (colliders[$0].convexAssetID != nil || !colliders[$0].convexHullVertices.isEmpty)
+                && (colliders[$0].convexAssetID != nil || !colliders[$0].convexHullVertices.isEmpty || colliders[$0].shape.isCurvedConvex)
         }
         let tori = colliders.indices.filter {
             colliders[$0].collisionEnabled && colliders[$0].shape == .torus

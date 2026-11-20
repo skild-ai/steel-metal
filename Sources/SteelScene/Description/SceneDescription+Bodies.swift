@@ -1,4 +1,5 @@
 import simd
+import SteelMetal
 
 extension SceneDescription {
     /// A rigid body. Mass properties are about the centre of mass, in the body frame.
@@ -11,10 +12,15 @@ extension SceneDescription {
         public var inertia: [Double]
         /// COM in the body frame, m.
         public var centerOfMass: SIMD3<Double>
-        /// The world this body belongs to (0 ..< `worldCount`).
+        /// Local world, or -1 for a shared body.
         public var world = 0
+        /// State held by a body outside all articulations. Its collision geometry is stationary,
+        /// including for friction, while its published twist remains the supplied value.
+        public var passthrough: (pose: ScenePose, twist: SteelBodyTwist)?
+        // Preserve the source gravity of a global articulation when selecting a local world.
+        package var sourceGravity: SIMD3<Double>?
         public var affectedByGravity = true
-        /// Prescribed motion (not supported by the solver: rejected).
+        /// A prescribed body contributes contact velocity but has no dynamic response.
         public var kinematic = false
         /// Angular velocity damping of a free body, 1/s; nil: the solver option's value. The solver
         /// has one value for all free bodies.
@@ -48,5 +54,22 @@ extension SceneDescription {
                 name: name, mass: mass,
                 principalInertia: mass / 12 * SIMD3(s.y + s.z, s.x + s.z, s.x + s.y))
         }
+    }
+}
+
+
+extension SceneDescription {
+    /// Fixed solver anchors have no coordinates or rates. Appending these after authored joints
+    /// preserves the Newton coordinate layout and the indices used by loop and mimic rows.
+    public func resolvingPassthroughBodies() -> SceneDescription {
+        guard bodies.contains(where: { $0.passthrough != nil }) else { return self }
+        let assigned = Set(joints.filter { !$0.isLoopClosure }.map(\.child))
+        var scene = self
+        for (i, body) in bodies.enumerated() where !assigned.contains(i) {
+            guard let state = body.passthrough else { continue }
+            scene.bodies[i].kinematic = true
+            scene.joints.append(Joint(name: "", kind: .fixed, parent: nil, child: i, parentFrame: state.pose))
+        }
+        return scene
     }
 }

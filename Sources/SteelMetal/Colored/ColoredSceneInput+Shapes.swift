@@ -1,4 +1,5 @@
 import Foundation
+import SteelCore
 import simd
 
 /// Shapes for a `ColoredSceneInput`, with the hull each one collides or is bounded by. Every front
@@ -25,6 +26,15 @@ extension ColoredSceneInput {
         var shape = Shape(body: body, pose: pose, geometry: .capsule, friction: friction)
         shape.round = Round(isCapsule: true, radius: radius, halfHeight: halfHeight)
         shape.hull = addBoxHull(halfExtents: SIMD3(radius, radius, halfHeight + radius))
+        return shape
+    }
+
+    public mutating func curved(body: Int, pose: Pose, kind: BodyShape, size: SIMD3<Double>, friction: Double) -> Shape {
+        precondition(kind.isCurvedConvex)
+        let geometry: Geometry = kind == .cylinder ? .cylinder : (kind == .cone ? .cone : .ellipsoid)
+        var shape = Shape(body: body, pose: pose, geometry: geometry, friction: friction)
+        shape.curvedScale = size
+        shape.hull = addBoxHull(halfExtents: SIMD3<Double>(kind.curvedBoundsHalf(size: F3(size))))
         return shape
     }
 
@@ -69,15 +79,28 @@ extension ColoredSceneInput.Options {
     /// serial solver's count of quiet steps before sleep into a time.
     public init(_ solver: SteelOptions, stepDuration: Double) {
         self.init()
+        usesNewtonIntegration = solver.integrator == .semiImplicitEuler
+        propagationColorOrder = solver.propagationColorOrder
+        contactsThenJoints = solver.rowSchedule == .contactThenInternal
         momentum = solver.nesterovMomentum
         propagationSameArticulationRows = solver.propagationSameArticulationRows
         observables = solver.observables
+        deterministic = solver.deterministic
+        massMatrixInterval = solver.massMatrixInterval
+        fusedVelocityLimits = solver.fuseJointVelocityLimits
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
+        jointLimitActivationSpeedScale = Double(solver.jointLimitActivationSpeedScale)
         frictionMode = ColoredSceneInput.FrictionMode(rawValue: Int(solver.frictionModel.coupledMode)) ?? .fixedNormal
         frictionAnchorBeta = Double(solver.frictionAnchorBeta)
         contactReductionPolicy = solver.contactReductionPolicy
         bodyPairCellSize = Double(solver.contactReductionCellSize)
+        reduceHeightfieldContacts = solver.reduceHeightfieldContacts
+        speculativeContactGapMax = solver.speculativeContactGapMax
+        contactMatching = solver.contactMatching
+        matchPositionThreshold = solver.matchPositionThreshold
+        matchNormalDotThreshold = solver.matchNormalDotThreshold
+        matchBodyFrame = solver.matchBodyFrame
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
         restitutionCombine =
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
@@ -87,14 +110,20 @@ extension ColoredSceneInput.Options {
         freeRollingFriction = solver.freeRigidRollingFriction.map(Double.init) ?? -1
         restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
         regularization = Double(solver.contactRegularization)
+        compliance = solver.contactCompliance
         warmStart = solver.contactWarmStart
+        warmStartDecay = Double(solver.contactWarmStartDecay)
+        frictionPositionIterations = Double(solver.contactFrictionPositionIterations)
+        frictionGapMax = Double(solver.contactFrictionGapMax)
         baumgarte = Double(solver.beta)
         cfm = Double(solver.cfm)
         relaxation = Double(solver.omega)
         speculativeScale = Double(solver.contactSpeculativeScale)
         velocityIterations = Double(solver.velocityIterations)
         activeVelocityDrives = solver.activeVelocityDrives
+        gapGate = min(Double(solver.contactGapGate), 1e30)
         sleeping = solver.sleepEnabled
+        sleepSkipConstraints = solver.sleepSkipConstraints
         sleepRequiresPhysicalSupport = solver.sleepRequiresPhysicalSupport
         sleepLinearThreshold = Double(solver.sleepLinearSpeed)
         sleepAngularThreshold = Double(solver.sleepAngularSpeed)

@@ -4,15 +4,15 @@
  "about": "floating_base with articulated_contact_response='propagation' and solve_mode='colored' (on CPU the colored mode sweeps in serial order).",
  "versions": {
   "newton": {
-   "version": "1.9.0.dev0",
+   "version": "unknown",
    "url": "https://github.com/skild-ai/newton",
-   "commit": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab",
-   "requested_revision": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab"
+   "commit": "8e248b653e8f5ca92eb6c2109cb8614181c9757f",
+   "requested_revision": "8e248b653e8f5ca92eb6c2109cb8614181c9757f"
   },
   "warp": "1.19.0",
   "numpy": "2.5.4",
-  "python": "3.12.14",
-  "platform": "Darwin 25.6.0 arm64",
+  "python": "3.12.12",
+  "platform": "Darwin 27.0.0 arm64",
   "device": "cpu"
  },
  "dt": 0.004166666666666667,
@@ -147,7 +147,7 @@
  "trajectory": {
   "file": "trajectory.bin",
   "byte_order": "little",
-  "sha256": "94436f299fdf264cf4f70b6c92aee1bb09b7f3ed6de19a0278962a74e26a90ea",
+  "sha256": "cbdf02b67f852271c76d6ae3cac757ba3de691650e7d8606c47761f3237bb9f0",
   "arrays": [
    {
     "name": "joint_q",

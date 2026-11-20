@@ -3,9 +3,30 @@ import SteelMetal
 import SteelScene
 import SteelSceneIO
 
-/// Newton `SolverSteel` constructor defaults, by option name, as `solver_options_effective` reports
-/// them (Newton a7a32688, `solvers/steel/solver_steel.py` `SolverSteel.__init__`). A scene option that
-/// the compiler does not map must equal its default here, else the compiler rejects it.
+extension SteelRowSchedule {
+    init?(newtonName: String) {
+        switch newtonName {
+        case "interleaved": self = .interleaved
+        case "contact_then_internal": self = .contactThenInternal
+        case "phased": self = .phased
+        default: return nil
+        }
+    }
+}
+
+extension SteelPropagationColorOrder {
+    init?(newtonName: String) {
+        switch newtonName {
+        case "contact": self = .contact
+        case "longest_first": self = .longestFirst
+        case "rotating": self = .rotating
+        default: return nil
+        }
+    }
+}
+
+/// Defaults for Newton solver options without a native mapping. Strict import accepts
+/// their default values and reports an unsupported nondefault value.
 enum SteelDefaults {
     enum Value: Equatable {
         case bool(Bool), number(Double), string(String), null
@@ -69,9 +90,8 @@ enum SteelDefaults {
     static let nonPhysical: Set<String> = [
         "substeps", "articulation_constraint_max", "free_body_constraint_max",
         "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
-        "reuse_kinematics", "use_parallel_streams", "double_buffer", "deterministic",
+        "reuse_kinematics", "use_parallel_streams", "double_buffer",
         "contact_torsion_device", "propagation_cached_response", "propagation_cached_response_body_max",
-        "body_pair_cell_size",
     ]
 }
 
@@ -114,6 +134,23 @@ extension SceneCompiler {
             try report(SceneCompileIssue(.solverOption, "solver.\(key)", why))
         }
 
+        if let cap = number("speculative_contact_gap_max") {
+            if cap >= 0 && Float(cap).isFinite { o.speculativeContactGapMax = Float(cap) }
+            else { try reject("speculative_contact_gap_max", "must be finite and nonnegative") }
+        }
+        if let value = string("contact_matching") {
+            if let mode = SteelContactMatching(newton: value) { o.contactMatching = mode }
+            else { try reject("contact_matching", "expected disabled, latest or sticky") }
+        }
+        o.matchBodyFrame = bool("contact_matching_body_frame") ?? false
+        o.matchPositionThreshold = Float(number("contact_matching_pos_threshold") ?? 0.0005)
+        o.matchNormalDotThreshold = Float(number("contact_matching_normal_dot_threshold") ?? 0.995)
+        if let grouped = bool("body_pair_reduction") { o.contactReductionPolicy = grouped ? .spatialExtremes : .allWitnesses }
+        if let cell = number("body_pair_cell_size") {
+            if Float(cell).isFinite && Float(cell) > 0 { o.contactReductionCellSize = Float(cell) }
+            else { try reject("body_pair_cell_size", "must be finite and positive") }
+        }
+        o.reduceHeightfieldContacts = bool("reduce_heightfield_contacts") ?? true
         o.iterations = scene.document.iterations
         if let sub = scene.solver.integer("iterations"), sub != scene.document.iterations {
             try reject(
@@ -121,6 +158,7 @@ extension SceneCompiler {
                 "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use"
             )
         }
+        o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
         o.velocityIterations = scene.solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
         o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
@@ -130,7 +168,17 @@ extension SceneCompiler {
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
         o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
-        o.massMatrixInterval = max(scene.solver.integer("update_mass_matrix_interval") ?? 1, 1)
+        if let value = scene.solver.integer("deterministic"), let rawMode = Int32(exactly: value),
+           let mode = SteelDeterminism(rawValue: rawMode) {
+            o.deterministic = mode
+        } else if raw["deterministic"] != nil {
+            try reject("deterministic", "expected NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
+        }
+        if let interval = scene.solver.integer("update_mass_matrix_interval"), interval >= 1 {
+            o.massMatrixInterval = interval
+        } else if raw["update_mass_matrix_interval"] != nil {
+            try reject("update_mass_matrix_interval", "requires a positive integer")
+        }
         o.sleepEnabled = bool("enable_sleeping") ?? false
         o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
         o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
@@ -157,10 +205,40 @@ extension SceneCompiler {
             try reject("articulated_contact_response", "colored solve mode requires propagation")
             response = "propagation"
         }
+        let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
+        if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) || bool("row_watermark") == true {
+            func limit(_ index: Int, fallback: Int?) throws -> Int? {
+                let key = capacityKeys[index]
+                guard let value = raw[key], !value.isNull else { return fallback }
+                guard let n = scene.solver.integer(key), n > 0, n <= Int(UInt16.max) else {
+                    try reject(key, "requires a positive packed row capacity")
+                    return fallback
+                }
+                return n
+            }
+            var propagation = try limit(2, fallback: nil)
+            if propagation != nil && response != "propagation" {
+                try reject(capacityKeys[2], "requires the propagation contact response")
+                propagation = nil
+            }
+            o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
+                freeBody: limit(1, fallback: 512)!, propagation: propagation,
+                rowWatermark: bool("row_watermark") ?? false, warnConstraintOverflow: bool("warn_constraint_overflow") ?? true)
+        }
         try applyArticulatedContactResponse(response, to: &o, report: report)
         if !colored && response == "propagation" && o.sleepEnabled {
             try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
             o.sleepEnabled = false
+        }
+        if let value = raw["row_schedule"], !value.isNull {
+            if let schedule = SteelRowSchedule(newtonName: value.stringValue ?? "") { o.rowSchedule = schedule }
+            else { try reject("row_schedule", "unknown row schedule") }
+        }
+        // This setting is used only if a caller runs the scene with the colored engine.
+        o.propagationColorOrder = colored ? .contact : .native
+        if let value = raw["propagation_color_order"], !value.isNull {
+            if let order = SteelPropagationColorOrder(newtonName: value.stringValue ?? "") { o.propagationColorOrder = order }
+            else { try reject("propagation_color_order", "unknown propagation color order") }
         }
         o.nesterovMomentum = bool("nesterov_momentum") ?? false
         o.propagationSameArticulationRows = bool("propagation_same_articulation_rows") ?? false
@@ -183,6 +261,10 @@ extension SceneCompiler {
             case "coulomb_newton": o.frictionModel = .newtonCoulombNewton
             default: try reject("friction_mode", "unknown friction mode \(mode)")
             }
+        }
+        o.contactCompliance = bool("contact_compliance") ?? false
+        if o.contactCompliance && !colored {
+            try reject("contact_compliance", "serial rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
         }
         let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
@@ -226,6 +308,19 @@ extension SceneCompiler {
                 try reject(key, "\(key) must be finite and non-negative [m], or null")
             }
         }
+        if let value = number("contact_friction_position_iterations") {
+            if let n = Int32(exactly: value), n >= -1 { o.contactFrictionPositionIterations = Int(n) }
+            else { try reject("contact_friction_position_iterations", "expected -1 or a nonnegative 32-bit integer") }
+        }
+        o.contactFrictionGapMax = Float(number("contact_friction_gap_max") ?? .infinity)
+        o.contactWarmStart = bool("contact_warmstart") ?? false
+        o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
+        if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
+            try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
+        }
+        if o.contactFrictionPositionIterations >= 0 && o.contactWarmStart {
+            try reject("contact_friction_position_iterations", "requires contact_warmstart=false")
+        }
         o.contactSharedAnchor = bool("contact_shared_anchor") ?? false
         o.contactFrictionSharedAnchor = bool("contact_friction_shared_anchor") ?? false
         let frictionScale = number("contact_friction_scale") ?? 1
@@ -250,17 +345,32 @@ extension SceneCompiler {
             o.jointLimitActivationSpeedScale = 0
         }
 
+        if let value = number("joint_limit_activation_gap") {
+            if value >= 0 {
+                o.jointLimitActivationGap = Float(value)
+                o.jointLimitActivationSpeedScale = 0
+            } else { try reject("joint_limit_activation_gap", "expected a nonnegative distance") }
+        }
+        if let value = number("contact_gap_gate") {
+            if Float(value).isFinite && value >= 0 { o.contactGapGate = Float(value) }
+            else { try reject("contact_gap_gate", "expected a finite nonnegative distance") }
+        }
+        o.sleepSkipConstraints = bool("sleep_skip_constraints") ?? true
         let mapped: Set<String> = [
+            "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold", "contact_matching_normal_dot_threshold", "contact_matching_body_frame",
+            "body_pair_reduction", "body_pair_cell_size", "reduce_heightfield_contacts",
+            "fuse_joint_velocity_limits", "row_schedule", "propagation_color_order", "joint_limit_activation_gap", "contact_gap_gate", "sleep_skip_constraints",
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
-            "velocity_limit_activation_fraction", "update_mass_matrix_interval", "enable_sleeping",
+            "velocity_limit_activation_fraction", "deterministic", "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "velocity_drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
+            "contact_friction_position_iterations", "contact_friction_gap_max", "contact_warmstart", "contact_warmstart_decay",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
             "contact_shared_anchor", "contact_friction_shared_anchor",
-            "enable_joint_friction", "nesterov_momentum", "propagation_same_articulation_rows",
+            "contact_compliance", "enable_joint_friction", "nesterov_momentum", "propagation_same_articulation_rows",
             "enable_bilateral_preelimination", "bilateral_preelimination_include_mimics",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

@@ -57,6 +57,9 @@ constant constexpr int ROW_STRIDE = 2 * BLOCK_DOFS;
 #ifndef STEEL_MAX_ROWS
 #define STEEL_MAX_ROWS 64
 #endif
+#ifndef STEEL_DENSE_CAP
+#define STEEL_DENSE_CAP STEEL_MAX_ROWS
+#endif
 constant constexpr int MAX_ROWS = STEEL_MAX_ROWS;
 constant constexpr int SLOTS_PER_PAIR = 8;
 constant constexpr int POINT_WARM_ROWS_PER_PAIR = SLOTS_PER_PAIR * 3;
@@ -100,6 +103,27 @@ constant constexpr int ROW_JOINT_FRICTION = 10;
 constant constexpr int ROW_ROLLING = 11;
 constant constexpr int ROW_SPIN = 12;
 constant constexpr int ROW_MIMIC = 13;
+constant constexpr int ROW_TORSION = 14;
+#if STEEL_ROW_SCHEDULE
+enum SteelRowPhase { phaseInternal, phaseContact, phaseVelocityLimit };
+inline SteelRowPhase steel_row_phase(int type) {
+    if (type == ROW_VELOCITY_LIMIT) return phaseVelocityLimit;
+    if (type == ROW_CONTACT || type == ROW_FRICTION || type == ROW_PATCH_MOMENT || type == ROW_PATCH_TIPPING
+        || type == ROW_SPIN || type == ROW_ROLLING || type == ROW_TORSION) return phaseContact;
+    return phaseInternal;
+}
+// Both schedules visit each family once per requested iteration. Only the order differs.
+inline SteelRowPhase steel_schedule_phase(uint sweep, uint count, thread uint& iteration) {
+#if STEEL_ROW_SCHEDULE == 1
+    if (sweep < count) { iteration = sweep; return phaseContact; }
+    iteration = (sweep - count) / 2;
+    return (sweep - count) % 2 == 0 ? phaseInternal : phaseVelocityLimit;
+#else
+    iteration = sweep / 3;
+    return SteelRowPhase(sweep % 3);
+#endif
+}
+#endif
 // Row of the per-DOF parameter table (SteelMetalSolver dofParams) holding the
 // dry joint friction.
 constant constexpr int DOF_JOINT_FRICTION = 9;
@@ -150,7 +174,11 @@ struct Params {
     float jointAngularDamping;
     float restitutionThreshold;
     float velLimitActivationFraction;
+    uint fuseVelocityLimits;
     float contactMargin;
+    float contactGapGate;
+    float predictiveMax;
+    uint sleepSkipConstraints;
     uint iterations;
     uint velocityIterations;
     uint frictionEnabled;
@@ -168,6 +196,7 @@ struct Params {
     uint refreshMass;
     uint patchWrench;
     float contactRegularization;
+    float groundContactGap;
     float groundFriction;
     float groundRestitution;
     uint positionPhase; // 0: initial, 1: warm applied, 2: correction
@@ -184,6 +213,9 @@ struct Params {
     // Contact friction law (SteelFrictionModel): 0 steel-metal's, 1 Newton
     // fixed_normal point friction, 2 Newton fixed_normal friction patches.
     uint newtonFriction;
+    float contactFrictionGapMax;
+    uint frictionStart;
+    float warmDecay;
     float frictionAnchorBeta;
     // SteelMaterialCombine of the built-in collision's coefficients.
     uint frictionCombine;
@@ -200,6 +232,13 @@ struct Params {
     uint propagationSameArticulationRows, nesterovMomentum;
     uint bilateralPreElimination, preEliminateMimics;
     uint activeVelocityDrives;
+    uint hasBodyWrenches;
+    uint hasWorldGravity;
+    uint posesPublished;
+    uint hasLiveBodyGravity;
+    uint hasPrescribedMotion;
+    uint usesBodyCorrectionLimits, usesPassiveMaterial, prescalesJointVelocities, clampsDrivenVelocities;
+    uint rotatedInertia;
 };
 
 #if STEEL_OBSERVE
@@ -243,6 +282,9 @@ inline float3 qrot(float4 q, float3 v) {
 }
 inline float4 qmul(float4 a, float4 b) {
     return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+inline float4 steel_inertia_rotation(constant Params& p, const device float4* inertia, uint body, float4 frame) {
+    return p.rotatedInertia ? qmul(frame, inertia[p.bodyCount + body]) : frame;
 }
 inline float4 qconj(float4 q) {
     return float4(-q.xyz, q.w);
@@ -462,6 +504,27 @@ inline float steel_drag_time(float rate, float dt) {
 }
 
 #ifndef STEEL_LINKED_FLOW_LIBRARY
+// The solver stores H = LᵀL. Eliminate translation from its 6×6 factor
+// to obtain Newton's effective angular mass, including armature and pivot floors.
+static inline float3x3 steel_free_angular_mass(const device float* L) {
+    float3x3 linear(0.0f), coupling(0.0f), angular(0.0f);
+    for (uint c = 0; c < 3; ++c) {
+        for (uint r = c; r < 3; ++r) {
+            linear[c][r] = L[r * 6 + c];
+            angular[c][r] = L[(r + 3) * 6 + c + 3];
+        }
+        for (uint r = 0; r < 3; ++r)
+            coupling[c][r] = L[(r + 3) * 6 + c];
+    }
+    float3x3 mass = transpose(angular) * angular;
+    if (any(coupling[0] != 0) || any(coupling[1] != 0) || any(coupling[2] != 0)) {
+        const float3x3 crossMass = transpose(coupling) * angular;
+        const float3x3 linearMass = transpose(linear) * linear + transpose(coupling) * coupling;
+        mass -= transpose(crossMass) * steel_gyro_inverse(linearMass) * crossMass;
+    }
+    return mass;
+}
+
 kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                            const device int* topo [[buffer(1)]],
                            const device float* dofParams [[buffer(2)]],
@@ -493,7 +556,11 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                            const device uint* articulationOrder [[buffer(24)]],
 #if STEEL_OBSERVE
                            device float* observationDt [[buffer(25)]],
-                           const device int* observationWorld [[buffer(26)]],
+#endif
+                           const device int* articulationWorld [[buffer(26)]],
+                           const device float4* worldGravity [[buffer(27)]],
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                           device float* scratch [[buffer(28)]],
 #endif
                            uint orderIndex [[thread_position_in_grid]]) {
     if (orderIndex >= P.articulationCount)
@@ -503,8 +570,8 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // two 6-dof boxes waiting on it.
     const uint art = articulationOrder[orderIndex];
 #if STEEL_OBSERVE
-    const int observedWorld = observationWorld[art];
-    if (art == 0u || observationWorld[art - 1u] != observedWorld)
+    const int observedWorld = articulationWorld[art];
+    if (art == 0u || articulationWorld[art - 1u] != observedWorld)
         observationDt[observedWorld] = P.dt;
 #endif
     const int jStart = T_AJS(art);
@@ -512,7 +579,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     const int dofBase = T_ADS(art);
     const int n = T_ADC(art);
     const float dt = P.dt;
-    const float3 gravity = float3(P.gravityX, P.gravityY, P.gravityZ);
+    const float3 gravity = P.hasWorldGravity ? worldGravity[art].xyz : float3(P.gravityX, P.gravityY, P.gravityZ);
     // Common theta gives H+theta*C even when linear/root/body rates differ.
     const bool kineticFlow = STEEL_HAS_LINKED_FLOW && (T_ARF(art) & 8) != 0;
     // Newton's integrator damps the free root after integration instead.
@@ -529,7 +596,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     const bool uniformTranslation = false;
 #else
     const bool uniformTranslation =
-        kineticFlow && (T_ARF(art) & 1) && D_ARM(dofBase) == 0 && D_ARM(dofBase + 1) == 0 && D_ARM(dofBase + 2) == 0;
+        !P.hasLiveBodyGravity && kineticFlow && (T_ARF(art) & 1) && D_ARM(dofBase) == 0 && D_ARM(dofBase + 1) == 0 && D_ARM(dofBase + 2) == 0;
 #endif
     float3 translationVelocity = 0;
 
@@ -540,7 +607,34 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         qdWork[g] = S_QD(g);
     }
 
-    steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
+#if STEEL_PRESCALE_JOINT_VELOCITIES
+    if (P.newtonIntegrator != 0 && P.prescalesJointVelocities) {
+        float ratio = 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int j = jStart; j < jEnd; ++j) {
+                int type = T_JT(j);
+                if (type != JOINT_PRISMATIC && type != JOINT_REVOLUTE && type != JOINT_D6) continue;
+                if (bodyCom[T_JC(j)].w != 0) continue;
+                for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) {
+                    if (P.fuseVelocityLimits && isfinite(D_EFF(d)) && D_EFF(d) > 0 && D_KE(d) * dt + D_KD(d) > 0) continue;
+                    if (pass == 0) {
+                        float limit = dofParams[4 * P.dofCount + d], speed = abs(qdWork[d]);
+                        if (limit > 0 && speed > limit) ratio = min(ratio, limit / speed);
+                    } else qdWork[d] *= ratio;
+                }
+            }
+            if (ratio == 1) break;
+        }
+    }
+#endif
+#if STEEL_PRESCALE_JOINT_VELOCITIES
+    const device float* incomingRate = P.prescalesJointVelocities ? qdWork : qd;
+#else
+    const device float* incomingRate = qd;
+#endif
+    // An external contact pass on this substep just published these exact coordinates.
+    if (!P.posesPublished)
+        steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
     const float3 origin = bodyComWorld[T_JC(jStart)].xyz;
     artOrigin[art] = float4(origin, 0);
 
@@ -549,9 +643,16 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // spatial inertia goes straight to the device buffer, which the CRBA
     // section below then reuses IN PLACE for composite accumulation (nothing
     // reads I_s afterward — the unified row family needs only L).
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float (*bodyV)[6] = reinterpret_cast<device float (*)[6]>(scratch) + jStart;
+    device float (*bodyAacc)[6] = bodyV + P.jointCount;
+    device float (*bias)[6] = bodyAacc + P.jointCount;
+    device float (*subtreeForce)[6] = bias + P.jointCount;
+#else
     float bodyV[STEEL_DYNAMICS_JOINTS][6];
     float bodyAacc[STEEL_DYNAMICS_JOINTS][6];
     float bias[STEEL_DYNAMICS_JOINTS][6];
+#endif
 #if STEEL_HAS_CENTROIDAL_TRANSLATION
     float3 linearBias = 0;
 #endif
@@ -702,7 +803,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         }
 
         float3 comLocal = bodyComWorld[child].xyz - origin;
-        float4 rotation = bodyQ[child].q;
+        float4 rotation = steel_inertia_rotation(P, bodyInertia, child, bodyQ[child].q);
         float3 principal = bodyInertia[child].xyz;
         float m = bodyMass[child];
 #if STEEL_HAS_CENTROIDAL_TRANSLATION
@@ -713,6 +814,11 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         // large origin-centered inertia/Coriolis terms on distant rotors.
         float3 vCom = vl + cross(va, comLocal);
         bodySpeed[child] = length(vCom) + length(va) * bodyRadius[child];
+#if STEEL_PREDICT_CONTACTS
+        device packed_float3* motion = (device packed_float3*)(bodySpeed + P.bodyCount);
+        motion[2*child] = packed_float3(vCom);
+        motion[2*child+1] = packed_float3(va);
+#endif
         float3 aAngular = float3(a[3], a[4], a[5]);
         float3 aCom = float3(a[0], a[1], a[2]);
         float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
@@ -733,8 +839,15 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_SCALED_GRAVITY
         float3 force = m * (aCom - gravity * bodyInertia[child].w) + drag * vCom;
 #else
-        float3 force = m * (aCom - gravity) + drag * vCom;
+        float3 force = P.hasLiveBodyGravity
+            ? m * (aCom - gravity * bodyInertia[child].w) + drag * vCom
+            : m * (aCom - gravity) + drag * vCom;
 #endif
+        if (P.hasBodyWrenches) {
+            const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * child);
+            force -= float3(wrench[0]);
+            torque -= float3(wrench[1]);
+        }
 #if STEEL_OBSERVE_PARENT
         device float4* observedBias = (device float4*)(bodyIsBuf + P.bodyCount);
         observedBias[child * 4] = float4(force, 0);
@@ -782,8 +895,13 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         centroidalBias[art] = float4(linearBias, 0);
 #endif
     // ── backward RNEA + drives ─────────────────────────────────────────
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float* tauLocal = scratch + 24u * P.jointCount + dofBase;
+    device float* driveK = tauLocal + P.dofCount;
+#else
     float tauLocal[MAX_DOFS];
     float driveK[MAX_DOFS];
+#endif
     {
         if (kineticFlow) {
             if (uniformTranslation) {
@@ -805,13 +923,19 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                     }
                 float3 arm = bodyComWorld[body].xyz - origin;
                 v += cross(w, arm);
-                float4 rotation = bodyQ[body].q;
+                float4 rotation = steel_inertia_rotation(P, bodyInertia, body, bodyQ[body].q);
                 float3 momentum = qrot(rotation, bodyInertia[body].xyz * qrot(qconj(rotation), w));
                 float rootDrag = T_JP(j) < 0 && T_JT(j) == JOINT_FREE ? rootRate : 0;
                 float3 force = bodyMass[body]
                                * (uniformTranslation ? -max(P.linearDamping, 0.0f) * (v - translationVelocity)
                                                      : gravity * bodyInertia[body].w - max(P.linearDamping, 0.0f) * v);
-                float3 torque = -max(max(rootDrag, P.jointAngularDamping), 0.0f) * momentum + cross(arm, force);
+                float3 torque = -max(max(rootDrag, P.jointAngularDamping), 0.0f) * momentum;
+                if (P.hasBodyWrenches) {
+                    const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * body);
+                    force += float3(wrench[0]);
+                    torque += float3(wrench[1]);
+                }
+                torque += cross(arm, force);
                 for (int ancestor = j; ancestor >= jStart; ancestor = T_JA(ancestor))
                     for (int d = T_JQD(ancestor); d < T_JQD(ancestor + 1); d++) {
                         const device float* S = jointS + 6 * d;
@@ -820,7 +944,11 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                     }
             }
         } else {
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+            device float (*ft)[6] = subtreeForce;
+#else
             float ft[STEEL_DYNAMICS_JOINTS > 64 ? STEEL_DYNAMICS_JOINTS : 64][6];
+#endif
             for (int li = 0; li < jEnd - jStart; li++)
                 for (int k = 0; k < 6; k++)
                     ft[li][k] = 0;
@@ -862,35 +990,37 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 // Same passive material update as CPU: dt*C + dt^2*K augments H.
 // Ball stiffness uses a principal-log torque and positive isotropic tangent.
 #if STEEL_HAS_PASSIVE_MATERIAL
-        for (int d = 0; d < n; d++) {
-            float k = D_PK(dofBase + d), c = D_PC(dofBase + d);
-            driveK[d] = P.newtonIntegrator != 0 ? 0 : dt * c + dt * dt * k;
-            tauLocal[d] -= (P.newtonIntegrator != 0 ? c : c + dt * k) * S_QD(dofBase + d);
-        }
-        for (int j = jStart; j < jEnd; j++) {
-            if (T_JQD(j + 1) == T_JQD(j))
-                continue;
-            int d = T_JQD(j), c = T_JQS(j), t = T_JT(j);
-            if (t == JOINT_BALL) {
-                float k = D_PK(d);
-                if (k <= 0 || P.newtonIntegrator != 0)
-                    continue;
-                float4 r = float4(S_Q(c), S_Q(c + 1), S_Q(c + 2), S_Q(c + 3));
-                if (r.w < 0)
-                    r = -r;
-                float angle = length(r.xyz);
-                float3 error = angle > 1e-7f ? r.xyz * (2 * atan2(angle, r.w) / angle) : 2 * r.xyz;
-                for (int a = 0; a < 3; a++)
-                    tauLocal[d - dofBase + a] -= k * error[a];
-            } else if (steel_scalar_dofs(t)) {
-                for (int k = d; k < steel_scalar_end(d, T_JQD(j + 1)); ++k)
-                    tauLocal[k - dofBase] -= D_PK(k) * (S_Q(c + k - d) - dofParams[DOF_SPRING_REFERENCE * P.dofCount + k]);
+        if (P.usesPassiveMaterial) {
+            for (int d = 0; d < n; d++) {
+                float k = D_PK(dofBase + d), c = D_PC(dofBase + d);
+                driveK[d] = P.newtonIntegrator != 0 ? 0 : dt * c + dt * dt * k;
+                tauLocal[d] -= (P.newtonIntegrator != 0 ? c : c + dt * k) * incomingRate[dofBase + d];
             }
-        }
-#else
-        for (int d = 0; d < n; d++)
-            driveK[d] = 0;
+            for (int j = jStart; j < jEnd; j++) {
+                if (T_JQD(j + 1) == T_JQD(j))
+                    continue;
+                int d = T_JQD(j), c = T_JQS(j), t = T_JT(j);
+                if (t == JOINT_BALL) {
+                    float k = D_PK(d);
+                    if (k <= 0 || P.newtonIntegrator != 0)
+                        continue;
+                    float4 r = float4(S_Q(c), S_Q(c + 1), S_Q(c + 2), S_Q(c + 3));
+                    if (r.w < 0)
+                        r = -r;
+                    float angle = length(r.xyz);
+                    float3 error = angle > 1e-7f ? r.xyz * (2 * atan2(angle, r.w) / angle) : 2 * r.xyz;
+                    for (int a = 0; a < 3; a++)
+                        tauLocal[d - dofBase + a] -= k * error[a];
+                } else if (steel_scalar_dofs(t)) {
+                    for (int k = d; k < steel_scalar_end(d, T_JQD(j + 1)); ++k)
+                        tauLocal[k - dofBase] -= D_PK(k) * (S_Q(c + k - d) - dofParams[DOF_SPRING_REFERENCE * P.dofCount + k]);
+                }
+            }
+        } else
 #endif
+        {
+            for (int d = 0; d < n; d++) driveK[d] = 0;
+        }
         for (int j = jStart; j < jEnd; j++) {
             int t = T_JT(j);
             if (!steel_scalar_dofs(t))
@@ -906,7 +1036,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 if (t == JOINT_REVOLUTE && cap >= 0)
                     error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
                 driveK[d - dofBase] += K;
-                float effort = -(ke * (error + dt * S_QD(d)) + kd * (S_QD(d) - S_TV(d)));
+                float effort = -(ke * (error + dt * incomingRate[d]) + kd * (incomingRate[d] - S_TV(d)));
                 tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
             }
         }
@@ -991,7 +1121,11 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // Diagonally equilibrated: factor the unit-diagonal matrix, then store
     // the scaled factor of H; see the CPU oracle.
     if (P.refreshMass) {
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+        device float* factorScale = driveK;
+#else
         float factorScale[MAX_DOFS];
+#endif
         for (int jc = 0; jc < n; jc++)
             factorScale[jc] = sqrt(max(H[jc * n + jc], 1.0e-30f));
         for (int r = 0; r < n; r++) {
@@ -1023,9 +1157,13 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 L[r * n + c] = H[r * n + c] * factorScale[c];
     }
     // x = H^-1 tau = L^-1 L^-T tau.
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float* x = tauLocal;
+#else
     float x[MAX_DOFS];
     for (int d = 0; d < n; d++)
         x[d] = tauLocal[d];
+#endif
     for (int k = n - 1; k >= 0; k--) {
         x[k] /= L[k * n + k];
         for (int i = 0; i < k; i++)
@@ -1041,6 +1179,24 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         int g = dofBase + d;
         vHat[g] = qdWork[g] + x[d] * dt;
     }
+    // Newton corrects only a single responding FREE body, before contact impulses.
+    if (P.newtonIntegrator && n == 6 && jEnd == jStart + 1 && (T_ARF(art) & 1)) {
+        const int body = T_JC(jStart);
+        const float3 inertia = bodyInertia[body].xyz;
+        const int d = dofBase + 3;
+        const float3 w(qdWork[d], qdWork[d + 1], qdWork[d + 2]);
+        const float3 predicted(vHat[d], vHat[d + 1], vHat[d + 2]);
+        if (bodyCom[body].w == 0 && any(inertia != inertia.xxx) && (any(w != 0) || any(predicted != 0))) {
+            const float4 frame = qmul(qconj(jointXp[jStart].q), steel_inertia_rotation(P, bodyInertia, body, bodyQ[body].q));
+            const float3x3 basis(qrot(frame, float3(1,0,0)), qrot(frame, float3(0,1,0)), qrot(frame, float3(0,0,1)));
+            const float3x3 effective = transpose(basis) * steel_free_angular_mass(L) * basis;
+            const float3x3 physical(float3(inertia.x,0,0), float3(0,inertia.y,0), float3(0,0,inertia.z));
+            const float3 omega = transpose(basis) * w;
+            const float3 kick = transpose(basis) * predicted + dt * (steel_gyro_inverse(effective) * cross(omega, inertia * omega));
+            const float3 corrected = basis * steel_gyroscopic_velocity(physical, effective, kick, dt);
+            for (int k = 0; k < 3; ++k) vHat[d+k] = corrected[k];
+        }
+    }
     if (uniformTranslation) {
         const float drag = max(P.linearDamping, 0.0f);
         const float3 delta = (gravity - drag * translationVelocity) * (dt / (1 + dampingTime * drag));
@@ -1049,6 +1205,11 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             vHat[dofBase + k] += dot(float3(S[0], S[1], S[2]), delta);
         }
     }
+#if STEEL_HAS_KINEMATIC_BODIES
+    if (P.hasPrescribedMotion) for (int j = jStart; j < jEnd; ++j)
+        if (bodyCom[T_JC(j)].w != 0)
+            for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) vHat[d] = qdWork[d];
+#endif
 #if STEEL_HAS_JOINT_FRICTION_LOAD
     // Recover the transmitted wrench at the child COM before contacts.
     // Reuse this dispatch's dead body-velocity and acceleration scratch.
@@ -1071,7 +1232,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             float3 alpha = float3(bodyAacc[li][3], bodyAacc[li][4], bodyAacc[li][5]);
             float3 a = float3(bodyAacc[li][0], bodyAacc[li][1], bodyAacc[li][2]);
             float3 com = bodyComWorld[child].xyz - origin;
-            float4 rotation = bodyQ[child].q;
+            float4 rotation = steel_inertia_rotation(P, bodyInertia, child, bodyQ[child].q);
             float3 force = bodyMass[child] * (a + cross(alpha, com));
             float3 torque = qrot(rotation, bodyInertia[child].xyz * qrot(qconj(rotation), alpha));
             for (int k = 0; k < 3; ++k) {
@@ -1101,20 +1262,33 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 // Each element still sees the descending pivots in the fused solver's order.
 kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
                                   const device int* topo [[buffer(1)]],
+#if STEEL_HAS_KINEMATIC_BODIES
+                                  const device float4* bodyCom [[buffer(8)]],
+#endif
                                   const device float* qdWork [[buffer(17)]],
                                   device float* vHat [[buffer(18)]],
                                   device float* factors [[buffer(19)]],
                                   const device uint* wideArticulations [[buffer(24)]],
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                  device float* scratch [[buffer(28)]],
+#endif
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]],
                                   uint threads [[threads_per_threadgroup]]) {
     const uint art = wideArticulations[group];
     const int n = T_ADC(art), base = T_ADS(art);
     device float* H = factors + T_ALS(art);
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float* scale = scratch + 24u * P.jointCount + base;
+    device float* pivot = scale + P.dofCount;
+    constexpr mem_flags factor_memory = mem_flags::mem_device;
+#else
     threadgroup float scale[MAX_DOFS], pivot[MAX_DOFS];
+    constexpr mem_flags factor_memory = mem_flags::mem_threadgroup;
+#endif
     for (int d = int(lane); d < n; d += int(threads))
         scale[d] = sqrt(max(H[d * n + d], 1.0e-30f));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(factor_memory);
     for (int r = 0; r < n; ++r) {
         const float inverseScale = 1.0f / scale[r];
         for (int c = int(lane); c < r; c += int(threads))
@@ -1149,9 +1323,13 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
             H[r * n + c] *= scale[c];
     threadgroup_barrier(mem_flags::mem_device);
     if (lane == 0) {
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+        device float* x = vHat + base;
+#else
         float x[MAX_DOFS];
         for (int d = 0; d < n; ++d)
             x[d] = vHat[base + d];
+#endif
         for (int k = n - 1; k >= 0; --k) {
             x[k] /= H[k * n + k];
             for (int i = 0; i < k; ++i)
@@ -1165,6 +1343,11 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
         }
         for (int d = 0; d < n; ++d)
             vHat[base + d] = qdWork[base + d] + x[d] * P.dt;
+#if STEEL_HAS_KINEMATIC_BODIES
+        if (P.hasPrescribedMotion) for (int j = T_AJS(art); j < T_AJS(art + 1); ++j)
+            if (bodyCom[T_JC(j)].w != 0)
+                for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) vHat[d] = qdWork[d];
+#endif
     }
 }
 #endif
@@ -1188,13 +1371,24 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
                                  device float4* rotations [[buffer(13)]],
                                  device float4* linear [[buffer(14)]],
                                  device float4* angular [[buffer(15)]],
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                 device float4* scratch [[buffer(16)]],
+#endif
+                                 constant uint& publishLocal [[buffer(17)]],
+                                 device float4* localPositions [[buffer(18)]],
+                                 device float4* localRotations [[buffer(19)]],
                                  uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
     steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
     int start = T_AJS(art), end = T_AJS(art + 1);
     float3 origin = bodyComWorld[T_JC(start)].xyz;
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float3* linearAtOrigin = reinterpret_cast<device float3*>(scratch) + start;
+    device float3* omega = linearAtOrigin + P.jointCount;
+#else
     float3 linearAtOrigin[STEEL_DYNAMICS_JOINTS], omega[STEEL_DYNAMICS_JOINTS];
+#endif
     for (int j = start; j < end; ++j) {
         int parent = T_JP(j), child = T_JC(j), t = T_JT(j), ds = T_JQD(j);
         XForm frame = jointXp[j];
@@ -1225,6 +1419,10 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         }
         linearAtOrigin[j - start] = v;
         omega[j - start] = w;
+        if (publishLocal) {
+            localPositions[child] = float4(bodyQ[child].p.xyz, 0);
+            localRotations[child] = bodyQ[child].q;
+        }
         int target = targets[child];
         if (target < 0)
             continue;
@@ -1274,6 +1472,9 @@ kernel void steel_publish_prescribed_motion(
 // work and the same bounded per-articulation storage as fused dynamics.
 inline float4 steel_centroidal_momenta(constant Params& P,
                                        const device int* topo,
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                       device float4* scratch,
+#endif
                                        const device float* mass,
                                        const device float4* worldCom,
                                        const device float* jointS,
@@ -1286,7 +1487,11 @@ inline float4 steel_centroidal_momenta(constant Params& P,
                                        thread float3& initialMomentum) {
     int start = T_AJS(art), end = T_AJS(art + 1);
     float3 origin = worldCom[T_JC(start)].xyz;
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float4* subtree = scratch + start;
+#else
     float4 subtree[STEEL_DYNAMICS_JOINTS];
+#endif
     for (int j = start; j < end; ++j) {
         int body = T_JC(j);
         float m = mass[body];
@@ -1315,6 +1520,9 @@ inline float4 steel_centroidal_momenta(constant Params& P,
 // Keep the constraint-stage geometry intact for contacts and diagnostics.
 inline void steel_centroidal_reconstruct(constant Params& P,
                                          const device int* topo,
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                         device float4* scratch,
+#endif
                                          const device XForm* xp,
                                          const device XForm* xc,
                                          const device float4* axes,
@@ -1326,8 +1534,13 @@ inline void steel_centroidal_reconstruct(constant Params& P,
                                          float3 targetCenter,
                                          float3 targetMomentum) {
     int start = T_AJS(art), end = T_AJS(art + 1);
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+    device float4* subtree = scratch + start;
+    device XForm* poses = reinterpret_cast<device XForm*>(scratch + P.jointCount) + start;
+#else
     XForm poses[STEEL_DYNAMICS_JOINTS];
     float4 subtree[STEEL_DYNAMICS_JOINTS];
+#endif
     float3 origin = 0;
     for (int j = start; j < end; ++j) {
         int ancestor = T_JA(j), body = T_JC(j), type = T_JT(j), cs = T_JQS(j);
@@ -1419,7 +1632,7 @@ kernel void steel_capture_parent_reactions(
     device float4* valid = output + 4 * P.bodyCount;
     const float inv_dt = 1.0f / P.dt;
     for (uint art = first; art < end; ++art) {
-        if (asleep[art] != 0u && valid[art].x > 0.0f)
+        if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
             continue;
         for (int j = T_AJS(art); j < T_AJS(art + 1u); ++j) {
             const int child = T_JC(j), parent = T_JP(j);
@@ -1446,7 +1659,7 @@ kernel void steel_capture_parent_reactions(
         const uint row = world * MAX_ROWS + i;
         const int kind = rowType[row];
         if (kind != ROW_CONTACT && kind != ROW_FRICTION && kind != ROW_BILATERAL && kind != ROW_PATCH_MOMENT
-            && kind != ROW_PATCH_TIPPING && kind != ROW_ROTOR && kind != ROW_ROLLING && kind != ROW_SPIN)
+            && kind != ROW_PATCH_TIPPING && kind != ROW_ROTOR && kind != ROW_ROLLING && kind != ROW_SPIN && kind != ROW_TORSION)
             continue;
         const SteelObservedRow value = rows[row];
         const float3 applied = value.direction.xyz * (impulse[row] * inv_dt);
@@ -1455,7 +1668,7 @@ kernel void steel_capture_parent_reactions(
             if (body < 0)
                 continue;
             const int art = bodyArticulation[body];
-            if (asleep[art] != 0u && valid[art].x > 0.0f)
+            if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
                 continue;
             const float3 reaction = side == 0u ? -applied : applied;
             if (value.ids.w != 0) {
@@ -1468,7 +1681,7 @@ kernel void steel_capture_parent_reactions(
         }
     }
     for (uint art = first; art < end; ++art) {
-        if (asleep[art] != 0u && valid[art].x > 0.0f)
+        if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
             continue;
         for (int j = T_AJS(art + 1u) - 1; j >= T_AJS(art); --j) {
             const int child = T_JC(j), parent = T_JP(j);
@@ -1535,6 +1748,9 @@ inline float3 surface_advance(SurfaceRotation motion, float3 point, float dt) {
 }
 struct StagedPair {
     StagedContact contacts[SLOTS_PER_PAIR];
+#if STEEL_SHAPE_ANGULAR
+    float4 shapeAngular; // per endpoint (spin, roll), negative uses body or ground material
+#endif
 #if STEEL_HAS_KINEMATIC_ROTATION
     SurfaceRotation motionA, motionB;
 #endif
@@ -1586,6 +1802,7 @@ kernel void steel_update_sleep(
 #if STEEL_OBSERVE_PARENT
     const device float4* parentObservation [[buffer(21)]],
 #endif
+    const device float4* worldGravity [[buffer(22)]],
     uint world [[thread_position_in_grid]]) {
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
@@ -1636,15 +1853,23 @@ kernel void steel_update_sleep(
             state[max(ra, rb)].z = min(ra, rb);
         }
     }
-    const bool needsSupport = sleep_needs_support(float3(p.gravityX, p.gravityY, p.gravityZ), thresholds.z != 0);
     // Gather support and wake vetoes at the island roots before aging any member.
     for (uint art = first; art < end; ++art) {
+        const float3 gravity = p.hasWorldGravity ? worldGravity[art].xyz : float3(p.gravityX, p.gravityY, p.gravityZ);
+        const bool needsSupport = sleep_needs_support(gravity, thresholds.z != 0);
         bool quiet = nodes[art].x != 0 && state[art].y == 0;
         for (int d = dofStart[art]; quiet && d < dofStart[art + 1]; ++d)
             quiet = controls[2 * p.dofCount + d] == 0;
         // Observe each link at its center of mass using the motion subspaces
         // already computed by forward dynamics for this substep.
         for (int j = jointStart[art]; quiet && j < jointStart[art + 1]; ++j) {
+            if (p.hasBodyWrenches) {
+                const device packed_float3* wrench = (const device packed_float3*)(controls + 3 * p.dofCount + 6 * child[j]);
+                if (any(float3(wrench[0]) != 0) || any(float3(wrench[1]) != 0)) {
+                    quiet = false;
+                    break;
+                }
+            }
             float3 v = 0, w = 0;
             for (int parent = j; parent >= jointStart[art]; parent = ancestor[parent]) {
                 for (int d = jointDofStart[parent]; d < jointDofStart[parent + 1]; ++d) {
@@ -1684,7 +1909,7 @@ kernel void steel_update_sleep(
 #else
         constexpr bool sampleA = false, sampleB = false;
 #endif
-        if (!sampleA && !sampleB && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
+        if (p.sleepSkipConstraints && !sampleA && !sampleB && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
             for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot)
                 staged[pair].contacts[slot].normal.w = 0.0f;
         }
@@ -1774,10 +1999,14 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_ADHESION
                                     const device float2* shapeAdhesion [[buffer(13)]],
-                                    constant uint& adhesionShapeCount [[buffer(14)]],
+                                    constant uint2& adhesionLayout [[buffer(14)]],
 #endif
 #if STEEL_OBSERVE
                                     device int* observationMeta [[buffer(15)]],
+#endif
+#if STEEL_SHAPE_ANGULAR
+                                    const device float2* shapeAngular [[buffer(16)]],
+                                    constant uint2& angularLayout [[buffer(17)]],
 #endif
                                     uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
@@ -1795,6 +2024,18 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
     int bodyA = pairBodyA[pair];
     int bodyB = pairBodyB[pair];
     int count = min(pairContactCount[sourcePair], SLOTS_PER_PAIR);
+#if STEEL_SHAPE_ANGULAR
+    // A producer manifold is keyed by its two shape IDs.
+    shapeAngular += uint(pairWorld[pair]) * angularLayout.y;
+    const uint shapeCount = angularLayout.x;
+    const int2 shapes = count > 0 ? records[sourcePair * SLOTS_PER_PAIR].metadata.xy : int2(-1);
+    staged[pair].shapeAngular = float4(uint(shapes.x) < shapeCount ? shapeAngular[shapes.x] : float2(-1),
+                                         uint(shapes.y) < shapeCount ? shapeAngular[shapes.y] : float2(-1));
+#endif
+#if STEEL_ADHESION
+    shapeAdhesion += uint(pairWorld[pair]) * adhesionLayout.y;
+    const uint adhesionShapeCount = adhesionLayout.x;
+#endif
     for (int k = 0; k < count; k++) {
         int index = sourcePair * SLOTS_PER_PAIR + k;
         const device RigidContactRecordGPU& input = records[index];
@@ -1828,6 +2069,7 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
         float3 pointB = bodyB >= 0 ? xpoint(bodyQ[bodyB], input.pointBThickness.xyz) : input.pointBThickness.xyz;
         pointA += input.pointAThickness.w * normal;
         pointB -= input.pointBThickness.w * normal;
+        if (dot(pointB - pointA, normal) > P.contactGapGate) continue;
         out[k].pointA = float4(pointA, 0);
         out[k].pointB = float4(pointB, 0);
         out[k].normal = float4(normal, 1);
@@ -1840,6 +2082,162 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
         out[k].material.w = adhesionA.x + adhesionB.x;
         out[k].pointB.w = adhesionA.y + adhesionB.y;
 #endif
+    }
+}
+
+#if STEEL_PREDICT_CONTACTS
+inline float3 steel_predict_velocity(int body, float3 point, const device packed_float3* motion, const device float4* com) {
+    if (body < 0) return float3(0);
+    return float3(motion[2*body]) + cross(float3(motion[2*body+1]),point-com[body].xyz);
+}
+kernel void steel_predict_contacts(constant Params& p [[buffer(0)]],
+        const device int* a [[buffer(1)]], const device int* b [[buffer(2)]], device StagedPair* staged [[buffer(3)]],
+        const device float* speed [[buffer(4)]], const device float4* com [[buffer(5)]],
+        const device float4* bodySize [[buffer(6)]], const device float4* staticSize [[buffer(7)]],
+        const device int* sources [[buffer(8)]], const device RigidContactRecordGPU* records [[buffer(9)]],
+        const device float* shapeGaps [[buffer(10)]], constant int4& config [[buffer(11)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.pairCount) return;
+    const bool external = config.x != 0;
+    if (external && sources[i] < 0) return;
+    const int ba = a[i], bb = b[i];
+    float ga,gb;
+    if (external) {
+        const int4 meta = records[sources[i]*SLOTS_PER_PAIR].metadata;
+        const int2 shapes = meta.xy;
+        shapeGaps += max(0,meta.z)*config.z;
+        ga = uint(shapes.x)<uint(config.y) ? shapeGaps[shapes.x] : 0.5f*p.contactMargin;
+        gb = uint(shapes.y)<uint(config.y) ? shapeGaps[shapes.y] : 0.5f*p.contactMargin;
+    } else {
+        ga = bodySize[ba].w;
+        gb = bb>=0 ? bodySize[bb].w : bb == -1 ? p.groundContactGap : staticSize[-2-bb].w;
+    }
+    const float base = external ? ga + gb : (ga>=0 ? ga : 0.5f*p.contactMargin) + (gb>=0 ? gb : 0.5f*p.contactMargin);
+    const device packed_float3* motion = (const device packed_float3*)(speed+p.bodyCount);
+    for (int k=0; k<SLOTS_PER_PAIR; ++k) {
+        device StagedContact& c = staged[i].contacts[k];
+        if (!c.normal.w) continue;
+        const float separation=dot(c.pointB.xyz-c.pointA.xyz,c.normal.xyz);
+        if (external) c.pointA.w=-1.0f; // room for the terrain predictive impact score
+        if (separation<=base) continue;
+        const float closing=dot(c.normal.xyz,steel_predict_velocity(ba,c.pointA.xyz,motion,com)-steel_predict_velocity(bb,c.pointB.xyz,motion,com));
+        if (separation > min(p.predictiveMax, max(0.0f,closing)*p.dt)) c.normal.w=0;
+        else if (external) c.pointA.w=max(0.0f,p.dt-separation/closing);
+    }
+}
+#endif
+kernel void steel_reduce_terrain(constant Params& p [[buffer(0)]],
+                                 const device int* worldStart [[buffer(1)]],
+                                 const device int* bodyA [[buffer(2)]], const device int* bodyB [[buffer(3)]],
+                                 device StagedPair* staged [[buffer(4)]], const device int* sources [[buffer(5)]],
+                                 const device int* world [[buffer(6)]], const device RigidContactRecordGPU* records [[buffer(7)]],
+                                 const device XForm* poses [[buffer(8)]], const device float4* grids [[buffer(9)]],
+                                 constant uint2& layout [[buffer(10)]], uint pair [[thread_position_in_grid]]) {
+    if (pair >= p.pairCount || sources[pair] < 0) return;
+    const uint count = layout.x;
+    grids += world[pair] * layout.y;
+    const TerrainPair own = terrain_pair(grids, records[sources[pair] * SLOTS_PER_PAIR].metadata.xy, count);
+    if (own.terrain < 0) return;
+    const int start = worldStart[world[pair]], end = worldStart[world[pair] + 1];
+    for (int j = start; j < int(pair); ++j)
+        if (sources[j] >= 0 && own.matches(terrain_pair(grids, records[sources[j] * SLOTS_PER_PAIR].metadata.xy, count))) return;
+    const int body = own.first ? bodyA[pair] : bodyB[pair];
+    const device float4* grid = grids + 4 * own.leaf;
+    XForm field = {grid[0], grid[1]};
+    if (body >= 0) field = xmul(poses[body], field);
+    const XForm inverse = xinv(field);
+    TerrainWinners winners;
+    winners.clear();
+    for (int j = int(pair); j < end; ++j) {
+        if (sources[j] < 0) continue;
+        const int base = sources[j] * SLOTS_PER_PAIR;
+        const TerrainPair other = terrain_pair(grids, records[base].metadata.xy, count);
+        if (!own.matches(other)) continue;
+        for (int k = 0; k < SLOTS_PER_PAIR; ++k) {
+            device StagedContact& c = staged[j].contacts[k];
+            if (c.normal.w == 0) continue;
+            auto witness = ManifoldWitness::from_surfaces(c.pointA.xyz, c.pointB.xyz, c.normal.xyz);
+            if (!other.first) witness.normal = -witness.normal;
+#if STEEL_PREDICT_CONTACTS
+            if (c.pointA.w >= 0) winners.predict(witness.pointGap.w, c.pointA.w, uint2(other.leaf,records[base + k].metadata.w), j*SLOTS_PER_PAIR+k);
+            else
+#endif
+            winners.sample(witness, xpoint(inverse, witness.pointGap.xyz), grid,
+                           uint2(other.leaf, records[base + k].metadata.w), j * SLOTS_PER_PAIR + k);
+            c.normal.w = 0;
+        }
+    }
+    for (uint slot = 0; slot < TerrainWinners::capacity; ++slot) {
+        const int i = winners.indices[slot];
+        if (i >= 0) staged[i / SLOTS_PER_PAIR].contacts[i % SLOTS_PER_PAIR].normal.w = 1;
+    }
+}
+
+inline MatchPose serial_match_pose(const device XForm* poses, int body) {
+    return body >= 0 ? MatchPose{poses[body].p.xyz, poses[body].q} : MatchPose{float3(0),float4(0,0,0,1)};
+}
+// Staging and the point-impulse store share the ordinary solver's persistent slot accounting.
+// Matching is deliberately independent of the producer's subkeys and pair-slot relocation.
+kernel void steel_match_contacts(constant Params& p [[buffer(0)]], device StagedPair* staged [[buffer(1)]],
+        const device int* a [[buffer(2)]], const device int* b [[buffer(3)]], const device int* worlds [[buffer(4)]],
+        const device XForm* poses [[buffer(5)]], const device int* sources [[buffer(6)]],
+        const device RigidContactRecordGPU* records [[buffer(7)]], const device int* shapeMap [[buffer(8)]],
+        device MatchSample* now [[buffer(9)]], const device MatchSample* old [[buffer(10)]],
+        const device int* pairId [[buffer(11)]], const device int* slots [[buffer(12)]], device float* warm [[buffer(13)]],
+        device float4* normals [[buffer(14)]], constant uint4& settings [[buffer(15)]],
+        constant float2& limits [[buffer(16)]], uint pair [[thread_position_in_grid]]) {
+    if (pair >= p.pairCount) return;
+    const int bodyA = a[pair], bodyB = b[pair];
+    const bool external = settings.y != 0;
+    if (external && sources[pair] < 0) return;
+    for (uint k=0; k<SLOTS_PER_PAIR; ++k) {
+        device StagedContact& c = staged[pair].contacts[k];
+        if (!c.normal.w) continue;
+        const int slot = slots[pair*SLOTS_PER_PAIR+k]&255, persistent=pairId[pair];
+        const uint i = uint(persistent)*SLOTS_PER_PAIR+uint(slot);
+        int2 shapes; uint feature;
+        if (external) {
+            const int4 meta = records[sources[pair]*SLOTS_PER_PAIR+k].metadata;
+            shapes = meta.xy;
+            feature = uint(meta.w);
+            if (uint(shapes.x) < settings.w) {
+                shapes.x = shapeMap[shapes.x];
+                if (shapes.x != meta.x) feature ^= uint(meta.x) * 0x9e3779b1u;
+            }
+            if (uint(shapes.y) < settings.w) {
+                shapes.y = shapeMap[shapes.y];
+                if (shapes.y != meta.y) feature ^= uint(meta.y) * 0x85ebca6bu;
+            }
+        } else {
+            const int perWorld=int(p.bodyCount/p.worldCount);
+            shapes=int2(shapeMap[bodyA>=0 ? bodyA%perWorld : perWorld-1-bodyA],
+                        shapeMap[bodyB>=0 ? bodyB%perWorld : perWorld-1-bodyB]);
+            feature = c.pointA.w ? uint(c.pointA.w) : k;
+        }
+        const bool flip = shapes.y < shapes.x;
+        const MatchPose qa = serial_match_pose(poses, flip ? bodyB : bodyA);
+        const MatchPose qb = serial_match_pose(poses, flip ? bodyA : bodyB);
+        float3 pa=flip ? c.pointB.xyz:c.pointA.xyz, pb=flip ? c.pointA.xyz:c.pointB.xyz, n=flip ? -c.normal.xyz:c.normal.xyz;
+        if (settings.x == 0u) {
+            pack_match(now[i],uint4(uint(worlds[pair])+1u,uint(min(shapes.x,shapes.y)),uint(max(shapes.x,shapes.y)),feature),pa,pb,n,qa,qb);
+            continue;
+        }
+        const uint address=persistent*WARM_ROWS_PER_PAIR+slot*3;
+        if (settings.x == 2u) {
+            now[i].impulse = float4(warm[address],warm[address+1],warm[address+2],p.dt);
+            continue;
+        }
+        const int target=now[i].link.z;
+        if (target>=0 && (settings.z&255u)==2u && match_replay(now[i],old[target],qa,qb,limits.x,limits.y,pa,pb,n)) {
+            c.pointA.xyz=flip ? pb:pa; c.pointB.xyz=flip ? pa:pb; c.normal.xyz=flip ? -n:n;
+        }
+        if (!(settings.z & 256u)) continue;
+        const float4 impulse=target>=0 ? old[target].impulse : float4(0);
+        warm[address]=impulse.x; warm[address+1]=impulse.y; warm[address+2]=impulse.z;
+        if (settings.z & 512u) {
+            const float3 prev=target>=0 ? old[target].normal.xyz : float3(0);
+            normals[persistent*SLOTS_PER_PAIR+slot].xyz=flip ? prev:-prev;
+            if (target>=0) normals[persistent*SLOTS_PER_PAIR].w=impulse.w;
+        }
     }
 }
 
@@ -1962,6 +2360,7 @@ kernel void steel_reduce_primitive_manifold(constant Params& p [[buffer(0)]],
 
 // One thread owns all live slots of one body pair. Score candidates with the
 // same rule as the parallel reducer. Temporary flags live only in this dispatch.
+constant bool STEEL_PER_WORLD_REDUCTION [[function_constant(10)]];
 kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
                                   const device int* worldPairStart [[buffer(1)]],
                                   const device int* bodyA [[buffer(2)]],
@@ -1984,6 +2383,7 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
         if (sources[q] >= 0 && min(bodyA[q], bodyB[q]) == lo && max(bodyA[q], bodyB[q]) == hi)
             return;
 
+    if (STEEL_PER_WORLD_REDUCTION) groups += uint(world) * groupCount;
     // Link only the slots owned by this body pair.
     const int reference = lo >= 0 ? lo : hi;
     const float3 origin = reference >= 0 ? poses[reference].p.xyz : float3(0);
@@ -1998,6 +2398,7 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
             const int2 shapes = records[sources[q] * SLOTS_PER_PAIR + k].metadata.xy;
             const uint ga = uint(shapes.x) < groupCount ? groups[shapes.x] : 0xffffffffu;
             const uint gb = uint(shapes.y) < groupCount ? groups[shapes.y] : 0xffffffffu;
+            if ((ga | gb) & 0x80000000u) continue;
             const auto witness = ManifoldWitness::from_surfaces(c.pointA.xyz, c.pointB.xyz, c.normal.xyz);
             const ReductionKey key = contact_reduction_key(witness, origin, ga, gb, P.contactMargin, cellSize);
             keys[slot] = SerialReductionEntry{packed_uint3(key.group), head, key.position, key.gap, key.identity};
@@ -2029,7 +2430,9 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
     }
 }
 
-// Contact reuse across substeps. After a detection, each active witness
+// Newton reconstructs material witnesses from both current body transforms, with
+// the two thicknesses along the original world normal. On the native integrator,
+// after a detection each active witness
 // keeps its offset from its body's origin in world axes, and the pair keeps
 // the tangential part of its witness separation. A substep that reuses the
 // contact set moves each witness with its body's translation (Box2D-style
@@ -2053,6 +2456,9 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
                                          const device XForm* bodyQ [[buffer(3)]],
                                          const device StagedPair* staged [[buffer(4)]],
                                          device StagedLocal* local [[buffer(5)]],
+                                         const device int* sources [[buffer(6)]],
+                                         const device RigidContactRecordGPU* records [[buffer(7)]],
+                                         constant uint& external [[buffer(8)]],
                                          uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -2062,6 +2468,19 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
         if (c.normal.w == 0)
             continue;
         const float3 n = c.normal.xyz, separation = c.pointB.xyz - c.pointA.xyz;
+        if (P.newtonIntegrator) {
+            float thicknessA = 0, thicknessB = 0;
+            if (external) {
+                const device RigidContactRecordGPU& record = records[sources[pair] * SLOTS_PER_PAIR + k];
+                thicknessA = record.pointAThickness.w;
+                thicknessB = record.pointBThickness.w;
+            }
+            float3 pa = c.pointA.xyz - n * thicknessA, pb = c.pointB.xyz + n * thicknessB;
+            if (a >= 0) pa = qrot(qconj(bodyQ[a].q), pa - bodyQ[a].p.xyz);
+            if (b >= 0) pb = qrot(qconj(bodyQ[b].q), pb - bodyQ[b].p.xyz);
+            local[pair * SLOTS_PER_PAIR + k] = StagedLocal{float4(pa, thicknessA), float4(pb, thicknessB), float4(0)};
+            continue;
+        }
         StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 0)};
         if (a >= 0)
             l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
@@ -2086,6 +2505,13 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
         if (c.normal.w == 0)
             continue;
         const StagedLocal l = local[pair * SLOTS_PER_PAIR + k];
+        if (P.newtonIntegrator) {
+            const float3 pa = a >= 0 ? xpoint(bodyQ[a], l.offsetA.xyz) : l.offsetA.xyz;
+            const float3 pb = b >= 0 ? xpoint(bodyQ[b], l.offsetB.xyz) : l.offsetB.xyz;
+            c.pointA.xyz = pa + c.normal.xyz * l.offsetA.w;
+            c.pointB.xyz = pb - c.normal.xyz * l.offsetB.w;
+            continue;
+        }
         // Static sides keep their world witness (stored as is).
         const float3 pointA = a >= 0 ? bodyQ[a].p.xyz + l.offsetA.xyz : l.offsetA.xyz;
         const float3 pointB = b >= 0 ? bodyQ[b].p.xyz + l.offsetB.xyz : l.offsetB.xyz;
@@ -2124,6 +2550,7 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
 #if STEEL_OBSERVE
                            device int* observationMeta [[buffer(18)]],
 #endif
+                           const device uint* bodyResponds [[buffer(19)]],
                            uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -2133,6 +2560,9 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
     staged[pair].motionB = SurfaceRotation{float4(0), float4(0)};
 #endif
 
+#if STEEL_SHAPE_ANGULAR
+    staged[pair].shapeAngular = float4(-1);
+#endif
     int a = pairBodyA[pair];
     int bRaw = pairBodyB[pair];
 #if STEEL_OBSERVE
@@ -2142,8 +2572,22 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
     // Speculative margin: a tight resting band plus whatever the pair can
     // close this step, so stacks build minimal rows and fast bodies still
     // get caught before tunneling (see SteelOptions.contactMargin).
-    const float margin =
-        P.contactMargin + P.contactSpecScale * P.dt * (bodySpeed[a] + (bRaw >= 0 ? bodySpeed[bRaw] : 0.0f));
+    // Native detection uses gap < margin. Include a contact exactly at Newton's gate.
+    if (P.hasPrescribedMotion && bodyResponds[a] == 0 && (bRaw < 0 || bodyResponds[bRaw] == 0)) {
+        for (uint k = 0; k < SLOTS_PER_PAIR; ++k) out[k].normal.w = 0;
+        return;
+    }
+    const float gapA = bodyShapeSize[a].w;
+    const float gapB = bRaw >= 0 ? bodyShapeSize[bRaw].w : bRaw == -1 ? P.groundContactGap : staticShapeSize[-2 - bRaw].w;
+    const bool authoredGap = gapA >= 0 || gapB >= 0;
+    const float baseGap = (gapA >= 0 ? gapA : 0.5f * P.contactMargin) + (gapB >= 0 ? gapB : 0.5f * P.contactMargin);
+#if STEEL_PREDICT_CONTACTS
+    const float margin = nextafter(min(P.contactGapGate,max(baseGap,min(P.predictiveMax,P.dt*(bodySpeed[a]+(bRaw>=0 ? bodySpeed[bRaw]:0))))),INFINITY);
+#else
+    const float margin = min(nextafter(P.contactGapGate, INFINITY),
+                             authoredGap ? nextafter(baseGap, INFINITY) : P.contactMargin + P.contactSpecScale * P.dt
+                               * (bodySpeed[a] + (bRaw >= 0 ? bodySpeed[bRaw] : 0.0f)));
+#endif
 
     // Resolve side B: another body, a static collider, or the ground plane.
     int sa = bodyShapeType[a];
@@ -2174,7 +2618,7 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
     float adhesion = 0, adhesiveGap = 0;
 #if STEEL_ADHESION
     adhesion = bodyAdhesion[a] + (bRaw >= 0 ? bodyAdhesion[bRaw] : bRaw == -1 ? P.groundAdhesion : staticAdhesion[-2 - bRaw]);
-    adhesiveGap = P.contactMargin;
+    adhesiveGap = baseGap;
 #endif
     uint previousFeature[8];
     for (int k = 0; k < SLOTS_PER_PAIR; ++k) {
@@ -2829,7 +3273,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
     int2 mimicRange = mimics[w].xy;
     for (int k = 0; k < mimicRange.y; k++) {
         demanded++;
-        if (count >= MAX_ROWS)
+        if (count >= min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
             continue;
         int4 dofs = mimics[mimicRange.x + 2 * k];
         if (dofs.w < 0) {
@@ -2899,7 +3343,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                 if (isfinite(reach) && phi > reach)
                     continue;
                 demanded++;
-                if (count >= MAX_ROWS)
+                if (count >= min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
                     continue;
                 BEGIN_ROW();
                 int gi = w * MAX_ROWS + count;
@@ -2936,7 +3380,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             if (!isfinite(cap) || cap <= 0 || gain <= 0)
                 continue;
             demanded++;
-            if (count >= MAX_ROWS)
+            if (count >= min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
                 continue;
             float error = controls[d] - q[cs + d - ds];
             if (t == JOINT_REVOLUTE && P.newtonIntegrator == 0)
@@ -2947,6 +3391,9 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             rowBlockMeta[gi * 8 + 1] = artDofCount[art];
             (J + count * ROW_STRIDE)[d - artBase] = 1.0f;
             rowType[gi] = ROW_DRIVE;
+#if STEEL_DRIVE_VELOCITY_LIMITS
+            if (P.clampsDrivenVelocities) rowBlockMeta[gi * 8 + 5] = as_type<int>(dofParams[4 * P.dofCount + d]);
+#endif
             rowMu[gi] = 1.0f / (P.dt * gain);
             rowRest[gi] = P.dt * cap;
             rowTargetVel[gi] = (ke * error + kd * controls[P.dofCount + d]) / gain;
@@ -2974,7 +3421,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             if (!(friction > 0))
                 continue;
             demanded++;
-            if (count >= MAX_ROWS)
+            if (count >= min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
                 continue;
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
@@ -3002,7 +3449,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
 #endif
         int n = steel_closure_row_count(closures[c].meta.z, impedance);
         demanded += n;
-        if (count + n > MAX_ROWS)
+        if (count + n > min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
             continue;
         closureRowStart[c].y = count;
         steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
@@ -3198,6 +3645,7 @@ inline bool steel_affine_patch_gap(
 // (sign +1) and points[1] on bodies[1] (sign -1) by walking each body's chain,
 // the body ids for the propagation response, and every other row field reset. Shared by steel_pair_fill's point rows and the Newton
 // friction-patch rows.
+template<bool paired = false>
 inline void steel_contact_row(constant Params& P,
                               uint w,
                               int count,
@@ -3220,7 +3668,7 @@ inline void steel_contact_row(constant Params& P,
                               device float* rowTargetVel,
                               device int* rowParent,
                               device int2* rowBodies,
-                              bool angular = false) {
+                              bool angular = false, float3 secondDirection = float3(0)) {
     // angular: a pure angular row about `direction` (Newton's free-rigid
     // rolling and spin rows), J = [0, axis] on A and [0, -axis] on B.
     const float signs[2] = {1.0f, -1.0f};
@@ -3228,43 +3676,46 @@ inline void steel_contact_row(constant Params& P,
     int artB = bodies[1] >= 0 ? jointArticulation[bodyJoint[bodies[1]]] : -1;
     bool sameArt = artA >= 0 && artA == artB && P.propagationSameArticulationRows == 0;
     uint gi = w * MAX_ROWS + count;
-    device float* Jr = rowJ + gi * ROW_STRIDE;
+    for (uint k = 0; k < (paired ? 2u : 1u); ++k) {
+        const uint r = gi + k;
+        device float* Jr = rowJ + r * ROW_STRIDE;
 #if STEEL_HAS_CONTACT_TREE
-    // Tree certificates can read a full six-coordinate endpoint block even
-    // for a static side. Keep their existing zero-padding contract.
-    for (int d0 = 0; d0 < ROW_STRIDE; d0++)
-        Jr[d0] = 0;
-#else
-    if (P.newtonFriction == 0) {
+        // Tree certificates can read a full six-coordinate endpoint block even
+        // for a static side. Keep their existing zero-padding contract.
         for (int d0 = 0; d0 < ROW_STRIDE; d0++)
             Jr[d0] = 0;
-    } else {
-        // Ordinary row consumers use metadata widths. Clear each populated slot
-        // once before either side accumulates, including same-articulation pairs.
-        int firstWidth = artA >= 0 ? artDofCount[artA] : (artB >= 0 ? artDofCount[artB] : 0);
-        int secondWidth = artA >= 0 && artB >= 0 && !sameArt ? artDofCount[artB] : 0;
-        for (int d = 0; d < firstWidth; d++)
-            Jr[d] = 0;
-        for (int d = 0; d < secondWidth; d++)
-            Jr[BLOCK_DOFS + d] = 0;
-    }
+#else
+        if (P.newtonFriction == 0) {
+            for (int d0 = 0; d0 < ROW_STRIDE; d0++)
+                Jr[d0] = 0;
+        } else {
+            // Ordinary row consumers use metadata widths. Clear each populated slot
+            // once before either side accumulates, including same-articulation pairs.
+            int firstWidth = artA >= 0 ? artDofCount[artA] : (artB >= 0 ? artDofCount[artB] : 0);
+            int secondWidth = artA >= 0 && artB >= 0 && !sameArt ? artDofCount[artB] : 0;
+            for (int d = 0; d < firstWidth; d++)
+                Jr[d] = 0;
+            for (int d = 0; d < secondWidth; d++)
+                Jr[BLOCK_DOFS + d] = 0;
+        }
 #endif
-    if (P.propagation)
-        rowBodies[gi] = int2(bodies[0], bodies[1]);
+        if (P.propagation)
+            rowBodies[r] = int2(bodies[0], bodies[1]);
 #if STEEL_OBSERVE
-    steel_observe_row(P, rowBlockMeta, gi, bodies[0], bodies[1], direction, points[0], points[1], angular);
+        steel_observe_row(P, rowBlockMeta, r, bodies[0], bodies[1], k == 0 ? direction : secondDirection, points[0], points[1], angular);
 #endif
-    rowBlockMeta[gi * 8 + 0] = -1;
-    rowBlockMeta[gi * 8 + 1] = 0;
-    rowBlockMeta[gi * 8 + 2] = -1;
-    rowBlockMeta[gi * 8 + 3] = 0;
-    rowBlockMeta[gi * 8 + 5] = 0;
-    rowBlockMeta[gi * 8 + 6] = 0;
-    rowPhi[gi] = 0;
-    rowMu[gi] = 0;
-    rowRest[gi] = 0;
-    rowTargetVel[gi] = 0;
-    rowParent[gi] = -1;
+        rowBlockMeta[r * 8 + 0] = -1;
+        rowBlockMeta[r * 8 + 1] = 0;
+        rowBlockMeta[r * 8 + 2] = -1;
+        rowBlockMeta[r * 8 + 3] = 0;
+        rowBlockMeta[r * 8 + 5] = 0;
+        rowBlockMeta[r * 8 + 6] = 0;
+        rowPhi[r] = 0;
+        rowMu[r] = 0;
+        rowRest[r] = 0;
+        rowTargetVel[r] = 0;
+        rowParent[r] = -1;
+    }
     for (int sd = 0; sd < 2; sd++) {
         int body = bodies[sd];
         if (body < 0)
@@ -3273,9 +3724,11 @@ inline void steel_contact_row(constant Params& P,
         int art = jointArticulation[joint];
         int slot = (sd == 1 && !sameArt && bodies[0] >= 0) ? 1 : 0;
         int artBase = artDofStart[art];
-        rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
-        rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
-        device float* Jb = Jr + slot * BLOCK_DOFS;
+        for (uint k = 0; k < (paired ? 2u : 1u); ++k) {
+            rowBlockMeta[(gi + k) * 8 + slot * 2] = artBase;
+            rowBlockMeta[(gi + k) * 8 + slot * 2 + 1] = artDofCount[art];
+        }
+        device float* Jb = rowJ + gi * ROW_STRIDE + slot * BLOCK_DOFS;
         float3 rel = points[sd] - artOrigin[art].xyz;
         int jj = joint;
         while (jj >= 0) {
@@ -3286,6 +3739,7 @@ inline void steel_contact_row(constant Params& P,
                 float3 sa2 = float3(S[3], S[4], S[5]);
                 float3 vv = angular ? sa2 : sl + cross(sa2, rel);
                 Jb[d - artBase] += signs[sd] * dot(direction, vv);
+                if (paired) Jb[ROW_STRIDE + d - artBase] += signs[sd] * dot(secondDirection, vv);
             }
             jj = jointAncestor[jj];
         }
@@ -3318,7 +3772,8 @@ constant constexpr float FP_SLIP_SATURATION = 0.05f;
 constant constexpr float FP_SLIP_SPEED = 1.0e-5f;
 // A friction row's region load (rowBlockMeta[gi*8+5]): the region's first
 // row << FP_LOAD_SHIFT | a mask of its normal rows; zero: the parent normal.
-constant constexpr int FP_LOAD_SHIFT = 12;
+// Eight normals, four tangents and three angular rows fit in this mask.
+constant constexpr int FP_LOAD_SHIFT = 15;
 
 struct FrictionAnchorRecord {
     float4 anchorA;  // xyz: anchor on body a (local); w: combined mu
@@ -3392,7 +3847,8 @@ struct FrictionRegions {
     int count;
     int order[SLOTS_PER_PAIR];
     int start[SLOTS_PER_PAIR + 1];
-    int anchors[SLOTS_PER_PAIR];
+    int anchors[SLOTS_PER_PAIR]; // contacts with active friction rows
+    int historyAnchors[SLOTS_PER_PAIR]; // includes history-only regions
     int anchorContact[2 * SLOTS_PER_PAIR];
     float3 location[2 * SLOTS_PER_PAIR];
 };
@@ -3401,9 +3857,35 @@ inline bool steel_precedes(float3 p, float3 q) {
     return p.x < q.x || (p.x == q.x && (p.y < q.y || (p.y == q.y && p.z < q.z)));
 }
 
-inline void steel_friction_regions(thread const float3* centers,
+// The long axis of a projected square is the intersection of its face with the tangent plane.
+// Use it for nearly equal covariance eigenvalues after checking the four surface witnesses.
+inline float3 steel_projected_square_axis(thread const float3* centers, thread const float* gaps,
+                                           thread const int* corners, float3 normal, float3 axis) {
+    int base = corners[0];
+    for (int side = 0; side < 2; ++side) {
+        float3 edges[3];
+        float lengths[3];
+        int diagonal = 0;
+        for (int k = 0; k < 3; ++k) {
+            int c = corners[k + 1];
+            edges[k] = centers[c] - centers[base] + (side == 0 ? 0.5f : -0.5f) * (gaps[c] - gaps[base]) * normal;
+            lengths[k] = length_squared(edges[k]);
+            if (lengths[k] > lengths[diagonal]) diagonal = k;
+        }
+        float3 u = edges[(diagonal + 1) % 3], v = edges[(diagonal + 2) % 3];
+        float size = lengths[diagonal], tol = 32.0f * FLT_EPSILON;
+        if (!(size > 0) || length_squared(u + v - edges[diagonal]) > tol * tol * size
+            || fabs(dot(u, v)) > tol * size || fabs(length_squared(u) - length_squared(v)) > tol * size) continue;
+        float3 direction = cross(cross(u, v), normal);
+        if (length_squared(direction) > FLT_EPSILON * size * size)
+            return normalize(direction) * (dot(direction, axis) < 0 ? -1.0f : 1.0f);
+    }
+    return axis;
+}
+
+inline void steel_friction_regions(thread const float3* centers, thread const float* gaps,
                                    thread const float3* normals,
-                                   thread const float* mu,
+                                   thread const float* mu, uint eligible,
                                    int count,
                                    float radius,
                                    thread FrictionRegions& out) {
@@ -3419,7 +3901,7 @@ inline void steel_friction_regions(thread const float3* centers,
         int region = out.count++;
         out.start[region] = placed;
         out.order[placed++] = seed;
-        int first = seed;
+        int first = (eligible & (1u << seed)) ? seed : -1;
         for (int c = seed + 1; c < count; c++) {
             if (owner[c] >= 0)
                 continue;
@@ -3431,14 +3913,17 @@ inline void steel_friction_regions(thread const float3* centers,
                 continue;
             owner[c] = seed;
             out.order[placed++] = c;
-            if (steel_precedes(centers[c], centers[first]))
+            if ((eligible & (1u << c)) && (first < 0 || steel_precedes(centers[c], centers[first])))
                 first = c;
         }
+        bool carryOnly = first < 0;
+        if (carryOnly) first = seed;
         int memberStart = out.start[region], memberEnd = placed;
         int second = first;
         float separation = 0;
         for (int m = memberStart; m < memberEnd; m++) {
             int c = out.order[m];
+            if (!carryOnly && !(eligible & (1u << c))) continue;
             float distance = length_squared(centers[c] - centers[first]);
             if (distance > separation) {
                 separation = distance;
@@ -3447,24 +3932,27 @@ inline void steel_friction_regions(thread const float3* centers,
         }
         int anchorCount = separation > FP_TWO_ANCHOR_SEPARATION * radius * radius ? 2 : 1;
         float3 location0 = centers[first], location1 = centers[second];
-        if (anchorCount == 2) {
+        if (anchorCount == 2 && !carryOnly) {
             float3 origin = location0, normal = normals[seed], t0, t1;
             contact_patch_basis(normal, t0, t1);
             // Central moments in two passes (Newton accumulates raw moments in
             // double so that an isotropic footprint gets no spurious axis;
             // Metal has no double).
-            float n = float(memberEnd - memberStart);
+            float n = 0;
             float2 mean = 0;
             float3 centroid = 0;
             for (int m = memberStart; m < memberEnd; m++) {
+                if (!(eligible & (1u << out.order[m]))) continue;
                 float3 offset = centers[out.order[m]] - origin;
                 mean += float2(dot(offset, t0), dot(offset, t1));
                 centroid += centers[out.order[m]];
+                n += 1;
             }
             mean /= n;
             centroid /= n;
             float xx = 0, xy = 0, yy = 0;
             for (int m = memberStart; m < memberEnd; m++) {
+                if (!(eligible & (1u << out.order[m]))) continue;
                 float3 offset = centers[out.order[m]] - origin;
                 float2 p = float2(dot(offset, t0), dot(offset, t1)) - mean;
                 xx += p.x * p.x;
@@ -3476,9 +3964,16 @@ inline void steel_friction_regions(thread const float3* centers,
                 float largest = 0.5f * (xx + yy + spread);
                 float2 axis2 = normalize(xx >= yy ? float2(largest - yy, xy) : float2(xy, largest - xx));
                 float3 axis = axis2.x * t0 + axis2.y * t1;
+                if (n == 4 && spread < sqrt(FLT_EPSILON) * (xx + yy)) {
+                    int corners[4], count = 0;
+                    for (int m = memberStart; m < memberEnd; ++m)
+                        if (eligible & (1u << out.order[m])) corners[count++] = out.order[m];
+                    axis = steel_projected_square_axis(centers, gaps, corners, normal, axis);
+                }
                 float low = 1.0e30f, high = -1.0e30f;
                 for (int m = memberStart; m < memberEnd; m++) {
                     int c = out.order[m];
+                    if (!(eligible & (1u << c))) continue;
                     float projection = dot(centers[c] - origin, axis);
                     if (projection < low) {
                         low = projection;
@@ -3497,6 +3992,7 @@ inline void steel_friction_regions(thread const float3* centers,
                 int count0 = 0, count1 = 0;
                 float tolerance = max(FP_SUPPORT_EDGE_MINIMUM * radius, FP_SUPPORT_EDGE_FRACTION * (high - low));
                 for (int m = memberStart; m < memberEnd; m++) {
+                    if (!(eligible & (1u << out.order[m]))) continue;
                     float3 point = centers[out.order[m]];
                     float projection = dot(point - origin, axis);
                     if (projection <= low + tolerance) {
@@ -3515,7 +4011,8 @@ inline void steel_friction_regions(thread const float3* centers,
                 location1 += dot(end1 - centroid, normal) * normal;
             }
         }
-        out.anchors[region] = anchorCount;
+        out.anchors[region] = carryOnly ? 0 : anchorCount;
+        out.historyAnchors[region] = anchorCount;
         out.anchorContact[2 * region] = first;
         out.location[2 * region] = location0;
         out.anchorContact[2 * region + 1] = second;
@@ -3532,7 +4029,7 @@ struct FrictionPairContacts {
     int slot[SLOTS_PER_PAIR];
     float3 center[SLOTS_PER_PAIR];
     float3 normal[SLOTS_PER_PAIR]; // frame normal
-    float mu[SLOTS_PER_PAIR];
+    float mu[SLOTS_PER_PAIR], gap[SLOTS_PER_PAIR];
     bool flipped;
     int a, b;
     float radius;
@@ -3561,6 +4058,7 @@ steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB
         p.center[c] = contact_midpoint(sc.pointA.xyz, sc.pointB.xyz);
         p.normal[c] = p.flipped ? sc.normal.xyz : -sc.normal.xyz;
         p.mu[c] = sc.material.x;
+        p.gap[c] = dot(-sc.normal.xyz, sc.pointA.xyz - sc.pointB.xyz);
     }
     return p;
 }
@@ -3573,7 +4071,7 @@ inline bool steel_free_rigid_or_static(int body, const device float4* bodyAngula
 // Newton's free-rigid (torsional, rolling) coefficients of a pair [m]
 // (SteelCPUSolver.freeRigidAngularFriction): the larger side's, or the
 // overrides; zero off the free-body route. rawB: -1 ground, <= -2 static.
-inline float2 steel_free_rigid_angular(constant Params& P,
+inline float2 steel_free_rigid_angular(constant Params& P, const device StagedPair& staged,
                                        int bodyA,
                                        int rawB,
                                        const device float4* bodyAngular,
@@ -3583,7 +4081,12 @@ inline float2 steel_free_rigid_angular(constant Params& P,
     float2 sideB = rawB >= 0    ? bodyAngular[rawB].xy
                    : rawB <= -2 ? staticAngular[-2 - rawB]
                                 : float2(P.groundTorsional, P.groundRolling);
-    float2 angular = max(bodyAngular[bodyA].xy, sideB);
+    float2 sideA = bodyA >= 0 ? bodyAngular[bodyA].xy : float2(P.groundTorsional, P.groundRolling);
+#if STEEL_SHAPE_ANGULAR
+    if (staged.shapeAngular.x >= 0) sideA = staged.shapeAngular.xy;
+    if (staged.shapeAngular.z >= 0) sideB = staged.shapeAngular.zw;
+#endif
+    float2 angular = max(sideA, sideB);
     if (P.freeRigidTorsional >= 0)
         angular.x = P.freeRigidTorsional;
     if (P.freeRigidRolling >= 0)
@@ -3596,14 +4099,21 @@ inline float2 steel_free_rigid_angular(constant Params& P,
 inline void
 steel_newton_friction_plan(constant Params& P, thread const FrictionPairContacts& p, thread FrictionRegions& regions) {
     if (P.newtonFriction == 2) {
-        steel_friction_regions(p.center, p.normal, p.mu, p.count, p.radius, regions);
+        float nearest = INFINITY;
+        for (int c = 0; c < p.count; c++) nearest = min(nearest, p.gap[c]);
+        float threshold = min(P.contactFrictionGapMax, max(nearest, 0.0f) + 0.01f * p.radius);
+        uint eligible = 0;
+        for (int c = 0; c < p.count; c++)
+            if (p.gap[c] <= threshold) eligible |= 1u << c;
+        steel_friction_regions(p.center, p.gap, p.normal, p.mu, eligible, p.count, p.radius, regions);
         return;
     }
     regions.count = p.count;
     for (int c = 0; c < p.count; c++) {
         regions.order[c] = c;
         regions.start[c] = c;
-        regions.anchors[c] = P.frictionEnabled ? 1 : 0;
+        regions.anchors[c] = P.frictionEnabled && p.gap[c] <= P.contactFrictionGapMax ? 1 : 0;
+        regions.historyAnchors[c] = 0;
         regions.anchorContact[2 * c] = c;
         regions.location[2 * c] = p.center[c];
     }
@@ -3656,7 +4166,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     bool hasPrevious,
                                     XForm previousA,
                                     XForm previousB,
-                                    float supportGapLimit,
+                                    float supportGapLimit, bool carryOnly,
                                     device FrictionAnchorRecord& record) {
     int a = p.a, b = p.b;
     float r = p.radius;
@@ -3690,7 +4200,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                n);
         if (!(distance < nearest && distance <= FP_REGION_RADIUS_SQUARED * r * r
               && fabs(dot(delta, n)) <= FP_ANCHOR_NORMAL_SEPARATION * r
-              && fabs(dot(offset, n)) <= FP_ANCHOR_PLANE_OFFSET * r && supportGap <= envelope))
+              && fabs(dot(offset, n)) <= FP_ANCHOR_PLANE_OFFSET * r && supportGap <= envelope
+              && !(carryOnly && currentGap > 0.01f * r && supportGap < currentGap - FP_SUPPORT_GAP_SLACK * r)))
             continue;
         float3 carried =
             steel_carried_displacement(steel_world_vector(a, bodyQ, previous[q].displacement.xyz), oldNormal, n)
@@ -3739,12 +4250,14 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     }
     FrictionAnchorRecord next;
     next.anchorA = float4(steel_local_point(a, bodyQ, location), sc.material.x);
-    next.anchorB = float4(steel_local_point(b, bodyQ, location), 0);
-    next.surfaceA = float4(steel_local_point(a, bodyQ, witnessA), 0);
-    next.surfaceB = float4(steel_local_point(b, bodyQ, witnessB), 0);
+    // The unused w components hold the previous solved tangent in canonical body A's frame.
+    float3 carriedImpulse = chosen >= 0 ? float3(previous[chosen].anchorB.w, previous[chosen].surfaceA.w, previous[chosen].surfaceB.w) : float3(0);
+    next.anchorB = float4(steel_local_point(b, bodyQ, location), carriedImpulse.x);
+    next.surfaceA = float4(steel_local_point(a, bodyQ, witnessA), carriedImpulse.y);
+    next.surfaceB = float4(steel_local_point(b, bodyQ, witnessB), carriedImpulse.z);
     next.normal = float4(steel_local_vector(a, bodyQ, n), 0);
     next.displacement = float4(steel_local_vector(a, bodyQ, error), 0);
-    next.meta = int4(1, owner, -1, 0);
+    next.meta = int4(1, owner, -1, chosen >= 0);
     record = next;
     return error;
 }
@@ -3756,6 +4269,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
 // frictionAnchorBeta * displacement / dt. Regions are contiguous.
 #if STEEL_HAS_BODY_DEPENETRATION
 inline float steel_pair_depenetration(constant Params& P, const device float4* bodyMotion, int a, int b) {
+    if (!P.usesBodyCorrectionLimits) return P.maxDepenetrationVelocity;
     float cap = INFINITY;
     if (a >= 0)
         cap = bodyMotion[a].z > 0 ? bodyMotion[a].z : P.maxDepenetrationVelocity;
@@ -3810,7 +4324,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
     FrictionRegions regions;
     steel_newton_friction_plan(P, p, regions);
     bool withPatches = P.newtonFriction == 2;
-    float2 angular = steel_free_rigid_angular(P, bodies[0], pairBodyB[pair], bodyAngular, staticAngular);
+    float2 angular = steel_free_rigid_angular(P, staged[pair], bodies[0], pairBodyB[pair], bodyAngular, staticAngular);
     int persistent = pairIdentity[pair];
     device FrictionPatchPair& history = patches[persistent];
 
@@ -3835,28 +4349,36 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
         XForm identity = {float4(0), float4(0, 0, 0, 1)};
         history.poseA = a >= 0 ? bodyQ[a] : identity;
         history.poseB = b >= 0 ? bodyQ[b] : identity;
-        history.meta = uint4(P.stepIndex, uint(w), 0, 0);
+        history.meta = uint4(P.stepIndex, uint(w), uint(p.flipped), 0);
         history.extra = float4(r, 0, 0, 0);
         for (int k = 0; k < SLOTS_PER_PAIR; k++)
             history.records[k].meta = int4(0, -1, -1, 0);
     }
 
     for (int region = 0; region < regions.count; region++) {
+        #if STEEL_FAMILY_CAPACITY
+        if (count == pairRowOffset[P.pairCount + pair]) break;
+#endif
         int regionStart = count;
         uint normalMask = 0;
         float share = 1.0f / float(max(regions.anchors[region], 1));
         // Anchors in Newton's order (first, then second): a match is consumed.
         float3 anchorError[2] = {float3(0), float3(0)};
         if (withPatches) {
-            for (int k = 0; k < regions.anchors[region]; k++) {
+            for (int k = 0; k < regions.historyAnchors[region]; k++) {
                 int c = regions.anchorContact[2 * region + k];
                 anchorError[k] =
                     steel_friction_anchor(p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
                                           staged[pair].contacts[p.slot[c]], bodyQ, previous, used, previousCount, hasPrevious,
-                                          previousA, previousB, supportGapLimit, history.records[c]);
+                                          previousA, previousB, supportGapLimit, regions.anchors[region] == 0, history.records[c]);
+                if (regions.anchors[region] == 0 && history.records[c].meta.w == 0)
+                    history.records[c].meta.x = 0;
             }
         }
         for (int m = regions.start[region]; m < regions.start[region + 1]; m++) {
+            #if STEEL_FAMILY_CAPACITY
+            if (count == pairRowOffset[P.pairCount + pair]) break;
+#endif
             int c = regions.order[m];
             const device StagedContact& sc = staged[pair].contacts[p.slot[c]];
             float3 nBA = -sc.normal.xyz; // internal B→A
@@ -3878,6 +4400,10 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
 #endif
             rowBlockMeta[gi * 8 + 4] = persistent * WARM_ROWS_PER_PAIR + warmSlot * 3;
             rowType[gi] = ROW_CONTACT;
+#if STEEL_ARTICULATED_TORSION
+            rowBlockMeta[gi * 8 + 5] = regionStart;
+            rowBlockMeta[gi * 8 + 6] = int(pair * SLOTS_PER_PAIR) + p.slot[c];
+#endif
 #if STEEL_OBSERVE
             steel_observed_rows(P, rowBlockMeta)[gi].ids.z = int(pair * SLOTS_PER_PAIR) + p.slot[c];
 #endif
@@ -3923,12 +4449,13 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                                 withPatches      ? location
                                 : sharedFriction ? midpoint
                                                  : witness[1]};
+            // Both tangent rows share endpoints, point velocities and ancestor paths.
+            steel_contact_row<true>(P, w, count, bodies, points, t0, bodyJoint, jointArticulation, jointQdStart,
+                              jointAncestor, artDofStart, artDofCount, artOrigin, jointS, rowBlockMeta, rowJ,
+                              rowPhi, rowMu, rowRest, rowTargetVel, rowParent, rowBodies, false, t1);
             float mu = sc.material.x * share;
             for (int k = 0; k < 2; k++) {
                 gi = w * MAX_ROWS + count;
-                steel_contact_row(P, w, count, bodies, points, dirs[k], bodyJoint, jointArticulation, jointQdStart,
-                                  jointAncestor, artDofStart, artDofCount, artOrigin, jointS, rowBlockMeta, rowJ,
-                                  rowPhi, rowMu, rowRest, rowTargetVel, rowParent, rowBodies);
                 float bias = P.frictionAnchorBeta * dot(error, dirs[k]) / P.dt;
 #if STEEL_HAS_KINEMATIC_ROTATION
                 rowTargetVel[gi] = dot(dirs[k], surface_velocity(staged[pair].motionB, points[1])
@@ -3969,12 +4496,87 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
         }
         if (withPatches) {
             int packedLoad = (regionStart << FP_LOAD_SHIFT) | int(normalMask);
+            if (regions.anchors[region] == 0) {
+                for (int k = 0; k < regions.historyAnchors[region]; k++)
+                    history.records[regions.anchorContact[2 * region + k]].meta.z = -2 - packedLoad;
+            }
             for (int row = regionStart; row < count; row++) {
                 int type = rowType[w * MAX_ROWS + row];
                 if (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)
                     rowBlockMeta[(w * MAX_ROWS + row) * 8 + 5] = packedLoad;
             }
         }
+    }
+}
+
+inline void steel_warm_tangents(float3 n, thread float3& u, thread float3& v) {
+    float3 ref = fabs(n.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
+    u = normalize(cross(ref, n));
+    v = cross(n, u);
+}
+
+// The row seed pass has loaded the contact-matched impulses. Transport each point to
+// its new tangent basis, then override persistent friction anchors from patch history.
+kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const device StagedPair* staged [[buffer(1)]],
+                                   const device int* pairWorld [[buffer(2)]], const device int* pairIdentity [[buffer(3)]],
+                                   const device int* slots [[buffer(4)]], const device int* offsets [[buffer(5)]],
+                                   const device int* counts [[buffer(6)]], const device int* meta [[buffer(7)]],
+                                   const device int* type [[buffer(8)]], const device float* mu [[buffer(9)]],
+                                   device float* lambda [[buffer(10)]], const device FrictionPatchPair* patches [[buffer(11)]],
+                                   device float4* oldNormals [[buffer(12)]], uint pair [[thread_position_in_grid]]) {
+    if (pair >= P.pairCount || offsets[pair] < 0) return;
+    const int w = pairWorld[pair], key = pairIdentity[pair];
+    // Store the timestep with the pair, so restored or branched worlds use
+    // the actual duration of their saved impulses.
+    const float previousDt = oldNormals[key * SLOTS_PER_PAIR].w;
+    const float scale = previousDt > 0 ? P.warmDecay * (P.dt / previousDt) : 0;
+    const uint base = w * MAX_ROWS, end = base + offsets[pair] + counts[pair];
+    for (uint g = base + offsets[pair]; g < end; g++) {
+        if (type[g] != ROW_CONTACT) continue;
+        const int slot = (meta[g * 8 + 4] % WARM_ROWS_PER_PAIR) / 3;
+        int c = 0;
+        while (c < SLOTS_PER_PAIR && (staged[pair].contacts[c].normal.w == 0 || slots[pair * SLOTS_PER_PAIR + c] != slot)) c++;
+        if (c == SLOTS_PER_PAIR) continue;
+        const int index = key * SLOTS_PER_PAIR + slot;
+        float3 n = -staged[pair].contacts[c].normal.xyz, old = oldNormals[index].xyz;
+        oldNormals[index] = float4(n, 0);
+        bool valid = dot(n, old) > 0;
+        float pull = steel_contact_pull(g, meta);
+        lambda[g] = valid ? max(lambda[g] * scale, -pull) : 0;
+        if (g + 2 >= end || type[g + 1] != ROW_FRICTION || type[g + 2] != ROW_FRICTION) continue;
+        float2 seed = 0;
+        if (valid) {
+            float3 oldU, oldV, u, v;
+            steel_warm_tangents(old, oldU, oldV);
+            steel_warm_tangents(n, u, v);
+            float3 impulse = scale * (oldU * lambda[g + 1] + oldV * lambda[g + 2]);
+            seed = float2(dot(u, impulse), dot(v, impulse));
+            float radius = max(0.0f, mu[g + 1] * (lambda[g] + pull)), mag = length(seed);
+            if (mag > radius) seed *= radius / mag;
+        }
+        lambda[g + 1] = seed.x;
+        lambda[g + 2] = seed.y;
+    }
+    oldNormals[key * SLOTS_PER_PAIR].w = P.dt;
+    if (P.newtonFriction != 2) return;
+    const device FrictionPatchPair& history = patches[key];
+    for (int c = 0; c < SLOTS_PER_PAIR; c++) {
+        const device FrictionAnchorRecord& record = history.records[c];
+        if (!record.meta.x || record.meta.z < 0) continue;
+        const uint g = base + record.meta.z;
+        float2 seed = float2(lambda[g], lambda[g + 1]);
+        if (record.meta.w) {
+            float sign = history.meta.z ? -1.0f : 1.0f;
+            float3 n = sign * qrot(history.poseA.q, record.normal.xyz), u, v;
+            steel_warm_tangents(n, u, v);
+            float3 impulse = sign * scale * qrot(history.poseA.q, float3(record.anchorB.w, record.surfaceA.w, record.surfaceB.w));
+            seed = float2(dot(u, impulse), dot(v, impulse));
+        }
+        float radius = max(0.0f, mu[g] * steel_friction_load(P, w, record.meta.z - 1, meta[g * 8 + 5], lambda, meta));
+        float mag = length(seed);
+        if (mag > radius) seed *= radius / mag;
+        lambda[g] = seed.x;
+        lambda[g + 1] = seed.y;
     }
 }
 
@@ -4000,8 +4602,11 @@ kernel void steel_friction_patch_finish(constant Params& P [[buffer(0)]],
     float r = history.extra.x;
     for (int k = 0; k < SLOTS_PER_PAIR; k++) {
         device FrictionAnchorRecord& record = history.records[k];
-        if (record.meta.x == 0 || record.meta.z < 0)
+        if (record.meta.x == 0 || record.meta.z == -1) continue;
+        if (record.meta.z < -1) {
+            if (steel_friction_load(P, w, 0, -2 - record.meta.z, rowLambda, rowBlockMeta) <= 0) record.meta.x = 0;
             continue;
+        }
         int first = record.meta.z;
         uint g0 = w * MAX_ROWS + first;
         float load = steel_friction_load(P, w, rowParent[g0], rowBlockMeta[g0 * 8 + 5], rowLambda, rowBlockMeta);
@@ -4011,6 +4616,14 @@ kernel void steel_friction_patch_finish(constant Params& P [[buffer(0)]],
         }
         float radius = max(rowMu[g0] * load, 0.0f);
         float2 tangent = float2(rowLambda[g0], rowLambda[g0 + 1]);
+        float sign = history.meta.z ? -1.0f : 1.0f;
+        float3 n = sign * qrot(history.poseA.q, record.normal.xyz);
+        float3 ref = fabs(n.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
+        float3 u = normalize(cross(ref, n)), v = cross(n, u);
+        float3 local = qrot(qconj(history.poseA.q), sign * (u * tangent.x + v * tangent.y));
+        record.anchorB.w = local.x;
+        record.surfaceA.w = local.y;
+        record.surfaceB.w = local.z;
         float2 slip = 0;
         for (int axis = 0; axis < 2; axis++) {
             uint gi = g0 + axis;
@@ -4064,13 +4677,29 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         FrictionRegions regions;
         steel_newton_friction_plan(P, p, regions);
         float2 angular =
-            steel_free_rigid_angular(P, pairBodyA[pair], pairBodyB[pair], bodyAngular, staticAngular);
+            steel_free_rigid_angular(P, staged[pair], pairBodyA[pair], pairBodyB[pair], bodyAngular, staticAngular);
         int angularRows = (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0);
         int rows = p.count;
         for (int region = 0; region < regions.count; region++)
             rows += 2 * regions.anchors[region] + (regions.anchors[region] > 0 ? angularRows : 0);
         pairWrench[pair] = 0;
         pairRowCount[pair] = rows;
+#if STEEL_FAMILY_CAPACITY
+        // Four bits per contact in the same order that patch_fill emits its rows.
+        uint widths = 0, index = 0;
+        for (int r = 0; r < regions.count; r++) {
+            int first = regions.anchors[r] > 0 ? regions.anchorContact[2 * r] : -1;
+            if (regions.anchors[r] == 2) first = min(first, regions.anchorContact[2 * r + 1]);
+            for (int k = regions.start[r]; k < regions.start[r + 1]; k++) {
+                const int c = regions.order[k];
+                uint width = 1;
+                for (int j = 0; j < regions.anchors[r]; j++)
+                    if (regions.anchorContact[2 * r + j] == c) width += 2;
+                widths |= (width + (c == first ? angularRows : 0)) << (4 * index++);
+            }
+        }
+        pairRowCount[P.pairCount + pair] = as_type<int>(widths);
+#endif
         return;
     }
     float depenetration = P.maxDepenetrationVelocity;
@@ -4144,12 +4773,24 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
     pairRowCount[pair] = wrench ? (P.frictionEnabled ? 6 : 4) : cnt;
 }
 
+#if STEEL_CAP_WATERMARK
+kernel void steel_constraint_contact_watermark(constant Params& P [[buffer(0)]],
+                                               device atomic_uint* accounting [[buffer(1)]],
+                                               uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    uint count = 0;
+    for (uint w = 0; w < P.worldCount; w++)
+        count += atomic_load_explicit(accounting + P.worldCount + 1 + w, memory_order_relaxed);
+    atomic_fetch_max_explicit(accounting + 2 * P.worldCount + 16, count, memory_order_relaxed);
+}
+#endif
+
 // K3c — per-world serial scan: absolute row offsets per pair, then the
 // velocity-limit tail (kept AFTER contacts to preserve the row order the
 // CPU oracle builds). Serial work is O(pairs + limited dofs) adds.
 kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
                             const device int* worldPairStart [[buffer(1)]],
-                            const device int* pairRowCount [[buffer(2)]],
+                            device int* pairRowCount [[buffer(2)]],
                             device int* pairRowOffset [[buffer(3)]],
                             device int* rowCount [[buffer(4)]],
                             const device int* worldJointStart [[buffer(5)]],
@@ -4169,28 +4810,74 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
                             device int* rowType [[buffer(19)]],
                             device int* rowParent [[buffer(20)]],
                             const device char* pairWrench [[buffer(21)]],
+#if STEEL_FAMILY_CAPACITY
+                            const device int* pairA [[buffer(22)]], const device int* pairB [[buffer(23)]],
+                            const device int* bodyJoint [[buffer(24)]], const device float4* bodyAngular [[buffer(25)]],
+                            const device int* jointChild [[buffer(26)]], const device StagedPair* staged [[buffer(27)]],
+                            device atomic_uint* accounting [[buffer(28)]],
+#endif
                             uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount)
         return;
     int count = rowCount[w]; // limits + closures prefix from K3a
     int demanded = rowCount[P.worldCount + w];
+#if STEEL_FAMILY_CAPACITY
+    const int3 cap = int3(STEEL_DENSE_CAP, STEEL_FREE_CAP, STEEL_PROP_CAP);
+    int3 used = int3(count, 0, 0), requested = int3(demanded, 0, 0), dropped = 0;
+    uint points = 0;
+    bool accepting[3] = {true, true, true};
+#else
     bool acceptingContacts = true;
+#endif
     for (int pair = worldPairStart[w]; pair < worldPairStart[w + 1]; pair++) {
         int need = pairRowCount[pair];
         demanded += need;
         pairRowOffset[pair] = -1;
+#if STEEL_FAMILY_CAPACITY
+        const int a = pairA[pair], b = pairB[pair];
+        const int ja = a >= 0 ? bodyJoint[a] : -1, jb = b >= 0 ? bodyJoint[b] : -1;
+        const int artA = ja >= 0 ? jointArticulation[ja] : -1, artB = jb >= 0 ? jointArticulation[jb] : -1;
+        const bool propagation = P.propagation != 0 && (artA < 0 || artA != artB || P.propagationSameArticulationRows != 0);
+        const int family = propagation ? 2 : ((steel_free_rigid_or_static(a, bodyAngular) && steel_free_rigid_or_static(b, bodyAngular)) ? 1 : 0);
+        requested[family] += need;
+#if STEEL_CAP_WATERMARK
+        for (int k = 0; k < SLOTS_PER_PAIR; k++) points += staged[pair].contacts[k].normal.w != 0;
+#endif
+        if (!accepting[family]) { dropped[family] += need; continue; }
+        if (need == 0)
+#else
         if (!acceptingContacts || need == 0)
+#endif
             continue;
         // Newton's friction keeps a pair's regions whole.
         int block = pairWrench[pair] != 0 || P.newtonFriction != 0 ? need : (P.frictionEnabled ? 3 : 1);
         int remaining = MAX_ROWS - count;
+#if STEEL_FAMILY_CAPACITY
+        remaining = min(remaining, cap[family] - used[family]);
+#endif
         int emit = min(need, (remaining / max(block, 1)) * block);
+#if STEEL_FAMILY_CAPACITY
+        if (P.newtonFriction && remaining < need) {
+            for (uint widths = as_type<uint>(pairRowCount[P.pairCount + pair]); widths; widths >>= 4) {
+                int width = int(widths & 15u);
+                if (emit + width > remaining) break;
+                emit += width;
+            }
+        }
+        pairRowCount[pair] = emit;
+        pairRowOffset[P.pairCount + pair] = count + emit;
+#endif
         if (emit > 0) {
             pairRowOffset[pair] = count;
             count += emit;
         }
-        if (emit < need)
-            acceptingContacts = false;
+#if STEEL_FAMILY_CAPACITY
+        used[family] += emit;
+        dropped[family] += need - emit;
+        if (emit < need) accepting[family] = false;
+#else
+        if (emit < need) acceptingContacts = false;
+#endif
     }
     device float* J = rowJ + w * MAX_ROWS * ROW_STRIDE;
 
@@ -4211,11 +4898,18 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
             float effort = dofParams[3 * P.dofCount + d];
             bool boundedDrive =
                 isfinite(effort) && effort > 0 && dofParams[P.dofCount + d] * P.dt + dofParams[2 * P.dofCount + d] > 0;
+            if (isinf(frac) || (boundedDrive && P.fuseVelocityLimits)) continue;
             if (!boundedDrive && frac > 0 && fabs(vHat[d]) < frac * limit)
                 continue;
             demanded += 2;
-            if (count + 2 > MAX_ROWS)
-                continue;
+#if STEEL_FAMILY_CAPACITY
+            const int family = steel_free_rigid_or_static(jointChild[j], bodyAngular) ? 1 : 0;
+            requested[family] += 2;
+            if (used[family] + 2 > cap[family] || count + 2 > MAX_ROWS) continue;
+            used[family] += 2;
+#else
+            if (count + 2 > MAX_ROWS) continue;
+#endif
             for (int sgn = 0; sgn < 2; sgn++) {
                 uint gi = w * MAX_ROWS + count;
                 device float* Jr = J + count * ROW_STRIDE;
@@ -4238,7 +4932,37 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
         }
     }
     rowCount[w] = count;
+#if STEEL_FAMILY_CAPACITY
+    // Authored family budgets drop complete reservation units and stay inspectable
+    // until reset. Storage overflow continues to use the solver's legacy policy.
+    rowCount[P.worldCount + w] = count;
+    uint overflow = 0;
+    for (int f = 0; f < 3; f++) {
+        if (requested[f] > used[f]) overflow |= 1u << f;
+#if STEEL_ARTICULATED_TORSION
+        device atomic_uint* tally = accounting + 2 * P.worldCount + 17u + 9u * w + 3u * f;
+        atomic_store_explicit(tally, uint(used[f]), memory_order_relaxed);
+        atomic_store_explicit(tally + 1, uint(requested[f]), memory_order_relaxed);
+        atomic_store_explicit(tally + 2, uint(dropped[f]), memory_order_relaxed);
+#endif
+#if STEEL_CAP_WATERMARK
+        device atomic_uint* marks = accounting + 2 * P.worldCount + 1 + 5 * f;
+        atomic_fetch_max_explicit(marks, uint(used[f]), memory_order_relaxed);
+        atomic_fetch_max_explicit(marks + 1, uint(requested[f]), memory_order_relaxed);
+        atomic_fetch_max_explicit(marks + 2, uint(dropped[f]), memory_order_relaxed);
+        if (requested[f] > cap[f]) {
+            atomic_fetch_max_explicit(marks + 3, uint(requested[f] - cap[f]), memory_order_relaxed);
+            atomic_fetch_add_explicit(marks + 4, 1u, memory_order_relaxed);
+        }
+#endif
+    }
+    if (overflow) atomic_fetch_or_explicit(accounting + w, overflow, memory_order_relaxed);
+#if STEEL_CAP_WATERMARK
+    atomic_store_explicit(accounting + P.worldCount + 1 + w, points, memory_order_relaxed);
+#endif
+#else
     rowCount[P.worldCount + w] = demanded;
+#endif
     rowCount[2 * P.worldCount + w] = 0; // impact event flag
 }
 
@@ -5016,6 +5740,9 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
         const device StagedContact& c = staged[pair].contacts[k];
         if (c.normal.w == 0)
             continue;
+        #if STEEL_FAMILY_CAPACITY
+        if (count == pairRowOffset[P.pairCount + pair]) break;
+#endif
         if (count + (P.frictionEnabled ? 3 : 1) > MAX_ROWS)
             continue;
         float3 nBA = -c.normal.xyz; // internal B→A
@@ -5252,6 +5979,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_KINEMATIC_BODIES
                            const device int* articulationFlags [[buffer(22)]],
 #endif
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                           device float* responseScratch [[buffer(23)]],
+#endif
                            uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
     uint i = tid % MAX_ROWS;
@@ -5308,7 +6038,11 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         // H = L^T L (steel_dynamics). The row in factor coordinates is
         // z = L^-T J^T, nonzero only on the ancestors of J's dofs; the
         // response M^-1 J^T is y = L^-1 z.
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+        device float* y = responseScratch + gi * BLOCK_DOFS;
+#else
         float y[BLOCK_DOFS];
+#endif
 #if STEEL_HAS_KINEMATIC_BODIES
         const bool prescribed = (articulationFlags[art] & 16) != 0;
 #else
@@ -5386,8 +6120,12 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         diag += alphaRow;
         rowMuOut[gi] = alphaRow;
     }
-    if (rowType[gi] == ROW_DRIVE)
+    if (rowType[gi] == ROW_DRIVE) {
+#if STEEL_DRIVE_VELOCITY_LIMITS
+        if (P.clampsDrivenVelocities) rowBlockMeta[gi * 8 + 6] = as_type<int>(diag); // unsoftened speed-clamp diagonal
+#endif
         diag += rowMuOut[gi] - (P.newtonIntegrator != 0 ? P.cfm : 0.0f);
+    }
 #if STEEL_HAS_CLOSURE_ROTORS
     if (rowType[gi] == ROW_ROTOR)
         diag += rowMuOut[gi];
@@ -5511,8 +6249,19 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 
 // Only a speculative unilateral row without a timed event needs its target
 // finalized: the position solve determines whether its end gap has closed.
+inline float steel_snapshot_row_velocity(uint gi, const device int* meta,
+                                         const device float* rowJ, const device float* vSnap) {
+    const device float* J = rowJ + gi * ROW_STRIDE;
+    float speed = 0;
+    for (int slot = 0; slot < 2; slot++) {
+        int start = meta[gi * 8 + slot * 2], width = meta[gi * 8 + slot * 2 + 1];
+        for (int k = 0; k < width; k++) speed += J[slot * BLOCK_DOFS + k] * vSnap[start + k];
+    }
+    return speed;
+}
+
 kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
-                               const device int* rowBlockMeta [[buffer(1)]],
+                               device int* rowBlockMeta [[buffer(1)]],
                                const device float* vSnap [[buffer(4)]],
                                device int* rowCount [[buffer(5)]],
                                const device float* rowJ [[buffer(6)]],
@@ -5527,6 +6276,22 @@ kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
     if (w >= P.worldCount || (int)i >= rowCount[w])
         return;
     const uint gi = w * MAX_ROWS + i;
+#if STEEL_ARTICULATED_TORSION
+    if (rowType[gi] == ROW_TORSION) {
+        const int base = int(w) * MAX_ROWS;
+        for (int member = rowBlockMeta[gi * 8 + 6]; member >= 0; member = rowBlockMeta[(base + member) * 8 + 6]) {
+            const uint row = base + member;
+            const float separation = rowPhi[row];
+            if (separation <= END_GAP_SLOP) return;
+            const float speed = steel_snapshot_row_velocity(row, rowBlockMeta, rowJ, vSnap) - rowTargetVel[row];
+            if (separation + P.dt * speed <= END_GAP_SLOP) return;
+        }
+        // No witness reached the surface. The velocity sweep refunds accumulated
+        // spin while continuing to project sliding against the final normal load.
+        rowBlockMeta[gi * 8 + 5] = 0;
+        return;
+    }
+#endif
     float phi = rowPhi[gi];
     if ((rowType[gi] != ROW_CONTACT && rowType[gi] != ROW_JOINT_LIMIT) || phi <= 0
         || (as_type<uint>(rowContactFlags[gi]) & CONTACT_TIMED_TARGET) != 0)
@@ -5537,14 +6302,7 @@ kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
         rowRhsU[gi] += phi / P.dt;
         return;
     }
-    const device float* J = rowJ + gi * ROW_STRIDE;
-    float velocity = 0;
-    for (int slot = 0; slot < 2; slot++) {
-        int start = rowBlockMeta[gi * 8 + slot * 2];
-        int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
-        for (int k = 0; k < width; k++)
-            velocity += J[slot * BLOCK_DOFS + k] * vSnap[start + k];
-    }
+    float velocity = steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vSnap);
     float endGap = phi + P.dt * (velocity - rowTargetVel[gi]);
     if (endGap > END_GAP_SLOP)
         rowRhsU[gi] += phi / P.dt;
@@ -5864,6 +6622,14 @@ inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uin
 }
 
 
+// A cooperative world with more reserved impulses than threadgroup space works
+// directly in its device row buffer. Synchronize that address space between rows.
+#if STEEL_DEVICE_SOLVE_LAMBDAS
+#define STEEL_SOLVE_FENCE (mem_flags::mem_threadgroup | mem_flags::mem_device)
+#else
+#define STEEL_SOLVE_FENCE mem_flags::mem_threadgroup
+#endif
+
 template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas, typename RM, typename RJ, typename RY, typename RF>
 inline void steel_solve_closure_block(int first,
                                       int end,
@@ -5905,7 +6671,7 @@ inline void steel_solve_closure_block(int first,
         residual[a] = jv + rowRhs[ga] + rowMu[ga] * rowLambda[ga];
     }
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 
     if (lane == 0) {
         for (int a = 0; a < n; a++) {
@@ -5934,7 +6700,7 @@ inline void steel_solve_closure_block(int first,
         }
     }
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 
     // Every row in one authored block has the same articulation slots.
     // Sum responses locally; only the SIMD-group variant needs a barrier.
@@ -5943,7 +6709,7 @@ inline void steel_solve_closure_block(int first,
     for (int a = 0; a < n; a++) {
         steel_row_add<Lanes>(gFirst + a, delta[a], rowBlockMeta, rowY, dofBase, lane, v);
         if (Lanes > 1)
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
 #else
     for (int s = 0; s < 2; s++) {
@@ -5965,7 +6731,7 @@ inline void steel_solve_closure_block(int first,
     }
 #endif
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
     if (Lanes > 1)
         simdgroup_barrier(mem_flags::mem_device);
 }
@@ -6526,7 +7292,7 @@ inline void steel_solve_tangents(int first,
         {
             steel_row_add<Lanes>(g0, d0, rowBlockMeta, rowY, dofBase, lane, v);
             if (Lanes > 1)
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(STEEL_SOLVE_FENCE);
             steel_row_add<Lanes>(g0 + 1, d1, rowBlockMeta, rowY, dofBase, lane, v);
         }
 #else
@@ -6545,7 +7311,7 @@ inline void steel_solve_tangents(int first,
 #endif
     }
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 }
 
 // Normal wrench cone: lambda=(N,M_t0,M_t1), generated by (1,v,-u)
@@ -6719,7 +7485,7 @@ void steel_solve_normals(int first,
     for (int a = 0; a < 3; ++a) {
         steel_row_add<Lanes>(rows[a], delta[a], meta, Y, dofBase, lane, v);
         if (Lanes > 1 && a < 2)
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
 #else
     for (int slot = 0; slot < 2; ++slot) {
@@ -6736,7 +7502,7 @@ void steel_solve_normals(int first,
     }
 #endif
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 }
 
 template <typename Lambdas, typename RM, typename RF, typename RI>
@@ -6860,7 +7626,7 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
     for (int a = 0; a < 3; a++) {
         steel_row_add<Lanes>(rows[a], delta[a], meta, Y, dofBase, lane, v);
         if (Lanes > 1 && a < 2)
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
 #else
     for (int slot = 0; slot < 2; slot++) {
@@ -6877,7 +7643,7 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
     }
 #endif
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 }
 
 // Solve one scalar row, or the coupled tangent pair beginning at `i`.
@@ -6907,6 +7673,37 @@ inline void steel_solve_scalar_row(int i,
                                    Velocity v) {
     uint gi = w * MAX_ROWS + i;
     int t = rowType[gi];
+#if STEEL_ARTICULATED_TORSION
+    float torsionLimit = 0;
+    if (t == ROW_TORSION) {
+        // Tangent pairs and spin share a Coulomb budget. Project the tangents
+        // first if a later normal row decreased the support in this sweep.
+        const int base = int(w) * MAX_ROWS, first = rowBlockMeta[gi * 8 + 6];
+        float load = 0, sliding = 0;
+        for (int n = first; n >= 0; n = rowBlockMeta[(base + n) * 8 + 6]) {
+            load += max(rowLambda[base + n], 0.0f);
+            if (n + 2 < i && rowType[base + n + 1] == ROW_FRICTION && rowParent[base + n + 1] == n)
+                sliding += length(float2(rowLambda[base + n + 1], rowLambda[base + n + 2]));
+        }
+        float budget = rowMu[gi] * load;
+        if (sliding > budget) {
+            const float scale = budget / sliding;
+            for (int n = first; n >= 0; n = rowBlockMeta[(base + n) * 8 + 6]) {
+                if (n + 2 >= i || rowType[base + n + 1] != ROW_FRICTION || rowParent[base + n + 1] != n) continue;
+                for (int k = 1; k <= 2; ++k) {
+                    int tangent = base + n + k;
+                    float oldTangent = rowLambda[tangent], next = oldTangent * scale;
+                    if (Lanes > 1) simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+                    steel_row_add<Lanes>(tangent, next - oldTangent, rowBlockMeta, rowY, dofBase, lane, v);
+                    if (lane == 0) rowLambda[tangent] = next;
+                    if (Lanes > 1) simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+                }
+            }
+        } else {
+            torsionLimit = as_type<float>(rowBlockMeta[gi * 8 + 5]) * (budget - sliding);
+        }
+    }
+#endif
     // Rows with no effective mass never reach here (steel_solve_plan, steel_solve_row).
     float diag = rowDiag[gi];
 #if STEEL_FACTOR_ROWS && !STEEL_ROW_TAIL
@@ -6944,6 +7741,11 @@ inline void steel_solve_scalar_row(int i,
         deltaImpulse = neu - old;
 #if STEEL_HAS_MIMICS
     } else if (t == ROW_MIMIC) {
+        deltaImpulse = neu - old;
+#endif
+#if STEEL_ARTICULATED_TORSION
+    } else if (t == ROW_TORSION) {
+        neu = clamp(neu, -torsionLimit, torsionLimit);
         deltaImpulse = neu - old;
 #endif
     } else if (t == ROW_SPIN || t == ROW_ROLLING) {
@@ -7010,7 +7812,7 @@ inline void steel_solve_scalar_row(int i,
 #if STEEL_FACTOR_ROWS
                 // The sibling's entries need not line up with this row's.
                 if (Lanes > 1)
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_barrier(STEEL_SOLVE_FENCE);
 #endif
             }
             deltaImpulse = neu - old;
@@ -7030,7 +7832,7 @@ inline void steel_solve_scalar_row(int i,
             steel_row_add<Lanes>(int(gi), deltaImpulse, rowBlockMeta, rowY, dofBase, lane, v);
     }
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 }
 
 #if STEEL_COUPLED_MODE
@@ -7068,7 +7870,7 @@ inline void steel_solve_contact_cone(int i, uint w, int dofBase, uint lane, cons
         if (delta[r] != 0)
             steel_row_add<Lanes>(int(g + r), delta[r], meta, rowY, dofBase, lane, v);
         if (Lanes > 1)
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
 }
 #endif
@@ -7282,7 +8084,7 @@ inline void steel_lean_row(int i, uint w, int dofBase, uint lane, RM meta, RJ ro
         lambda[gi] = neu;
     steel_row_add<Lanes>(int(gi), neu - old, meta, rows, dofBase, lane, v);
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 }
 template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RF>
 inline void steel_lean_pair(int i, int parent, uint w, int dofBase, uint lane, RM meta, RJ rows, RF diag, RF rhs,
@@ -7310,10 +8112,31 @@ inline void steel_lean_pair(int i, int parent, uint w, int dofBase, uint lane, R
     }
     steel_row_add<Lanes>(int(g0), neu.x - old.x, meta, rows, dofBase, lane, v);
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
     steel_row_add<Lanes>(int(g1), neu.y - old.y, meta, rows, dofBase, lane, v);
     if (Lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
+}
+#endif
+
+#if STEEL_DRIVE_VELOCITY_LIMITS
+// Clamp the driven coordinate through its exact response without changing motor impulse.
+template <int Lanes, typename Velocity, typename RM, typename RJ, typename RY, typename RI>
+inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
+                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v) {
+    if (!P.fuseVelocityLimits || !P.clampsDrivenVelocities) return;
+    for (int i = 0; i < m; ++i) {
+        const uint row = w * MAX_ROWS + i;
+        if (type[row] != ROW_DRIVE) continue;
+        float limit = as_type<float>(meta[row * 8 + 5]);
+        float diagonal = as_type<float>(meta[row * 8 + 6]);
+        if (!(limit > 0 && isfinite(limit) && diagonal > 0)) continue;
+        float speed = steel_row_dot<Lanes>(int(row), meta, J, dofBase, lane, v);
+        if (abs(speed) > limit) {
+            steel_row_add<Lanes>(int(row), (clamp(speed, -limit, limit) - speed) / diagonal, meta, Y, dofBase, lane, v);
+            if (Lanes > 1) simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
+    }
 }
 #endif
 
@@ -7385,7 +8208,13 @@ inline void steel_gs_iterations(int m,
             simdgroup_barrier(mem_flags::mem_device);
     }
 #endif
+#if STEEL_ROW_SCHEDULE
+    for (uint sweep = 0; sweep < iterations * 3; ++sweep) {
+        uint iter;
+        const SteelRowPhase phase = steel_schedule_phase(sweep, iterations, iter);
+#else
     for (uint iter = 0; iter < iterations; iter++) {
+#endif
 #if STEEL_HAS_NESTEROV
         if (P.nesterovMomentum != 0 && iter > 0) {
             float alignment = 0;
@@ -7393,7 +8222,7 @@ inline void steel_gs_iterations(int m,
                 float impulse = rowLambda[w * MAX_ROWS + i];
                 alignment += (impulse - previous[i * historyStride] - extrapolation[i * historyStride]) * extrapolation[i * historyStride];
             }
-            momentumStep = steel_lane_sum<Lanes>(alignment) < 0 ? 0 : momentumStep + 1;
+            momentumStep = steel_lane_sum<Lanes>(alignment) < 0 || (!P.velocityPass && iter == P.frictionStart) ? 0 : momentumStep + 1;
             float momentum = momentumStep > 1 ? float(momentumStep - 1) / float(momentumStep + 2) : 0.0f;
             for (int i = int(lane); i < m; i += Lanes) {
                 uint gi = w * MAX_ROWS + i;
@@ -7418,7 +8247,7 @@ inline void steel_gs_iterations(int m,
                         if (e == 0.0f)
                             continue;
                         steel_row_add<Lanes>(int(w * MAX_ROWS) + i, e, rowBlockMeta, rowY, dofBase, lane, v);
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        simdgroup_barrier(STEEL_SOLVE_FENCE);
                     }
                 }
             }
@@ -7430,6 +8259,18 @@ inline void steel_gs_iterations(int m,
             int2 unit = nextUnit;
             int kind = unit.x & 7, i = unit.x >> 3, parent = unit.y;
             nextUnit = units[w * MAX_ROWS + min(u + 1, unitCount - 1)];
+#if STEEL_ROW_SCHEDULE
+            if (steel_row_phase(rowType[w * MAX_ROWS + i]) != phase) continue;
+#endif
+#if STEEL_LATE_FRICTION
+            if (!P.velocityPass && iter < P.frictionStart) {
+                int type = rowType[w * MAX_ROWS + i];
+                if (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN) continue;
+#if STEEL_COUPLED_MODE
+                if (kind == UNIT_CONTACT_CONE) kind = UNIT_SCALAR;
+#endif
+            }
+#endif
 #if STEEL_EXPERIMENT >= 60 && STEEL_EXPERIMENT <= 70
             // Morph from the inline loop (60) toward the lean helper row, one change a step:
             // 61 + real rhs and diagonal; 62 + entries through steel_row_open / dot / add handles;
@@ -7570,7 +8411,11 @@ inline void steel_gs_iterations(int m,
         // One normal closure block pass finishes the full iteration, after
         // contacts, so contact impulses cannot be its final writer. Further
         // passes remain exactly the public closureExtraIters budget.
-        if (bilStart < bilEnd) {
+        if (bilStart < bilEnd
+#if STEEL_ROW_SCHEDULE
+            && phase == phaseInternal
+#endif
+        ) {
             for (uint e = 0; e <= P.closureExtraIters; e++) {
                 for (int i = bilStart; i < bilEnd;) {
                     uint gi = w * MAX_ROWS + i;
@@ -7585,6 +8430,12 @@ inline void steel_gs_iterations(int m,
                 }
             }
         }
+#if STEEL_DRIVE_VELOCITY_LIMITS
+#if STEEL_ROW_SCHEDULE
+        if (phase == phaseVelocityLimit)
+#endif
+            steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+#endif
     }
 }
 
@@ -7621,11 +8472,11 @@ inline void steel_factor_velocity(bool forward, Velocity v, int dofBase, int nD,
                         wk = fma(L[k * n + i], v[s + i], wk);
                 }
                 if (Lanes > 1)
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_barrier(STEEL_SOLVE_FENCE);
                 if (k >= 0)
                     v[s + k] = wk;
                 if (Lanes > 1)
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_barrier(STEEL_SOLVE_FENCE);
             }
         } else {
             for (int k = 0; k < n; k++) {
@@ -7636,7 +8487,7 @@ inline void steel_factor_velocity(bool forward, Velocity v, int dofBase, int nD,
                 if (lane == 0)
                     v[s + k] = (v[s + k] - sum) / L[k * n + k];
                 if (Lanes > 1)
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_barrier(STEEL_SOLVE_FENCE);
             }
         }
         s += n;
@@ -7687,7 +8538,9 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
                            threadgroup float* sV [[threadgroup(0)]],
                            threadgroup float* sClosure [[threadgroup(1)]],
+#if !STEEL_DEVICE_SOLVE_LAMBDAS
                            threadgroup float* sLambda [[threadgroup(2)]],
+#endif
                            uint tgid [[threadgroup_position_in_grid]],
                            uint threadIndex [[thread_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]],
@@ -7741,7 +8594,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     for (int d = int(lane); d < nD; d += lanes)
         v[d] = vOut[dofBase + d];
     if (lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
 #if STEEL_FACTOR_ROWS
     steel_factor_velocity<lanes>(true, v, dofBase, nD, lane, dofArticulation, artDofStart, artDofCount, artLStart,
                                  Lbuf);
@@ -7769,13 +8622,13 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     const device int2* solveUnits = units;
 #endif
 #if STEEL_MINOR_ROWS
-#elif STEEL_SERIAL_WORLD_DOFS > 0
+#elif STEEL_SERIAL_WORLD_DOFS > 0 || STEEL_DEVICE_SOLVE_LAMBDAS
     device float* lambdas = rowLambda;
 #else
     threadgroup float* worldLambdas = sLambda + int(worldInTg) * MAX_ROWS;
     for (int i = int(lane); i < m; i += lanes)
         worldLambdas[i] = rowLambda[w * MAX_ROWS + i];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(STEEL_SOLVE_FENCE);
     SteelWorldLambdas lambdas = {worldLambdas, w * MAX_ROWS};
 #endif
     // Consume seeded impulses directly in the on-chip world velocity. A
@@ -7794,11 +8647,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
             steel_row_add<lanes>(int(gi), lambda, solveMeta, solveRows, dofBase, lane, v);
 #if STEEL_FACTOR_ROWS
             if (lanes > 1)
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(STEEL_SOLVE_FENCE);
 #endif
         }
         if (lanes > 1)
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
     const uint iterations = P.velocityPass
                                 ? max(P.velocityIterations, rowCount[2 * P.worldCount + w] != 0 ? P.iterations : 0u)
@@ -7824,8 +8677,8 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
     // Scatter the solved velocity and impulses back.
     if (lanes > 1)
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#if STEEL_SERIAL_WORLD_DOFS == 0
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
+#if STEEL_SERIAL_WORLD_DOFS == 0 && !STEEL_DEVICE_SOLVE_LAMBDAS
     for (int i = int(lane); i < m; i += lanes)
         rowLambda[w * MAX_ROWS + i] = worldLambdas[i];
 #endif
@@ -7840,6 +8693,8 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
         atomic_fetch_sub_explicit(resident, 1u, memory_order_relaxed);
 #endif
 }
+
+#undef STEEL_SOLVE_FENCE
 
 // The solve's inputs in world-minor order (STEEL_MINOR_ROWS), one thread an
 // element of row r of world w, writing row * worlds + world: coalesced.
@@ -7967,7 +8822,7 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
     uint normalGi = w * MAX_ROWS + max(normalRow, 0);
     bool invalidHistory = normalRow >= 0 && rowType[normalGi] == ROW_CONTACT
                           && (as_type<uint>(rowContactFlags[normalGi]) & CONTACT_INVALID_HISTORY) != 0;
-    if (invalidHistory) {
+    if (invalidHistory && P.newtonFriction == 0) {
         lambda = 0.0f;
         if (int(i) == normalRow) {
             int normalId = rowBlockMeta[normalGi * 8 + 4];
@@ -7982,9 +8837,9 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
         }
     }
 #if STEEL_ADHESION
-    if (type == ROW_CONTACT) {
+    if (type == ROW_CONTACT && P.newtonFriction == 0) {
         lambda = max(lambda, -steel_contact_pull(gi, rowBlockMeta));
-    } else if (type == ROW_FRICTION && id >= 0 && !invalidHistory) {
+    } else if (type == ROW_FRICTION && id >= 0 && !invalidHistory && P.newtonFriction == 0) {
         const uint tangent = normalGi + 1;
         const int partner = rowBlockMeta[(gi == tangent ? gi + 1 : gi - 1) * 8 + 4];
         const float magnitude = length(float2(lambda, partner >= 0 ? warmStore[partner] : 0.0f));
@@ -8081,6 +8936,19 @@ kernel void steel_warm_store(constant Params& P [[buffer(0)]],
     int id = rowBlockMeta[gi * 8 + 4];
     if (id >= 0)
         warmStore[id] = lambda;
+}
+
+// Newton snapshots the terminal contact impulses; the separate position-pass
+// snapshot still drives integration, observables and closure breakage.
+kernel void steel_newton_warm_store(constant Params& P [[buffer(0)]],
+                                     const device int* meta [[buffer(1)]], const device int* count [[buffer(2)]],
+                                     const device int* type [[buffer(3)]], const device float* lambda [[buffer(4)]],
+                                     device float* store [[buffer(5)]], uint g [[thread_position_in_grid]]) {
+    uint w = g / MAX_ROWS;
+    if (w >= P.worldCount || int(g % MAX_ROWS) >= count[w] || (type[g] != ROW_CONTACT && type[g] != ROW_FRICTION))
+        return;
+    int id = meta[g * 8 + 4];
+    if (id >= 0) store[id] = lambda[g];
 }
 
 // External collision streams carry only the active pair identities. Clear
@@ -8250,7 +9118,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             const device float* bodyMass [[buffer(23)]],
                             const device float4* worldCom [[buffer(24)]],
                             const device float* jointS [[buffer(25)]],
-                            const device float4* centroidalBias [[buffer(26)]],
+                            device float4* centroidalBias [[buffer(26)]],
                             const device float* predictedVelocity [[buffer(27)]],
                             const device float4* kineticCentroidal [[buffer(28)]],
 #endif
@@ -8302,7 +9170,11 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
         } else {
             float3 positionMomentum, finalMomentum, initialMomentum;
             float4 centerMass =
-                steel_centroidal_momenta(P, topo, bodyMass, worldCom, jointS, positionVelocity, finalVelocity, qd, art,
+                steel_centroidal_momenta(P, topo,
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                         centroidalBias + P.articulationCount,
+#endif
+                                         bodyMass, worldCom, jointS, positionVelocity, finalVelocity, qd, art,
                                          positionMomentum, finalMomentum, initialMomentum);
             float theta = steel_drag_time(max(max(P.linearDamping, P.jointAngularDamping), P.angularDamping), dt);
             float3 bias = dt / (1 + theta * P.linearDamping) * centroidalBias[art].xyz;
@@ -8324,6 +9196,9 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
         int t = jointType[j];
         int ds = jointQdStart[j];
         int cs = jointQStart[j];
+#if STEEL_HAS_KINEMATIC_BODIES
+        if (bodyCom[jointChild[j]].w != 0 && (P.newtonIntegrator || !prescribed)) continue;
+#endif
         if (t == JOINT_FIXED)
             continue;
         if (t == JOINT_PRISMATIC || t == JOINT_REVOLUTE) {
@@ -8426,7 +9301,11 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
     }
 #if STEEL_HAS_CENTROIDAL_TRANSLATION
     if (centroidal)
-        steel_centroidal_reconstruct(P, topo, jointXp, jointXc, jointAxis, bodyCom, bodyMass, q, qd, art, targetCenter,
+        steel_centroidal_reconstruct(P, topo,
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                                     centroidalBias + P.articulationCount,
+#endif
+                                     jointXp, jointXc, jointAxis, bodyCom, bodyMass, q, qd, art, targetCenter,
                                      targetMomentum);
 #endif
     bool invalid = false;

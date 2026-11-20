@@ -29,6 +29,28 @@ final class SteelDeviceContactPreparation {
     /// The header of the batch last prepared: [pairs kept, pairs demanded, failure bits, 0].
     private var producerHeader: MTLBuffer?
 
+    /// Cold-start only pairs touching an edited shape. Other contacts retain their
+    /// identities, warm impulses, friction anchors and matcher slots.
+    func invalidateGeometry(shapes: Set<Int>, worlds: Set<Int>) {
+        let keys = keys.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
+        let live = occupied.contents().assumingMemoryBound(to: UInt32.self)
+        let stride = Int(parameters.capacity), rows = SteelWarmLayout.rowsPerPair
+        for w in worlds {
+            for id in (w * stride)..<((w + 1) * stride) where live[id] != 0 &&
+                (shapes.contains(Int(keys[id].x)) || shapes.contains(Int(keys[id].y))) {
+                live[id] = 0
+                memset(solver.bWarmStore.contents() + id * rows * 4, 0, rows * 4)
+                solver.clearPatchHistory(pair: id)
+                if let normals = solver.bNewtonWarmNormals {
+                    memset(normals.contents() + id * SteelMetalSolver.slotsPerPair * 16, 0, SteelMetalSolver.slotsPerPair * 16)
+                }
+            }
+        }
+        let source = solver.model.contactShapeSources
+        let matched = Set(shapes.map { source.indices.contains($0) ? source[$0] : $0 })
+        solver.contactMatcher?.reset(worlds: worlds, shapes: matched)
+    }
+
     /// What the producer's header says about a failed preparation (error bit 1: the header itself).
     var producerFailure: String {
         guard let header = producerHeader?.contents().assumingMemoryBound(to: UInt32.self) else { return "no batch" }
@@ -51,7 +73,8 @@ final class SteelDeviceContactPreparation {
         self.solver = solver
         let device = solver.device
         let constants =
-            "#define WARM_ROWS \(SteelWarmLayout.rowsPerPair)\n"
+            "#define PREP_FATAL_MASK \(solver.capacity.constraintFamilies == nil ? "0xffffffffu" : "0xffffffefu")\n"
+            + "#define WARM_ROWS \(SteelWarmLayout.rowsPerPair)\n"
             + "#define POINT_ROWS \(SteelWarmLayout.pointRowsPerPair)\n"
             + "#define CONTACT_ROWS \(SteelWarmLayout.rowsPerContact)\n"
             + "#define ANCHOR_WORDS \(SteelMetalSolver.patchFrictionAnchorStride / 4)\n"
@@ -132,6 +155,11 @@ final class SteelDeviceContactPreparation {
             shapes: UInt32(model.contactBodyOfShape.count),
             bodiesPerWorld: UInt32(model.bodyCount / max(model.worldCount, 1)),
             hashCapacity: UInt32(hashCapacity))
+    }
+
+    func updateResponse(_ values: [Bool]) {
+        let records = responds.contents().assumingMemoryBound(to: UInt32.self)
+        for (b, moves) in values.enumerated() { records[b] = moves ? 1 : 0 }
     }
 
     func encodeReset(

@@ -224,6 +224,35 @@
     "joint_qd": 1e-05
    }
   },
+  "driven_four_bar": {
+   "basis": "functional",
+   "horizon": 720,
+   "chaotic_after_horizon": false,
+   "accumulated": {
+    "body_pos": 0.002,
+    "body_rot": 0.015,
+    "body_lin_vel": 0.03,
+    "body_ang_vel": 0.1,
+    "joint_q": 0.015,
+    "joint_qd": 0.1
+   },
+   "reproduce": {
+    "body_pos": 1e-06,
+    "body_rot": 5e-06,
+    "body_lin_vel": 0.0001,
+    "body_ang_vel": 0.0001,
+    "joint_q": 5e-06,
+    "joint_qd": 0.0001
+   },
+   "one_step": {
+    "body_pos": 1e-06,
+    "body_rot": 1e-06,
+    "body_lin_vel": 1e-05,
+    "body_ang_vel": 1e-05,
+    "joint_q": 1e-06,
+    "joint_qd": 1e-05
+   }
+  },
   "floating_base": {
    "horizon": 120,
    "chaotic_after_horizon": true,
@@ -421,7 +450,7 @@
    }
   }
  },
- "about": "Per-scene tolerances for comparing a float32 Steel implementation with the goldens, derived by tolerance_study.py: accumulated = free-running comparison of every recorded step up to 'horizon'; reproduce = Newton rerun on another machine or Warp/LLVM build (same numbers); one_step = a single step started from golden row k compared with row k + 1 (every_step study at h = 1). See README.md.",
+ "about": "Per-scene tolerances for comparing a float32 Steel implementation with the goldens, derived by tolerance_study.py: accumulated = free-running comparison of every recorded step up to 'horizon'; reproduce = Newton rerun on another machine or Warp/LLVM build (same numbers); one_step = a single step started from golden row k compared with row k + 1 (every_step study at h = 1). See README.md. The driven_four_bar uses engineering acceptance bounds for a 40 cm mechanism over three seconds and separate reproduction bounds.",
  "derivation": {
   "safety": 10.0,
   "chaos_pos": 0.0001,

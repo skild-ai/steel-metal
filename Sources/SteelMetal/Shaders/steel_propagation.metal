@@ -88,6 +88,9 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
                                const device int* artDofStart [[buffer(26)]],
                                const device int* artDofCount [[buffer(27)]],
                                device int* rowsByArticulation [[buffer(28)]],
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+                               device float* responseScratch [[buffer(29)]],
+#endif
                                uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount)
         return;
@@ -100,7 +103,7 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         uint gi = w * MAX_ROWS + i;
         slotBody[gi] = int2(PROP_DENSE);
         int t = rowType[gi];
-        if (t != ROW_CONTACT && t != ROW_FRICTION && t != ROW_ROLLING && t != ROW_SPIN)
+        if (t != ROW_CONTACT && t != ROW_FRICTION && t != ROW_ROLLING && t != ROW_SPIN && t != ROW_TORSION)
             continue;
         int b0 = rowBodies[gi].x, b1 = rowBodies[gi].y;
         int a0 = b0 >= 0 ? jointArticulation[bodyJoint[b0]] : -1;
@@ -190,7 +193,11 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
                     }
                 }
             }
+#if STEEL_DEVICE_DYNAMICS_SCRATCH
+            device float* y = responseScratch + gi * BLOCK_DOFS;
+#else
             float y[BLOCK_DOFS];
+#endif
             for (int k = 0; k < n; k++)
                 y[k] = J[k];
             for (int k = n - 1; k >= 0; k--)
@@ -397,12 +404,30 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                                 : P.iterations;
     const int bodyCount = worldBodyCount[w];
     const device int4* bodies = bodyList + w * 2 * MAX_ROWS;
+#if STEEL_ROW_SCHEDULE
+    for (uint sweep = 0; sweep < iterations * 3; ++sweep) {
+        uint iter;
+        const SteelRowPhase phase = steel_schedule_phase(sweep, iterations, iter);
+#else
     for (uint iter = 0; iter < iterations; iter++) {
+#endif
         const bool record = iter + 1 == iterations;
+#if STEEL_LATE_FRICTION
+        const bool delayFriction = !P.velocityPass && iter < P.frictionStart;
+#endif
         // Dense rows: limits, drives and same-articulation contacts.
         for (int i = 0; i < m;) {
             uint gi = base + i;
-            if (slotBody[gi].x != PROP_DENSE || rowType[gi] == ROW_VELOCITY_LIMIT) {
+            if (slotBody[gi].x != PROP_DENSE
+#if STEEL_ROW_SCHEDULE
+                || steel_row_phase(rowType[gi]) != phase
+#else
+                || rowType[gi] == ROW_VELOCITY_LIMIT
+#endif
+#if STEEL_LATE_FRICTION
+                || (delayFriction && (rowType[gi] == ROW_FRICTION || rowType[gi] == ROW_ROLLING || rowType[gi] == ROW_SPIN))
+#endif
+            ) {
                 i++;
                 continue;
             }
@@ -411,6 +436,15 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                                     record);
         }
         threadgroup_barrier(mem_flags::mem_device);
+#if STEEL_ROW_SCHEDULE
+        if (phase != phaseContact) {
+#if STEEL_DRIVE_VELOCITY_LIMITS
+            if (phase == phaseVelocityLimit)
+                steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+#endif
+            continue;
+        }
+#endif
         // Private body copies and the sweep's starting impulses.
         for (int k = int(tid); k < bodyCount * BLOCK_DOFS; k += int(threads)) {
             int4 entry = bodies[k / BLOCK_DOFS];
@@ -431,10 +465,15 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             int end = steel_unit_end(i, m, w, rowType, rowParent);
             SteelPropVelocity view = steel_prop_view(gi, dofBase, nD, rowBlockMeta, slotBody, bodyVelocity);
             SteelPropMeta meta{rowBlockMeta, nD};
-            while (i < end)
+            while (i < end) {
+#if STEEL_LATE_FRICTION
+                const int type = rowType[base + i];
+                if (delayFriction && (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)) { i++; continue; }
+#endif
                 i = steel_solve_row<32>(i, end, w, dofBase, lane, P, meta, rowJ, rowYSplit, rowDiagSplit,
                                         rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
                                         rowStaticMu, patchAnchors, view, record);
+            }
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Tree propagation: the sweep's impulse change with the exact response.
@@ -442,6 +481,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
         steel_prop_apply_rows(w, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
                               delta);
         threadgroup_barrier(mem_flags::mem_device);
+#if !STEEL_ROW_SCHEDULE
         for (int i = 0; i < m; i++) {
             if (rowType[base + i] != ROW_VELOCITY_LIMIT)
                 continue;
@@ -449,6 +489,10 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                                 rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                 record);
         }
+#if STEEL_DRIVE_VELOCITY_LIMITS
+        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+#endif
         threadgroup_barrier(mem_flags::mem_device);
+#endif
     }
 }

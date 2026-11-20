@@ -8,18 +8,19 @@ import SteelMetal
 /// in colors. The colored step collides hulls, so boxes, cylinders and cones go over as their
 /// hulls, and spheres and capsules as their analytic form next to a hull that bounds them.
 extension SceneCompiler {
-    public static func coloredInput(_ description: SceneDescription) throws -> ColoredSceneInput {
+    public static func coloredInput(_ source: SceneDescription) throws -> ColoredSceneInput {
+        let description = try source.resolvingPassthroughBodies().expandingHeightfields()
         let builder = CompileBuilder(description: description, options: SceneCompileOptions())
         do { try description.validate() } catch let error as SceneDescriptionError {
             throw builder.fail(.malformed, error.path, error.message)
         }
-        guard description.worldCount == 1 else {
-            throw builder.fail(
-                .worlds, "worldCount", "the colored step runs one world; the description has \(description.worldCount)")
-        }
+        // A combined scene can contain different local trees. Its broad phase filters by shape
+        // world. The shared prescribed body keeps one pose, twist and contact identity.
         let topology = try builder.deriveTopology()
         var input = ColoredSceneInput(name: description.name)
+        input.localWorldCount = description.worldCount
         input.gravity = description.gravity
+        input.localWorldGravities = description.worldGravities
         input.framesPerSecond = 1 / description.timing.frameDuration
         input.substeps = description.timing.substeps
         let solver = description.solver.options
@@ -52,7 +53,10 @@ extension SceneCompiler {
         input.bodies = description.bodies.enumerated().map { b, source in
             var body = ColoredSceneInput.Body(
                 mass: source.mass, inertia: source.inertia, centreOfMass: source.centerOfMass, pose: pose(bodyPose[b]))
+            body.world = source.world
+            body.passthroughTwist = source.passthrough?.twist
             body.kinematic = source.kinematic
+            body.sourceGravity = source.sourceGravity
             body.gravityDisabled = !source.affectedByGravity
             body.linearDamping = source.linearDamping
             body.angularDamping = source.angularDamping ?? Double(solver.angularDamping)
@@ -94,12 +98,11 @@ extension SceneCompiler {
                     (packed.stiffness, packed.damping, packed.targetVelocity) = (
                         drive.stiffness, drive.damping, drive.targetVelocity
                     )
-                    if drive.stiffness > 0 || drive.damping > 0 {
-                        let useRow = drive.maxForce != nil && !drive.clampsExplicitEffort
-                        packed.effort = drive.maxForce ?? 0
-                        packed.driveAsRow = useRow
-                        bounded = bounded || useRow
-                    }
+                    let useRow = drive.maxForce != nil && !drive.clampsExplicitEffort
+                    packed.effort = drive.maxForce ?? 0
+                    packed.driveAsRow = useRow
+                    packed.clampsExplicitDriveEffort = drive.clampsExplicitEffort
+                    bounded = bounded || (useRow && (drive.stiffness > 0 || drive.damping > 0))
                     if k < joint.targetCoordinates.count, source.kind.coordinateCount == source.kind.dofCount {
                         joint.targetCoordinates[k] = drive.targetPosition
                     }
@@ -117,9 +120,10 @@ extension SceneCompiler {
             // A free root moves with its body's twist, every other joint with its rates.
             if let velocity = source.velocity, velocity.contains(where: { $0 != 0 }) {
                 if source.kind == .free, source.parent == nil {
+                    let axes = source.parentFrame.rotation
                     input.bodies[source.child].twist = (
-                        SIMD3(velocity[0], velocity[1], velocity[2]), SIMD3(velocity[3], velocity[4], velocity[5])
-                    )
+                        axes.act(SIMD3(velocity[0], velocity[1], velocity[2])),
+                        axes.act(SIMD3(velocity[3], velocity[4], velocity[5])))
                 } else {
                     joint.rates = velocity
                 }
@@ -143,9 +147,6 @@ extension SceneCompiler {
         }
 
         for (i, source) in description.shapes.enumerated() {
-            if source.body != nil, source.geometry == .plane {
-                throw builder.fail(.plane, "shapes[\(i)] (\(source.name))", "a plane on a moving body")
-            }
             let body = source.body ?? -1, friction = source.material.friction, frame = pose(source.pose)
             func hullShape(_ geometry: ColoredSceneInput.Geometry, _ hull: ConvexHull) -> ColoredSceneInput.Shape {
                 var shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: geometry, friction: friction)
@@ -156,8 +157,11 @@ extension SceneCompiler {
             }
             var shape: ColoredSceneInput.Shape
             switch source.geometry {
+            case .rectangularPlane(let h):
+                shape = input.box(body: body, pose: frame, halfExtents: SIMD3(h, 0), friction: friction)
             case .plane:
                 shape = ColoredSceneInput.plane(pose: frame, friction: friction)
+                shape.body = body
             case .sphere(let radius):
                 shape = input.sphere(body: body, pose: frame, radius: radius, friction: friction)
             case .capsule(let radius, let halfLength):
@@ -165,24 +169,29 @@ extension SceneCompiler {
                     body: body, pose: frame, radius: radius, halfHeight: halfLength, friction: friction)
             case .box(let half):
                 shape = input.box(body: body, pose: frame, halfExtents: half, friction: friction)
-            case .cylinder(let radius, let halfLength):
-                let points = CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: false)
-                shape = hullShape(.cylinder, try ConvexHullBuilder.hull(of: points))
-            case .cone(let radius, let halfLength):
-                let points = CompileBuilder.prismPoints(radius: radius, halfLength: halfLength, apex: true)
-                shape = hullShape(.cone, try ConvexHullBuilder.hull(of: points))
+            case let .cylinder(r, h, b):
+                shape = input.curved(body: body, pose: frame, kind: .cylinder, size: SIMD3(r, h, b), friction: friction)
+            case let .cone(r, h):
+                shape = input.curved(body: body, pose: frame, kind: .cone, size: SIMD3(r, h, 0), friction: friction)
+            case let .ellipsoid(r):
+                shape = input.curved(body: body, pose: frame, kind: .ellipsoid, size: r, friction: friction)
+            case .heightfield:
+                throw builder.fail(.malformed, "shapes[\(i)]", "heightfield must be decomposed before packing")
             case .convexHull(let given):
                 shape = hullShape(.convexHull, given)
             }
+            shape.sourceShape = source.sourceShape
+            shape.terrainContactGrid = source.terrainContactGrid
             shape.gap = source.gap
+            shape.surfaceMargin = source.surfaceMargin
             shape.adhesion = source.adhesion
+            shape.torsionRadius = source.minTorsionalPatchRadius
             shape.restitution = source.material.restitution
             shape.torsionalFriction = source.material.torsionalFriction
             shape.rollingFriction = source.material.rollingFriction
-            shape.contactDimension =
-                source.material.rollingFriction > 0 ? 6 : (source.material.torsionalFriction > 0 ? 4 : 3)
+            shape.contactDimension = source.material.angular.resolvedDimension
             shape.group = source.collisionGroup
-            shape.reductionKey = [shape.friction, shape.restitution, shape.torsionalFriction, shape.rollingFriction]
+            shape.world = builder.shapeWorld(source)
             input.shapes.append(shape)
         }
         input.excludedShapePairs = description.excludedShapePairs.map { ($0.a, $0.b) }

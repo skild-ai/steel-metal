@@ -7,12 +7,21 @@ import SteelMetal
 /// contact producer when the built-in narrow phase cannot represent the scene's collision geometry
 /// (Documentation/Assets.md lists what is compiled and what is rejected).
 public enum SceneCompiler {
-    /// Sides of the prism a cylinder collides as (and of a cone's base): radial error
-    /// `1 - cos(pi / 24)` = 0.86 % of the radius between the sampled azimuths.
-    public static let cylinderSides = 24
-    /// Hull vertex budget both producers accept: the CPU oracle's convex narrow phase takes at most
-    /// 64, the Metal producer 256 (`ConvexAssetLimits.maximumVerticesPerHull`).
-    public static let defaultMaxHullVertices = 64
+    /// Compile heterogeneous local worlds as independently step-able regular solver models. Each
+    /// model retains its own coordinate and contact layout. Use `compile` for a uniform GPU batch.
+    public static func compileIndependentWorlds(
+        _ description: SceneDescription, options: SceneCompileOptions = SceneCompileOptions()
+    ) throws -> [CompiledScene] {
+        guard description.worldCount > 0 else { throw SceneDescriptionError("worldCount", "must be at least 1") }
+        return try (0..<description.worldCount).map { world in
+            var options = options
+            options.sourceWorld = world
+            return try compile(description, options: options)
+        }
+    }
+
+    /// Raw hulls retain their support vertices unless the caller chooses an approximation budget.
+    public static let defaultMaxHullVertices = SceneCollider.maximumRawHullVertices
 
     /// Compiles `description`. When the result's `contacts` is not nil, the solver must take its
     /// contacts from SteelCollision's producer built from it (see `SceneContactSource`).
@@ -23,7 +32,8 @@ public enum SceneCompiler {
         _ description: SceneDescription,
         options: SceneCompileOptions = SceneCompileOptions()
     ) throws -> CompiledScene {
-        var builder = CompileBuilder(description: description, options: options)
+        let input = try options.sourceWorld.map { try description.localWorld($0) } ?? description
+        var builder = CompileBuilder(description: try input.resolvingPassthroughBodies().expandingHeightfields(), options: options)
         return try builder.build()
     }
 }
@@ -88,12 +98,14 @@ struct CompileBuilder {
         do { try d.validate() } catch let error as SceneDescriptionError {
             throw fail(.malformed, error.path, error.message)
         }
+        if let global = d.bodies.firstIndex(where: { $0.world < 0 }) {
+            throw fail(.worlds, "bodies[\(global)]", "shared moving bodies require local-world compilation or a combined colored scene")
+        }
         let worldCount = d.worldCount
         if d.solver.solveMode == .colored && d.solver.articulatedContactResponse != .propagation {
             throw fail(.solverOption, "solver.articulated_contact_response", "colored solve mode requires propagation")
         }
         var solverOptions = d.solver.options
-        try checkBodies()
         let frames = d.bodies.map { BodyFrame(axes: PrincipalAxes(rowMajor: $0.inertia)) }
         let topology = try deriveTopology(groupBilateralRoots: solverOptions.enableBilateralPreelimination)
 
@@ -105,8 +117,6 @@ struct CompileBuilder {
         } else {
             let p = try planProducerShapes(frames: frames)
             plan.margin = p.margin
-            plan.angularFriction = p.angularFriction
-            plan.groundAngularFriction = p.groundAngularFriction
             producerPlan = p
         }
         solverOptions.contactMargin = plan.margin
@@ -140,9 +150,28 @@ struct CompileBuilder {
             articulations: worlds[0].articulations, worlds: worldCount,
             gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures,
             allowWorldRootForest: solverOptions.enableBilateralPreelimination)
+        if !d.worldGravities.isEmpty { try model.setWorldGravity(d.worldGravities.map(SIMD3<Float>.init)) }
         let bodiesPerWorld = worlds[0].sceneBody.count
         let jointsPerWorld = worlds[0].sceneJoint.count
         writePerWorldValues(worlds, into: &model, bodiesPerWorld: bodiesPerWorld, jointsPerWorld: jointsPerWorld)
+        if source == .builtIn {
+            for (w, world) in worlds.enumerated() {
+                for (i, b) in world.sceneBody.enumerated() {
+                    guard let s = plan.bodyShape[b]?.sceneShape, d.shapes[s].material.contactDimension != nil else { continue }
+                    model.builtinAngularMaterial[w * bodiesPerWorld + i] = d.shapes[s].material.angular
+                }
+            }
+            model.bodyContactGaps = worlds.flatMap { world in
+                world.sceneBody.map { body in plan.bodyShape[body].map { Float(d.shapes[$0.sceneShape].gap) } }
+            }
+        }
+        if source == .builtIn, d.shapes.contains(where: { $0.minTorsionalPatchRadius != 0 }) {
+            model.bodyTorsionRadius = worlds.flatMap { world in
+                world.sceneBody.map { body in
+                    Float(plan.bodyShape[body].map { d.shapes[$0.sceneShape].minTorsionalPatchRadius } ?? 0)
+                }
+            }
+        }
         if source == .builtIn, d.shapes.contains(where: { $0.adhesion > 0 }) {
             model.bodyAdhesion = worlds.flatMap { world in
                 world.sceneBody.map { body in
@@ -223,18 +252,30 @@ struct CompileBuilder {
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions
         var steelBodyOfSceneBody = [Int](repeating: -1, count: d.bodies.count)
-        for (g, sb) in sceneBodyOfSteelBody.enumerated() { steelBodyOfSceneBody[sb] = g }
+        for (g, sb) in sceneBodyOfSteelBody.enumerated() {
+            steelBodyOfSceneBody[sb] = g
+            if let state = d.bodies[sb].passthrough { model.passthroughTwists[g] = state.twist }
+        }
+
+        if d.bodies.contains(where: { $0.sourceGravity != nil }) {
+            model.articulationGravities = model.articulationWorld.indices.map { art in
+                let root = Int(model.jointChild[Int(model.articulationJointStart[art])])
+                let local = Int(model.articulationWorld[art])
+                let uniform = d.worldGravities.isEmpty ? d.gravity : d.worldGravities[local]
+                return SIMD3<Float>(d.bodies[sceneBodyOfSteelBody[root]].sourceGravity ?? uniform)
+            }
+        }
 
         var contacts: RigidContactBinding?
         if let producerPlan {
             model.groundEnabled = false
-            // External streams carry no angular coefficients for static geometry: the static side
-            // counts as the ground's (Documentation/Friction.md).
-            model.groundAngularFriction = producerPlan.groundAngularFriction
             contacts = try contactBinding(
                 producerPlan, localBodies: worlds[0].sceneBody,
                 options: solverOptions, model: &model)
         } else {
+            model.contactShapeOfBody = worlds[0].sceneBody.map { b in
+                plan.bodyShape[b].map { Int32($0.sceneShape) } ?? -1
+            }
             try applyStatics(plan, model: &model)
         }
         model.authoredAngularDamping = 0  // free roots only, through SteelOptions.angularDamping
@@ -242,9 +283,17 @@ struct CompileBuilder {
 
         var worldOfCoord = [Int](repeating: 0, count: steelCoordOfSceneCoord.count)
         var worldOfDof = [Int](repeating: 0, count: steelDofOfSceneDof.count)
-        var quats: [Int] = []
+        var quats: [Int] = [], closureCoordinates: [Int: Float] = [:], closureRates: [Int: Float] = [:]
         for (j, joint) in d.joints.enumerated() {
             let w = bodyWorld(joint.child)
+            if joint.isLoopClosure {
+                for (k, value) in (joint.position ?? joint.kind.neutralCoordinates).enumerated() {
+                    closureCoordinates[coordStarts[j] + k] = Float(value)
+                }
+                for (k, value) in (joint.velocity ?? []).enumerated() {
+                    closureRates[dofStarts[j] + k] = Float(value)
+                }
+            }
             for c in coordStarts[j]..<coordStarts[j + 1] { worldOfCoord[c] = w }
             for k in dofStarts[j]..<dofStarts[j + 1] { worldOfDof[k] = w }
             switch joint.kind {
@@ -266,6 +315,7 @@ struct CompileBuilder {
             sceneBodyOfSteelBody: sceneBodyOfSteelBody, steelBodyOfSceneBody: steelBodyOfSceneBody,
             sceneJointOfSteelJoint: sceneJointOfSteelJoint,
             steelCoordOfSceneCoord: steelCoordOfSceneCoord, steelDofOfSceneDof: steelDofOfSceneDof,
+            closureCoordinates: closureCoordinates, closureRates: closureRates,
             worldOfSceneCoord: worldOfCoord, worldOfSceneDof: worldOfDof, sceneQuaternionStarts: quats,
             principalRotation: sceneBodyOfSteelBody.map { frames[$0].rotationFloat }, contacts: contacts,
             jointNames: d.joints.map(\.name), bodyNames: d.bodies.map(\.name),
@@ -281,8 +331,9 @@ struct CompileBuilder {
             for art in world.articulations {
                 for joint in art.joints {
                     let g = w * jointsPerWorld + localJoint
-                    let freeRoot = joint.type == .free && joint.parent < 0
-                    model.jointXp[g] = freeRoot ? .identity : joint.parentAnchor
+                    // Description coordinates are relative to the joint, including a world-rooted
+                    // free joint. Its parent frame remains independent of its initial coordinates.
+                    model.jointXp[g] = joint.parentAnchor
                     model.jointXc[g] = joint.childAnchor
                     model.jointAxis[g] = simd_normalize(joint.axis)
                     if joint.type == .d6 {

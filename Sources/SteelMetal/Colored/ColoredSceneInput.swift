@@ -18,6 +18,8 @@ public struct ColoredSceneInput: Sendable {
     }
 
     public struct Body: Sendable {
+        /// Authored Newton world; a global body belongs to world -1.
+        public var world = 0
         public var mass: Double
         /// Inertia about the centre of mass in the body frame, row-major 3 x 3.
         public var inertia: [Double]
@@ -29,7 +31,14 @@ public struct ColoredSceneInput: Sendable {
         public var twist: (linear: SIMD3<Double>, angular: SIMD3<Double>)?
         /// A prescribed twist and infinite mass.
         public var kinematic = false
+        /// Analytic surfaces may advance their pose from their twist. Authored Newton bodies keep the input pose.
+        var advancesKinematicPose = false
+        /// Output-only twist for a Newton body outside every articulation.
+        public var passthroughTwist: SteelBodyTwist?
+        package var sourceGravity: SIMD3<Double>?
         public var gravityDisabled = false
+        /// World-frame force and torque at the centre of mass at the start of the scene.
+        public var appliedWrench = SteelSpatialForce()
         public var angularDamping = 0.05
         public var linearDamping = 0.0
         /// Speed caps; negative for none.
@@ -164,13 +173,19 @@ public struct ColoredSceneInput: Sendable {
         public var body: Int
         /// The shape's frame in its body's frame.
         public var pose: Pose
+        /// Source shape for contact observations when a collision shape has several leaves.
+        public var sourceShape: Int?
+        public var terrainContactGrid: SteelTerrainContactGrid?
         public var geometry: Geometry
         /// The index of the shape's hull in `hulls`; every shape but a plane has one.
         public var hull: Int?
         /// A sphere's or capsule's analytic form, next to its hull.
         public var round: Round?
+        /// Dimensions for the analytic convex support map. The hull only bounds these shapes.
+        public var curvedScale: SIMD3<Double>?
         public var friction: Double
         public var gap = 0.001
+        public var surfaceMargin = 0.0
         /// Pull per contact point [N], summed over the two shapes.
         public var adhesion = 0.0
         public var restitution = 0.0, torsionalFriction = 0.0, rollingFriction = 0.0
@@ -182,12 +197,15 @@ public struct ColoredSceneInput: Sendable {
         public var torsionRadius = 0.0
         /// 0 meets nothing; a positive group meets itself and negative groups; a negative group
         /// meets everything but itself.
+        public var collidesWithSharedGeometry = true
         public var group = -1
         /// The world the shape is in; negative: every world.
         public var world = -1
         /// Shapes of one body with the same key share a contact-reduction group. Front ends that
         /// tell apart an unset material value from a zero put that in the key.
         public var reductionKey: [Double?] = []
+        /// Authored coefficient identity when the source format distinguishes missing values from zero.
+        public var authoredMaterial: ColoredMaterialKey?
 
         public init(body: Int, pose: Pose, geometry: Geometry, friction: Double) {
             self.body = body
@@ -202,13 +220,18 @@ public struct ColoredSceneInput: Sendable {
 
     /// Solver settings, with the values an unset one takes.
     public struct Options: Sendable {
+        public var deterministic: SteelDeterminism = .notGuaranteed
+        public var massMatrixInterval = 1
         public var jointLimits = false, jointFriction = false, jointVelocityLimits = false
         /// Whether a velocity limit joins the dof's other rows or is a row of its own.
         public var fusedVelocityLimits = true
         public var velocityLimitActivationFraction = 0.0
         /// The gap at which a joint limit becomes active; nil: 0.05 with a closing-speed rule.
         public var jointLimitActivationGap: Double?
+        public var jointLimitActivationSpeedScale: Double?
         public var driveRows = false, activeVelocityDrives = false
+        /// Newton applies passive damping as a generalized force on the current joint rate.
+        public var usesNewtonIntegration = false
 
         public var frictionMode = FrictionMode.fixedNormal
         /// Last-substep force outputs to retain.
@@ -220,7 +243,7 @@ public struct ColoredSceneInput: Sendable {
         public var frictionScale = 1.0
         /// Position iterations with friction, counted from the last; negative: all of them.
         public var frictionPositionIterations = -1.0
-        public var frictionGapMax = 1e30
+        public var frictionGapMax = Double.infinity
         /// Torsional and rolling friction on articulated contacts, its cone and creep speed.
         public var articulatedAngularFriction = false, pyramidalAngularCone = false
         public var angularFrictionCreepSpeed = 0.0
@@ -237,20 +260,29 @@ public struct ColoredSceneInput: Sendable {
         public var speculativeScale = 1.0, gapGate = 1e30
         public var contactReductionPolicy: SteelContactReductionPolicy = .spatialExtremes
         public var bodyPairCellSize = 0.06
+        public var reduceHeightfieldContacts = true
+        public var speculativeContactGapMax: Float?
+        public var contactMatching: SteelContactMatching = .disabled
+        public var matchPositionThreshold: Float = 0.0005, matchNormalDotThreshold: Float = 0.995
+        public var matchBodyFrame = false
         /// How soft a closure is: its compliance as a fraction of its bodies' response.
         public var closureCompliance = 0.02
 
         public var momentum = false
         /// Place contacts between links of one articulation in the colored propagation sweep.
         public var propagationSameArticulationRows = false
+        public var propagationColorOrder: SteelPropagationColorOrder = .native
         public var contactsThenJoints = false
         public var velocityIterations = 0.0
 
         public var sleeping = false
+        public var sleepSkipConstraints = true
         public var sleepRequiresPhysicalSupport = false
         public var sleepLinearThreshold = 0.05, sleepAngularThreshold = 0.15, sleepQuietTime = 0.5
 
         /// Capacities of the working buffers; nil: sized from the scene (`ColoredScenePacker.Capacities`).
+        public var constraintFamilies: SteelConstraintFamilyLimits?
+        public var constraintFamilyResponse: SteelArticulatedContactResponse = .propagation
         public var maxPairs: Int?, maxContacts: Int?, maxBodyPairs: Int?, maxArticulationRows: Int?
         /// Whether the host sequences the step over many threadgroups; nil: by the scene's size.
         public var sequenced: Bool?
@@ -318,6 +350,9 @@ public struct ColoredSceneInput: Sendable {
     public enum Dragging: Sendable { case none, undriven, all }
 
     public var name: String
+    /// Local worlds sharing this packed scene, before any independent batch replication.
+    public var localWorldCount = 1
+    public var localWorldGravities: [SIMD3<Double>] = []
     public var gravity = SIMD3<Double>(0, 0, -9.81)
     public var framesPerSecond = 60.0
     public var substeps = 1, iterations = 1
@@ -339,6 +374,8 @@ public struct ColoredSceneInput: Sendable {
     public var hulls: [Hull] = []
     /// Pairs of shapes that never collide; of the first copy when there are `replicas`.
     public var excludedShapePairs: [(Int, Int)] = []
+    /// SteelCore uses group zero for shared geometry. Newton uses signed groups and disables zero.
+    package var usesNativeCollisionGroups = false
     /// Copies of one scene held side by side (`replicated(worlds:)`): bodies, joints, closures and
     /// shapes are listed copy by copy in the same order, hulls and baked targets are those of one
     /// copy, and shapes of different copies never meet.
@@ -374,7 +411,15 @@ extension ColoredSceneInput {
                 qd += joint.rates.isEmpty ? [Float](repeating: 0, count: joint.dofs.count) : joint.rates.map(Float.init)
             }
         }
-        return SteelState(q: q, qd: qd, targetPos: targets, targetVel: targetRates)
+        var state = SteelState(q: q, qd: qd, targetPos: targets, targetVel: targetRates)
+        let shared = bodies.prefix(sharedBodies ?? bodies.count)
+        if shared.contains(where: { $0.appliedWrench != SteelSpatialForce() }) {
+            state.bodyWrenches = shared.flatMap { body -> [Float] in
+                let w = body.appliedWrench
+                return [w.force.x, w.force.y, w.force.z, w.torque.x, w.torque.y, w.torque.z]
+            }
+        }
+        return state
     }
 
     /// Which bodies a pull may act on: free bodies, and the links of an articulation that a joint

@@ -60,6 +60,20 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->sleep_quiet_time = -1.0f;
 }
 
+void steel_solver_overrides_init(steel_solver_overrides* options) {
+    if (!options) return;
+    *options = (steel_solver_overrides){
+        .struct_size = sizeof *options, .contact_warmstart = -1, .contact_warmstart_decay = -1,
+        .friction_anchor_beta = -1, .contact_friction_position_iterations = -2, .contact_friction_gap_max = NAN,
+        .contact_compliance = -1, .row_schedule = -1, .propagation_color_order = -1,
+        .sleep_skip_constraints = -1, .contact_gap_gate = NAN, .joint_limit_activation_gap = NAN, .fuse_joint_velocity_limits = -1,
+        .free_rigid_torsional_friction = NAN, .free_rigid_rolling_friction = NAN,
+        .update_mass_matrix_interval = -1, .deterministic = -1,
+        .body_pair_reduction = -1, .reduce_heightfield_contacts = -1, .body_pair_cell_size = NAN,
+        .speculative_contact_gap_max = NAN, .contact_matching = -1, .contact_matching_body_frame = -1, .contact_matching_pos_threshold = NAN, .contact_matching_normal_dot_threshold = NAN,
+    };
+}
+
 void steel_shape_desc_init(steel_shape_desc* desc) {
     if (!desc)
         return;

@@ -10,12 +10,18 @@ using namespace metal;
 // dispatch the convex kernel.
 // ============================================================================
 
+// Sphere and capsule support points lie on their center or segment. Their swept
+// radius is reapplied along the current world normal when the solver refreshes a contact.
+inline float contact_core_radius(uint type, float4 size) {
+    return type == SHAPE_SPHERE ? 0.5f * size.x : (type == SHAPE_CAPSULE ? size.y : 0.0f);
+}
+
 inline void npWriteManifold(device ContactManifold& m,
                             thread const NPPair& p,
                             thread const NPPairContacts& found,
                             bool roundA,
                             bool roundB,
-                            device const float2* colliderFriction, // static, dynamic
+                            device const float4* colliderFriction, // static, dynamic
                             constant CollisionParams& P) {
     m.colliders = uint4(p.ia, p.ib, 0u, 0u);
     if (found.count == 0) {
@@ -27,12 +33,16 @@ inline void npWriteManifold(device ContactManifold& m,
     m.header =
         uint4(p.ba, p.bb, uint(found.count), (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
     m.normalFriction = float4(-found.normalBA, dynamicFriction);
-    m.material = float4(staticFriction, 0, 0, 0);
+    const float radiusA = contact_core_radius(p.stA, p.shapeA);
+    const float radiusB = contact_core_radius(p.stB, p.shapeB);
+    m.material = float4(staticFriction, radiusA + colliderFriction[p.ia].z, radiusB + colliderFriction[p.ib].z, 0);
     float4 qAc = q_conj(p.qBodyA);
     float4 qBc = q_conj(p.qBodyB);
     for (int i = 0; i < found.count; i++) {
-        float3 rA = roundA ? (found.contacts[i].xA - p.bodyPA) : q_rotate(qAc, found.contacts[i].xA - p.bodyPA);
-        float3 rB = roundB ? (found.contacts[i].xB - p.bodyPB) : q_rotate(qBc, found.contacts[i].xB - p.bodyPB);
+        const float3 offsetA = (found.contacts[i].xA - p.bodyPA) + radiusA * found.normalBA;
+        const float3 offsetB = (found.contacts[i].xB - p.bodyPB) - radiusB * found.normalBA;
+        float3 rA = roundA ? offsetA : q_rotate(qAc, offsetA);
+        float3 rB = roundB ? offsetB : q_rotate(qBc, offsetB);
         m.anchorA[i] = float4(rA, as_type<float>(found.contacts[i].feature));
         m.anchorB[i] = float4(rB, 0.0f);
     }
@@ -52,7 +62,7 @@ inline void npCollidePass(device const float4* posLin,
                           device const float4* shape, // xyz size, w bounding radius
                           device const float4* colliderLocalPosition,
                           device const float4* colliderLocalRotation,
-                          device const float2* colliderFriction,
+                          device const float4* colliderFriction,
                           device const uint2* colliderHullRange,
                           device const float4* convexHullVertices,
                           device const uint* colliderConvexAssetID,
@@ -74,7 +84,7 @@ inline void npCollidePass(device const float4* posLin,
     p.ib = pair.y;
     p.stA = shapeType[p.ia] & SHAPE_KIND_MASK;
     p.stB = shapeType[p.ib] & SHAPE_KIND_MASK;
-    bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL;
+    bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL || p.stA >= SHAPE_CYLINDER || p.stB >= SHAPE_CYLINDER;
     // Reject the other pass's pairs before loading poses.
     if (CONVEX_PASS != hullPair)
         return;
@@ -111,22 +121,61 @@ inline void npCollidePass(device const float4* posLin,
     bool capsulePair = p.stA == SHAPE_CAPSULE || p.stB == SHAPE_CAPSULE;
     bool spherePair = p.stA == SHAPE_SPHERE || p.stB == SHAPE_SPHERE;
 
+    const float aGap = colliderLocalPosition[p.ia].w, bGap = colliderLocalPosition[p.ib].w;
+    CollisionParams pairParams = P;
+    pairParams.collisionMargin = aGap + bGap;
+    const float baseGap = pairParams.collisionMargin;
+    const float aMargin = colliderFriction[p.ia].z, bMargin = colliderFriction[p.ib].z;
+    const float margins = aMargin + bMargin;
+#if NPC_PREDICT
+    const float speedBound = length(p.relVel) + length(velAng[p.ba].xyz)*p.shapeA.w + length(velAng[p.bb].xyz)*p.shapeB.w;
+    pairParams.collisionMargin = nextafter(max(baseGap, min(P.predictiveMax, speedBound*P.dt)), INFINITY);
+#endif
+    pairParams.collisionMargin = max(0.0f, pairParams.collisionMargin + margins);
+    pairParams.queryMargin = pairParams.collisionMargin;
     NPPairContacts found;
-    if (CONVEX_PASS) {
-        npHullPairContacts(p, P, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
+    if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
+        npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, found);
+    } else if (CONVEX_PASS) {
+        npHullPairContacts(p, pairParams, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
                            convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, found);
     } else if (capsulePair && !torusPair) {
-        npCapsulePairContacts(p, P, found);
+        npCapsulePairContacts(p, pairParams, found);
     } else if (torusPair) {
-        npTorusPairContacts(p, P, found);
+        npTorusPairContacts(p, pairParams, found);
     } else if (spherePair) {
-        npSpherePairContacts(p, P, found);
+        npSpherePairContacts(p, pairParams, found);
     } else {
         // Box anchors are always body-local.
-        npBoxPairContacts(p, P, velAng, found);
+        npBoxPairContacts(p, pairParams, velAng, found);
         roundA = false;
         roundB = false;
     }
+    // The broad phase and speculative queries cover the largest pair. Enforce
+    // authored distances at physical witnesses, without inflating the shapes.
+#if NPC_PREDICT
+    {
+        int kept = 0;
+        for (int i = 0; i < found.count; ++i) {
+            const float3 a = found.contacts[i].xA, b = found.contacts[i].xB;
+            const float gap = dot(a-b,found.normalBA) - margins;
+            const float3 vA = p.vA + cross(velAng[p.ba].xyz,a-p.centerA);
+            const float3 vB = p.vB + cross(velAng[p.bb].xyz,b-p.centerB);
+            const float closing = max(0.0f,dot(vB-vA,found.normalBA));
+            if (gap <= max(baseGap,min(P.predictiveMax,P.dt*closing))) found.contacts[kept++] = found.contacts[i];
+        }
+        found.count = kept;
+    }
+#else
+    if (colliderFriction[p.ia].w > 0 || colliderFriction[p.ib].w > 0 || aMargin != 0 || bMargin != 0) {
+        int kept = 0;
+        for (int i = 0; i < found.count; ++i) {
+            if (dot(found.contacts[i].xA - found.contacts[i].xB, found.normalBA) <= baseGap + margins)
+                found.contacts[kept++] = found.contacts[i];
+        }
+        found.count = kept;
+    }
+#endif
     // Only a pair with contacts takes a manifold from the pool. The pool's order is whichever
     // thread came first; the export walks the candidates in their own order.
     if (found.count == 0) {
@@ -151,7 +200,7 @@ inline void npCollidePass(device const float4* posLin,
         device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],                    \
         device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],          \
         device const float4* colliderLocalRotation [[buffer(12)]],                                                     \
-        device const float2* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],    \
+        device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],    \
         device const float4* convexHullVertices [[buffer(15)]],                                                        \
         device const uint* colliderConvexAssetID [[buffer(16)]],                                                       \
         device const ConvexHullGPU* convexHulls [[buffer(17)]],                                                        \

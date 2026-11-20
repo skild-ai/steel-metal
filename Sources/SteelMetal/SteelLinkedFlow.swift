@@ -33,6 +33,7 @@ final class SteelLinkedFlow {
                 return false
             }
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
+            guard !joints.contains(where: model.jointIsPrescribed) else { return false }
             let ds = Int(model.articulationDofStart[art])
             let de = ds + Int(model.articulationDofCount[art])
             guard !model.jointFrictionLoadCoefficient[ds..<de].contains(where: { $0 > 0 }) else { return false }

@@ -1,3 +1,7 @@
+#ifndef RUN_TO_RUN
+#define RUN_TO_RUN 0
+#endif
+
 #ifndef CONTACT_REDUCTION
 #define CONTACT_REDUCTION 2
 #endif
@@ -25,7 +29,23 @@ inline const device T* batch_const_plane(const device T* base, ulong byte_stride
     return reinterpret_cast<const device T*>(reinterpret_cast<const device uchar*>(base) + byte_stride * ulong(world));
 }
 
+#if FAMILY_STATUS
+enum : uint { family_dofs = FAMILY_STATUS + 18u + MAXC, family_loops = family_dofs + ND,
+              family_mimics = family_loops + NLOOP, family_pins = family_mimics + NMIMIC,
+              family_drive = 4u, family_friction = 8u };
+
+// Lost entries in an upstream contact or reduction buffer have no world identity.
+inline void flag_global_contact_loss(device atomic_uint* counters) {
+    for (uint w = 0; w <= FAMILY_WORLDS; ++w)
+        atomic_fetch_or_explicit(counters + FAMILY_FLAGS + w, 8u, memory_order_relaxed);
+}
+#endif
+
 // One block per substep. The host writes it; kernels only read it.
+#ifndef NEWTON_INTEGRATION
+#define NEWTON_INTEGRATION 0
+#endif
+
 struct StepParams {
     float dt;
     uint substep;
@@ -46,7 +66,19 @@ struct StepParams {
     uint narrow_groups;    // threadgroups the narrow phase is dispatched with
     float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index
     float4 pick_target;    // world target, w = 1 while dragging
+    uint color_step;       // absolute substep within this episode
+    float relaxation, restitution_speed, speculative_scale, contact_gap, friction_gap;
+    uint active_velocity_drives;
+    uint free_speed_limits;
 };
+
+static inline float3 world_gravity(constant StepParams& params, const device float4* poses,
+                                   const device float4* scene, int body) {
+#if HAS_LOCAL_GRAVITY
+    if (params.gravity.w < 0) { return body >= 0 ? scene[SF_LOCAL_GRAVITY + uint(body)].xyz : params.gravity.xyz; }
+#endif
+    return params.gravity.w > 0 ? poses[P_WORLD_GRAVITY].xyz : params.gravity.xyz;
+}
 
 static inline uint load(device atomic_uint* word) {
     return atomic_load_explicit(word, memory_order_relaxed);
@@ -203,6 +235,32 @@ constant float inert_bias = 1e30f;
 constant uint row_angular = 7u;
 
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
+
+// Displacement of world point x under a body's pose change this substep: the SE(3) logarithm
+// evaluated at x (zero at a fixed pivot, and no chord error when rolling).
+static inline float3 anchor_motion(const device float4* poses, int body, float3 x) {
+    if (body < 0) {
+        return float3(0);
+    }
+    const float3 p0 = poses[P_PREV + uint(body) * 2u].xyz, p1 = poses[P_BODY + uint(body) * 2u].xyz;
+    const float4 q0 = poses[P_PREV + uint(body) * 2u + 1u], q1 = poses[P_BODY + uint(body) * 2u + 1u];
+    float4 r = multiply(q1, conjugate(q0));
+    if (r.w < 0) {
+        r = -r;
+    }
+    const float sn = length(r.xyz);
+    float3 angle = 2.0f * r.xyz;
+    const float3 translation = p1 - p0;
+    float3 linear = translation;
+    if (sn > 1e-6f) {
+        const float half_angle = atan2(sn, r.w);
+        const float3 axis = r.xyz / sn;
+        angle = 2.0f * half_angle * axis;
+        const float sc = half_angle * r.w / sn;
+        linear = sc * translation + (1.0f - sc) * dot(axis, translation) * axis;
+    }
+    return linear + cross(angle, x - 0.5f * (p0 + p1));
+}
 
 struct Bodies {
     const device float4* scene_f;

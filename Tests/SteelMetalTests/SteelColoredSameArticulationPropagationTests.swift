@@ -64,6 +64,45 @@ final class SteelColoredSameArticulationPropagationTests: XCTestCase {
         return (solver, rates)
     }
 
+    func testContactOrderUsesActiveBlockLengthsAndRotatesEachSubstep() throws {
+        let box = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .box(F3(repeating: 0.5)))
+        let art = SteelArticulation(bodies: [box], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.5
+        for mode in [SteelPropagationColorOrder.contact, .longestFirst, .rotating] {
+            var options = SteelOptions.newtonSteel
+            options.propagationColorOrder = mode
+            options.observables = [.contactForce]
+            let input = try ColoredSceneInput(name: "four corners", model: model, state: initial, options: options,
+                                              frameDuration: 0.01, substeps: 1)
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            let first = solver.propagationContactColors()
+            XCTAssertEqual(first.map(\.count), [1, 1, 1, 1])
+            let colors = first.flatMap { $0 }
+            switch mode {
+            case .contact:
+                XCTAssertEqual(colors, [0, 1, 2, 3])
+            case .longestFirst:
+                // The square's lexicographically first corner and its opposite carry tangents.
+                let points = solver.contactForces().map(\.point)
+                let anchors = points.indices.filter { points[$0].x * points[$0].y > 0 }
+                XCTAssertEqual(anchors.count, 2)
+                XCTAssertEqual(colors, anchors + points.indices.filter { !anchors.contains($0) })
+            case .rotating:
+                XCTAssertEqual(colors, [0, 3, 2, 1])
+                try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+                XCTAssertEqual(solver.propagationContactColors().flatMap { $0 }, [1, 2, 3, 0])
+                solver.reset()
+                try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+                XCTAssertEqual(solver.propagationContactColors(), first)
+            case .native: break
+            }
+        }
+    }
+
     func testSameArticulationContactHasExactCombinedResponseAndReaction() throws {
         let (model, state) = fixture(otherBody: false, friction: false)
         for wide in [false, true] {

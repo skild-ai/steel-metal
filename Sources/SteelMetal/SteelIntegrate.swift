@@ -52,6 +52,7 @@ extension SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let ds = Int(model.jointQdStart[j])
             let cs = Int(model.jointQStart[j])
+            if model.jointIsPrescribed(j) && (newtonIntegrator || type != .free || !kinematicArticulations[Int(model.jointArticulation[j])]) { continue }
             switch type {
             case .fixed:
                 break
@@ -91,7 +92,6 @@ extension SteelCPUSolver {
                 let isRoot = model.jointParent[j] < 0
                 let child = Int(model.jointChild[j])
                 let kinematic = model.bodyMotionParameters[child].w != 0
-                if kinematic && newtonIntegrator { continue }
                 let v = F3(
                     positionVelocity[ds],
                     positionVelocity[ds + 1],
@@ -170,6 +170,31 @@ extension SteelCPUSolver {
         }
     }
 
+    /// Newton uses one speed scale per articulation for its scalar joint DOFs.
+    /// A fused drive is excluded from both the limiting ratio and the scaling.
+    private func prescaleJointVelocities(dt: Float) {
+        guard options.integrator == .semiImplicitEuler, !speedLimitedArticulations.isEmpty else { return }
+        let fused = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite
+        for art in speedLimitedArticulations {
+            let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
+            func eligible(_ d: Int) -> Bool {
+                !(fused && !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite
+                  && model.effortLimit[d] > 0 && model.targetKe[d] * dt + model.targetKd[d] > 0)
+            }
+            var scale: Float = 1
+            for j in joints where SteelJointType(rawValue: model.jointType[j])!.hasScalarCoordinates && !model.jointIsPrescribed(j) {
+                for d in Int(model.jointQdStart[j])..<Int(model.jointQdStart[j+1]) where eligible(d) {
+                    let limit = model.velocityLimit[d], speed = abs(qdWork[d])
+                    if limit > 0 && speed > limit { scale = min(scale, limit / speed) }
+                }
+            }
+            if scale == 1 { continue }
+            for j in joints where SteelJointType(rawValue: model.jointType[j])!.hasScalarCoordinates && !model.jointIsPrescribed(j) {
+                for d in Int(model.jointQdStart[j])..<Int(model.jointQdStart[j+1]) where eligible(d) { qdWork[d] *= scale }
+            }
+        }
+    }
+
     /// Stages shared by internal and externally generated contacts.
     func prepareStep(_ state: SteelState, dt: Float) {
         state.preconditionLayout(for: model)
@@ -178,6 +203,7 @@ extension SteelCPUSolver {
         timingStepStart = DispatchTime.now().uptimeNanoseconds
         var stageStart = timingStepStart
         qdWork = state.qd
+        prescaleJointVelocities(dt: dt)
         forwardKinematics(state)
         inverseDynamics(state, dt: dt, freeDrift: true)
         computeTau(state, dt: dt)
@@ -241,6 +267,7 @@ extension SteelCPUSolver {
         contacts: [ContactPoint], dt: Float
     ) throws {
         let start = DispatchTime.now().uptimeNanoseconds
+        let contacts = matchPoints(contacts)
         buildRows(state, contacts: contacts, dt: dt)
         lastStageTimings.contactRowAssembly +=
             Double(

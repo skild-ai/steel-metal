@@ -140,6 +140,12 @@ final class SceneCompilerTests: XCTestCase {
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
                 s["sleep_quiet_time"] = 0.25
+                s["sleep_skip_constraints"] = false
+                s["joint_limit_activation_gap"] = 0.125
+                s["contact_gap_gate"] = 0.002
+                s["row_schedule"] = "phased"
+                s["propagation_color_order"] = "rotating"
+                s["fuse_joint_velocity_limits"] = false
                 s["update_mass_matrix_interval"] = 4
             }
         }
@@ -148,6 +154,13 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
         XCTAssertEqual(c.options.sleepSteps, 60)
+        XCTAssertFalse(c.options.sleepSkipConstraints)
+        XCTAssertFalse(c.options.fuseJointVelocityLimits)
+        XCTAssertEqual(c.options.jointLimitActivationGap, 0.125)
+        XCTAssertEqual(c.options.jointLimitActivationSpeedScale, 0)
+        XCTAssertEqual(c.options.contactGapGate, 0.002)
+        XCTAssertEqual(c.options.rowSchedule, .phased)
+        XCTAssertEqual(c.options.propagationColorOrder, .rotating)
         XCTAssertEqual(c.options.massMatrixInterval, 4)
     }
 
@@ -444,10 +457,34 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.model.articulationCount, 2)
     }
 
-    func testFreeJointRules() throws {
-        try assertRejects("floating_base", .freeJoint) { json in
-            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0])
+    func testFreeRootKeepsExportedAttachmentAndRotatesLegacyWorldTwistIntoJointAxes() throws {
+        let s = sqrt(0.5)
+        let c = try compile("floating_base") { json in
+            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, s, s])
+            var joints = json["joints"] as! JSON
+            joints.removeValue(forKey: "qd")
+            json["joints"] = joints
+            Self.setArray(&json, "bodies", "twist", 0, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         }
+        XCTAssertEqual(c.model.jointXp[0].position.z, 0.1, accuracy: 1e-6)
+        let forward = c.model.jointXp[0].rotation.act(SIMD3<Float>(1, 0, 0))
+        XCTAssertEqual(forward.y, 1, accuracy: 1e-6)
+        for (actual, expected) in zip(c.initialState.qd.prefix(6), [Float(0), -1, 0, 1, 0, 0]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-5)
+        }
+    }
+
+    func testColoredFreeRootUsesExportedGeneralizedRatesInParentAxes() throws {
+        let s = sqrt(0.5)
+        let input = try ColoredSceneInput(newtonScene: scene("floating_base") { json in
+            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, s, s])
+            Self.setArray(&json, "joints", "qd", 0, 1.0)
+            Self.setArray(&json, "bodies", "twist", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        })
+        let twist = try XCTUnwrap(input.bodies[0].twist)
+        XCTAssertEqual(twist.linear.x, 0, accuracy: 1e-6)
+        XCTAssertEqual(twist.linear.y, 1, accuracy: 1e-6)
+        XCTAssertEqual(twist.angular.z, 1.5, accuracy: 1e-6)
     }
 
     func testLinkagesCompilesMimicsAndRevoluteClosure() throws {
@@ -542,6 +579,21 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
+    func testImplicitColorOrderFollowsTheAuthoredSolveMode() throws {
+        let cases: [(JSON, SteelPropagationColorOrder)] = [
+            ([:], .native), (["solve_mode": "serial"], .native), (["solve_mode": "colored"], .contact),
+            (["contact_response": "propagation_colored"], .contact), (["propagation_color_order": "contact"], .contact),
+            (["solve_mode": "colored", "propagation_color_order": "rotating"], .rotating),
+        ]
+        for (settings, expected) in cases {
+            let source = try scene("box_drop") { $0["solver"] = settings }
+            let direct = try ColoredSceneInput(newtonScene: source)
+            XCTAssertEqual(direct.options.propagationColorOrder, expected)
+            let description = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
+            XCTAssertEqual(try SceneCompiler.coloredInput(description).options.propagationColorOrder, expected)
+        }
+    }
+
     func testColoredSameArticulationPropagationRetainsExplicitSceneOption() throws {
         let url = ColoredFixtures.scene("load_friction")
         var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON
@@ -615,21 +667,24 @@ final class SceneCompilerTests: XCTestCase {
     // MARK: Rejections
 
     func testRejectsUnsupportedFeatures() throws {
-        try assertRejects("floating_base", .kinematicBody) { json in
+        let mixed = try compile("floating_base") { json in
             Self.edit(&json, "bodies") { bodies in
                 let n = (bodies["mass"] as! [Double]).count
                 bodies["kinematic"] = [true] + [Bool](repeating: false, count: n - 1)
             }
         }
+        XCTAssertEqual(mixed.model.bodyMotionParameters.filter { $0.w != 0 }.count, 1)
         try assertRejects("box_drop", .shapeType) { json in Self.editShape(&json, 1) { $0["type"] = 6 } }
-        try assertRejects("box_drop", .contactGap) { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
+        let gaps = try compile("box_drop") { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
+        XCTAssertTrue(gaps.model.bodyContactGaps.contains(0.005))
         try assertRejects("box_drop", .plane) { json in
             Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] }
         }
         try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 5 } }
-        try assertRejects("box_drop", .contactMaterial) { json in
+        let patchRadius = try compile("box_drop") { json in
             Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 }
         }
+        XCTAssertEqual(patchRadius.model.bodyTorsionRadius, [0.01])
         try assertRejects("box_drop", .collisionFilter) { json in json["filters"] = [[0, 1]] }
         try assertRejects("box_drop", .shapeOffset) { json in
             Self.editShape(&json, 1) { $0["xf"] = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
@@ -677,7 +732,28 @@ final class SceneCompilerTests: XCTestCase {
             }
         }
         try rejects("friction_mode", "invalid_cone")
-        try rejects("contact_warmstart", true)
+        try rejects("row_schedule", "joints_only")
+        try rejects("propagation_color_order", "random")
+        try rejects("contact_gap_gate", -0.1)
+        try rejects("joint_limit_activation_gap", -0.1)
+        try rejects("contact_warmstart_decay", -0.5)
+        try rejects("contact_friction_position_iterations", -2)
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["contact_warmstart"] = true
+                $0["contact_friction_position_iterations"] = 0
+            }
+        }
+        let warm = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["contact_warmstart"] = true
+                $0["contact_warmstart_decay"] = 0.25
+                $0["contact_friction_gap_max"] = -0.002
+            }
+        }
+        XCTAssertTrue(warm.options.contactWarmStart)
+        XCTAssertEqual(warm.options.contactWarmStartDecay, 0.25)
+        XCTAssertEqual(warm.options.contactFrictionGapMax, -0.002)
         try rejects("propagation_same_articulation_rows", true)
         try assertRejects("box_drop", .solverOption) { json in
             Self.edit(&json, "solver") {

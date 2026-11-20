@@ -28,6 +28,33 @@ final class ColoredContactDetectionTests: XCTestCase {
         if let error = command.error { throw error }
     }
 
+    func testCombinedWorldBudgetsTrackWorldZeroAndRespondingGlobal() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = ColoredSceneInput(name: "world-local contact budgets")
+        input.localWorldCount = 2
+        input.options.constraintFamilies = .init(propagation: 3, rowWatermark: true)
+        input.options.frictionAnchorBeta = 0
+        input.bodies = [body(at: SIMD3(0, 0, 0.09)), body(at: SIMD3(3, 0, 2)), body(at: SIMD3(6, 0, 2))]
+        input.bodies[1].world = 1
+        input.bodies[2].world = -1
+        for i in input.bodies.indices {
+            var shape = input.box(body: i, pose: .init(), halfExtents: SIMD3(repeating: 0.1), friction: 1)
+            shape.world = input.bodies[i].world
+            shape.group = 1
+            input.shapes.append(shape)
+        }
+        input.shapes.append(ColoredSceneInput.plane(friction: 1))
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+        try advance(solver)
+        XCTAssertEqual(solver.constraintOverflow(), [4, 0, 4])
+        try solver.snapshotConstraintStatus()
+        solver.resetConstraintFlags(mask: [true, false, false])
+        XCTAssertEqual(solver.constraintOverflow(), [0, 0, 4])
+        XCTAssertEqual(try solver.constraintOverflowSnapshot(), [4, 0, 4])
+        solver.resetConstraintFlags(mask: [false, false, true])
+        XCTAssertEqual(try solver.constraintOverflowSnapshot(), [0, 0, 0])
+    }
+
     private func compareFrame(_ solver: ColoredSolver, _ reference: ColoredSolver) throws {
         try advance(solver)
         try advance(reference)
@@ -38,6 +65,138 @@ final class ColoredContactDetectionTests: XCTestCase {
         XCTAssertTrue(poses.allSatisfy(\.isFinite), context)
         XCTAssertEqual(poses.map(\.bitPattern), reference.bodyPoses(world: 0).map(\.bitPattern), context)
         XCTAssertEqual(solver.statistics, reference.statistics, context)
+    }
+
+    func testNearlyFlatHullRetainsEachPenetratingCornerAtItsDepth() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // Newton's near-planar sole. Raising one corner by 20 µm splits the
+        // bottom into two triangles. All four corners still penetrate the slab.
+        let half = SIMD3<Float>(0.0205, 0.027, 0.0065)
+        var corners = (0..<8).map { i in
+            SIMD3(i & 1 == 0 ? -half.x : half.x, i & 2 == 0 ? -half.y : half.y, i & 4 == 0 ? -half.z : half.z)
+        }
+        corners[0].z += 2e-5
+        let triangles = [[2, 1, 0], [1, 2, 3], [5, 4, 0], [0, 1, 5], [1, 3, 5], [5, 3, 7],
+                         [0, 4, 6], [6, 2, 0], [7, 3, 6], [6, 3, 2], [4, 5, 6], [6, 5, 7]]
+        let planes = triangles.map { triangle in
+            let a = corners[triangle[0]], b = corners[triangle[1]], c = corners[triangle[2]]
+            let normal = simd_normalize(simd_cross(b - a, c - a))
+            return SIMD4(normal, simd_dot(normal, a))
+        }
+        let slabTop: Float = -half.z + 0.0002
+        for reversed in [false, true] {
+            var input = ColoredSceneInput(name: "near-planar sole on a slab")
+            input.gravity = .zero
+            input.substeps = 1
+            input.bodies = [body(), body()]
+            input.options.observables = [.contactForce]
+            input.options.contactReductionPolicy = .allWitnesses
+            var slab = input.box(body: 1, pose: .init(position: SIMD3(0, 0, Double(slabTop) - 0.1)),
+                                 halfExtents: SIMD3(0.5, 0.5, 0.1), friction: 0)
+            var sole = ColoredSceneInput.Shape(body: 0, pose: .init(), geometry: .convexHull, friction: 0)
+            sole.hull = input.addHull(vertices: corners, facePlanes: planes,
+                                      faceStart: (0...triangles.count).map { UInt32($0 * 3) },
+                                      faceVertices: triangles.flatMap { $0.map(UInt32.init) })
+            slab.group = 1
+            sole.group = 1
+            slab.gap = 0
+            sole.gap = 0
+            input.shapes = reversed ? [slab, sole] : [sole, slab]
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try advance(solver)
+            let points = solver.contactForces().map(\.point)
+            XCTAssertEqual(points.count, 4)
+            for corner in corners.prefix(4) {
+                let expected = SIMD3(corner.x, corner.y, (corner.z + slabTop) * 0.5)
+                XCTAssertLessThan(try XCTUnwrap(points.map { simd_distance($0, expected) }.min()), 1e-6)
+            }
+        }
+    }
+
+    func testClippedConvexContactsKeepFeaturesAtTheirOwnScale() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // The square faces overlap only at a corner. A long sliver keeps its
+        // two ends, and reducing the input face size preserves a tiny patch.
+        let cases: [(half: Double, dx: Double, dy: Double, contacts: Int)] = [
+            (0.1, 0.001, 0.001, 1), (0.1, 0.0005, 0.015, 2),
+            (0.1, 0.0035, 0.0035, 4), (0.0007, 0.001, 0.001, 4),
+        ]
+        for sample in cases {
+            var input = ColoredSceneInput(name: "clipped hull corner")
+            input.gravity = .zero
+            input.substeps = 1
+            input.options.contactReductionPolicy = .allWitnesses
+            let width = 2 * sample.half
+            input.bodies = [body(at: SIMD3(width - sample.dx, width - sample.dy, 0))]
+            let extent = SIMD3(sample.half, sample.half, 0.05)
+            func hull(_ bodyID: Int, at z: Double) -> ColoredSceneInput.Shape {
+                var shape = input.box(body: bodyID, pose: .init(position: SIMD3(0, 0, z)),
+                                      halfExtents: extent, friction: 0)
+                shape.geometry = .convexHull
+                shape.group = 1
+                shape.gap = 0.001
+                return shape
+            }
+            input.shapes = [hull(-1, at: -0.05), hull(0, at: 0.0501)]
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try advance(solver)
+            try solver.checkCapacity()
+            XCTAssertEqual(solver.statistics.contacts, sample.contacts, "face half extent and overlap \(sample)")
+        }
+    }
+
+    func testSphereRestsOnFlatCylinderCapAtOnePoint() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let start = SIMD3<Double>(0.123, -0.4, 0.045)
+        for reversed in [false, true] {
+            var input = ColoredSceneInput(name: "sphere on narrow flat cap")
+            input.substeps = 4
+            input.iterations = 16
+            let inertia = 0.4 * 0.0027 * 0.02 * 0.02
+            input.bodies = [.init(mass: 0.0027, inertia: [inertia, 0, 0, 0, inertia, 0, 0, 0, inertia],
+                                  centreOfMass: .zero, pose: .init(position: start))]
+            var ball = input.sphere(body: 0, pose: .init(), radius: 0.02, friction: 0.12)
+            var tee = input.curved(body: -1, pose: .init(position: SIMD3(0.12, -0.4, 0.0125)),
+                                   kind: .cylinder, size: SIMD3(0.008, 0.0125, 0), friction: 0.15)
+            ball.group = 1
+            tee.group = 1
+            input.shapes = reversed ? [tee, ball] : [ball, tee]
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            solver.detectsContactsEverySubstep = true
+            for _ in 0..<60 { try advance(solver) }
+            XCTAssertEqual(solver.statistics.peakDetectedContacts, 1)
+            XCTAssertLessThan(simd_distance(solver.bodyFrame(0).position, SIMD3<Float>(start)), 1e-5)
+        }
+    }
+
+    func testCapsuleAndCylinderAtCupHandleContactThreshold() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // Frame 399 of cup_unpacking. Projecting the positive capsule endpoint on
+        // the cylinder rim independently gives a surface separation of 0.003173882 m.
+        let pose = ColoredSceneInput.Pose(
+            position: SIMD3(0.06024239, 0.006360091, 0.030940808),
+            rotation: SIMD4(-0.15479268, -0.13646598, -0.950025, -0.23424082))
+        for (reach, expected) in [(0.0031793313, 1), (0.00315, 0)] {
+            for reversed in [false, true] {
+                var input = ColoredSceneInput(name: "cup handle and cylinder")
+                input.gravity = .zero
+                input.substeps = 1
+                input.bodies = [body()]
+                var handle = input.capsule(body: 0, pose: .init(), radius: 0.0155, halfHeight: 0.014, friction: 0)
+                var cup = input.curved(body: -1, pose: pose, kind: .cylinder, size: SIMD3(0.046, 0.02, 0), friction: 0)
+                handle.group = 1
+                cup.group = 1
+                handle.gap = reach / 2
+                cup.gap = reach / 2
+                input.shapes = reversed ? [cup, handle] : [handle, cup]
+                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+                solver.detectsContactsEverySubstep = true
+                try advance(solver)
+                try solver.checkCapacity()
+                XCTAssertEqual(solver.statistics.peakPairs, 1)
+                XCTAssertEqual(solver.statistics.peakDetectedContacts, expected)
+            }
+        }
     }
 
     func testBallReboundsWithinACachedCellAndAcrossANegativeCellBoundary() throws {
@@ -136,6 +295,53 @@ final class ColoredContactDetectionTests: XCTestCase {
         }
     }
 
+    func testContactOrderAcrossTheLocalRefreshRunLimit() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let cutoff = ColoredStepCode.refreshRunsPerThread * ColoredStepCode.refreshThreads
+        for extra in 0...1 {
+            var input = ColoredSceneInput(name: "contact-order boundary")
+            input.gravity = .zero
+            input.substeps = 1
+            input.options.contactReductionPolicy = .allWitnesses
+            input.options.propagationColorOrder = .contact
+            input.options.maxPairs = cutoff
+            input.options.maxContacts = cutoff + 1
+            input.bodies = Array(repeating: body(at: SIMD3(0, 0, 0.099)), count: 2)
+            var slab = input.box(body: -1, pose: .init(), halfExtents: SIMD3(7, 4, 0.05), friction: 0)
+            slab.group = 1
+            input.shapes = [slab]
+            // Every box has four penetrating corners. The two compound bodies have no mutual contacts.
+            for i in 0..<(cutoff / 4) {
+                let p = SIMD3(0.3 * Double(i % 32 - 16), 0.3 * Double(i / 32 - 8), 0)
+                var box = input.box(body: i % 2, pose: .init(position: p), halfExtents: .init(repeating: 0.05), friction: 0)
+                box.group = 1
+                input.shapes.append(box)
+            }
+            if extra == 1 {
+                var sphere = input.sphere(body: 0, pose: .init(position: SIMD3(6, 0, 0)), radius: 0.05, friction: 0)
+                sphere.group = 1
+                input.shapes.append(sphere)
+            }
+            var schedules: [[[Int]]] = []
+            for sequenced in [false, true] {
+                input.options.sequenced = sequenced
+                let packed = try ColoredScenePacker.pack(input)
+                XCTAssertEqual(packed.constants["COLOR_ORDER"], 1)
+                XCTAssertEqual(packed.constants["WIDE"], sequenced ? 1 : 0)
+                XCTAssertEqual(packed.constants["BIG"], sequenced ? 1 : 0)
+                let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+                solver.detectsContactsEverySubstep = true
+                try advance(solver)
+                try solver.checkCapacity()
+                XCTAssertEqual(solver.statistics.contacts, cutoff + extra)
+                let colors = solver.propagationContactColors().map { $0.sorted() }
+                XCTAssertEqual(colors.flatMap { $0 }.sorted(), Array(0..<(cutoff + extra)))
+                schedules.append(colors)
+            }
+            XCTAssertEqual(schedules[0], schedules[1], "\(cutoff + extra) witnesses")
+        }
+    }
+
     func testQueuedFacePatchesIncludeThePartialThreadgroupAndClearOnSeparation() throws {
         var input = ColoredSceneInput(name: "65 face patches")
         input.gravity = .zero
@@ -213,6 +419,16 @@ final class ColoredContactDetectionTests: XCTestCase {
         try advance(solver)
         try solver.checkCapacity()
         XCTAssertEqual(solver.statistics.peakPairs, 32)
+
+        input.excludedShapePairs = []
+        input.options.constraintFamilies = .init(warnConstraintOverflow: false)
+        let deferred = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                         device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try deferred.advance(frames: 2, substeps: 1, dt: 1.0 / 240)
+        XCTAssertEqual(deferred.constraintOverflow(), [8, 8])
+        XCTAssertThrowsError(try deferred.checkConstraintCapacity())
+        deferred.resetConstraintFlags(mask: [true, false])
+        XCTAssertEqual(deferred.constraintOverflow(), [0, 8])
         XCTAssertEqual(solver.statistics.peakDetectedContacts, 32)
     }
 }

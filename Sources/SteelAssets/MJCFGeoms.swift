@@ -60,9 +60,7 @@ extension MJCFBuilder {
             return GeomShape(geometry: .box(halfExtents: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "ellipsoid":
             let s = try size(3)
-            report.convert(a.path, "type", "ellipsoid collides as the hull of 62 surface points")
-            return GeomShape(
-                geometry: .convexHull(try Self.ellipsoidHull(SIMD3(s[0], s[1], s[2]))), pose: pose, mesh: nil)
+            return GeomShape(geometry: .ellipsoid(radii: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "mesh":
             guard let name = a.string("mesh") else {
                 throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "mesh")
@@ -184,17 +182,4 @@ extension MJCFBuilder {
         scene.shapes.append(s)
     }
 
-    /// The hull of 62 points on an ellipsoid (6 latitudes x 10 longitudes and the poles).
-    static func ellipsoidHull(_ r: SIMD3<Double>) throws -> ConvexHull {
-        var points: [SIMD3<Float>] = [SIMD3(0, 0, Float(r.z)), SIMD3(0, 0, Float(-r.z))]
-        for i in 1...6 {
-            let theta = Double.pi * Double(i) / 7
-            for k in 0..<10 {
-                let phi = 2 * Double.pi * Double(k) / 10
-                points.append(
-                    SIMD3<Float>(SIMD3(r.x * sin(theta) * cos(phi), r.y * sin(theta) * sin(phi), r.z * cos(theta))))
-            }
-        }
-        return try ConvexHullBuilder.hull(of: points)
-    }
 }

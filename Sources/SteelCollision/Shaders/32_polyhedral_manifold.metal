@@ -455,8 +455,13 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
     // coarse shape still creates an excessive Cartesian product, retain the
     // already-valid face/MPR manifold rather than spending unbounded time on
     // optional edge enrichment.
-    ushort supportingA[NPC_MAX_POLY_EDGES];
-    ushort supportingB[NPC_MAX_POLY_EDGES];
+#if NPC_WIDE_EDGE_INDICES
+    typedef uint EdgeIndex;
+#else
+    typedef ushort EdgeIndex;
+#endif
+    EdgeIndex supportingA[NPC_MAX_POLY_EDGES];
+    EdgeIndex supportingB[NPC_MAX_POLY_EDGES];
     uint supportingCountA = 0u;
     uint supportingCountB = 0u;
     for (uint indexA = 0u; indexA < countA; indexA++) {
@@ -467,7 +472,7 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
         if (deficitA <= supportTolerance) {
             if (supportingCountA == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingA[supportingCountA++] = ushort(indexA);
+            supportingA[supportingCountA++] = EdgeIndex(indexA);
         }
     }
     for (uint indexB = 0u; indexB < countB; indexB++) {
@@ -478,7 +483,7 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
         if (deficitB <= supportTolerance) {
             if (supportingCountB == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingB[supportingCountB++] = ushort(indexB);
+            supportingB[supportingCountB++] = EdgeIndex(indexB);
         }
     }
     uint supportingPairCount = supportingCountA * supportingCountB;

@@ -1,5 +1,6 @@
 import XCTest
 import simd
+import Metal
 import SteelCore
 @testable import SteelMetal
 
@@ -42,6 +43,38 @@ final class SteelAngularFrictionTests: XCTestCase {
             solver.download(into: &state)
         }
         return state
+    }
+
+    func testSpeculativeContactIncludesTheGapGateBoundary() throws {
+        let gap: Float = 1.0 / 256, dt: Float = 1.0 / 64
+        let ball = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.5))
+        let art = SteelArticulation(bodies: [ball], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.5 + gap
+        initial.qd[2] = -2
+        for gate in [gap.nextDown, gap] {
+            var options = SteelOptions.newtonSteel
+            options.contactMargin = 0.02
+            options.contactGapGate = gate
+            let expected: Float = gate < gap ? -2 : -gap / dt
+            var cpuState = initial
+            try SteelCPUSolver(model: model, options: options).stepChecked(&cpuState, dt: dt)
+            XCTAssertEqual(cpuState.qd[2], expected, accuracy: 1e-4)
+            let serial = try SteelMetalSolver(model: model, options: options)
+            serial.upload(initial)
+            try serial.run(steps: 1, dt: dt)
+            var state = initial
+            serial.download(into: &state)
+            XCTAssertEqual(state.qd[2], expected, accuracy: 1e-4)
+            let input = try ColoredSceneInput(name: "contact gap boundary", model: model, state: initial, options: options,
+                                              frameDuration: Double(dt), substeps: 1)
+            let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+            try colored.advance(frames: 1, substeps: 1, dt: dt)
+            colored.download(into: &state)
+            XCTAssertEqual(state.qd[2], expected, accuracy: 1e-4)
+        }
     }
 
     /// Spin about the vertical decelerates at mu_t m g / I and stops; without the coefficient a point

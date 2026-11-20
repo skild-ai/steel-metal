@@ -62,6 +62,22 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
     public var description: String { articulatedContactResponse.rawValue }
 }
 
+enum SteelSweepPhase: Int { case internalRows, contact, velocityLimit }
+
+extension SteelRowSchedule {
+    func phase(sweep: Int, iterations: Int) -> (iteration: Int, phase: SteelSweepPhase?) {
+        switch self {
+        case .interleaved: return (sweep, nil)
+        case .contactThenInternal:
+            if sweep < iterations { return (sweep, .contact) }
+            let tail = sweep - iterations
+            return (tail / 2, tail.isMultiple(of: 2) ? .internalRows : .velocityLimit)
+        case .phased:
+            return (sweep / 3, SteelSweepPhase(rawValue: sweep % 3))
+        }
+    }
+}
+
 extension SteelModel {
     static let bilateralRowCapacity = 8
 
@@ -104,6 +120,55 @@ extension SteelModel {
     public func serialOptionsUnsupportedReason(
         _ options: SteelOptions, response: SteelArticulatedContactResponse
     ) -> String? {
+        if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
+        if options.contactMatching != .disabled {
+            guard options.matchPositionThreshold.isFinite && options.matchPositionThreshold >= 0,
+                  (-1...1).contains(options.matchNormalDotThreshold) else { return "invalid contact matching thresholds" }
+            if options.contactMatching == .sticky && options.contactReductionPolicy == .spatialExtremes {
+                return "sticky contact matching is incompatible with body-pair reduction"
+            }
+        }
+        if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
+        if !contactShapeAngularFriction.isEmpty && (contactShapeAngularFriction.count != contactBodyOfShape.count
+            || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {
+            return "external angular friction requires finite, nonnegative coefficients per shape"
+        }
+        if options.rowSchedule != .interleaved {
+            if options.contactCompliance || hasContactTorsion || options.nesterovMomentum {
+                return "contact compliance, articulated contact torsion and Nesterov momentum require row_schedule=interleaved"
+            }
+            if options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil
+                || groundAngularFriction != .zero || bodyAngularFriction.contains(where: { $0 != .zero })
+                || staticAngularFriction.contains(where: { $0 != .zero })
+                || contactShapeAngularFriction.contains(where: { $0 != .zero }) {
+                return "free-rigid angular friction requires row_schedule=interleaved"
+            }
+        }
+        func invalidGap(_ value: Float?) -> Bool { value.map { !$0.isFinite || $0 < 0 } ?? false }
+        if (!bodyContactGaps.isEmpty && bodyContactGaps.count != bodyCount)
+            || (!staticContactGaps.isEmpty && staticContactGaps.count != staticShapes.count)
+            || bodyContactGaps.contains(where: invalidGap)
+            || staticContactGaps.contains(where: invalidGap) || invalidGap(groundContactGap) {
+            return "collision gaps must be finite and nonnegative, with one entry per shape"
+        }
+        if options.contactCompliance {
+            return "contact_compliance requires per-contact hydroelastic material arrays; serial rigid contact streams lack stiffness, damping and friction arrays"
+        }
+        if options.contactGapGate.isNaN || options.contactGapGate < 0 {
+            return "contact_gap_gate must be nonnegative"
+        }
+        if options.contactFrictionPositionIterations < -1 || options.contactFrictionPositionIterations > Int(Int32.max) {
+            return "contact_friction_position_iterations must be -1 or a nonnegative 32-bit integer"
+        }
+        if options.contactFrictionPositionIterations >= 0 && options.contactWarmStart {
+            return "delayed friction requires contact_warmstart=false"
+        }
+        if options.contactFrictionGapMax.isNaN || !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
+            return "contact_friction_gap_max must be a number and contact_warmstart_decay must be finite and nonnegative"
+        }
+        if options.frictionModel == .steelMetal && (options.contactFrictionPositionIterations >= 0 || options.contactFrictionGapMax != .infinity) {
+            return "Newton friction scheduling and gap filtering require a Newton friction law"
+        }
         if options.nesterovMomentum && response != .immediate {
             return "nesterov_momentum requires articulated_contact_response='immediate'"
         }

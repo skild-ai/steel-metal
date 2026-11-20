@@ -19,7 +19,7 @@ extension ColoredSolver: SteelSolving {
             let commands = try step()
             commands.waitUntilCompleted()
             if let error = commands.error { throw error }
-            try checkCapacity()
+            try checkStepCapacity()
             seconds += commands.gpuEndTime - commands.gpuStartTime
         }
         lastAdvanceGPUSeconds = seconds
@@ -34,6 +34,12 @@ extension ColoredSolver: SteelSolving {
     }
 
     private func validateControls(_ state: SteelState) throws {
+        guard state.bodyWrenches.isEmpty || state.bodyWrenches.count == 6 * bodiesPerWorld * worldCount else {
+            throw SteelInputError.stateLayout
+        }
+        if let i = state.bodyWrenches.firstIndex(where: { !$0.isFinite }) {
+            throw SteelInputError.nonFiniteValue(field: "bodyWrenches", index: i)
+        }
         let inputs = [state.targetPos, state.targetVel, state.appliedTau]
         guard inputs.allSatisfy({ $0.count == worldCount * jointDofCount && $0.allSatisfy(\.isFinite) }) else {
             throw SteelInputError.stateLayout
@@ -48,9 +54,10 @@ extension ColoredSolver: SteelSolving {
     private func writeControls(_ state: SteelState) {
         for world in 0..<worldCount {
             let range = world * jointDofCount..<(world + 1) * jointDofCount
-            setJointForces(state.appliedTau[range], world: world)
+            setJointForces(state.appliedTau[range], bodyWrenches: state.bodyWrenches, world: world)
             setDriveTargets(positions: state.targetPos[range], velocities: state.targetVel[range], world: world)
         }
+        hadBodyWrenches = !state.bodyWrenches.isEmpty
     }
 
     /// The step starts from the state its scene was packed with: an upload of that state resets
@@ -106,20 +113,22 @@ extension ColoredSolver: SteelSolving {
         return true
     }
 
-    /// The iteration count changes in place where the scene allows it; the rest of the options
-    /// are compiled into the kernels.
+    /// Change the supported scalar step settings and the iteration count for adjustable scenes.
     public func setOptions(_ options: SteelOptions) -> Bool {
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
-        if options.iterations != iterations {
-            guard iterationsAreAdjustable else { return false }
+        guard options.iterations == iterations || iterationsAreAdjustable else { return false }
+        do {
+            try updateStepSettings(SteelRuntimeSettings(from: options))
             iterations = options.iterations
-        }
-        return true
+            return true
+        } catch { return false }
     }
 
     public func setGravity(_ gravity: SIMD3<Float>) -> Bool {
-        self.gravity = gravity
-        return true
+        do {
+            try setWorldGravity([gravity])
+            return true
+        } catch { return false }
     }
 
     public var lastGPUTime: Double? { lastAdvanceGPUSeconds }

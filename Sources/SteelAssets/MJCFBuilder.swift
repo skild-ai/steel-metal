@@ -22,6 +22,8 @@ struct MJCFBuilder {
     var worldPose: [Int: ScenePose] = [:]
     var parentOf: [Int: Int] = [:]
     var shapesOfBody: [Int: [Int]] = [:]
+    var equalitySites: [String: (body: Int?, position: SIMD3<Double>)] = [:]
+    var referencedSites = Set<String>()
     var jointOfName: [String: Int] = [:]
     var firstTopLevel = true
 
@@ -42,6 +44,12 @@ struct MJCFBuilder {
         guard let world = MJCFIncludes.merged(root, "worldbody") else {
             throw AssetImportError.structure(file: file, element: "mujoco", reason: "no <worldbody>")
         }
+        if let equalities = MJCFIncludes.merged(root, "equality") {
+            for e in equalities.children where e.name == "connect" || e.name == "weld" {
+                let a = try attributes(e, childclass: nil, path: "equality/\(e.label)")
+                referencedSites.formUnion([a.string("site1"), a.string("site2")].compactMap { $0 })
+            }
+        }
         // A static body holding the world's own geoms is not needed: they are static shapes.
         for child in world.children {
             switch child.name {
@@ -49,6 +57,8 @@ struct MJCFBuilder {
                 try addBody(
                     child, parent: nil, parentPose: .identity, childclass: world.attributes["childclass"],
                     path: "worldbody/\(child.label)")
+            case "site":
+                try readEqualitySite(child, body: nil, childclass: world.attributes["childclass"], path: "worldbody/\(child.label)")
             case "geom": try addGeom(child, body: nil, childclass: nil, path: "worldbody/\(child.label)")
             default:
                 report.ignore("worldbody/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
@@ -203,11 +213,26 @@ struct MJCFBuilder {
             case "body":
                 try addBody(
                     child, parent: index, parentPose: pose, childclass: childclass, path: path + "/\(child.label)")
+            case "site":
+                try readEqualitySite(child, body: index, childclass: childclass, path: path + "/\(child.label)")
             case "geom", "joint", "freejoint", "inertial": continue
             default:
                 report.ignore(path + "/\(child.label)", nil, "<\(child.name)> has no counterpart in the simulation")
             }
         }
+    }
+
+    mutating func readEqualitySite(_ element: XMLElement, body: Int?, childclass: String?, path: String) throws {
+        let a = try attributes(element, childclass: childclass, path: path)
+        guard let name = a.string("name"), referencedSites.contains(name) else {
+            report.ignore(path, nil, "site has no equality constraint")
+            return
+        }
+        var position = try a.vector("pos") ?? .zero
+        if let ends = try a.numbers("fromto", count: 6) {
+            position = (SIMD3(ends[0], ends[1], ends[2]) + SIMD3(ends[3], ends[4], ends[5])) * 0.5
+        }
+        equalitySites[name] = (body, position)
     }
 
     /// The body's mass properties: `<inertial>`, or the sum of its geoms' (MuJoCo's

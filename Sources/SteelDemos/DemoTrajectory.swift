@@ -141,6 +141,9 @@ public final class DemoTrajectoryRecorder {
         case .sphere: return "sphere"
         case .capsule: return "capsule"
         case .torus: return "torus"
+        case .cylinder: return "cylinder"
+        case .cone: return "cone"
+        case .ellipsoid: return "ellipsoid"
         }
     }
 

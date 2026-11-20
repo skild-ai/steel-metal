@@ -61,7 +61,7 @@ def nice_ceil(x):
 
 def windows_of(series, steps):
     out = {}
-    for h in WINDOWS:
+    for h in sorted(set(WINDOWS) | {steps}):
         if h <= steps:
             out[h] = {k: float(v[: h + 1].max()) for k, v in series.items()}
     return out
@@ -116,7 +116,9 @@ def main(argv):
     for name in names:
         res = study(name)
         all_study[name] = res
-        tolerances["scenes"][name] = derive(name, res)
+        # Fixed engineering bounds cover the complete task, independent of perturbation sensitivity.
+        if tolerances["scenes"].get(name, {}).get("basis") != "functional":
+            tolerances["scenes"][name] = derive(name, res)
         print(name, json.dumps(tolerances["scenes"][name]), flush=True)
     all_study = dict(sorted(all_study.items()))
     meta = {
@@ -140,7 +142,9 @@ def main(argv):
         "Per-scene tolerances for comparing a float32 Steel implementation with the goldens, derived by "
         "tolerance_study.py: accumulated = free-running comparison of every recorded step up to 'horizon'; "
         "reproduce = Newton rerun on another machine or Warp/LLVM build (same numbers); one_step = a single "
-        "step started from golden row k compared with row k + 1 (every_step study at h = 1). See README.md."
+        "step started from golden row k compared with row k + 1 (every_step study at h = 1). See README.md. "
+        "The driven_four_bar uses engineering acceptance bounds for a 40 cm mechanism over three seconds "
+        "and separate reproduction bounds."
     )
     tolerances["derivation"] = {"safety": SAFETY, "chaos_pos": CHAOS_POS, "floor": FLOOR, "windows": list(WINDOWS)}
     tolerances.pop("one_step", None)

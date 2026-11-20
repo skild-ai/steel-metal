@@ -15,7 +15,7 @@ extension SteelModel {
                 && (d..<d + 3).allSatisfy { armature[$0] == 0 }
                 && (j..<Int(articulationJointStart[art + 1])).contains { bodyMass[Int(jointChild[$0])] > 0 }
                 && (j..<Int(articulationJointStart[art + 1])).allSatisfy {
-                    jointType[$0] != SteelJointType.d6.rawValue && jointType[$0] != SteelJointType.distance.rawValue
+                    !jointIsPrescribed($0) && jointType[$0] != SteelJointType.d6.rawValue && jointType[$0] != SteelJointType.distance.rawValue
                 }
         }
     }

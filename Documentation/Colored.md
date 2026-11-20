@@ -230,9 +230,10 @@ block's spectrum, which prepare stores with the row.
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
   the capacity and the key to set. `steel-bench --mode colored --profile N` prints each peak next to its
   capacity.
-- **Fixed limits.** 32 substeps per frame and 256 articulations. The packer refuses a scene past
-  one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
-  joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
+- **Size limits.** A frame holds up to 32 substeps. A packed scene holds up to 65,534 bodies
+  because contact pair keys use 16-bit body indices. Workers stride across independent
+  articulations. The one-threadgroup solve holds about 7,800 joint DOFs in threadgroup memory.
+  The packer sequences larger solves across threadgroups.
 - **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
   one world. The colored demo path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
   free roots only, and no cable joints.
@@ -256,12 +257,31 @@ threadgroup between frames while simulating, and parks a quarter of a second aft
 
 ## Packing
 
-`ColoredScenePacker` builds the static tables, the initial state and the kernel constants from a
-scene folder. It is checked against the reference packer of the WebGPU implementation it descends
-from: with `STEEL_COLORED_SCENES` and `STEEL_COLORED_REFERENCE` set, `ColoredScenePackerTests`
-compares constants and initial buffers for every scene. The tables this backend adds (batches, the
-slot table's third record, the friction block's spectrum) are listed in
-`ColoredScenePacker.additions`.
+The independent packing test loads all 46 scenes from the public WebGPU implementation at
+`066488d6752472e4efab89bbd7416d9d69a192f5`. Its JavaScript solver builds the initial state on the CPU.
+The recorder saves the GPU buffer sizes, initial writes, kernel constants and first uniform from
+that solver. It requires Node.js 18 or later. [WebGPU reference revision](https://github.com/skild-ai/steel-webgpu/tree/066488d6752472e4efab89bbd7416d9d69a192f5)
+
+From the Steel Metal repository, set `WEBGPU` to a clean checkout of that revision and run
+
+```sh
+packing=$(mktemp -d)
+node Tools/reference/capture_colored_packing.mjs "$WEBGPU" "$packing"
+STEEL_COLORED_SCENES="$WEBGPU/assets/scenes" STEEL_COLORED_REFERENCE="$packing" \
+    swift test --filter ColoredScenePackerTests
+```
+
+The test compares the initial poses and twists, body and shape properties, hull topology and
+collision filters, articulation coordinates, velocities, drives, baked targets, closures,
+and shared solver options at each packer's table offsets. It also checks timestep and gravity,
+row and warm-start capacity, alignment and empty scratch. Tangible representation differences
+include the native scalar-DOF effort clamp in a WebGPU padding lane and a one-binary32-ULP
+radius difference on some cylinders reconstructed from hulls. The row-drive limit gate follows
+the pinned Newton rule. [Packing tests](../Tests/SteelNewtonSceneTests/ColoredScenePackerTests.swift)
+
+The previous whole-layout comparison matched 0 of 46 scenes on both `4728251` and this PR.
+Main already reserves extra warm-start space. The PR also stores body linear damping before
+the shape table when enabled. With the same external inputs all 46 semantic comparisons pass.
 
 ## Copies of a scene (batches)
 

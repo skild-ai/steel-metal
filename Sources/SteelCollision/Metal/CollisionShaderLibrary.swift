@@ -19,16 +19,18 @@ final class CollisionShaderLibrary {
     private struct Key: Hashable {
         let device: UInt64
         let clipWorkspaceVertices: Int
+        let wideEdgeIndices: Bool
+        let predictive: Bool
     }
     private static var cache: [Key: CollisionShaderLibrary] = [:]
     private static let lock = NSLock()
 
-    static func shared(device: MTLDevice, clipWorkspaceVertices: Int) throws -> CollisionShaderLibrary {
-        let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices)
+    static func shared(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool = false, predictive: Bool = false) throws -> CollisionShaderLibrary {
+        let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
         lock.lock()
         defer { lock.unlock() }
         if let library = cache[key] { return library }
-        let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices)
+        let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
         cache[key] = library
         return library
     }
@@ -40,8 +42,10 @@ final class CollisionShaderLibrary {
         return pipeline
     }
 
-    private init(device: MTLDevice, clipWorkspaceVertices: Int) throws {
+    private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool, predictive: Bool) throws {
         var source = "#include <metal_stdlib>\nusing namespace metal;\n"
+        if wideEdgeIndices { source += "#define NPC_WIDE_EDGE_INDICES 1\n" }
+        if predictive { source += "#define NPC_PREDICT 1\n" }
         if clipWorkspaceVertices != 32 {
             source += "#define NPC_MAX_FACE_VERTICES \(clipWorkspaceVertices)\n"
         }
@@ -101,7 +105,7 @@ final class CollisionShaderLibrary {
     /// 2. Next to the binary image that contains this code.
     /// 3. The main bundle's resources.
     /// 4. The source checkout (`Sources/SteelCollision/Shaders`).
-    private static func sourceURLs() throws -> [URL] {
+    fileprivate static func sourceURLs() throws -> [URL] {
         let manager = FileManager.default
         func shaders(in root: URL) -> [URL]? {
             for directory in [
@@ -149,3 +153,12 @@ final class CollisionShaderLibrary {
 
 /// A function whose address identifies the image that contains SteelCollision.
 private let collisionImageAnchor: @convention(c) () -> Void = {}
+
+/// The colored narrow phase uses the same exact support maps and MPR/GJK implementation,
+/// with its packed hull vertex ranges. Stages without curved geometry do not load this source.
+package func convexQueryMetalSource() throws -> String {
+    let files = try CollisionShaderLibrary.sourceURLs().filter {
+        ["00_collision_types.metal", "31_support_mapping.metal"].contains($0.lastPathComponent)
+    }
+    return try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+}

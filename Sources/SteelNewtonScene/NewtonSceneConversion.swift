@@ -101,6 +101,7 @@ struct NewtonSceneConverter {
     mutating func convert() throws -> SceneDescription {
         var d = SceneDescription(name: doc.demo)
         d.gravity = doc.gravity.simd
+        d.worldGravities = doc.worlds?.gravity?.map(\.simd) ?? []
         d.timing = .init(frameDuration: 1 / doc.fps, substeps: doc.substeps)
         let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration, acceptsColoredSolveMode: acceptsColoredSolveMode) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
@@ -111,6 +112,9 @@ struct NewtonSceneConverter {
             solveMode: settings.solveMode
         )
         d.worldCount = try worldCount()
+        d.importedEqualities = (doc.equalities ?? []).map {
+            .init(hasProjection: $0.hasProjection(in: doc), enabled: $0.enabled, world: $0.world ?? 0)
+        }
         d.bodies = convertBodies()
         d.joints = try (0..<joints.count).map { try convertJoint($0, settings: settings) }
         // Newton's legacy equality entries replace all joint-owned mimics on the
@@ -131,24 +135,22 @@ struct NewtonSceneConverter {
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
-        return d
+        return d.resolvingPassthroughBodies()
     }
 
     func worldCount() throws -> Int {
         guard let w = doc.worlds, w.count > 1 else { return 1 }
-        if let b = w.body.firstIndex(where: { $0 < 0 }) {
-            throw fail(
-                .worlds, "worlds.body[\(b)]",
-                "a global (world -1) dynamic body in a \(w.count)-world scene: Steel replicates every body per world")
-        }
-        if let j = w.joint.firstIndex(where: { $0 < 0 }) {
-            throw fail(.worlds, "worlds.joint[\(j)]", "a global (world -1) joint in a \(w.count)-world scene")
+        for j in 0..<joints.count {
+            guard w.joint[j] == w.body[joints.child[j]] else {
+                throw fail(.worlds, "worlds.joint[\(j)]", "joint and child body belong to different worlds")
+            }
         }
         return w.count
     }
 
     func convertBodies() -> [SceneDescription.Body] {
         let worlds = (doc.worlds?.count ?? 1) > 1 ? doc.worlds?.body : nil
+        let attached = Set((0..<joints.count).filter { joints.articulation[$0] >= 0 }.map { joints.child[$0] })
         var freeRoot = Set<Int>()
         for j in 0..<joints.count where joints.kind(j) == .free || joints.kind(j) == .distance {
             freeRoot.insert(joints.child[j])
@@ -159,6 +161,11 @@ struct NewtonSceneConverter {
                 mass: bodies.mass[b], inertia: bodies.inertia[b].m,
                 centerOfMass: bodies.com[b].simd)
             body.world = worlds?[b] ?? 0
+            if doc.worlds?.body[b] == -1 && doc.worlds?.gravity != nil { body.sourceGravity = doc.gravity.simd }
+            if !attached.contains(b) {
+                let twist = bodies.initialTwist(b)
+                body.passthrough = (pose(bodies.q[b]), .init(linear: SIMD3<Float>(twist.linear), angular: SIMD3<Float>(twist.angular)))
+            }
             body.affectedByGravity = bodies.hasGravity(b)
             body.kinematic = bodies.isKinematic(b)
             if freeRoot.contains(b) {
@@ -250,14 +257,15 @@ struct NewtonSceneConverter {
         return joint
     }
 
-    /// `joints.qd` when exported; otherwise free roots take their body's twist (COM linear,
-    /// angular, world), which is Newton's free-joint qd for an identity parent frame.
+    /// An older export may supply only the body's world COM twist. Newton stores free
+    /// generalized velocities in the parent attachment's axes.
     func initialVelocity(_ j: Int) -> [Double] {
         let range = joints.dofRange(j)
         if let qd = joints.qd, qd.count == joints.dofCount { return Array(qd[range]) }
         if joints.kind(j) == .free && joints.parent[j] < 0 {
-            let t = bodies.initialTwist(joints.child[j])
-            return [t.linear.x, t.linear.y, t.linear.z, t.angular.x, t.angular.y, t.angular.z]
+            let twist = bodies.initialTwist(joints.child[j]), axes = pose(joints.xP[j]).rotation.inverse
+            let linear = axes.act(twist.linear), angular = axes.act(twist.angular)
+            return [linear.x, linear.y, linear.z, angular.x, angular.y, angular.z]
         }
         return [Double](repeating: 0, count: range.count)
     }
@@ -270,11 +278,6 @@ struct NewtonSceneConverter {
         let condim = s.resolvedCondim
         if ![3, 4, 6].contains(condim) {
             try report(.contactMaterial, "\(loc).condim", "steel:condim must be 3, 4 or 6, got \(condim)")
-        }
-        if let r = s.torsionRadius, r > 0 {
-            try report(
-                .contactMaterial, "\(loc).torsion_radius",
-                "Steel's contact torsion patch radius is not in the contact ABI")
         }
         if let worlds = doc.worlds, worlds.count > 1, s.body >= 0, s.resolvedWorld != worlds.body[s.body] {
             throw fail(
@@ -289,10 +292,13 @@ struct NewtonSceneConverter {
             name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
             geometry: try geometry(i),
             material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
-        shape.material.torsionalFriction = condim >= 4 ? s.muTorsional ?? 0 : 0
-        shape.material.rollingFriction = condim >= 6 ? s.muRolling ?? 0 : 0
+        shape.material.contactDimension = condim
+        shape.material.torsionalFriction = s.muTorsional ?? 0
+        shape.material.rollingFriction = s.muRolling ?? 0
         shape.gap = s.resolvedGap
+        shape.surfaceMargin = s.margin ?? 0
         shape.adhesion = s.adhesion ?? 0
+        shape.minTorsionalPatchRadius = s.torsionRadius ?? 0
         shape.collisionGroup = s.resolvedGroup
         shape.world = s.body < 0 && s.resolvedWorld >= 0 ? s.resolvedWorld : nil
         // Newton marks the shapes it draws (VISIBLE). Exports without the flag leave a body's shapes
@@ -312,14 +318,20 @@ struct NewtonSceneConverter {
     func geometry(_ i: Int) throws -> SceneDescription.Geometry {
         let s = scene.shapes[i]
         let loc = "shapes[\(i)]"
+        if let h = s.planeHalfExtents { return .rectangularPlane(halfExtents: h) }
         if s.isPlane { return .plane }
         guard let geo = s.geoType else { throw fail(.malformed, "\(loc).type", "unknown geometry type \(s.type)") }
         let hull = scene.hull(ofShape: i)
         switch geo {
+        case .heightField: return .heightfield(try scene.heightfield(at: i))
         case .sphere:
             if let r = s.prim?.r { return .sphere(radius: r) }
             if let hull, let r = hull.vertices.map({ simd_length($0) }).max() { return .sphere(radius: Double(r)) }
             throw fail(.malformed, loc, "sphere without radius")
+        case .cylinder, .cone, .ellipsoid:
+            guard let v = scene.curvedScale(ofShape: i) else { throw fail(.malformed, loc, "missing curved shape dimensions") }
+            if geo == .ellipsoid { return .ellipsoid(radii: v) }
+            return geo == .cone ? .cone(radius: v.x, halfLength: v.y) : .cylinder(radius: v.x, halfLength: v.y, barrelRadius: v.z)
         case .capsule:
             guard let p = s.prim, p.kind == 2 else {
                 throw fail(.malformed, "\(loc).prim", "capsule without its analytic form")

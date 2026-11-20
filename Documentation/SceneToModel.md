@@ -62,7 +62,7 @@ the scene is that template (one world).
 | `q` | `SteelModel.initialQ` (through the joints) | conversion | Steel state is generalized: body poses follow from `joints.q` by forward kinematics. `bodies.q` is redundant except to place free roots and to check FK. |
 | `twist` of a free root | `SteelModel.initialQd[ds ..< ds+6]` | direct | Steel free-root qd is (COM linear velocity, angular velocity), world frame (SteelIntegrate reconstructs the COM with `v`), which is exactly the scene twist. (sim.js converts to the origin velocity because its port differs; Steel does not need that.) |
 | `twist` of other bodies | none | not needed | Not used by sim.js either. |
-| `kinematic` | `SteelBody.kinematic` | standalone free body | The body contributes prescribed twist to contacts and has zero impulse response. Serial Newton integration retains supplied pose and twist, so a host can author the trajectory. Native integration and the colored path advance the body at the prescribed twist. |
+| `kinematic` | `SteelBody.kinematic` | per child joint | Newton integration retains the supplied joint coordinates and rates. Contact rows see the prescribed velocity. A dynamic parent can carry a prescribed child, and a dynamic child of a prescribed parent retains its own response. |
 | `no_gravity` | `SteelBody.gravityScale` / `bodyGravityScale` | conversion | true -> 0, false -> 1. |
 | `angular_damping` | `SteelBody.angularDamping` | free roots | Newton integration applies an individual angular decay after the pose update. The solver option supplies the default. |
 | `linear_damping` | `SteelBody.linearDamping` | free roots | Newton integration applies an individual linear decay after the pose update. |
@@ -98,9 +98,9 @@ Newton and Steel number joint types differently:
 | loop joint FIXED | `SteelLoopClosure(lockRotation: true)` | conversion | `restRotation` = relative orientation of the joint frames, `(R_p X_p.q)^-1 (R_c X_c.q)` at the initial pose. |
 | loop joint REVOLUTE | `SteelLoopClosure.hingeAxes` | direct | Three rows join the anchors and two rows align the hinge axes. Rotation about that axis is free. |
 | `articulation_start` | `SteelModel.articulationJointStart` | not needed | Rebuilt by SteelModel; ignore Newton's (it includes loop joints). |
-| tree size | Metal caps | direct | Serial Metal accepts 256 joints and 256 DOFs per articulation. Joint count and response width specialize separately. Narrow models use compact thread-private dynamics. Wider articulations factor in device memory, and fresh factors for eligible chains deeper than 64 DOFs use a Metal threadgroup per articulation. |
+| tree size | solver and device capacity | direct | Serial Metal sizes the dense factors and wide dynamics/row workspace to the model. Factor offsets must fit signed 32-bit float indices and each buffer must fit the device. The immediate solver also requires a world's rates to fit threadgroup memory. Narrow trees keep their thread-private workspace. Eligible chains deeper than 64 DOFs use cooperative reverse Cholesky. |
 
-The opt-in Release `testWideArticulationThroughput` stepped a 132-joint, 128-DOF contact-free articulation at 64 worlds and 64 steps per trial. The five retained trials had a 367.443 ms median wall time and 361.519 ms median GPU time with mass refactorization every step, or 11,147 world-steps per second end to end on the test Mac. The first world's maximum coordinate and velocity errors against the same Steel CPU model were `1.49e-8` and `5.96e-8`. The 256-joint and 256-DOF boundaries have separate correctness tests.
+The opt-in Release `testWideArticulationThroughput` stepped a 132-joint, 128-DOF contact-free articulation at 64 worlds and 64 steps per trial. The five retained trials had a 367.443 ms median wall time and 361.519 ms median GPU time with mass refactorization every step, or 11,147 world-steps per second end to end on the test Mac. The first world's maximum coordinate and velocity errors against the same Steel CPU model were `1.49e-8` and `5.96e-8`. Separate physical tests cover a mixed 256-joint model and a 300-joint, 300-DOF chain on CPU and both Metal modes.
 
 Colored spherical joints and trees wider than 64 DOFs assemble the articulated-inertia Schur complement in Joseph form. The equivalent expression avoids repeated subtraction of nearly equal inertia blocks while carrying the same armature, damping and implicit drive terms. The bridge regression exercises a 249-DOF tree over 12 full frames with its authored contacts and closures.
 
@@ -169,12 +169,12 @@ Steel has two contact paths:
 | `type` CYLINDER (6), CONE, MESH (8), CONVEX_MESH (10) | none | solver gap | Convex hull collision needs a contact producer. `SceneCollider.convexHullVertices` / `ConvexAssets` (SimCore) can hold the hull data for one. |
 | `hull` | none (built-in); `SceneCollider.convexHullVertices` / ConvexAssets for a producer | solver gap | `SteelScene.hulls` provides vertices, face planes and polygons ready for a producer. |
 | `plane` with identity `xf`, body -1 | `SteelModel.groundEnabled = true` | direct | The analytic ground is the z = 0 plane. |
-| `plane` elsewhere | `staticShapes` `.box` | conversion | A large, thin static box whose top face is the plane (robot scenes use z = -0.8 or -0.75; no exported plane is tilted). Exact for contact within the box's extent. |
+| `plane` elsewhere | `SceneCollider.isInfinitePlane` | direct | The producer transforms the local XY plane by the shape and body poses. |
 | `mu` | `bodyFriction`, `staticFriction`, `groundFriction` | direct | One value per body/static shape/ground in the built-in path. |
 | friction combine | `SteelOptions.frictionCombine` | direct | average, min, multiply, max. |
 | `restitution` | `bodyRestitution`, `staticRestitution`, `groundRestitution` | direct | Combine: average, like sim.js's default. With `solver.enable_restitution == false` write 0. |
 | `restitution_combine` | `SteelOptions.restitutionCombine` | direct | Coefficients clamped to [0, 1] first. |
-| `gap` (per shape) | `SteelOptions.contactMargin` (global) | conversion / solver gap | One global margin; per-shape gaps are a gap. 17 scenes mix values (2.5e-5 to 0.001 in the robot scenes); the feature scenes use a single 0.01. |
+| `gap` (per shape) | `SceneCollider.contactGap`, native body/static/ground gap tables | direct | Both shapes contribute their authored distance to the pair. |
 | `group`, `world` | `SteelModel.collisionExcluded` / `collisionExcludedStatic` (built-in); `collisionGroup` on `SceneCollider` for a producer | conversion | Built-in: evaluate Newton's rule (`SceneShape.groupsCollide`, `worldsMeet`) for every pair and add body-pair exclusions; group 0 shapes can be dropped. Exact while each body has one shape. Newton worlds >= 0: Steel worlds are replicas of one template, so a multi-world Newton model is a gap (exported scenes use world -1 only). |
 | `filters` | `collisionExcluded` (body pairs), `collisionExcludedStatic` | conversion | Shape pair -> body pair; exact while each body has one shape. |
 | `mu_torsional`, `mu_rolling`, `condim` | `SteelBody.torsionalFriction` / `rollingFriction`, static and ground equivalents | conversion | Gated by condim 4 / 6; free-body contacts only, as Steel. `torsion_radius` (articulated contact torsion): solver gap. |
@@ -203,6 +203,7 @@ Steel has two contact paths:
 | `enable_restitution` | material restitution | conversion | false -> zero restitution. |
 | `drive_mode`, `velocity_drive_mode` | bounded drive rows and `activeVelocityDrives` | direct | Select augmented or row drives and whether bounded rows keep solving during velocity relaxation. |
 | `friction_mode`, `nesterov_momentum`, `propagation_same_articulation_rows`, `enable_bilateral_preelimination` | `SteelOptions` | direct | The solve configuration validates dependencies between the selected response, contact law and bilateral rows. |
+| `contact_warmstart`, `contact_warmstart_decay`, `contact_friction_position_iterations`, `contact_friction_gap_max` | `SteelOptions` | direct | Newton warm-start transport, late position friction and signed friction gap. Delayed friction requires warm starting to be disabled. |
 | `friction_anchor_beta`, `contact_friction_scale`, `contact_(friction_)shared_anchor`, `free_rigid_*_friction` | `SteelOptions.frictionAnchorBeta`, folded coefficients, `contactSharedAnchor`/`contactFrictionSharedAnchor`, `freeRigid*Friction` | direct | Documentation/Friction.md. |
 
 ## Targets and control
@@ -228,23 +229,22 @@ Steel has two contact paths:
 | D6 joints | native per-axis coordinates and controls | d6, ragdoll |
 | Mimic joints / mimic constraints | Native bilateral rows for scalar coordinates | linkages |
 | Revolute loop closures | Native five-row hinge | linkages |
-| Kinematic bodies with prescribed twist | standalone free roots have prescribed motion and zero response | kinematic |
+| Kinematic bodies with prescribed twist | Prescribed joint coordinates and rates for free roots and articulated links. | kinematic |
 | Load-dependent joint friction | native dry friction rows with predicted load bounds | load_friction, wrecking_ball (the scenes with `enable_joint_friction`) |
-| Spring with nonzero rest coordinate | native scalar spring references | none exported today |
+| Spring with nonzero rest coordinate | Native scalar spring references, including current Newton coordinate-to-DOF conversion | A five-second damped-hinge export and a mixed free/slider/hinge/D6 export exercise rest coordinates. |
 | D6 drives and limits | native per-axis rows or augmented drives | d6, ragdoll |
 | Per-body angular damping and speed caps | free-root damping and independent free-body speed rows | body_limits, spin_roll, torsion, load_friction carry the arrays |
 | Articulated contact torsion (torsion radius); free-rigid torsional/rolling friction is supported | solver gap | cup_unpacking, drawer_fork, dumbbells, plate_rack, spin_roll, toaster, torsion |
 | Compliant contact (shape ke/kd) | solver gap | compliance |
-| Per-shape contact gap | solver gap (one global margin) | 17 scenes mix gap values |
+| Per-shape contact gap | direct | Built-in, producer, and colored contact generation use the pair sum. |
 | Friction/restitution combine other than average | supported | `incline_combine` golden |
 | Multi-world Newton models (`world` >= 0) | solver gap (Steel replicates one template) | none exported today |
 | Other algorithm options, including compliant contact and nondefault row schedules | Coverage varies by solver mode | Refer to the option mapping and import report for a particular scene. |
 | DISTANCE, CABLE joints | native radial bounds for distance joints. Cable joints are unsupported. | none exported today |
 | Full inertia tensors | conversion (principal-axis rebase) | 27 scenes |
-| Non-z=0 ground planes | conversion (static box) | all robot scenes |
+| Non-z=0 ground planes | direct | Automatic contact selection uses the analytic plane producer. |
 | Box sizes | format gap filled by conversion (hull bounds) | all scenes with boxes |
 | Steel defaults differing from Steel (regularization, Baumgarte, speculative scale, velocity-limit activation, sleep thresholds, depenetration cap) | format gap: set explicitly | all scenes |
 
 Not verified: whether Steel accepts a world-rooted FIXED joint as the only joint of an articulation
-(no test does that today), whether `maxDepenetrationVelocity = .infinity` is accepted, and the exact
-numerical match of Steel's free-joint integration with Newton's for non-identity `X_c`.
+(no test does that today), whether `maxDepenetrationVelocity = .infinity` is accepted, and a long-horizon rigid contact trajectory under changing free-joint frames. The short-horizon rotated parent and child frame checks use exported Newton poses and generalized velocities. [Source and trajectory results](NewtonFeatureParity.md)

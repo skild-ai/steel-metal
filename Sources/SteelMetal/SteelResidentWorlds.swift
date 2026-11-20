@@ -177,6 +177,9 @@ final class SteelResidentWorldOps {
     /// identity history (keys, features, occupancy, reservations and the
     /// high-water mark); the producer itself is stateless across queries.
     let carried: [SteelResidentSegment]
+    /// Geometric contact samples occupy persistent, world-local contact slots.
+    let matchStride: Int
+
     /// Local start of every quaternion in a world's coordinates.
     let quaternionStarts: [UInt32]
 
@@ -221,6 +224,7 @@ final class SteelResidentWorldOps {
                 throw SteelResidentError.unsupported("contact pairs are not replicated uniformly across worlds")
             }
         }
+        matchStride = pairs * SteelMetalSolver.slotsPerPair
         var lPerWorld = 0
         for a in 0..<arts { lPerWorld += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
 
@@ -271,7 +275,17 @@ final class SteelResidentWorldOps {
             S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
             S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
         ]
-        var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
+        var newtonHistory: [S] = []
+        if solver.options.frictionModel != .steelMetal && solver.options.frictionAnchorBeta > 0 {
+            let record = SteelMetalSolver.frictionPatchPairStride / 4
+            newtonHistory.append(S(name: "Newton friction patches", buffer: solver.bFrictionPatches, base: 0,
+                                   stride: pairs * record, width: pairs * record, kind: .anchor, record: record, field: 16))
+        }
+        if let normals = solver.bNewtonWarmNormals {
+            let width = pairs * SteelMetalSolver.slotsPerPair * 4
+            newtonHistory.append(S(name: "Newton warm contact normals", buffer: normals, base: 0, stride: width, width: width))
+        }
+        var clearList = newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
         if let preparation {
             clearList.append(
                 S(
@@ -287,6 +301,14 @@ final class SteelResidentWorldOps {
             clearList.append(S(
                 name: "parent reaction history", buffer: reactions, base: 16 * model.bodyCount,
                 stride: 4 * arts, width: 4 * arts))
+        }
+        let matchWords = matchStride * SteelContactMatcher.words
+        if let matcher = solver.contactMatcher, matchWords > 0 {
+            // Empty the records without severing hash chains shared with other worlds.
+            for frame in matcher.frames {
+                clearList.append(S(name: "geometric contact validity", buffer: frame, base: 0, stride: matchWords,
+                                   width: matchWords, kind: .field, record: SteelContactMatcher.words, field: 0))
+            }
         }
         history = clearList.filter { $0.width > 0 }
 
@@ -321,7 +343,7 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2),
             ]
         }
-        carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
+        carried = (newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
             .filter { $0.width > 0 }
 
         var starts: [UInt32] = []

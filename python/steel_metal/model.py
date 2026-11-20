@@ -4,13 +4,39 @@ from __future__ import annotations
 
 import ctypes
 import math
+from numbers import Integral, Real
 from dataclasses import dataclass, field
 from typing import Optional, Sequence, Union
 
 from . import _native as native
+from .errors import NotAvailableError
 
 Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]  # x, y, z, w
+
+
+def _set_contact_dimension(handle, link: int, slot: int, dimension: int) -> None:
+    if not isinstance(dimension, Integral) or dimension not in (3, 4, 6):
+        raise ValueError("contact_dimension must be 3, 4 or 6")
+    native.check(native.require_symbol("steel_model_set_shape_contact_dimension")(handle, link, slot, dimension))
+
+
+def _set_angular_friction(handle, link: int, slot: int, spin: float, roll: float) -> None:
+    if not hasattr(native.lib, "steel_model_set_shape_angular_friction"):
+        raise NotAvailableError("Rebuild SteelC to use spin and rolling friction materials")
+    native.check(native.lib.steel_model_set_shape_angular_friction(handle, link, slot, spin, roll))
+
+
+def _set_shape_gap(handle, link: int, slot: int, gap: float) -> None:
+    if not hasattr(native.lib, "steel_model_set_shape_gap"):
+        raise NotAvailableError("Rebuild SteelC to use per-shape contact gaps")
+    native.check(native.lib.steel_model_set_shape_gap(handle, link, slot, gap))
+
+
+def _set_torsion_radius(handle, link: int, slot: int, radius: float) -> None:
+    if not hasattr(native.lib, "steel_model_set_shape_torsion_radius"):
+        raise NotAvailableError("Rebuild SteelC to use articulated contact torsion")
+    native.check(native.lib.steel_model_set_shape_torsion_radius(handle, link, slot, radius))
 
 
 @dataclass(frozen=True)
@@ -19,6 +45,39 @@ class Pose:
 
     position: Vec3 = (0.0, 0.0, 0.0)
     rotation: Quat = (0.0, 0.0, 0.0, 1.0)
+
+
+@dataclass(frozen=True)
+class Heightfield:
+    """Shared static terrain. Heights are metres in Y-major rows, centered at the local origin."""
+    heights: Sequence[Sequence[float]]
+    half_extents: tuple[float, float]
+    pose: Pose = Pose()
+    friction: float = 0.8
+    restitution: float = 0.0
+    gap: Optional[float] = None
+
+    def _add(self, handle) -> None:
+        rows = len(self.heights)
+        cols = len(self.heights[0]) if rows else 0
+        if rows < 2 or cols < 2 or any(len(row) != cols for row in self.heights):
+            raise ValueError("heightfield needs a rectangular grid with at least two rows and columns")
+        if not hasattr(native.lib, "steel_model_add_heightfield"):
+            raise NotAvailableError("Rebuild SteelC to use sampled heightfields")
+        data = (ctypes.c_float * (rows * cols))(*(x for row in self.heights for x in row))
+        frame = native.Transform()
+        frame.position[:], frame.rotation[:] = self.pose.position, self.pose.rotation
+        native.check(native.lib.steel_model_add_heightfield(
+            handle, rows, cols, *self.half_extents, data, len(data), ctypes.byref(frame),
+            self.friction, self.restitution, -1.0 if self.gap is None else self.gap))
+
+
+@dataclass(frozen=True)
+class Plane:
+    """A local XY sheet, unbounded when both half extents are zero."""
+
+    half_width: float = 0.
+    half_length: float = 0.
 
 
 @dataclass(frozen=True)
@@ -44,6 +103,27 @@ class Capsule:
 
 
 @dataclass(frozen=True)
+class Cylinder:
+    """Round end caps of the given radius, with local Z half-height and optional circular barrel."""
+    radius: float
+    half_length: float
+    barrel_radius: float = 0.0
+
+
+@dataclass(frozen=True)
+class Cone:
+    """A circular base at -half_length and tip at +half_length on local Z."""
+    radius: float
+    half_length: float
+
+
+@dataclass(frozen=True)
+class Ellipsoid:
+    """Semi-axes along the shape's local X, Y and Z."""
+    radii: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
 class Torus:
     """A torus about the shape's local z axis (collision pipeline only)."""
 
@@ -53,7 +133,7 @@ class Torus:
 
 @dataclass(frozen=True)
 class ConvexHull:
-    """The convex hull of 4 to 256 points in the shape frame (collision pipeline only).
+    """The convex hull of at least four points in the shape frame (collision pipeline only).
 
     The points need not be centred or be the hull's vertices only: interior
     points are dropped when the hull is cooked."""
@@ -64,7 +144,7 @@ class ConvexHull:
         object.__setattr__(self, "vertices", tuple(tuple(float(c) for c in v) for v in vertices))
 
 
-Shape = Union[Sphere, Box, Capsule, Torus, ConvexHull]
+Shape = Union[Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus, ConvexHull]
 
 
 @dataclass(frozen=True)
@@ -84,12 +164,18 @@ class Collider:
     restitution: Optional[float] = None
     group: int = 0
     adhesion: Optional[float] = None
+    min_torsional_patch_radius: Optional[float] = None
+    gap: Optional[float] = None
+    torsional_friction: Optional[float] = None
+    rolling_friction: Optional[float] = None
+    contact_dimension: Optional[int] = None
+
+    margin: Optional[float] = None
 
 
 # A shape of a model: (link name or model-wide link index, index into that
 # link's shapes, where ``Link.shape`` comes first, then ``Link.colliders``).
 ShapeRef = tuple[Union[str, int], int]
-
 
 @dataclass(frozen=True)
 class Ground:
@@ -98,6 +184,12 @@ class Ground:
     friction: float = 0.8
     restitution: float = 0.0
     adhesion: float = 0.0
+    min_torsional_patch_radius: float = 0.0
+    gap: Optional[float] = None
+    torsional_friction: float = 0.0
+    rolling_friction: float = 0.0
+    contact_dimension: Optional[int] = None
+    margin: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -149,7 +241,8 @@ class Link:
     inertia: Vec3 = (1.0, 1.0, 1.0)  # principal, about the COM
     com: Vec3 = (0.0, 0.0, 0.0)
     gravity_scale: float = 1.0
-    armature: float = 0.0
+    # A FREE root may specify six diagonals in its parent-anchor axes, translation then rotation.
+    armature: Union[float, Sequence[float]] = 0.0
     stiffness: float = 0.0  # drive position gain (target_ke)
     damping: float = 0.0  # drive velocity gain (target_kd)
     passive_stiffness: float = 0.0
@@ -178,6 +271,41 @@ class Link:
     clamp_explicit_drive_effort: bool = False
 
     kinematic: bool = False
+    min_torsional_patch_radius: float = 0.0
+    gap: Optional[float] = None
+    torsional_friction: float = 0.0
+    rolling_friction: float = 0.0
+    contact_dimension: Optional[int] = None
+
+    margin: float = 0.0
+
+    def _set_free_armature(self, handle, index: int) -> None:
+        if isinstance(self.armature, Real):
+            return
+        values = tuple(self.armature)
+        if self.joint != "free" or len(values) != 6:
+            raise ValueError("an armature vector requires a free joint and six diagonals")
+        diagonal = (ctypes.c_float * 6)(*values)
+        native.check(native.lib.steel_model_set_free_armature(handle, index, diagonal))
+
+    def _set_shape_materials(self, handle, link_index: int) -> None:
+        for slot, collider in enumerate(self.all_colliders()):
+            radius = self.min_torsional_patch_radius if collider.min_torsional_patch_radius is None else collider.min_torsional_patch_radius
+            spin = self.torsional_friction if collider.torsional_friction is None else collider.torsional_friction
+            margin = self.margin if collider.margin is None else collider.margin
+            if margin:
+                native.check(native.require_symbol("steel_model_set_shape_surface_margin")(handle, link_index, slot, margin))
+            gap = self.gap if collider.gap is None else collider.gap
+            if gap is not None:
+                _set_shape_gap(handle, link_index, slot, gap)
+            roll = self.rolling_friction if collider.rolling_friction is None else collider.rolling_friction
+            dimension = self.contact_dimension if collider.contact_dimension is None else collider.contact_dimension
+            if dimension is not None:
+                _set_contact_dimension(handle, link_index, slot, dimension)
+            if spin != 0 or roll != 0:
+                _set_angular_friction(handle, link_index, slot, spin, roll)
+            if radius != 0:
+                _set_torsion_radius(handle, link_index, slot, radius)
 
     def all_colliders(self) -> list[Collider]:
         """This link's collision shapes: ``shape`` (centred) first, then ``colliders``."""
@@ -211,7 +339,7 @@ class Link:
         d.inertia[:] = list(self.inertia)
         d.com[:] = list(self.com)
         d.gravity_scale = self.gravity_scale
-        d.armature = self.armature
+        d.armature = float(self.armature) if isinstance(self.armature, Real) else 0.0
         d.target_ke = self.stiffness
         d.target_kd = self.damping
         d.passive_stiffness = self.passive_stiffness
@@ -226,10 +354,10 @@ class Link:
         elif isinstance(self.shape, Capsule):
             d.shape_type = native.SHAPE["capsule"]
             d.shape_size[:] = [self.shape.radius, self.shape.half_length, 0.0]
-        elif self.shape is not None and not isinstance(self.shape, (Torus, ConvexHull)):
-            raise TypeError(f"shape must be a Sphere, Box, Capsule, Torus, ConvexHull or None, "
+        elif self.shape is not None and not isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, Torus, ConvexHull)):
+            raise TypeError(f"shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus, ConvexHull or None, "
                             f"not {type(self.shape).__name__}")
-        if isinstance(self.shape, (Torus, ConvexHull)):
+        if isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, Torus, ConvexHull)):
             d.shape_type = native.SHAPE["none"]  # added as a collider by Model._build
         d.friction = self.friction
         d.restitution = self.restitution
@@ -286,6 +414,8 @@ class Model:
 
     constraints: list[Union[Mimic, Closure]] = field(default_factory=list)
 
+    heightfields: list[Heightfield] = field(default_factory=list)
+
     def add_constraint(self, constraint: Union[Mimic, Closure]) -> "Model":
         self.constraints.append(constraint)
         return self
@@ -330,12 +460,20 @@ class Model:
         native.lib.steel_shape_desc_init(ctypes.byref(d))
         d.adhesion = link.adhesion if collider.adhesion is None else collider.adhesion
         shape, keep = collider.shape, []
-        if isinstance(shape, Sphere):
+        if isinstance(shape, Plane):
+            d.type, d.size[:] = native.SHAPE["plane"], [shape.half_width, shape.half_length, 0.]
+        elif isinstance(shape, Sphere):
             d.type, d.size[:] = native.SHAPE["sphere"], [shape.radius, 0.0, 0.0]
         elif isinstance(shape, Box):
             d.type, d.size[:] = native.SHAPE["box"], list(shape.half_extents)
         elif isinstance(shape, Capsule):
             d.type, d.size[:] = native.SHAPE["capsule"], [shape.radius, shape.half_length, 0.0]
+        elif isinstance(shape, Cylinder):
+            d.type, d.size[:] = native.SHAPE["cylinder"], [shape.radius, shape.half_length, shape.barrel_radius]
+        elif isinstance(shape, Cone):
+            d.type, d.size[:] = native.SHAPE["cone"], [shape.radius, shape.half_length, 0.0]
+        elif isinstance(shape, Ellipsoid):
+            d.type, d.size[:] = native.SHAPE["ellipsoid"], list(shape.radii)
         elif isinstance(shape, Torus):
             d.type, d.size[:] = native.SHAPE["torus"], [shape.major_radius, shape.minor_radius, 0.0]
         elif isinstance(shape, ConvexHull):
@@ -343,7 +481,7 @@ class Model:
             keep.append(flat)
             d.type, d.vertices, d.vertex_count = native.SHAPE["convex_hull"], flat, len(shape.vertices)
         else:
-            raise TypeError(f"collider shape must be a Sphere, Box, Capsule, Torus or ConvexHull, "
+            raise TypeError(f"collider shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus or ConvexHull, "
                             f"not {type(shape).__name__}")
         d.pose.position[:] = list(collider.pose.position)
         d.pose.rotation[:] = list(collider.pose.rotation)
@@ -388,6 +526,20 @@ class Model:
                     native.check(native.lib.steel_model_add_shape(handle, index, ctypes.byref(desc), ctypes.byref(out)))
                     shape_of[(index, k)] = out.value
                     del keep
+                link._set_free_armature(handle, index)
+                link._set_shape_materials(handle, index)
+            if self.ground is not None and (self.ground.torsional_friction != 0 or self.ground.rolling_friction != 0):
+                _set_angular_friction(handle, -1, 0, self.ground.torsional_friction, self.ground.rolling_friction)
+            if self.ground is not None and self.ground.contact_dimension is not None:
+                _set_contact_dimension(handle, -1, 0, self.ground.contact_dimension)
+            if self.ground is not None and self.ground.margin:
+                native.check(native.require_symbol("steel_model_set_shape_surface_margin")(handle, -1, 0, self.ground.margin))
+            if self.ground is not None and self.ground.gap is not None:
+                _set_shape_gap(handle, -1, 0, self.ground.gap)
+            if self.ground is not None and self.ground.min_torsional_patch_radius != 0:
+                _set_torsion_radius(handle, -1, 0, self.ground.min_torsional_patch_radius)
+            for terrain in self.heightfields:
+                terrain._add(handle)
             for constraint in self.constraints:
                 constraint._add(handle)
             for a, b in self.filters:

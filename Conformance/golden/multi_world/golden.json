@@ -4,15 +4,15 @@
  "about": "4 worlds of {free box dropped on the shared ground plane, 2-link fixed-base chain}, all at the same place, with different initial states per world.",
  "versions": {
   "newton": {
-   "version": "1.9.0.dev0",
+   "version": "unknown",
    "url": "https://github.com/skild-ai/newton",
-   "commit": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab",
-   "requested_revision": "a7a32688f162d7fc6b2933b9beccca0d9321d5ab"
+   "commit": "8e248b653e8f5ca92eb6c2109cb8614181c9757f",
+   "requested_revision": "8e248b653e8f5ca92eb6c2109cb8614181c9757f"
   },
   "warp": "1.19.0",
   "numpy": "2.5.4",
-  "python": "3.12.14",
-  "platform": "Darwin 25.6.0 arm64",
+  "python": "3.12.12",
+  "platform": "Darwin 27.0.0 arm64",
   "device": "cpu"
  },
  "dt": 0.004166666666666667,
@@ -208,7 +208,7 @@
  "trajectory": {
   "file": "trajectory.bin",
   "byte_order": "little",
-  "sha256": "059f0e1368627d7b703a09c89e96a9290db8f42ef3106ba277b66684158ad1ca",
+  "sha256": "019a1f785f95c8dea48bf56ee6276a786ac006932e78103f4e348df3d3044dbd",
   "arrays": [
    {
     "name": "joint_q",

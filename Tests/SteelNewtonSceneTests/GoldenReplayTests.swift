@@ -1,5 +1,5 @@
 import Foundation
-import SteelNewtonScene
+import Metal
 import SteelCore
 import SteelNewtonScene
 import SteelMetal
@@ -44,6 +44,9 @@ final class GoldenReplayTests: XCTestCase {
     func testChainMetal() throws { try run("chain", .metal) }
     func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu) }
     func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal) }
+    func testDrivenFourBarCPU() throws { try run("driven_four_bar", .cpu) }
+    func testDrivenFourBarMetal() throws { try run("driven_four_bar", .metal) }
+    func testDrivenFourBarColored() throws { try runColored("driven_four_bar") }
     func testFloatingBaseCPU() throws { try run("floating_base", .cpu) }
     func testFloatingBaseMetal() throws { try run("floating_base", .metal) }
     func testMultiWorldCPU() throws { try run("multi_world", .cpu) }
@@ -65,10 +68,41 @@ final class GoldenReplayTests: XCTestCase {
     func testBounceCPU() throws { try run("bounce", .cpu) }
     func testBounceMetal() throws { try run("bounce", .metal) }
 
-    /// `floating_base_propagation` asks for `solve_mode="colored"`, which steel-metal does not run
-    /// (Documentation/Modes.md): the compiler rejects it with the typed unsupported-feature error
-    /// instead of replaying it on the serial sweep (Documentation/Conformance.md).
-    func testFloatingBasePropagationIsUnsupported() throws {
+    /// Replay the original world and contact producer on the Apple GPU. The pinned Newton CPU
+    /// reference uses a serial propagation sweep for the colored solver setting.
+    func testFloatingBaseColoredPropagation() throws { try runColored("floating_base_propagation") }
+
+    private func runColored(_ name: String) throws {
+        let golden = try Golden(name)
+        let tolerance = try Tolerance.load(golden.name)
+        let description = try NewtonSceneConversion.description(of: golden.scene(), acceptsColoredSolveMode: true).description
+        let compiled = try SceneCompiler.compile(description)
+        let packed = try ColoredScenePacker.pack(sceneFolder: golden.folder)
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        solver.detectsContactsEverySubstep = true
+        var coordinates = [Float](repeating: 0, count: solver.jointCoordinateCount)
+        var rates = [Float](repeating: 0, count: solver.jointDofCount)
+        var trajectory = Trajectory()
+        for step in 0...tolerance.horizon {
+            if step > 0 { try solver.advance(frames: 1, substeps: 1, dt: Float(golden.meta.dt)) }
+            solver.readJointState(coordinates: &coordinates, rates: &rates)
+            trajectory.jointQ.append(coordinates)
+            trajectory.jointQd.append(rates)
+            let twists = try solver.bodyTwists(world: 0)
+            trajectory.bodies.append(twists.enumerated().map { i, twist in
+                let pose = solver.bodyFrame(i)
+                return SceneBodyState(position: pose.position, rotation: Quat(vector: pose.orientation),
+                                      linearVelocity: twist.linear, angularVelocity: twist.angular)
+            })
+        }
+        let result = compare(trajectory, golden.trajectory(), tolerance: tolerance.accumulated, horizon: tolerance.horizon,
+                             quaternionStarts: compiled.sceneQuaternionStarts, name: golden.name, backend: "Metal colored")
+        print("GOLDEN \(result)")
+        XCTAssertTrue(result.passed, "\(result)")
+        try solver.checkCapacity()
+    }
+
+    func testSerialCompilerRejectsExplicitColoredSolve() throws {
         let golden = try Golden("floating_base_propagation")
         XCTAssertThrowsError(try SceneCompiler.compile(golden.scene())) { error in
             guard let error = error as? SceneCompileError else { return XCTFail("\(error)") }
@@ -82,7 +116,7 @@ final class GoldenReplayTests: XCTestCase {
 /// one step, compared with row k + 1 against the `one_step` tolerances. It localizes a difference to
 /// a single step; contact scenes carry friction anchors between steps and are excluded.
 final class GoldenOneStepTests: XCTestCase {
-    func run(_ name: String, _ backend: Backend, expectedFailure: String? = nil) throws {
+    private func run(_ name: String, _ backend: Backend, angularRateLimits: [Metric: Double]) throws {
         let golden = try Golden(name)
         let compiled = try SceneCompiler.compile(golden.scene())
         let tolerance = try Tolerance.load(name)
@@ -93,40 +127,23 @@ final class GoldenOneStepTests: XCTestCase {
             quaternionStarts: compiled.sceneQuaternionStarts, name: name + " one-step",
             backend: backend.rawValue)
         print("GOLDEN \(result)")
-        if let expectedFailure {
-            XCTExpectFailure(expectedFailure, strict: true)
+        // Preserve all unrelated tolerances, and fail if the known FP32 residual grows.
+        // Only the tighter Newton agreement assertion belongs inside the expected failure.
+        for metric in Metric.allCases {
+            let maximum = try XCTUnwrap(result.maxima[metric]?.value)
+            let ceiling = try XCTUnwrap(angularRateLimits[metric] ?? tolerance.oneStep[metric])
+            XCTAssertLessThanOrEqual(maximum, ceiling, "\(name) \(backend.rawValue) \(metric.rawValue)")
         }
-        XCTAssertTrue(result.passed, "\(result)")
+        XCTExpectFailure("One-step angular-rate residual above Newton's strict tolerance. See Documentation/Conformance.md.", strict: true) {
+            XCTAssertTrue(result.passed, "\(result)")
+        }
     }
 
-    func testChainCPU() throws {
-        try run(
-            "chain", .cpu,
-            expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)"))
-    }
-    func testChainMetal() throws {
-        try run(
-            "chain", .metal,
-            expectedFailure: Known.oneStep("chain: joint_qd 1.4e-5 > 1e-5 at step 87 (CPU), 1.5e-5 at step 88 (Metal)"))
-    }
-    func testChainLimitsDriveCPU() throws {
-        try run(
-            "chain_limits_drive", .cpu,
-            expectedFailure: Known.oneStep(
-                "chain_limits_drive: joint_qd 5.9e-5 > 1e-5 at step 1 (two violated limits, implicit drives)"))
-    }
-    func testChainLimitsDriveMetal() throws {
-        try run(
-            "chain_limits_drive", .metal,
-            expectedFailure: Known.oneStep(
-                "chain_limits_drive: joint_qd 3.7e-5 > 1e-5 at step 1 (two violated limits, implicit drives)"))
-    }
-}
+    private let passiveRateLimits: [Metric: Double] = [.jointQd: 4e-5, .bodyAngVel: 2.5e-5]
+    private let drivenRateLimits: [Metric: Double] = [.jointQd: 7e-5]
 
-/// Diagnosed solver differences (Documentation/Conformance.md, "Diagnosed differences"). Each
-/// replay that fails because of one carries the reason as its XCTExpectFailure message.
-enum Known {
-    static func oneStep(_ size: String) -> String {
-        "One-step residual under SteelOptions.newtonSteel (D1, D2, D4 closed; the free-running replay passes): \(size). Float32-level on the passive chain; not yet isolated on the limited, driven chain (candidates: limit-row order and drive augmentation details)."
-    }
+    func testChainCPU() throws { try run("chain", .cpu, angularRateLimits: passiveRateLimits) }
+    func testChainMetal() throws { try run("chain", .metal, angularRateLimits: passiveRateLimits) }
+    func testChainLimitsDriveCPU() throws { try run("chain_limits_drive", .cpu, angularRateLimits: drivenRateLimits) }
+    func testChainLimitsDriveMetal() throws { try run("chain_limits_drive", .metal, angularRateLimits: drivenRateLimits) }
 }

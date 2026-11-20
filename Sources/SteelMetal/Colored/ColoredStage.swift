@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import SteelCollision
 
 /// A stage of the colored (single-world latency) step, in dispatch order.
 ///
@@ -25,6 +26,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case contactReduce
     /// One pass of the reduction, on a scene of thousands of bodies.
     case contactReduceWide
+    case contactMatch
     /// After a detection: keeps the frame's contact candidates and colors them. On a scene of
     /// thousands of bodies, the parts of that which one threadgroup does.
     case contactRefresh
@@ -50,6 +52,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .shapePoses: return ["Shapes.metal"]
         case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
         case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
+        case .contactMatch: return ["ContactMatch.metal"]
         case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
@@ -64,7 +67,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks,
-            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
+            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide, .contactMatch:
             return true
         case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide:
             return false
@@ -88,6 +91,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         let loops = allCases.compactMap(\.loops)
         let available = allCases.filter { stage in
             switch stage {
+            case .contactMatch: return (constants["MATCH_CONTACTS"] ?? 0) != 0
             case .gridFill: return constants["PAIR_CELL_MASKS"] != 1
             case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
             case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
@@ -101,6 +105,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// The kernel's name in the compiled library.
     public var kernel: String {
         switch self {
+        case .contactMatch: return "colored_contact_match"
         case .shapePoses: return "shape_poses"
         case .gridCount: return "grid_count"
         case .gridOffsets: return "grid_offsets"
@@ -132,6 +137,8 @@ enum ColoredStepCode {
     /// refresh stage's one threadgroup and of the grid's prefix sum.
     static let solveThreads = 256
     static let wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
+    /// Contact-order runs one refresh worker can keep in registers.
+    static let refreshRunsPerThread = 2
     /// Passes of the body-pair reduction.
     static let reducePasses = 8
 
@@ -162,7 +169,7 @@ enum ColoredStepCode {
 
     static let macros: [String: UInt32] = [
         "solve_threads": UInt32(solveThreads), "wide_threads": UInt32(wideThreads),
-        "refresh_threads": UInt32(refreshThreads),
+        "refresh_threads": UInt32(refreshThreads), "refresh_runs_per_thread": UInt32(refreshRunsPerThread),
         "offset_threads": UInt32(gridOffsetThreads), "reduce_passes": UInt32(reducePasses),
         "part_open": SolvePart.open.rawValue, "part_joints": SolvePart.joints.rawValue,
         "part_close": SolvePart.close.rawValue,
@@ -216,20 +223,29 @@ public struct ColoredShaders {
     /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
         var headers = ["ContactHistory", "ContactGeometry"]
+        if stage == .contactMatch { headers.append("ContactMatchingTypes") }
         if stage.sourceFiles.contains("Prepare.metal") {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("ContactReduction") }
-        if stage.sourceFiles.contains("Solve.metal") { headers.append("ContactCone") }
+        if stage.sourceFiles.contains("Solve.metal") { headers += ["ContactCone", "GyroscopicVelocity"] }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
             files.append("ReductionKey.metal")
         }
-        let source = try headers.map(SteelShaderResources.source) + (files + stage.sourceFiles).map(Self.read)
+        var source = try headers.map(SteelShaderResources.source)
+        if constants["HAS_CURVED"] == 1, stage.sourceFiles.contains("NarrowPhase.metal") {
+            source.append(try convexQueryMetalSource())
+        }
+        source += try (files + stage.sourceFiles).map(Self.read)
         return source.joined(separator: "\n")
     }
 
     public func function(_ stage: ColoredStage, device: MTLDevice) throws -> MTLFunction {
+        try function(stage, kernel: stage.kernel, device: device)
+    }
+
+    func function(_ stage: ColoredStage, kernel: String, device: MTLDevice) throws -> MTLFunction {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         // Fast math is always on for this backend.
@@ -245,7 +261,7 @@ public struct ColoredShaders {
         } catch {
             throw ColoredShaderError.compile(stage: stage, message: "\(error)")
         }
-        guard let function = library.makeFunction(name: stage.kernel) else {
+        guard let function = library.makeFunction(name: kernel) else {
             throw ColoredShaderError.missingKernel(stage)
         }
         return function

@@ -25,6 +25,32 @@ final class SteelForceObservablesTests: XCTestCase {
         return [(serial.contactForces(), serial.bodyParentForces()), (colored.contactForces(), colored.bodyParentForces())]
     }
 
+    func testIndexedExternalForcesKeepInactiveAndUnusedInputSlotsAtZero() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .none)
+        let joint = SteelJoint(type: .free, parent: -1, child: 0, armature: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
+        model.contactBodyOfShape = [0, -1]
+        model.groundEnabled = false
+        var options = SteelOptions.newtonSteel
+        options.contactGapGate = 0
+        options.observables = [.contactForce]
+        var initial = SteelState(model: model)
+        initial.qd[2] = -1
+        let solver = try SteelMetalSolver(model: model, options: options)
+        solver.upload(initial)
+        var stream = RigidContactStream(capacity: 4)
+        for (feature, z) in [(Int32(11), Float(1)), (22, 0)] {
+            stream.append(.init(shapeA: 0, shapeB: 1, worldIndex: 0, feature: feature, pointA: F3(0, 0, z),
+                                thicknessA: 0, pointB: .zero, thicknessB: 0, normal: F3(0, 0, -1), friction: 0),
+                          material: .init(restitution: 0))
+        }
+        try solver.run(steps: 1, dt: 0.01, contacts: stream)
+        let wrenches = solver.contactForces(for: stream)
+        XCTAssertEqual(wrenches.count, 4)
+        XCTAssertEqual(wrenches[1].force.z, 100, accuracy: 0.02)
+        for i in [0, 2, 3] { XCTAssertEqual(wrenches[i], .init()) }
+    }
+
     func testContactForceUsesPointAndSideBeforeIntegration() throws {
         let shape = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.025), friction: 0)
         let bodies = [Float(0), 0.05].map { x in
@@ -55,6 +81,35 @@ final class SteelForceObservablesTests: XCTestCase {
         }
     }
 
+    func testRotatedFreeArmatureSharesImpactMomentumInAnchorAxes() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.025), friction: 0)
+        let orientations = [Quat(angle: .pi / 2, axis: F3(0, 0, 1)), Quat(real: 1, imag: .zero)]
+        let roots = orientations.enumerated().map { i, q in
+            SteelArticulation(bodies: [body], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(position: F3(Float(i) * 0.05, 0, 0), rotation: q), armature: 0)
+            ])
+        }
+        var model = SteelModel(articulations: roots, worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        // Native SteelJoint places its free-root spawn pose in q. Newton imports can
+        // additionally supply a fixed, rotated joint_X_p basis.
+        model.jointXp[0].rotation = orientations[0]
+        model.armature[0] = 1
+        model.armature[1] = 3
+        var state = SteelState(model: model)
+        state.qd[1] = -1 // first root approaches along world +X, its negative local Y
+        var options = SteelOptions.newtonSteel
+        options.velocityIterations = 0
+        options.frictionAnchorBeta = 0
+        options.observables = [.contactForce]
+        for (contacts, _) in try forceOutputs(model: model, initial: state, options: options) {
+            let contact = try XCTUnwrap(contacts.first)
+            // Effective masses along world X are 1+3 and 1; the plastic impulse is 4/5.
+            XCTAssertEqual(contact.wrench.force.x * dt, -0.8, accuracy: 2e-5)
+        }
+    }
+
     func testParentBodyWrenchIncludesChildWeightAtStartCOM() throws {
         let root = SteelBody(mass: 2, inertia: F3(repeating: 1))
         let child = SteelBody(mass: 3, inertia: F3(repeating: 1), com: F3(0.25, 0, 0))
@@ -78,6 +133,63 @@ final class SteelForceObservablesTests: XCTestCase {
             XCTAssertEqual(parent[1].torque, .zero)
             XCTAssertLessThan(simd_length(parent[2].force), 1e-5)
         }
+    }
+
+    func testAppliedChildWrenchTransmitsToTheParentAtItsCOM() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let chain = SteelArticulation(bodies: [body, body], joints: [
+            SteelJoint(type: .fixed, parent: -1, child: 0),
+            SteelJoint(type: .fixed, parent: 0, child: 1,
+                       parentAnchor: Transform(position: F3(2, 0, 0), rotation: Quat(real: 1, imag: .zero)))
+        ])
+        var model = SteelModel(articulations: [chain], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.bodyWrenches = [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4]
+        var options = SteelOptions.newtonSteel
+        options.observables = [.bodyParentForce]
+        for (_, parents) in try forceOutputs(model: model, initial: state, options: options) {
+            XCTAssertEqual(parents[0], SteelSpatialForce(force: F3(0, -3, 0), torque: F3(0, 0, -10)))
+            XCTAssertEqual(parents[1], SteelSpatialForce(force: F3(0, -3, 0), torque: F3(0, 0, -4)))
+        }
+    }
+
+    func testCPULiveInertiaAboutObliqueHinge() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let axis = simd_normalize(F3(1, 1, 0))
+        let joint = SteelJoint(type: .revolute, parent: -1, child: 0, axis: axis, armature: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
+        try solver.stepChecked(&state, dt: dt)
+        let tensor = simd_float3x3(rows: [F3(2, 0.5, 0), F3(0.5, 3, 0), F3(0, 0, 4)])
+        try solver.setBodyInertia([0], mass: 1, tensor: tensor)
+        state.appliedTau[0] = 3
+        try solver.stepChecked(&state, dt: dt)
+        XCTAssertEqual(state.qd[0], dt, accuracy: 2e-6)
+    }
+
+    func testCPUChildCOMWrenchAcceleratesTheHinge() throws {
+        let base = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let tip = SteelBody(mass: 2, inertia: F3(repeating: 2), com: F3(0.5, 0, 0))
+        let chain = SteelArticulation(bodies: [base, tip], joints: [
+            SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0),
+            SteelJoint(type: .fixed, parent: 0, child: 1,
+                       parentAnchor: Transform(position: F3(0.5, 0, 0), rotation: Quat(real: 1, imag: .zero)))
+        ])
+        var model = SteelModel(articulations: [chain], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.bodyWrenches = [0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 4]
+        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
+        try solver.stepChecked(&state, dt: dt)
+        // Inertia about the hinge is 1 + 2 + 2*1². Applied moment is 6*1 + 4.
+        XCTAssertEqual(state.qd[0], 2 * dt, accuracy: 2e-6)
+        state.bodyWrenches.removeLast()
+        XCTAssertThrowsError(try solver.stepChecked(&state, dt: dt))
+        state.bodyWrenches.append(.infinity)
+        XCTAssertThrowsError(try solver.stepChecked(&state, dt: dt))
     }
 
     func testParentWrenchIncludesCentripetalReaction() throws {

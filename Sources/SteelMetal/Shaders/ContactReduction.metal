@@ -28,6 +28,78 @@ struct ReductionKey {
     uint identity;
 };
 
+// A terrain/convex source pair keeps up to seven directional/depth winners per normal
+// bin, plus the deepest witness in each occupied terrain-local voxel. Producer leaves
+// only supply candidates; their individual manifolds do not define the retained patch.
+struct TerrainWinners {
+    enum : uint { binCount = 20, directions = 6, voxelCount = 100,
+                  binsEnd = binCount * (directions + 1), predictiveStart = binsEnd + voxelCount,
+#if STEEL_PREDICT_CONTACTS || HAS_PREDICT_CONTACTS
+                  capacity = predictiveStart + directions + 1
+#else
+                  capacity = predictiveStart
+#endif
+    };
+    int indices[capacity];
+    float scores[capacity];
+    uint2 ties[capacity];
+    void clear() thread { for (uint i = 0; i < capacity; ++i) indices[i] = -1; }
+    void compete(uint slot, float score, uint2 tie, int index) thread {
+        if (indices[slot] < 0 || score > scores[slot] ||
+            (score == scores[slot] && (tie.x > ties[slot].x || (tie.x == ties[slot].x && tie.y > ties[slot].y)))) {
+            indices[slot] = index; scores[slot] = score; ties[slot] = tie;
+        }
+    }
+#if STEEL_PREDICT_CONTACTS || HAS_PREDICT_CONTACTS
+    // Newton reserves six hashed nearest-clearance slots and a separate earliest impact
+    // for witnesses outside the authored gap that close before the next collision query.
+    void predict(float clearance, float impact, uint2 tie, int index) thread {
+        uint h = tie.y ^ (tie.x * 0x9e3779b1u);
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        compete(predictiveStart+h%directions, -clearance, tie, index);
+        compete(predictiveStart+directions, impact, tie, index);
+    }
+#endif
+    void sample(ManifoldWitness witness, float3 local, const device float4* grid, uint2 tie, int index) thread {
+        uint bin = 0;
+        float best = dot(witness.normal, reduction_bins[0]);
+        for (uint i = 1; i < binCount; ++i) {
+            const float d = dot(witness.normal, reduction_bins[i]);
+            if (d > best) { bin = i; best = d; }
+        }
+        const uint base = bin * (directions + 1);
+        const float gap = witness.pointGap.w;
+        compete(base + directions, -gap, tie, index);
+        if (gap < grid[3].w) {
+            const float3 axis = reduction_bins[bin];
+            const float3 seed = abs(axis.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
+            const float3 u = normalize(seed - dot(seed, axis) * axis);
+            const float2 position(dot(witness.pointGap.xyz, u), dot(witness.pointGap.xyz, cross(axis, u)));
+            for (uint i = 0; i < directions; ++i) {
+                const float angle = float(i) * 1.0471975511965976f;
+                compete(base + i, dot(position, float2(cos(angle), sin(angle))), tie, index);
+            }
+        }
+        const uint code = uint(grid[2].w);
+        const uint3 n = (uint3(code) >> uint3(0, 7, 14)) & 127u;
+        const uint3 cell = uint3(clamp((local - grid[2].xyz) * grid[3].xyz, float3(0), float3(n - 1u)));
+        compete(binsEnd + cell.x + n.x * (cell.y + n.y * cell.z), -gap, tie, index);
+    }
+};
+
+struct TerrainPair {
+    int terrain, convex, leaf;
+    bool first;
+    bool matches(TerrainPair other) const thread { return terrain == other.terrain && convex == other.convex; }
+};
+
+inline TerrainPair terrain_pair(const device float4* grids, int2 shape, uint count) {
+    if (any(uint2(shape) >= count)) return TerrainPair{-1, -1, -1, false};
+    const int a = int(grids[4 * shape.x].w), b = int(grids[4 * shape.y].w);
+    if (a > 0) return TerrainPair{a - 1, shape.y, shape.x, true};
+    return TerrainPair{b - 1, shape.x, shape.y, false};
+}
+
 // Maps floats to unsigned integers that sort the same way.
 static inline uint sortable(float f) {
     const uint i = as_type<uint>(f);
@@ -54,14 +126,14 @@ inline ReductionKey contact_reduction_key(ManifoldWitness witness, float3 origin
     const float2 position = float2(dot(x, u), dot(x, v));
     const uint cx = uint(int(clamp(floor(position.x / cellSize + 0.5f), -31.0f, 31.0f)) + 31);
     const uint cy = uint(int(clamp(floor(position.y / cellSize + 0.5f), -31.0f, 31.0f)) + 31);
-    const uint qx = uint(int(clamp(floor(position.x * 2000.0f), -32768.0f, 32767.0f)) + 32768);
-    const uint qy = uint(int(clamp(floor(position.y * 2000.0f), -8192.0f, 8191.0f)) + 8192);
+    const float2 local = position / cellSize - float2(int(cx) - 31, int(cy) - 31);
+    const uint2 quantized = uint2(clamp(floor(local * 32768.0f), -16384.0f, 16383.0f) + 16384.0f);
     // The candidates that are not within their gaps yet are reduced apart from
     // those that are: they would take the extreme slots from the contacts that carry the
     // bodies now, and a body resting on a rounded hull would rock between detections.
     const uint approaching = point.w > activationGap ? 1u << 17 : 0u;
     return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, point.w,
-                        (qx << 15) | (qy << 1) | 1u};
+                        (quantized.x << 16) | (quantized.y << 1) | 1u};
 }
 // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
 // directions 60 degrees apart, 6 the deepest, 7-12 the extremes over touching contacts

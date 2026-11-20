@@ -1,4 +1,5 @@
 import simd
+import SteelMetal
 
 extension SceneDescription {
     /// Collision geometry, in the shape's own frame.
@@ -7,12 +8,16 @@ extension SceneDescription {
         /// Axis along local Z; `halfLength` excludes the caps.
         case capsule(radius: Double, halfLength: Double)
         case box(halfExtents: SIMD3<Double>)
-        /// Axis along local Z. Collides as an inscribed prism (`SceneCompiler.cylinderSides`).
-        case cylinder(radius: Double, halfLength: Double)
-        /// Axis along local Z, apex at +halfLength. Collides as an inscribed pyramid.
+        case ellipsoid(radii: SIMD3<Double>)
+        /// Radius at the ends and half-height along local Z. Nonzero barrel radius bows the sides outward.
+        case cylinder(radius: Double, halfLength: Double, barrelRadius: Double = 0)
+        /// Axis along local Z, apex at +halfLength.
         case cone(radius: Double, halfLength: Double)
+        case heightfield(SceneHeightfield)
         case convexHull(ConvexHull)
-        /// The infinite plane z = 0 of the shape frame, normal +Z. Static only.
+        /// A zero-thickness rectangle in local XY. Each dimension is a half extent.
+        case rectangularPlane(halfExtents: SIMD2<Double>)
+        /// The infinite plane z = 0 of the shape frame, normal +Z.
         case plane
 
         public var name: String {
@@ -20,9 +25,12 @@ extension SceneDescription {
             case .sphere: return "sphere"
             case .capsule: return "capsule"
             case .box: return "box"
+            case .ellipsoid: return "ellipsoid"
             case .cylinder: return "cylinder"
             case .cone: return "cone"
+            case .heightfield: return "heightfield"
             case .convexHull: return "convex hull"
+            case .rectangularPlane: return "rectangular plane"
             case .plane: return "plane"
             }
         }
@@ -34,8 +42,11 @@ extension SceneDescription {
         public var friction: Double
         /// Restitution coefficient in [0, 1].
         public var restitution: Double
-        /// Torsional and rolling friction coefficients (not in the contact ABI: rejected when
-        /// nonzero).
+        /// Torsional and rolling friction lengths. A dimension of 4 enables spin and 6 adds rolling.
+        public var contactDimension: Int?
+        package var angular: SteelShapeAngularMaterial {
+            SteelShapeAngularMaterial(SIMD2(Float(torsionalFriction), Float(rollingFriction)), dimension: contactDimension)
+        }
         public var torsionalFriction = 0.0
         public var rollingFriction = 0.0
 
@@ -47,6 +58,9 @@ extension SceneDescription {
 
     /// A collision shape attached to a body (or static, `body == nil`).
     public struct Shape: Sendable {
+        /// Authored shape index for a collision leaf generated during compilation.
+        var sourceShape: Int?
+        var terrainContactGrid: SteelTerrainContactGrid?
         public var name: String
         /// Owning body; nil for static geometry.
         public var body: Int?
@@ -55,10 +69,13 @@ extension SceneDescription {
         public var geometry: Geometry
         public var material = Material()
         /// Contact margin, m: contacts are produced when two shapes are closer than the sum of
-        /// their gaps. The solver has one margin for the scene (mixed values are rejected).
+        /// their gaps.
         public var gap = 0.001
+        public var surfaceMargin = 0.0
         /// Pull per contact point [N]. The two colliding shapes contribute additively.
         public var adhesion = 0.0
+        /// Newton steel:min_torsional_patch_radius, in metres.
+        public var minTorsionalPatchRadius = 0.0
         /// Collision group: 0 collides with nothing; a positive group with itself and with negative
         /// groups; a negative group with everything except the same negative group. Default 1
         /// (everything with the default collides); put the shapes of one robot in a shared negative

@@ -31,10 +31,18 @@ public enum SteelFrictionModel: String, Sendable, CaseIterable, Hashable {
 
 extension SteelOptions {
     func metalContactUnsupportedReason(
-        model: SteelModel, adhesive: Bool, response: SteelArticulatedContactResponse
+        model: SteelModel, adhesive: Bool, torsion: Bool, response: SteelArticulatedContactResponse
     ) -> String? {
         if sleepEnabled && response == .propagation {
             return "sleeping with propagation requires the colored solver"
+        }
+        if torsion {
+            if frictionModel != .newtonFixedNormal || contactWarmStart || adhesive {
+                return "articulated contact torsion requires fixed-normal Newton friction, no contact warm start, and no adhesion"
+            }
+            if response == .propagation && velocityIterations > 0 {
+                return "propagated articulated contact torsion requires zero velocity iterations"
+            }
         }
         if adhesive {
             if frictionModel == .steelMetal {
@@ -61,6 +69,7 @@ extension SteelOptions {
                 || model.groundAngularFriction != .zero
                 || model.bodyAngularFriction.contains(where: { $0 != .zero })
                 || model.staticAngularFriction.contains(where: { $0 != .zero })
+                || model.contactShapeAngularFriction.contains(where: { $0 != .zero })
             {
                 return "torsional and rolling friction require the fixed-normal friction law"
             }

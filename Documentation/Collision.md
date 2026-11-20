@@ -81,15 +81,14 @@ contact history and matches contacts by feature id.
 
 Shapes: box, sphere, capsule (`size.x` cylinder length along local z, `size.y` radius), torus
 (`size.x` major, `size.y` minor radius, axis z), convex hull (inline vertices on a collider, or a
-cooked `ConvexHullAsset`; up to 256 vertices, faces of up to 64 vertices). Compound bodies
+cooked `ConvexHullAsset`). Raw convex shapes use 32-bit support indices and imported source-face topology. The encoded asset format accepts up to 256 vertices and 64 per face. Compound bodies
 (several colliders per body, including CoACD `ConvexCompoundAsset` parts through
-`addConvexCompound`) and offset/rotated colliders are supported on both producers. The ground is a
-static box (there is no infinite plane shape). Hull, compound and offset colliders that share a
+`addConvexCompound`) and offset/rotated colliders are supported on both producers. An infinite plane uses the collider’s local origin and +Z outward normal. Hull, compound and offset colliders that share a
 body and a collision domain go through the broad-phase hierarchy.
 
 | Pair | CPU (oracle) | Metal | Batched worlds | Notes |
 | --- | --- | --- | --- | --- |
-| box-box | SAT, face clipping, edge-edge | same algorithm | yes | Metal also keeps corners within the query band and breaks SAT ties by separating speed (coplanar seams); CPU drops separated pairs |
+| box-box | SAT, face clipping, edge-edge | same algorithm | yes | Metal also keeps corners within the query band and breaks SAT ties by separating speed (coplanar seams); CPU and Metal clip against the pair band |
 | sphere-sphere, sphere-box | closed form | same | yes | |
 | capsule-sphere, capsule-capsule | segment closest points | same | yes | |
 | capsule-box | 3 seeds of alternating projection, coherent face fan | same | yes | |
@@ -125,13 +124,12 @@ What travels with each contact:
 | Restitution | yes | Per collider, combined by `restitutionCombineMode` |
 | Feature id | yes | Stable within a pair: box face/clip vertex and edge ids, capsule seed, torus spine sample, a 24-bit hash of the hull feature pair |
 | World | yes | From the export identities |
-| Per-shape contact gap (margin) | no | One scene margin (`SimSettings.collisionMargin`) for detection; `thicknessA/B` are always 0 |
+| Per-shape contact gap | used during detection | The two collider gaps add. A search gap preserves physical separation. Each collider’s separate surface margin offsets its force witness along the normal. Serial pipeline and native colored support live signed values for both distances. |
 | Torsional / rolling friction | no | Not in the ABI |
 
-Per-shape gaps need no ABI change: the record's `thicknessA/B` slots exist and the solver already
-reconstructs surfaces with them. What is missing is in the producer (a per-collider margin buffer
-replacing the scene margin in `bpPairRadius`, `npDetectMargin` and the box query band, summed per
-pair as Newton does) and in the scene: `SceneCollider` has no gap field. See section 9.
+Set `SceneCollider.contactGap` to the shape’s generation distance. Each endpoint with an
+unspecified gap contributes half of `SimSettings.collisionMargin`. The broad phase covers
+the largest possible pair and the narrow phase checks the actual pair at its witnesses.
 
 ## 5. Capacities and overflow
 
@@ -253,7 +251,7 @@ streams are additionally sorted by `(world, shapeA, shapeB, feature)`.
 | Exact-cell filter instead of a per-thread visited-bucket list, `NP_MAX_POLY 8` (avbd `main` `aa9dc4f`) | ported |
 | Velocity-dependent face/edge preference, CPU and GPU (avbd `main` `aa9dc4f`, `fadc9a8`) | ported (the CPU proxies now carry velocities, so CPU and Metal choose alike) |
 | Coplanar-seam SAT tie break, coherent capsule-box and torus-box patches (`8a4e4fb`, `dcf4ecc`) | ported (these exist on the import branch only, not on avbd `main`) |
-| Clip workspace sized from the largest hull face (32/64/128) | ported (one translation unit, see section 10) |
+| Clip workspace sized from the largest hull face (32/64/128 for faces through 64 vertices, twice the face width for larger raw polygons) | ported (one translation unit, see section 10) |
 | Compact contacts, avbd `main` only (`2fa6a39`, -11% GPU time, -60% contact storage) | partly: the producer's manifold is 320 bytes instead of 688 (no solver state). The exported ABI is still 8 fixed slots of 64 + 8 bytes per pair; the ABI change it would need is in section 11 |
 | Contact-motion prediction from AVBD joint penalties (`predict_joint_contact_motion`) | not carried: it bounds motion from AVBD's own joint multipliers; the producer reads the published velocities instead |
 | Newton body-pair contact reduction (steel-webgpu `wgsl.js` 1459-1505) | not carried; manifolds are reduced to 8 per collider pair |
@@ -302,9 +300,6 @@ Done (workstream M):
 
 Open:
 
-3. **Per-shape gap** (`SceneCollider.gap: Float?` in `SteelCore`, additive): the producer would
-   take `max(gapA, gapB)` or Newton's sum as the pair band and write the rest of Newton's
-   `margin` into `thicknessA/B`. The solver already reads the thickness fields.
 4. **Compact contacts** (avbd `main` `2fa6a39`): would need `RigidContactMetalStorage` to carry a
    compacted record heap with a per-pair `(first, count)` index instead of `pairCapacity x 8`
    fixed slots, and `steel_contact_prepare.metal` to read records through that index.
@@ -320,11 +315,27 @@ Open:
 
 ## 12. Missing versus Newton's collision pipeline
 
-Heightfields, triangle meshes and mesh-mesh contact, signed distance fields, hydroelastic
-contact, cylinders and cones as primitives, an infinite plane shape, per-shape contact gaps and
-margins, contact stiffness/damping per shape, torsional and rolling friction coefficients in the
-ABI, Newton's body-pair contact reduction, continuous collision (only a speculative band), and a
-contact-force readback through the ABI.
+Both Metal solve modes expose analytic cylinders, cones and ellipsoids, sampled heightfields,
+torsional and rolling friction, per-contact forces and geometric contact matching. Ordinary
+convex face manifolds fit the eight slots per narrow-phase pair. Heightfields collect candidates
+across triangle pairs and reduce them by authored terrain/convex pair, using six extreme points
+and the deepest point in each occupied normal bin, plus the deepest point per terrain-local voxel.
+The optional body-pair reducer groups touching points by material, contact normal and position.
+
+For sampled convex face manifolds, the colored detector follows Newton’s feature-scale clipping
+rule. It estimates each face width as projected area divided by its longest bounding-box extent
+and merges clipped vertices within half the smaller input width, clamped to 10 µm–3.1623 mm.
+A small overlap between wide faces can collapse to the deepest contact. A thin feature with the
+same overlap can retain both sides. The separate deepest-contact test still applies when the
+two projected face normals differ. If one sampled surface spans multiple planes while the other
+lies on a verified supporting face, the detector projects the individual surface vertices onto
+that face. A slightly warped resting hull therefore retains each penetrating corner at its own depth.
+
+Triangle mesh contacts, signed distance fields and hydroelastic contacts are outside this
+implementation. Enabling `speculative_contact_gap_max` admits a separated witness if its
+normal closing velocity brings it into contact by the next collision query, up to the chosen
+cap. Each terrain/convex pair reserves six closest-clearance candidates and the earliest
+predicted impact in addition to its current contact patch. See [the feature comparison](NewtonFeatureParity.md).
 
 ## 13. Tests
 

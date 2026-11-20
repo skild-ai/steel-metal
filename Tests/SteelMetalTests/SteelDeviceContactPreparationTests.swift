@@ -318,6 +318,55 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+    func testNewtonReusesRotatingMaterialPointsWithTheirNormalThicknesses() throws {
+        final class FixedPair: RigidContactMetalProducer {
+            let base: RigidContactGPUProducer, batch: RigidContactMetalBatch
+            init(base: RigidContactGPUProducer, batch: RigidContactMetalBatch) {
+                self.base = base
+                self.batch = batch
+            }
+            var device: MTLDevice { base.device }
+            func prepareRigidMotionTarget() throws -> RigidBodyMetalMotionTarget { try base.prepareRigidMotionTarget() }
+            func reserveRigidEncoding(into command: MTLCommandBuffer) throws { try base.reserveRigidEncoding(into: command) }
+            func cancelRigidEncoding(_ command: MTLCommandBuffer) throws { try base.cancelRigidEncoding(command) }
+            func encodeRigidContacts(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch { batch }
+        }
+        var scene = PhysicsScene(name: "off-center rotating witnesses")
+        for z: Float in [0, 0.18] {
+            _ = scene.addBody(size: F3(repeating: 0.2), density: 125, friction: 0, position: F3(0, 0, z))
+        }
+        let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 1)
+        var initial = compiled.initialState
+        initial.qd[4] = -16
+        initial.qd[10] = 12
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let point = RigidContactRecord(shapeA: 0, shapeB: 1, worldIndex: 0, feature: 1,
+            pointA: F3(0.08, 0, 0.07), thicknessA: 0.025, pointB: F3(0.08, 0, -0.06),
+            thicknessB: 0.025, normal: F3(0, 0, 1), friction: 0)
+        let storage = RigidContactMetalStorage(
+            records: buffer(Array(repeating: point, count: 8), device: device),
+            materials: buffer(Array(repeating: RigidContactMaterial(restitution: 0), count: 8), device: device),
+            pairContactCounts: buffer([UInt32(1)], device: device),
+            pairShapes: buffer([SIMD2<Int32>(0, 1)], device: device),
+            pairFeatures: buffer([Int32](repeating: 1, count: 8), device: device),
+            pairWorlds: buffer([Int32(0)], device: device), pairCapacity: 1)
+        let batch = RigidContactMetalBatch(storage: storage, header: buffer([UInt32(1), 1, 0, 0], device: device))
+        func run(_ cadence: SteelContactCadence) throws -> SteelState {
+            let producer = FixedPair(base: try RigidContactGPUProducer(scene: scene, device: device), batch: batch)
+            let solver = try SteelResidentSolver(model: compiled.model, initialState: initial, producer: producer,
+                bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero], options: .newtonSteel)
+            solver.contactCadence = cadence
+            try solver.run(steps: 4, dt: 1 / 120)
+            var result = initial
+            try solver.download(into: &result)
+            return result
+        }
+        let restaged = try run(.everySubstep), cached = try run(.perRun())
+        XCTAssertGreaterThan(abs(restaged.qd[2] - restaged.qd[8]), 0.5)
+        for (a, b) in zip(cached.q, restaged.q) { XCTAssertEqual(a, b, accuracy: 1e-5) }
+        for (a, b) in zip(cached.qd, restaged.qd) { XCTAssertEqual(a, b, accuracy: 1e-4) }
+    }
+
     func testSubmittedContactFailureRequiresRecoveryAndDoesNotDisappear() throws {
         try checkContactFailure(submitted: true)
     }
@@ -326,15 +375,21 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         try checkContactFailure(submitted: false)
     }
 
-    private func checkContactFailure(submitted: Bool) throws {
+    func testConstraintStatusReportsGlobalProducerLossAndSolvesTheValidPrefix() throws {
+        try checkContactFailure(submitted: true, globalOverflow: true)
+    }
+
+    private func checkContactFailure(submitted: Bool, globalOverflow: Bool = false) throws {
         final class FaultProducer: RigidContactMetalProducer {
             let base: RigidContactGPUProducer
             var device: MTLDevice { base.device }
             var inject = true
             let submitted: Bool
-            init(_ base: RigidContactGPUProducer, submitted: Bool) {
+            let globalOverflow: Bool
+            init(_ base: RigidContactGPUProducer, submitted: Bool, globalOverflow: Bool) {
                 self.base = base
                 self.submitted = submitted
+                self.globalOverflow = globalOverflow
             }
             func prepareRigidMotionTarget() throws -> RigidBodyMetalMotionTarget { try base.prepareRigidMotionTarget() }
             func reserveRigidEncoding(into command: MTLCommandBuffer) throws {
@@ -350,7 +405,9 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
                         return RigidContactMetalBatch(storage: batch.storage, header: shortHeader)
                     }
                     let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
-                    blit.fill(buffer: batch.header, range: 8..<12, value: 1)
+                    // The producer retained its ordinary valid contacts. Raise either the
+                    // total demanded count or an unrecoverable header error after export.
+                    blit.fill(buffer: batch.header, range: globalOverflow ? 4..<8 : 8..<12, value: 1)
                     blit.endEncoding()
                 }
                 return batch
@@ -360,20 +417,23 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         _ = scene.addBody(size: F3(2, 2, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
         _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.099))
         let compiled = try SteelSceneCompiler.compile(from: scene)
-        let bad = FaultProducer(try RigidContactGPUProducer(scene: scene), submitted: submitted)
+        let bad = FaultProducer(try RigidContactGPUProducer(scene: scene), submitted: submitted, globalOverflow: globalOverflow)
         let resident = try SteelResidentSolver(
             model: compiled.model, initialState: compiled.initialState, producer: bad,
-            bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero])
-        XCTAssertThrowsError(try resident.run(steps: 4, dt: 1 / 240))
+            bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero],
+            capacity: SteelCapacity(constraintFamilies: globalOverflow ? .init(warnConstraintOverflow: false) : nil))
         var state = compiled.initialState
-        if submitted {
-            XCTAssertThrowsError(try resident.download(into: &state))
-            XCTAssertThrowsError(try resident.run(steps: 1, dt: 1 / 240))
-            try resident.upload(compiled.initialState)
-        } else {
-            try resident.download(into: &state)
-            XCTAssertEqual(state.q, compiled.initialState.q)
-            XCTAssertEqual(state.qd, compiled.initialState.qd)
+        if !globalOverflow {
+            XCTAssertThrowsError(try resident.run(steps: 4, dt: 1 / 240))
+            if submitted {
+                XCTAssertThrowsError(try resident.download(into: &state))
+                XCTAssertThrowsError(try resident.run(steps: 1, dt: 1 / 240))
+                try resident.upload(compiled.initialState)
+            } else {
+                try resident.download(into: &state)
+                XCTAssertEqual(state.q, compiled.initialState.q)
+                XCTAssertEqual(state.qd, compiled.initialState.qd)
+            }
         }
         try resident.run(steps: 4, dt: 1 / 240)
         try resident.download(into: &state)
@@ -385,5 +445,12 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         try fresh.download(into: &expected)
         XCTAssertEqual(state.q, expected.q)
         XCTAssertEqual(state.qd, expected.qd)
+        if globalOverflow {
+            XCTAssertEqual(try resident.constraintOverflow(), [8, 8])
+            try resident.snapshotConstraintStatus()
+            try resident.reset(worldMask: [true, false])
+            XCTAssertEqual(try resident.constraintOverflow(snapshot: true), [8, 8])
+            XCTAssertEqual(try resident.constraintOverflow(), [0, 8])
+        }
     }
 }

@@ -35,6 +35,9 @@ extension SteelCPUSolver {
         let worlds = try steelResetWorlds(worldMask, worldCount: model.worldCount)
         guard !worlds.isEmpty else { return }
         if options.massMatrixInterval > 1 { invalidateMassMatrix() }
+        previousMatchWitnesses.removeAll { worlds.contains(Int($0.pair.x)) }
+        matchReport.current.removeAll { worlds.contains($0.world) }
+        matchReport.broken.removeAll { worlds.contains($0.world) }
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         func clearPair(_ identity: Int) {
             for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
@@ -72,6 +75,7 @@ extension SteelMetalSolver {
     public func resetHistory(worldMask: [Bool]) throws {
         let worlds = try steelResetWorlds(worldMask, worldCount: model.worldCount)
         guard !worlds.isEmpty else { return }
+        contactMatcher?.reset(worlds: worlds)
         invalidateObservations(worlds: worlds)
         // The factor of every world is refreshed every step at the default
         // interval; a longer interval refreshes all worlds at the next step.

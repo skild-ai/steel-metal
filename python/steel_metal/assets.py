@@ -30,9 +30,10 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
-from typing import Callable, NamedTuple, Union
+from typing import Callable, NamedTuple, Optional, Union
 
 from . import _native as native
+from .errors import InvalidArgumentError
 from .model import Box, Capsule, Closure, Link, Mimic, Model, Sphere
 
 Importer = Callable[..., Model]
@@ -96,6 +97,8 @@ class NativeModel:
                 native.check(native.lib.steel_model_add_shape(handle, first + index.value, ctypes.byref(desc),
                                                               ctypes.byref(out)))
                 del keep
+            link._set_free_armature(handle, first + index.value)
+            link._set_shape_materials(handle, first + index.value)
         self._refresh()
         return self
 
@@ -129,17 +132,21 @@ class NativeModel:
 
 
 def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: float = 1.0,
-         lenient: bool = False) -> Union[Model, NativeModel]:
+         world: Optional[int] = None, lenient: bool = False) -> Union[Model, NativeModel]:
     """Load a robot or scene description. A Python importer registered for the
     file's suffix wins; otherwise libSteelC's native importers (URDF, MJCF, USDA).
 
     ``fixed_base`` welds a URDF root link (else it floats) or an MJCF model's
-    first body (else as authored); ``scale`` multiplies every length;
+    first body (else as authored); ``scale`` multiplies every length.
+    ``world`` selects one local world of a Newton scene folder, including its shared scenery.
+
     ``lenient`` approximates unsupported features instead of raising
     ``UnsupportedFeatureError`` (each approximation is in ``import_report``)."""
     path = Path(path)
     importer = _IMPORTERS.get(path.suffix.lower())
     if importer is not None:
+        if world is not None:
+            raise InvalidArgumentError("world selection requires the native Newton scene loader")
         return importer(path, fixed_base=fixed_base, scale=scale)
     options = native.LoadOptions()
     native.lib.steel_load_options_init(ctypes.byref(options))
@@ -147,5 +154,10 @@ def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: floa
     options.scale = float(scale)
     options.lenient = int(bool(lenient))
     handle = ctypes.c_void_p()
-    native.check(native.lib.steel_model_load(os.fsencode(path), ctypes.byref(options), ctypes.byref(handle)))
+    if world is None:
+        native.check(native.lib.steel_model_load(os.fsencode(path), ctypes.byref(options), ctypes.byref(handle)))
+    else:
+        if not isinstance(world, int) or not 0 <= world <= 0xffffffff:
+            raise InvalidArgumentError("world must be a nonnegative local world index")
+        native.check(native.require_symbol("steel_model_load_world")(os.fsencode(path), ctypes.byref(options), world, ctypes.byref(handle)))
     return NativeModel(handle, str(path))

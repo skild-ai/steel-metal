@@ -1626,6 +1626,28 @@ final class SteelSceneCompilerTests: XCTestCase {
         }
     }
 
+    func testColoredBridgePreservesNativeHullAndSharedGroupFilter() throws {
+        var scene = PhysicsScene(name: "grouped-hull")
+        _ = scene.addBody(size: F3(4, 4, 0.1), density: 0, friction: 0.8, position: F3(0, 0, -0.05))
+        let body = scene.addBody(size: F3(repeating: 0.2), density: 1, friction: 0.8,
+                                 position: F3(0, 0, 0.099), collisionEnabled: false)
+        let points = (0..<8).map { i in F3(i & 1 == 0 ? -0.1 : 0.1, i & 2 == 0 ? -0.1 : 0.1, i & 4 == 0 ? -0.1 : 0.1) }
+        let index = scene.addConvexCollider(body: body, vertices: points, collisionGroup: .max)
+        let compiled = try SteelSceneCompiler.compile(from: scene)
+        for enabled in [true, false] {
+            scene.colliders[index].collidesWithSharedGeometry = enabled
+            let input = try ColoredSceneInput(name: scene.name, model: compiled.model, state: compiled.initialState,
+                options: .newtonSteel, frameDuration: 1 / 240, substeps: 1,
+                colliders: (scene, compiled.bodyMap.sceneBodyOfSteelBody))
+            let shape = try XCTUnwrap(input.shapes.last)
+            XCTAssertEqual(input.hulls[try XCTUnwrap(shape.hull)].faceStart.count, 7)
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+            try solver.step().waitUntilCompleted()
+            XCTAssertEqual(solver.statistics.peakDetectedContacts > 0, enabled)
+        }
+    }
+
     func testCompoundOffsetCollidersUseExternalCPUContactProducer() throws {
         var scene = PhysicsScene(name: "compound-dynamic")
         _ = scene.addBody(

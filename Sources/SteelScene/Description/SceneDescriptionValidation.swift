@@ -27,6 +27,8 @@ extension SceneDescription {
                 && p.rotation.vector.z.isFinite && p.rotation.vector.w.isFinite && simd_length(p.rotation.vector) > 0.5
         }
         try check(worldCount >= 1, "worldCount", "must be at least 1")
+        try check(finite(gravity) && (worldGravities.isEmpty || worldGravities.count == worldCount && worldGravities.allSatisfy(finite)),
+                  "worldGravities", "expected finite gravity and one acceleration per local world")
         try check(timing.frameDuration > 0 && timing.frameDuration.isFinite, "timing.frameDuration", "must be positive")
         try check(timing.substeps >= 1, "timing.substeps", "must be at least 1")
         for (i, b) in bodies.enumerated() {
@@ -36,10 +38,14 @@ extension SceneDescription {
             try check(
                 b.inertia.count == 9 && b.inertia.allSatisfy(\.isFinite), path + ".inertia",
                 "needs 9 finite numbers (row-major 3x3)")
+            if let state = b.passthrough {
+                try check(finite(state.pose) && finite(SIMD3<Double>(state.twist.linear)) && finite(SIMD3<Double>(state.twist.angular)),
+                          path + ".passthrough", "a finite pose and twist are required")
+            }
             try check(finite(b.centerOfMass), path + ".centerOfMass", "must be finite")
             try check(
-                (0..<worldCount).contains(b.world), path + ".world",
-                "world \(b.world) is out of range 0..<\(worldCount)")
+                (-1..<worldCount).contains(b.world), path + ".world",
+                "world \(b.world) is out of range -1..<\(worldCount)")
         }
         for (i, j) in joints.enumerated() {
             let path = "joints[\(i)] (\(j.name))"
@@ -47,6 +53,10 @@ extension SceneDescription {
             if let p = j.parent {
                 try check(bodies.indices.contains(p), path + ".parent", "body \(p) is out of range")
                 try check(p != j.child, path + ".parent", "equals the child")
+            }
+            if let state = bodies[j.child].passthrough, !j.isLoopClosure {
+                try check(j.kind == .fixed && j.parent == nil && j.childFrame.isIdentity && j.parentFrame == state.pose,
+                          path, "a passthrough body must be fixed at its supplied pose")
             }
             try check(finite(j.parentFrame) && finite(j.childFrame), path, "has a non-finite or zero-rotation frame")
             try check(
@@ -72,6 +82,9 @@ extension SceneDescription {
                     joints.indices.contains(m.leader), path + ".mimic.leader", "joint \(m.leader) is out of range")
             }
         }
+        for (i, row) in importedEqualities.enumerated() {
+            try check(row.hasProjection || !row.enabled, "equalities[\(i)]", "enabled MuJoCo equality has no matching Newton loop joint or mimic")
+        }
         for (i, m) in mimicConstraints.enumerated() {
             try check(joints.indices.contains(m.follower), "mimicConstraints[\(i)].follower", "joint is out of range")
             try check(joints.indices.contains(m.relationship.leader), "mimicConstraints[\(i)].leader", "joint is out of range")
@@ -83,7 +96,10 @@ extension SceneDescription {
             try check(
                 s.material.friction >= 0 && s.material.friction.isFinite, path + ".material.friction",
                 "must be finite and non-negative")
-            try check(s.gap >= 0 && s.gap.isFinite, path + ".gap", "must be finite and non-negative")
+            try check(Float(s.gap).isFinite, path + ".gap", "must be finite")
+            try check(Float(s.surfaceMargin).isFinite, path + ".surfaceMargin", "must be finite")
+            try check(s.minTorsionalPatchRadius >= 0 && Float(s.minTorsionalPatchRadius).isFinite,
+                      path + ".minTorsionalPatchRadius", "must be finite and non-negative [m]")
             try check(s.adhesion >= 0 && Float(s.adhesion).isFinite && s.adhesion <= Double(Float.greatestFiniteMagnitude) / 2,
                       path + ".adhesion", "must be finite and non-negative [N]")
             if let w = s.world {
@@ -91,10 +107,20 @@ extension SceneDescription {
             }
             switch s.geometry {
             case .sphere(let r): try check(r > 0, path, "sphere radius must be positive")
-            case let .capsule(r, h), let .cylinder(r, h), let .cone(r, h):
+            case let .ellipsoid(r): try check(r.min() > 0 && (0..<3).allSatisfy { r[$0].isFinite }, path, "semi-axes must be positive and finite")
+            case let .cylinder(r, h, b):
+                try check(r.isFinite && r > 0 && h.isFinite && h >= 0 && b.isFinite && (b == 0 || b >= h),
+                          path, "invalid cylinder radius, half-height or barrel radius")
+            case let .capsule(r, h), let .cone(r, h):
                 try check(r > 0 && h >= 0, path, "radius must be positive and half length non-negative")
             case .box(let h): try check(h.min() > 0, path, "box half extents must be positive")
+            case .heightfield(let field):
+                try field.validate()
+                try check(s.body == nil || s.body.map { bodies[$0].kinematic } == true, path, "heightfields require a static or prescribed body")
             case .convexHull(let hull): try check(hull.vertices.count >= 4, path, "a hull needs at least 4 vertices")
+            case .rectangularPlane(let h):
+                try check(h.x.isFinite && h.y.isFinite && h.min() >= 0 && h.max() > 0,
+                          path, "rectangle half extents must be finite and nonnegative, with a positive dimension")
             case .plane: break
             }
         }

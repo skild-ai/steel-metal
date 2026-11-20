@@ -23,6 +23,18 @@ Measure single-world latency in wall milliseconds per frame, including every req
 | `Tools/all_scenes.py <steel-bench> <scenes dir> out.jsonl` | every steel-webgpu scene folder |
 | `Tools/capture_readme.py` | the README next to a capture |
 
+For a stock colored folder, each release binary must load its own Metal resources. This
+example runs the complete cup placement task in both checkouts. A failed placement invalidates
+the timed run. Use the same command with the drawer folder, `--frames 841` and no `--task` to
+time the full fork motion. Each result reports mean wall time per frame for one run.
+
+```sh
+Tools/gpu_lock.sh python3 Tools/ab_bench.py --colored-folder --rounds 4 --discard 1 --cooldown 0 \
+  --variant "main=env STEEL_METAL_RESOURCES='$MAIN_RELEASE' '$MAIN_RELEASE/steel-bench'" \
+  --variant "pr=env STEEL_METAL_RESOURCES='$PR_RELEASE' '$PR_RELEASE/steel-bench'" -- \
+  "$STEEL_WEBGPU_SCENES/cup_unpacking" --contacts-every-substep --warmup 0 --frames 901 --task
+```
+
 ## Reference workloads
 
 - [Colored solver and contact cadence](Colored.md)

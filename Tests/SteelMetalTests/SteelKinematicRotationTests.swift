@@ -295,6 +295,16 @@ final class SteelKinematicRotationTests: XCTestCase {
         guard let output = env["STEEL_TREADMILL_TRANSPORT_OUTPUT"] else {
             throw XCTSkip("opt-in driven conveyor qualification")
         }
+        try checkTreadmillTransport(options: SteelOptions(), output: output)
+    }
+
+    func testNewtonTreadmillTransport() throws {
+        let output = ProcessInfo.processInfo.environment["STEEL_NEWTON_TREADMILL_OUTPUT"]
+        try checkTreadmillTransport(options: .newtonSteel, output: output)
+    }
+
+    private func checkTreadmillTransport(options: SteelOptions, output: String?) throws {
+        let env = ProcessInfo.processInfo.environment
         var results: [[String: Any]] = []
         let steps = max(720, env["STEEL_TREADMILL_STEPS"].flatMap(Int.init) ?? 720)
         let boxes = max(0, env["STEEL_TREADMILL_BOXES"].flatMap(Int.init) ?? 8)
@@ -309,10 +319,15 @@ final class SteelKinematicRotationTests: XCTestCase {
                     from: scene,
                     gravity: F3(0, 0, scene.settings.gravity))
                 let m = compiled.model
+                let bodyMap = compiled.bodyMap.steelBodyOfSceneBody
+                let authoredPins = try scene.joints.map { joint in
+                    (a: try XCTUnwrap(bodyMap[joint.bodyA]), b: try XCTUnwrap(bodyMap[joint.bodyB]),
+                     atA: joint.rA, atB: joint.rB)
+                }
                 let planks = Set(scene.joints.flatMap { [$0.bodyA, $0.bodyB] })
                     .compactMap { compiled.bodyMap.steelBodyOfSceneBody[$0] }.sorted()
                 let capacity = SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld)
-                var options = SteelOptions()
+                var options = options
                 options.iterations = 2
                 options.velocityIterations = 1
                 if let value = env["STEEL_TREADMILL_CLOSURE_GAMMA"] {
@@ -326,7 +341,7 @@ final class SteelKinematicRotationTests: XCTestCase {
                 gpu.upload(state)
                 var circulation: Double = 0, samples = 0
                 var peakGap: Float = 0, peakSpeed: Float = 0
-                var fullPeakGap: Float = 0
+                var fullPeakGap: Float = 0, maxAuthoredPinGap: Float = 0
                 var peakStep = 0, peakLinearizedGap: Float = 0
                 var peakPreviousGap: Float = 0, peakRecoveryError: Float = 0
                 for step in 0..<steps {
@@ -348,11 +363,17 @@ final class SteelKinematicRotationTests: XCTestCase {
 
                             "fullPeakClosureGap": fullPeakGap, "peakCOMSpeed": peakSpeed,
                         ])
-                        try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
-                            .write(to: URL(fileURLWithPath: output))
+                        if let output {
+                            try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
+                                .write(to: URL(fileURLWithPath: output))
+                        }
                         throw error
                     }
                     let bodies = reader.worldBodyStates(state)
+                    for pin in authoredPins {
+                        let gap = length(bodies[pin.a].pose.point(pin.atA) - bodies[pin.b].pose.point(pin.atB))
+                        maxAuthoredPinGap = max(maxAuthoredPinGap, gap)
+                    }
                     for b in bodies { peakSpeed = max(peakSpeed, length(b.linearVelocity)) }
                     for c in m.closureBodyA.indices {
                         let a = Int(m.closureBodyA[c]), b = Int(m.closureBodyB[c])
@@ -407,14 +428,18 @@ final class SteelKinematicRotationTests: XCTestCase {
 
                     "closureGamma": options.closureCompliance,
                     "circulation": circulation, "peakClosureGap": peakGap,
+                    "maxAuthoredPinGap": maxAuthoredPinGap, "authoredPins": authoredPins.count,
                     "fullPeakClosureGap": fullPeakGap, "peakCOMSpeed": peakSpeed,
                     "peakStep": peakStep,
                     "peakLinearizedClosureGap": peakLinearizedGap,
                     "peakPreviousClosureGap": peakPreviousGap,
                     "peakRecoveryError": peakRecoveryError,
                 ])
-                try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
-                    .write(to: URL(fileURLWithPath: output))
+                if let output {
+                    try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
+                        .write(to: URL(fileURLWithPath: output))
+                }
+                XCTAssertLessThan(maxAuthoredPinGap, 0.02, "authored hinge endpoints, speed=\(speed)")
                 XCTAssertLessThan(peakGap, 0.02, "speed=\(speed)")
                 XCTAssertLessThan(fullPeakGap, 0.02, "full trajectory speed=\(speed)")
                 if speed != 0 {

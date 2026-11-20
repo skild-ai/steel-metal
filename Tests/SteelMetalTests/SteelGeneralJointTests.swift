@@ -26,7 +26,7 @@ final class SteelGeneralJointTests: XCTestCase {
         compare(actual, expected, tolerance: 0.0001)
     }
 
-    func testExactTopologyCapsAndFirstRejectedDimensions() throws {
+    func testMixed256JointArticulation() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let joints = [
             SteelJoint(type: .fixed, parent: -1, child: 0),
@@ -69,18 +69,58 @@ final class SteelGeneralJointTests: XCTestCase {
         colored.download(into: &coloredState)
         compare(coloredState, expected, tolerance: 0.0001)
 
-        let tooManyJoints = model(joints + [SteelJoint(type: .fixed, parent: 0, child: 256)])
-        XCTAssertThrowsError(try SteelMetalSolver(model: tooManyJoints)) { error in
-            guard case SteelMetalModelError.articulationJoints(0, 257, 256) = error else {
-                return XCTFail("unexpected error \(error)")
-            }
+    }
+
+    func testDeep300DOFChainAcceleratesAsARigidTranslation() throws {
+        let n = 300
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let joints = (0..<n).map { index in
+            SteelJoint(type: .prismatic, parent: Int32(index - 1), child: Int32(index),
+                       axis: F3(1, 0, 0), armature: 1)
         }
-        var jointWithExtraDof = joints
-        jointWithExtraDof[255].type = .revolute
-        XCTAssertThrowsError(try SteelMetalSolver(model: model(jointWithExtraDof))) { error in
-            guard case SteelMetalModelError.articulationDofs(257, 256) = error else {
-                return XCTFail("unexpected error \(error)")
-            }
+        var model = SteelModel(articulations: [SteelArticulation(bodies: Array(repeating: body, count: n),
+            joints: joints)], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var initial = SteelState(model: model)
+        // For a unit base acceleration every mass translates together; H * e0 gives
+        // the subtree mass at every slider plus the root slider's rotor.
+        initial.appliedTau = (0..<n).map { Float(n - $0) }
+        initial.appliedTau[0] += 1
+        let (cpu, metal, gpu) = try runMatched(model, initial: initial, steps: 2, dt: 0.01)
+        XCTAssertEqual(gpu.wideMassFactorCount, 1)
+        let input = try ColoredSceneInput(name: "300 sliders", model: model, state: initial,
+            options: .newtonSteel, frameDuration: 0.01, substeps: 1)
+        let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try colored.uploadControls(initial)
+        try colored.advance(frames: 2, substeps: 1, dt: 0.01)
+        var result = initial
+        colored.download(into: &result)
+        for state in [cpu, metal, result] {
+            XCTAssertEqual(state.qd[0], 0.02, accuracy: 2e-4)
+            XCTAssertLessThan(state.qd.dropFirst().map(abs).max()!, 2e-4)
+            XCTAssertEqual(state.q[0], 0.0003, accuracy: 1e-5)
+        }
+    }
+
+    func testColoredSolveVisitsEveryIndependentTreePastOneThreadgroupWidth() throws {
+        let count = 273
+        let body = SteelBody(mass: 2, inertia: F3(repeating: 1))
+        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))
+        let tree = SteelArticulation(bodies: [body], joints: [joint])
+        var model = SteelModel(articulations: Array(repeating: tree, count: count), worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.appliedTau = (0..<count).map { $0 % 2 == 0 ? 4 : -2 }
+        let input = try ColoredSceneInput(name: "273 independent sliders", model: model, state: state,
+            options: .newtonSteel, frameDuration: 0.01, substeps: 1)
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try solver.uploadControls(state)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        solver.download(into: &state)
+        for index in 0..<count {
+            XCTAssertEqual(state.qd[index], index % 2 == 0 ? 0.02 : -0.01, accuracy: 1e-5)
         }
     }
 
@@ -107,6 +147,26 @@ final class SteelGeneralJointTests: XCTestCase {
         XCTAssertLessThan(actual.qd[2 * count - 1], -0.01)
         XCTAssertFalse(solver.rowCapacityUsage.contains(where: \.overflowed))
         compare(actual, expected, tolerance: 0.0002)
+    }
+
+    func testLiveD6AngularDirectionsAgreeWithPinnedTorqueResponse() throws {
+        let body = SteelBody(mass: 2, inertia: F3(0.35, 0.56, 0.72))
+        let joint = SteelJoint(type: .d6, parent: -1, child: 0, armature: 0.1,
+                               d6Axes: [F3(1, 0, 0), F3(0, 1, 0)], d6LinearDofCount: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
+        let edits = [(1, F3(0.6, 0.8, 0.2), SIMD2<Float>(0.001192912, 0.003466718)),
+                     (0, F3(0.8, -0.3, 0.1), SIMD2<Float>(-0.0004882114, 0.003503092))]
+        for (dof, axis, expected) in edits {
+            try solver.updateJointDOFs([dof], SteelJointDOFUpdate(axis: axis))
+            var state = SteelState(model: model)
+            state.q = [0.17, -0.13]
+            state.bodyWrenches = [0.6, -0.4, 1, 0.3, 0.7, -0.5]
+            try solver.stepChecked(&state, dt: 1/240)
+            XCTAssertEqual(state.qd[0], expected.x, accuracy: 2e-6)
+            XCTAssertEqual(state.qd[1], expected.y, accuracy: 2e-6)
+        }
     }
 
     func testD6UsesIntrinsicAxesAndPerCoordinateLimitsAndDrives() throws {
@@ -291,6 +351,56 @@ final class SteelGeneralJointTests: XCTestCase {
             XCTAssertEqual(actual.qd[1], -0.3 * 0.98, accuracy: 0.0001)
             XCTAssertEqual(actual.qd[4], 0.5 * 0.96, accuracy: 0.0001)
             compare(actual, expected, tolerance: 0.0001)
+        }
+    }
+
+    func testReleasedScalarDOFRecoversAuthoredRotorInTheCPUReference() throws {
+        var body = SteelBody(mass: 2, inertia: F3(repeating: 1))
+        body.kinematic = true
+        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        model.armature[0] = 1
+        var options = SteelOptions()
+        options.integrator = .semiImplicitEuler
+        options.massMatrixInterval = 100
+        let solver = SteelCPUSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        state.appliedTau[0] = 3
+        try solver.stepChecked(&state, dt: 0.01)
+        XCTAssertEqual(state.qd[0], 0, accuracy: 1e-6)
+        try solver.setBodyPrescribed([0], prescribed: false)
+        try solver.stepChecked(&state, dt: 0.01)
+        XCTAssertEqual(state.qd[0], 0.01, accuracy: 1e-6)
+        try solver.setBodyPrescribed([0], prescribed: true)
+        let frozen = state
+        try solver.stepChecked(&state, dt: 0.01)
+        XCTAssertEqual(state.q, frozen.q)
+        XCTAssertEqual(state.qd, frozen.qd)
+    }
+
+    func testPrescribedJointKeepsItsInputWhileTheNeighborAccelerates() throws {
+        let axis = F3(1, 0, 0)
+        let joints = [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: axis),
+                      SteelJoint(type: .prismatic, parent: 0, child: 1, axis: axis)]
+        for prescribed in [0, 1] {
+            var bodies = [SteelBody](repeating: SteelBody(mass: 1, inertia: F3(repeating: 1)), count: 2)
+            bodies[prescribed].kinematic = true
+            var model = SteelModel(articulations: [.init(bodies: bodies, joints: joints)], worlds: 1, gravity: .zero)
+            model.groundEnabled = false
+            var initial = SteelState(model: model)
+            initial.q = [0.2, 0.3]
+            initial.qd[prescribed] = 0.4
+            initial.appliedTau[prescribed] = -50
+            initial.appliedTau[1 - prescribed] = 2
+            for response in [SteelArticulatedContactResponse.immediate, .propagation] {
+                let (cpu, gpu, _) = try runMatched(model, initial: initial, steps: 2, dt: 0.01, response: response)
+                for final in [cpu, gpu] {
+                    XCTAssertEqual(final.q[prescribed], initial.q[prescribed])
+                    XCTAssertEqual(final.qd[prescribed], initial.qd[prescribed])
+                    XCTAssertEqual(final.qd[1 - prescribed], prescribed == 0 ? 0.04 : 0.02, accuracy: 1e-6)
+                }
+            }
         }
     }
 

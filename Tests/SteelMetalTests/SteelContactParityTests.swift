@@ -28,6 +28,139 @@ final class SteelContactParityTests: XCTestCase {
         return stream
     }
 
+    func testGeometricContactMatchingIgnoresProducerSubkeysAndResolvesClosestClaim() throws {
+        var model = freeBody()
+        model.contactBodyOfShape = [0, -1]
+        var options = SteelOptions.newtonSteel
+        options.contactMatching = .latest
+        options.contactWarmStart = true
+        options.frictionAnchorBeta = 0
+        let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+        let cpu = SteelCPUSolver(model: model, options: options, contactStorage: .externalOnly)
+        var reference = SteelState(model: model)
+        gpu.upload(reference)
+        func detect(_ points: [(Float, Int32)]) throws -> SteelContactMatchReport {
+            var stream = RigidContactStream(capacity: points.count)
+            for (x, feature) in points {
+                stream.append(RigidContactRecord(shapeA: 0, shapeB: 1, worldIndex: 0, feature: feature,
+                    pointA: F3(x, 0, 0), thicknessA: 0, pointB: F3(x, 0, 0), thicknessB: 0,
+                    normal: F3(0,0,-1), friction: 0), material: .init(restitution: 0, staticFriction: 0))
+            }
+            try gpu.run(steps: 1, dt: dt, contacts: stream)
+            try cpu.step(&reference, contacts: stream, dt: dt)
+            let report = try gpu.contactMatchReport()
+            XCTAssertEqual(try cpu.contactMatchReport().current.map(\.previousIndex), report.current.map(\.previousIndex))
+            return report
+        }
+        let first = try detect([(0, 2), (0.02, 8), (0.1, 11)])
+        XCTAssertEqual(first.newIndices, [0, 1, 2])
+        // Pinned Newton's ContactMatcher on CPU yields the same previous-index array.
+        let second = try detect([(0.0002, 5), (0.0004, 10), (0.0201, 15), (0.07, 23)])
+        XCTAssertEqual(second.current.map(\.previousIndex), [0, -2, 1, -2])
+        XCTAssertEqual(second.newIndices, [1, 3])
+        XCTAssertEqual(second.broken.map(\.feature), [11])
+        gpu.resetHistory()
+        cpu.resetHistory()
+        XCTAssertEqual(try detect([(0.0002, 5)]).current.map(\.previousIndex), [-1])
+    }
+
+    func testStickyReplaysBothBodyWitnessesOnlyOnTouchingContacts() throws {
+        var model = freeBody()
+        model.contactBodyOfShape = [0, -1]
+        for mode in [SteelContactMatching.latest, .sticky] {
+            var options = SteelOptions.newtonSteel
+            options.contactMatching = mode
+            options.observables = [.contactForce]
+            let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+            gpu.upload(SteelState(model: model))
+            try gpu.run(steps: 1, dt: dt, contacts: pointContact(bodyPoint: .zero, worldPoint: .zero))
+            let slid = F3(0.0004,0,0)
+            try gpu.run(steps: 1, dt: dt, contacts: pointContact(bodyPoint: slid, worldPoint: slid))
+            XCTAssertEqual(try gpu.contactMatchReport().current.map(\.previousIndex), [0])
+            XCTAssertEqual(try XCTUnwrap(gpu.contactForces().first).point.x, mode == .sticky ? 0 : slid.x, accuracy: 1e-6)
+        }
+    }
+
+    func testFrictionGapAndPositionScheduleKeepTheNormalConstraint() throws {
+        var model = freeBody()
+        model.contactBodyOfShape = [0, -1]
+        let stream = pointContact(bodyPoint: .zero, worldPoint: .zero)
+        func check(_ k: Int, _ velocities: Int, _ gap: Float, _ expectedX: Float, _ rowCount: Int) throws {
+            var options = SteelOptions.newtonSteel
+            options.iterations = 2
+            options.velocityIterations = velocities
+            options.angularDamping = 0
+            options.frictionAnchorBeta = 0
+            options.contactFrictionPositionIterations = k
+            options.contactFrictionGapMax = gap
+            let cpu = SteelCPUSolver(model: model, options: options)
+            var initial = SteelState(model: model)
+            initial.qd.replaceSubrange(0..<3, with: [1, 0, -1])
+            var reference = initial
+            try cpu.step(&reference, contacts: stream, dt: dt)
+            XCTAssertEqual(reference.qd[0], expectedX, accuracy: 2e-5)
+            XCTAssertEqual(reference.qd[2], 0, accuracy: 2e-5)
+            XCTAssertEqual(cpu.rowCapacityUsage[0].emitted, rowCount)
+            for response in [SteelArticulatedContactResponse.immediate, .propagation] {
+                let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly,
+                                               articulatedContactResponse: response)
+                gpu.upload(initial)
+                try gpu.run(steps: 1, dt: dt, contacts: stream)
+                var observed = initial
+                gpu.download(into: &observed)
+                XCTAssertEqual(observed.qd[0], expectedX, accuracy: 2e-5)
+                XCTAssertEqual(observed.qd[2], 0, accuracy: 2e-5)
+                XCTAssertEqual(gpu.rowCapacityUsage[0].emitted, rowCount)
+            }
+        }
+        try check(0, 0, 0, 1, 3)
+        try check(0, 1, 0, 0.5, 3)
+        try check(1, 0, 0, 0.5, 3)
+        try check(-1, 1, -.infinity, 1, 1)
+    }
+
+    func testPatchWarmStartTransportsLocalImpulseAndScalesByStepDuration() throws {
+        var model = freeBody(gravity: F3(2, 0, -10))
+        model.contactBodyOfShape = [0, -1]
+        let stream = pointContact(bodyPoint: .zero, worldPoint: .zero)
+        var options = SteelOptions.newtonSteel
+        options.iterations = 2
+        options.velocityIterations = 0
+        options.contactWarmStart = true
+        options.contactWarmStartDecay = 0.5
+        options.angularDamping = 0
+        options.frictionAnchorBeta = 0.2
+        let cpu = SteelCPUSolver(model: model, options: options)
+        let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+        var state = SteelState(model: model)
+        gpu.upload(state)
+        try cpu.step(&state, contacts: stream, dt: dt)
+        try gpu.run(steps: 1, dt: dt, contacts: stream)
+        XCTAssertEqual(state.qd[0], 0, accuracy: 1e-6)
+        XCTAssertEqual(state.qd[2], 0, accuracy: 1e-6)
+        // Turn the body's frame at the centered witness. The point-keyed seed
+        // remains along world x and the body-local patch seed rotates to y.
+        let turn = Quat(angle: .pi / 2, axis: F3(0, 0, 1)).vector
+        var observed = state
+        gpu.download(into: &observed)
+        for axis in 0..<4 {
+            state.q[3 + axis] = turn[axis]
+            observed.q[3 + axis] = turn[axis]
+        }
+        gpu.upload(observed)
+        cpu.options.iterations = 0
+        gpu.options.iterations = 0
+        let nextDt = dt / 2
+        try cpu.step(&state, contacts: stream, dt: nextDt)
+        try gpu.run(steps: 1, dt: nextDt, contacts: stream)
+        gpu.download(into: &observed)
+        for (backend, result) in [("CPU", state), ("Metal", observed)] {
+            XCTAssertEqual(result.qd[0], 2 * nextDt, accuracy: 2e-6, backend)
+            XCTAssertEqual(result.qd[1], -options.contactWarmStartDecay * 2 * nextDt, accuracy: 2e-6, backend)
+            XCTAssertEqual(result.qd[2], -10 * nextDt * (1 - options.contactWarmStartDecay), accuracy: 2e-6, backend)
+        }
+    }
+
     func testSerialCoupledModesSolveThePointCone() throws {
         var model = freeBody()
         model.contactBodyOfShape = [0, -1]

@@ -81,7 +81,7 @@ final class SteelImportedModel {
     }
 
     /// Reads `path` with the importer for its extension: `.urdf`, `.xml`/`.mjcf` (MJCF), `.usda`.
-    static func load(path: String, fixedBase: Bool, scale: Float, lenient: Bool) throws -> SteelImportedModel {
+    static func load(path: String, fixedBase: Bool, scale: Float, lenient: Bool, sourceWorld: Int? = nil) throws -> SteelImportedModel {
         let url = URL(fileURLWithPath: path)
         guard scale.isFinite, scale > 0 else {
             throw SteelCError.invalid("scale must be finite and positive (got \(scale))")
@@ -92,16 +92,20 @@ final class SteelImportedModel {
             do {
                 let scene = try SteelScene.load(from: url)
                 let converted = try NewtonSceneConversion.description(of: scene, lenient: lenient, acceptsColoredSolveMode: true)
+                let local = try sourceWorld.map { try converted.description.localWorld($0) } ?? converted.description
                 return try SteelImportedModel(
-                    description: converted.description.scaled(by: Double(scale)),
+                    description: local.scaled(by: Double(scale)),
                     report: converted.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) },
                     lenient: lenient)
             } catch let error as SceneCompileError {
                 throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED_FEATURE), error.issue.detail, element: error.issue.location)
+            } catch let error as SceneDescriptionError {
+                throw SteelCError.invalid(error.description)
             } catch let error as SteelSceneError {
                 throw SteelCError(Int32(STEEL_ERROR_ASSET), String(describing: error), element: path)
             }
         }
+        if let sourceWorld, sourceWorld != 0 { throw SteelCError.invalid("robot asset has only world zero") }
         let asset: ImportedAsset
         do {
             switch url.pathExtension.lowercased() {

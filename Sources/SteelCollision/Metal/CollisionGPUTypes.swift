@@ -12,6 +12,8 @@ let collisionMaxContacts = 8
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {
     var dt: Float = 1.0 / 60.0
+    var predictiveMax: Float = -1
+    var defaultShapeGap: Float = 0.005
     var collisionMargin: Float = 0.01
     var queryMargin: Float = 0
     var cellSize: Float = 1
@@ -36,6 +38,7 @@ struct CollisionParamsGPU {
 struct BroadphaseItemGPU {
     static let supportMapped: UInt32 = 1
     static let sharedGeometry: UInt32 = 2
+    static let infinitePlane: UInt32 = 4
 
     var localCenterRadius: SIMD4<Float> = .zero
     var owner: UInt32 = 0
@@ -53,15 +56,17 @@ enum ColliderKindGPU {
     static let sphere: UInt32 = 1
     static let torus: UInt32 = 2
     static let capsule: UInt32 = 3
+    static let cylinder: UInt32 = 6, cone: UInt32 = 7, ellipsoid: UInt32 = 8
     static let hull: UInt32 = 4
+    static let plane: UInt32 = 5
     /// `COLLIDER_WORLD_ROUND_ANCHOR`
     static let worldRoundAnchor: UInt32 = 0x20
 }
 
 /// Immutable, deduplicated convex support-map payload.
 struct ConvexHullGPU {
-    /// Maximum polygon loop accepted from a cooked asset or an inline hull.
-    static let maximumSourceFaceVertices = ConvexAssetLimits.maximumFaceVertices
+    /// Maximum raw face width for a uniquely addressable face-side feature.
+    static let maximumSourceFaceVertices = 1 << 14  // width of a face-side feature index
 
     /// Per-thread Sutherland-Hodgman workspace (`NPC_MAX_FACE_VERTICES`).
     /// Clipping a face can add vertices, so the workspace is twice the
@@ -69,7 +74,9 @@ struct ConvexHullGPU {
     /// cost.
     static func clipWorkspaceVertices(largestSourceFace: Int) -> Int {
         precondition((0...maximumSourceFaceVertices).contains(largestSourceFace))
-        return largestSourceFace <= 16 ? 32 : (largestSourceFace <= 32 ? 64 : 128)
+        if largestSourceFace <= 16 { return 32 }
+        if largestSourceFace <= 32 { return 64 }
+        return max(128, 2 * largestSourceFace)
     }
 
     /// vertexStart, vertexCount, faceStart, faceCount

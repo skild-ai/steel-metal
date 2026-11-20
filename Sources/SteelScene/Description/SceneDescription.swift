@@ -18,6 +18,8 @@ public struct SceneDescription: Sendable {
     public var name: String
     /// World gravity, m/s^2.
     public var gravity = SIMD3<Double>(0, 0, -9.81)
+    /// When present, one acceleration per local world. Shared bodies use the top-level gravity.
+    public var worldGravities: [SIMD3<Double>] = []
     public var timing = Timing()
     public var solver = Solver()
     /// Number of independent worlds. Every body names its world (`Body.world`); all worlds must have
@@ -28,6 +30,18 @@ public struct SceneDescription: Sendable {
     /// Additional authored equality rows. Entries identify their follower explicitly so
     /// several constraints may act on one joint.
     public var mimicConstraints: [MimicConstraint] = []
+    /// Source equality flags are independent of the hard constraint that actually applies forces.
+    public struct ImportedEquality: Sendable {
+        public let hasProjection: Bool
+        public var enabled: Bool
+        public var world: Int
+        public init(hasProjection: Bool, enabled: Bool, world: Int = 0) {
+            self.hasProjection = hasProjection
+            self.enabled = enabled
+            self.world = world
+        }
+    }
+    public var importedEqualities: [ImportedEquality] = []
     public var shapes: [Shape] = []
     /// Shape pairs (indices into `shapes`) that never collide.
     public var excludedShapePairs: [ShapePair] = []

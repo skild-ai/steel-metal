@@ -8,6 +8,38 @@ import SteelScene
 import XCTest
 
 final class MJCFImporterTests: XCTestCase {
+    func testImportedEqualitiesKeepInactiveRowsFramesAndScaledMimic() throws {
+        let xml = """
+        <mujoco><worldbody><site name="mount" pos="2 3 4"/><body name="arm"><site name="onArm" pos=".1 .2 .3"/><joint name="hinge" type="hinge"/><geom type="sphere" size=".1"/>
+        <body name="tip" pos="1 0 0"><joint name="slider" type="slide"/><geom type="sphere" size=".1"/></body>
+        </body></worldbody><equality>
+        <joint joint1="slider" joint2="hinge" polycoef=".1 -.5" active="false"/>
+        <weld body1="arm" body2="tip" anchor=".1 .2 .3" relpose=".4 .5 .6 0 0 0 1" active="false"/>
+        <weld name="mountJoint" site1="mount" site2="onArm" torquescale="0"/>
+        </equality></mujoco>
+        """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let row = try XCTUnwrap(scene.mimicConstraints.first)
+        XCTAssertFalse(row.enabled)
+        XCTAssertEqual(scene.joints[row.follower].name, "slider")
+        XCTAssertEqual(scene.joints[row.relationship.leader].name, "hinge")
+        let weld = try XCTUnwrap(scene.joints.first(where: \.isLoopClosure))
+        XCTAssertFalse(weld.loopEnabled)
+        XCTAssertEqual(weld.parentFrame.position, SIMD3(0.4, 0.5, 0.6))
+        XCTAssertEqual(weld.parentFrame.rotation.vector, SIMD4(0, 0, 1, 0))
+        XCTAssertEqual(weld.childFrame.position, SIMD3(0.1, 0.2, 0.3))
+        let mount = try XCTUnwrap(scene.joints.first { $0.name == "mountJoint" })
+        XCTAssertEqual(mount.kind, .ball)
+        XCTAssertNil(mount.parent)
+        XCTAssertEqual(mount.childFrame.position, SIMD3(0.1, 0.2, 0.3))
+        let scaled = scene.scaled(by: 2)
+        XCTAssertEqual(scaled.mimicConstraints[0].relationship.offset, 0.2)
+        XCTAssertEqual(scaled.mimicConstraints[0].relationship.scale, -1)
+        let compiled = try SceneCompiler.compile(scene)
+        XCTAssertFalse(try XCTUnwrap(compiled.model.mimicConstraints.first).enabled)
+        XCTAssertFalse(try XCTUnwrap(compiled.model.closureEnabled.first))
+    }
+
     func testImportsAdhesiveGeomDefaults() throws {
         let xml = """
             <mujoco>

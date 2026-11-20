@@ -1,4 +1,5 @@
 import Foundation
+import simd
 import SteelMetal
 import SteelSceneIO
 
@@ -9,7 +10,9 @@ extension ColoredSceneInput {
     public init(newtonScene scene: SteelScene) throws {
         self.init(name: scene.folder.lastPathComponent)
         let document = scene.document, bodies = scene.bodies, joints = scene.joints
+        localWorldCount = max(document.worlds?.count ?? 1, 1)
         gravity = document.gravity.simd
+        localWorldGravities = document.worlds?.gravity?.map(\.simd) ?? []
         framesPerSecond = document.fps
         substeps = document.substeps
         iterations = document.iterations
@@ -20,6 +23,7 @@ extension ColoredSceneInput {
         func pose(_ transform: SceneTransform) -> Pose {
             Pose(position: transform.position, rotation: transform.rotation)
         }
+        let attached = Set((0..<joints.count).filter { joints.articulation[$0] >= 0 }.map { joints.child[$0] })
         self.bodies = (0..<bodies.count).map { b in
             var body = Body(
                 mass: bodies.mass[b], inertia: bodies.inertia[b].m, centreOfMass: bodies.com[b].simd,
@@ -27,7 +31,13 @@ extension ColoredSceneInput {
             if let twists = bodies.twist, twists.indices.contains(b) {
                 body.twist = (twists[b].linear, twists[b].angular)
             }
-            body.kinematic = bodies.isKinematic(b)
+            body.world = document.worlds?.body[b] ?? 0
+            if !attached.contains(b) {
+                let twist = bodies.initialTwist(b)
+                body.passthroughTwist = .init(linear: SIMD3<Float>(twist.linear), angular: SIMD3<Float>(twist.angular))
+                body.twist = nil
+            }
+            body.kinematic = bodies.isKinematic(b) || body.passthroughTwist != nil
             body.gravityDisabled = !bodies.hasGravity(b)
             body.linearDamping = element(bodies.linearDamping, b) ?? 0
             body.angularDamping = (element(bodies.angularDamping, b) ?? nil) ?? 0.05
@@ -65,7 +75,13 @@ extension ColoredSceneInput {
             }
             joint.coordinates = Array(joints.q[joints.coordRange(j)])
             if let rates = joints.qd, rates.count == joints.dofCount {
-                joint.rates = Array(rates[joints.dofRange(j)])
+                let local = Array(rates[joints.dofRange(j)])
+                joint.rates = local
+                if kind == .free, joints.parent[j] < 0 {
+                    let axes = simd_quatd(vector: joint.parentFrame.rotation)
+                    self.bodies[joints.child[j]].twist = (
+                        axes.act(SIMD3(local[0], local[1], local[2])), axes.act(SIMD3(local[3], local[4], local[5])))
+                }
             }
             joint.targetCoordinates = Array((joints.targetQ ?? joints.q)[joints.coordRange(j)])
             return joint
@@ -90,18 +106,25 @@ extension ColoredSceneInput {
                 faceStart: hull.faceStart, faceVertices: hull.faceVertices)
         }
         // The shapes that collide: planes, and everything with a hull.
-        var collisionIndex: [Int: Int] = [:]
-        for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil {
-            guard let geometry = source.isPlane ? Geometry.plane : Geometry(rawValue: source.type) else {
+        let hasTerrain = scene.shapes.contains { $0.heightfield != nil }
+        var collisionIndex: [Int: Range<Int>] = [:]
+        for (i, source) in scene.shapes.enumerated() where source.isPlane || source.heightfield != nil || scene.shapeHull[i] != nil {
+            guard let geometry = source.isPlane ? Geometry.plane : (source.heightfield != nil ? .convexHull : Geometry(rawValue: source.type)) else {
                 throw ColoredSceneError.unsupported("shape \(i)'s geometry type \(source.type)")
             }
-            collisionIndex[i] = shapes.count
+            let first = shapes.count
             var shape = Shape(body: source.body, pose: pose(source.xf), geometry: geometry, friction: source.mu)
             shape.hull = scene.shapeHull[i]
+            if let h = source.planeHalfExtents {
+                shape = box(body: source.body, pose: shape.pose, halfExtents: SIMD3(h, 0), friction: source.mu)
+            }
+            shape.curvedScale = scene.curvedScale(ofShape: i)
             if let primitive = source.prim, primitive.kind == 1 || primitive.kind == 2 {
                 shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
             }
+            if hasTerrain { shape.sourceShape = i }
             shape.gap = source.resolvedGap
+            shape.surfaceMargin = source.margin ?? 0
             shape.adhesion = source.adhesion ?? 0
             shape.restitution = source.restitution ?? 0
             shape.torsionalFriction = source.muTorsional ?? 0
@@ -113,14 +136,24 @@ extension ColoredSceneInput {
             shape.group = source.resolvedGroup
             shape.world = source.resolvedWorld
             // A value the export leaves out is not the same material as one it writes as zero.
-            shape.reductionKey = [
-                source.mu, source.restitution, source.muTorsional, source.muRolling, source.ke, source.kd,
-                source.condim.map(Double.init), source.torsionRadius,
-            ]
-            shapes.append(shape)
+            shape.authoredMaterial = ColoredMaterialKey(
+                friction: source.mu, restitution: source.restitution, torsionalFriction: source.muTorsional,
+                rollingFriction: source.muRolling, contactDimension: source.condim.map(Double.init),
+                adhesion: shape.adhesion, torsionRadius: source.torsionRadius, other: [source.ke, source.kd])
+            if source.heightfield != nil {
+                guard source.body < 0 || bodies.isKinematic(source.body) else {
+                    throw ColoredSceneError.unsupported("heightfields require a static or prescribed body")
+                }
+                try appendHeightfield(scene.heightfield(at: i), shape: shape)
+            } else {
+                shapes.append(shape)
+            }
+            collisionIndex[i] = first..<shapes.count
         }
         for pair in document.filters {
-            if let a = collisionIndex[pair.a], let b = collisionIndex[pair.b] { excludedShapePairs.append((a, b)) }
+            if let first = collisionIndex[pair.a], let second = collisionIndex[pair.b] {
+                for a in first { for b in second { excludedShapePairs.append((a, b)) } }
+            }
         }
 
         if options.propagationSameArticulationRows && shapes.contains(where: { $0.torsionRadius > 0 })
@@ -154,6 +187,7 @@ extension ColoredSceneInput.Options {
     /// the colored step does not implement is an error.
     init(newtonSolver solver: SceneSolverOptions) throws {
         self.init()
+        usesNewtonIntegration = true
         func value(_ key: String) -> JSONValue? {
             guard let value = solver.raw[key], !value.isNull else { return nil }
             return value
@@ -193,20 +227,43 @@ extension ColoredSceneInput.Options {
             return Int(number)
         }
 
-        // Contacts are colored in contact order, once per detection; the other order Steel offers
-        // (longest first, by row count) needs the rows, which change every substep.
-        if let order = value("propagation_color_order"), order.stringValue != "contact" {
-            throw ColoredSceneError.unsupported("solver.propagation_color_order = \(order.stringValue ?? "\(order)")")
+        let coloredMode = value("solve_mode")?.stringValue == "colored"
+            || value("contact_response")?.stringValue == "propagation_colored"
+        if let setting = value("propagation_color_order") {
+            guard let name = setting.stringValue, let order = SteelPropagationColorOrder(newtonName: name) else {
+                throw ColoredSceneError.unsupported("solver.propagation_color_order")
+            }
+            propagationColorOrder = order
+        } else if coloredMode {
+            // An authored Newton colored solve defaults to contact order. A caller
+            // choosing the native colored engine for a serial scene keeps its ordering.
+            propagationColorOrder = .contact
         }
         for (key, standard) in [
             ("enable_bilateral_preelimination", 0.0),
-            ("update_mass_matrix_interval", 1.0),
         ] {
             if value(key) != nil, try number(key, or: standard) != standard {
                 throw ColoredSceneError.unsupported("solver.\(key) = \(value(key)!)")
             }
         }
 
+        let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
+        let propagation = try capacity("propagation_constraint_max")
+        if dense != nil || free != nil || propagation != nil || isOn("row_watermark") {
+            guard [dense, free, propagation].compactMap({ $0 }).allSatisfy({ $0 > 0 && $0 <= Int(UInt16.max) }) else {
+                throw ColoredSceneError.unsupported("constraint capacities must be positive packed row counts")
+            }
+            constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
+                propagation: propagation, rowWatermark: isOn("row_watermark"),
+                warnConstraintOverflow: value("warn_constraint_overflow") == nil || isOn("warn_constraint_overflow"))
+        }
+        let mode = try capacity("deterministic") ?? 0
+        guard let rawMode = Int32(exactly: mode), let mode = SteelDeterminism(rawValue: rawMode) else {
+            throw ColoredSceneError.unsupported("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
+        }
+        deterministic = mode
+        massMatrixInterval = try capacity("update_mass_matrix_interval") ?? 1
+        guard massMatrixInterval >= 1 else { throw ColoredSceneError.unsupported("update_mass_matrix_interval must be >= 1") }
         jointLimits = isOn("enable_joint_limits")
         jointFriction = isOn("enable_joint_friction")
         jointVelocityLimits = isOn("enable_joint_velocity_limits")
@@ -234,7 +291,7 @@ extension ColoredSceneInput.Options {
         sharedFrictionAnchor = isOn("contact_friction_shared_anchor")
         frictionScale = try number("contact_friction_scale", or: 1)
         frictionPositionIterations = try number("contact_friction_position_iterations", or: -1)
-        frictionGapMax = try number("contact_friction_gap_max", or: 1e30)
+        frictionGapMax = try number("contact_friction_gap_max", or: .infinity)
         articulatedAngularFriction = isOn("enable_torsional_rolling_friction")
         pyramidalAngularCone = value("torsional_rolling_friction_cone")?.stringValue == "pyramidal"
         angularFrictionCreepSpeed = try number("torsional_rolling_friction_creep_speed", or: 0)
@@ -252,22 +309,36 @@ extension ColoredSceneInput.Options {
         relaxation = try number("relaxation", or: 1)
         speculativeScale = try number("contact_speculative_scale", or: 1)
         gapGate = try number("contact_gap_gate", or: 1e30)
+        if let cap = value("speculative_contact_gap_max")?.doubleValue { speculativeContactGapMax = Float(cap) }
+        if let name = value("contact_matching")?.stringValue {
+            guard let mode = SteelContactMatching(newton: name) else { throw ColoredSceneError.unsupported("unsupported contact_matching") }
+            contactMatching = mode
+            if mode == .sticky && value("body_pair_reduction") == nil { contactReductionPolicy = .allWitnesses }
+        }
+        matchBodyFrame = isOn("contact_matching_body_frame")
+        matchPositionThreshold = Float(try number("contact_matching_pos_threshold", or: 0.0005))
+        matchNormalDotThreshold = Float(try number("contact_matching_normal_dot_threshold", or: 0.995))
+        if value("body_pair_reduction") != nil { contactReductionPolicy = isOn("body_pair_reduction") ? .spatialExtremes : .allWitnesses }
+        reduceHeightfieldContacts = value("reduce_heightfield_contacts") == nil || isOn("reduce_heightfield_contacts")
         bodyPairCellSize = try number("body_pair_cell_size", or: 0.06)
 
         momentum = isOn("nesterov_momentum")
         propagationSameArticulationRows = try number("propagation_same_articulation_rows", or: 0) != 0
         if propagationSameArticulationRows {
-            let coloredMode = value("solve_mode")?.stringValue == "colored"
-                || value("contact_response")?.stringValue == "propagation_colored"
             let response = value("articulated_contact_response")?.stringValue ?? (coloredMode ? "propagation" : nil)
             guard response == "propagation" || response == "propagation_colored" else {
                 throw ColoredSceneError.unsupported("solver.propagation_same_articulation_rows requires propagation")
             }
         }
-        contactsThenJoints = value("row_schedule")?.stringValue == "contact_then_internal"
+        guard let schedule = SteelRowSchedule(newtonName: value("row_schedule")?.stringValue ?? "interleaved"),
+            value("row_schedule") == nil || value("row_schedule")?.stringValue != nil else {
+            throw ColoredSceneError.unsupported("solver.row_schedule")
+        }
+        contactsThenJoints = schedule == .contactThenInternal
         velocityIterations = try number("velocity_iterations", or: 0)
 
         sleeping = isOn("enable_sleeping")
+        sleepSkipConstraints = value("sleep_skip_constraints") == nil || isOn("sleep_skip_constraints")
         sleepRequiresPhysicalSupport = true
         sleepLinearThreshold = try number("sleep_linear_threshold", or: 0.05)
         sleepAngularThreshold = try number("sleep_angular_threshold", or: 0.15)

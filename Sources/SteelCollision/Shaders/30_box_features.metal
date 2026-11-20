@@ -53,7 +53,7 @@ inline bool npTestAxis(thread const NPBox& A,
                        int ib,
                        float3 relVel,
                        float speculativeCap,
-                       constant CollisionParams& P,
+                       thread const CollisionParams& P,
                        thread NPAxisBest& best) {
     float lenSq = dot(axis, axis);
     if (lenSq < SAT_EPS)
@@ -99,7 +99,7 @@ inline float npSpeculativeCap(float radiusA, float radiusB, float contactMargin)
     return min(0.25f, max(4.0f * contactMargin, 3.0f * r));
 }
 
-inline float npDetectMargin(float3 n, float3 relVel, constant CollisionParams& P, float radiusA, float radiusB) {
+inline float npDetectMargin(float3 n, float3 relVel, thread const CollisionParams& P, float radiusA, float radiusB) {
     float approach = max(0.0f, -dot(relVel, n));
     float allowed = min(approach * P.dt, npSpeculativeCap(radiusA, radiusB, P.collisionMargin));
     return P.collisionMargin + allowed;

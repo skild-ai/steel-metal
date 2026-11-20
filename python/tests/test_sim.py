@@ -21,8 +21,10 @@ def test_shapes(sim):
     assert sim.joint_q.shape == (WORLDS, LINKS)
     assert sim.joint_qd.shape == (WORLDS, LINKS)
     for name in sim.INPUTS:
-        assert getattr(sim, name).shape == (WORLDS, LINKS)
-        assert getattr(sim, name).writable
+        buffer = getattr(sim, name)
+        expected = (WORLDS, LINKS, 6) if name == "body_wrench" else (WORLDS, LINKS)
+        assert buffer.shape == expected, name
+        assert buffer.writable, name
     assert not sim.joint_q.writable
 
 

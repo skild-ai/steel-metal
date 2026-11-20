@@ -22,12 +22,9 @@ final class CPUStepper: SteelSolving {
         contacts: DemoContactFeed?,
         response: SteelArticulatedContactResponse
     ) throws {
-        solver =
-            response == .immediate
-            ? SteelCPUSolver(model: model, options: options, capacity: capacity)
-            : try SteelCPUSolver(
-                model: model, options: options,
-                configuration: SteelSolverConfiguration(articulatedContactResponse: response), capacity: capacity)
+        solver = try SteelCPUSolver(
+            model: model, options: options,
+            configuration: SteelSolverConfiguration(articulatedContactResponse: response), capacity: capacity)
         self.model = model
         self.state = state
         self.contacts = contacts
@@ -58,6 +55,7 @@ final class CPUStepper: SteelSolving {
         state.targetPos = controls.targetPos
         state.targetVel = controls.targetVel
         state.appliedTau = controls.appliedTau
+        state.bodyWrenches = controls.bodyWrenches
     }
 
     func upload(_ replacement: SteelState) {
@@ -200,16 +198,8 @@ final class ResidentStepper: SteelSolving {
         state.time = time
     }
 
-    func uploadControls(_ state: SteelState) {
-        let controls = solver.state.controls.contents().assumingMemoryBound(to: Float.self)
-        for (block, values) in [state.targetPos, state.targetVel, state.appliedTau].enumerated() {
-            precondition(values.count == model.dofCount, "control block has the wrong size")
-            values.withUnsafeBufferPointer { source in
-                if let base = source.baseAddress {
-                    (controls + block * model.dofCount).update(from: base, count: values.count)
-                }
-            }
-        }
+    func uploadControls(_ state: SteelState) throws {
+        try solver.uploadControls(state)
     }
 
     func upload(_ state: SteelState) throws {

@@ -87,6 +87,7 @@ final class SteelMetalPropagation {
             jointShare, bodyMark, artMark, tree, M("artDofStart"), M("artDofCount"), rowsByArticulation,
         ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+        if let scratch = gpu.bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 29) }
         gpu.dispatch(enc, prepare, threads: gpu.model.worldCount)
     }
 

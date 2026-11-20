@@ -6,7 +6,7 @@ import ctypes
 import os
 from pathlib import Path
 
-from .errors import raise_for_status
+from .errors import NotAvailableError, raise_for_status
 
 ABI_VERSION = 6
 
@@ -16,6 +16,19 @@ FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
 c_int64x4 = ctypes.c_int64 * 4
+
+
+class StepSettings(ctypes.Structure):
+    _fields_ = [(name, ctypes.POINTER(ctypes.c_float)) for name in
+                ("baumgarte", "relaxation", "contact_warmstart_decay", "restitution_velocity_threshold",
+                 "contact_speculative_scale", "contact_gap_gate", "contact_friction_gap_max")]
+    _fields_ += [("velocity_drive_mode", ctypes.POINTER(ctypes.c_int32))]
+
+
+class ShapeMaterialUpdate(ctypes.Structure):
+    _fields_ = [(name, ctypes.POINTER(ctypes.c_float)) for name in
+                ("friction", "restitution", "adhesion", "torsional_friction", "rolling_friction")]
+    _fields_ += [("contact_dimension", ctypes.POINTER(ctypes.c_int32))]
 
 
 class Transform(ctypes.Structure):
@@ -136,6 +149,32 @@ class SimDesc(ctypes.Structure):
     ]
 
 
+class ConstraintLimits(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "struct_size", "articulation", "free_body", "propagation", "row_watermark", "warn_constraint_overflow")]
+
+
+class SolverOverrides(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32), ("contact_warmstart", ctypes.c_int32),
+        ("contact_warmstart_decay", ctypes.c_float), ("friction_anchor_beta", ctypes.c_float),
+        ("contact_friction_position_iterations", ctypes.c_int32), ("contact_friction_gap_max", ctypes.c_float),
+        ("contact_compliance", ctypes.c_int32), ("row_schedule", ctypes.c_int32),
+        ("propagation_color_order", ctypes.c_int32), ("sleep_skip_constraints", ctypes.c_int32),
+        ("contact_gap_gate", ctypes.c_float), ("joint_limit_activation_gap", ctypes.c_float), ("fuse_joint_velocity_limits", ctypes.c_int32),
+        ("free_rigid_torsional_friction", ctypes.c_float), ("free_rigid_rolling_friction", ctypes.c_float),
+        ("update_mass_matrix_interval", ctypes.c_int32), ("deterministic", ctypes.c_int32),
+        ("body_pair_reduction", ctypes.c_int32), ("reduce_heightfield_contacts", ctypes.c_int32), ("body_pair_cell_size", ctypes.c_float),
+        ("contact_matching", ctypes.c_int32), ("contact_matching_body_frame", ctypes.c_int32),
+        ("contact_matching_pos_threshold", ctypes.c_float), ("contact_matching_normal_dot_threshold", ctypes.c_float),
+        ("speculative_contact_gap_max", ctypes.c_float),
+    ]
+
+
+class ContactMatch(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int32) for name in ("world", "shape_a", "shape_b", "index", "previous_index")] + [("feature", ctypes.c_uint32)]
+
+
 class ContactForce(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in ("world", "body_a", "body_b", "shape_a", "shape_b")]
     _fields_ += [("feature", ctypes.c_uint32)] + [(name, c_float3) for name in ("point", "normal", "force", "torque")]
@@ -180,7 +219,7 @@ class Source(ctypes.Structure):
 
 
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5, "distance": 6}
-SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5}
+SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
 CONTACT_NAMES = {code: name for name, code in CONTACTS.items()} | {3: "colored"}
@@ -188,8 +227,8 @@ CONTACT_RESPONSE = {"immediate": 0, "propagation": 1, "scene": 2, "auto": 3}
 PRESET = {"default": 0, "newton": 1, "scene": 2}
 FAILURE_POLICY = {"raise": 0, "isolate": 1, "reset": 2}
 BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4,
-          "body_position": 5, "body_rotation": 6}
-INPUTS = ("target_pos", "target_vel", "joint_torque")
+          "body_position": 5, "body_rotation": 6, "body_wrench": 7}
+INPUTS = ("target_pos", "target_vel", "joint_torque", "body_wrench")
 STATE_CURRENT, STATE_RESET = 0, 1
 WORLD_FAILED, WORLD_LAST_CAPACITY, WORLD_LAST_NON_FINITE, WORLD_LAST_CONTACTS = 1, 2, 4, 8
 
@@ -283,6 +322,39 @@ def _load() -> ctypes.CDLL:
         "steel_model_get_import_report": ([vp, P(ctypes.c_char_p)], st),
         "steel_last_error_element": ([], ctypes.c_char_p),
     }
+    # ABI 6 libraries may predate these additive features.
+    optional = {
+        "steel_sim_imported_equality_count": ([vp, P(ctypes.c_uint32)], st),
+        "steel_sim_set_imported_equality_enabled": ([vp, ctypes.c_uint32, ctypes.c_uint32], st),
+        "steel_sim_update_body_motion": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 5, st),
+        "steel_sim_set_body_kinematic": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32], st),
+        "steel_sim_set_body_gravity": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32], st),
+        "steel_sim_update_link_frames": ([vp, ctypes.c_int32, ctypes.c_uint32, P(Transform), P(Transform), P(ctypes.c_float)], st),
+        "steel_sim_set_joint_limits": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 3, st),
+        "steel_sim_get_determinism": ([vp, P(ctypes.c_int32)], st),
+        "steel_sim_get_contact_matches": ([vp, ctypes.c_uint32, P(ContactMatch), ctypes.c_uint64, P(ctypes.c_uint64)], st),
+        "steel_sim_get_indexed_contact_forces": ([vp, P(ctypes.c_int32), ctypes.c_uint64, P(ctypes.c_float)], st),
+        "steel_model_load_world": ([ctypes.c_char_p, P(LoadOptions), ctypes.c_uint32, P(vp)], st),
+        "steel_sim_set_world_gravity": ([vp, P(ctypes.c_float), ctypes.c_uint32], st),
+        "steel_sim_set_gravity_at_world": ([vp, ctypes.c_uint32, P(ctypes.c_float)], st),
+        "steel_sim_set_body_inertia": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float, P(ctypes.c_float)], st),
+        "steel_sim_set_body_inertia_tensor": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float, P(ctypes.c_float)], st),
+        "steel_sim_update_mimic_world": ([vp, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float), ctypes.c_int32], st),
+        "steel_sim_update_loop_closure_world": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int32] + [P(ctypes.c_float)] * 5, st),
+        "steel_sim_set_joint_axis": ([vp, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float)], st),
+        "steel_sim_set_joint_limits_and_effort": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 3 + [ctypes.c_float], st),
+        "steel_sim_set_joint_friction": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 2, st),
+        "steel_sim_update_joint_dof": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 6, st),
+        "steel_sim_update_shape_geometry_properties": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32,
+            P(Transform), ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
+        "steel_sim_update_shape_geometry": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(Transform), ctypes.c_int32, ctypes.c_uint32], st),
+        "steel_model_set_shape_surface_margin": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float], st),
+        "steel_model_set_shape_contact_dimension": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32], st),
+        "steel_sim_update_shape_properties_v2": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate), P(ctypes.c_float)], st),
+        "steel_sim_update_shape_properties": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate)], st),
+        "steel_sim_update_shape_material": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
+    }
+    sigs.update({name: signature for name, signature in optional.items() if hasattr(lib, name)})
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
         fn.argtypes = argtypes
@@ -290,6 +362,42 @@ def _load() -> ctypes.CDLL:
     abi = lib.steel_abi_version()
     if abi != ABI_VERSION:
         raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
+    if hasattr(lib, "steel_sim_update_step_settings"):
+        lib.steel_sim_update_step_settings.argtypes = [vp, P(StepSettings)]
+        lib.steel_sim_update_step_settings.restype = st
+    if hasattr(lib, "steel_model_add_heightfield"):
+        lib.steel_model_add_heightfield.argtypes = [
+            vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
+            ctypes.c_uint64, P(Transform), ctypes.c_float, ctypes.c_float, ctypes.c_float]
+        lib.steel_model_add_heightfield.restype = st
+    if hasattr(lib, "steel_model_set_free_armature"):
+        lib.steel_model_set_free_armature.argtypes = [vp, ctypes.c_int32, ctypes.POINTER(ctypes.c_float)]
+        lib.steel_model_set_free_armature.restype = st
+    if hasattr(lib, "steel_model_set_shape_angular_friction"):
+        lib.steel_model_set_shape_angular_friction.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float]
+        lib.steel_model_set_shape_angular_friction.restype = st
+    if hasattr(lib, "steel_model_set_shape_gap"):
+        lib.steel_model_set_shape_gap.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
+        lib.steel_model_set_shape_gap.restype = st
+    if hasattr(lib, "steel_model_set_shape_torsion_radius"):
+        lib.steel_model_set_shape_torsion_radius.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
+        lib.steel_model_set_shape_torsion_radius.restype = st
+    if hasattr(lib, "steel_sim_create_with_constraint_limits"):
+        for name, args in {
+            "steel_sim_create_with_constraint_limits": [vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(ConstraintLimits), P(vp)],
+            "steel_sim_snapshot_constraint_status": [vp],
+            "steel_sim_check_constraint_capacity": [vp, ctypes.c_uint32],
+            "steel_sim_set_warn_constraint_overflow": [vp, ctypes.c_uint32],
+            "steel_sim_constraint_overflow": [vp, P(ctypes.c_uint32), ctypes.c_uint32],
+            "steel_sim_constraint_watermarks": [vp, P(ctypes.c_uint32), ctypes.c_uint32],
+        }.items():
+            function = getattr(lib, name)
+            function.argtypes, function.restype = args, st
+    if hasattr(lib, "steel_sim_create_with_options"):
+        lib.steel_solver_overrides_init.argtypes = [P(SolverOverrides)]
+        lib.steel_solver_overrides_init.restype = None
+        lib.steel_sim_create_with_options.argtypes = [vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(vp)]
+        lib.steel_sim_create_with_options.restype = st
     if hasattr(lib, "steel_sim_create_colored"):
         lib.steel_sim_create_colored.argtypes = lib.steel_sim_create.argtypes
         lib.steel_sim_create_colored.restype = lib.steel_sim_create.restype
@@ -297,6 +405,13 @@ def _load() -> ctypes.CDLL:
 
 
 lib = _load()
+
+
+def require_symbol(name: str):
+    function = getattr(lib, name, None)
+    if function is None:
+        raise NotAvailableError(f"The loaded SteelC library predates {name}; rebuild SteelC to use this feature")
+    return function
 library_path = Path(lib._name)
 
 

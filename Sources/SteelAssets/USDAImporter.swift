@@ -337,7 +337,8 @@ struct USDABuilder {
             let size = prim.attribute("size")?.number ?? 2
             geometry = .box(halfExtents: abs(s) * size / 2)
         case "Sphere":
-            geometry = .sphere(radius: (prim.attribute("radius")?.number ?? 1) * uniform("sphere"))
+            let radii = abs(s) * (prim.attribute("radius")?.number ?? 1)
+            geometry = radii.x == radii.y && radii.x == radii.z ? .sphere(radius: radii.x) : .ellipsoid(radii: radii)
         case "Capsule", "Cylinder", "Cone":
             let k = uniform(prim.typeName.lowercased())
             let r = (prim.attribute("radius")?.number ?? (prim.typeName == "Capsule" ? 0.5 : 1)) * k
@@ -402,6 +403,12 @@ struct USDABuilder {
         }
         var shape = SceneDescription.Shape(name: prim.path, body: body, pose: local, geometry: geometry)
         shape.color = color
+        if let authored = prim.attribute("newton:steel:min_torsional_patch_radius") ?? prim.attribute("physxCollision:minTorsionalPatchRadius") {
+            guard let radius = authored.number, radius >= 0, radius <= Double(Float.greatestFiniteMagnitude) else {
+                throw invalid(prim, "minTorsionalPatchRadius", "must be finite and non-negative [m]")
+            }
+            shape.minTorsionalPatchRadius = radius * unit
+        }
         if let authored = prim.attribute("newton:steel:adhesion") {
             guard let force = authored.number, force >= 0, force <= Double(Float.greatestFiniteMagnitude) / 2 else {
                 throw invalid(prim, "newton:steel:adhesion", "must be finite and non-negative [N]")

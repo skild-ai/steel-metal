@@ -106,18 +106,39 @@ func steelCarriedDisplacement(_ error: F3, oldNormal: F3, normal: F3) -> F3 {
 struct SteelFrictionRegion: Equatable {
     var members: [Int]
     var anchors: [(contact: Int, location: F3)]
+    var carryOnly = false
 
     static func == (a: Self, b: Self) -> Bool {
-        a.members == b.members && a.anchors.count == b.anchors.count
+        a.carryOnly == b.carryOnly && a.members == b.members && a.anchors.count == b.anchors.count
             && zip(a.anchors, b.anchors).allSatisfy { $0.contact == $1.contact && $0.location == $1.location }
     }
+}
+
+/// A projected square's long axis is the intersection of the incident and tangent planes.
+/// Its covariance eigenvectors lose accuracy as the two eigenvalues approach each other.
+private func projectedSquareAxis(centers: [F3], gaps: [Float], corners: [Int], normal: F3, axis: F3) -> F3 {
+    let base = corners[0]
+    for sign: Float in [0.5, -0.5] {
+        let edges = corners.dropFirst().map { centers[$0] - centers[base] + sign * (gaps[$0] - gaps[base]) * normal }
+        let lengths = edges.map(simd_length_squared)
+        let diagonal = lengths.indices.max { lengths[$0] < lengths[$1] }!
+        let u = edges[(diagonal + 1) % 3], v = edges[(diagonal + 2) % 3]
+        let size = lengths[diagonal], tolerance = 32 * Float.ulpOfOne
+        guard size > 0, simd_length_squared(u + v - edges[diagonal]) <= tolerance * tolerance * size,
+              abs(simd_dot(u, v)) <= tolerance * size, abs(simd_length_squared(u) - simd_length_squared(v)) <= tolerance * size
+        else { continue }
+        let direction = simd_cross(simd_cross(u, v), normal)
+        guard simd_length_squared(direction) > Float.ulpOfOne * size * size else { continue }
+        return simd_normalize(direction) * (simd_dot(direction, axis) < 0 ? -1 : 1)
+    }
+    return axis
 }
 
 /// `_build` without history: the regions of one pair and their anchor
 /// locations. `centers` are the witness midpoints, `normals` the frame normals
 /// (Newton's canonical body order), `mu` the combined coefficients, `radius`
 /// the pair's body radius.
-func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Float) -> [SteelFrictionRegion] {
+func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Float, eligible: [Bool]? = nil, gaps: [Float]? = nil) -> [SteelFrictionRegion] {
     typealias T = SteelFrictionPatchTolerance
     let count = centers.count
     var owner = [Int](repeating: -1, count: count)
@@ -134,15 +155,17 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
     for seed in 0..<count where owner[seed] < 0 {
         owner[seed] = seed
         var members = [seed]
-        var first = seed
         for c in (seed + 1)..<max(count, seed + 1) where owner[c] < 0 && compatible(seed, c) {
             owner[c] = seed
             members.append(c)
-            if precedes(centers[c], centers[first]) { first = c }
         }
+        let eligibleMembers = eligible.map { flags in members.filter { flags[$0] } } ?? members
+        let carryOnly = eligibleMembers.isEmpty
+        let footprint = carryOnly ? members : eligibleMembers
+        var first = carryOnly ? seed : footprint.min { precedes(centers[$0], centers[$1]) }!
         var second = first
         var separation: Float = 0
-        for c in members {
+        for c in footprint {
             let distance = simd_length_squared(centers[c] - centers[first])
             if distance > separation {
                 separation = distance
@@ -151,7 +174,7 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
         }
         let anchorCount = separation > T.twoAnchorSeparation * radius * radius ? 2 : 1
         var location0 = centers[first], location1 = centers[second]
-        if anchorCount == 2 {
+        if anchorCount == 2 && !carryOnly {
             let origin = location0
             let normal = normals[seed]
             let (t0, t1) = steelNewtonTangentBasis(normal)
@@ -159,7 +182,7 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
             // isotropic footprint a spurious principal axis.
             var sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0
             var sumCenter = SIMD3<Double>.zero
-            for c in members {
+            for c in footprint {
                 let offset = centers[c] - origin
                 let x = Double(simd_dot(offset, t0)), y = Double(simd_dot(offset, t1))
                 sx += x
@@ -169,16 +192,19 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
                 syy += y * y
                 sumCenter += SIMD3<Double>(centers[c])
             }
-            let n = Double(members.count)
+            let n = Double(footprint.count)
             let xx = Float(sxx - sx * sx / n), xy = Float(sxy - sx * sy / n), yy = Float(syy - sy * sy / n)
             let spread = ((xx - yy) * (xx - yy) + 4 * xy * xy).squareRoot()
             if spread > T.isotropicSpread * (xx + yy) {
                 let largest = 0.5 * (xx + yy + spread)
                 var axis2 = xx >= yy ? SIMD2<Float>(largest - yy, xy) : SIMD2<Float>(xy, largest - xx)
                 axis2 = simd_normalize(axis2)
-                let axis = axis2.x * t0 + axis2.y * t1
+                var axis = axis2.x * t0 + axis2.y * t1
+                if footprint.count == 4, spread < Float.ulpOfOne.squareRoot() * (xx + yy), let gaps {
+                    axis = projectedSquareAxis(centers: centers, gaps: gaps, corners: footprint, normal: normal, axis: axis)
+                }
                 var low: Float = 1.0e30, high: Float = -1.0e30
-                for c in members {
+                for c in footprint {
                     let projection = simd_dot(centers[c] - origin, axis)
                     if projection < low {
                         low = projection
@@ -197,7 +223,7 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
                 var sum0 = SIMD3<Double>.zero, sum1 = SIMD3<Double>.zero
                 var count0 = 0, count1 = 0
                 let tolerance = max(T.supportEdgeMinimum * radius, T.supportEdgeFraction * (high - low))
-                for c in members {
+                for c in footprint {
                     let projection = simd_dot(centers[c] - origin, axis)
                     if projection <= low + tolerance {
                         sum0 += SIMD3<Double>(centers[c])
@@ -217,7 +243,7 @@ func steelFrictionRegions(centers: [F3], normals: [F3], mu: [Float], radius: Flo
         }
         var anchors = [(contact: first, location: location0)]
         if anchorCount == 2 { anchors.append((contact: second, location: location1)) }
-        regions.append(SteelFrictionRegion(members: members, anchors: anchors))
+        regions.append(SteelFrictionRegion(members: members, anchors: anchors, carryOnly: carryOnly))
     }
     return regions
 }
@@ -232,6 +258,10 @@ struct SteelFrictionAnchorRecord {
     var surfaceB = F3.zero
     var normal = F3.zero
     var displacement = F3.zero
+    /// Canonical tangent impulse in body A's local frame, including zero-valued matched history.
+    var tangentImpulse = F3.zero
+    var matched = false
+    var supportRows = SIMD2<Int32>.zero
     var mu: Float = 0
     /// Region of the anchor: its seed's position in the pair.
     var owner = -1
@@ -248,6 +278,7 @@ struct SteelFrictionPatchHistory {
     var poseB = Transform.identity
     var step = Int.min
     var world = -1
+    var flipped = false
     /// The pair's body radius `r`.
     var radius: Float = 1
 }
@@ -310,9 +341,11 @@ extension SteelCPUSolver {
         let centers = contacts.map { 0.5 * ($0.pointA + $0.pointB) }
         let witnessA = contacts.map { flipped ? $0.pointB : $0.pointA }
         let witnessB = contacts.map { flipped ? $0.pointA : $0.pointB }
+        let gaps = contacts.map { simd_dot(-$0.normal, $0.pointA - $0.pointB) }
+        let anchorGap = min(options.contactFrictionGapMax, max(gaps.min() ?? 0, 0) + 0.01 * r)
         let regions = steelFrictionRegions(
             centers: centers, normals: normals,
-            mu: contacts.map(\.friction), radius: r)
+            mu: contacts.map(\.friction), radius: r, eligible: gaps.map { $0 <= anchorGap }, gaps: gaps)
 
         var previous = frictionPatchHistory[pairId]
         let hasPrevious = previous.step == stepCounter - 1
@@ -342,6 +375,7 @@ extension SteelCPUSolver {
         current.poseB = b >= 0 ? bodyQ[b] : .identity
         current.step = stepCounter
         current.world = first.world
+        current.flipped = flipped
         current.radius = r
         var anchors: [Int: SteelFrictionAnchorRows] = [:]
         for region in regions {
@@ -365,10 +399,12 @@ extension SteelCPUSolver {
                     let delta = pa - pb
                     let offset = 0.5 * (pa + pb) - location
                     let distance = simd_length_squared(offset)
+                    let support = supportGap(p, normal: n)
+                    if region.carryOnly && currentGap > 0.01 * r && support < currentGap - T.supportGapSlack * r { continue }
                     guard distance < nearest, distance <= T.regionRadiusSquared * r * r,
                         abs(simd_dot(delta, n)) <= T.anchorNormalSeparation * r,
                         abs(simd_dot(offset, n)) <= T.anchorPlaneOffset * r,
-                        supportGap(p, normal: n) <= envelope
+                        support <= envelope
                     else { continue }
                     let error = carried(p, normal: n) + pairMotion
                     let tangential = error - n * simd_dot(error, n)
@@ -414,11 +450,13 @@ extension SteelCPUSolver {
                     error += pairMotion
                     error -= n * simd_dot(error, n)
                 }
+                if region.carryOnly && chosen < 0 { continue }
                 current.records[c] = SteelFrictionAnchorRecord(
                     anchorA: localPoint(a, location), anchorB: localPoint(b, location),
                     surfaceA: surfaceA, surfaceB: surfaceB,
                     normal: localVector(a, n), displacement: localVector(a, error),
-                    mu: contacts[c].friction, owner: region.members[0], valid: true, row: -1)
+                    tangentImpulse: chosen >= 0 ? previous.records[chosen].tangentImpulse : .zero,
+                    matched: chosen >= 0, mu: contacts[c].friction, owner: region.members[0], valid: true, row: -1)
                 anchors[c] = SteelFrictionAnchorRows(
                     location: location, share: share,
                     displacement: flipped ? -error : error)
@@ -426,6 +464,28 @@ extension SteelCPUSolver {
         }
         frictionPatchHistory[pairId] = current
         return (regions, anchors)
+    }
+
+    func seedFrictionPatchImpulses(dt: Float) {
+        let scale = options.contactWarmStartDecay * dt / (previousWarmDt ?? dt)
+        for pair in frictionPatchHistory.indices where frictionPatchHistory[pair].step == stepCounter {
+            let history = frictionPatchHistory[pair], r = rows[history.world]
+            for record in history.records where record.valid && record.row >= 0 {
+                let first = record.row
+                var seed = SIMD2(r.lambda[first], r.lambda[first + 1])
+                if record.matched {
+                    let sign: Float = history.flipped ? -1 : 1
+                    let (u, v) = tangentBasis(sign * history.poseA.vector(record.normal))
+                    let impulse = sign * scale * history.poseA.vector(record.tangentImpulse)
+                    seed = SIMD2(dot(u, impulse), dot(v, impulse))
+                }
+                let radius = max(0, r.mu[first] * frictionNormalLoad(r, first))
+                let magnitude = simd_length(seed)
+                if magnitude > radius { seed *= radius / magnitude }
+                r.lambda[first] = seed.x
+                r.lambda[first + 1] = seed.y
+            }
+        }
     }
 
     /// `finish_patch_impulses` after the solve, from the final generalized
@@ -442,7 +502,16 @@ extension SteelCPUSolver {
             let r = rows[world]
             for k in frictionPatchHistory[pair].records.indices {
                 let record = frictionPatchHistory[pair].records[k]
-                guard record.valid, record.row >= 0 else { continue }
+                guard record.valid else { continue }
+                if record.row < 0 {
+                    let support = record.supportRows
+                    var load: Float = 0
+                    for offset in 0..<Int32.bitWidth where support.y & (1 << Int32(offset)) != 0 {
+                        load += r.lambda[Int(support.x) + offset]
+                    }
+                    if load <= 0 { frictionPatchHistory[pair].records[k].valid = false }
+                    continue
+                }
                 let first = record.row
                 let load = frictionNormalLoad(r, first)
                 if load <= 0 {
@@ -451,6 +520,12 @@ extension SteelCPUSolver {
                 }
                 let radius = max(r.mu[first] * load, 0)
                 let tangent = SIMD2(r.lambda[first], r.lambda[first + 1])
+                if options.contactWarmStart {
+                    let history = frictionPatchHistory[pair]
+                    let sign: Float = history.flipped ? -1 : 1
+                    let (u, v) = tangentBasis(sign * history.poseA.vector(record.normal))
+                    frictionPatchHistory[pair].records[k].tangentImpulse = history.poseA.rotation.inverse.act(sign * (u * tangent.x + v * tangent.y))
+                }
                 let slip = SIMD2(
                     rowDotVelocity(world, first, velocity) - r.targetVelocity[first],
                     rowDotVelocity(world, first + 1, velocity) - r.targetVelocity[first + 1])
@@ -466,12 +541,13 @@ extension SteelCPUSolver {
     /// Newton's free-rigid (torsional, rolling) coefficients of a contact [m]
     /// (k `free_rigid_angular_friction_coefficients`, caf): the larger of its
     /// two sides', or the options' overrides; zero unless each side is a free
-    /// rigid body or static geometry. A static side is the ground's or the
-    /// static shape's of the built-in pair; external streams carry none, so
-    /// their static side counts as the ground.
+    /// rigid body or static geometry. Authored external shape IDs select their own materials.
     func freeRigidAngularFriction(_ contact: ContactPoint, pairId: Int) -> SIMD2<Float> {
         guard isFreeRigidOrStatic(contact.bodyA), isFreeRigidOrStatic(contact.bodyB) else { return .zero }
-        func side(_ body: Int) -> SIMD2<Float> {
+        func side(_ body: Int, _ shape: Int32?) -> SIMD2<Float> {
+            if let shape, model.contactShapeAngularFriction.indices.contains(Int(shape)) {
+                return model.contactShapeAngularFriction[Int(shape)]
+            }
             if body >= 0 { return model.bodyAngularFriction[body] }
             if pairId < pairBodyB.count, Int(pairBodyA[pairId]) == max(contact.bodyA, contact.bodyB),
                 pairBodyB[pairId] <= -2
@@ -481,7 +557,7 @@ extension SteelCPUSolver {
             }
             return model.groundAngularFriction
         }
-        var angular = simd_max(side(contact.bodyA), side(contact.bodyB))
+        var angular = simd_max(side(contact.bodyA, contact.externalShapes?.x), side(contact.bodyB, contact.externalShapes?.y))
         if let torsional = options.freeRigidTorsionalFriction { angular.x = torsional }
         if let rolling = options.freeRigidRollingFriction { angular.y = rolling }
         return simd_max(angular, .zero)

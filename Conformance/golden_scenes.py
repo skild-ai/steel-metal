@@ -126,6 +126,33 @@ def add_chain(b, links=4, base=(0.0, 0.0, 1.0), limits=None, drive=None, collide
     return joints
 
 
+def driven_four_bar():
+    """A powered crank and a passive rocker joined by a 40 cm coupler; see Newton's four-bar test."""
+    b = builder()
+    # The links meet at their bearings. Disable link geometry collisions to measure the loop in isolation.
+    shape = cfg(has_shape_collision=False)
+    def link(name, center, half):
+        body = b.add_link(xform=tf(center), label=name)
+        b.add_shape_box(body, hx=half[0], hy=half[1], hz=half[2], cfg=shape)
+        return body
+
+    crank = link("crank", (0, 0, .5), (.02, .02, .1))
+    coupler = link("coupler", (.2, 0, .4), (.2, .02, .02))
+    rocker = link("rocker", (.4, 0, .5), (.02, .02, .1))
+    axis = (0, 1, 0)
+    drive = b.add_joint_revolute(-1, crank, axis=axis, parent_xform=tf((0, 0, .6)),
+                                 child_xform=tf((0, 0, .1)), target_q=.6, target_ke=50.,
+                                 target_kd=5., label="crank_drive")
+    bearing = b.add_joint_revolute(crank, coupler, axis=axis, parent_xform=tf((0, 0, -.1)),
+                                   child_xform=tf((-.2, 0, 0)), label="coupler_bearing")
+    follower = b.add_joint_revolute(-1, rocker, axis=axis, parent_xform=tf((.4, 0, .6)),
+                                    child_xform=tf((0, 0, .1)), label="passive_rocker")
+    b.add_articulation([drive, bearing, follower], label="four_bar")
+    b.add_joint_ball(coupler, rocker, parent_xform=tf((.2, 0, 0)),
+                     child_xform=tf((0, 0, -.1)), label="closure")
+    return b
+
+
 def add_floating_base(b, z=0.45):
     """A box torso on a free joint with two revolute legs (axis y) hanging from its ends."""
     torso = b.add_link(xform=tf((0.0, 0.0, z), quat_axis_angle((1, 0.3, 0), 0.25)), label="torso")
@@ -371,6 +398,8 @@ def reset_worlds_init(model, q, qd):
 SCENES = {
     s.name: s
     for s in (
+        Spec("driven_four_bar", "A crank drives a passive rocker through a ball closure for three seconds.",
+             driven_four_bar, steps=720, options={"iterations": 16}),
         Spec("box_drop", "A 20 cm box (8 kg) dropped from 20 cm onto the ground plane, landing and resting.", box_drop),
         Spec("incline_stick", "A 10 cm box on a 20 deg static slab with mu = 0.8 (> tan 20 deg): it settles and sticks.", incline(0.8)),
         Spec("incline_slip", "The same box with mu = 0.2 (< tan 20 deg): it slides down at about 1.5 m/s^2.", incline(0.2)),

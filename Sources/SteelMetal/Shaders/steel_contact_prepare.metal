@@ -3,6 +3,14 @@ using namespace metal;
 
 // All addresses are bounded by immutable world/pair capacity. The scatter is
 // linear in producer pairs; sorting and persistence touch only one world's list.
+// Whole-stream capacity loss has no world attribution. Explicit family budgets
+// retain the valid prefix while latching this bit for every world and the global slot.
+inline void validate_contact_header(const device uint* header, uint capacity, device atomic_uint* errors) {
+    uint bits = 0;
+    if ((header[2] & ~12u) != 0 || header[0] > capacity || header[1] < header[0]) bits |= 1u;
+    if ((header[2] & 12u) != 0 || header[1] > capacity) bits |= 16u;
+    if (bits) atomic_fetch_or_explicit(errors, bits, memory_order_relaxed);
+}
 struct PrepareParams {
     uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity;
 };
@@ -52,9 +60,7 @@ kernel void contact_world_scatter(constant PrepareParams& p [[buffer(0)]],
                                   const device uint* responds [[buffer(9)]],
                                   const device int* features [[buffer(10)]],
                                   uint source [[thread_position_in_grid]]) {
-    if (source == 0
-        && (header[2] != 0 || header[1] < header[0] || header[1] > p.sourceCapacity || header[0] > p.sourceCapacity))
-        atomic_fetch_or_explicit(errors, 1u, memory_order_relaxed);
+    if (source == 0) validate_contact_header(header, p.sourceCapacity, errors);
     if (source >= min(header[0], p.sourceCapacity) || contactCounts[source] == 0)
         return;
     int w = worlds[source];
@@ -252,7 +258,7 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
     uint base = w * p.capacity, count = min(counts[w], p.capacity);
     // A previous error is sticky throughout an encoded batch. Do not mutate
     // history with rejected metadata; the owner must discard failed state.
-    if (atomic_load_explicit(errors, memory_order_relaxed) != 0)
+    if ((atomic_load_explicit(errors, memory_order_relaxed) & PREP_FATAL_MASK) != 0)
         return;
     // Hash only immutable prior identities. One owner per world avoids
     // inter-workgroup publication/spin waits and retains deterministic slots.
@@ -393,7 +399,7 @@ kernel void contact_world_prefix(constant PrepareParams& p [[buffer(0)]],
     uint sum = 0;
     for (uint base = 0; base < p.worlds; base += 32) {
         uint world = base + tid;
-        uint count = world < p.worlds && errors[0] == 0 ? min(counts[world], p.capacity) : 0;
+        uint count = world < p.worlds && (errors[0] & PREP_FATAL_MASK) == 0 ? min(counts[world], p.capacity) : 0;
         uint offset = simd_prefix_exclusive_sum(count);
         if (world < p.worlds)
             starts[world] = int(sum + offset);
@@ -538,9 +544,7 @@ kernel void contact_pairs_rank(constant PrepareParams& p [[buffer(0)]],
                                uint w [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[33], offsets[32];
-    if (tid == 0 && w == 0
-        && (header[2] != 0 || header[1] < header[0] || header[1] > p.sourceCapacity || header[0] > p.sourceCapacity))
-        atomic_fetch_or_explicit(errors, 1u, memory_order_relaxed);
+    if (tid == 0 && w == 0) validate_contact_header(header, p.sourceCapacity, errors);
     uint n = min(header[0], p.sourceCapacity);
     uint chunk = (n + PREP_THREADS - 1) / PREP_THREADS;
     uint begin = min(tid * chunk, n), end = min(begin + chunk, n);
@@ -645,7 +649,7 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
     uint w = tid / p.capacity, i = tid % p.capacity;
     if (w >= p.worlds || i >= min(counts[w], p.capacity))
         return;
-    if (atomic_load_explicit(errors, memory_order_relaxed) != 0)
+    if ((atomic_load_explicit(errors, memory_order_relaxed) & PREP_FATAL_MASK) != 0)
         return;
     uint base = w * p.capacity;
     uint src = uint(sources[base + i]);
@@ -704,7 +708,7 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[33], offsets[32];
     threadgroup atomic_uint highest;
-    if (atomic_load_explicit(errors, memory_order_relaxed) != 0)
+    if ((atomic_load_explicit(errors, memory_order_relaxed) & PREP_FATAL_MASK) != 0)
         return;
     uint base = w * p.capacity, count = min(counts[w], p.capacity);
     // A: rank fresh pairs in producer order.
@@ -775,7 +779,7 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
     uint w = tid / p.capacity, i = tid % p.capacity;
     if (w >= p.worlds || i >= min(counts[w], p.capacity))
         return;
-    if (atomic_load_explicit(errors, memory_order_relaxed) != 0)
+    if ((atomic_load_explicit(errors, memory_order_relaxed) & PREP_FATAL_MASK) != 0)
         return;
     uint base = w * p.capacity, src = uint(sources[base + i]);
     int id = identity[base + i];
@@ -795,7 +799,7 @@ kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],
     uint w = tid / p.capacity, j = tid % p.capacity;
     if (w >= p.worlds || j >= historyState[w].y)
         return;
-    if (atomic_load_explicit(errors, memory_order_relaxed) != 0)
+    if ((atomic_load_explicit(errors, memory_order_relaxed) & PREP_FATAL_MASK) != 0)
         return;
     if (!reserved[w * p.capacity + j])
         occupied[w * p.capacity + j] = 0;

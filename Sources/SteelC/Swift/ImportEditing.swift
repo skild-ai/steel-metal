@@ -60,6 +60,7 @@ extension SteelImportedModel {
                 parent: parent, child: body, parentFrame: Self.pose(link.parent_anchor),
                 childFrame: Self.pose(link.child_anchor))
             if kind == .free {
+                for k in joint.dofs.indices { joint.dofs[k].armature = Double(link.armature) }
                 // The C API places a free root at its parent anchor.
                 let p = Self.pose(link.parent_anchor)
                 joint.parentFrame = .identity
@@ -158,9 +159,14 @@ extension SteelImportedModel {
     ) throws -> SceneDescription.Geometry {
         let size = SIMD3<Double>(Double(s.0), Double(s.1), Double(s.2))
         switch type {
+        case steel_shape_type(STEEL_SHAPE_PLANE):
+            return size.x == 0 && size.y == 0 ? .plane : .rectangularPlane(halfExtents: SIMD2(size.x, size.y))
         case steel_shape_type(STEEL_SHAPE_SPHERE): return .sphere(radius: size.x)
         case steel_shape_type(STEEL_SHAPE_BOX): return .box(halfExtents: size)
         case steel_shape_type(STEEL_SHAPE_CAPSULE): return .capsule(radius: size.x, halfLength: size.y)
+        case steel_shape_type(STEEL_SHAPE_CYLINDER): return .cylinder(radius: size.x, halfLength: size.y, barrelRadius: size.z)
+        case steel_shape_type(STEEL_SHAPE_CONE): return .cone(radius: size.x, halfLength: size.y)
+        case steel_shape_type(STEEL_SHAPE_ELLIPSOID): return .ellipsoid(radii: size)
         case steel_shape_type(STEEL_SHAPE_CONVEX_HULL):
             do { return .convexHull(try ConvexHull(points: vertices)) } catch {
                 throw SteelCError.invalid("\(what): \(error)")

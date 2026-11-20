@@ -589,6 +589,29 @@ final class SteelSystemTests: XCTestCase {
             "patch wrench invented support at the triangle's empty corner: \(cop)")
     }
 
+    func testCPUConstraintFamilyDropsWholeContactsAndKeepsWatermarks() throws {
+        let model = SteelModel(articulations: [Self.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.099))], worlds: 1)
+        var options = SteelOptions()
+        options.frictionModel = .newtonFixedNormal
+        options.frictionAnchorBeta = 0
+        options.constraintFamilies = SteelConstraintFamilyLimits(freeBody: 3, rowWatermark: true, warnConstraintOverflow: false)
+        let solver = SteelCPUSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        solver.snapshotConstraintStatus()
+        try solver.stepChecked(&state, dt: 1.0 / 240)
+        XCTAssertEqual(solver.constraintOverflow, [true, false])
+        XCTAssertThrowsError(try solver.checkConstraintCapacity())
+        XCTAssertNoThrow(try solver.checkConstraintCapacity(snapshot: true))
+        let marks = solver.constraintRowWatermarks
+        XCTAssertEqual(marks[5], 3)
+        XCTAssertGreaterThan(marks[6], 3)
+        XCTAssertEqual(marks[8], marks[6] - 3)
+        XCTAssertEqual(marks[9], 1)
+        solver.resetHistory()
+        XCTAssertEqual(solver.constraintRowWatermarks, marks)
+        XCTAssertNoThrow(try solver.checkConstraintCapacity())
+    }
+
     func testCPUCapacityIsImmutableAndDropsOnlyCompleteContactBlocks() {
         let model = SteelModel(
             articulations: [

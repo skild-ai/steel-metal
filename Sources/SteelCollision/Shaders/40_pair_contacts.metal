@@ -38,11 +38,69 @@ struct NPPairContacts {
     NPContact contacts[MAX_CONTACTS];
 };
 
+// One-sided, unbounded plane. A sufficiently deep or high-valence footprint
+// retains the deepest witnesses, breaking ties by stable local feature ID.
+inline void npPlanePairContacts(thread const NPPair& p, float reach, device const uint2* hullRanges,
+                                device const float4* vertices, thread NPPairContacts& out) {
+    const bool planeA = p.stA == SHAPE_PLANE;
+    const uint kind = planeA ? p.stB : p.stA, id = planeA ? p.ib : p.ia;
+    out.count = 0;
+    if (kind == SHAPE_PLANE) return;
+    const float3 origin = planeA ? p.centerA : p.centerB, center = planeA ? p.centerB : p.centerA;
+    const float4 rotation = planeA ? p.qB : p.qA;
+    const float3 n = q_rotate(planeA ? p.qA : p.qB, float3(0, 0, 1));
+    const float4 shape = planeA ? p.shapeB : p.shapeA;
+    // Precomputed pairs bypass broad-phase distance culling. The enclosing
+    // sphere rejects out-of-reach geometry before any hull vertices are read.
+    const float centerGap = dot(center - origin, n);
+    if (centerGap > shape.w + reach + 4 * FLT_EPSILON * max(abs(centerGap), shape.w)) return;
+    const float3 localN = q_rotate(q_conj(rotation), n), size = shape.xyz;
+    const uint2 hull = kind == SHAPE_HULL ? hullRanges[id] : uint2(0);
+    const float radial = length(localN.xy);
+    const bool cap = radial <= 1e-6f && (kind == SHAPE_CYLINDER || (kind == SHAPE_CONE && localN.z > 0));
+    const bool side = kind == SHAPE_CYLINDER && size.z == 0 && abs(localN.z) <= 1e-6f;
+    const uint count = cap ? 4u : side ? 2u : kind == SHAPE_HULL ? hull.y : kind == SHAPE_BOX ? 8u : kind == SHAPE_CAPSULE ? 2u
+                       : kind == SHAPE_TORUS && radial <= 1e-6f ? 4u : 1u;
+    float depths[MAX_CONTACTS];
+    out.normalBA = planeA ? -n : n;
+    for (uint k = 0; k < count; ++k) {
+        float3 local;
+        if (kind == SHAPE_HULL) local = vertices[hull.x + k].xyz;
+        else if (kind == SHAPE_BOX) local = size * 0.5f * float3(k & 1u ? 1 : -1, k & 2u ? 1 : -1, k & 4u ? 1 : -1);
+        else if (kind == SHAPE_SPHERE) local = -localN * (size.x * 0.5f);
+        else if (kind == SHAPE_CAPSULE) local = float3(0, 0, (float(k) - 0.5f) * size.x) - localN * size.y;
+        else if (kind >= SHAPE_CYLINDER) {
+            local = npcCurvedSupport(kind, size, -localN);
+            if (cap)
+                local.xy = size.x * (k == 0 ? float2(1, 0) : k == 1 ? float2(0, 1) : k == 2 ? float2(-1, 0) : float2(0, -1));
+            else if (side) local.z = k == 0 ? -size.y : size.y;
+        }
+        else if (kind == SHAPE_TORUS) {
+            const float2 ray = radial > 1e-6f ? -localN.xy / radial
+                : (k == 0 ? float2(1, 0) : k == 1 ? float2(0, 1) : k == 2 ? float2(-1, 0) : float2(0, -1));
+            local = float3(ray * size.x, 0) - localN * size.y;
+        } else continue;
+        const float3 point = center + q_rotate(rotation, local);
+        const float gap = dot(point - origin, n);
+        if (gap > reach) continue;
+        int slot = out.count;
+        if (slot == MAX_CONTACTS) {
+            slot = 0;
+            for (int i = 1; i < MAX_CONTACTS; ++i)
+                if (depths[i] > depths[slot] || (depths[i] == depths[slot] && out.contacts[i].feature > out.contacts[slot].feature)) slot = i;
+            if (gap >= depths[slot]) continue;
+        } else out.count++;
+        const float3 surface = point - n * gap;
+        out.contacts[slot] = NPContact{planeA ? surface : point, planeA ? point : surface, k};
+        depths[slot] = gap;
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Hull pairs
 // ----------------------------------------------------------------------------
 inline void npHullPairContacts(thread const NPPair& p,
-                               constant CollisionParams& P,
+                               thread const CollisionParams& P,
                                device atomic_uint* counters,
                                device const uint2* colliderHullRange,
                                device const float4* convexHullVertices,
@@ -109,8 +167,11 @@ inline void npHullPairContacts(thread const NPPair& p,
         }
     }
 
-    NPCResult result = npcMPR(convexA, convexB, colliderHullRange, convexHullVertices);
-    if (result.valid && result.overlap && !npcCorrectedMPRIsConsistent(result)) {
+    NPCResult result;
+    const bool analytic = (p.stA == SHAPE_SPHERE || p.stB == SHAPE_SPHERE)
+        && npcRoundCylinderWitness(convexA, convexB, colliderHullRange, convexHullVertices, result);
+    if (!analytic) result = npcMPR(convexA, convexB, colliderHullRange, convexHullVertices);
+    if (!analytic && result.valid && result.overlap && !npcCorrectedMPRIsConsistent(result)) {
         // The bounded portal walk may return its last simplex at the
         // iteration limit. Only admit that standard witness when the
         // corrected undilated points, normal, and signed distance agree;
@@ -118,11 +179,11 @@ inline void npHullPairContacts(thread const NPPair& p,
         result.valid = false;
     }
     // Recovery statistics for this pair, flushed once below.
-    uint cqMPR = (result.valid && result.overlap) ? 1u : 0u;
+    uint cqMPR = (!analytic && result.valid && result.overlap) ? 1u : 0u;
     uint cqGJK = 0u, cqSwapped = 0u, cqEnlarged = 0u, cqFace = 0u, cqSAT = 0u;
     uint cqSATQueries = 0u, cqSATEdgeAxes = 0u, cqSATEdgePruned = 0u;
     float enlargedSupportGap = -FLT_MAX;
-    if (!result.valid || !result.overlap) {
+    if (!analytic && (!result.valid || !result.overlap)) {
         float maxDetect = P.collisionMargin + npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin);
         result = npcGJK(convexA, convexB, maxDetect, colliderHullRange, convexHullVertices);
         cqGJK = (result.valid && !result.overlap) ? 1u : 0u;
@@ -151,6 +212,8 @@ inline void npHullPairContacts(thread const NPPair& p,
                     cqSwapped = 1u;
                 }
             }
+            if (!recovered)
+                recovered = npcRoundCylinderWitness(convexA, convexB, colliderHullRange, convexHullVertices, result);
             if (!recovered) {
                 // The failed simplex distance is a conservative upper bound
                 // on true separation. Twice that bound moves the origin well
@@ -164,27 +227,38 @@ inline void npHullPairContacts(thread const NPPair& p,
                     npcMPRWithEnlarge(convexA, convexB, colliderHullRange, convexHullVertices, adaptiveEnlarge);
                 if (finite_bits(failedGJK.signedDistance) && failedGJK.signedDistance >= 0.0f
                     && adaptiveEnlarge > failedGJK.signedDistance + 5.0e-5f && npcCorrectedMPRIsConsistent(retry)) {
-                    enlargedSupportGap =
-                        npcEnlargedSupportGap(convexA, convexB, colliderHullRange, convexHullVertices, retry);
-                    result = retry;
-                    recovered = true;
-                    cqEnlarged = 1u;
+                    enlargedSupportGap = npcEnlargedSupportGap(
+                        convexA, convexB, colliderHullRange, convexHullVertices, retry);
+                    const bool boxIsA = p.stA == SHAPE_BOX;
+                    const bool boxHull = (boxIsA && p.stB == SHAPE_HULL)
+                                         || (p.stA == SHAPE_HULL && p.stB == SHAPE_BOX);
+                    bool certified = true;
+                    if (boxHull) {
+                        const NPCShape box = boxIsA ? convexA : convexB;
+                        const float3 halfSize = 0.5f * box.dimensions.xyz;
+                        const float error = 8 * FLT_EPSILON *
+                            (1.0f + length(box.center) + length(halfSize) + max(p.shapeA.w, p.shapeB.w));
+                        // An attainable support gap bounds separation from below,
+                        // including signed penetration through a nearer box face.
+                        certified = enlargedSupportGap <= retry.signedDistance + error;
+                        if (certified && retry.signedDistance > 0) {
+                            // Outside the box, its closest point is the Euclidean
+                            // projection of the opposite witness onto the solid.
+                            const float4 inv = q_conj(box.rotation);
+                            const float3 onBox = q_rotate(inv, (boxIsA ? retry.pointA : retry.pointB) - box.center);
+                            const float3 onHull = q_rotate(inv, (boxIsA ? retry.pointB : retry.pointA) - box.center);
+                            certified = distance(onBox, clamp(onHull, -halfSize, halfSize)) <= error;
+                        }
+                    }
+                    if (certified) {
+                        result = retry;
+                        recovered = true;
+                        cqEnlarged = 1u;
+                    }
                 }
             }
             if (!recovered) {
-                NPCResult face = npcBoxFaceWitness(convexA, convexB, colliderHullRange, convexHullVertices);
-                if (!face.valid) {
-                    face = npcBoxFaceWitness(convexB, convexA, colliderHullRange, convexHullVertices);
-                    if (face.valid) {
-                        NPCResult mapped = face;
-                        mapped.pointA = face.pointB;
-                        mapped.pointB = face.pointA;
-                        mapped.normalAB = -face.normalAB;
-                        mapped.featureA = face.featureB;
-                        mapped.featureB = face.featureA;
-                        face = mapped;
-                    }
-                }
+                NPCResult face = npcEitherFlatFaceWitness(convexA, convexB, colliderHullRange, convexHullVertices);
                 if (face.valid) {
                     result = face;
                     recovered = true;
@@ -202,6 +276,7 @@ inline void npHullPairContacts(thread const NPPair& p,
                     cqSAT = 1u;
                 }
             }
+            if (!cqEnlarged) enlargedSupportGap = -FLT_MAX;
             if (!recovered) {
                 // Spheres and capsules never reach the polyhedral SAT; certify
                 // their contact against the hull's faces and edges instead.
@@ -266,6 +341,11 @@ inline void npHullPairContacts(thread const NPPair& p,
             if (!polyA || !polyB)
                 sat = npcSmoothPolyWitness(convexA, convexB, colliderHullRange, convexHullVertices,
                                            colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices);
+            if (!sat.valid && (p.stA == SHAPE_CYLINDER || p.stB == SHAPE_CYLINDER)) {
+                sat = npcEitherFlatFaceWitness(convexA, convexB, colliderHullRange, convexHullVertices);
+                if (!sat.valid)
+                    sat = npcCylinderPenetrationWitness(convexA, convexB, colliderHullRange, convexHullVertices);
+            }
             atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], 1u, memory_order_relaxed);
             if (satEdgeAxes > 0u)
                 atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
@@ -304,7 +384,7 @@ inline void npHullPairContacts(thread const NPPair& p,
 // ----------------------------------------------------------------------------
 // Capsule with sphere, capsule or box (no torus): closest points
 // ----------------------------------------------------------------------------
-inline void npCapsulePairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
+inline void npCapsulePairContacts(thread const NPPair& p, thread const CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     bool cIsA = p.stA == SHAPE_CAPSULE;
     float4 shapeC = cIsA ? p.shapeA : p.shapeB;
@@ -452,7 +532,7 @@ inline void npCapsulePairContacts(thread const NPPair& p, constant CollisionPara
 // Contacts kept per torus pair; each masks +-3 neighbouring samples (45 deg).
 #define TORUS_MAX_HITS 4
 
-inline void npTorusPairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
+inline void npTorusPairContacts(thread const NPPair& p, thread const CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     TorusHit hits[TORUS_MAX_HITS];
     int nHits = 0;
@@ -635,7 +715,7 @@ inline void npTorusPairContacts(thread const NPPair& p, constant CollisionParams
 // ----------------------------------------------------------------------------
 // Sphere with sphere or box
 // ----------------------------------------------------------------------------
-inline void npSpherePairContacts(thread const NPPair& p, constant CollisionParams& P, thread NPPairContacts& out) {
+inline void npSpherePairContacts(thread const NPPair& p, thread const CollisionParams& P, thread NPPairContacts& out) {
     out.count = 0;
     bool sphA = p.stA == SHAPE_SPHERE;
     bool sphB = p.stB == SHAPE_SPHERE;
@@ -710,7 +790,7 @@ inline void npSpherePairContacts(thread const NPPair& p, constant CollisionParam
 // Box with box: SAT, reference-face clipping or edge-edge closest points
 // ----------------------------------------------------------------------------
 inline void npBoxPairContacts(thread const NPPair& p,
-                              constant CollisionParams& P,
+                              thread const CollisionParams& P,
                               device const float4* velAng,
                               thread NPPairContacts& out) {
     out.count = 0;
