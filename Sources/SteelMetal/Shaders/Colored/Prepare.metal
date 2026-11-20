@@ -2788,7 +2788,9 @@ struct Prepare {
             const float4 head = scene_f[SF_LOOP + i * 5u];
             if (family_owner(links.link_body(uint(head.y))) != world) continue;
             const uint width = head.w > 0.5f ? 5u : 3u;
-            store(counters + family_loops + i, admit_rows(width, FAMILY_A, used, requested));
+            // A disabled loop emits no rows, so it takes none of the budget.
+            const bool live = scene_f[SF_LOOP + i * 5u + 1u].w == 0.0f;
+            store(counters + family_loops + i, live && admit_rows(width, FAMILY_A, used, requested));
         }
         for (uint i = 0; i < NMIMIC; i++) {
             uint art = uint(scene_f[SF_MIMIC + 2u * i].x);
@@ -2800,7 +2802,9 @@ struct Prepare {
             if (family_owner(int(head.x), int(head.y)) != world) continue;
             const uint flags = uint(head.z);
             const uint width = (flags & pin_hinge) ? 5u : ((flags & (pin_weld | pin_resists_rotation)) ? 6u : 3u);
-            store(counters + family_pins + i, admit_rows(width, FAMILY_A, used, requested));
+            // Nor does a disabled or broken closure.
+            const bool live = (flags & pin_disabled) == 0u && pins[i * PINR + pin_state].x == 0.0f;
+            store(counters + family_pins + i, live && admit_rows(width, FAMILY_A, used, requested));
         }
     }
 

@@ -137,6 +137,28 @@ final class SteelColoredRegressionTests: XCTestCase {
         XCTAssertEqual(colored.bodyFrame(0).position.z, 1, accuracy: 1e-3)
     }
 
+    func testDisabledClosureTakesNoneOfTheRowBudget() throws {
+        func hung(at x: Float) -> SteelArticulation {
+            SteelArticulation(bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.02))], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(x, 0, 1), rotation: identity))
+            ])
+        }
+        let model = SteelModel(articulations: [hung(at: 0), hung(at: 2)], worlds: 1, gravity: F3(0, 0, -10))
+        var input = try ColoredSceneInput(name: "budgeted pins", model: model, state: SteelState(model: model),
+                                          options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
+        var off = ColoredSceneInput.Closure(bodyA: -1, bodyB: 0, anchorA: SIMD3(0, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
+        off.enabled = false
+        let on = ColoredSceneInput.Closure(bodyA: -1, bodyB: 1, anchorA: SIMD3(2, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
+        input.closures = [off, on]
+        // Room for one pin's three rows.
+        input.options.constraintFamilies = .init(articulation: 3, warnConstraintOverflow: false)
+        let (colored, _) = try solver(input)
+        try advance(colored, 30)
+        XCTAssertTrue(colored.constraintOverflow().allSatisfy { $0 == 0 })
+        XCTAssertEqual(colored.bodyFrame(1).position.z, 1, accuracy: 1e-3)
+        XCTAssertLessThan(colored.bodyFrame(0).position.z, 0.95)
+    }
+
     func testSleepingArticulationRestsWhetherOrNotItsParentForceIsObserved() throws {
         // A slider held by friction against a tilted gravity falls asleep; its skipped contact must
         // not let gravity move it, with or without a parent-force observable compiled in.
