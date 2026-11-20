@@ -90,4 +90,25 @@ final class SteelColoredRegressionTests: XCTestCase {
             XCTAssertEqual(simd_distance(light[body].torque, heavy[body].torque), 0, accuracy: 1e-4, "body \(body)")
         }
     }
+
+    func testSingleWorldResetForgetsMatchedContacts() throws {
+        var options = SteelOptions.newtonSteel
+        options.contactMatching = .sticky
+        let model = restingBox(friction: 0.7, ground: 0.7, gravity: F3(0, 0, -9.81))
+        let input = try ColoredSceneInput(name: "sticky reset", model: model, state: SteelState(model: model),
+                                          options: options, frameDuration: Double(dt), substeps: 1)
+        let (colored, scene) = try solver(input, worlds: 2)
+        try advance(colored, 3)
+        let before = try colored.contactMatchReport().current
+        XCTAssertFalse(before.isEmpty)
+        XCTAssertTrue(before.allSatisfy { $0.previousIndex >= 0 })
+        try colored.reset(worlds: [0: scene])
+        try advance(colored, 1)
+        let after = try colored.contactMatchReport().current
+        XCTAssertEqual(Set(after.map(\.world)), [0, 1])
+        for match in after {
+            // World 0 restarted: none of its contacts continue a pre-reset witness.
+            XCTAssertEqual(match.previousIndex < 0, match.world == 0, "world \(match.world)")
+        }
+    }
 }
