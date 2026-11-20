@@ -1,0 +1,175 @@
+import Metal
+import SteelCore
+import XCTest
+import simd
+@testable import SteelMetal
+
+final class SteelFrictionAnchorHistoryTests: XCTestCase {
+    // Feed the same solved rows to the production serial finish kernel and to
+    // the anchor pass of the production colored solve. A later normal row adds
+    // half the final load after the anchor's last tangent projection.
+    func testReleaseAgainstFinalLoadOnBothSolvers() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let radius: Float = 0.5, dt: Float = 0.005
+        let threshold = Float(1e-5) * radius / dt
+        let cases: [(Float, Float, Float, Bool)] = [
+            (0.98, -0.1, 2, false), (0.95, -0.1, 2, false), (Float(0.95).nextDown, -0.1, 2, true),
+            (0.98, 0, 2, true), (1, 0.1, 2, true),
+            (1, -threshold, 2, true), (1, (-threshold).nextDown, 2, false), (0, 0, 0, false),
+        ]
+        for colored in [false, true] {
+            let options = MTLCompileOptions()
+            options.languageVersion = .version3_1
+            if #available(macOS 15, *) { options.mathMode = .fast } else { options.fastMathEnabled = true }
+            let source: String, finish: String, output: Int
+            var sizes = Array(repeating: 256, count: 21)
+            if colored {
+                let m = model(), initial = SteelState(model: m)
+                let input = try ColoredSceneInput(name: "anchor finish", model: m, state: initial,
+                                                  options: settings, frameDuration: Double(dt), substeps: 1)
+                let scene = try ColoredScenePacker.pack(input)
+                var constants = scene.constants
+                constants["WIDE"] = 1
+                constants["BIG"] = 1
+                constants["VELITERS"] = 0
+                options.preprocessorMacros = constants.reduce(into: [String: NSObject]()) { d, item in
+                    d[item.key] = (item.key.hasPrefix("F_") ? "\(Float(item.value))f" : "\(UInt32(item.value))u") as NSString
+                }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
+                source = try ColoredShaders(constants: constants).source(of: .solveWide) + Self.coloredFixture
+                for (i, key) in [(0, ColoredBuffer.sceneFloats), (2, .poses), (7, .schedule),
+                                 (8, .rows), (9, .warmStart)] { sizes[i] = scene.buffers[key]!.size }
+                finish = "solve_wide"
+                output = 9
+            } else {
+                options.preprocessorMacros = ["STEEL_BLOCK_DOFS": "1" as NSString]
+                source = try SteelShaderResources.serialSource() + Self.serialFixture
+                finish = "steel_friction_patch_finish"
+                sizes[1] = SteelMetalSolver.frictionPatchPairStride
+                sizes[0] = MemoryLayout<SteelMetalSolver.Params>.stride
+                output = 1
+            }
+            let library = try device.makeLibrary(source: source, options: options)
+            func pipeline(_ name: String) throws -> MTLComputePipelineState {
+                try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: name)))
+            }
+            let setup = try pipeline("set_anchor_case"), solve = try pipeline(finish), read = try pipeline("read_anchor_case")
+            let buffers = try sizes.map { try XCTUnwrap(device.makeBuffer(length: $0, options: .storageModeShared)) }
+            let result = try XCTUnwrap(device.makeBuffer(length: 4, options: .storageModeShared))
+            for (impulse, velocity, load, keep) in cases {
+                for b in buffers { memset(b.contents(), 0, b.length) }
+                let command = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+                for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i) }
+                var values = SIMD4(impulse, velocity, load, threshold)
+                encoder.setBytes(&values, length: 16, index: 21)
+                func run(_ p: MTLComputePipelineState, lanes: Int = 1) {
+                    encoder.setComputePipelineState(p)
+                    encoder.dispatchThreadgroups(.init(width: 1, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: .init(width: lanes, height: 1, depth: 1))
+                    encoder.memoryBarrier(scope: .buffers)
+                }
+                run(setup)
+                run(solve, lanes: colored ? ColoredStepCode.solveThreads : 1)
+                encoder.setBuffer(buffers[output], offset: 0, index: 0)
+                encoder.setBuffer(result, offset: 0, index: 1)
+                run(read)
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                XCTAssertEqual(result.contents().load(as: UInt32.self) != 0, keep,
+                               "\(colored ? "colored" : "serial") impulse=\(impulse) speed=\(velocity) load=\(load)")
+            }
+        }
+    }
+
+    private var settings: SteelOptions {
+        var o = SteelOptions.newtonSteel
+        o.frictionAnchorBeta = 0.2
+        o.contactWarmStart = true
+        o.iterations = 12
+        o.velocityIterations = 0
+        o.angularDamping = 0
+        return o
+    }
+
+    private func model() -> SteelModel {
+        let body = SteelBody(mass: 1, inertia: F3(0.0027, 0.0035, 0.0045), shape: .box(F3(0.09, 0.075, 0.05)), friction: 0.7)
+        var m = SteelModel(articulations: [.init(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])],
+                           worlds: 1, gravity: F3(1.5, 0, -9.81))
+        m.groundEnabled = true
+        m.groundFriction = 0.7
+        return m
+    }
+
+    func testTranslatingAndTurningLoadedBoxSettlesAndHoldsOnBothSolvers() throws {
+        let m = model(), dt: Float = 1 / 240
+        var initial = SteelState(model: m)
+        initial.q[2] = 0.05
+        initial.qd[0] = 0.3
+        initial.qd[5] = 3
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let serial = try SteelMetalSolver(model: m, options: settings)
+        serial.upload(initial)
+        let input = try ColoredSceneInput(name: "sliding rotating box", model: m, state: initial, options: settings,
+                                          frameDuration: Double(dt), substeps: 1)
+        let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+        colored.detectsContactsEverySubstep = true
+        var state = initial
+        func advance(_ count: Int) throws -> [(SIMD3<Float>, SIMD4<Float>)] {
+            try serial.run(steps: count, dt: dt)
+            serial.download(into: &state)
+            for _ in 0..<count {
+                let cmd = try colored.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            let pose = colored.bodyFrame(0)
+            return [(F3(state.q[0], state.q[1], state.q[2]), SIMD4(state.q[3], state.q[4], state.q[5], state.q[6])),
+                    (pose.position, pose.orientation)]
+        }
+        let moved = try advance(12), resting = try advance(108), held = try advance(120)
+        for i in 0..<2 {
+            XCTAssertGreaterThan(moved[i].0.x, 0.002)
+            XCTAssertGreaterThan(abs(moved[i].1.z), 0.008)
+            XCTAssertEqual(held[i].0.z, 0.05, accuracy: 0.0001)
+            XCTAssertLessThan(simd_distance(resting[i].0, held[i].0), 0.0001)
+            XCTAssertLessThan(simd_distance(resting[i].1, held[i].1), 0.0005)
+        }
+    }
+
+    private static let serialFixture = """
+    kernel void set_anchor_case(device Params& p [[buffer(0)]], device FrictionPatchPair& h [[buffer(1)]],
+        device int* meta [[buffer(3)]], device float* jacobian [[buffer(4)]], device float* mu [[buffer(5)]],
+        device float* impulse [[buffer(7)]], device float* speed [[buffer(8)]], constant float4& test [[buffer(21)]]) {
+        p.pairCount = 1; p.dt = 0.005f; p.newtonFriction = 2;
+        h.poseA.q.w = 1; h.extra.x = 0.5f;
+        h.records[0].normal.z = 1; h.records[0].meta = int4(1, 0, 1, 0);
+        meta[8 + 1] = 1; meta[8 + 5] = 9;  // normal rows 0 and 3
+        jacobian[ROW_STRIDE] = 1; mu[1] = 0.5f;
+        impulse[0] = test.z * 0.5f; impulse[3] = test.z * 0.5f; impulse[1] = test.x; speed[0] = test.y;
+    }
+    kernel void read_anchor_case(const device FrictionPatchPair& h [[buffer(0)]], device uint& value [[buffer(1)]]) {
+        value = uint(h.records[0].meta.x);
+    }
+    """
+
+    private static let coloredFixture = """
+    kernel void set_anchor_case(device float4* scene [[buffer(0)]], device float4* poses [[buffer(2)]],
+        device uint* schedule [[buffer(7)]], device float4* rows [[buffer(8)]], device float4* speeds [[buffer(14)]],
+        device StepParams& p [[buffer(15)]], device SolveStep& step [[buffer(16)]], constant float4& test [[buffer(21)]]) {
+        p.dt = 0.005f; step.color = wide_anchors; step.groups = 1;
+        scene[SF_BODY + 2u].w = 0.5f; poses[P_PREV + 1u].w = 1;
+        schedule[S_META] = 1; schedule[S_USTART + 1u] = 2;
+        rows[0].z = 1; rows[1].x = 1; rows[2] = float4(0, 1, 0, 0.5f);
+        rows[6] = float4(test.z * 0.5f, test.x, 0, 0); rows[ROWS + 6].x = test.z * 0.5f;
+        rows[PO].w = 2; rows[PO + 2u].w = 2; // intentionally different from final radius
+        rows[PO + 3u].w = as_type<float>(1u << 16); speeds[0].x = test.y;
+    }
+    kernel void read_anchor_case(const device uint* warm [[buffer(0)]], device uint& value [[buffer(1)]]) {
+        const uint h = anchor_hash(1u << 16, 0u) % AH;
+        value = warm[AK + AH + h];
+    }
+    """
+}

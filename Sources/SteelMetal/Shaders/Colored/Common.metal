@@ -124,7 +124,8 @@ static inline uint hash(uint x) {
 // and the anchor, its displacement, its tangent impulse and the normal, all in body a's frame.
 constant uint AK = 10u * WH;
 constant uint AV = 10u * WH + 2u * AH;
-constant uint AVN = 14u;
+// AVN is shared with the host's allocation/reset code. Patches extend the prefix
+// with both local support witnesses, both leaf IDs and their input friction coefficients.
 
 inline ContactHistoryTable contact_history(device atomic_uint* warm) {
     return ContactHistoryTable{warm, warm + AV + 2u * AH * AVN, WH, MAXC + MAXDENSE};
@@ -244,22 +245,7 @@ static inline float3 anchor_motion(const device float4* poses, int body, float3 
     }
     const float3 p0 = poses[P_PREV + uint(body) * 2u].xyz, p1 = poses[P_BODY + uint(body) * 2u].xyz;
     const float4 q0 = poses[P_PREV + uint(body) * 2u + 1u], q1 = poses[P_BODY + uint(body) * 2u + 1u];
-    float4 r = multiply(q1, conjugate(q0));
-    if (r.w < 0) {
-        r = -r;
-    }
-    const float sn = length(r.xyz);
-    float3 angle = 2.0f * r.xyz;
-    const float3 translation = p1 - p0;
-    float3 linear = translation;
-    if (sn > 1e-6f) {
-        const float half_angle = atan2(sn, r.w);
-        const float3 axis = r.xyz / sn;
-        angle = 2.0f * half_angle * axis;
-        const float sc = half_angle * r.w / sn;
-        linear = sc * translation + (1.0f - sc) * dot(axis, translation) * axis;
-    }
-    return linear + cross(angle, x - 0.5f * (p0 + p1));
+    return friction_anchor::motion(p0, q0, p1, q1, x);
 }
 
 struct Bodies {

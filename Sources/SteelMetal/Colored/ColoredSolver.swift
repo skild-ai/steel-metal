@@ -1110,7 +1110,8 @@ public final class ColoredSolver {
             // Both warm generations. Keep the carried anchor displacements and identities.
             memset(warm + 2 * contacts, 0, 8 * contacts * 4)
             let anchorValues = warm + 10 * contacts + 2 * anchors
-            for slot in 0..<(2 * anchors) { memset(anchorValues + slot * 14 + 8, 0, 3 * 4) }
+            let words = observationConstant("AVN")
+            for slot in 0..<(2 * anchors) { memset(anchorValues + slot * words + 8, 0, 3 * 4) }
         }
         if wake && scene.constants["SLEEP"] == 1 {
             let records = sceneFloatRecords(world), articulation = Int(records[start].z)
@@ -1242,8 +1243,9 @@ public final class ColoredSolver {
         let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
         let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
         let keys = 10 * points, values = keys + 2 * anchors
+        let anchorWords = observationConstant("AVN")
         for slot in 0..<(2 * anchors) where warm[keys + slot] != 0 {
-            let record = values + 14 * slot, pair = warm[record]
+            let record = values + anchorWords * slot, pair = warm[record]
             let touchesChangedBody = body >= 0 && (Int(pair & 0xffff) == body + 1 || Int(pair >> 16) == body + 1)
             let staticLeaf = Int(warm[record + 1] >> 1) - 1
             if touchesChangedBody || body == -1 && leaves.contains(staticLeaf) {
@@ -1629,7 +1631,8 @@ public final class ColoredSolver {
         let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
         let rows = scene.capacity.contacts + scene.capacity.articulationRows
         let anchorKeys = 10 * points, anchorValues = anchorKeys + 2 * anchors
-        let identities = anchorValues + 2 * anchors * 14
+        let anchorWords = observationConstant("AVN")
+        let identities = anchorValues + 2 * anchors * anchorWords
         let globalSharesZero = global && scene.constants["FAMILY_RESPONDS_GLOBAL"] == 1
         func bodyWorld(_ shape: UInt32) -> Int? {
             guard shape < UInt32(scene.shapeBodies.count) else { return nil }
@@ -1650,7 +1653,7 @@ public final class ColoredSolver {
             for slot in 0..<anchors {
                 let address = generation * anchors + slot
                 guard warm[anchorKeys + address] != 0 else { continue }
-                let record = anchorValues + 14 * address, pair = warm[record]
+                let record = anchorValues + anchorWords * address, pair = warm[record]
                 func selectedBody(_ encoded: UInt32) -> Bool {
                     guard encoded > 0, encoded <= UInt32(bodyOwners.count) else { return false }
                     let world = bodyOwners[Int(encoded - 1)]

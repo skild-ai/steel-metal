@@ -1011,6 +1011,7 @@ public enum ColoredScenePacker {
         // The fixed part of a row record is seven records, ten with angular friction
         // (Prepare.metal, build_row); the option blocks follow.
         let patchOffset = angular ? 10 : 7
+        let anchorWords = anchorBeta > 0 ? 24 : 14
         let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
         let ellipticOffset = torsionOffset + (torsion ? 5 : 0)
@@ -1150,7 +1151,7 @@ public enum ColoredScenePacker {
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,
             "FSTART": frictionIterations < 0 ? 0 : Double(iterations) - min(frictionIterations, Double(iterations)),
-            "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash),
+            "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
             "F_FR_MUR": freeRolling,
             "JFL": dofs.contains { $0.loadCoefficient > 0 } || prescribedProperties.values.contains { $0.z > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
@@ -1317,7 +1318,7 @@ public enum ColoredScenePacker {
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
-            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 30 + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
+            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 2 * (1 + anchorWords) + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),

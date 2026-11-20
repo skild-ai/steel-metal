@@ -1088,7 +1088,6 @@ struct Solve {
                     limit = r2.w * pooled;
                     const float3 e = rows[o + PO + 2u].xyz;
                     bias = velocity_pass ? float2(0) : F_ANCHOR_BETA * float2(dot(t1, e), dot(t2, e)) / params.dt;
-                    rows[o + PO + 2u].w = limit;
                 }
             }
             // Friction starts at iteration FSTART.
@@ -2596,37 +2595,50 @@ struct Solve {
         const uint table_base = AK + (1u - params.parity) * AH;
         for (uint i = first; i < contact_rows; i += stride) {
             const uint o = i * ROWS;
-            if (rows[o + PO].w != 2.0f) {
-                continue;
-            }
-            const uint pair = as_type<uint>(rows[o + PO + 3u].w);
+            const float role = rows[o + PO].w;
+            const bool carry_only = role == 4.0f;
+            if (role != 2.0f && !carry_only) continue;
+            const uint4 origin = as_type<uint4>(rows[o + PO + 3u]);
+            const uint pair = origin.w;
             const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
             const float3 fra = rows[o + PO].xyz, frb = rows[o + PO + 1u].xyz;
-            const uint tag = as_type<uint>(rows[o + PO + 1u].w);
-            const uint anchor = tag & 1u;
+            const uint tag = as_type<uint>(rows[o + PO + 1u].w), anchor = tag & 1u;
             const float4 carried = rows[o + PO + 2u];
-            const float limit = carried.w;
-            if (limit <= 0) {
-                continue;
+            // A later normal row, including a row in the overflow batch, can change
+            // the final load after the anchor's last tangent projection.
+            const uint unit = unit_of_row(i);
+            const uint start = atomic_load_explicit(schedule + S_USTART + unit, memory_order_relaxed);
+            const uint stop = atomic_load_explicit(schedule + S_USTART + unit + 1u, memory_order_relaxed);
+            float load = 0.0f;
+            for (uint j = start; j < stop; ++j) {
+                const uint jo = j * ROWS;
+                if (rows[jo + PO].w != 1.0f) load += rows[jo + 6u].x + row_adhesive_pull(rows, jo);
             }
+            if (load <= 0) continue;
+            const float limit = max(0.0f, rows[o + 2u].w * load);
             const float3 n = rows[o].xyz, t1 = rows[o + 1u].xyz, t2 = rows[o + 2u].xyz;
-            Twist ta = twist(a), tb = twist(b);
-            if (VELITERS > 0u) {
-                ta = start_twist(a);
-                tb = start_twist(b);
-            }
-            const float3 slip = point_velocity(ta, fra, tb, frb);
+            const float3 slip = point_velocity(twist(a), fra, twist(b), frb);
             const float4 lambda = rows[o + 6u];
             const float3 friction = t1 * lambda.y + t2 * lambda.z;
-            const float r = max(min(table.radius(a), table.radius(b)), 1e-4f);
-            if (length(friction) >= (1.0f - 1e-5f) * limit && dot(slip, friction) < -limit * 1e-5f * r / params.dt) {
-                continue;
+            const float r = max(min(table.radius(a), table.radius(b)), friction_anchor::minimum_radius);
+            if (!carry_only && friction_anchor::slips(friction, slip, limit, r, params.dt)) continue;
+            const float4 identity = float4(0, 0, 0, 1);
+            const float4 qa = a >= 0 ? poses[P_PREV + uint(a) * 2u + 1u] : identity;
+            const float4 qb = b >= 0 ? poses[P_PREV + uint(b) * 2u + 1u] : identity;
+            const float3 local = rotate_inverse(qa, fra);
+            const float half_gap = SHARED == 1u ? 0.5f * lambda.w : 0.0f;
+            const float3 surface_a = rotate_inverse(qa, rows[o + 3u].xyz - half_gap * n);
+            const float3 surface_b = rotate_inverse(qb, rows[o + 4u].xyz + half_gap * n);
+            float3 stored_impulse = rotate_inverse(qa, friction);
+            if (carry_only) {
+                const uint previous = AV + (params.parity * AH + origin.z) * AVN;
+                stored_impulse = as_type<float3>(uint3(
+                    atomic_load_explicit(warm + previous + 8u, memory_order_relaxed),
+                    atomic_load_explicit(warm + previous + 9u, memory_order_relaxed),
+                    atomic_load_explicit(warm + previous + 10u, memory_order_relaxed)));
             }
-            float4 qa = float4(0, 0, 0, 1);
-            if (a >= 0) qa = poses[P_PREV + uint(a) * 2u + 1u];
-            const float3 local = rows[o + PO + 3u].xyz;
-            const float3 values[4] = {local, rotate_inverse(qa, carried.xyz), rotate_inverse(qa, friction),
-                                      rotate_inverse(qa, n)};
+            const float3 values[6] = {local, rotate_inverse(qa, carried.xyz), stored_impulse, rotate_inverse(qa, n),
+                                      surface_a, surface_b};
             const uint key = anchor_hash(pair, anchor);
             uint h = key % AH;
             for (uint probe = 0; probe < AH; probe++) {
@@ -2636,7 +2648,11 @@ struct Solve {
                     const uint vo = AV + ((1u - params.parity) * AH + h) * AVN;
                     atomic_store_explicit(&warm[vo], pair, memory_order_relaxed);
                     atomic_store_explicit(&warm[vo + 1u], tag, memory_order_relaxed);
-                    for (uint v = 0; v < 4u; v++) {
+                    atomic_store_explicit(warm + vo + 20u, origin.x, memory_order_relaxed);
+                    atomic_store_explicit(warm + vo + 21u, origin.y, memory_order_relaxed);
+                    atomic_store_explicit(warm + vo + 22u, as_type<uint>(scene_f[SF_SHAPE + 7u * origin.x].z), memory_order_relaxed);
+                    atomic_store_explicit(warm + vo + 23u, as_type<uint>(scene_f[SF_SHAPE + 7u * origin.y].z), memory_order_relaxed);
+                    for (uint v = 0; v < 6u; v++) {
                         for (uint k = 0; k < 3u; k++) {
                             atomic_store_explicit(&warm[vo + 2u + v * 3u + k], as_type<uint>(values[v][k]),
                                                   memory_order_relaxed);

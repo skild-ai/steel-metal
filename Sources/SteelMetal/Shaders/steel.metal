@@ -3754,22 +3754,6 @@ inline void steel_contact_row(constant Params& P,
 // steel_friction_patch_finish releases anchors after the solve.
 // ════════════════════════════════════════════════════════════════════════
 
-// Newton's tolerances (SteelFrictionPatchTolerance); lengths scale with r.
-constant constexpr float FP_NORMAL_COSINE = 0.995f;
-constant constexpr float FP_PLANE_OFFSET = 0.02f;
-constant constexpr float FP_REGION_RADIUS_SQUARED = 4.0f;
-constant constexpr float FP_MINIMUM_RADIUS = 1.0e-4f;
-constant constexpr float FP_TWO_ANCHOR_SEPARATION = 1.0e-8f;
-constant constexpr float FP_ISOTROPIC_SPREAD = 1.0e-6f;
-constant constexpr float FP_SUPPORT_EDGE_FRACTION = 0.05f;
-constant constexpr float FP_SUPPORT_EDGE_MINIMUM = 1.0e-5f;
-constant constexpr float FP_ANCHOR_NORMAL_SEPARATION = 0.1f;
-constant constexpr float FP_ANCHOR_PLANE_OFFSET = 0.05f;
-constant constexpr float FP_SUPPORT_GAP_SLACK = 1.0e-5f;
-constant constexpr float FP_CARRIED_SLIP_SQUARED = 0.01f;
-constant constexpr float FP_PARTNER_SPAN_SQUARED = 1.0e-8f;
-constant constexpr float FP_SLIP_SATURATION = 0.05f;
-constant constexpr float FP_SLIP_SPEED = 1.0e-5f;
 // A friction row's region load (rowBlockMeta[gi*8+5]): the region's first
 // row << FP_LOAD_SHIFT | a mask of its normal rows; zero: the parent normal.
 // Eight normals, four tangents and three angular rows fit in this mask.
@@ -3807,37 +3791,7 @@ inline float3 steel_local_vector(int body, const device XForm* bodyQ, float3 v) 
 
 // _pose_motion: the pose increment's SE(3) logarithm at a world point.
 inline float3 steel_pose_motion(XForm current, XForm previous, float3 point) {
-    float3 x0 = previous.p.xyz, x1 = current.p.xyz;
-    float4 r0 = previous.q, r1 = current.q;
-    if (all(x0 == x1) && all(r0 == r1))
-        return float3(0);
-    float4 rotation = qmul(r1, qconj(r0));
-    if (rotation.w < 0)
-        rotation = -rotation;
-    float3 vector = rotation.xyz;
-    float sine = length(vector);
-    float3 angular = 2 * vector;
-    float3 translation = x1 - x0;
-    float3 linear = translation;
-    if (sine > 1.0e-6f) {
-        float halfAngle = atan2(sine, rotation.w);
-        float3 axis = vector / sine;
-        angular = (2 * halfAngle) * axis;
-        float scale = halfAngle * rotation.w / sine;
-        linear = scale * translation + (1 - scale) * dot(axis, translation) * axis;
-    }
-    return linear + cross(angular, point - 0.5f * (x0 + x1));
-}
-
-// _carried_displacement: parallel transport into the current tangent plane.
-inline float3 steel_carried_displacement(float3 error, float3 oldNormal, float3 normal) {
-    float cosine = dot(oldNormal, normal);
-    if (cosine > 0) {
-        float3 axis = cross(oldNormal, normal);
-        float3 crossError = cross(axis, error);
-        error += crossError + cross(axis, crossError) / (1 + cosine);
-    }
-    return error;
+    return friction_anchor::motion(previous.p.xyz, previous.q, current.p.xyz, current.q, point);
 }
 
 // The regions of one pair (steelFrictionRegions): members region by region in
@@ -3906,9 +3860,9 @@ inline void steel_friction_regions(thread const float3* centers, thread const fl
             if (owner[c] >= 0)
                 continue;
             float3 d = centers[c] - centers[seed];
-            bool compatible = dot(normals[seed], normals[c]) >= FP_NORMAL_COSINE && mu[seed] == mu[c]
-                              && fabs(dot(d, normals[seed])) <= FP_PLANE_OFFSET * radius
-                              && length_squared(d) <= FP_REGION_RADIUS_SQUARED * radius * radius;
+            bool compatible = dot(normals[seed], normals[c]) >= friction_anchor::normal_cosine && mu[seed] == mu[c]
+                              && fabs(dot(d, normals[seed])) <= friction_anchor::plane_offset * radius
+                              && length_squared(d) <= friction_anchor::radius_squared * radius * radius;
             if (!compatible)
                 continue;
             owner[c] = seed;
@@ -3930,7 +3884,7 @@ inline void steel_friction_regions(thread const float3* centers, thread const fl
                 second = c;
             }
         }
-        int anchorCount = separation > FP_TWO_ANCHOR_SEPARATION * radius * radius ? 2 : 1;
+        int anchorCount = separation > friction_anchor::two_anchor_span_squared * radius * radius ? 2 : 1;
         float3 location0 = centers[first], location1 = centers[second];
         if (anchorCount == 2 && !carryOnly) {
             float3 origin = location0, normal = normals[seed], t0, t1;
@@ -3960,7 +3914,7 @@ inline void steel_friction_regions(thread const float3* centers, thread const fl
                 yy += p.y * p.y;
             }
             float spread = sqrt((xx - yy) * (xx - yy) + 4 * xy * xy);
-            if (spread > FP_ISOTROPIC_SPREAD * (xx + yy)) {
+            if (spread > friction_anchor::isotropic_spread * (xx + yy)) {
                 float largest = 0.5f * (xx + yy + spread);
                 float2 axis2 = normalize(xx >= yy ? float2(largest - yy, xy) : float2(xy, largest - xx));
                 float3 axis = axis2.x * t0 + axis2.y * t1;
@@ -3990,7 +3944,7 @@ inline void steel_friction_regions(thread const float3* centers, thread const fl
                 across = normalize(across - axis * dot(across, axis));
                 float3 sum0 = 0, sum1 = 0;
                 int count0 = 0, count1 = 0;
-                float tolerance = max(FP_SUPPORT_EDGE_MINIMUM * radius, FP_SUPPORT_EDGE_FRACTION * (high - low));
+                float tolerance = max(friction_anchor::support_edge_minimum * radius, friction_anchor::support_edge_fraction * (high - low));
                 for (int m = memberStart; m < memberEnd; m++) {
                     if (!(eligible & (1u << out.order[m]))) continue;
                     float3 point = centers[out.order[m]];
@@ -4047,7 +4001,7 @@ steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB
         r = min(r, bodyRadius[bodyA]);
     if (bodyB >= 0)
         r = min(r, bodyRadius[bodyB]);
-    p.radius = max(r, FP_MINIMUM_RADIUS);
+    p.radius = max(r, friction_anchor::minimum_radius);
     p.count = 0;
     for (int k = 0; k < SLOTS_PER_PAIR; k++) {
         const device StagedContact& sc = pair.contacts[k];
@@ -4174,7 +4128,6 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     float3 witnessA = p.flipped ? sc.pointB.xyz : sc.pointA.xyz;
     float3 witnessB = p.flipped ? sc.pointA.xyz : sc.pointB.xyz;
     float currentGap = dot(witnessA - witnessB, n);
-    float envelope = max(currentGap, supportGapLimit) + FP_SUPPORT_GAP_SLACK * r;
     float3 motion = 0;
     if (hasPrevious) {
         if (a >= 0)
@@ -4188,26 +4141,21 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
         if (used[q] || previous[q].anchorA.w != sc.material.x)
             continue;
         float3 oldNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
-        if (!(dot(oldNormal, n) >= FP_NORMAL_COSINE))
+        if (!(dot(oldNormal, n) >= friction_anchor::normal_cosine))
             continue;
         float3 pa = steel_world_point(a, bodyQ, previous[q].anchorA.xyz);
         float3 pb = steel_world_point(b, bodyQ, previous[q].anchorB.xyz);
-        float3 delta = pa - pb;
         float3 offset = 0.5f * (pa + pb) - location;
         float distance = length_squared(offset);
         float supportGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
                                    - steel_world_point(b, bodyQ, previous[q].surfaceB.xyz),
                                n);
-        if (!(distance < nearest && distance <= FP_REGION_RADIUS_SQUARED * r * r
-              && fabs(dot(delta, n)) <= FP_ANCHOR_NORMAL_SEPARATION * r
-              && fabs(dot(offset, n)) <= FP_ANCHOR_PLANE_OFFSET * r && supportGap <= envelope
-              && !(carryOnly && currentGap > 0.01f * r && supportGap < currentGap - FP_SUPPORT_GAP_SLACK * r)))
+        if (!friction_anchor::nearby(pa - pb, offset, n, distance, nearest, r)
+            || !friction_anchor::within_support(supportGap, currentGap, supportGapLimit, r, carryOnly))
             continue;
         float3 carried =
-            steel_carried_displacement(steel_world_vector(a, bodyQ, previous[q].displacement.xyz), oldNormal, n)
-            + motion;
-        float3 tangential = carried - n * dot(carried, n);
-        if (!(length_squared(tangential) <= FP_CARRIED_SLIP_SQUARED * r * r))
+            friction_anchor::transport(steel_world_vector(a, bodyQ, previous[q].displacement.xyz), oldNormal, n);
+        if (!friction_anchor::carries(carried, motion, n, r))
             continue;
         chosen = q;
         nearest = distance;
@@ -4215,7 +4163,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     float3 error = 0;
     if (chosen >= 0) {
         used[chosen] = true;
-        error = steel_carried_displacement(steel_world_vector(a, bodyQ, previous[chosen].displacement.xyz),
+        error = friction_anchor::transport(steel_world_vector(a, bodyQ, previous[chosen].displacement.xyz),
                                            steel_world_vector(a, bodyQ, previous[chosen].normal.xyz), n);
         float3 oldCenter = 0.5f
                            * (steel_world_point(a, bodyQ, previous[chosen].anchorA.xyz)
@@ -4229,24 +4177,17 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
             float otherGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
                                      - steel_world_point(b, bodyQ, previous[q].surfaceB.xyz),
                                  n);
-            if (dot(otherNormal, n) < FP_NORMAL_COSINE || otherGap > envelope)
+            if (dot(otherNormal, n) < friction_anchor::normal_cosine || !friction_anchor::within_support(otherGap, currentGap, supportGapLimit, r, false))
                 break;
             float3 otherCenter = 0.5f
                                  * (steel_world_point(a, bodyQ, previous[q].anchorA.xyz)
                                     + steel_world_point(b, bodyQ, previous[q].anchorB.xyz));
-            float3 span = otherCenter - oldCenter;
-            span -= n * dot(span, n);
-            float spanSquared = length_squared(span);
-            if (spanSquared > FP_PARTNER_SPAN_SQUARED * r * r) {
-                float3 otherError = steel_carried_displacement(
-                    steel_world_vector(a, bodyQ, previous[q].displacement.xyz), otherNormal, n);
-                float spin = dot(otherError - error, cross(n, span)) / spanSquared;
-                error = 0.5f * (error + otherError) + spin * cross(n, location - 0.5f * (oldCenter + otherCenter));
-            }
+            const float3 otherError = friction_anchor::transport(
+                steel_world_vector(a, bodyQ, previous[q].displacement.xyz), otherNormal, n);
+            error = friction_anchor::resample(error, otherError, oldCenter, otherCenter, location, n, r);
             break;
         }
-        error += motion;
-        error -= n * dot(error, n);
+        error = friction_anchor::tangent(error + motion, n);
     }
     FrictionAnchorRecord next;
     next.anchorA = float4(steel_local_point(a, bodyQ, location), sc.material.x);
@@ -4639,8 +4580,7 @@ kernel void steel_friction_patch_finish(constant Params& P [[buffer(0)]],
 #endif
             slip[axis] = s;
         }
-        if (radius > 0 && length(tangent) >= (1 - FP_SLIP_SATURATION) * radius
-            && dot(slip, tangent) < -radius * (FP_SLIP_SPEED * r / P.dt))
+        if (friction_anchor::slips(tangent, slip, radius, r, P.dt))
             record.meta.x = 0;
     }
 }

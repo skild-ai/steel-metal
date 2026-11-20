@@ -222,7 +222,7 @@ public struct ColoredShaders {
 
     /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
-        var headers = ["ContactHistory", "ContactGeometry"]
+        var headers = ["ContactHistory", "ContactGeometry", "FrictionAnchorHistory"]
         if stage == .contactMatch { headers.append("ContactMatchingTypes") }
         if stage.sourceFiles.contains("Prepare.metal") {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]

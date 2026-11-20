@@ -1,8 +1,8 @@
 # Friction: Newton's Steel and steel-metal
 
 Every friction-related feature and option of Newton's `SolverSteel`, what steel-metal does with it,
-and how it is validated. Newton is the spec (`skild-ai/newton` commit `a7a32688`, installed in
-`Conformance/.venv`). Newton paths are relative to `newton/_src/solvers/steel/`: `ss`
+and how it is validated. Historical golden references use `skild-ai/newton` at `a7a32688`. The
+Metal anchor-history comparison uses the PR pin `8e248b6`. Newton paths are relative to `newton/_src/solvers/steel/`: `ss`
 `solver_steel.py`, `k` `kernels.py`, `fp` `friction_patches.py`, `fr` `friction.py`, `cf`
 `cpu_fallback.py`, `caf` `contact_angular_friction.py`, `cc` `contact_compliance.py`, `ct`
 `contact_torsion.py`. steel-metal paths are relative to `Sources/`; "before" refers to commit
@@ -25,7 +25,7 @@ from this Mac and the evidence is the analytic tests plus the line-by-line compa
 | --- | --- | --- | --- | --- |
 | Contact friction law `friction_mode="fixed_normal"`: coupled tangent pair on the disk `mu * load` (`fr:30-136` `friction_pair_candidate`, used `cf:252-282`, `cf:337-379`) | default | different: static/kinetic band, slip events, Steel anchors (`SteelMetal/SteelSolve.swift:2192` before) | equivalent: `SteelFrictionModel.newtonFixedNormal` (`SteelMetal/SteelContactMaterial.swift:17`); CPU `tangentBlock` (`SteelMetal/SteelSolve.swift:2363`), Metal `steel_solve_tangents` (`SteelMetal/Shaders/steel.metal:4465`) with one coefficient | goldens (all contact goldens) |
 | `friction_mode` `bisection`, `bisection_desaxce`, `coulomb_newton` | CUDA only | colored contact blocks | serial and colored Metal use the shared point-cone solve in `SteelMetal/Shaders/ContactCone.metal` | analytic `SteelContactParityTests` |
-| Persistent friction patches `friction_anchor_beta` (default `None` = 0.2): regions, one or two anchors per region sharing the region's normal load, carried displacement, release (`fp:113-235` `_prepare`, `fp:237` `_compatible`, `fp:598-1005` `_build`, `fp:1608` `patch_normal_load`, `fp:1624` `link_patch_rows`, `fp:1746` `finish_patch_impulses`; bias `k:6141`) | default | missing (D6: point rows, Steel's own anchors `SteelMetal/SteelFrictionAnchors.swift:12`) | same / equivalent (see "Patches"): CPU `SteelMetal/SteelFrictionPatches.swift:120` (regions), `:277` (`_build`), `:401` (release), `:462` (load), rows `SteelMetal/SteelSolve.swift:1285`; Metal `SteelMetal/Shaders/steel.metal:2264`, `:2467`, `:2556`, `:2742`, `:2453` | goldens `box_drop`, `multi_world`, `floating_base`, `incline_*`, `reset_worlds`, `box_slide`, `box_spin`; analytic `SteelNewtonFrictionTests` |
+| Persistent friction patches, `friction_anchor_beta` | One or two anchors share the final normal load. `friction_patches.py` builds the spring field, seeds tangential impulses and releases slipping or unloaded anchors. | Serial implemented the 5% release band. Colored used a narrower band and the mid-sweep normal load. | Both Metal backends use `FrictionAnchorHistory.metal` for geometric gates, displacement transport, two-anchor resampling and the final release decision. Their scheduling and history indexing differ. | `SteelFrictionAnchorHistoryTests` exercises both production GPU finish stages with the same eight inputs and advances a loaded, translating, rotating box on both solvers. `SteelNewtonFrictionTests` covers footprint geometry and serial trajectories. |
 | Point friction `friction_anchor_beta=0` (`ss:2284-2286`) | CPU | different (Steel anchors and static band) | same: `frictionAnchorBeta = 0` | golden `box_slide_point` |
 | Contact tangent basis (`fr:19` `contact_tangent_basis`) | | Steel basis | equivalent: rows use Steel's basis (the disk is rotation invariant); patch footprints use Newton's (`SteelMetal/SteelFrictionPatches.swift:59`) | goldens |
 | Contact order of the built-in box-plane collision (row order of a pair) | collision pipeline | x outer | same for box-plane: corners x fastest (`SteelMetal/SteelSolve.swift:548`, Metal `steel_contacts`) | golden `box_drop` (fails with the old order: 2.2e-6 > 2e-6) |
@@ -103,36 +103,72 @@ articulated dynamics path.
 
 `SteelFrictionModel.newtonFixedNormal` with `frictionAnchorBeta > 0`:
 
-1. **Regions** (`fp:_compatible`, `fp:_build`). Per collider pair (Steel bodies carry one shape, so a
-   Newton body pair is one Steel pair and Newton's shape-adjacency flood reduces to "the seed and every
-   later unowned contact compatible with it"): normals within `0.995`, planes within `0.02 r`, centers
-   within `2 r`, equal coefficients; `r` is the smaller body radius.
-2. **Anchors.** The lexicographically first member and the member farthest from it; if the
-   footprint is anisotropic (`spread > 1e-6 (xx + yy)`), the two ends of its principal axis, each at
-   the axial extreme with the mean transverse offset and height of the members within 5 % of the
-   extent of that end. Each anchor carries two friction rows at its location (both bodies), with
-   coefficient `mu / anchors` and the Coulomb disk of the region's summed normal impulses. Every
-   contact keeps its normal row.
-3. **History.** Anchors are matched, in Newton's order (first, then second), to the nearest unused
-   anchor of the previous step of the same pair that passes Newton's gates (normal, `2 r`, `0.1 r`
-   separation, `0.05 r` plane offset, support envelope, `0.1 r` carried slip). The displacement is
-   parallel-transported to the new normal; a two-anchor region's planar rigid displacement field is
-   evaluated at the new anchor; the SE(3) logarithm of each body's pose increment is added. The
-   friction rows' bias is `frictionAnchorBeta * displacement / dt`.
-4. **Release** after the solve: an unloaded region drops its anchors; so does an anchor whose
-   friction is within 5 % of its Coulomb radius while the motion at the anchor opposes it.
+1. **Regions.** Compatible contacts have matching material, a normal dot product of at least `0.995`,
+   a plane offset up to `0.02 r` and centres within `2 r`, where `r` is the smaller body radius.
+   Newton can flood a region through adjacent compound leaves. Serial Metal partitions the producer's
+   contact stream into collider groups and builds regions inside each group. Colored Metal forms a
+   primary patch within each scheduled body pair. Eligible rows outside that primary region retain
+   point friction. Arbitrary changes in compound
+   producer order can give different anchor identities.
+2. **Anchors.** The lexicographically first member and the member farthest from it define the initial
+   endpoints. An anisotropic footprint uses the extremes of its principal axis and averages nearby
+   edge members. Each anchor receives `mu / anchorCount` times the region's normal load. Every contact
+   keeps its normal row.
+3. **Matching and carry.** Each new anchor consumes the closest unused previous anchor that meets the
+   normal, distance (`2 r`), normal separation (`0.1 r`), plane offset (`0.05 r`), support-envelope
+   and accumulated-slip (`0.1 r`) gates. Both Metal solvers use the real support witnesses for the
+   envelope check. They parallel-transport the old spring onto the new tangent plane, resample the
+   two-point displacement field at the new location and add the relative rigid motion there.
+   The resulting row bias is `frictionAnchorBeta * displacement / dt`. A filtered contact with a
+   solved supporting load can carry an existing spring and tangential impulse. A filtered contact
+   cannot start a spring. A solved region with zero net supporting load loses its anchors.
+4. **Release.** Set `R = max(muAnchor * finalPooledLoad, 0)`. For positive `R`, an anchor releases
+   when `|impulse| >= 0.95 R` and `dot(relativeVelocity, impulse) < -R * (1e-5 r / dt)`. The two
+   inequalities use the final solved state, including normal rows visited later than the tangents.
+   Resting at the Coulomb limit or moving at exactly the opposing-speed threshold retains the spring.
+   The serial solver projects the final generalized velocity through its row Jacobian. The colored
+   solver samples both final body twists at the contact levers. Newton evaluates the levers at its
+   published end-of-step poses, so a rapidly turning body's projected speed can still differ.
 
-The CPU oracle and the Metal kernels follow `fp` statement by statement; `SteelNewtonFrictionTests`
-checks the region and anchor geometry directly and the CPU oracle against Metal with the
-immediate and the propagation response on tumbling, landing boxes.
+Serial stores eight 112-byte records and the frame header in a persistent collider-pair slot.
+Colored reuses its two-generation anchor hash table. A patch-enabled value uses 24 32-bit words per
+slot, including both local support witnesses, material coefficients and leaf identifiers. The second
+material anchor follows from the prior body frames. A point-friction scene keeps its 14-word value.
+Geometry edits and selective resets invalidate the affected table entries. Newton also defines
+carry across capacity rejection and frozen contact sets that repeat in sorted shape order. The
+release tests exercise active allocated rows. They do not establish identical skipped-row or frozen
+history across the two native schedules.
 
-Differences that remain (equivalent):
+`SteelFrictionAnchorHistoryTests.testReleaseAgainstFinalLoadOnBothSolvers` feeds eight sets of solved
+impulses and velocities to both production finish kernels. Newton's pinned Warp CPU finish agrees
+on 98%, exactly 95%, the float below 95%, the speed threshold and the adjacent opposing float,
+rest, assisting velocity and loss of supporting load. The sustained-contact test checks translation,
+rotation, final height and creep over 240 substeps under a lateral load. [Newton patch construction and finish](https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/_src/solvers/steel/friction_patches.py)
 
-- **Release motion.** Newton evaluates the anchor's velocity from the published end-of-step body
-  velocities at the end-of-step pose; steel-metal uses `J v` of the anchor's friction rows with the
-  final generalized velocity. Both feed a sign test at saturation only.
-- **Row order of several regions.** steel-metal emits a region's rows contiguously, Newton in contact
-  order; identical when a pair has one region, the usual case.
+On Apple M5, eight interleaved release-build pairs compared this change with `23213bf`. Four boxes
+started in translation and rotation on a plane. Each frame used four 1/240 s substeps, eight position
+sweeps, contact detection every substep and warm starts. With sleeping disabled, the first 16 frames
+warmed the GPU and the next 96 frames supplied the per-run median GPU time. The percentage is the
+median of the eight paired timing changes.
+
+| Metal solver and load | Previous ms/substep | Shared history ms/substep | Paired GPU change |
+| --- | ---: | ---: | ---: |
+| Serial, holding | 0.3022 | 0.3015 | −0.21% |
+| Serial, sliding | 0.3069 | 0.3072 | +0.08% |
+| Colored, holding | 0.1749 | 0.1804 | +3.08% |
+| Colored, sliding | 0.1770 | 0.1779 | +0.79% |
+
+Two interleaved pairs of complete colored tasks measured 3.027 → 3.080 ms/frame for the 901-frame
+cup and 5.429 → 5.436 ms/frame for the 841-frame drawer. The cup rose 0.328 m and finished
+4.25 mm from its placement target. The drawer's 1,676 fork witnesses retained 35.08 mm of pad
+clearance and zero final drift. The cup's Metal allocation rose from 22.734 to 24.047 MiB. The
+drawer's point-friction allocation remained 26.297 MiB. These whole-task times include the changed
+cup trajectory.
+
+Other numerical differences include the following.
+
+- **Row order of several regions.** Serial emits each region's rows together. Newton emits rows in
+  contact order, which agrees for a single region.
 - **Footprint moments.** Newton and the CPU oracle sum them in double; Metal, which has no double,
   uses centered moments in two float passes. A footprint on the isotropy threshold can be decided
   differently: a square box landing flat with a tilt of about 1e-3 rad is one (`spread / trace` of
