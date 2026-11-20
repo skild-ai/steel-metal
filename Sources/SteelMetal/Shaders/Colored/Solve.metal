@@ -1227,7 +1227,9 @@ struct Solve {
                 // Spin within mu_t N and rolling within a disk of mu_r N. Under friction patches
                 // only the region's first anchor carries them, with the pooled load.
                 const float4 g = rows[o + row_angular];
-                const bool angular_on =
+                // Delayed friction holds spin and rolling back with the tangents, as the serial
+                // and CPU solves do; articulated torsion is not delayed.
+                const bool angular_on = friction_on &&
                     !elliptic && (PATCH == 0u || role == 1.0f || (role == 2.0f && (as_type<uint>(rows[o + PO + 1u].w) & 1u) == 0u));
                 if (angular_on && (g.x > 0 || g.y > 0)) {
                     const float4 la = rows[o + row_angular + 2u];
@@ -1305,10 +1307,7 @@ struct Solve {
             }
             slide = budget;
         }
-        float bound = rows[L + TO + 3u].w * max(budget - slide, 0.0f);
-        if (iteration < FSTART) {
-            bound = 0;
-        }
+        const float bound = rows[L + TO + 3u].w * max(budget - slide, 0.0f);
         const float3 axis = rows[L + TO + 4u].xyz;
         const float old = rows[L + TO + 2u].w;
         const float spin =
