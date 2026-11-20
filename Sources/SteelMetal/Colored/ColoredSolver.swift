@@ -2093,10 +2093,14 @@ public final class ColoredSolver {
     private func checkTorsionMaterials() throws {
         for world in 0..<batchWorlds {
             let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
-            if words[torsionStatus] & 1 != 0 {
+            // Reported once, as the serial run diagnostics are: a later step that no longer meets
+            // the condition runs normally.
+            let status = words[torsionStatus]
+            words[torsionStatus] = 0
+            if status & 1 != 0 {
                 throw ColoredSceneError.unsupported("world \(world): " + SteelContactTorsion.mixedPatch)
             }
-            if words[torsionStatus] & 2 != 0 {
+            if status & 2 != 0 {
                 throw ColoredSceneError.unsupported("world \(world): touching links of the same articulation requested patch torsion on dense contact rows; enable propagation_same_articulation_rows or use serial Metal")
             }
         }
