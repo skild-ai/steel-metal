@@ -487,12 +487,8 @@ extension SteelCPUSolver {
         return simd_max(angular, .zero)
     }
 
-    /// A body on Newton's free-body route: a free-rooted articulation with no
-    /// other degree of freedom (Metal: `steel_free_rigid_or_static`).
     func isFreeRigidOrStatic(_ body: Int) -> Bool {
-        guard body >= 0 else { return true }
-        let art = Int(model.jointArticulation[jointOfBody(body)])
-        return model.articulationRootIsFree[art] != 0 && model.articulationDofCount[art] == 6
+        body < 0 || model.usesFreeRigidContactRoute(body: body)
     }
 
     /// Normal load of a friction row's Coulomb disk: its region's normal

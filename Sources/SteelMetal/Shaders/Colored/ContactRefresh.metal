@@ -106,7 +106,7 @@ enum : uint { uncolored = 0xffffffffu, no_color = 0xfffffffeu };
 // body) fit, and it is used only when it and the batches together are shorter than the palette
 // every body would fit. Otherwise every contact gets an exact color.
 static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
-    const uint limit = NCOL - NBATCH;
+    const uint limit = NCOL - (SAME_ART_PROPAGATION ? 1u : NBATCH);
     uint largest = 0u, carrying = 0u;
     for (uint n = 1u; n <= NCOL; n++) {
         const uint bodies = atomic_load_explicit(&bodies_carrying[n], memory_order_relaxed);
@@ -115,6 +115,9 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
             largest = n;
         }
     }
+#if SAME_ART_PROPAGATION
+    return max(min(largest, limit), 1u);
+#else
     const uint outliers = max(carrying / 50u, 1u);
     // Walking down from the top bucket, bodies_over is the number of bodies carrying more than k.
     uint palette = min(largest, limit), bodies_over = 0u;
@@ -128,6 +131,11 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
         bodies_over += atomic_load_explicit(&bodies_carrying[k], memory_order_relaxed);
     }
     return max(palette, 1u);
+#endif
+}
+
+static inline uint overflow_color(uint exact, uint contact) {
+    return SAME_ART_PROPAGATION ? exact : exact + contact % NBATCH;
 }
 
 // What a detection does to the candidates, as loops over every `stride`-th candidate or body from
@@ -181,10 +189,10 @@ struct Refresh {
         for (uint c = first; c < found; c += stride) {
             const uint o = 1u + c * candidate_records;
             const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
-            const int a = ids.a(), b = ids.b();
-            if (bodies.same_articulation(a, b) || candidates[o].w > candidates[o + 5u].z) {
+            if (bodies.dense_contact(ids.a(), ids.b()) || candidates[o].w > candidates[o + 5u].z) {
                 continue;
             } // also the dropped ones
+            const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
             if (a >= 0) {
                 atomic_fetch_add_explicit(&contacts_of_body[uint(a)], 1u, memory_order_relaxed);
             }
@@ -202,11 +210,16 @@ struct Refresh {
         for (uint c = first; c < found; c += stride) {
             const uint o = 1u + c * candidate_records;
             const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
-            const int a = ids.a(), b = ids.b();
-            const bool colored = candidates[o + 5u].z != never && !bodies.same_articulation(a, b);
+            const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
+            const bool live = candidates[o].w <= candidates[o + 5u].z;
+            const bool colored = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
+#if SAME_ART_PROPAGATION
+            const uint bid = (live ? 0x80000000u : 0u) | (0x7fffffffu - c);
+#else
+            const uint bid = priority(bodies, c, a, b, live);
+#endif
             work[c] =
-                uint4(uint(a + 1), uint(b + 1), priority(bodies, c, a, b, candidates[o].w <= candidates[o + 5u].z),
-                      colored ? uint(uncolored) : uint(no_color));
+                uint4(uint(a + 1), uint(b + 1), bid, colored ? uint(uncolored) : uint(no_color));
         }
     }
     // A coloring round, in three loops. Each uncolored contact bids its priority on its two bodies;
@@ -230,7 +243,7 @@ struct Refresh {
             const int a = int(w.x) - 1, b = int(w.y) - 1;
             if ((a >= 0 && holds_every_color(body_colors, a, exact))
                 || (b >= 0 && holds_every_color(body_colors, b, exact))) {
-                work[c].w = exact + c % NBATCH;
+                work[c].w = overflow_color(exact, c);
                 continue;
             }
             if (a >= 0) {
@@ -254,7 +267,7 @@ struct Refresh {
                 continue;
             }
             const uint color = first_free_color(body_colors, a, b, exact);
-            work[c].w = color != NCOL ? color : exact + c % NBATCH;
+            work[c].w = color != NCOL ? color : overflow_color(exact, c);
         }
     }
     // The colors go to the candidates, where each substep's contact list takes them from.

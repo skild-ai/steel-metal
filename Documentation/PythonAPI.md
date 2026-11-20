@@ -8,7 +8,7 @@ buffers, which MLX and numpy read and write without copying.
 ```
 your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h (ABI version 5)              Sources/SteelC (Swift, @_cdecl)
+        |  C ABI: steel.h (ABI version 6)              Sources/SteelC (Swift, @_cdecl)
         v
 SteelResidentSolver on Metal                            Sources/SteelMetal
   + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
@@ -287,24 +287,65 @@ incomplete.
 
 ### Solve configuration
 
-`solve_mode="serial"` is the default. `solve_mode="colored"` selects the colored
-Metal step for a single world. Both modes expose the same joint state, body poses,
-and controls in the same layout. A call to `step(n)` holds the supplied controls
-for all `n` substeps. A feedback controller can call `step(1)`, read
-`joint_q.numpy()` and `joint_qd.numpy()`, then issue the next step with fresh
-forces. The solvers can produce different trajectories with the same inputs.
+`solve_mode="serial"` sweeps each world's rows in order. `solve_mode="colored"`
+uses the colored contact schedule. Independent copies share GPU dispatches across world planes, including wide scenes.
+The colored schedule uses propagation. Serial defaults to immediate response and also accepts propagation.
+`sim.contact_response` reports the resolved response. Both modes use world-major joint state, body poses and controls. `step(n)`
+holds the input for all `n` substeps.
 
-Colored mode supports programmatic models built from links with sphere, capsule,
-box and convex hull colliders, the model's ground plane, and collision filters.
-It uses its own contact generator and scene-sized capacities.
-`sim.contact_pipeline` reports `"colored"`. Synchronous stepping, full
-`set_state`, `reset` and `reset_history` use the same methods. Async steps,
-device-bound inputs, file imports, world parameters, selective state writes,
-branching and history snapshots are currently serial-only. Use the default
-contact, failure, preset, response and serial capacity arguments in colored
-mode. Both modes accept position and velocity iteration counts. Colored supports
-position and velocity drives on hinges and sliders and generalized forces
-on the model’s DOFs.
+A Python model can combine `Link(joint="d6", linear_axes=[...], angular_axes=[...])`
+with `JointAxis` drive and limit settings, or use `Link(joint="distance", limits=(lower, upper))`
+for a radial bound between frame origins. `Model.add_constraint(Mimic(follower, leader, offset, scale))`
+couples joint coordinates. `Closure("revolute", parent, child, parent_frame, child_frame)`
+constrains both anchors and aligns the frames' Z axes. `"ball"` holds their
+positions and `"fixed"` also locks their relative orientation. Indices are
+model-wide. `-1` identifies the world on a closure's parent side.
+
+`sim.mimic_rows` and `sim.loop_closures` give the per-world counts. Between steps,
+`sim.update_mimic(row, offset=..., scale=..., enabled=...)` edits one scalar row.
+`sim.update_loop_closure(index, ...)` accepts an enable flag, endpoint anchors,
+hinge axes and a weld rest quaternion. Each edit applies to all replicas and
+survives a state reset. Anchors and axes use the authored endpoint body frames.
+A world parent uses world coordinates.
+
+`load(path)` accepts a scene folder containing `scene.json` and `scene.bin`,
+as well as URDF, MJCF and USDA files. For a folder, `preset="scene"` takes
+the file's solver options, solve mode and contact response. An explicit `solve_mode` takes precedence. `Sim` still sets the timestep
+and iteration counts from its own arguments. `friction_law` accepts
+`fixed_normal`, `bisection`, `bisection_desaxce` and `coulomb_newton`.
+The spelling `bisection_de_saxce` also selects the De Saxcé law.
+A contact shape's `adhesion` is tensile force in newtons per retained point.
+Adhesive material settings require a compatible contact law. For example,
+`preset="newton", friction_law="fixed_normal", contact_regularization=0`
+selects point/patch friction with the reference regularization setting.
+
+`nesterov`, `propagation_same_articulation_rows`, `bilateral_preelimination`
+and `bilateral_include_mimics` select the corresponding solver options.
+With `contact_response="propagation"`, both schedules accept
+`propagation_same_articulation_rows=True`. Each self-contact then uses the
+combined response of the two links through their shared articulation. The
+default treats self-contacts as dense rows. Bilateral pre-elimination uses
+serial immediate response and accommodates up to eight projected rows per
+articulation.
+
+`sleeping=True` enables island sleeping. Closure and mimic owners remain awake,
+and touching dynamic bodies inherit their island's wake state. Independent
+passive islands can sleep. The Newton preset requires physical support even in
+zero gravity and uses a 0.5 s quiet time by default. `sleep_quiet_time` sets
+the threshold in seconds. An explicit `sleep_steps`
+sets a substep-count threshold. `sim.body_awake` is a synchronized Boolean array of
+shape `(worlds, links)`. Use `observables=("contact_f", "body_parent_f")` to
+capture forces. `sim.contact_forces` includes contact IDs, the witness midpoint,
+the A-to-B normal and the force on A. `sim.body_parent_f` holds each parent
+joint's force and moment at the child centre of mass, both in world axes.
+Sleeping bodies retain their last solved reaction. A world reset clears that
+world's force observations until another step.
+
+Colored mode uses its own contact generator and capacities. It accepts
+programmatic and imported models, synchronous controls, state writes and
+masked resets. Device-bound step inputs, asynchronous steps, world parameter
+randomization, branching and history snapshots use the serial backend. An
+incompatible explicit solve request raises an error.
 
 For serial mode, `contact_response` is Newton's `articulated_contact_response`:
 `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"` (body-space rows
@@ -330,7 +371,7 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 | Exception | When | State afterwards |
 | --- | --- | --- |
 | `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, unknown configuration value, closed sim | Unchanged |
-| `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
+| `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 256 joints or 256 DOFs in one serial articulation; a free root counts 6) | No sim is created |
 | `CapacityError` | Constraint rows exceeded `max_rows_per_world`, or contact pairs exceeded `max_contact_pairs_per_world` (strict policy). The message names the worlds and the demand. | Those worlds are failed |
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
 | `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
@@ -579,13 +620,12 @@ as authored); USD joints say how bodies attach. `scale` multiplies every length 
 Errors are typed and carry `.element`: `AssetError` (unreadable or malformed file, missing mesh,
 unknown joint type; the element is the file element, for example `robot/joint[@name='elbow']`),
 `UnsupportedFeatureError` (a subclass of `UnsupportedModelError`: a feature the solver cannot
-represent, such as a mimic joint; the element is the description path, for example
+represent, such as a self-referential mimic joint; the element is the description path, for example
 `joints[2] (j2).mimic`; `lenient=True` approximates instead and lists it in `import_report` with
 kind `"approximated"`), `NotAvailableError` (no importer for the suffix). Supported features per
 format and what each ignores: Documentation/Assets.md.
 
-Newton scene folders (`scene.json` + `scene.bin`) are not loaded by this package; their reader
-and adapter belong to the interop tooling.
+Newton scene folders load through the native scene reader. Pass the directory or its `scene.json` file.
 
 ## Controllers
 
@@ -673,7 +713,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` (ABI version 5) is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 6) is the full contract. In short:
 
 ```c
 steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc{..., name, joint_name})

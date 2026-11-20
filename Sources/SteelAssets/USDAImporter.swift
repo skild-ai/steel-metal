@@ -402,6 +402,12 @@ struct USDABuilder {
         }
         var shape = SceneDescription.Shape(name: prim.path, body: body, pose: local, geometry: geometry)
         shape.color = color
+        if let authored = prim.attribute("newton:steel:adhesion") {
+            guard let force = authored.number, force >= 0, force <= Double(Float.greatestFiniteMagnitude) / 2 else {
+                throw invalid(prim, "newton:steel:adhesion", "must be finite and non-negative [N]")
+            }
+            shape.adhesion = force
+        }
         if let material = prim.relationship("material:binding:physics")?.first.flatMap({ primByPath[$0] }) {
             if let mu = material.attribute("physics:dynamicFriction")?.number { shape.material.friction = mu }
             if let e = material.attribute("physics:restitution")?.number { shape.material.restitution = e }

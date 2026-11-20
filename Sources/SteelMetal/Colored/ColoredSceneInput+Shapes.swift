@@ -69,8 +69,12 @@ extension ColoredSceneInput.Options {
     /// serial solver's count of quiet steps before sleep into a time.
     public init(_ solver: SteelOptions, stepDuration: Double) {
         self.init()
+        momentum = solver.nesterovMomentum
+        propagationSameArticulationRows = solver.propagationSameArticulationRows
+        observables = solver.observables
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
+        frictionMode = ColoredSceneInput.FrictionMode(rawValue: Int(solver.frictionModel.coupledMode)) ?? .fixedNormal
         frictionAnchorBeta = Double(solver.frictionAnchorBeta)
         contactReductionPolicy = solver.contactReductionPolicy
         bodyPairCellSize = Double(solver.contactReductionCellSize)
@@ -89,9 +93,11 @@ extension ColoredSceneInput.Options {
         relaxation = Double(solver.omega)
         speculativeScale = Double(solver.contactSpeculativeScale)
         velocityIterations = Double(solver.velocityIterations)
+        activeVelocityDrives = solver.activeVelocityDrives
         sleeping = solver.sleepEnabled
+        sleepRequiresPhysicalSupport = solver.sleepRequiresPhysicalSupport
         sleepLinearThreshold = Double(solver.sleepLinearSpeed)
         sleepAngularThreshold = Double(solver.sleepAngularSpeed)
-        sleepQuietTime = Double(solver.sleepSteps) * stepDuration
+        sleepQuietTime = solver.sleepQuietTime.map(Double.init) ?? Double(solver.sleepSteps) * stepDuration
     }
 }

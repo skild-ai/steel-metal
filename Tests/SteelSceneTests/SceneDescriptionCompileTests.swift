@@ -114,9 +114,33 @@ final class SceneDescriptionCompileTests: XCTestCase {
         }
     }
 
+    func testPrescribedLoopParentKeepsItsOwnArticulation() throws {
+        var d = SceneDescription(name: "prescribed loop parent")
+        d.solver.options = .newtonSteel
+        d.solver.options.enableBilateralPreelimination = true
+        d.bodies = ["driver", "slider"].map { .box(name: $0, mass: 1, halfExtents: SIMD3(repeating: 0.1)) }
+        d.bodies[0].kinematic = true
+        d.joints = [
+            .free("driver", child: 0, pose: .identity),
+            .init(name: "slide", kind: .prismatic, parent: nil, child: 1),
+            .init(name: "closure", kind: .ball, parent: 0, child: 1),
+        ]
+        d.joints[0].sourceArticulation = 0
+        d.joints[1].sourceArticulation = 0
+        d.joints[2].isLoopClosure = true
+        let compiled = try SceneCompiler.compile(d)
+        XCTAssertEqual(compiled.model.articulationCount, 2)
+        XCTAssertEqual(compiled.model.closureBodyA, [0])
+        XCTAssertEqual(compiled.model.closureBodyB, [1])
+        XCTAssertFalse(compiled.options.enableBilateralPreelimination)
+        XCTAssertEqual(compiled.issues.map(\.location), ["solver.enable_bilateral_preelimination"])
+    }
+
     func testUnsupportedFeaturesAreNamed() throws {
         var d = droppedBox([])
         d.bodies[0].kinematic = true
+        XCTAssertTrue(try SceneCompiler.compile(d).issues.isEmpty)
+        d.joints = [.init(name: "hinge", kind: .revolute, parent: nil, child: 0)]
         XCTAssertThrowsError(try SceneCompiler.compile(d)) {
             XCTAssertEqual(($0 as? SceneCompileError)?.feature, .kinematicBody)
         }

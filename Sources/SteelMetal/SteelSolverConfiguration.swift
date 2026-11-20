@@ -63,12 +63,93 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
 }
 
 extension SteelModel {
+    static let bilateralRowCapacity = 8
+
+    /// Newton classifies only a single world-rooted FREE joint as a free rigid body.
+    func usesFreeRigidContactRoute(body: Int) -> Bool {
+        let art = Int(jointArticulation[body])
+        return articulationRootIsFree[art] != 0 && articulationJointStart[art + 1] - articulationJointStart[art] == 1
+    }
+
     /// Reasons this model cannot use the propagation response, or nil.
     /// Newton rejects loop-closing joints with propagation as well.
     func propagationUnsupportedReason() -> String? {
         if !closureBodyA.isEmpty {
             return "loop-closing joints are not supported with articulated contact response 'propagation' "
                 + "(Newton raises NotImplementedError for the same case)"
+        }
+        return nil
+    }
+
+    /// A mimic row needs an independent scalar coordinate and its corresponding DOF on each side.
+    func mimicUnsupportedReason() -> String? {
+        if mimicConstraints.isEmpty { return nil }
+        let owners = dofJoint
+        for mimic in mimicConstraints {
+            guard owners.indices.contains(mimic.followerDof), owners.indices.contains(mimic.leaderDof),
+                mimic.followerDof != mimic.leaderDof, mimic.offset.isFinite, mimic.scale.isFinite
+            else { return "invalid mimic DOF indices or coefficients" }
+            let follower = Int(owners[mimic.followerDof]), leader = Int(owners[mimic.leaderDof])
+            guard SteelJointType(rawValue: jointType[follower])?.hasScalarCoordinates == true,
+                SteelJointType(rawValue: jointType[leader])?.hasScalarCoordinates == true,
+                mimic.followerCoordinate == Int(jointQStart[follower] - jointQdStart[follower]) + mimic.followerDof,
+                mimic.leaderCoordinate == Int(jointQStart[leader] - jointQdStart[leader]) + mimic.leaderDof,
+                articulationWorld[Int(jointArticulation[follower])] == articulationWorld[Int(jointArticulation[leader])]
+            else { return "mimic endpoints must be corresponding scalar coordinates and DOFs in one world" }
+        }
+        return nil
+    }
+
+    /// Checks combinations of serial solver options whose row schedules are incompatible.
+    public func serialOptionsUnsupportedReason(
+        _ options: SteelOptions, response: SteelArticulatedContactResponse
+    ) -> String? {
+        if options.nesterovMomentum && response != .immediate {
+            return "nesterov_momentum requires articulated_contact_response='immediate'"
+        }
+        if options.propagationSameArticulationRows && response != .propagation {
+            return "propagation_same_articulation_rows requires articulated_contact_response='propagation'"
+        }
+        return nil
+    }
+
+    /// A requested pre-elimination that falls back to the ordinary bilateral sweep.
+    public func bilateralPreeliminationFallbackReason(
+        _ options: SteelOptions, response: SteelArticulatedContactResponse
+    ) -> String? {
+        if !options.enableBilateralPreelimination { return nil }
+        if closureBodyA.isEmpty && (!options.bilateralPreeliminationIncludeMimics || mimicConstraints.isEmpty) {
+            return nil
+        }
+        if response != .immediate || options.velocityIterations > 0 {
+            return "enable_bilateral_preelimination requires immediate response and no velocity iterations"
+        }
+        if options.integrator != .semiImplicitEuler || options.impactModel != .steelBias {
+            return "enable_bilateral_preelimination requires Newton integration and impact bias"
+        }
+        let dofJoint = dofJoint
+        var rows = [Int](repeating: 0, count: articulationCount)
+        if options.bilateralPreeliminationIncludeMimics {
+            for mimic in mimicConstraints {
+                let a = jointArticulation[Int(dofJoint[mimic.followerDof])]
+                let b = jointArticulation[Int(dofJoint[mimic.leaderDof])]
+                guard a == b else { return "pre-eliminated mimic rows require a shared mass factor" }
+                rows[Int(a)] += 1
+            }
+        }
+        for c in closureBodyA.indices {
+            let parent = Int(closureBodyA[c]), child = Int(closureBodyB[c])
+            guard parent >= 0, bodyMotionParameters[parent].w == 0,
+                jointArticulation[parent] == jointArticulation[child] else {
+                return "pre-eliminated loop closures require both endpoints in the same dynamic articulation"
+            }
+            guard closureArmature[c] == 0, closureDamping[c] == 0 else {
+                return "pre-elimination and Steel Metal's physical loop rotor extension cannot be combined"
+            }
+            rows[Int(jointArticulation[child])] += closureLockRotation[c] != 0 ? 6 : (closureHingeAxisA[c] == .zero ? 3 : 5)
+        }
+        if rows.contains(where: { $0 > Self.bilateralRowCapacity }) {
+            return "enable_bilateral_preelimination supports up to \(Self.bilateralRowCapacity) bilateral rows per articulation"
         }
         return nil
     }

@@ -25,16 +25,24 @@ struct SteelPropVelocity {
 };
 
 inline SteelPropVelocity steel_prop_view(
-    uint gi, int dofBase, const device int* rowBlockMeta, const device int2* slotBody, device float* bodyVelocity) {
+    uint gi, int dofBase, int width, const device int* rowBlockMeta, const device int2* slotBody, device float* bodyVelocity) {
     int2 bodies = slotBody[gi];
     SteelPropVelocity view;
     view.startA = rowBlockMeta[gi * 8 + 0] - dofBase;
     view.endA = view.startA + rowBlockMeta[gi * 8 + 1];
     view.a = bodyVelocity + max(bodies.x, 0) * BLOCK_DOFS;
-    view.startB = rowBlockMeta[gi * 8 + 2] - dofBase;
+    view.startB = rowBlockMeta[gi * 8 + 2] - dofBase + width;
     view.b = bodyVelocity + max(bodies.y, 0) * BLOCK_DOFS;
     return view;
 }
+
+// Within a private row view, reserve a separate index range for the second
+// endpoint. This distinguishes the two copies even if they share an articulation.
+struct SteelPropMeta {
+    const device int* data;
+    int width;
+    int operator[](uint i) const { return data[i] + ((i & 7u) == 2u ? width : 0); }
+};
 
 inline bool steel_prop_first_tangent(int i, int m, uint w, const device int* rowType, const device int* rowParent) {
     uint gi = w * MAX_ROWS + i;
@@ -44,10 +52,9 @@ inline bool steel_prop_first_tangent(int i, int m, uint w, const device int* row
            && (t == ROW_FRICTION ? i == rowParent[gi] + 1 : rowType[gi - 1] != ROW_ROLLING);
 }
 
-// Per-world stride of the rows-by-articulation table: nD + 1 starts (a world
-// has at most nD articulations with coordinates), then two entries per row.
-inline int steel_prop_rows_by_art_stride(int nD) {
-    return nD + 1 + 2 * MAX_ROWS;
+// A start per articulation (including zero-DOF trees), then two entries per row.
+inline int steel_prop_rows_by_art_stride(int artCount) {
+    return artCount + 1 + 2 * MAX_ROWS;
 }
 
 // One thread per world: classify rows, count the contact-bearing bodies that
@@ -100,7 +107,7 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         int a1 = b1 >= 0 ? jointArticulation[bodyJoint[b1]] : -1;
         // Two links of one articulation share one block: keep it dense
         // (Newton's propagation_same_articulation_rows=False).
-        if (a0 >= 0 && a0 == a1)
+        if (a0 >= 0 && a0 == a1 && P.propagationSameArticulationRows == 0)
             continue;
         int2 s = int2(b0 >= 0 ? b0 : b1, (b0 >= 0 && b1 >= 0) ? b1 : -1);
         int w0 = rowBlockMeta[gi * 8 + 1], w1 = rowBlockMeta[gi * 8 + 3];
@@ -129,6 +136,18 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         int2 s = slotBody[gi];
         if (s.x == PROP_DENSE)
             continue;
+        if (s.x >= 0 && s.y >= 0 && rowBlockMeta[gi * 8] == rowBlockMeta[gi * 8 + 2]) {
+            const device float* y = rowY + gi * ROW_STRIDE;
+            device float* split = rowYSplit + gi * ROW_STRIDE;
+            int width = rowBlockMeta[gi * 8 + 1];
+            for (int k = 0; k < width; k++) {
+                float response = y[k] + y[BLOCK_DOFS + k];
+                split[k] = response;
+                split[BLOCK_DOFS + k] = response;
+            }
+            rowDiagSplit[gi] = rowDiag[gi];
+            continue;
+        }
         float diag = rowDiag[gi];
         for (int slot = 0; slot < 2; slot++) {
             int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
@@ -213,11 +232,11 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
     // before slot 1): the ordered applies walk only these instead of every
     // row of the world for every coordinate.
     {
-        const int nD = int(P.dofCount / P.worldCount), dofBase = int(w) * nD;
-        device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(nD);
-        device int* entries = starts + nD + 1;
-        const int firstArt = jointArticulation[dofJoint[dofBase]];
-        for (int k = 0; k <= nD; k++)
+        const int artCount = int(P.articulationCount / P.worldCount);
+        device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artCount);
+        device int* entries = starts + artCount + 1;
+        const int firstArt = int(w) * artCount;
+        for (int k = 0; k <= artCount; k++)
             starts[k] = 0;
         for (int i = 0; i < m; i++) {
             uint gi = w * MAX_ROWS + i;
@@ -227,7 +246,7 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
                 starts[jointArticulation[dofJoint[rowBlockMeta[gi * 8 + slot * 2]]] - firstArt + 1] += 1;
             }
         }
-        for (int k = 0; k < nD; k++)
+        for (int k = 0; k < artCount; k++)
             starts[k + 1] += starts[k];
         for (int i = 0; i < m; i++) {
             uint gi = w * MAX_ROWS + i;
@@ -238,7 +257,7 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
                 entries[starts[art]++] = (i << 1) | slot;
             }
         }
-        for (int k = nD; k > 0; k--)
+        for (int k = artCount; k > 0; k--)
             starts[k] = starts[k - 1];
         starts[0] = 0;
     }
@@ -262,6 +281,7 @@ template <typename Select>
 inline void steel_prop_apply_rows(uint w,
                                   int dofBase,
                                   int nD,
+                                  int artCount,
                                   uint tid,
                                   uint threads,
                                   const device int* rowBlockMeta,
@@ -270,9 +290,9 @@ inline void steel_prop_apply_rows(uint w,
                                   const device int* rowsByArticulation,
                                   const device int* dofArticulation,
                                   Select select) {
-    const device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(nD);
-    const device int* entries = starts + nD + 1;
-    const int firstArt = dofArticulation[dofBase];
+    const device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artCount);
+    const device int* entries = starts + artCount + 1;
+    const int firstArt = int(w) * artCount;
     for (int d = int(tid); d < nD; d += int(threads)) {
         const int art = dofArticulation[dofBase + d] - firstArt;
         float value = v[d];
@@ -350,6 +370,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     if (m == 0)
         return;
     const int nD = int(P.dofCount / P.worldCount);
+    const int artCount = int(P.articulationCount / P.worldCount);
     const int dofBase = int(w) * nD;
     device float* v = vOut + dofBase;
     const uint base = w * MAX_ROWS;
@@ -366,7 +387,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     if (P.velocityPass == 0 && P.positionPhase == 0) {
         // Realize seeded impulses with the exact response.
         SteelPropWarm warm{rowLambda, base};
-        steel_prop_apply_rows(w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
+        steel_prop_apply_rows(w, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
                               warm);
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -408,16 +429,17 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 continue;
             }
             int end = steel_unit_end(i, m, w, rowType, rowParent);
-            SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
+            SteelPropVelocity view = steel_prop_view(gi, dofBase, nD, rowBlockMeta, slotBody, bodyVelocity);
+            SteelPropMeta meta{rowBlockMeta, nD};
             while (i < end)
-                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowYSplit, rowDiagSplit,
+                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, meta, rowJ, rowYSplit, rowDiagSplit,
                                         rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
                                         rowStaticMu, patchAnchors, view, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Tree propagation: the sweep's impulse change with the exact response.
         SteelPropDelta delta{rowLambda, lambdaStart, slotBody, base};
-        steel_prop_apply_rows(w, dofBase, nD, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
+        steel_prop_apply_rows(w, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
                               delta);
         threadgroup_barrier(mem_flags::mem_device);
         for (int i = 0; i < m; i++) {

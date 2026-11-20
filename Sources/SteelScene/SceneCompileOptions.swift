@@ -16,8 +16,8 @@ public enum SceneContactSource: String, Sendable, CaseIterable, Equatable {
 /// result.
 public struct SceneCompileOptions: Sendable {
     /// Strict (default): the first unsupported feature throws `SceneCompileError.unsupported`.
-    /// Lenient: approximable features are approximated (DISTANCE -> FREE as sim.js does, mixed gaps
-    /// -> the largest, oversized hulls reduced, ...) and every such decision is listed in
+    /// Lenient compilation can use the largest of several built-in contact gaps or reduce
+    /// oversized hulls. Each approximation is listed in
     /// `CompiledScene.issues`. Features with no approximation at all (topology the tree cannot
     /// hold, CABLE joints, ...) throw in both modes.
     public var lenient: Bool

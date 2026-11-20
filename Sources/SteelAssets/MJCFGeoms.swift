@@ -6,7 +6,7 @@ extension MJCFBuilder {
     static let geomAttributes: Set<String> = [
         "name", "class", "type", "size", "pos", "quat", "axisangle", "euler", "xyaxes", "zaxis", "fromto", "mesh",
         "rgba", "material", "friction", "contype", "conaffinity", "condim", "density", "mass", "group", "margin",
-        "gap", "solref", "solimp", "priority", "solmix",
+        "gap", "adhesion", "solref", "solimp", "priority", "solmix",
     ]
 
     struct GeomShape {
@@ -167,7 +167,14 @@ extension MJCFBuilder {
             report.convert(path, "condim", "frictionless contact (condim 1) collides with friction 0")
             s.material.friction = 0
         }
-        if let margin = try a.number("margin") { s.gap = max(margin, 0) }
+        if let gap = try a.number("gap") { s.gap = max(gap, 0) }
+        else if let margin = try a.number("margin") { s.gap = max(margin, 0) }
+        if let force = try a.number("adhesion") {
+            guard force >= 0 && force <= Double(Float.greatestFiniteMagnitude) / 2 else {
+                throw a.invalid("adhesion", "must be finite and non-negative [N]")
+            }
+            s.adhesion = force
+        }
         s.color = color
         if let mesh = shape.mesh {
             s.visible = false

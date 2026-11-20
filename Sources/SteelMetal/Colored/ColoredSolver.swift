@@ -110,6 +110,8 @@ public final class ColoredSolver {
     public let batchWorlds: Int
     private let queue: MTLCommandQueue
     private var buffers: [ColoredBuffer: MTLBuffer] = [:]
+    private var observationTimeStep: Float = 0
+    private var observationWorlds: Set<Int> = []
     private let jointResponse: MTLBuffer
     /// Every body's twist after the last substep, every body's twist at the last detection, and
     /// the path that twist gives each body's centre
@@ -126,8 +128,8 @@ public final class ColoredSolver {
     private var loopDispatches: [ColoredStage: Dispatch] = [:]
     /// Threadgroups of 256 threads an M5 runs at once: a loop dispatched over more only queues.
     private static let concurrentGroups = 32
-    /// The stage being encoded, for `run`, and the parts' times while `stepProfiledParts` runs.
-    private var sequenced: (bindings: [(index: Int, buffer: MTLBuffer)], slot: Int) = ([], 0)
+    /// The parameter slot shared by the parts of a sequenced stage.
+    private var sequencedParameterSlot = 0
     private var partSeconds: [String: (seconds: Double, dispatches: Int)]?
     private var partError: Error?
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
@@ -153,6 +155,8 @@ public final class ColoredSolver {
     private(set) var initialRates: [Float] = []
     private var phase: Double = 0
     private var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
+    /// Edited records from the otherwise shared scene table.
+    private var runtimeConstraintFloats: [Int: SIMD4<Float>] = [:]
     private let bodyTable: Int
     private let keepWarm: GPUKeepWarm?
 
@@ -162,12 +166,14 @@ public final class ColoredSolver {
         precondition(MemoryLayout<StepParameters>.stride == 112, "StepParameters must match StepParams in Common.metal")
         var scene = scene
         // A smaller scan covers these articulations while leaving room for other worlds.
-        if batchWorlds > 1, let articulations = scene.constants["NA"], articulations <= 256 {
+        if batchWorlds > 1, scene.constants["WIDE"] == 0,
+            let articulations = scene.constants["NA"], articulations <= 256
+        {
             scene.constants["PWG"] = 256
         }
 
-        guard batchWorlds > 0, batchWorlds == 1 || scene.constants["WIDE"] == 0 else {
-            throw ColoredSolverError.scene("independent batching requires a non-wide base scene and positive world count")
+        guard batchWorlds > 0 else {
+            throw ColoredSolverError.scene("independent batching requires a positive world count")
         }
         guard Int(scene.constants["NA"] ?? 0) <= Code.solveThreads else {
             throw ColoredSolverError.scene("solve width must cover every articulation (NA)")
@@ -239,7 +245,9 @@ public final class ColoredSolver {
             parameterStride * ColoredScenePacker.Capacity.substeps * (Self.framesInFlight + 1), "step parameters", shared: true)
 
         bodyTable = try constant("SF_BODY")
-        let shaders = ColoredShaders(constants: scene.constants)
+        var shaderConstants = scene.constants
+        if sequencesSolve && batchWorlds > 1 { shaderConstants["WIDE_BATCHED"] = 1 }
+        let shaders = ColoredShaders(constants: shaderConstants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
         let shapes = try constant("NS")
         let collision = try ColoredContactDetection(
@@ -387,42 +395,20 @@ public final class ColoredSolver {
 
     private func reset(using packed: ColoredPackedScene) {
         waitUntilIdle()
-        for (buffer, contents) in packed.buffers {
-            let target = buffers[buffer]!
-            memset(target.contents(), 0, target.length)
-            contents.initial?.withUnsafeBytes {
-                target.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, target.length))
+        for table in [ColoredBuffer.sceneFloats, .sceneWords] {
+            let buffer = buffers[table]!
+            memset(buffer.contents(), 0, buffer.length)
+            packed.buffers[table]?.initial?.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress { buffer.contents().copyMemory(from: base, byteCount: bytes.count) }
             }
         }
-        memset(jointResponse.contents(), 0, jointResponse.length)
-        memset(closureRows.contents(), 0, closureRows.length)
-        // Detection runs in the first substep, and the detection flag is set. The motion buffer
-        // starts as a detection at the initial state leaves it (Solve.metal, request_detection):
-        // each body's twist, its twist at the detection, and the position that twist carries.
-        memset(motion.contents(), 0, motion.length)
-        let bodies = scene.bodyCount
-        packed.buffers[.twists]?.initial?.withUnsafeBytes { twists in
-            for copy in 0..<2 {
-                (motion.contents() + copy * bodies * 32).copyMemory(
-                    from: twists.baseAddress!, byteCount: min(twists.count, bodies * 32))
-            }
-        }
-        for body in 0..<bodies {
-            (motion.contents() + bodies * 64 + body * 16).copyMemory(
-                from: buffers[.poses]!.contents() + body * 32, byteCount: 16)
-        }
-        buffers[.counters]!.contents().storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
-        if batchWorlds > 1 {
-            let mutable = buffers.filter { $0.key != .sceneFloats && $0.key != .sceneWords }.map(\.value)
-            for buffer in mutable + [motion] {
-                let stride = buffer.length / batchWorlds
-                for world in 1..<batchWorlds {
-                    (buffer.contents() + world * stride).copyMemory(from: buffer.contents(), byteCount: stride)
-                }
-            }
-        }
+        let sceneRecords = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for (index, value) in runtimeConstraintFloats { sceneRecords[index] = value }
+        for world in 0..<batchWorlds { resetPlane(world, using: packed) }
         narrowGroups = 1024
         frame = 0
+        observationTimeStep = 0
+        observationWorlds.removeAll()
         time = 0
         lastAdvanceGPUSeconds = nil
         substepCount = 0
@@ -430,15 +416,147 @@ public final class ColoredSolver {
         pick = nil
     }
 
+    private func resetPlane(_ world: Int, using packed: ColoredPackedScene) {
+        for (key, contents) in packed.buffers where key != .sceneFloats && key != .sceneWords {
+            let target = buffers[key]!
+            let plane = worldContents(target, world)
+            memset(plane, 0, target.length / batchWorlds)
+            contents.initial?.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress { plane.copyMemory(from: base, byteCount: bytes.count) }
+            }
+        }
+        for buffer in [jointResponse, closureRows, motion] {
+            memset(worldContents(buffer, world), 0, buffer.length / batchWorlds)
+        }
+        let bodies = scene.bodyCount, initialMotion = worldContents(motion, world)
+        let twists = worldContents(buffers[.twists]!, world)
+        for copy in 0..<2 { (initialMotion + copy * bodies * 32).copyMemory(from: twists, byteCount: bodies * 32) }
+        let poses = worldContents(buffers[.poses]!, world)
+        for body in 0..<bodies {
+            (initialMotion + bodies * 64 + body * 16).copyMemory(from: poses + body * 32, byteCount: 16)
+        }
+        worldContents(buffers[.counters]!, world).storeBytes(of: 1, toByteOffset: 12, as: UInt32.self)
+    }
+
+    private func validateResetLayout(_ packed: ColoredPackedScene) throws {
+        let layoutIndependent = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z", "PWG"])
+        guard packed.constants.filter({ !layoutIndependent.contains($0.key) }) == scene.constants.filter({ !layoutIndependent.contains($0.key) }),
+              packed.buffers.allSatisfy({ scene.buffers[$0.key]?.size == $0.value.size })
+        else { throw ColoredSolverError.scene("reset changed the packed scene layout") }
+    }
+
+    /// The number of scalar mimic rows and authored loop closures in the input's order.
+    public var mimicConstraintCount: Int { scene.mimicLayout.count }
+    public var loopClosureCount: Int { scene.loopLayout.count }
+
+    /// Edits a compiled scalar mimic between frames. In an independent batch the constraint
+    /// table is shared, so the edit applies to every replica. State resets preserve edits.
+    public func updateMimic(
+        _ index: Int, offset: Float? = nil, scale: Float? = nil, enabled: Bool? = nil
+    ) throws {
+        guard (0..<mimicConstraintCount).contains(index) else { throw SteelConstraintUpdateError.invalidMimic(index) }
+        waitUntilIdle()
+        let records = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let i = scene.mimicLayout[index]
+        var first = records[i], second = records[i + 1]
+        var record = SteelMimicParameters(offset: second.z, scale: first.w, enabled: second.w == 0)
+        try record.update(offset: offset, scale: scale, enabled: enabled)
+        first.w = record.scale
+        second.z = record.offset
+        second.w = record.enabled ? 0 : 1
+        records[i] = first
+        records[i + 1] = second
+        runtimeConstraintFloats[i] = first
+        runtimeConstraintFloats[i + 1] = second
+    }
+
+    /// Edits an authored loop closure between frames, in the input's order. Anchors and axes
+    /// use the endpoint body frames. In an independent batch the edit applies to every replica.
+    public func updateLoopClosure(
+        _ index: Int, enabled: Bool? = nil, parentAnchor: SIMD3<Float>? = nil, childAnchor: SIMD3<Float>? = nil,
+        parentHingeAxis: SIMD3<Float>? = nil, childHingeAxis: SIMD3<Float>? = nil, restRotation: simd_quatf? = nil
+    ) throws {
+        guard scene.loopLayout.indices.contains(index) else { throw SteelConstraintUpdateError.invalidLoopClosure(index) }
+        waitUntilIdle()
+        let records = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        func xyz(_ v: SIMD4<Float>) -> SIMD3<Float> { SIMD3(v.x, v.y, v.z) }
+        func store(_ i: Int, _ value: SIMD4<Float>) {
+            records[i] = value
+            runtimeConstraintFloats[i] = value
+        }
+        let identity = simd_quatf(real: 1, imag: .zero)
+        switch scene.loopLayout[index] {
+        case .dense(let slot):
+            let i = Int(scene.constants["SF_LOOP"]!) + slot * 5
+            let isHinge = records[i].w > 0.5
+            var record = SteelClosureParameters(
+                enabled: records[i + 1].w == 0, parentAnchor: xyz(records[i + 1]), childAnchor: xyz(records[i + 2]),
+                parentHingeAxis: xyz(records[i + 3]), childHingeAxis: xyz(records[i + 4]), restRotation: identity)
+            try record.update(
+                enabled: enabled, parentAnchor: parentAnchor, childAnchor: childAnchor,
+                parentHingeAxis: parentHingeAxis, childHingeAxis: childHingeAxis, restRotation: restRotation,
+                isHinge: isHinge, isWeld: false)
+            store(i + 1, SIMD4(record.parentAnchor, record.enabled ? 0 : 1))
+            store(i + 2, SIMD4(record.childAnchor, 0))
+            if isHinge {
+                store(i + 3, SIMD4(record.parentHingeAxis, 0))
+                store(i + 4, SIMD4(record.childHingeAxis, 0))
+            }
+        case .bodies(let slot):
+            let i = Int(scene.constants["SF_PIN"]!) + slot * 4
+            var head = records[i]
+            let a = Int(head.x), b = Int(head.y)
+            let parentCOM = a >= 0 ? centreOfMass(a) : .zero, childCOM = centreOfMass(b)
+            let flags = UInt32(head.z), isWeld = flags & 1 != 0, isHinge = flags & 8 != 0
+            let axis = Int(scene.constants["SF_PIN_AXIS"]!) + slot * 2
+            var record = SteelClosureParameters(
+                enabled: flags & 16 == 0, parentAnchor: xyz(records[i + 1]) + parentCOM,
+                childAnchor: xyz(records[i + 2]) + childCOM,
+                parentHingeAxis: isHinge ? xyz(records[axis]) : .zero,
+                childHingeAxis: isHinge ? xyz(records[axis + 1]) : .zero,
+                restRotation: isWeld ? simd_quatf(vector: records[i + 3]) : identity)
+            try record.update(
+                enabled: enabled, parentAnchor: parentAnchor, childAnchor: childAnchor,
+                parentHingeAxis: parentHingeAxis, childHingeAxis: childHingeAxis, restRotation: restRotation,
+                isHinge: isHinge, isWeld: isWeld)
+            head.z = Float(record.enabled ? flags & ~16 : flags | 16)
+            store(i, head)
+            if parentAnchor != nil { store(i + 1, SIMD4(record.parentAnchor - parentCOM, 0)) }
+            if childAnchor != nil { store(i + 2, SIMD4(record.childAnchor - childCOM, 0)) }
+            if isHinge {
+                store(axis, SIMD4(record.parentHingeAxis, 0))
+                store(axis + 1, SIMD4(record.childHingeAxis, 0))
+            }
+            if isWeld { store(i + 3, record.restRotation.vector) }
+            // Common.metal's ClosureRecord places the retained linear and angular impulses here.
+            let base = slot * ColoredScenePacker.closureRecords + 39
+            for world in 0..<batchWorlds {
+                let impulses = worldContents(closureRows, world).assumingMemoryBound(to: SIMD4<Float>.self)
+                impulses[base] = .zero
+                impulses[base + 1] = .zero
+            }
+        }
+    }
+
     /// Load a different initial state of the same packed model without recompiling kernels.
     public func reset(initialStateOf packed: ColoredPackedScene) throws {
-        // The spatial hash accepts positions relative to any fixed origin.
-        let origin = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z"])
-        guard packed.constants.filter({ !origin.contains($0.key) })
-                == scene.constants.filter({ !origin.contains($0.key) }),
-            packed.buffers.allSatisfy({ scene.buffers[$0.key]?.size == $0.value.size })
-        else { throw ColoredSolverError.scene("reset changed the packed scene layout") }
+        try validateResetLayout(packed)
         reset(using: packed)
+    }
+
+    /// Restore selected independent worlds atomically with respect to validation.
+    /// World clocks and unselected contact histories retain their current values.
+    public func reset(worlds: [Int: ColoredPackedScene]) throws {
+        for (world, packed) in worlds {
+            guard (0..<batchWorlds).contains(world) else { throw ColoredSolverError.scene("invalid world index") }
+            try validateResetLayout(packed)
+            guard packed.buffers[.sceneFloats] == scene.buffers[.sceneFloats],
+                  packed.buffers[.sceneWords] == scene.buffers[.sceneWords]
+            else { throw ColoredSolverError.scene("independent states must share the same model tables") }
+        }
+        waitUntilIdle()
+        for (world, packed) in worlds { resetPlane(world, using: packed) }
+        invalidateForceObservations(worlds: worlds.keys)
     }
 
     /// The buffer holding body poses: for body b, its centre of mass at float4 index `2 b` and its
@@ -449,6 +567,21 @@ public final class ColoredSolver {
         precondition((0..<batchWorlds).contains(world))
         return buffer.contents() + world * (buffer.length / batchWorlds)
     }
+    /// Body flags in scene order, read after the last GPU step completes.
+    public func bodyAwake(world: Int = 0) -> [Bool] {
+        guard scene.constants["SLEEP"] == 1 else { return Array(repeating: true, count: scene.bodyCount) }
+        let records = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let firstBody = bodyTable
+        let firstSleep = Int(scene.constants["A_SLP"]!)
+        let state = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
+        return (0..<scene.bodyCount).map { body in
+            let record = records[firstBody + body * 8]
+            let articulation = Int(record.z)
+            let node = articulation >= 0 ? scene.bodyCount + articulation : body
+            return state[firstSleep + node * 4 + 1] == 0
+        }
+    }
+
     public func bodyPoses(world: Int) -> [Float] {
         let p = worldContents(poses, world).assumingMemoryBound(to: Float.self)
         return Array(UnsafeBufferPointer(start: p, count: scene.bodyCount * 8))
@@ -646,6 +779,7 @@ public final class ColoredSolver {
         }
         keepWarm?.frameStarted()
         commands.commit()
+        recordObservationClock()
         frame += 1
         phase += frameDuration
         time += frameDuration
@@ -691,6 +825,7 @@ public final class ColoredSolver {
                 seconds[dispatch.stage, default: 0] += commands.gpuEndTime - commands.gpuStartTime
             }
         }
+        recordObservationClock()
         frame += 1
         phase += frameDuration
         time += frameDuration
@@ -722,7 +857,15 @@ public final class ColoredSolver {
         }.max() ?? 0
         let wanted = lastPairs == 0 ? 1024 : lastPairs + lastPairs / 4 + 32
         narrowGroups = min(max(wanted, 64), scene.capacity.pairs)
-        let contacts = Int(words[5]), colors = Int(words[6]), exactColors = Int(words[13])
+        var contacts = Int(words[5]), colors = Int(words[6]), exactColors = Int(words[13])
+        if sequencesSolve && batchWorlds > 1 {
+            for world in 1..<batchWorlds {
+                let stats = worldContents(buffers[.statistics]!, world).assumingMemoryBound(to: UInt32.self)
+                contacts = max(contacts, Int(stats[5]))
+                colors = max(colors, Int(stats[6]))
+                exactColors = max(exactColors, Int(stats[13]))
+            }
+        }
         let widest = Self.concurrentGroups, threads = Code.wideThreads
         if contacts > 0 { updateGroups = min(max(2 * contacts / threads, 1), widest) }
         if colors > 0 {
@@ -767,7 +910,7 @@ public final class ColoredSolver {
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
-        sequenced = (dispatch.bindings, slot)
+        sequencedParameterSlot = slot
         guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, parameterSlot: slot, into: encoder) }
         switch dispatch.stage {
         case .contactReduce: encodeSequencedReduce(dispatch, loops, into: encoder)
@@ -791,13 +934,13 @@ public final class ColoredSolver {
                 partError = ColoredSolverError.device("could not encode profiling dispatch for \(dispatch.stage.rawValue) \(name)")
                 return
             }
-            for binding in sequenced.bindings { own.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-            own.setBuffer(parameters, offset: sequenced.slot * parameterStride, index: 15)
+            for binding in dispatch.bindings { own.setBuffer(binding.buffer, offset: 0, index: binding.index) }
+            own.setBuffer(parameters, offset: sequencedParameterSlot * parameterStride, index: 15)
             dispatch.strides.withUnsafeBytes { own.setBytes($0.baseAddress!, length: $0.count, index: 20) }
             own.setComputePipelineState(dispatch.pipeline)
             own.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
             own.dispatchThreadgroups(
-                MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+                MTLSize(width: groups, height: 1, depth: batchWorlds), threadsPerThreadgroup: dispatch.threads)
             own.endEncoding()
             commands.commit()
             commands.waitUntilCompleted()
@@ -813,7 +956,7 @@ public final class ColoredSolver {
         encoder.setComputePipelineState(dispatch.pipeline)
         encoder.setBytes(&step, length: MemoryLayout<Step>.size, index: 16)
         encoder.dispatchThreadgroups(
-            MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: dispatch.threads)
+            MTLSize(width: groups, height: 1, depth: batchWorlds), threadsPerThreadgroup: dispatch.threads)
     }
     private func run(_ dispatch: Dispatch, part: UInt32, groups: Int = 1, into encoder: MTLComputeCommandEncoder) {
         run(dispatch, (part, UInt32(groups)), groups: groups, name: "part \(part)", into: encoder)
@@ -929,8 +1072,8 @@ public final class ColoredSolver {
             encoder.setBytes(&count, length: 4, index: 16)
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
         }
-        // A viewer pull belongs to world zero. Only prepare and solve consume it.
-        // Bind the other replicas as a contiguous batch starting at plane one.
+        // The non-sequenced shaders take one parameter block. Bind the viewer
+        // pull on plane zero and the unpicked block on the remaining planes.
         if pick != nil, batchWorlds > 1, dispatch.stage == .prepare || dispatch.stage == .solve {
             groups!.depth = 1
             encoder.dispatchThreadgroups(groups!, threadsPerThreadgroup: dispatch.threads)
@@ -991,6 +1134,110 @@ public enum ColoredSolverError: Error, CustomStringConvertible {
         switch self {
         case .device(let what): return "colored solver: \(what)"
         case .scene(let what), .capacity(let what): return "colored solver: \(what)"
+        }
+    }
+}
+
+extension ColoredSolver {
+    private func observationConstant(_ name: String) -> Int { Int(scene.constants[name] ?? 0) }
+
+    private func recordObservationClock() {
+        guard scene.constants["OBSERVE"] == 1 else { return }
+        observationTimeStep = Float(frameDuration / Double(substeps))
+        observationWorlds = Set(0..<batchWorlds)
+    }
+
+    func invalidateForceObservations(worlds: some Sequence<Int>) {
+        observationWorlds.subtract(worlds)
+    }
+
+    /// Contact force on side A. Calls wait for the most recently submitted frame.
+    /// Rows and witnesses come from that frame's last substep, before integration.
+    public func contactForces() -> [SteelContactForce] {
+        guard scene.constants["OBS_CONTACT"] == 1, observationTimeStep > 0 else { return [] }
+        waitUntilIdle()
+        var result: [SteelContactForce] = []
+        for world in 0..<batchWorlds where observationWorlds.contains(world) {
+            forEachContactForce(world: world) { ids, a, b, point, normal, force in
+                let base = world * scene.bodyCount
+                result.append(SteelContactForce(
+                    world: world, bodyA: a >= 0 ? base + a : -1,
+                    bodyB: b >= 0 ? base + b : -1,
+                    shapeA: Int(ids.y), shapeB: Int(ids.z), feature: ids.w,
+                    point: point, normal: normal, wrench: SteelSpatialForce(force: force)))
+            }
+        }
+        return result
+    }
+
+    /// Inbound joint force and torque about each body's start-of-substep centre
+    /// of mass, in world axes. A sleeping articulation keeps its last valid result.
+    /// Output is in batch-plane then packed-body order.
+    public func bodyParentForces() -> [SteelSpatialForce] {
+        guard scene.constants["OBS_PARENT"] == 1, observationTimeStep > 0 else { return [] }
+        waitUntilIdle()
+        let bodyTable = observationConstant("SF_BODY")
+        let sceneRecords = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let output = observationConstant("A_OBREACT")
+        return (0..<batchWorlds).flatMap { world in
+            let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
+            return (0..<scene.bodyCount).map { body in
+                let link = Int(sceneRecords[bodyTable + 8 * body].w)
+                guard link >= 0, observationWorlds.contains(world) else { return SteelSpatialForce() }
+                return SteelSpatialForce(force: vector3(art, output + 6 * link + 3),
+                                         torque: vector3(art, output + 6 * link))
+            }
+        }
+    }
+
+    private func vector3(_ source: UnsafePointer<Float>, _ offset: Int) -> SIMD3<Float> {
+        SIMD3(source[offset], source[offset + 1], source[offset + 2])
+    }
+
+    private func forEachContactForce(
+        world: Int, _ action: (SIMD4<UInt32>, Int, Int, SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) -> Void
+    ) {
+        let s = worldContents(buffers[.schedule]!, world).assumingMemoryBound(to: UInt32.self)
+        let c = worldContents(buffers[.contacts]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
+        let rows = worldContents(buffers[.rows]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
+        let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
+        let f = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let meta = observationConstant("S_META"), maxContacts = observationConstant("MAXC")
+        let contactCount = min(Int(s[meta + 2]), maxContacts)
+        let units = min(Int(s[meta]), observationConstant("MAXU"))
+        let rowCount = min(Int(s[observationConstant("S_USTART") + units]), maxContacts)
+        let stride = observationConstant("ROWS"), rowToContact = observationConstant("S_RCON")
+        let dt = observationTimeStep
+
+        func idsOf(_ contact: Int) -> (SIMD4<UInt32>, Int, Int) {
+            let record = c[contact * 5 + 2]
+            var ids = SIMD4(record.x.bitPattern, record.y.bitPattern, record.z.bitPattern, record.w.bitPattern)
+            let a = Int(ids.x & 65535) - 1, b = Int(ids.x >> 16) - 1
+            let shapeBase = observationConstant("SF_SHAPE")
+            if Int(f[shapeBase + Int(ids.y) * 7].x) != a { (ids.y, ids.z) = (ids.z, ids.y) }
+            return (ids, a, b)
+        }
+
+        for i in 0..<rowCount {
+            let o = i * stride, contact = Int(s[rowToContact + i])
+            guard contact < contactCount, rows[o + 1].w != 1e30 else { continue }
+            let (ids, a, b) = idsOf(contact)
+            let n = rows[o].steelXYZ, t1 = rows[o + 1].steelXYZ, t2 = rows[o + 2].steelXYZ
+            let lambda = rows[o + 6]
+            let force = -(n * lambda.x + t1 * lambda.y + t2 * lambda.z) / dt
+            action(ids, a, b, c[contact * 5].steelXYZ, n, force)
+        }
+        let denseCount = min(Int(s[meta + 3]), observationConstant("MAXDENSE"))
+        for i in 0..<denseCount {
+            let o = observationConstant("A_DENSE") + i * observationConstant("DPS")
+            let observed = art[o + observationConstant("DOBS")]
+            guard observed >= 0, observed < Float(contactCount) else { continue }
+            let contact = Int(observed)
+            let (ids, a, b) = idsOf(contact)
+            let n = vector3(art, o + 18), t1 = vector3(art, o + 12), t2 = vector3(art, o + 15)
+            let l = vector3(art, o + 9)
+            let point = c[contact * 5].steelXYZ
+            action(ids, a, b, point, n, -(n * l.x + t1 * l.y + t2 * l.z) / dt)
         }
     }
 }

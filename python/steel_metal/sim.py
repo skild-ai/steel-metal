@@ -211,8 +211,8 @@ class Sim:
     y, z, w), [worlds, links_per_world, 4]. Controls (inputs, caller-owned):
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
 
-    ``solve_mode="serial"`` sweeps each world's rows in order. Single-world
-    ``solve_mode="colored"`` runs independent contacts together. Both use the
+    ``solve_mode="serial"`` sweeps each world's rows in order.
+    ``solve_mode="colored"`` runs independent contacts together and batches compatible worlds. Both use the
     same synchronous control and pose buffers: ``step(n)`` holds inputs across
     all n substeps, and ``step(1)`` exposes the state for the next control update.
     See Documentation/PythonAPI.md for colored mode's feature limits.
@@ -245,15 +245,25 @@ class Sim:
 
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0,
-                 contact_response: str = "immediate", preset: str = "default", on_failure: str = "raise",
+                 contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
-                 solve_mode: str = "serial"):
+                 solve_mode: Optional[str] = None, friction_law: str = "preset", nesterov: Optional[bool] = None,
+                 propagation_same_articulation_rows: Optional[bool] = None, bilateral_preelimination: Optional[bool] = None,
+                 bilateral_include_mimics: Optional[bool] = None, sleeping: Optional[bool] = None, sleep_steps: Optional[int] = None,
+                 sleep_linear_speed: Optional[float] = None, sleep_angular_speed: Optional[float] = None,
+                 sleep_quiet_time: Optional[float] = None,
+                 contact_regularization: Optional[float] = None, observables=()):
+        if contact_response is None:
+            contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
                                    ("contacts", contacts, native.CONTACTS),
+                                   ("friction_law", friction_law, native.FRICTION_LAW),
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
             if value not in table:
                 raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
+        if solve_mode is None:
+            solve_mode = getattr(model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
         if solve_mode not in ("serial", "colored"):
             raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
         create = native.lib.steel_sim_create
@@ -271,6 +281,29 @@ class Sim:
         desc = native.SimDesc()
         native.lib.steel_sim_desc_init(ctypes.byref(desc))
         desc.worlds = int(worlds)
+        if sleep_steps is not None and not 1 <= sleep_steps <= 0xffffffff:
+            raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
+        if sleep_quiet_time is not None:
+            if not np.isfinite(sleep_quiet_time) or sleep_quiet_time < 0 or sleep_steps is not None:
+                raise InvalidArgumentError("sleep_quiet_time requires nonnegative seconds and no sleep_steps override")
+            desc.sleep_quiet_time = sleep_quiet_time
+        if contact_regularization is not None:
+            if not np.isfinite(contact_regularization) or contact_regularization < 0:
+                raise InvalidArgumentError("contact_regularization must be finite and nonnegative")
+            desc.contact_regularization = contact_regularization
+        names = {observables} if isinstance(observables, str) else set(observables)
+        unknown = names - {"contact_f", "body_parent_f", "body_awake"}
+        if unknown:
+            raise InvalidArgumentError(f"unknown observables: {sorted(unknown)}")
+        desc.observables = int("contact_f" in names) | (int("body_parent_f" in names) << 1)
+        desc.friction_law = native.FRICTION_LAW[friction_law]
+        for name, value in (("nesterov", nesterov), ("propagation_same_articulation_rows", propagation_same_articulation_rows),
+                            ("bilateral_preelimination", bilateral_preelimination), ("bilateral_include_mimics", bilateral_include_mimics),
+                            ("sleeping", sleeping), ("sleep_linear_speed", sleep_linear_speed), ("sleep_angular_speed", sleep_angular_speed)):
+            if value is not None:
+                setattr(desc, name, value)
+        if sleep_steps is not None:
+            desc.sleep_steps = sleep_steps
         desc.dt = float(dt)
         desc.contact_response = native.CONTACT_RESPONSE[contact_response]
         desc.options_preset = native.PRESET[preset]
@@ -300,13 +333,17 @@ class Sim:
         finally:
             model._release(model_handle)
         self._handle = handle
+        mimic_rows, loop_closures = ctypes.c_uint32(), ctypes.c_uint32()
+        native.check(native.lib.steel_sim_constraint_counts(self._handle, ctypes.byref(mimic_rows), ctypes.byref(loop_closures)))
+        self.mimic_rows, self.loop_closures = mimic_rows.value, loop_closures.value
         self.solve_mode = solve_mode
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
         self.world_parameters = world_parameters
         self.substeps = int(substeps)
-        self.contact_response, self.preset, self.on_failure = contact_response, preset, on_failure
+        self.preset, self.on_failure = preset, on_failure
         info = self._info()
+        self.contact_response = {0: "immediate", 1: "propagation"}[info.contact_response]
         self.worlds = int(info.worlds)
         self.coords_per_world = int(info.coords_per_world)
         self.dofs_per_world = int(info.dofs_per_world)
@@ -614,6 +651,35 @@ class Sim:
             native.check(native.lib.steel_sim_reset(
                 self._handle, flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), flags.shape[0]))
 
+    def update_mimic(self, row: int, *, offset=None, scale=None, enabled=None) -> None:
+        """Edit a scalar mimic row in every replica. Omitted fields retain their values."""
+        self._check_open()
+        if not 0 <= row < self.mimic_rows:
+            raise InvalidArgumentError("mimic row index is out of range")
+        def scalar(value):
+            return None if value is None else ctypes.byref(ctypes.c_float(value))
+        native.check(native.lib.steel_sim_update_mimic(
+            self._handle, row, scalar(offset), scalar(scale), -1 if enabled is None else int(enabled)))
+
+    def update_loop_closure(self, index: int, *, enabled=None, parent_anchor=None, child_anchor=None,
+                            parent_hinge_axis=None, child_hinge_axis=None, rest_rotation=None) -> None:
+        """Edit a loop in every replica. Endpoint vectors use authored body frames, or world axes for a
+        world parent. A weld's xyzw rest rotation maps its child body frame into its parent body frame."""
+        self._check_open()
+        if not 0 <= index < self.loop_closures:
+            raise InvalidArgumentError("loop closure index is out of range")
+        def vector(value, length):
+            if value is None:
+                return None
+            a = np.asarray(value, dtype=np.float32)
+            if a.shape != (length,):
+                raise InvalidArgumentError(f"expected a vector of length {length}")
+            return (ctypes.c_float * length)(*a)
+        native.check(native.lib.steel_sim_update_loop_closure(
+            self._handle, index, -1 if enabled is None else int(enabled), vector(parent_anchor, 3),
+            vector(child_anchor, 3), vector(parent_hinge_axis, 3), vector(child_hinge_axis, 3),
+            vector(rest_rotation, 4)))
+
     def reset_history(self, mask=None) -> None:
         """Newton's ``SolverSteel.reset(state, world_mask)``: clear the solver
         history (warm starts, friction anchors, row impulses, ...) of the
@@ -707,6 +773,58 @@ class Sim:
             indices = self._indices(worlds)
             native.check(native.lib.steel_sim_restore(self._handle, snapshot._handle, self._uint32_pointer(indices),
                                                       indices.size))
+
+    # -- observables ------------------------------------------------------
+    @property
+    def contact_forces(self) -> np.ndarray:
+        """Retained contact rows of the latest substep, as a structured array.
+
+        Body IDs index the flattened world-major body array. Static sides use -1.
+        Shape IDs follow the collision producer's shape table.
+        Native serial collision uses -1 for unavailable shape IDs. The witness
+        midpoint is in the simulation coordinates of its world before integration.
+        The normal points from A to B and the force is on A.
+        """
+        self._check_open()
+        count = ctypes.c_uint64()
+        read = native.lib.steel_sim_get_contact_forces
+        native.check(read(self._handle, None, 0, ctypes.byref(count)))
+        rows = np.empty(count.value, dtype=np.dtype(native.ContactForce))
+        if rows.size:
+            native.check(read(self._handle, rows.ctypes.data_as(ctypes.POINTER(native.ContactForce)), rows.size,
+                              ctypes.byref(count)))
+        return rows
+
+    @property
+    def contact_f(self) -> np.ndarray:
+        """Contact force in world axes followed by three zero torque components.
+
+        Row order follows contact_forces. Pure contact couples are omitted.
+        """
+        rows = self.contact_forces
+        return np.concatenate((rows["force"], rows["torque"]), axis=1)
+
+    @property
+    def body_parent_f(self) -> np.ndarray:
+        """Joint reaction from the final solve, shaped (worlds, links, 6).
+
+        Force and torque use world axes. Torque is about the body's COM at the
+        start of the substep. Sleeping bodies retain their last solved reaction.
+        """
+        self._check_open()
+        output = np.empty((self.worlds, self.links_per_world, 6), dtype=np.float32)
+        native.check(native.lib.steel_sim_get_body_parent_forces(
+            self._handle, output.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), output.size))
+        return output
+
+    @property
+    def body_awake(self) -> np.ndarray:
+        """Snapshot of each body's wake state, shaped (worlds, links)."""
+        self._check_open()
+        awake = np.empty((self.worlds, self.links_per_world), dtype=np.bool_)
+        native.check(native.lib.steel_sim_get_body_awake(
+            self._handle, awake.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), awake.size))
+        return awake
 
     # -- failures ---------------------------------------------------------
     def _status(self) -> np.ndarray:

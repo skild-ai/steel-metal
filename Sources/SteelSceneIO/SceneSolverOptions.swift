@@ -45,7 +45,8 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "contact_friction_scale": .number, "contact_shared_anchor": .bool,
         "contact_friction_shared_anchor": .bool, "contact_friction_position_iterations": .integer,
         "joint_limit_activation_gap": .number,
-        "enable_bilateral_preelimination": .bool, "propagation_same_articulation_rows": .bool,
+        "enable_bilateral_preelimination": .bool, "bilateral_preelimination_include_mimics": .bool,
+        "propagation_same_articulation_rows": .bool,
         "update_mass_matrix_interval": .integer,
     ]
 

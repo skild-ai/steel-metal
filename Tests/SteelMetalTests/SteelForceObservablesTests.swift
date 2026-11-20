@@ -1,0 +1,249 @@
+import Metal
+import simd
+import SteelCore
+import XCTest
+@testable import SteelMetal
+
+final class SteelForceObservablesTests: XCTestCase {
+    private let dt: Float = 1 / 120
+
+    private func forceOutputs(
+        model: SteelModel, initial: SteelState, options: SteelOptions
+    ) throws -> [([SteelContactForce], [SteelSpatialForce])] {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let serial = try SteelMetalSolver(model: model, options: options, device: device)
+        serial.upload(initial)
+        try serial.run(steps: 1, dt: dt)
+        let coloredInput = try ColoredSceneInput(
+            name: "Force outputs", model: model, state: initial, options: options,
+            frameDuration: Double(dt), substeps: 1)
+        let colored = try ColoredSolver(scene: ColoredScenePacker.pack(coloredInput), device: device, keepsGPUWarm: false)
+        let commands = try colored.step()
+        commands.waitUntilCompleted()
+        if let error = commands.error { throw error }
+        try colored.checkCapacity()
+        return [(serial.contactForces(), serial.bodyParentForces()), (colored.contactForces(), colored.bodyParentForces())]
+    }
+
+    func testContactForceUsesPointAndSideBeforeIntegration() throws {
+        let shape = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.025), friction: 0)
+        let bodies = [Float(0), 0.05].map { x in
+            SteelArticulation(bodies: [shape], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(position: F3(x, 0, 0), rotation: Quat(real: 1, imag: .zero)), armature: 0)
+            ])
+        }
+        var model = SteelModel(articulations: bodies, worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var initial = SteelState(model: model)
+        initial.qd[0] = 2
+        initial.qd[6] = -1
+        var options = SteelOptions.newtonSteel
+        options.velocityIterations = 0
+        options.frictionAnchorBeta = 0
+        options.observables = [.contactForce, .bodyParentForce]
+        for (contacts, parent) in try forceOutputs(model: model, initial: initial, options: options) {
+            XCTAssertEqual(contacts.count, 1)
+            let c = try XCTUnwrap(contacts.first)
+            XCTAssertEqual(c.bodyA, 0)
+            XCTAssertEqual(c.bodyB, 1)
+            XCTAssertEqual(c.point.x, 0.025, accuracy: 1e-6)
+            XCTAssertEqual(c.normal, F3(1, 0, 0))
+            XCTAssertEqual(c.wrench.force.x, -1.5 / dt, accuracy: 5e-4)
+            XCTAssertEqual(c.wrench.torque, .zero)
+            XCTAssertTrue(parent.allSatisfy { simd_length($0.force) + simd_length($0.torque) < 5e-4 })
+        }
+    }
+
+    func testParentBodyWrenchIncludesChildWeightAtStartCOM() throws {
+        let root = SteelBody(mass: 2, inertia: F3(repeating: 1))
+        let child = SteelBody(mass: 3, inertia: F3(repeating: 1), com: F3(0.25, 0, 0))
+        let fixed = SteelArticulation(bodies: [root, child], joints: [
+            SteelJoint(type: .fixed, parent: -1, child: 0),
+            SteelJoint(type: .fixed, parent: 0, child: 1,
+                parentAnchor: Transform(position: F3(1, 0, 0), rotation: Quat(real: 1, imag: .zero)))
+        ])
+        let free = SteelArticulation(bodies: [root], joints: [SteelJoint(type: .free, parent: -1, child: 0, armature: 0)])
+        var model = SteelModel(articulations: [fixed, free], worlds: 1, gravity: F3(0, 0, -10))
+        model.groundEnabled = false
+        var options = SteelOptions.newtonSteel
+        options.velocityIterations = 0
+        options.observables = [.bodyParentForce]
+        for (contacts, parent) in try forceOutputs(model: model, initial: SteelState(model: model), options: options) {
+            XCTAssertTrue(contacts.isEmpty)
+            XCTAssertEqual(parent.count, 3)
+            XCTAssertEqual(parent[0].force, F3(0, 0, 50))
+            XCTAssertEqual(parent[0].torque, F3(0, -37.5, 0))
+            XCTAssertEqual(parent[1].force, F3(0, 0, 30))
+            XCTAssertEqual(parent[1].torque, .zero)
+            XCTAssertLessThan(simd_length(parent[2].force), 1e-5)
+        }
+    }
+
+    func testParentWrenchIncludesCentripetalReaction() throws {
+        let body = SteelBody(mass: 2, inertia: F3(repeating: 1), com: F3(1, 0, 0))
+        let hinge = SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0)
+        let art = SteelArticulation(bodies: [body], joints: [hinge])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.qd[0] = 3
+        var options = SteelOptions.newtonSteel
+        options.velocityIterations = 0
+        options.observables = [.bodyParentForce]
+        for (_, parents) in try forceOutputs(model: model, initial: state, options: options) {
+            let parent = try XCTUnwrap(parents.first)
+            XCTAssertEqual(parent.force.x, -18, accuracy: 1e-4)
+            XCTAssertEqual(parent.force.y, 0, accuracy: 1e-4)
+            XCTAssertEqual(parent.force.z, 0, accuracy: 1e-4)
+            XCTAssertLessThan(simd_length(parent.torque), 1e-4)
+        }
+    }
+
+    func testMaskedResidentResetClearsOnlyTheSelectedObservations() throws {
+        let body = SteelBody(mass: 2, inertia: F3(repeating: 1))
+        let fixed = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .fixed, parent: -1, child: 0)])
+        let free = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0, armature: 0)])
+        var model = SteelModel(articulations: [fixed, free], worlds: 2, gravity: F3(0, 0, -10))
+        model.groundEnabled = false
+        var options = SteelOptions.newtonSteel
+        options.observables = [.contactForce, .bodyParentForce]
+        let solver = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: options)
+        XCTAssertTrue(try solver.contactForces().isEmpty)
+        XCTAssertEqual(try solver.bodyParentForces().map(\.force), [.zero, .zero, .zero, .zero])
+        try solver.run(steps: 1, dt: dt)
+        let solved = try solver.bodyParentForces()
+        XCTAssertEqual(solved[0].force.z, 20, accuracy: 5e-5)
+        XCTAssertEqual(solved[2].force.z, 20, accuracy: 5e-5)
+        try solver.reset(worlds: [0])
+        let reset = try solver.bodyParentForces()
+        XCTAssertEqual(reset[0], .init())
+        XCTAssertEqual(reset[1], .init())
+        XCTAssertEqual(reset[2], solved[2])
+        XCTAssertEqual(reset[3], solved[3])
+    }
+
+    func testColoredForceObservationsAreWorldLocalAndResetWithThePlane() throws {
+        let bodies = [SteelBody(mass: 2, inertia: F3(repeating: 1)),
+                      SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.025))]
+        let fixed = SteelArticulation(bodies: [bodies[0]], joints: [SteelJoint(type: .fixed, parent: -1, child: 0)])
+        let free = SteelArticulation(bodies: [bodies[1]], joints: [
+            SteelJoint(type: .free, parent: -1, child: 0,
+                parentAnchor: Transform(position: F3(0, 0, 0.025), rotation: Quat(real: 1, imag: .zero)),
+                armature: 0)
+        ])
+        let model = SteelModel(articulations: [fixed, free], worlds: 1, gravity: F3(0, 0, -10))
+        var options = SteelOptions.newtonSteel
+        options.observables = [.contactForce, .bodyParentForce]
+        let input = try ColoredSceneInput(
+            name: "Independent observations", model: model, state: SteelState(model: model), options: options,
+            frameDuration: Double(dt), substeps: 1)
+        let scene = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(
+            scene: scene, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false, batchWorlds: 2)
+        XCTAssertTrue(solver.contactForces().isEmpty)
+        let command = try solver.step()
+        command.waitUntilCompleted()
+        if let error = command.error { throw error }
+        XCTAssertEqual(solver.contactForces().map(\.world), [0, 1])
+        XCTAssertEqual(solver.bodyParentForces()[2].force.z, 20, accuracy: 5e-5)
+        try solver.reset(worlds: [0: scene])
+        XCTAssertEqual(solver.contactForces().map(\.world), [1])
+        XCTAssertEqual(solver.bodyParentForces()[0], .init())
+        XCTAssertEqual(solver.bodyParentForces()[2].force.z, 20, accuracy: 5e-5)
+    }
+
+    func testSleepingParentReactionSurvivesUnobservedSubstepsAndMaskedReset() throws {
+        let radius: Float = 0.25
+        let body = SteelBody(mass: 2, inertia: F3(repeating: 1), com: F3(0.125, 0, 0),
+                             shape: .sphere(radius: radius), friction: 0)
+        let slide = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: Transform(position: F3(0, 0, radius), rotation: Quat(real: 1, imag: .zero)),
+            axis: F3(0, 0, 1), armature: 0)
+        let mechanism = SteelArticulation(bodies: [body], joints: [slide])
+        let gravity = F3(0, 0, -10)
+        let parallel = SteelModel(articulations: [mechanism], worlds: 2, gravity: gravity)
+        let single = SteelModel(articulations: [mechanism], worlds: 1, gravity: gravity)
+        var options = SteelOptions.newtonSteel
+        options.observables = [.contactForce, .bodyParentForce]
+        options.frictionAnchorBeta = 0
+        options.sleepEnabled = true
+        options.sleepSteps = 1
+        options.velocityIterations = 0
+
+        func supported(_ force: SteelSpatialForce) {
+            XCTAssertEqual(force.force.z, 0, accuracy: 1e-3)
+            XCTAssertEqual(force.torque.y, -2.5, accuracy: 1e-3)
+        }
+        func lifted(_ force: SteelSpatialForce) {
+            XCTAssertEqual(force.force.z, 30, accuracy: 1e-3)
+            XCTAssertEqual(force.torque.y, 0, accuracy: 1e-3)
+        }
+
+        var initial = SteelState(model: parallel)
+        let serial = try SteelResidentSolver(model: parallel, initialState: initial, options: options)
+        XCTAssertEqual(try serial.bodyAwake(), [true, true])
+        XCTAssertEqual(try serial.bodyParentForces(), [SteelSpatialForce(), SteelSpatialForce()])
+        try serial.run(steps: 1, dt: dt)
+        XCTAssertEqual(try serial.bodyAwake(), [false, false])
+        try serial.bodyParentForces().forEach(supported)
+        try serial.reset(worlds: [0, 1])
+        try serial.run(steps: 3, dt: dt, waitUntilCompleted: false)
+        let serialSleeping = try serial.bodyParentForces()
+        XCTAssertEqual(try serial.bodyAwake(), [false, false])
+        XCTAssertTrue(try serial.contactForces().isEmpty)
+        serialSleeping.forEach(supported)
+        initial.appliedTau[0] = 30
+        try serial.uploadControls(initial)
+        try serial.run(steps: 1, dt: dt)
+        XCTAssertEqual(try serial.bodyAwake(), [true, false])
+        lifted(try serial.bodyParentForces()[0])
+        supported(try serial.bodyParentForces()[1])
+        try serial.reset(worlds: [0])
+        XCTAssertEqual(try serial.bodyParentForces(), [SteelSpatialForce(), serialSleeping[1]])
+
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = try ColoredSceneInput(
+            name: "Sleeping parent reaction", model: single, state: SteelState(model: single), options: options,
+            frameDuration: Double(dt) * 3, substeps: 3)
+        for sequenced in [false, true] {
+            input.options.sequenced = sequenced
+            let scene = try ColoredScenePacker.pack(input)
+            let colored = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false, batchWorlds: 2)
+            XCTAssertEqual(colored.bodyAwake(world: 0), [true])
+            XCTAssertEqual(colored.bodyAwake(world: 1), [true])
+            XCTAssertTrue(colored.bodyParentForces().allSatisfy { $0 == .init() })
+            colored.substeps = 1
+            colored.frameDuration = Double(dt)
+            let transition = try colored.step()
+            let firstReaction = colored.bodyParentForces()
+            if let error = transition.error { throw error }
+            XCTAssertEqual(colored.bodyAwake(world: 0), [false])
+            XCTAssertEqual(colored.bodyAwake(world: 1), [false])
+            firstReaction.forEach(supported)
+            colored.reset()
+            colored.substeps = 3
+            colored.frameDuration = Double(dt) * 3
+            let command = try colored.step()
+            let coloredSleeping = colored.bodyParentForces()
+            if let error = command.error { throw error }
+            XCTAssertEqual(colored.bodyAwake(world: 0), [false])
+            XCTAssertEqual(colored.bodyAwake(world: 1), [false])
+            XCTAssertTrue(colored.contactForces().isEmpty)
+            coloredSleeping.forEach(supported)
+            colored.setJointForces([Float(30)][...], world: 0)
+            let wake = try colored.step()
+            let observed = colored.bodyParentForces()
+            if let error = wake.error { throw error }
+            XCTAssertEqual(colored.bodyAwake(world: 0), [true])
+            XCTAssertEqual(colored.bodyAwake(world: 1), [false])
+            try colored.checkCapacity()
+            lifted(observed[0])
+            supported(observed[1])
+            try colored.reset(worlds: [0: scene])
+            XCTAssertEqual(colored.bodyParentForces(), [SteelSpatialForce(), coloredSleeping[1]])
+        }
+    }
+
+}

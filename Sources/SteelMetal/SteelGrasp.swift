@@ -36,6 +36,9 @@ extension SteelModel {
             closureRB.append(.zero)
             closureRestRotation.append(Quat(real: 1, imag: .zero))
             closureLockRotation.append(1)
+            closureEnabled.append(true)
+            closureHingeAxisA.append(.zero)
+            closureHingeAxisB.append(.zero)
             closureArmature.append(0)
             closureDamping.append(0)
             // A finite threshold makes the slot suppressible; the value is far
@@ -61,7 +64,7 @@ extension SteelMetalSolver {
 
     /// Impulse history of one closure's six rows. Retargeting a slot must not
     /// warm-start the new hold with the previous body's impulses.
-    private func clearClosureHistory(_ slot: Int) {
+    func clearClosureHistory(_ slot: Int) {
         let base = warmPairCapacity * SteelWarmLayout.rowsPerPair + slot * 6
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
         let capacity = bWarmStore.length / MemoryLayout<Float>.stride

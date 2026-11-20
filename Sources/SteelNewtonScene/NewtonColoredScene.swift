@@ -13,6 +13,9 @@ extension ColoredSceneInput {
         framesPerSecond = document.fps
         substeps = document.substeps
         iterations = document.iterations
+        options = try Options(newtonSolver: scene.solver)
+        let augmentedDrives = !options.driveRows
+
 
         func pose(_ transform: SceneTransform) -> Pose {
             Pose(position: transform.position, rotation: transform.rotation)
@@ -26,6 +29,7 @@ extension ColoredSceneInput {
             }
             body.kinematic = bodies.isKinematic(b)
             body.gravityDisabled = !bodies.hasGravity(b)
+            body.linearDamping = element(bodies.linearDamping, b) ?? 0
             body.angularDamping = (element(bodies.angularDamping, b) ?? nil) ?? 0.05
             body.maxLinearSpeed = (element(bodies.maxLinearVelocity, b) ?? nil) ?? -1
             body.maxAngularSpeed = (element(bodies.maxAngularVelocity, b) ?? nil) ?? -1
@@ -40,11 +44,16 @@ extension ColoredSceneInput {
             var joint = Joint(
                 kind: kind, parent: joints.parent[j], child: joints.child[j], articulation: joints.articulation[j],
                 parentFrame: pose(joints.xP[j]), childFrame: pose(joints.xC[j]))
+            joint.loopEnabled = element(joints.enabled, j) ?? true
+            if joint.articulation >= 0 && !joint.loopEnabled {
+                throw ColoredSceneError.unsupported("disabling an articulation tree joint")
+            }
             joint.linearDofs = element(joints.dofDim, j)?.linear ?? 0
             joint.dofs = joints.dofRange(j).map { d in
                 var dof = Dof(axis: joints.axis[d].simd)
                 dof.armature = joints.armature[d]
                 (dof.stiffness, dof.damping, dof.effort) = (joints.ke[d], joints.kd[d], joints.effort[d])
+                dof.clampsExplicitDriveEffort = augmentedDrives
                 (dof.lower, dof.upper, dof.velocityLimit) = (joints.lower[d], joints.upper[d], joints.velLimit[d])
                 dof.friction = joints.friction[d]
                 dof.frictionLoadCoefficient = joints.frictionLoadCoefficient(dof: d)
@@ -55,17 +64,23 @@ extension ColoredSceneInput {
                 return dof
             }
             joint.coordinates = Array(joints.q[joints.coordRange(j)])
+            if let rates = joints.qd, rates.count == joints.dofCount {
+                joint.rates = Array(rates[joints.dofRange(j)])
+            }
             joint.targetCoordinates = Array((joints.targetQ ?? joints.q)[joints.coordRange(j)])
             return joint
         }
-        // Mimics come per joint and as equality constraints.
-        for j in 0..<joints.count {
+        // Legacy equality rows replace joint-owned mimics on the same follower.
+        let legacyMimics = document.mimics ?? []
+        let legacyFollowers = Set(legacyMimics.map(\.follower))
+        for j in 0..<joints.count where !legacyFollowers.contains(j) {
             if let (leader, coefficients) = joints.mimic(of: j) {
                 mimics.append(Mimic(follower: j, leader: leader, offset: coefficients.c0, ratio: coefficients.c1))
             }
         }
-        for mimic in document.mimics ?? [] where mimic.enabled {
-            mimics.append(Mimic(follower: mimic.follower, leader: mimic.leader, offset: mimic.c0, ratio: mimic.c1))
+        for mimic in legacyMimics {
+            mimics.append(Mimic(
+                follower: mimic.follower, leader: mimic.leader, offset: mimic.c0, ratio: mimic.c1, enabled: mimic.enabled))
         }
 
         hulls = scene.hulls.map { hull in
@@ -87,6 +102,7 @@ extension ColoredSceneInput {
                 shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
             }
             shape.gap = source.resolvedGap
+            shape.adhesion = source.adhesion ?? 0
             shape.restitution = source.restitution ?? 0
             shape.torsionalFriction = source.muTorsional ?? 0
             shape.rollingFriction = source.muRolling ?? 0
@@ -107,7 +123,11 @@ extension ColoredSceneInput {
             if let a = collisionIndex[pair.a], let b = collisionIndex[pair.b] { excludedShapePairs.append((a, b)) }
         }
 
-        options = try Options(newtonSolver: scene.solver)
+        if options.propagationSameArticulationRows && shapes.contains(where: { $0.torsionRadius > 0 })
+            && scene.solver.bool("contact_torsion_device") != true
+        {
+            throw ColoredSceneError.unsupported("solver.contact_torsion_device must be enabled for propagation contact torsion")
+        }
         let held = document.targetsHeld ?? false
         if document.targetFrames != 0 || document.driven != 0 || document.integralCount != 0 || held {
             var targets = BakedTargets(
@@ -179,7 +199,7 @@ extension ColoredSceneInput.Options {
             throw ColoredSceneError.unsupported("solver.propagation_color_order = \(order.stringValue ?? "\(order)")")
         }
         for (key, standard) in [
-            ("enable_bilateral_preelimination", 0.0), ("propagation_same_articulation_rows", 0.0),
+            ("enable_bilateral_preelimination", 0.0),
             ("update_mass_matrix_interval", 1.0),
         ] {
             if value(key) != nil, try number(key, or: standard) != standard {
@@ -194,7 +214,13 @@ extension ColoredSceneInput.Options {
         velocityLimitActivationFraction = try number("velocity_limit_activation_fraction", or: 0)
         jointLimitActivationGap =
             value("joint_limit_activation_gap") == nil ? nil : try number("joint_limit_activation_gap", or: 0)
-        driveRows = value("drive_mode")?.stringValue == "rows"
+        if let mode = value("drive_mode") {
+            switch mode.stringValue {
+            case "augmented": driveRows = false
+            case "rows": driveRows = true
+            default: throw ColoredSceneError.unsupported("solver.drive_mode = \(mode)")
+            }
+        }
         activeVelocityDrives = value("velocity_drive_mode")?.stringValue == "active"
 
         frictionMode = try choice(
@@ -229,10 +255,20 @@ extension ColoredSceneInput.Options {
         bodyPairCellSize = try number("body_pair_cell_size", or: 0.06)
 
         momentum = isOn("nesterov_momentum")
+        propagationSameArticulationRows = try number("propagation_same_articulation_rows", or: 0) != 0
+        if propagationSameArticulationRows {
+            let coloredMode = value("solve_mode")?.stringValue == "colored"
+                || value("contact_response")?.stringValue == "propagation_colored"
+            let response = value("articulated_contact_response")?.stringValue ?? (coloredMode ? "propagation" : nil)
+            guard response == "propagation" || response == "propagation_colored" else {
+                throw ColoredSceneError.unsupported("solver.propagation_same_articulation_rows requires propagation")
+            }
+        }
         contactsThenJoints = value("row_schedule")?.stringValue == "contact_then_internal"
         velocityIterations = try number("velocity_iterations", or: 0)
 
         sleeping = isOn("enable_sleeping")
+        sleepRequiresPhysicalSupport = true
         sleepLinearThreshold = try number("sleep_linear_threshold", or: 0.05)
         sleepAngularThreshold = try number("sleep_angular_threshold", or: 0.15)
         sleepQuietTime = try number("sleep_quiet_time", or: 0.5)

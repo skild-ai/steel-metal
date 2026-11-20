@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Union
 
 from . import _native as native
-from .model import Box, Capsule, Link, Model, Sphere
+from .model import Box, Capsule, Closure, Link, Mimic, Model, Sphere
 
 Importer = Callable[..., Model]
 _IMPORTERS: dict[str, Importer] = {}
@@ -65,11 +65,16 @@ class NativeModel:
     def __init__(self, handle: ctypes.c_void_p, source: str = ""):
         self._handle = handle
         self.source = source
+        self.preferred_solve_mode = "colored" if native.lib.steel_model_prefers_colored(handle) else "serial"
         self._refresh()
         report = ctypes.c_char_p()
         native.check(native.lib.steel_model_get_import_report(handle, ctypes.byref(report)))
         lines = (report.value or b"").decode("utf-8", "replace").splitlines()
         self.import_report = [ImportReportEntry(*(line.split("\t") + ["", "", "", ""])[:4]) for line in lines if line]
+
+    def add_constraint(self, constraint: Union[Mimic, Closure]) -> "NativeModel":
+        constraint._add(self._handle)
+        return self
 
     def add_articulation(self, links) -> "NativeModel":
         """Add a tree of ``Link``s (for example a free box next to a loaded arm).

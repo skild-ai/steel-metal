@@ -77,6 +77,7 @@ enum SteelDefaults {
 
 /// What the compiler decided about the solver options of a scene.
 public struct CompiledSolverSettings: Sendable {
+    public var solveMode: SteelSolveMode = .serial
     /// Solver options with every Newton-vs-Steel default difference set explicitly.
     public var options: SteelOptions
     /// Newton's `articulated_contact_response` ("immediate" or "propagation").
@@ -99,7 +100,7 @@ extension SceneCompiler {
     /// Maps the scene's `solver` object (and top-level `iterations`) onto Steel options. `dt` is the
     /// substep length; `report` throws in strict mode.
     static func solverSettings(
-        _ scene: SteelScene, dt: Double,
+        _ scene: SteelScene, dt: Double, acceptsColoredSolveMode: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         let raw = scene.solver.raw
@@ -134,40 +135,69 @@ extension SceneCompiler {
         o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
         o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
         o.sleepSteps = max(Int(((number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
+        o.sleepQuietTime = Float(number("sleep_quiet_time") ?? 0.5)
         // Steel bounds depenetration per body only when authored (default unbounded); Steel caps it
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
-        switch string("solve_mode") ?? "serial" {
+        let legacyColored = string("contact_response") == "propagation_colored"
+        let solveMode = string("solve_mode") ?? (legacyColored ? "colored" : "serial")
+        switch solveMode {
         case "serial": break
+        case "colored" where acceptsColoredSolveMode: break
         case "colored": try reject("solve_mode", SceneCompiler.coloredUnsupported)
         case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
-        if string("contact_response") == "propagation_colored" {
-            // sim.js spelling of Newton's colored propagation sweep.
+        let colored = solveMode == "colored" && acceptsColoredSolveMode
+        if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
         }
-        let response = string("articulated_contact_response") ?? "immediate"
-        try applyArticulatedContactResponse(response, to: &o, report: report)
-
-        // Contact friction (Documentation/Friction.md): Steel's fixed_normal law with persistent
-        // friction patches (`friction_anchor_beta`, None selects 0.2, 0 point friction) and the
-        // material combine modes.
-        if let mode = string("friction_mode"), mode != "fixed_normal" {
-            try reject(
-                "friction_mode",
-                "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); Steel implements \"fixed_normal\""
-            )
+        var response = string("articulated_contact_response") ?? (colored ? "propagation" : "immediate")
+        if colored && response != "propagation" {
+            try reject("articulated_contact_response", "colored solve mode requires propagation")
+            response = "propagation"
         }
+        try applyArticulatedContactResponse(response, to: &o, report: report)
+        if !colored && response == "propagation" && o.sleepEnabled {
+            try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
+            o.sleepEnabled = false
+        }
+        o.nesterovMomentum = bool("nesterov_momentum") ?? false
+        o.propagationSameArticulationRows = bool("propagation_same_articulation_rows") ?? false
+        o.enableBilateralPreelimination = bool("enable_bilateral_preelimination") ?? false
+        o.bilateralPreeliminationIncludeMimics = bool("bilateral_preelimination_include_mimics") ?? true
+        if o.nesterovMomentum && ((!colored && response != "immediate") || (string("row_schedule") ?? "interleaved") != "interleaved") {
+            try reject("nesterov_momentum", "requires immediate response and row_schedule='interleaved'")
+            o.nesterovMomentum = false
+        }
+        if o.propagationSameArticulationRows && response != "propagation" {
+            try reject("propagation_same_articulation_rows", "requires articulated_contact_response='propagation'")
+            o.propagationSameArticulationRows = false
+        }
+
+        if let mode = string("friction_mode") {
+            switch mode {
+            case "fixed_normal": o.frictionModel = .newtonFixedNormal
+            case "bisection": o.frictionModel = .newtonBisection
+            case "bisection_desaxce": o.frictionModel = .newtonBisectionDeSaxce
+            case "coulomb_newton": o.frictionModel = .newtonCoulombNewton
+            default: try reject("friction_mode", "unknown friction mode \(mode)")
+            }
+        }
+        let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
                 try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
                 return CompiledSolverSettings(
-                    options: o, articulatedContactResponse: "immediate",
+                    solveMode: colored ? .colored : .serial, options: o, articulatedContactResponse: response,
                     jointLimits: false, jointVelocityLimits: false, restitution: true,
                     driveMode: "augmented")
             }
-            o.frictionAnchorBeta = Float(value)
+            if coupled && value > 0 {
+                try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
+            } else {
+                o.frictionAnchorBeta = Float(value)
+            }
         }
         func combine(_ key: String) throws -> SteelMaterialCombine {
             switch string(key) ?? "average" {
@@ -205,6 +235,11 @@ extension SceneCompiler {
             )
         }
 
+        let velocityDriveMode = string("velocity_drive_mode") ?? "freeze"
+        if velocityDriveMode != "freeze" && velocityDriveMode != "active" {
+            try reject("velocity_drive_mode", "unknown velocity drive mode \(velocityDriveMode)")
+        }
+        o.activeVelocityDrives = velocityDriveMode == "active"
         let driveMode = string("drive_mode") ?? "augmented"
         if driveMode != "augmented" && driveMode != "rows" {
             try reject("drive_mode", "unknown drive mode \"\(driveMode)\"")
@@ -220,12 +255,13 @@ extension SceneCompiler {
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
-            "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
+            "articulated_contact_response", "contact_response", "drive_mode", "velocity_drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
             "contact_shared_anchor", "contact_friction_shared_anchor",
-            "enable_joint_friction",
+            "enable_joint_friction", "nesterov_momentum", "propagation_same_articulation_rows",
+            "enable_bilateral_preelimination", "bilateral_preelimination_include_mimics",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {
@@ -245,7 +281,7 @@ extension SceneCompiler {
             }
         }
         return CompiledSolverSettings(
-            options: o, articulatedContactResponse: response,
+            solveMode: colored ? .colored : .serial, options: o, articulatedContactResponse: response,
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,

@@ -55,10 +55,11 @@ extension SteelCPUSolver {
             switch type {
             case .fixed:
                 break
-            case .prismatic, .revolute:
-                let qdNew = finalVelocity[ds]
-                state.qd[ds] = qdNew
-                state.q[cs] += positionVelocity[ds] * dt
+            case .prismatic, .revolute, .d6:
+                for d in ds..<Int(model.jointQdStart[j + 1]) {
+                    state.qd[d] = finalVelocity[d]
+                    state.q[cs + d - ds] += positionVelocity[d] * dt
+                }
             case .ball:
                 let w = F3(
                     positionVelocity[ds],
@@ -78,8 +79,19 @@ extension SteelCPUSolver {
                 state.qd[ds] = wFinal.x
                 state.qd[ds + 1] = wFinal.y
                 state.qd[ds + 2] = wFinal.z
+            case .distance:
+                let rotation = Quat(
+                    ix: state.q[cs + 3], iy: state.q[cs + 4], iz: state.q[cs + 5], r: state.q[cs + 6])
+                let w = F3(positionVelocity[ds + 3], positionVelocity[ds + 4], positionVelocity[ds + 5])
+                let advanced = steelRotationStep(rotation, w, dt, newton: newtonIntegrator)
+                for axis in 0..<3 { state.q[cs + axis] += positionVelocity[ds + axis] * dt }
+                for axis in 0..<4 { state.q[cs + 3 + axis] = advanced.vector[axis] }
+                for d in ds..<ds + 6 { state.qd[d] = finalVelocity[d] }
             case .free:
                 let isRoot = model.jointParent[j] < 0
+                let child = Int(model.jointChild[j])
+                let kinematic = model.bodyMotionParameters[child].w != 0
+                if kinematic && newtonIntegrator { continue }
                 let v = F3(
                     positionVelocity[ds],
                     positionVelocity[ds + 1],
@@ -93,7 +105,6 @@ extension SteelCPUSolver {
                 var r = Quat(
                     ix: state.q[cs + 3], iy: state.q[cs + 4],
                     iz: state.q[cs + 5], r: state.q[cs + 6])
-                let child = Int(model.jointChild[j])
                 // Lever from the child anchor to the COM in anchor coords.
                 let rAc = model.jointXc[j].inverse.point(model.bodyCom[child])
                 var rNew = steelRotationStep(r, w, dt, newton: newtonIntegrator)
@@ -128,14 +139,19 @@ extension SteelCPUSolver {
                 state.q[cs + 4] = r.imag.y
                 state.q[cs + 5] = r.imag.z
                 state.q[cs + 6] = r.real
-                let vFinal = F3(
+                var vFinal = F3(
                     finalVelocity[ds], finalVelocity[ds + 1],
                     finalVelocity[ds + 2])
                 var wFinal = F3(finalVelocity[ds + 3], finalVelocity[ds + 4], finalVelocity[ds + 5])
-                if newtonIntegrator && isRoot {
-                    // Newton (kernels.py jcalc_integrate): explicit root damping
-                    // after the pose update, clamped at zero like PhysX.
-                    wFinal *= max(1 - options.angularDamping * dt, 0)
+                if isRoot && !kinematic {
+                    // Authored root damping, and Newton's fallback angular
+                    // rate, act on the stored velocity after advancing pose.
+                    let material = model.bodyMotionParameters[child]
+                    vFinal *= max(1 - material.y * dt, 0)
+                    if newtonIntegrator || material.x >= 0 {
+                        let angular = material.x >= 0 ? material.x : options.angularDamping
+                        wFinal *= max(1 - angular * dt, 0)
+                    }
                 }
                 if useFreeFlow {
                     // The split velocity pass may differ from the pose pass.
@@ -185,6 +201,7 @@ extension SteelCPUSolver {
         stepCounter += 1
         stageStart = now
         predictor(state, dt: dt)
+        evaluateJointFrictionLoads(state)
         predictScalarDrift(state, dt: dt)
         now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.forwardInverseDynamics += Double(now - stageStart) * 1e-9
@@ -199,6 +216,7 @@ extension SteelCPUSolver {
         precondition(
             model.kinematicRotations.isEmpty,
             "prescribed rotation requires an external contact stream")
+        if let reason = constraintScheduleUnsupportedReason() { preconditionFailure(reason) }
         prepareStep(state, dt: dt)
         solveConstraints(&state, dt: dt)
     }
@@ -208,6 +226,9 @@ extension SteelCPUSolver {
     public func stepChecked(_ state: inout SteelState, dt: Float) throws {
         guard model.kinematicRotations.isEmpty else {
             throw SteelInputError.kinematicContactsRequireExternalStream
+        }
+        if let reason = constraintScheduleUnsupportedReason() {
+            throw SteelConfigurationError.unsupported(reason)
         }
         try steelValidateTimeStep(dt)
         try state.validateInput(for: model)
@@ -240,6 +261,9 @@ extension SteelCPUSolver {
         _ state: inout SteelState, contacts: RigidContactStream,
         dt: Float
     ) throws {
+        if let reason = constraintScheduleUnsupportedReason() {
+            throw SteelConfigurationError.unsupported(reason)
+        }
         try steelValidateTimeStep(dt)
         try state.validateInput(for: model)
         let validationStart = DispatchTime.now().uptimeNanoseconds

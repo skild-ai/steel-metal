@@ -88,5 +88,5 @@ def test_closed_sim_rejects_calls():
 
 
 def test_model_beyond_metal_limits():
-    with pytest.raises(sm.UnsupportedModelError, match="joint count 33"):
-        sm.Sim(sm.pendulum_chain(33), worlds=1)
+    with pytest.raises(sm.UnsupportedModelError, match=r"DOF count 257.*256"):
+        sm.Sim(sm.pendulum_chain(257), worlds=1)

@@ -89,10 +89,13 @@ struct CompileBuilder {
             throw fail(.malformed, error.path, error.message)
         }
         let worldCount = d.worldCount
+        if d.solver.solveMode == .colored && d.solver.articulatedContactResponse != .propagation {
+            throw fail(.solverOption, "solver.articulated_contact_response", "colored solve mode requires propagation")
+        }
         var solverOptions = d.solver.options
-        try checkBodies(&solverOptions)
+        try checkBodies()
         let frames = d.bodies.map { BodyFrame(axes: PrincipalAxes(rowMajor: $0.inertia)) }
-        let topology = try deriveTopology()
+        let topology = try deriveTopology(groupBilateralRoots: solverOptions.enableBilateralPreelimination)
 
         let source = try contactSource(frames: frames)
         var plan = ShapePlan()
@@ -135,10 +138,18 @@ struct CompileBuilder {
 
         var model = SteelModel(
             articulations: worlds[0].articulations, worlds: worldCount,
-            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
+            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures,
+            allowWorldRootForest: solverOptions.enableBilateralPreelimination)
         let bodiesPerWorld = worlds[0].sceneBody.count
         let jointsPerWorld = worlds[0].sceneJoint.count
         writePerWorldValues(worlds, into: &model, bodiesPerWorld: bodiesPerWorld, jointsPerWorld: jointsPerWorld)
+        if source == .builtIn, d.shapes.contains(where: { $0.adhesion > 0 }) {
+            model.bodyAdhesion = worlds.flatMap { world in
+                world.sceneBody.map { body in
+                    Float(plan.bodyShape[body].map { d.shapes[$0.sceneShape].adhesion } ?? 0)
+                }
+            }
+        }
 
         // Coordinates, dofs and maps, from the description's joint arrays.
         let coordStarts = d.coordinateStarts, dofStarts = d.dofStarts
@@ -176,6 +187,38 @@ struct CompileBuilder {
                 try writeDofs(of: sj, type: type, dofStart: ds, model: &model)
             }
             for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfSteelBody[w * bodiesPerWorld + l] = sb }
+        }
+        // Use the compiled coordinate maps so mimic rows follow articulation reordering.
+        var mimicRowsByWorld = [[SceneDescription.MimicConstraint]](repeating: [], count: worldCount)
+        for (j, joint) in d.joints.enumerated() {
+            guard let mimic = joint.mimic else { continue }
+            mimicRowsByWorld[bodyWorld(joint.child)].append(
+                .init(follower: j, leader: mimic.leader, offset: mimic.offset, scale: mimic.scale))
+        }
+        for mimic in d.mimicConstraints {
+            mimicRowsByWorld[bodyWorld(d.joints[mimic.follower].child)].append(mimic)
+        }
+        for entries in mimicRowsByWorld {
+            try addMimicRows(
+                entries, coordinates: steelCoordOfSceneCoord, dofs: steelDofOfSceneDof,
+                coordinateStarts: coordStarts, dofStarts: dofStarts, to: &model)
+        }
+        if d.solver.solveMode == .colored, solverOptions.enableBilateralPreelimination {
+            throw fail(.solverOption, "solver.enable_bilateral_preelimination", "bilateral pre-elimination requires the serial immediate solver")
+        }
+        if d.solver.solveMode == .serial, let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse) {
+            try report(.solverOption, "solver", reason)
+            if d.solver.articulatedContactResponse == .propagation {
+                solverOptions.nesterovMomentum = false
+            } else {
+                solverOptions.propagationSameArticulationRows = false
+            }
+        }
+        if let reason = model.bilateralPreeliminationFallbackReason(
+            solverOptions, response: d.solver.articulatedContactResponse
+        ) {
+            issues.append(SceneCompileIssue(.solverOption, "solver.enable_bilateral_preelimination", reason))
+            solverOptions.enableBilateralPreelimination = false
         }
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions
@@ -216,7 +259,7 @@ struct CompileBuilder {
             ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
             : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
         return CompiledScene(
-            model: model, options: solverOptions,
+            model: model, options: solverOptions, solveMode: d.solver.solveMode,
             articulatedContactResponse: d.solver.articulatedContactResponse,
             initialState: SteelState(model: model), dt: d.timing.stepDuration, substeps: d.timing.substeps,
             worldCount: worldCount, capacity: capacity, issues: issues,
@@ -242,6 +285,12 @@ struct CompileBuilder {
                     model.jointXp[g] = freeRoot ? .identity : joint.parentAnchor
                     model.jointXc[g] = joint.childAnchor
                     model.jointAxis[g] = simd_normalize(joint.axis)
+                    if joint.type == .d6 {
+                        let start = Int(model.jointQdStart[g])
+                        for (k, axis) in joint.d6Axes.enumerated() {
+                            model.jointDofAxis[start + k] = simd_normalize(axis)
+                        }
+                    }
                     localJoint += 1
                 }
                 for body in art.bodies {
@@ -254,6 +303,9 @@ struct CompileBuilder {
                     model.bodyRestitution[g] = body.restitution
                     model.bodyAngularFriction[g] = SIMD2(body.torsionalFriction, body.rollingFriction)
                     model.bodyGravityScale[g] = body.gravityScale
+                    model.bodyMotionParameters[g] = SIMD4(
+                        body.angularDamping, body.linearDamping, body.maxDepenetrationSpeed, body.kinematic ? 1 : 0)
+                    model.bodySpeedLimits[g] = SIMD2(body.maxLinearSpeed, body.maxAngularSpeed)
                     localBody += 1
                 }
             }
@@ -262,8 +314,11 @@ struct CompileBuilder {
                 model.closureRA[g] = closure.rA
                 model.closureRB[g] = closure.rB
                 model.closureRestRotation[g] = closure.restRotation
+                model.closureHingeAxisA[g] = closure.hingeAxes?.parent ?? .zero
+                model.closureHingeAxisB[g] = closure.hingeAxes?.child ?? .zero
                 model.closureArmature[g] = closure.armature
                 model.closureDamping[g] = closure.passiveDamping
+                model.closureEnabled[g] = closure.enabled
             }
         }
     }

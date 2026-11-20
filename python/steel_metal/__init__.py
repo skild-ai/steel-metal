@@ -12,7 +12,7 @@ from ._native import lib as _lib
 from .errors import (AssetError, CapacityError, InvalidArgumentError, MetalError, NonFiniteStateError,
                      NotAvailableError, SimFailedError, SteelError, UnsupportedFeatureError, UnsupportedModelError)
 from ._native import shader_directory
-from .model import (Box, Capsule, Collider, ConvexHull, Ground, Link, Model, Pose, Sphere, Torus, free_box,
+from .model import (Box, Capsule, Closure, Collider, ConvexHull, Ground, JointAxis, Link, Mimic, Model, Pose, Sphere, Torus, free_box,
                     pendulum_chain, pushing_arm, quadruped)
 from .randomization import WorldParameters, randomize
 from .sim import Buffer, Joint, LinkLayout, Sim, Snapshot
@@ -21,7 +21,7 @@ from .assets import ImportReportEntry, NativeModel, load, register_importer
 __version__ = _lib.steel_version_string().decode()
 
 __all__ = [
-    "AssetError", "Box", "Buffer", "ImportReportEntry", "UnsupportedFeatureError", "CapacityError", "Capsule", "Collider", "ConvexHull", "Ground", "InvalidArgumentError", "Joint",
+    "AssetError", "Box", "Buffer", "ImportReportEntry", "UnsupportedFeatureError", "CapacityError", "Capsule", "Collider", "ConvexHull", "Ground", "InvalidArgumentError", "Joint", "JointAxis", "Closure", "Mimic",
     "Link", "LinkLayout", "MetalError", "Model", "NativeModel", "NonFiniteStateError", "NotAvailableError", "Pose",
     "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError", "Torus", "UnsupportedModelError", "WorldParameters",
     "free_box", "load", "pendulum_chain", "pushing_arm", "quadruped", "randomize", "register_importer",

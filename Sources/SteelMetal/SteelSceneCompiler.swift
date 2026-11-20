@@ -261,25 +261,29 @@ public enum SteelSceneCompiler {
         return (-1, parent.rotation.act(joint.rA) + parent.position)
     }
 
-    /// Featherstone tree budgets. Metal allows 58 joint DOFs plus a 6-DOF
-    /// free root; row storage and scratch specialize to each model's width.
-    /// The JOINT budget exists only for the Metal kernel's 32-joint
-    /// per-articulation cap: welds are 0-DOF, so a CPU-targeted model can
-    /// keep whole welded assemblies (buildings, furniture) as single rigid
-    /// trees instead of splitting them into closures — a closure is a
-    /// PGS row and loses fights against demolition-scale contact impulses
-    /// that a tree joint wins by construction.
+    /// Tree formation budgets. Reserve six DOFs and a joint for a possible free root.
+    /// Keeping welds and joints in the tree enforces them directly during impact.
     public struct TreeBudget: Sendable {
         public var jointDofs: Int
         public var joints: Int
-        /// Fits the Metal per-articulation kernel caps.
-        public static let metal = TreeBudget(jointDofs: 58, joints: 28)
-        /// CPU solver: only the 128-wide CPU row block limits the tree
-        /// (120 joint DOFs + a 6-DOF free root ≤ 126). A whole 21-link
-        /// pendulum (63 DOFs) or bridge cable span (~96 DOFs) stays ONE
-        /// tree; a split closure carries the full downstream dynamic load
-        /// and visibly stretches at interactive iteration counts.
-        public static let cpu = TreeBudget(jointDofs: 120, joints: 256)
+        fileprivate var compactCycles = false
+
+        public init(jointDofs: Int, joints: Int) {
+            self.jointDofs = jointDofs
+            self.joints = joints
+        }
+
+        /// The widest representable Metal tree, including its reserved root.
+        public static let maximumMetal = TreeBudget(
+            jointDofs: SteelMetalSolver.maxDofs - 6, joints: SteelMetalSolver.maxJoints - 1)
+        /// Synthesize compact trees inside closed mechanisms. An open chain keeps its full depth.
+        public static let metal: TreeBudget = {
+            var budget = maximumMetal
+            budget.compactCycles = true
+            return budget
+        }()
+        fileprivate static let compactMetal = TreeBudget(jointDofs: 64 - 6, joints: 32 - 1)
+        public static let cpu = TreeBudget(jointDofs: SteelCPUSolver.maxBlockDofs - 6, joints: 256)
     }
     /// Two distinct hard point coincidences between the same bodies leave
     /// exactly rotation about their common line. Use that minimal coordinate
@@ -331,6 +335,47 @@ public enum SteelSceneCompiler {
         return result
     }
 
+    /// Find connected mechanisms with a redundant edge before selecting a spanning tree.
+    /// All static attachments of a component meet the same fixed world. A pair of point
+    /// constraints that already represents a single hinge contributes just one edge.
+    private static func cyclicBodies(
+        _ scene: PhysicsScene, absorbed: Set<Int>
+    ) -> Set<Int> {
+        var neighbours = [[Int]](repeating: [], count: scene.bodies.count)
+        var anchors = [Int](repeating: 0, count: scene.bodies.count)
+        for (index, joint) in scene.joints.enumerated() where !absorbed.contains(index) && isConstraining(joint) {
+            let child = joint.bodyB
+            guard scene.bodies[child].isDynamic else { continue }
+            let parent = normalizedParent(scene, joint).bodyA
+            if parent < 0 {
+                anchors[child] += 1
+            } else {
+                neighbours[parent].append(child)
+                neighbours[child].append(parent)
+            }
+        }
+        var visited = [Bool](repeating: false, count: scene.bodies.count)
+        var cyclic = Set<Int>()
+        for start in neighbours.indices where !visited[start] {
+            var component = [start], cursor = 0, degree = 0, fixed = 0
+            visited[start] = true
+            while cursor < component.count {
+                let body = component[cursor]
+                cursor += 1
+                degree += neighbours[body].count
+                fixed += anchors[body]
+                for next in neighbours[body] where !visited[next] {
+                    visited[next] = true
+                    component.append(next)
+                }
+            }
+            if degree / 2 + max(0, fixed - 1) >= component.count {
+                cyclic.formUnion(component)
+            }
+        }
+        return cyclic
+    }
+
     /// Split the scene's constraining joints into a spanning forest (tree
     /// joints, one inbound per body, acyclic, size-capped) and the
     /// remaining loop closures. Reserve tree slots for features that a
@@ -348,6 +393,7 @@ public enum SteelSceneCompiler {
         var parentOf = [Int: Int]()  // body → tree parent body
         var treeDofs = [Int: Int]()  // root body → Σ joint dofs
         var treeJoints = [Int: Int]()  // root body → joint count
+        var usedCompactCut = false
 
         func rootOf(_ body: Int) -> Int {
             var cur = body
@@ -375,6 +421,8 @@ public enum SteelSceneCompiler {
             return priorityA == priorityB ? a < b : priorityA > priorityB
         }
         let pairedHinges = pairedBallHinges(scene, order: order)
+        let cyclic = budget.compactCycles
+            ? cyclicBodies(scene, absorbed: Set(pairedHinges.values.map(\.other))) : []
         for j in order {
             if absorbed.contains(j) { continue }
             let joint = pairedHinges[j]?.joint ?? scene.joints[j]
@@ -408,7 +456,13 @@ public enum SteelSceneCompiler {
             let mergedJoints = root == child ? 0 : treeJoints[child, default: 0]
             let newDofs = treeDofs[root, default: 0] + jd + mergedDofs
             let newJoints = treeJoints[root, default: 0] + 1 + mergedJoints
-            if newDofs > budget.jointDofs || newJoints > budget.joints {
+            // Prefer the compact factors only where a loop already needs a bilateral solve.
+            // A tree-only joint retains access to the hardware capacity.
+            let compact = cyclic.contains(child) && closureLimitation(joint) == nil
+            let tooLargeForCompact = compact && (newDofs > TreeBudget.compactMetal.jointDofs
+                || newJoints > TreeBudget.compactMetal.joints)
+            if tooLargeForCompact || newDofs > budget.jointDofs || newJoints > budget.joints {
+                usedCompactCut = usedCompactCut || tooLargeForCompact
                 closures.append(j)  // tree budget exhausted
                 continue
             }
@@ -424,6 +478,13 @@ public enum SteelSceneCompiler {
                 absorbed.insert(pair.other)
             }
             tree.append(j)
+        }
+        // Each root with a tree joint occupies a colored articulation slot. Isolated
+        // free bodies use independent rigid-body storage and are absent from this count.
+        if usedCompactCut && treeJoints.count > ColoredScenePacker.Capacity.articulations {
+            var expanded = budget
+            expanded.compactCycles = false
+            return spanningForest(scene, budget: expanded)
         }
         return (tree, closures, selectedJoints)
     }

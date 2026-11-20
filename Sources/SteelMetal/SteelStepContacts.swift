@@ -89,6 +89,12 @@ extension SteelMetalSolver {
                 var count = UInt32(model.contactBodyOfShape.count)
                 encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 12)
             }
+            if let adhesion = bModel["shapeAdhesion"] {
+                bind([adhesion], from: 13)
+                var count = UInt32(model.contactBodyOfShape.count)
+                encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 14)
+            }
+            if !observables.isEmpty { bind([bRowBlockMeta], from: 15) }
             dispatchPairs(externalContacts)
             if options.contactReductionPolicy == .supportPolygon {
                 bind([bExternalWorldPairStart, bodyA, bodyB, bStaged, bExternalSourcePair, pairWorld])
@@ -114,6 +120,10 @@ extension SteelMetalSolver {
             var detection = parameters
             detection.dt *= Float(detectionInterval)
             encoder.setBytes(&detection, length: MemoryLayout<Params>.stride, index: 0)
+            if let bodyAdhesion = bModel["bodyAdhesion"], let staticAdhesion = bModel["staticAdhesion"] {
+                bind([bodyAdhesion, staticAdhesion], from: 16)
+            }
+            if !observables.isEmpty { bind([bRowBlockMeta], from: 18) }
             dispatchPairs(contacts)
             if options.contactReductionPolicy == .spatialExtremes {
                 bind([bodyA, bodyB, bBodyQ, bStaged])

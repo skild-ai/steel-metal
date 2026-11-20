@@ -57,6 +57,14 @@ extension ColoredSceneInput {
                 copy.leader += firstJoint
                 batch.mimics.append(copy)
             }
+            if let authoredLoopOrder {
+                batch.authoredLoopOrder?.append(contentsOf: authoredLoopOrder.map { entry in
+                    switch entry {
+                    case .joint(let j): return .joint(j + firstJoint)
+                    case .bodies(let c): return .bodies(c + world * closures.count)
+                    }
+                })
+            }
             for var copy in closures {
                 if copy.bodyA < 0 { copy.anchorA += offset }
                 copy.bodyA = body(copy.bodyA)
@@ -74,8 +82,8 @@ extension ColoredSceneInput {
 }
 
 extension ColoredScenePacker {
-    /// Packs replicas into independent mutable buffer planes when their base fits a single
-    /// workgroup. Callers that need one spatial coordinate system can request a shared layout.
+    /// Packs replicas into independent mutable buffer planes for both single-workgroup and
+    /// sequenced solves. Callers can request one shared spatial coordinate system.
     public static func packReplicas(
         _ input: ColoredSceneInput, worlds: Int, spacing: Double? = nil, sharedLayout: Bool = false
     ) throws -> (scene: ColoredPackedScene, batchWorlds: Int) {

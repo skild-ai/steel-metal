@@ -220,6 +220,7 @@ public struct ColoredShaders {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("ContactReduction") }
+        if stage.sourceFiles.contains("Solve.metal") { headers.append("ContactCone") }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
             files.append("ReductionKey.metal")

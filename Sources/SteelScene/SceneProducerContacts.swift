@@ -144,7 +144,7 @@ extension CompileBuilder {
                 "world \(other) has \(perWorld[other]) colliding shapes, world 0 has \(perWorld[0]); worlds replicate one template"
             )
         }
-        if gaps.count > 1 {
+        if gaps.count > 1 && !plan.colliders.contains(where: { d.shapes[$0.sceneShape].adhesion > 0 }) {
             try report(
                 .contactGap, "shapes[].gap",
                 "shapes use different contact gaps \(gaps.sorted()); the producer and the contact ABI have one margin (lenient: twice the largest)"
@@ -291,11 +291,19 @@ extension CompileBuilder {
             groups.append(c.group)
         }
         model.contactBodyOfShape = bodyOfShape
+        if plan.colliders.contains(where: { d.shapes[$0.sceneShape].adhesion > 0 }) {
+            model.contactShapeAdhesion = plan.colliders.map { collider in
+                let shape = d.shapes[collider.sceneShape]
+                return SIMD2(Float(shape.adhesion), Float(shape.gap))
+            }
+        }
         model.contactReductionGroups = SteelContactReduction.groups(
             for: plan.colliders, body: { $0.sceneBody ?? -1 },
             material: { collider in
                 let m = d.shapes[collider.sceneShape].material
-                return [m.friction, m.restitution, m.torsionalFriction, m.rollingFriction]
+                let shape = d.shapes[collider.sceneShape]
+                return [m.friction, m.restitution, m.torsionalFriction, m.rollingFriction, shape.adhesion,
+                        model.contactShapeAdhesion.isEmpty ? 0 : shape.gap]
             })
         let filter = RigidCollisionFilter(groupRule: .newton(groups: groups), excludedShapePairs: plan.excludedPairs)
         return try RigidContactBinding(

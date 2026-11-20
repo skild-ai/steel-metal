@@ -25,6 +25,9 @@ public struct SceneDescription: Sendable {
     public var worldCount = 1
     public var bodies: [Body] = []
     public var joints: [Joint] = []
+    /// Additional authored equality rows. Entries identify their follower explicitly so
+    /// several constraints may act on one joint.
+    public var mimicConstraints: [MimicConstraint] = []
     public var shapes: [Shape] = []
     /// Shape pairs (indices into `shapes`) that never collide.
     public var excludedShapePairs: [ShapePair] = []
@@ -51,15 +54,18 @@ public struct SceneDescription: Sendable {
     /// Solver settings. The compiler writes `contactMargin` (from the shapes' gaps) and, when free
     /// bodies set it, `angularDamping`; everything else is passed through.
     public struct Solver: Sendable {
+        public var solveMode: SteelSolveMode
         public var options: SteelOptions
         public var articulatedContactResponse: SteelArticulatedContactResponse
 
         public init(
             options: SteelOptions = Solver.defaultOptions,
-            articulatedContactResponse: SteelArticulatedContactResponse = .immediate
+            articulatedContactResponse: SteelArticulatedContactResponse? = nil,
+            solveMode: SteelSolveMode = .serial
         ) {
+            self.solveMode = solveMode
             self.options = options
-            self.articulatedContactResponse = articulatedContactResponse
+            self.articulatedContactResponse = articulatedContactResponse ?? (solveMode == .colored ? .propagation : .immediate)
         }
 
         /// Steel's own defaults with 8 position iterations and an unbounded depenetration speed.

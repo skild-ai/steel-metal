@@ -31,8 +31,10 @@ public struct CompiledScene {
     public var model: SteelModel
     /// Solver options: the description's, with the contact margin and free-body damping written.
     public var options: SteelOptions
+    /// The authored schedule. A colored scene uses a packed colored step.
+    public let solveMode: SteelSolveMode
     public let articulatedContactResponse: SteelArticulatedContactResponse
-    /// The solver configuration the scene asks for.
+    /// Response configuration for the serial CPU or Metal solver.
     public var configuration: SteelSolverConfiguration {
         SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse)
     }

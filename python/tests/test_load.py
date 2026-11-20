@@ -97,6 +97,9 @@ def test_unsupported_features_are_typed_and_lenient_reports_them(tmp_path):
       <joint name='j1' type='continuous'><parent link='a'/><child link='b'/></joint>
       <joint name='j2' type='continuous'><parent link='b'/><child link='c'/><mimic joint='j1'/></joint>
     </robot>""")
+    assert not any(e.attribute == "mimic" for e in sm.load(path).import_report)
+    # The follower must refer to a different joint with a scalar coordinate.
+    path.write_text(path.read_text().replace("<mimic joint='j1'/>", "<mimic joint='j2'/>"))
     with pytest.raises(sm.UnsupportedFeatureError) as error:
         sm.load(path)
     assert error.value.element == "joints[2] (j2).mimic"

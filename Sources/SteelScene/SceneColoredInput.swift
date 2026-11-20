@@ -23,6 +23,12 @@ extension SceneCompiler {
         input.framesPerSecond = 1 / description.timing.frameDuration
         input.substeps = description.timing.substeps
         let solver = description.solver.options
+        if solver.enableBilateralPreelimination {
+            throw builder.fail(.solverOption, "solver", "serial bilateral projection")
+        }
+        if solver.propagationSameArticulationRows && description.solver.articulatedContactResponse != .propagation {
+            throw builder.fail(.solverOption, "solver", "same-articulation rows require propagation")
+        }
         input.iterations = solver.iterations
 
         // Joints go over tree by tree, parents first, then the loop closures.
@@ -48,6 +54,7 @@ extension SceneCompiler {
                 mass: source.mass, inertia: source.inertia, centreOfMass: source.centerOfMass, pose: pose(bodyPose[b]))
             body.kinematic = source.kinematic
             body.gravityDisabled = !source.affectedByGravity
+            body.linearDamping = source.linearDamping
             body.angularDamping = source.angularDamping ?? Double(solver.angularDamping)
             body.maxLinearSpeed = source.maxLinearSpeed ?? -1
             body.maxAngularSpeed = source.maxAngularSpeed ?? -1
@@ -76,6 +83,7 @@ extension SceneCompiler {
                 kind: kind, parent: source.parent ?? -1, child: source.child,
                 articulation: source.isLoopClosure ? -1 : articulation[j],
                 parentFrame: pose(source.parentFrame), childFrame: pose(source.childFrame))
+            joint.loopEnabled = source.loopEnabled
             joint.linearDofs = linearDofs
             joint.coordinates = source.position ?? source.kind.neutralCoordinates
             joint.targetCoordinates = joint.coordinates
@@ -86,12 +94,11 @@ extension SceneCompiler {
                     (packed.stiffness, packed.damping, packed.targetVelocity) = (
                         drive.stiffness, drive.damping, drive.targetVelocity
                     )
-                    // A bounded drive is solved as a row within its bound.
-                    if let bound = drive.maxForce {
-                        packed.effort = bound
-                        bounded = true
-                    } else {
-                        packed.effort = 1e6
+                    if drive.stiffness > 0 || drive.damping > 0 {
+                        let useRow = drive.maxForce != nil && !drive.clampsExplicitEffort
+                        packed.effort = drive.maxForce ?? 0
+                        packed.driveAsRow = useRow
+                        bounded = bounded || useRow
                     }
                     if k < joint.targetCoordinates.count, source.kind.coordinateCount == source.kind.dofCount {
                         joint.targetCoordinates[k] = drive.targetPosition
@@ -101,6 +108,7 @@ extension SceneCompiler {
                 if dof.upper.isFinite { packed.upper = dof.upper }
                 packed.velocityLimit = dof.velocityLimit ?? 1e6
                 packed.friction = dof.friction
+                packed.frictionLoadCoefficient = dof.frictionLoadCoefficient
                 (packed.passiveDamping, packed.springStiffness, packed.springReference) = (
                     dof.passiveDamping, dof.passiveStiffness, dof.springReference
                 )
@@ -108,7 +116,7 @@ extension SceneCompiler {
             }
             // A free root moves with its body's twist, every other joint with its rates.
             if let velocity = source.velocity, velocity.contains(where: { $0 != 0 }) {
-                if source.kind == .free || source.kind == .distance, source.parent == nil {
+                if source.kind == .free, source.parent == nil {
                     input.bodies[source.child].twist = (
                         SIMD3(velocity[0], velocity[1], velocity[2]), SIMD3(velocity[3], velocity[4], velocity[5])
                     )
@@ -125,6 +133,13 @@ extension SceneCompiler {
                         follower: position[j], leader: position[mimic.leader], offset: mimic.offset, ratio: mimic.scale)
                 )
             }
+        }
+
+        for entry in description.mimicConstraints {
+            let mimic = entry.relationship
+            input.mimics.append(
+                .init(follower: position[entry.follower], leader: position[mimic.leader],
+                      offset: mimic.offset, ratio: mimic.scale, enabled: entry.enabled))
         }
 
         for (i, source) in description.shapes.enumerated() {
@@ -160,6 +175,7 @@ extension SceneCompiler {
                 shape = hullShape(.convexHull, given)
             }
             shape.gap = source.gap
+            shape.adhesion = source.adhesion
             shape.restitution = source.material.restitution
             shape.torsionalFriction = source.material.torsionalFriction
             shape.rollingFriction = source.material.rollingFriction

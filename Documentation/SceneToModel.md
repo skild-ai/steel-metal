@@ -62,11 +62,12 @@ the scene is that template (one world).
 | `q` | `SteelModel.initialQ` (through the joints) | conversion | Steel state is generalized: body poses follow from `joints.q` by forward kinematics. `bodies.q` is redundant except to place free roots and to check FK. |
 | `twist` of a free root | `SteelModel.initialQd[ds ..< ds+6]` | direct | Steel free-root qd is (COM linear velocity, angular velocity), world frame (SteelIntegrate reconstructs the COM with `v`), which is exactly the scene twist. (sim.js converts to the origin velocity because its port differs; Steel does not need that.) |
 | `twist` of other bodies | none | not needed | Not used by sim.js either. |
-| `kinematic` | none | solver gap | No prescribed-motion body. `SteelBody.mass = 0` gives a static participant, and `SteelKinematicRotation` (via `PhysicsScene.spinners`) gives constant rotation of a static collider about its body origin; a kinematic body with zero linear velocity spinning about its origin could map to that. General prescribed twists, and kinematic articulation links (sim.js: armature 1e9), are a gap. |
+| `kinematic` | `SteelBody.kinematic` | standalone free body | The body contributes prescribed twist to contacts and has zero impulse response. Serial Newton integration retains supplied pose and twist, so a host can author the trajectory. Native integration and the colored path advance the body at the prescribed twist. |
 | `no_gravity` | `SteelBody.gravityScale` / `bodyGravityScale` | conversion | true -> 0, false -> 1. |
-| `angular_damping` | `SteelModel.authoredAngularDamping` (one value for all bodies) and `SteelOptions.angularDamping` (free roots) | conversion / solver gap | Uniform values map (Steel default 0.05 equals the Steel free-root default). Different values per body are a gap. |
-| `max_linear_velocity`, `max_angular_velocity` | none | solver gap | No per-body speed caps. |
-| `max_depenetration_velocity` | `SteelOptions.maxDepenetrationVelocity` (global) | conversion / solver gap | One global cap only (Steel default 1.0 m/s; Steel default unbounded, so set it to `.infinity` when absent if Steel accepts that, else document the clamp). Per-body values are a gap. |
+| `angular_damping` | `SteelBody.angularDamping` | free roots | Newton integration applies an individual angular decay after the pose update. The solver option supplies the default. |
+| `linear_damping` | `SteelBody.linearDamping` | free roots | Newton integration applies an individual linear decay after the pose update. |
+| `max_linear_velocity`, `max_angular_velocity` | `SteelBody.maxLinearSpeed`, `SteelBody.maxAngularSpeed` | independent free bodies | Unilateral rows bound the corresponding world-axis velocity components. |
+| `max_depenetration_velocity` | `SteelBody.maxDepenetrationSpeed` | direct | The tightest positive endpoint cap bounds contact recovery speed. The solver option supplies the default for a body with no authored cap. |
 | `label` | none | not needed | Keep for diagnostics. |
 
 ## Joints
@@ -82,8 +83,8 @@ Newton and Steel number joint types differently:
 | 2 BALL | 4 `.ball` | conversion (code) |
 | 3 FIXED | 2 `.fixed` | conversion (code) |
 | 4 FREE | 3 `.free` | conversion (code); only as an articulation root (SteelModel precondition) |
-| 5 DISTANCE | none | solver gap (sim.js steps it as FREE: map to `.free` the same way, losing the distance limits) |
-| 6 D6 | none | solver gap. A D6 with exactly one dof can be compiled as a revolute (angular) or prismatic (linear) joint on that axis; three unlimited, undriven angular dofs behave like a ball. Anything else (ragdoll, d6 scenes) has no equivalent. |
+| 5 DISTANCE | `.distance` | direct | Relative anchor pose and twist. The first DOF carries radial lower and upper bounds. A negative bound is unlimited on that side. An upper bound of zero enforces coincident anchors. |
+| 6 D6 | `.d6` | direct | Up to three translations followed by up to three intrinsic rotations. The compiled starts preserve the per-axis coordinate and velocity layout. A one-axis D6 uses the corresponding scalar joint fast path. |
 | 7 CABLE | none | solver gap (also rejected by sim.js) |
 
 ### Structure
@@ -95,9 +96,22 @@ Newton and Steel number joint types differently:
 | FIXED or other joint with `parent == -1` | first joint of an articulation | direct | World-rooted tree. |
 | `articulation == -1` (loop joint) BALL | `SteelLoopClosure(lockRotation: false)` | conversion | `bodyA` = Steel index of `parent` (-1 world), `rA` = `X_p.position`, `rB` = `X_c.position`; `armature`, `passiveDamping` from the joint's dofs (isotropic). |
 | loop joint FIXED | `SteelLoopClosure(lockRotation: true)` | conversion | `restRotation` = relative orientation of the joint frames, `(R_p X_p.q)^-1 (R_c X_c.q)` at the initial pose. |
-| loop joint REVOLUTE | none | solver gap / conversion | Steel closures cannot carry a hinge axis (`closureLimitation`). Two ball closures at the anchor and at anchor + axis * L leave exactly the hinge rotation (the compiler's paired-ball idea); limits and drives on it are lost. linkages uses one (pelican_bicycle's two loop joints are balls). |
+| loop joint REVOLUTE | `SteelLoopClosure.hingeAxes` | direct | Three rows join the anchors and two rows align the hinge axes. Rotation about that axis is free. |
 | `articulation_start` | `SteelModel.articulationJointStart` | not needed | Rebuilt by SteelModel; ignore Newton's (it includes loop joints). |
-| tree size | Metal limit | gap check | `SteelSceneCompiler.TreeBudget.metal`: 58 joint dofs plus a free root, 28 joints per articulation on Metal. A larger scene articulation must be rejected or split into closures. |
+| tree size | Metal caps | direct | Serial Metal accepts 256 joints and 256 DOFs per articulation. Joint count and response width specialize separately. Narrow models use compact thread-private dynamics. Wider articulations factor in device memory, and fresh factors for eligible chains deeper than 64 DOFs use a Metal threadgroup per articulation. |
+
+The opt-in Release `testWideArticulationThroughput` stepped a 132-joint, 128-DOF contact-free articulation at 64 worlds and 64 steps per trial. The five retained trials had a 367.443 ms median wall time and 361.519 ms median GPU time with mass refactorization every step, or 11,147 world-steps per second end to end on the test Mac. The first world's maximum coordinate and velocity errors against the same Steel CPU model were `1.49e-8` and `5.96e-8`. The 256-joint and 256-DOF boundaries have separate correctness tests.
+
+Colored spherical joints and trees wider than 64 DOFs assemble the articulated-inertia Schur complement in Joseph form. The equivalent expression avoids repeated subtraction of nearly equal inertia blocks while carrying the same armature, damping and implicit drive terms. The bridge regression exercises a 249-DOF tree over 12 full frames with its authored contacts and closures.
+
+Authored articulations retain their topology. When `SteelSceneCompiler` builds a forest from a loose graph of body constraints, its automatic Metal budget keeps open chains intact up to the hardware limit. Inside a closed mechanism it prefers compact factors. Joints that require tree coordinates can use the larger budget. If compact cuts would exceed the colored solver’s articulation slots, the compiler retries with its full budget. The Gaudí funicular packs into 166 slots this way. `TreeBudget.maximumMetal` explicitly requests the full-width partition.
+
+The table compares the two partitions on the same M5, with the stable inertia update in both. Each run covered 240 frames at two substeps per frame. Times are medians after the first 12 frames. The gap is the largest distance between authored joint anchors during the run.
+
+| Mechanism | Automatic wall ms/frame | Full-width wall ms/frame | Automatic peak gap | Full-width peak gap |
+| --- | ---: | ---: | ---: | ---: |
+| Suspension bridge, 16 planks and four falling loads | 25.98 | 104.79 | 72.75 mm | 184.34 mm |
+| Tensegrity | 4.41 | 4.84 | 8.59 mm | 3.80 mm |
 
 ### Frames, axes and coordinates
 
@@ -108,7 +122,7 @@ Newton and Steel number joint types differently:
 | `axis` (per dof) | `SteelJoint.axis` / `jointAxis` (per joint) | direct for 1-dof joints | Steel normalizes it. Ball and free axes are the implicit basis. |
 | `q` | `SteelModel.initialQ` | conversion | SteelModel fills neutral coordinates; overwrite with `joints.q` per joint in Steel joint order. Ball (qx qy qz qw) and free (px py pz qx qy qz qw) use the same order in both. |
 | `q_start`, `qd_start` | `jointQStart`, `jointQdStart` | not needed | Rebuilt by SteelModel from types. |
-| `dof_dim` | none | not needed | Only matters for D6. |
+| `dof_dim` | `SteelModel.jointD6LinearDofCount`, coordinate and DOF starts | direct | Splits a D6 joint into its translation and rotation axes. |
 
 ### Per-dof dynamics
 
@@ -119,19 +133,19 @@ construction.
 | Scene | Solver | Kind | Notes |
 | --- | --- | --- | --- |
 | `armature` | `SteelModel.armature` | direct | |
-| `ke`, `kd` | `targetKe`, `targetKd` | direct on revolute/prismatic | Steel applies drives on revolute and prismatic joints only. Ball (and D6) drives are a solver gap. |
-| `effort` | `effortLimit` | conversion | Steel treats a finite effort as bounded impulse rows and `.infinity` as the unbounded implicit drive. Newton's default 1e6 should map to `.infinity` (threshold 1e5, as for limits) so ordinary drives keep the implicit path; real limits stay finite. |
-| `target_q` (coordinate layout) | `SteelModel.initialTargetPos` / `SteelState.targetPos` (per dof) | conversion | One coordinate per dof for scalar joints: `target_q[q_start[j]]` -> dof `qd_start[j]`. Ball targets: gap. |
+| `ke`, `kd` | `targetKe`, `targetKd` | direct | Stiffness and damping on revolute, prismatic and D6 coordinates. |
+| `effort` | `effortLimit`, `clampsExplicitDriveEffort` | direct | Augmented drives clamp the explicit effort and retain the implicit tangent. Row drives bound the full motor impulse. |
+| `target_q` (coordinate layout) | `SteelModel.initialTargetPos` / `SteelState.targetPos` (per DOF) | direct | Revolute, prismatic and D6 coordinates each have one scalar target. |
 | `target_qd` | `initialTargetVel` / `targetVel` | direct (scalar dofs) | |
 | `target_mode` | none | not needed | Like sim.js, drive when `ke > 0 || kd > 0`. |
-| drive error convention | | conversion note | Steel wraps the revolute position error to (-pi, pi]; Newton and sim.js do not. Equal for targets within pi of q. |
-| `lower`, `upper` | `limitLower`, `limitUpper` | conversion | Only when `solver.enable_joint_limits` is true (sim.js default false); values beyond +-1e5 -> `-/+ .infinity`. Steel keeps limits on 1-dof joints only; ball/D6 limits are a gap. |
-| `vel_limit` | `velocityLimit` | conversion | Only when `solver.enable_joint_velocity_limits`; >= 1e5 -> `.infinity`. 1-dof joints only. |
+| drive error convention | | direct | Newton integration uses the scalar coordinate error. The native scalar revolute drive uses the shortest angular error. |
+| `lower`, `upper` | `limitLower`, `limitUpper` | direct | Revolute, prismatic and D6 bounds honor `enable_joint_limits`. A distance joint uses the first DOF for radial bounds. |
+| `vel_limit` | `velocityLimit` | direct | With `enable_joint_velocity_limits`, prismatic, revolute and D6 DOFs have signed velocity-limit rows. |
 | `friction` | `SteelJoint.friction` / `SteelModel.jointFriction` | direct | With `solver.enable_joint_friction` (Documentation/Friction.md). |
-| `friction_load_coefficient` | none | solver gap | Load-dependent joint friction; rejected. |
-| `passive_damping` | `passiveDamping` | direct | Revolute, prismatic, ball (isotropic for ball). SteelJoint's precondition forbids it on free/fixed joints. |
-| `spring_stiffness` | `passiveStiffness` | conversion / solver gap | Steel springs rest at coordinate 0 (ball: identity). `spring_ref == 0` maps directly; a nonzero rest coordinate is a gap (or fold it into a constant generalized force, which is only exact for a linear spring: `tau = k * ref`, applied through the control path). |
-| `mimic_joint` / `mimics` | none | solver gap | No mimic constraint. |
+| `friction_load_coefficient` | `jointFrictionLoadCoefficient` | direct | Each dry friction bound adds the coefficient times the force norm plus torque norm of the joint wrench from unconstrained dynamics. |
+| `passive_damping` | `passiveDamping` | direct | Per-axis damping for revolute, prismatic, ball and D6 joints. Newton integration evaluates this material explicitly. |
+| `spring_stiffness`, `spring_ref` | `passiveStiffness`, `springReference` | direct | Revolute, prismatic and D6 springs use the authored reference. Newton integration evaluates this material explicitly. |
+| `mimic_joint` / `mimics` | `SteelMimicConstraint` | direct | Each scalar follower coordinate has a bilateral row with its own offset and multiplier. |
 | `damping` (legacy `kd`) | none | not needed | |
 
 ## Shapes and contacts
@@ -183,12 +197,12 @@ Steel has two contact paths:
 | `update_mass_matrix_interval` | `massMatrixInterval` | direct | |
 | `enable_sleeping` | `sleepEnabled` | direct | |
 | `sleep_linear_threshold`, `sleep_angular_threshold` | `sleepLinearSpeed`, `sleepAngularSpeed` | direct | Defaults differ (0.05/0.15 vs 0.004/0.04). |
-| `sleep_quiet_time` (s) | `sleepSteps` | conversion | `ceil(time / dt)`. |
+| `sleep_quiet_time` (s) | `sleepQuietTime` | direct | Quiet time accumulates on supported islands in seconds. |
 | `enable_joint_limits`, `enable_joint_velocity_limits` | per-dof limit arrays | conversion | Gates applied at compile time (above). |
 | `enable_joint_friction` | `SteelModel.jointFriction` | conversion | false -> zero joint friction. |
 | `enable_restitution` | material restitution | conversion | false -> zero restitution. |
-| `drive_mode` "rows" | finite `effortLimit` rows | conversion note | Steel already solves finite-effort drives as rows and unbounded ones implicitly; there is no switch. |
-| `friction_mode` (non-default), `contact_warmstart(_decay)`, `nesterov_momentum`, `contact_compliance`, `enable_torsional_rolling_friction`, `contact_response`, `row_schedule`, `propagation_color_order`, `body_pair_cell_size`, `contact_gap_gate`, `contact_friction_gap_max`, `contact_friction_position_iterations`, `joint_limit_activation_gap`, `velocity_drive_mode`, `fuse_joint_velocity_limits` | none | solver gap | Steel algorithm switches with no Steel counterpart. The compiler should report each non-default value. (Steel has its own friction anchors and patch wrenches, which are not these options.) |
+| `drive_mode`, `velocity_drive_mode` | bounded drive rows and `activeVelocityDrives` | direct | Select augmented or row drives and whether bounded rows keep solving during velocity relaxation. |
+| `friction_mode`, `nesterov_momentum`, `propagation_same_articulation_rows`, `enable_bilateral_preelimination` | `SteelOptions` | direct | The solve configuration validates dependencies between the selected response, contact law and bilateral rows. |
 | `friction_anchor_beta`, `contact_friction_scale`, `contact_(friction_)shared_anchor`, `free_rigid_*_friction` | `SteelOptions.frictionAnchorBeta`, folded coefficients, `contactSharedAnchor`/`contactFrictionSharedAnchor`, `freeRigid*Friction` | direct | Documentation/Friction.md. |
 
 ## Targets and control
@@ -211,21 +225,21 @@ Steel has two contact paths:
 | --- | --- | --- |
 | Convex hull / mesh / cylinder collision | solver gap (needs a contact producer) | 21 scenes with cylinder, mesh or convex-mesh shapes: every robot scene and lava_fall |
 | Several shapes per body, offset shapes | solver gap in the built-in narrow phase | 28 scenes with multi-shape bodies; offset single shapes need a frame rebase |
-| D6 joints | solver gap (1-dof D6 converts) | d6, ragdoll |
-| Mimic joints / mimic constraints | solver gap | linkages (and any Newton model with mimics) |
-| Revolute loop closures | solver gap (two-ball approximation possible) | linkages |
-| Kinematic bodies with prescribed twist | solver gap (pure spin of a static body converts) | kinematic |
-| Load-dependent joint friction (joint Coulomb friction is supported) | solver gap | load_friction, wrecking_ball (the scenes with `enable_joint_friction`) |
-| Spring with nonzero rest coordinate | solver gap | none exported today |
-| Ball/D6 drives and limits | solver gap | d6, ragdoll |
-| Per-body angular damping (non-uniform), per-body speed caps | solver gap | body_limits, spin_roll, torsion, load_friction carry the arrays |
+| D6 joints | native per-axis coordinates and controls | d6, ragdoll |
+| Mimic joints / mimic constraints | Native bilateral rows for scalar coordinates | linkages |
+| Revolute loop closures | Native five-row hinge | linkages |
+| Kinematic bodies with prescribed twist | standalone free roots have prescribed motion and zero response | kinematic |
+| Load-dependent joint friction | native dry friction rows with predicted load bounds | load_friction, wrecking_ball (the scenes with `enable_joint_friction`) |
+| Spring with nonzero rest coordinate | native scalar spring references | none exported today |
+| D6 drives and limits | native per-axis rows or augmented drives | d6, ragdoll |
+| Per-body angular damping and speed caps | free-root damping and independent free-body speed rows | body_limits, spin_roll, torsion, load_friction carry the arrays |
 | Articulated contact torsion (torsion radius); free-rigid torsional/rolling friction is supported | solver gap | cup_unpacking, drawer_fork, dumbbells, plate_rack, spin_roll, toaster, torsion |
 | Compliant contact (shape ke/kd) | solver gap | compliance |
 | Per-shape contact gap | solver gap (one global margin) | 17 scenes mix gap values |
 | Friction/restitution combine other than average | supported | `incline_combine` golden |
 | Multi-world Newton models (`world` >= 0) | solver gap (Steel replicates one template) | none exported today |
-| Steel algorithm options (friction modes, warm start, Nesterov, compliance, anchors...) | solver gap | 20 scenes set at least one |
-| DISTANCE, CABLE joints | solver gap (DISTANCE as free, like sim.js) | none exported today |
+| Other algorithm options, including compliant contact and nondefault row schedules | Coverage varies by solver mode | Refer to the option mapping and import report for a particular scene. |
+| DISTANCE, CABLE joints | native radial bounds for distance joints. Cable joints are unsupported. | none exported today |
 | Full inertia tensors | conversion (principal-axis rebase) | 27 scenes |
 | Non-z=0 ground planes | conversion (static box) | all robot scenes |
 | Box sizes | format gap filled by conversion (hull bounds) | all scenes with boxes |

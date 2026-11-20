@@ -139,10 +139,10 @@ struct PrepareStep {
     uint part;   // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
     uint groups; // the threadgroups dispatched
 };
-// A closure between two bodies (a pin, or a weld) is a row of PINR records in the solver's `pins`
+// A closure between two independently solved bodies (pin, hinge or weld) is a row of PINR records in the solver's `pins`
 // buffer, built each substep by Prepare.metal (build_closure) and solved by Solve.metal:
 //   0, 1     each body's arm, from its centre of mass to the held point, in the world; in 1.w
-//            the row's directions (3 for a pin, 6 for a weld)
+//            the row's directions (3 for a pin, 5 for a hinge, 6 for a weld)
 //   2, 3     the bias that closes the linear and the angular error; 3.w is nonzero when the
 //            angular rows resist relative rotation, which they do in the velocity pass as well
 //   4..12    the inverse of the row's 6 x 6 response, row by row
@@ -163,7 +163,16 @@ enum ClosureRecord : uint {
     pin_impulse = 39,
     pin_state = 41,
 };
-enum ClosureFlag : uint { pin_weld = 1, pin_breaks_by_force = 2, pin_resists_rotation = 4 };
+enum ClosureFlag : uint { pin_weld = 1, pin_breaks_by_force = 2, pin_resists_rotation = 4, pin_hinge = 8, pin_disabled = 16 };
+
+#if PIN_HINGES
+// Columns 0 and 1 oppose angular motion across the hinge; column 2 is free.
+static inline float3x3 pin_hinge_basis(float3 axis, float4 rotation) {
+    const float3 helper = fabs(axis.z) > 0.9f ? float3(1, 0, 0) : float3(0, 0, 1);
+    const float3 t1 = normalize(cross(axis, helper));
+    return float3x3(rotate(rotation, t1), rotate(rotation, cross(axis, t1)), rotate(rotation, axis));
+}
+#endif
 
 static inline uint sweep_mode(uint sweep) {
     return (sweep & sweep_rows) != 0u ? 1u : 0u;
@@ -212,6 +221,13 @@ struct Bodies {
         const uint o = record(body);
         return float4(scene_f[o + 3].w, scene_f[o + 4].w, scene_f[o + 5].w, scene_f[o + 6].w);
     }
+    float linear_damping(uint body) const {
+#if BODY_LINEAR_DAMPING
+        return scene_f[SF_LINEAR_DAMPING + body / 4u][body % 4u];
+#else
+        return 0.0f;
+#endif
+    }
     float depenetration_cap(int a, int b) const {
         float cap = 1e20f;
         if (a >= 0) {
@@ -239,6 +255,40 @@ struct Bodies {
     bool same_articulation(int a, int b) const {
         return a >= 0 && b >= 0 && kind(a) == body_link && kind(b) == body_link && articulation(a) == articulation(b);
     }
+    bool same_articulation_propagation(int a, int b) const {
+#if SAME_ART_PROPAGATION
+        return a >= 0 && b >= 0 && articulation(a) >= 0 && articulation(a) == articulation(b)
+            && (kind(a) == body_link || kind(b) == body_link);
+#else
+        return false;
+#endif
+    }
+    bool dense_contact(int a, int b) const { return same_articulation(a, b) && !same_articulation_propagation(a, b); }
     // No contact can move it: world geometry, an immovable link or a kinematic body.
     bool is_fixed(int body) const { return body < 0 || kind(body) == body_immovable || (flags(body) & 1u) != 0u; }
+    int contact_conflict_body(int body) const {
+#if SAME_ART_PROPAGATION
+        return is_fixed(body) ? -1 : body;
+#else
+        return body;
+#endif
+    }
 };
+
+// Net impulse is stored in the row and force history. The shifted cone uses
+// net normal plus the pull budget as its non-negative Coulomb load.
+inline float row_adhesive_pull(const device float4* rows, uint offset) {
+#if ADHESION
+    return rows[offset + ADHO].x;
+#else
+    return 0.0f;
+#endif
+}
+
+inline float dense_adhesive_pull(const device float* art, uint offset) {
+#if ADHESION
+    return art[offset + DADH];
+#else
+    return 0.0f;
+#endif
+}

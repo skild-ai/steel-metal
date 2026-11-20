@@ -82,6 +82,15 @@ public struct ColoredPackedScene: Sendable {
     /// Where the input's joint coordinates and dofs are in the step's own numbering.
     var jointLayout = JointLayout()
 
+    enum LoopLocation: Sendable {
+        case dense(Int)
+        case bodies(Int)
+    }
+
+    var loopLayout: [LoopLocation] = []
+    /// The first float record of each authored scalar mimic, in input order.
+    var mimicLayout: [Int] = []
+
     /// The step numbers the coordinates and dofs of articulated joints by articulation, and holds
     /// a lone free joint's body as a free body, with no joint coordinates at all.
     struct JointLayout: Sendable {

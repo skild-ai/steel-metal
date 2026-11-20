@@ -12,7 +12,7 @@ extension SteelModel {
                 jointType[j] == SteelJointType.free.rawValue, jointParent[j] < 0
             else { return false }
             let body = Int(jointChild[j])
-            guard bodyMass[body] > 0 else { return false }
+            guard bodyMass[body] > 0, bodyMotionParameters[body].w == 0 else { return false }
             let inertia = bodyInertia[body]
             guard inertia.x != inertia.y || inertia.y != inertia.z else { return false }
             let d = Int(jointQdStart[j]) + 3

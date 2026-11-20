@@ -280,6 +280,14 @@ final class SteelResidentWorldOps {
         } else {
             clearList.append(staged)
         }
+        if let clock = solver.bObservationTime {
+            clearList.append(S(name: "force observations", buffer: clock, base: 0, stride: 1, width: 1))
+        }
+        if let reactions = solver.bParentReactions {
+            clearList.append(S(
+                name: "parent reaction history", buffer: reactions, base: 16 * model.bodyCount,
+                stride: 4 * arts, width: 4 * arts))
+        }
         history = clearList.filter { $0.width > 0 }
 
         var broken = rearm
@@ -319,8 +327,11 @@ final class SteelResidentWorldOps {
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {
             let type = model.jointType[joint]
-            if type == SteelJointType.free.rawValue { starts.append(UInt32(model.jointQStart[joint] + 3)) }
-            if type == SteelJointType.ball.rawValue { starts.append(UInt32(model.jointQStart[joint])) }
+            if type == SteelJointType.free.rawValue || type == SteelJointType.distance.rawValue {
+                starts.append(UInt32(model.jointQStart[joint] + 3))
+            } else if type == SteelJointType.ball.rawValue {
+                starts.append(UInt32(model.jointQStart[joint]))
+            }
         }
         quaternionStarts = starts
     }

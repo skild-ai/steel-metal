@@ -41,6 +41,14 @@ extension SceneDescription {
                 return c
             }
         }
+        out.mimicConstraints = (0..<count).flatMap { w in
+            mimicConstraints.map { m in
+                var copy = m
+                copy.follower += w * nj
+                copy.relationship.leader += w * nj
+                return copy
+            }
+        }
         var shapes: [Shape] = []
         var index = [[Int]](repeating: [], count: count)
         for w in 0..<count {

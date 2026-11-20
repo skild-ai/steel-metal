@@ -61,6 +61,18 @@ extension SteelCPUSolver {
             propagationBodies[w] = bodies
 
             for i in 0..<r.count where r.isPropagation[i] {
+                if r.blockWidth[i][1] > 0, r.blockStart[i][0] == r.blockStart[i][1] {
+                    // Newton's cross response replaces mass splitting for this row. Both link
+                    // views receive the same combined generalized response in their own copy.
+                    let base = i * rowStride
+                    for k in 0..<Int(r.blockWidth[i][0]) {
+                        let response = r.Y[base + k] + r.Y[base + blockDofs + k]
+                        r.Ysplit[base + k] = response
+                        r.Ysplit[base + blockDofs + k] = response
+                    }
+                    r.diagSplit[i] = r.diag[i]
+                    continue
+                }
                 var diag = r.diag[i]
                 for slot in 0..<2 {
                     let width = Int(r.blockWidth[i][slot])

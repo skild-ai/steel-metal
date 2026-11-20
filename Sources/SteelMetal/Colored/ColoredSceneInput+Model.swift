@@ -23,6 +23,12 @@ extension ColoredSceneInput {
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
+        if solver.enableBilateralPreelimination {
+            throw ColoredSceneError.unsupported("serial bilateral projection")
+        }
+        if let reason = model.mimicUnsupportedReason() {
+            throw ColoredSceneError.unsupported(reason)
+        }
         try state.validateInput(for: model)
         self.init(name: name)
         sharedBodies = model.bodyCount
@@ -33,7 +39,9 @@ extension ColoredSceneInput {
 
         let pose = Self.pose
         // Where the model's forward kinematics puts every body, and how it moves.
-        let states = SteelCPUSolver(model: model, options: solver).worldBodyStates(state)
+        var poseOptions = solver
+        poseOptions.propagationSameArticulationRows = false
+        let states = SteelCPUSolver(model: model, options: poseOptions).worldBodyStates(state)
         bodies = try (0..<model.bodyCount).map { b in
             let inertia = model.bodyInertia[b]
             var body = Body(
@@ -41,15 +49,20 @@ extension ColoredSceneInput {
                 inertia: [Double(inertia.x), 0, 0, 0, Double(inertia.y), 0, 0, 0, Double(inertia.z)],
                 centreOfMass: SIMD3<Double>(model.bodyCom[b]), pose: pose(states[b].pose))
             // A body without mass is held where it is.
-            body.kinematic = model.bodyMass[b] <= 0
+            body.kinematic = model.bodyMass[b] <= 0 || model.bodyMotionParameters[b].w != 0
             switch model.bodyGravityScale[b] {
             case 1: break
             case 0: body.gravityDisabled = true
             case let scale:
                 throw ColoredSceneError.unsupported("body \(b)'s gravity scale of \(scale): gravity is on or off")
             }
-            body.angularDamping = Double(solver.angularDamping)
-            body.maxDepenetrationSpeed = Double(solver.maxDepenetrationVelocity)
+            let parameters = model.bodyMotionParameters[b]
+            body.angularDamping = Double(parameters.x >= 0 ? parameters.x : solver.angularDamping)
+            body.linearDamping = Double(parameters.y)
+            let speed = model.bodySpeedLimits[b]
+            body.maxLinearSpeed = speed.x > 0 ? Double(speed.x) : -1
+            body.maxAngularSpeed = speed.y > 0 ? Double(speed.y) : -1
+            body.maxDepenetrationSpeed = Double(parameters.z > 0 ? parameters.z : solver.maxDepenetrationVelocity)
             return body
         }
 
@@ -64,26 +77,32 @@ extension ColoredSceneInput {
             case .fixed: kind = .fixed
             case .free: kind = .free
             case .ball: kind = .ball
+            case .d6: kind = .d6
+            case .distance: kind = .distance
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(
                 kind: kind, parent: Int(model.jointParent[j]), child: child,
                 articulation: Int(model.jointArticulation[j]),
                 parentFrame: pose(model.jointXp[j]), childFrame: pose(model.jointXc[j]))
+            joint.linearDofs = Int(model.jointD6LinearDofCount[j])
             let firstCoordinate = Int(model.jointQStart[j]), firstDof = Int(model.jointQdStart[j])
             joint.coordinates = (firstCoordinate..<Int(model.jointQStart[j + 1])).map { Double(state.q[$0]) }
             joint.targetCoordinates = joint.coordinates
-            let scalar = type == .prismatic || type == .revolute
+            let scalar = type.hasScalarCoordinates
             joint.dofs = try (firstDof..<Int(model.jointQdStart[j + 1])).map { d in
-                var dof = Dof(axis: scalar ? SIMD3<Double>(model.jointAxis[j]) : axes[(d - firstDof) % 3])
+                let axis = type == .d6 ? SIMD3<Double>(model.jointDofAxis[d])
+                    : scalar ? SIMD3<Double>(model.jointAxis[j]) : axes[(d - firstDof) % 3]
+                var dof = Dof(axis: axis)
                 dof.armature = Double(model.armature[d])
                 (dof.stiffness, dof.damping) = (Double(model.targetKe[d]), Double(model.targetKd[d]))
-                // A finite effort bounds the drive, which is then solved as a row.
-                if model.effortLimit[d].isFinite {
-                    dof.effort = Double(model.effortLimit[d])
-                    bounded = bounded || dof.stiffness > 0 || dof.damping > 0
-                } else {
-                    dof.effort = 1e6
+                if dof.stiffness > 0 || dof.damping > 0 {
+                    let finite = model.effortLimit[d].isFinite
+                    let useRow = finite && !model.clampsExplicitDriveEffort[d]
+                    dof.effort = finite ? Double(model.effortLimit[d]) : 0
+                    dof.driveAsRow = useRow
+                    dof.clampsExplicitDriveEffort = model.clampsExplicitDriveEffort[d]
+                    bounded = bounded || useRow
                 }
                 if model.limitLower[d].isFinite { dof.lower = Double(model.limitLower[d]) }
                 if model.limitUpper[d].isFinite { dof.upper = Double(model.limitUpper[d]) }
@@ -92,8 +111,9 @@ extension ColoredSceneInput {
                 }
                 dof.friction = Double(model.jointFriction[d])
                 dof.passiveDamping = Double(model.passiveDamping[d])
-                // The model's passive springs rest at zero.
                 dof.springStiffness = Double(model.passiveStiffness[d])
+                dof.springReference = Double(model.springReference[d])
+                dof.frictionLoadCoefficient = Double(model.jointFrictionLoadCoefficient[d])
                 guard scalar || dof.springStiffness == 0 else {
                     throw ColoredSceneError.unsupported(
                         "a passive spring on joint \(j), which is not a hinge or a slider")
@@ -130,22 +150,43 @@ extension ColoredSceneInput {
                 && model.jointType[Int(model.articulationJointStart[articulation])] == SteelJointType.free.rawValue
             return lone ? nil : articulation
         }
+        var loopOrder: [AuthoredLoop] = []
         for k in model.closureBodyA.indices {
             let a = Int(model.closureBodyA[k]), b = Int(model.closureBodyB[k])
             let resists = model.closureArmature[k] > 0 || model.closureDamping[k] > 0
             let weld = model.closureLockRotation[k] != 0
             let breaks = model.closureFracture[k].isFinite && model.closureFracture[k] > 0
             let anchorA = SIMD3<Double>(model.closureRA[k]), anchorB = SIMD3<Double>(model.closureRB[k])
+            if model.closureHingeAxisA[k] != .zero, !breaks {
+                let axis = SIMD3<Double>(1, 0, 0)
+                let parent = simd_quatd(from: axis, to: SIMD3<Double>(model.closureHingeAxisA[k]))
+                let child = simd_quatd(from: axis, to: SIMD3<Double>(model.closureHingeAxisB[k]))
+                var hinge = Joint(
+                    kind: .revolute, parent: a, child: b, articulation: -1,
+                    parentFrame: Pose(position: anchorA, rotation: parent.vector),
+                    childFrame: Pose(position: anchorB, rotation: child.vector))
+                hinge.loopAxis = axis
+                hinge.loopEnabled = model.closureIsInitiallyEnabled(k)
+                loopOrder.append(.joint(joints.count))
+                joints.append(hinge)
+                continue
+            }
             if !weld, !breaks, !resists, let articulation = link(b), a < 0 || link(a) == articulation {
-                let pin = Joint(
+                var pin = Joint(
                     kind: .ball, parent: a, child: b, articulation: -1, parentFrame: Pose(position: anchorA),
                     childFrame: Pose(position: anchorB))
+                pin.loopEnabled = model.closureIsInitiallyEnabled(k)
                 // A loop joint has no coordinates or rates of its own in the model's state.
+                loopOrder.append(.joint(joints.count))
                 joints.append(pin)
                 continue
             }
             var closure = Closure(bodyA: a, bodyB: b, anchorA: anchorA, anchorB: anchorB)
             closure.weld = weld
+            closure.enabled = model.closureIsInitiallyEnabled(k)
+            if model.closureHingeAxisA[k] != .zero {
+                closure.hingeAxes = (SIMD3<Double>(model.closureHingeAxisA[k]), SIMD3<Double>(model.closureHingeAxisB[k]))
+            }
             closure.relativeInertia = Double(model.closureArmature[k])
             closure.relativeDamping = Double(model.closureDamping[k])
             let rest = model.closureRestRotation[k]
@@ -154,7 +195,26 @@ extension ColoredSceneInput {
                 closure.fracture = Double(model.closureFracture[k])
                 closure.fractureCountsForce = model.closureFractureLinear[k] != 0
             }
+            loopOrder.append(.bodies(closures.count))
             closures.append(closure)
+        }
+        authoredLoopOrder = loopOrder
+
+        if !model.mimicConstraints.isEmpty {
+            let owners = model.dofJoint
+            for mimic in model.mimicConstraints {
+                let follower = Int(owners[mimic.followerDof]), leader = Int(owners[mimic.leaderDof])
+                let f = mimic.followerDof - Int(model.jointQdStart[follower])
+                let l = mimic.leaderDof - Int(model.jointQdStart[leader])
+                guard mimic.followerCoordinate == Int(model.jointQStart[follower]) + f,
+                    mimic.leaderCoordinate == Int(model.jointQStart[leader]) + l
+                else {
+                    throw ColoredSceneError.unsupported("a compiled mimic with independent coordinate and DOF indices")
+                }
+                mimics.append(Mimic(
+                    follower: follower, leader: leader, offset: Double(mimic.offset), ratio: Double(mimic.scale),
+                    coordinatePair: SIMD2(Int32(f), Int32(l)), enabled: mimic.enabled))
+            }
         }
 
         let gap = Double(solver.contactMargin) / 2
@@ -181,9 +241,12 @@ extension ColoredSceneInput {
     }
 
     /// A shape's contact material and gap. Shapes of one material on a body reduce together.
-    private func finished(_ given: Shape, gap: Double, restitution: Float, torsional: Float, rolling: Float) -> Shape {
+    private func finished(
+        _ given: Shape, gap: Double, restitution: Float, torsional: Float, rolling: Float, adhesion: Float = 0
+    ) -> Shape {
         var shape = given
         shape.gap = gap
+        shape.adhesion = Double(adhesion)
         shape.restitution = Double(restitution)
         shape.torsionalFriction = Double(torsional)
         shape.rollingFriction = Double(rolling)
@@ -221,14 +284,16 @@ extension ColoredSceneInput {
             let friction = angular(model.bodyAngularFriction, b)
             shapes.append(
                 finished(
-                    shape, gap: gap, restitution: model.bodyRestitution[b], torsional: friction.x, rolling: friction.y))
+                    shape, gap: gap, restitution: model.bodyRestitution[b], torsional: friction.x, rolling: friction.y,
+                    adhesion: model.bodyAdhesion.indices.contains(b) ? model.bodyAdhesion[b] : 0))
         }
         if model.groundEnabled {
             let ground = Self.plane(friction: Double(model.groundFriction))
             let friction = model.groundAngularFriction
             shapes.append(
                 finished(
-                    ground, gap: gap, restitution: model.groundRestitution, torsional: friction.x, rolling: friction.y))
+                    ground, gap: gap, restitution: model.groundRestitution, torsional: friction.x, rolling: friction.y,
+                    adhesion: model.groundAdhesion))
         }
         var shapeOfStatic = [Int?](repeating: nil, count: model.staticShapes.count)
         for k in model.staticShapes.indices {
@@ -239,7 +304,8 @@ extension ColoredSceneInput {
             let friction = angular(model.staticAngularFriction, k)
             shapes.append(
                 finished(
-                    shape, gap: gap, restitution: model.staticRestitution[k], torsional: friction.x, rolling: friction.y
+                    shape, gap: gap, restitution: model.staticRestitution[k], torsional: friction.x, rolling: friction.y,
+                    adhesion: model.staticAdhesion.indices.contains(k) ? model.staticAdhesion[k] : 0
                 ))
         }
         for key in model.collisionExcluded {
@@ -324,12 +390,13 @@ extension ColoredSceneInput {
                             halfHeight: size.x * Double(sin(half)), friction: friction))
                 }
             }
+            let adhesiveMaterial = model.contactShapeAdhesion.indices.contains(index) ? model.contactShapeAdhesion[index] : nil
             for part in parts {
                 shapesOfBody[body, default: []].append(shapes.count)
                 shapes.append(
                     finished(
-                        part, gap: gap, restitution: collider.restitution, torsional: collider.torsionalFriction,
-                        rolling: 0))
+                        part, gap: adhesiveMaterial.map { Double($0.y) } ?? gap, restitution: collider.restitution,
+                        torsional: collider.torsionalFriction, rolling: 0, adhesion: adhesiveMaterial?.x ?? 0))
             }
         }
         // Bodies that never collide: every shape of one with every shape of the other.

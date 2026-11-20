@@ -98,22 +98,53 @@ final class DemoSmokeTests: XCTestCase {
         try runAll(.metal)
     }
 
-    /// Every demo runs on the colored step, packed from its compiled model, except the ones that
-    /// need what the step does not have, which are refused with the reason.
+    /// Every demo steps from its compiled model on colored Metal.
     func testEveryDemoRunsOnTheColoredStep() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        let refused = ["gaudifunicular": "articulations"]
         for entry in DemoCatalog.entries {
             var config = Self.configuration(.metal)
             config.mode = .colored
             let result = try DemoRunner.run(entry, configuration: config)
-            if let reason = refused[entry.name] {
-                XCTAssertTrue("\(result.error ?? "")".contains(reason), "\(entry.name): \(result.error ?? "ran")")
-                continue
-            }
             XCTAssertNil(result.error, "\(entry.name) on the colored step")
             XCTAssertEqual(result.framesCompleted, Self.frames, entry.name)
             XCTAssertTrue(try XCTUnwrap(result.summary, entry.name).finite, "\(entry.name): non-finite state")
+        }
+    }
+
+    func testColoredBridgeKeepsItsLargeArticulationStable() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let scene = Demos.bridge(planks: 16, drops: 4)
+        var config = Self.configuration(.metal)
+        config.mode = .colored
+        config.frames = 12
+        let setup = try DemoSetup(scene: scene, name: "bridge", configuration: config)
+        let automatic = try SteelSceneCompiler.compile(from: scene)
+        XCTAssertLessThanOrEqual(automatic.model.articulationDofCount.max() ?? 0, 64)
+        let compiled = try SteelSceneCompiler.compile(
+            from: scene, gravity: F3(0, 0, scene.settings.gravity), budget: .maximumMetal)
+        XCTAssertGreaterThan(compiled.model.articulationDofCount.max() ?? 0, 128)
+        let contacts = try setup.contacts(for: compiled)
+        var state = compiled.initialState
+        let input = try ColoredSceneInput(name: "bridge", model: compiled.model, state: state, options: config.options(),
+            frameDuration: Double(setup.frameDt), substeps: 2,
+            colliders: contacts.map { ($0.binding.scene, $0.binding.bodyTargets) })
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+        func anchor(_ body: Int, _ local: SIMD3<Double>) -> F3 {
+            let point = F3(local)
+            guard body >= 0 else { return point }
+            let frame = solver.bodyFrame(body)
+            return frame.position + Quat(vector: frame.orientation).act(point)
+        }
+        for frame in 0..<config.frames {
+            try solver.advance(frames: 1, substeps: 2, dt: setup.frameDt / 2)
+            solver.download(into: &state)
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite), "frame \(frame)")
+            // Before the dropped boxes hit, the peak rate is about 2 m/s from free fall.
+            XCTAssertLessThan(state.qd.map(abs).max() ?? 0, 4, "frame \(frame)")
+            let gap = input.closures.map {
+                simd_length(anchor($0.bodyA, $0.anchorA) - anchor($0.bodyB, $0.anchorB))
+            }.max() ?? 0
+            XCTAssertLessThan(gap, 0.05, "frame \(frame)")
         }
     }
 

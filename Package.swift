@@ -74,7 +74,7 @@ let package = Package(
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
         .target(
             name: "SteelC",
-            dependencies: ["CSteel", "SteelCore", "SteelMetal", "SteelCollision", "SteelScene", "SteelAssets"],
+            dependencies: ["CSteel", "SteelCore", "SteelMetal", "SteelCollision", "SteelScene", "SteelAssets", "SteelSceneIO", "SteelNewtonScene"],
             path: "Sources/SteelC/Swift"),
         // Compiler tests on native descriptions.
         .testTarget(

@@ -11,15 +11,16 @@ extension SteelImportedModel {
     func addLink(_ link: steel_link_desc, startsArticulation: Bool) throws -> Int32 {
         if startsArticulation { addedArticulation = [] }
         let index = Int32(addedArticulation.count)
-        guard (index == 0) == (link.parent == -1), link.parent < index else {
+        guard link.parent >= -1, link.parent < index, index == 0 || link.joint_type != STEEL_JOINT_FREE else {
             throw SteelCError.invalid(
-                "link \(index): the first link of an articulation has parent -1, later ones an earlier link of it "
+                "link \(index): parents must precede their children, and a free joint must start its articulation "
                     + "(links added to a loaded model start their own trees)")
         }
         guard link.gravity_scale == 0 || link.gravity_scale == 1 else {
             throw SteelCError.invalid(
                 "link \(index): a loaded model takes gravity_scale 0 or 1 (got \(link.gravity_scale))")
         }
+        try link.validateAxes()
         let kind: SceneDescription.Joint.Kind
         switch link.joint_type {
         case steel_joint_type(STEEL_JOINT_PRISMATIC): kind = .prismatic
@@ -27,6 +28,8 @@ extension SteelImportedModel {
         case steel_joint_type(STEEL_JOINT_FIXED): kind = .fixed
         case steel_joint_type(STEEL_JOINT_FREE): kind = .free
         case steel_joint_type(STEEL_JOINT_BALL): kind = .ball
+        case steel_joint_type(STEEL_JOINT_D6): kind = .d6(linear: Int(link.d6_linear), angular: Int(link.d6_angular))
+        case steel_joint_type(STEEL_JOINT_DISTANCE): kind = .distance
         default: throw SteelCError.invalid("link \(index): unknown joint type \(link.joint_type)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""
@@ -43,6 +46,12 @@ extension SteelImportedModel {
                 name: name.isEmpty ? "link\(body)" : name, mass: Double(link.mass),
                 principalInertia: SIMD3(Double(link.inertia.0), Double(link.inertia.1), Double(link.inertia.2)),
                 centerOfMass: SIMD3(Double(link.com.0), Double(link.com.1), Double(link.com.2)))
+            b.kinematic = link.kinematic != 0
+            b.angularDamping = link.angular_damping < 0 ? nil : Double(link.angular_damping)
+            b.linearDamping = Double(link.linear_damping)
+            b.maxLinearSpeed = link.max_linear_speed > 0 ? Double(link.max_linear_speed) : nil
+            b.maxAngularSpeed = link.max_angular_speed > 0 ? Double(link.max_angular_speed) : nil
+            b.maxDepenetrationSpeed = link.max_depenetration_speed > 0 ? Double(link.max_depenetration_speed) : nil
             b.affectedByGravity = link.gravity_scale != 0
             d.bodies.append(b)
             let parent = link.parent < 0 ? nil : addedArticulation[Int(link.parent)]
@@ -62,6 +71,9 @@ extension SteelImportedModel {
             if kind == .revolute || kind == .prismatic {
                 var dof = SceneDescription.Dof(
                     axis: SIMD3(Double(link.axis.0), Double(link.axis.1), Double(link.axis.2)))
+                dof.springReference = Double(link.spring_reference)
+                dof.friction = Double(link.joint_friction)
+                dof.frictionLoadCoefficient = Double(link.joint_friction_load_coefficient)
                 dof.armature = Double(link.armature)
                 dof.lower = Double(link.limit_lower)
                 dof.upper = Double(link.limit_upper)
@@ -73,7 +85,19 @@ extension SteelImportedModel {
                         stiffness: Double(link.target_ke), damping: Double(link.target_kd),
                         maxForce: link.effort_limit.isFinite ? Double(link.effort_limit) : nil)
                 }
+                dof.drive?.clampsExplicitEffort = link.clamp_explicit_drive_effort != 0
                 joint.dofs = [dof]
+            }
+            if link.joint_type == STEEL_JOINT_D6 { joint.dofs = link.axes.map(\.sceneDof) }
+            if kind == .distance {
+                joint.dofs[0].lower = Double(link.limit_lower)
+                joint.dofs[0].upper = Double(link.limit_upper)
+            }
+            if let root = addedArticulation.first,
+               let group = d.joints.first(where: { $0.child == root })?.sourceArticulation {
+                joint.sourceArticulation = group
+            } else {
+                joint.sourceArticulation = (d.joints.compactMap(\.sourceArticulation).max() ?? -1) + 1
             }
             d.joints.append(joint)
             if link.shape_type != steel_shape_type(STEEL_SHAPE_NONE) {
@@ -81,7 +105,7 @@ extension SteelImportedModel {
                     link.shape_type, size: link.shape_size, vertices: [], what: "link \(index)")
                 Self.appendShape(
                     to: &d, body: body, parent: parent, geometry: geometry, pose: .identity,
-                    friction: link.friction, restitution: link.restitution)
+                    friction: link.friction, restitution: link.restitution, adhesion: link.adhesion)
             }
         }
         addedArticulation.append(body)
@@ -105,7 +129,7 @@ extension SteelImportedModel {
             let geometry = try Self.geometry(desc.type, size: desc.size, vertices: vertices, what: "link \(link)")
             Self.appendShape(
                 to: &d, body: body, parent: parent, geometry: geometry, pose: Self.pose(desc.pose),
-                friction: desc.friction, restitution: desc.restitution)
+                friction: desc.friction, restitution: desc.restitution, adhesion: desc.adhesion)
         }
         return Int32(shapeLinks.count - 1)
     }
@@ -113,13 +137,14 @@ extension SteelImportedModel {
     /// Appends a shape; a link never collides with its parent link (the C API's rule).
     static func appendShape(
         to d: inout SceneDescription, body: Int, parent: Int?, geometry: SceneDescription.Geometry,
-        pose: ScenePose, friction: Float, restitution: Float
+        pose: ScenePose, friction: Float, restitution: Float, adhesion: Float
     ) {
         let index = d.shapes.count
         d.shapes.append(
             .init(
                 name: "\(d.bodies[body].name)/shape\(index)", body: body, pose: pose, geometry: geometry,
                 material: .init(friction: Double(friction), restitution: Double(restitution))))
+        d.shapes[index].adhesion = Double(adhesion)
         if let parent {
             for (other, shape) in d.shapes.enumerated() where shape.body == parent {
                 d.excludedShapePairs.append(.init(index, other))

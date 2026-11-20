@@ -1,5 +1,6 @@
 import CSteel
 import Metal
+import simd
 import SteelCore
 import SteelMetal
 import SteelScene
@@ -10,31 +11,35 @@ final class SteelColoredSimulation {
     private let model: SteelModel
     private let options: SteelOptions
     private let colliders: ColoredSceneInput
-    private let solver: ColoredSolver
+    let solver: ColoredSolver
     private var state: SteelState
     private var resetState: SteelState
-    private(set) var status: UInt8 = 0
+    private(set) var status: [UInt8]
     var time: Double { state.time }
 
     let coordinates, velocities, controls: MTLBuffer
     let poses: SteelPoseTarget
 
-    init(builder: SteelModelBuilder, model: SteelModel, options: SteelOptions, dt: Float, device: MTLDevice) throws {
+    init(builder: SteelModelBuilder, model: SteelModel, options: SteelOptions, worlds: Int, dt: Float, device: MTLDevice) throws {
         for link in builder.links where link.desc.target_ke != 0 || link.desc.target_kd != 0 {
             let type = SteelJointType(rawValue: link.desc.joint_type)!
-            guard type == .revolute || type == .prismatic else {
+            guard type == .revolute || type == .prismatic || type == .d6 else {
                 throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "colored drive targets require a hinge or slider")
             }
         }
         self.model = model
         self.options = options
-        state = SteelState(model: model)
+        let initial = SteelState(model: model)
+        func copies(_ values: [Float]) -> [Float] { Array(repeating: values, count: worlds).flatMap { $0 } }
+        state = SteelState(q: copies(initial.q), qd: copies(initial.qd), targetPos: copies(initial.targetPos),
+                           targetVel: copies(initial.targetVel))
         resetState = state
+        status = Array(repeating: 0, count: worlds)
         let colliders = try Self.makeColliders(builder, gap: Double(options.contactMargin) / 2)
         self.colliders = colliders
 
         func buffer(_ count: Int) throws -> MTLBuffer {
-            guard let result = device.makeBuffer(length: max(count, 1) * 4, options: .storageModeShared)
+            guard let result = device.makeBuffer(length: max(worlds * count, 1) * 4, options: .storageModeShared)
             else { throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot allocate colored state buffers") }
             return result
         }
@@ -46,16 +51,28 @@ final class SteelColoredSimulation {
             positions: try buffer(4 * model.bodyCount), rotations: try buffer(4 * model.bodyCount),
             posesPerWorld: model.bodyCount)
         solver = try ColoredSolver(
-            scene: Self.pack(model: model, options: options, colliders: colliders, state: state, dt: dt),
-            device: device)
+            scene: Self.pack(model: model, options: options, colliders: colliders, state: initial, dt: dt),
+            device: device, batchWorlds: worlds)
         let control = controls.contents().assumingMemoryBound(to: Float.self)
         Self.write(state.targetPos, to: control)
-        Self.write(state.targetVel, to: control + model.dofCount)
-        Self.write(state.appliedTau, to: control + 2 * model.dofCount)
+        Self.write(state.targetVel, to: control + state.qd.count)
+        Self.write(state.appliedTau, to: control + 2 * state.qd.count)
         publish()
     }
 
     private static func makeColliders(_ builder: SteelModelBuilder, gap: Double) throws -> ColoredSceneInput {
+        if let imported = builder.imported {
+            var input = try SceneCompiler.coloredInput(imported.description)
+            for i in input.shapes.indices where input.shapes[i].body >= 0 {
+                let body = imported.layout.steelBodyOfSceneBody[input.shapes[i].body]
+                let change = simd_quatd(vector: SIMD4<Double>(imported.layout.principalRotation[body].vector)).inverse
+                let p = input.shapes[i].pose
+                input.shapes[i].body = body
+                input.shapes[i].pose = .init(position: change.act(p.position),
+                                              rotation: (change * simd_quatd(vector: p.rotation)).vector)
+            }
+            return input
+        }
         var input = ColoredSceneInput(name: "C model")
         for source in builder.shapes {
             let pose = ColoredSceneInput.Pose(
@@ -80,10 +97,11 @@ final class SteelColoredSimulation {
             default:
                 throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "unsupported colored collision shape")
             }
+            shape.adhesion = Double(source.adhesion)
             shape.gap = gap
             shape.restitution = Double(source.restitution)
             shape.group = 1
-            shape.reductionKey = [shape.friction, shape.restitution]
+            shape.reductionKey = [shape.friction, shape.restitution, shape.adhesion]
             input.shapes.append(shape)
         }
         input.excludedShapePairs = builder.filters
@@ -97,6 +115,7 @@ final class SteelColoredSimulation {
         }
         if builder.ground.enabled {
             var ground = ColoredSceneInput.plane(friction: Double(builder.ground.friction))
+            ground.adhesion = Double(builder.groundAdhesion)
             ground.group = 1
             ground.gap = gap
             ground.restitution = Double(builder.ground.restitution)
@@ -120,32 +139,129 @@ final class SteelColoredSimulation {
         return try ColoredScenePacker.pack(input)
     }
 
-    private func restore(_ initial: SteelState, dt: Float) throws {
-        let packed = try Self.pack(model: model, options: options, colliders: colliders, state: initial, dt: dt)
-        try solver.reset(initialStateOf: packed)
-        solver.time = initial.time
-        state = initial
-        status = 0
+    private func repack(_ source: SteelState, world: Int, dt: Float) throws -> ColoredPackedScene {
+        let nq = model.coordCount, nv = model.dofCount
+        let q = world * nq..<(world + 1) * nq, v = world * nv..<(world + 1) * nv
+        let plane = SteelState(q: Array(source.q[q]), qd: Array(source.qd[v]), targetPos: Array(source.targetPos[v]),
+                               targetVel: Array(source.targetVel[v]))
+        return try Self.pack(model: model, options: options, colliders: colliders, state: plane, dt: dt)
+    }
+
+    func contactForces() -> [SteelContactForce] { solver.contactForces() }
+    func bodyParentForces() -> [SteelSpatialForce] { solver.bodyParentForces() }
+    var bodyAwake: [Bool] { status.indices.flatMap { solver.bodyAwake(world: $0) } }
+
+    func setState(q: [Float], qd: [Float], dt: Float) throws {
+        var next = resetState
+        next.q = q
+        next.qd = qd
+        next.time = 0
+        if status.count == 1 {
+            try solver.reset(initialStateOf: repack(next, world: 0, dt: dt))
+        } else {
+            var packed: [Int: ColoredPackedScene] = [:]
+            for world in status.indices { packed[world] = try repack(next, world: world, dt: dt) }
+            try solver.reset(worlds: packed)
+        }
+        solver.time = 0
+        state = next
+        resetState = next
+        status = Array(repeating: 0, count: status.count)
         publish()
     }
 
-    func setState(_ initial: SteelState, dt: Float) throws {
-        try restore(initial, dt: dt)
-        resetState = initial
+    func writeState(_ slot: SteelResidentStateSlot, worlds: [Int], coordinates: SteelResidentSource,
+                    velocities: SteelResidentSource?, dt: Float) throws {
+        guard Set(worlds).count == worlds.count, worlds.allSatisfy(status.indices.contains) else {
+            throw SteelCError.invalid("world indices must be distinct and in range")
+        }
+        guard !worlds.isEmpty else { return }
+        func values(_ source: SteelResidentSource, count: Int) throws -> [Float] {
+            switch source {
+            case .host(let values):
+                guard values.count == count else { throw SteelCError.invalid("wrong state buffer size") }
+                return values
+            case .device(let buffer, let offset):
+                let bytes = count * MemoryLayout<Float>.stride
+                guard buffer.device.registryID == solver.device.registryID, offset >= 0, offset % 4 == 0,
+                      bytes <= buffer.length, offset <= buffer.length - bytes
+                else { throw SteelCError.invalid("device state buffer range is invalid") }
+                guard count > 0 else { return [] }
+                let host: UnsafeRawPointer
+                let staging: MTLBuffer?
+                if buffer.storageMode == .shared {
+                    staging = nil
+                    host = UnsafeRawPointer(buffer.contents() + offset)
+                } else {
+                    guard let copy = solver.device.makeBuffer(length: bytes, options: .storageModeShared),
+                          let cmd = solver.device.makeCommandQueue()?.makeCommandBuffer(),
+                          let blit = cmd.makeBlitCommandEncoder()
+                    else { throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot read device state") }
+                    blit.copy(from: buffer, sourceOffset: offset, to: copy, destinationOffset: 0, size: bytes)
+                    blit.endEncoding()
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                    if let error = cmd.error { throw error }
+                    staging = copy
+                    host = UnsafeRawPointer(copy.contents())
+                }
+                return withExtendedLifetime(staging) {
+                    Array(UnsafeBufferPointer(start: host.assumingMemoryBound(to: Float.self), count: count))
+                }
+            }
+        }
+        let nq = model.coordCount, nv = model.dofCount
+        let q = try values(coordinates, count: worlds.count * nq)
+        let v = try velocities.map { try values($0, count: worlds.count * nv) }
+            ?? Array(repeating: 0, count: worlds.count * nv)
+        guard q.allSatisfy(\.isFinite), v.allSatisfy(\.isFinite) else {
+            throw SteelCError.invalid("state contains non-finite values")
+        }
+        var next = slot == .reset ? resetState : state
+        for (row, world) in worlds.enumerated() {
+            next.q[world * nq..<(world + 1) * nq] = q[row * nq..<(row + 1) * nq]
+            next.qd[world * nv..<(world + 1) * nv] = v[row * nv..<(row + 1) * nv]
+        }
+        var packed: [Int: ColoredPackedScene] = [:]
+        for world in worlds { packed[world] = try repack(next, world: world, dt: dt) }
+        if slot == .reset {
+            resetState = next
+        } else {
+            try solver.reset(worlds: packed)
+            state = next
+            for world in worlds { status[world] = 0 }
+            publish()
+        }
     }
 
-    func reset(dt: Float, historyOnly: Bool) throws {
-        var initial = historyOnly ? state : resetState
-        initial.time = state.time
-        try restore(initial, dt: dt)
+    func reset(mask: [Bool], dt: Float, historyOnly: Bool) throws {
+        let selected = status.indices.filter { mask[$0] }
+        guard !selected.isEmpty else { return }
+        let source = historyOnly ? state : resetState
+        var packed: [Int: ColoredPackedScene] = [:]
+        for world in selected { packed[world] = try repack(source, world: world, dt: dt) }
+        if status.count == 1 {
+            try solver.reset(initialStateOf: packed[0]!)
+            solver.time = state.time
+        } else {
+            try solver.reset(worlds: packed)
+        }
+        for world in selected {
+            status[world] = 0
+            let q = world * model.coordCount..<(world + 1) * model.coordCount
+            let v = world * model.dofCount..<(world + 1) * model.dofCount
+            state.q[q] = source.q[q]
+            state.qd[v] = source.qd[v]
+        }
+        publish()
     }
 
     func step(substeps: Int, dt: Float) throws {
-        guard status & UInt8(STEEL_WORLD_FAILED) == 0 else {
+        guard !status.contains(where: { $0 & UInt8(STEEL_WORLD_FAILED) != 0 }) else {
             throw SteelCError(Int32(STEEL_ERROR_SIM_FAILED), "restore the colored state before stepping again")
         }
         let control = controls.contents().assumingMemoryBound(to: Float.self)
-        let n = model.dofCount
+        let n = state.qd.count
         var input = state
         input.targetPos = Array(UnsafeBufferPointer(start: control, count: n))
         input.targetVel = Array(UnsafeBufferPointer(start: control + n, count: n))
@@ -154,15 +270,24 @@ final class SteelColoredSimulation {
         do {
             try solver.advance(frames: 1, substeps: substeps, dt: dt)
         } catch ColoredSolverError.capacity(let detail) {
-            status = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_CAPACITY)
+            for world in status.indices where solver.statistics(world: world).peaks(against: solver.scene.capacity)
+                .contains(where: { $0.1 > $0.2 }) {
+                status[world] = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_CAPACITY)
+            }
             solver.download(into: &state)
             publish()
             throw ColoredSolverError.capacity(detail)
         }
         solver.download(into: &state)
         publish()
-        guard state.q.allSatisfy(\.isFinite), state.qd.allSatisfy(\.isFinite) else {
-            status = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_NON_FINITE)
+        for world in status.indices {
+            let q = world * model.coordCount..<(world + 1) * model.coordCount
+            let v = world * model.dofCount..<(world + 1) * model.dofCount
+            if !state.q[q].allSatisfy(\.isFinite) || !state.qd[v].allSatisfy(\.isFinite) {
+                status[world] = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_NON_FINITE)
+            }
+        }
+        if status.contains(where: { $0 != 0 }) {
             throw SteelCError(Int32(STEEL_ERROR_NON_FINITE), "colored stepping produced non-finite state")
         }
     }

@@ -64,10 +64,10 @@ final class SteelMetalPropagation {
         bodyMark = try buffer("body marks", bytes: model.bodyCount * 4)
         artMark = try buffer("articulation marks", bytes: model.articulationCount * 4)
         tree = try buffer("tree factors", bytes: factorFloats * 4)
-        let worldDofs = model.dofCount / max(model.worldCount, 1)
+        let worldArticulations = model.articulationCount / model.worldCount
         rowsByArticulation = try buffer(
             "rows by articulation",
-            bytes: model.worldCount * (worldDofs + 1 + 2 * maxRows) * 4)
+            bytes: model.worldCount * (worldArticulations + 1 + 2 * maxRows) * 4)
     }
 
     /// Classify the step's rows and form the split responses. Runs once per

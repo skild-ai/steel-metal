@@ -15,9 +15,60 @@ public enum SteelFrictionModel: String, Sendable, CaseIterable, Hashable {
     /// load (`friction_patches.py`); with zero it acts at every contact's own
     /// witness points on that contact's own normal impulse (point friction).
     case newtonFixedNormal
+    case newtonBisection
+    case newtonBisectionDeSaxce
+    case newtonCoulombNewton
+
+    var coupledMode: UInt32 {
+        switch self {
+        case .steelMetal, .newtonFixedNormal: 0
+        case .newtonBisection: 1
+        case .newtonBisectionDeSaxce: 2
+        case .newtonCoulombNewton: 3
+        }
+    }
 }
 
-/// How a contact combines the two coefficients of its shapes (Newton
+extension SteelOptions {
+    func metalContactUnsupportedReason(
+        model: SteelModel, adhesive: Bool, response: SteelArticulatedContactResponse
+    ) -> String? {
+        if sleepEnabled && response == .propagation {
+            return "sleeping with propagation requires the colored solver"
+        }
+        if adhesive {
+            if frictionModel == .steelMetal {
+                return "adhesion requires a Newton friction law. The Steel Metal pressure patch uses compressive loads"
+            }
+            if sleepEnabled {
+                return "adhesion requires sleeping to be disabled so contacts can apply tension"
+            }
+            if contactRegularization != 0 {
+                return "adhesion requires zero contact regularization. The pull shifts the rigid cone and must not soften its rest contact"
+            }
+        }
+        if frictionModel.coupledMode != 0 {
+            if response != .immediate {
+                return "coupled friction requires immediate contact response in the serial solver"
+            }
+            if contactRegularization != 0 {
+                return "coupled friction requires zero contact regularization"
+            }
+            if frictionAnchorBeta > 0 {
+                return "coupled friction requires point friction with frictionAnchorBeta set to zero"
+            }
+            if freeRigidTorsionalFriction != nil || freeRigidRollingFriction != nil
+                || model.groundAngularFriction != .zero
+                || model.bodyAngularFriction.contains(where: { $0 != .zero })
+                || model.staticAngularFriction.contains(where: { $0 != .zero })
+            {
+                return "torsional and rolling friction require the fixed-normal friction law"
+            }
+        }
+        return nil
+    }
+}
+
 /// `friction_combine` / `restitution_combine`, PhysX's material combine modes;
 /// `kernels.py` `combine_coefficient_pair`).
 public enum SteelMaterialCombine: Int32, Sendable, CaseIterable, Hashable {

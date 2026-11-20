@@ -17,12 +17,17 @@ public enum SteelJointType: Int32, Sendable {
     case fixed = 2
     case free = 3
     case ball = 4
+    case d6 = 5
+    case distance = 6
 
+    var hasScalarCoordinates: Bool { self == .revolute || self == .prismatic || self == .d6 }
+
+    /// Static coordinate count. For D6, use the joint or model instance.
     public var coordCount: Int {
         switch self {
         case .prismatic, .revolute: return 1
-        case .fixed: return 0
-        case .free: return 7
+        case .fixed, .d6: return 0
+        case .free, .distance: return 7
         case .ball: return 4
         }
     }
@@ -30,8 +35,8 @@ public enum SteelJointType: Int32, Sendable {
     public var dofCount: Int {
         switch self {
         case .prismatic, .revolute: return 1
-        case .fixed: return 0
-        case .free: return 6
+        case .fixed, .d6: return 0
+        case .free, .distance: return 6
         case .ball: return 3
         }
     }
@@ -51,14 +56,23 @@ public struct SteelJoint: Sendable {
     public var childAnchor: Transform
     /// Axis in the joint frame (prismatic/revolute).
     public var axis: F3
+    /// D6 axes in parent anchor coordinates, with translations first.
+    public var d6Axes: [F3]
+    public var d6LinearDofCount: Int
+    public var coordinateCount: Int { type == .d6 ? d6Axes.count : type.coordCount }
+    public var dofCount: Int { type == .d6 ? d6Axes.count : type.dofCount }
+    /// Rest coordinate for a scalar spring.
+    public var springReference: Float = 0
+    /// Multiplier on the magnitude of the unconstrained transmitted joint wrench.
+    public var frictionLoadCoefficient: Float = 0
     /// Per-DOF armature (rotor inertia) added to the mass-matrix diagonal.
     public var armature: Float
     /// Implicit-PD drive gains (0 = undriven DOF).
     public var targetKe: Float
     public var targetKd: Float
     /// Passive joint material, independent of motor commands and effort limits.
-    /// Springs rest at zero displacement (identity orientation for ball joints).
-    /// Ball gains are isotropic. Units: N/m and N s/m for sliders;
+    /// Scalar springs act towards springReference. Native ball springs rest at identity.
+    /// Units: N/m and N s/m for sliders;
     /// N m/rad and N m s/rad for rotational joints. Free/fixed joints are excluded.
     public var passiveStiffness: Float
     public var passiveDamping: Float
@@ -69,6 +83,8 @@ public struct SteelJoint: Sendable {
     /// as bounded impulse rows, including resistance to external loads.
     /// `.infinity` retains the unbounded implicit mass-matrix drive.
     public var effortLimit: Float
+    /// Cap only the explicit generalized effort, retaining implicit drive impedance.
+    public var clampsExplicitDriveEffort = false
     /// Position limits (radians / meters). Non-finite = unlimited side.
     public var limitLower: Float
     public var limitUpper: Float
@@ -76,7 +92,7 @@ public struct SteelJoint: Sendable {
     public var velocityLimit: Float
     /// Dry joint friction per DOF [N or N m] (Newton `joint_friction` with
     /// `enable_joint_friction`, MuJoCo `frictionloss`): one row per DOF of a
-    /// prismatic, revolute or ball joint whose impulse is bounded by
+    /// prismatic, revolute, ball or D6 joint whose impulse is bounded by
     /// `friction * dt` around a zero-velocity target. Zero builds no row.
     public var friction: Float = 0
 
@@ -90,14 +106,15 @@ public struct SteelJoint: Sendable {
         targetPosition: Float = 0, targetVelocity: Float = 0,
         effortLimit: Float = .infinity,
         limitLower: Float = -.infinity, limitUpper: Float = .infinity,
-        velocityLimit: Float = .infinity
+        velocityLimit: Float = .infinity,
+        d6Axes: [F3] = [], d6LinearDofCount: Int = 0
     ) {
         precondition(
             passiveStiffness.isFinite && passiveStiffness >= 0
                 && passiveDamping.isFinite && passiveDamping >= 0)
         precondition(
             (passiveStiffness == 0 && passiveDamping == 0)
-                || type == .ball || type == .revolute || type == .prismatic)
+                || type == .ball || type == .revolute || type == .prismatic || type == .d6)
         self.passiveStiffness = passiveStiffness
         self.passiveDamping = passiveDamping
         self.type = type
@@ -105,7 +122,11 @@ public struct SteelJoint: Sendable {
         self.child = child
         self.parentAnchor = parentAnchor
         self.childAnchor = childAnchor
+        precondition((0...3).contains(d6LinearDofCount) && (0...3).contains(d6Axes.count - d6LinearDofCount))
+        precondition(type == .d6 || d6Axes.isEmpty)
         self.axis = axis
+        self.d6Axes = d6Axes
+        self.d6LinearDofCount = d6LinearDofCount
         self.armature = armature
         self.targetKe = targetKe
         self.targetKd = targetKd
@@ -137,6 +158,16 @@ public struct SteelBody: Sendable {
     /// Multiplier for this body's gravitational force only; inertia and
     /// response to contacts/actuation are unchanged.
     public var gravityScale: Float
+    /// Free-root damping rates. A negative angular rate uses the solver default.
+    public var angularDamping: Float = -1
+    public var linearDamping: Float = 0
+    /// Prescribed pose and twist for a standalone free root.
+    public var kinematic = false
+    /// World-axis speed bounds on independently free bodies. Nonpositive is unlimited.
+    public var maxLinearSpeed: Float = 0
+    public var maxAngularSpeed: Float = 0
+    /// Contact recovery bound. Nonpositive uses the solver default.
+    public var maxDepenetrationSpeed: Float = 0
 
     public init(
         mass: Float, inertia: F3, com: F3 = .zero,
@@ -319,6 +350,9 @@ public struct SteelLoopClosure: Sendable {
     public var rA: F3
     public var rB: F3
     public var lockRotation: Bool
+    public var enabled: Bool
+    /// The hinge line in each body frame; the parent axis is world-space when bodyA is -1.
+    public var hingeAxes: (parent: F3, child: F3)?
     /// Isotropic inertia of relative angular motion: T = armature/2 * |ωB−ωA|².
     /// Ball closures retain this physical inertia across articulation boundaries.
     /// A weld has no relative angular DOF and must use zero armature.
@@ -339,13 +373,21 @@ public struct SteelLoopClosure: Sendable {
         lockRotation: Bool, armature: Float = 0, passiveDamping: Float = 0,
         restRotation: Quat = Quat(real: 1, imag: .zero),
         fracture: Float = .infinity,
-        fractureLinear: Bool = false
+        fractureLinear: Bool = false,
+        hingeAxes: (parent: F3, child: F3)? = nil,
+        enabled: Bool = true
     ) {
         self.bodyA = bodyA
         self.bodyB = bodyB
         self.rA = rA
         self.rB = rB
         self.lockRotation = lockRotation
+        self.enabled = enabled
+        if let hingeAxes {
+            precondition(!lockRotation && armature == 0 && passiveDamping == 0)
+            precondition(simd_length_squared(hingeAxes.parent) > 0 && simd_length_squared(hingeAxes.child) > 0)
+            self.hingeAxes = (simd_normalize(hingeAxes.parent), simd_normalize(hingeAxes.child))
+        }
         precondition(armature.isFinite && armature >= 0 && (!lockRotation || armature == 0))
         precondition(passiveDamping.isFinite && passiveDamping >= 0 && (!lockRotation || passiveDamping == 0))
         self.passiveDamping = passiveDamping
@@ -353,6 +395,30 @@ public struct SteelLoopClosure: Sendable {
         self.restRotation = restRotation.normalized
         self.fracture = fracture
         self.fractureLinear = fractureLinear
+    }
+}
+
+/// A bilateral coordinate relationship between two generalized coordinates in one world.
+public struct SteelMimicConstraint: Sendable {
+    public let followerDof: Int
+    public let leaderDof: Int
+    public let followerCoordinate: Int
+    public let leaderCoordinate: Int
+    public let offset: Float
+    public let scale: Float
+    public let enabled: Bool
+
+    public init(
+        followerDof: Int, leaderDof: Int, followerCoordinate: Int, leaderCoordinate: Int,
+        offset: Float, scale: Float, enabled: Bool = true
+    ) {
+        self.followerDof = followerDof
+        self.leaderDof = leaderDof
+        self.followerCoordinate = followerCoordinate
+        self.leaderCoordinate = leaderCoordinate
+        self.offset = offset
+        self.scale = scale
+        self.enabled = enabled
     }
 }
 
@@ -506,6 +572,18 @@ public struct SteelOptions: Sendable {
     /// This includes plastic contacts and joint stops: partial-step displacement
     /// differs from terminal velocity.
     public var velocityIterations: Int = 0
+    /// Continue solving bounded motor rows during the velocity-only pass.
+    public var activeVelocityDrives = false
+    /// Accelerate each immediate row sweep with Newton's gradient-restarted Nesterov momentum.
+    /// Enable when constructing the solver.
+    public var nesterovMomentum = false
+    /// Include contacts between two links of one articulation in the propagation sweep.
+    public var propagationSameArticulationRows = false
+    /// Project the predictor and other row responses through the bilateral Schur complement.
+    /// Enable when constructing the solver.
+    public var enableBilateralPreelimination = false
+    /// Include mimic rows in the Schur complement along with loop closures.
+    public var bilateralPreeliminationIncludeMimics = true
     /// Cap on the terminal-velocity sweeps an impact world runs beyond
     /// `velocityIterations`; nil keeps the full position budget. A lower cap
     /// trades completion accuracy for latency and must be qualified per task.
@@ -515,13 +593,19 @@ public struct SteelOptions: Sendable {
     /// rest on a support; those bodies still cost rows and a solve every
     /// substep. A sleeping articulation is skipped by the integrator and its
     /// contact pairs with other sleepers are dropped before upload.
+    /// Require an anchored fixed root or touching static/prescribed geometry, including in zero gravity.
+    public var sleepRequiresPhysicalSupport = false
     public var sleepEnabled: Bool = false
     /// Speeds a body must stay below to be considered at rest.
     public var sleepLinearSpeed: Float = 0.004  // m/s
     public var sleepAngularSpeed: Float = 0.04  // rad/s
     /// Consecutive quiet steps before a body sleeps. At 240 Hz this is a
     /// quarter second, long enough that a settling pile is genuinely done.
-    public var sleepSteps: Int = 60
+    public var sleepSteps: Int = 60 {
+        didSet { sleepQuietTime = nil }
+    }
+    /// A physical time threshold. Setting sleepSteps selects a substep-count threshold instead.
+    public var sleepQuietTime: Float?
     // Metal controls kinetic integration error internally. Contact substeps
     // still follow the caller's timestep; no joint-speed cap is applied.
     public var beta: Float = 0.1  // Baumgarte ERP
@@ -626,11 +710,17 @@ public struct SteelOptions: Sendable {
     /// Contact friction law. `.newtonFixedNormal` is Newton's
     /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
     public var frictionModel: SteelFrictionModel = .steelMetal
+    /// Last-substep force outputs to retain. Select before constructing a solver.
+    public var observables: SteelObservables = []
     /// Newton `friction_anchor_beta` under `.newtonFixedNormal`: position gain
     /// of the persistent friction anchors (friction rows add
     /// `frictionAnchorBeta * displacement / dt`); `0` selects point friction.
-    /// Newton's default (`None`) is 0.2.
-    public var frictionAnchorBeta: Float = 0.2
+    /// The default is 0.2 for fixed-normal friction and 0 for a coupled cone.
+    public var frictionAnchorBeta: Float {
+        get { authoredFrictionAnchorBeta ?? (frictionModel.coupledMode == 0 ? 0.2 : 0) }
+        set { authoredFrictionAnchorBeta = newValue }
+    }
+    private var authoredFrictionAnchorBeta: Float?
     /// Newton `friction_combine` / `restitution_combine` for the built-in
     /// collision (external contact streams arrive combined).
     public var frictionCombine: SteelMaterialCombine = .average
@@ -660,6 +750,10 @@ public struct SteelOptions: Sendable {
         options.integrator = .semiImplicitEuler
         options.massMatrixRelativeLoad = 0
         options.impactModel = .steelBias
+        options.sleepRequiresPhysicalSupport = true
+        options.sleepLinearSpeed = 0.05
+        options.sleepAngularSpeed = 0.15
+        options.sleepQuietTime = 0.5
         options.jointLimitActivationGap = 0.05
         options.jointLimitActivationSpeedScale = 2
         options.beta = 0.2
@@ -670,7 +764,6 @@ public struct SteelOptions: Sendable {
         options.maxDepenetrationVelocity = 1.0e6
         options.contactWarmStart = false
         options.frictionModel = .newtonFixedNormal
-        options.frictionAnchorBeta = 0.2
         return options
     }
 
@@ -695,9 +788,26 @@ public struct SteelModel: Sendable {
     public internal(set) var kineticFlowsDisabled = false
     /// This model with every nonlinear kinetic flow disabled.
     func integrated(by integrator: SteelIntegrator) -> SteelModel {
-        guard integrator == .semiImplicitEuler else { return self }
+        let hasBodySpeed = bodySpeedLimits.contains { $0.x > 0 || $0.y > 0 }
+        guard integrator == .semiImplicitEuler || hasBodySpeed else { return self }
         var copy = self
-        copy.kineticFlowsDisabled = true
+        if integrator == .semiImplicitEuler { copy.kineticFlowsDisabled = true }
+        if hasBodySpeed {
+            for art in 0..<articulationCount {
+                let j = Int(articulationJointStart[art])
+                guard articulationJointStart[art + 1] == j + 1, jointType[j] == SteelJointType.free.rawValue else {
+                    continue
+                }
+                let body = Int(jointChild[j])
+                if bodyMotionParameters[body].w != 0 { continue }
+                let limits = bodySpeedLimits[body]
+                let ds = Int(jointQdStart[j])
+                for d in 0..<6 {
+                    let authored = limits[d / 3]
+                    if authored > 0 { copy.velocityLimit[ds + d] = authored }
+                }
+            }
+        }
         return copy
     }
 
@@ -728,6 +838,9 @@ public struct SteelModel: Sendable {
     public var jointXp: [Transform]
     public var jointXc: [Transform]
     public var jointAxis: [F3]
+    public var jointD6LinearDofCount: [Int32]
+    /// D6 axis (zero for other joint kinds).
+    public var jointDofAxis: [F3]
 
     // Per DOF
     public var armature: [Float]
@@ -735,9 +848,12 @@ public struct SteelModel: Sendable {
     public var targetKd: [Float]
     public var passiveStiffness: [Float]
     public var passiveDamping: [Float]
+    public var springReference: [Float]
+    public var jointFrictionLoadCoefficient: [Float]
     /// Dry joint friction per DOF (`SteelJointDesc.friction`).
     public var jointFriction: [Float]
     public var effortLimit: [Float]
+    public var clampsExplicitDriveEffort: [Bool]
     public var limitLower: [Float]
     public var limitUpper: [Float]
     public var velocityLimit: [Float]
@@ -745,6 +861,9 @@ public struct SteelModel: Sendable {
     // Per body
     public var bodyMass: [Float]
     public var bodyGravityScale: [Float]
+    /// x angular damping, y linear damping, z depenetration speed, w prescribed-motion flag.
+    public var bodyMotionParameters: [SIMD4<Float>]
+    public var bodySpeedLimits: [SIMD2<Float>]
     public var bodyInertia: [F3]
     public var bodyCom: [F3]
     public var bodyShape: [SteelShape]
@@ -758,6 +877,18 @@ public struct SteelModel: Sendable {
     /// colliders map to -1; disabled/invalid colliders map to Int32.min.
     /// Hand-built models leave this empty and use the built-in narrow phase.
     public var contactBodyOfShape: [Int32] = []
+    /// Optional per-shape (adhesion in N, contact gap in m), in stream shape order.
+    public var contactShapeAdhesion: [SIMD2<Float>] = []
+    /// Optional native shape adhesion, one force [N] per body or static shape.
+    public var bodyAdhesion: [Float] = []
+    public var staticAdhesion: [Float] = []
+    public var groundAdhesion: Float = 0
+
+    var hasContactAdhesion: Bool {
+        groundAdhesion > 0 || bodyAdhesion.contains { $0 > 0 } || staticAdhesion.contains { $0 > 0 }
+            || contactShapeAdhesion.contains { $0.x > 0 }
+    }
+
     /// Shapes on the same body with identical material can contribute to the same manifold.
     public var contactReductionGroups: [UInt32] = []
     public internal(set) var kinematicRotations: [SteelKinematicRotation] = []
@@ -810,6 +941,12 @@ public struct SteelModel: Sendable {
     public var closureRB: [F3] = []
     public var closureRestRotation: [Quat] = []
     public var closureLockRotation: [Int32] = []
+    /// Authored initial row enable, independent of grasp release and physical fracture.
+    public var closureEnabled: [Bool] = []
+    public var closureHingeAxisA: [F3] = []
+    public var closureHingeAxisB: [F3] = []
+    /// Bilateral mimic rows in global state coordinates.
+    public var mimicConstraints: [SteelMimicConstraint] = []
     public var closureArmature: [Float] = []
     public var closureDamping: [Float] = []
     public var closureFracture: [Float] = []
@@ -827,16 +964,19 @@ public struct SteelModel: Sendable {
     public var initialTargetPos: [Float]
     public var initialTargetVel: [Float]
 
-    /// Build a batched model: `worlds` replicas of the given articulations
-    /// (all instanced into every world).
+    /// Build `worlds` replicas of the given articulations.
+    /// Bilateral projection can group several world-rooted trees into one articulation.
+    /// When grouped, only the first tree may have a free root and kinetic flows are disabled.
     public init(
         articulations: [SteelArticulation], worlds: Int,
         gravity: F3 = F3(0, 0, -9.81),
-        closures: [SteelLoopClosure] = []
+        closures: [SteelLoopClosure] = [],
+        allowWorldRootForest: Bool = false
     ) {
         precondition(worlds > 0)
         worldCount = worlds
         self.gravity = gravity
+        if allowWorldRootForest { kineticFlowsDisabled = true }
 
         articulationJointStart = [0]
         articulationDofStart = [0]
@@ -853,18 +993,25 @@ public struct SteelModel: Sendable {
         jointXp = []
         jointXc = []
         jointAxis = []
+        jointD6LinearDofCount = []
+        jointDofAxis = []
         armature = []
         targetKe = []
         targetKd = []
         effortLimit = []
+        clampsExplicitDriveEffort = []
         passiveStiffness = []
         passiveDamping = []
+        springReference = []
+        jointFrictionLoadCoefficient = []
         jointFriction = []
         limitLower = []
         limitUpper = []
         velocityLimit = []
         bodyMass = []
         bodyGravityScale = []
+        bodyMotionParameters = []
+        bodySpeedLimits = []
         bodyInertia = []
         bodyCom = []
         bodyShape = []
@@ -895,7 +1042,7 @@ public struct SteelModel: Sendable {
                         precondition(joint.parent == -1, "first joint must root the tree")
                     } else {
                         precondition(
-                            joint.parent >= 0 && joint.parent < Int32(j),
+                            (joint.parent >= 0 && joint.parent < Int32(j)) || (allowWorldRootForest && joint.parent == -1),
                             "parents must precede children")
                         // The free-joint S basis, transport pair, and
                         // COM-reconstructed integration are derived for
@@ -924,32 +1071,40 @@ public struct SteelModel: Sendable {
                     jointXc.append(joint.childAnchor)
                     jointAxis.append(simd_normalize(joint.axis))
 
-                    let nq = joint.type.coordCount
-                    let nqd = joint.type.dofCount
+                    jointD6LinearDofCount.append(Int32(joint.d6LinearDofCount))
+                    let nq = joint.coordinateCount
+                    let nqd = joint.dofCount
                     q += nq
                     qd += nqd
                     artDofs += nqd
                     jointQStart.append(Int32(q))
                     jointQdStart.append(Int32(qd))
-                    for _ in 0..<nqd {
+                    for k in 0..<nqd {
+                        jointDofAxis.append(joint.type == .d6 ? simd_normalize(joint.d6Axes[k]) : .zero)
                         armature.append(joint.armature)
                         targetKe.append(joint.targetKe)
                         targetKd.append(joint.targetKd)
                         passiveStiffness.append(joint.passiveStiffness)
                         passiveDamping.append(joint.passiveDamping)
+                        springReference.append(joint.springReference)
+                        jointFrictionLoadCoefficient.append(joint.frictionLoadCoefficient)
                         jointFriction.append(joint.type == .free ? 0 : joint.friction)
                         initialTargetPos.append(joint.targetPosition)
                         initialTargetVel.append(joint.targetVelocity)
                         effortLimit.append(joint.effortLimit)
-                        limitLower.append(joint.type.dofCount == 1 ? joint.limitLower : -.infinity)
-                        limitUpper.append(joint.type.dofCount == 1 ? joint.limitUpper : .infinity)
-                        velocityLimit.append(joint.type.dofCount == 1 ? joint.velocityLimit : .infinity)
+                        clampsExplicitDriveEffort.append(joint.clampsExplicitDriveEffort)
+                        let constrained = nqd == 1 || joint.type == .d6 || (joint.type == .distance && k == 0)
+                        limitLower.append(constrained ? joint.limitLower : -.infinity)
+                        limitUpper.append(constrained ? joint.limitUpper : .infinity)
+                        velocityLimit.append(constrained ? joint.velocityLimit : .infinity)
                     }
                     // Neutral initial coordinates.
                     switch joint.type {
                     case .prismatic, .revolute: initialQ.append(0)
                     case .fixed: break
                     case .ball: initialQ.append(contentsOf: [0, 0, 0, 1])
+                    case .d6: initialQ.append(contentsOf: Array(repeating: 0, count: nq))
+                    case .distance: initialQ.append(contentsOf: [0, 0, 0, 0, 0, 0, 1])
                     case .free:
                         let t = joint.parentAnchor
                         initialQ.append(contentsOf: [
@@ -967,6 +1122,12 @@ public struct SteelModel: Sendable {
                         "body gravity scale must be finite and nonnegative")
                     bodyMass.append(body.mass)
                     bodyGravityScale.append(body.gravityScale)
+                    precondition(
+                        !body.kinematic || (art.joints.count == 1 && art.joints[0].type == .free),
+                        "prescribed motion requires a standalone free body")
+                    bodyMotionParameters.append(SIMD4(
+                        body.angularDamping, body.linearDamping, body.maxDepenetrationSpeed, body.kinematic ? 1 : 0))
+                    bodySpeedLimits.append(SIMD2(body.maxLinearSpeed, body.maxAngularSpeed))
                     bodyInertia.append(body.inertia)
                     bodyCom.append(body.com)
                     bodyShape.append(body.shape)
@@ -997,6 +1158,9 @@ public struct SteelModel: Sendable {
                 closureRB.append(c.rB)
                 closureRestRotation.append(c.restRotation)
                 closureLockRotation.append(c.lockRotation ? 1 : 0)
+                closureEnabled.append(c.enabled)
+                closureHingeAxisA.append(c.hingeAxes?.parent ?? .zero)
+                closureHingeAxisB.append(c.hingeAxes?.child ?? .zero)
                 closureArmature.append(c.armature)
                 closureDamping.append(c.passiveDamping)
                 closureFracture.append(c.fracture)
@@ -1027,11 +1191,19 @@ extension SteelOptions {
 }
 
 extension SteelModel {
+    var kinematicArticulations: [Bool] {
+        (0..<articulationCount).map { a in
+            let child = Int(jointChild[Int(articulationJointStart[a])])
+            return bodyMotionParameters[child].w != 0
+        }
+    }
+
     /// True when an impulse on the body can change at least one generalized
     /// velocity. A fixed link still responds through a movable ancestor;
     /// a fully world-fixed chain does not.
     var bodyHasResponseDof: [Bool] {
         (0..<bodyCount).map { body in
+            if bodyMotionParameters[body].w != 0 { return false }
             var joint = body
             while joint >= 0 {
                 if jointQdStart[joint + 1] > jointQdStart[joint] {

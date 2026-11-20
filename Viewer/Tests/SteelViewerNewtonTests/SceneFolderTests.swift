@@ -3,6 +3,7 @@ import Metal
 import MetalSimRenderer
 import SteelCore
 import SteelDemos
+import SteelMetal
 @testable import SteelViewer
 @testable import SteelViewerNewton
 import SteelNewtonScene
@@ -160,12 +161,23 @@ final class SceneFolderTests: XCTestCase {
             ).controller)
     }
 
+    func testSceneFolderRunsRagdollWithD6Joints() throws {
+        let content = try NewtonFixtures.folder(NewtonFixtures.sceneIO("ragdoll"))
+        let model = try XCTUnwrap(content.model)
+        XCTAssertEqual(model.jointType.filter { $0 == SteelJointType.d6.rawValue }.count, 5)
+        let session = try SimulationSession(content: content, backend: .metal)
+        try session.step()
+        XCTAssertEqual(session.frame, 1)
+        XCTAssertTrue(session.state.q.allSatisfy(\.isFinite))
+        XCTAssertTrue(session.state.qd.allSatisfy(\.isFinite))
+    }
+
     func testSceneFolderLoadErrorsAreReported() {
-        XCTAssertThrowsError(try NewtonFixtures.folder(NewtonFixtures.sceneIO("ragdoll"))) { error in
+        let missing = NewtonFixtures.repository.appendingPathComponent("missing")
+        XCTAssertThrowsError(try NewtonFixtures.folder(missing)) { error in
             guard case .load(let message) = error as? ViewerError else { return XCTFail("\(error)") }
-            XCTAssertTrue(message.contains("D6"), message)
+            XCTAssertTrue(message.contains(missing.path), message)
         }
-        XCTAssertThrowsError(try NewtonFixtures.folder(NewtonFixtures.repository.appendingPathComponent("missing")))
     }
 
     func testParsesTheSceneCommandOnceRegistered() throws {

@@ -243,6 +243,7 @@ extension CompileBuilder {
             model.groundEnabled = true
             model.groundFriction = g.friction
             model.groundRestitution = g.restitution
+            model.groundAdhesion = Float(d.shapes[g.sceneShape].adhesion)
             model.groundAngularFriction = plan.staticAngularFriction[g.sceneShape] ?? .zero
         } else {
             model.groundEnabled = false
@@ -268,6 +269,7 @@ extension CompileBuilder {
             model.staticPoses.append(s.pose)
             model.staticFriction.append(s.friction)
             model.staticRestitution.append(s.restitution)
+            model.staticAdhesion.append(Float(d.shapes[s.sceneShape].adhesion))
             model.staticAngularFriction.append(plan.staticAngularFriction[s.sceneShape] ?? .zero)
         }
     }
@@ -277,7 +279,46 @@ extension CompileBuilder {
         let shaped = (0..<perWorld).filter { model.bodyShape[$0] != .none }.count
         let partners = model.staticShapes.count + (model.groundEnabled ? 1 : 0) + max(shaped - 1, 0)
         let pairs = max(shaped * partners, 1)
-        let rows = pairs * SteelWarmLayoutRows.perPair + 2 * model.maxWorldDofs + 6 * closuresPerWorld
+        let dofs = max(2 * model.maxWorldDofs, potentialJointRows(model))
+        let rows = pairs * SteelWarmLayoutRows.perPair + dofs + 6 * closuresPerWorld
         return SteelCapacity(maxRowsPerWorld: max(64, rows), maxContactPairsPerWorld: max(pairs, 1))
     }
+
+    /// A D6 can simultaneously carry bounds, a motor, friction and speed rows.
+    private static func potentialJointRows(_ model: SteelModel) -> Int {
+        var rows = [Int](repeating: 0, count: model.worldCount)
+        for j in 0..<model.jointCount {
+            let art = Int(model.jointArticulation[j]), world = Int(model.articulationWorld[art])
+            let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
+            let type = SteelJointType(rawValue: model.jointType[j])
+            if type == .distance {
+                if model.limitUpper[ds] == 0 {
+                    rows[world] += 6
+                } else {
+                    if model.limitLower[ds].isFinite && model.limitLower[ds] > 0 { rows[world] += 1 }
+                    if model.limitUpper[ds].isFinite && model.limitUpper[ds] >= 0 { rows[world] += 1 }
+                }
+                continue
+            }
+            if type == .free {
+                let body = Int(model.jointChild[j])
+                if model.articulationJointStart[art + 1] == j + 1 && model.bodyMotionParameters[body].w == 0 {
+                    let caps = model.bodySpeedLimits[body]
+                    if caps.x > 0 && caps.x.isFinite { rows[world] += 6 }
+                    if caps.y > 0 && caps.y.isFinite { rows[world] += 6 }
+                }
+                continue
+            }
+            for d in ds..<de {
+                if model.limitLower[d].isFinite { rows[world] += 1 }
+                if model.limitUpper[d].isFinite { rows[world] += 1 }
+                if model.velocityLimit[d].isFinite { rows[world] += 2 }
+                if model.jointFriction[d] > 0 || model.jointFrictionLoadCoefficient[d] > 0 { rows[world] += 1 }
+                if model.effortLimit[d].isFinite && !model.clampsExplicitDriveEffort[d]
+                    && (model.targetKe[d] > 0 || model.targetKd[d] > 0) { rows[world] += 1 }
+            }
+        }
+        return rows.max() ?? 0
+    }
+
 }

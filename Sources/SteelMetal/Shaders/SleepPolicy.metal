@@ -6,6 +6,15 @@ using namespace metal;
 constant constexpr uint sleep_supported = 1u;
 constant constexpr uint sleep_vetoed = 2u;
 constant constexpr uint sleep_pending = 4u;
+// A previously sleeping member must start a new quiet period when its island
+// meets a member that was awake at the start of this substep.
+constant constexpr uint sleep_previously_awake = 8u;
+
+template <typename Age>
+inline Age sleep_initial_age(Age oldAge, bool wasAsleep, uint islandFlags) {
+    return wasAsleep && (islandFlags & sleep_previously_awake) != 0u ? Age(0) : oldAge;
+}
+
 
 inline bool sleep_is_supported_contact(float signedGap) {
     return signedGap <= 1e-5f;
@@ -15,8 +24,8 @@ inline bool sleep_motion_quiet(float3 linear, float3 angular, float linearLimit,
     return length(linear) <= linearLimit && length(angular) <= angularLimit;
 }
 
-inline bool sleep_needs_support(float3 gravity) {
-    return any(gravity != 0.0f);
+inline bool sleep_needs_support(float3 gravity, bool requirePhysicalSupport) {
+    return requirePhysicalSupport || any(gravity != 0.0f);
 }
 
 // Island flags contributed by one node after inspecting its current inputs.
@@ -38,5 +47,5 @@ inline Age sleep_advance_age(Age age, Age elapsed, Age limit, uint flags) {
 }
 
 inline bool sleep_is_ready(uint flags) {
-    return (flags & sleep_pending) == 0u;
+    return sleep_can_age(flags) && (flags & sleep_pending) == 0u;
 }

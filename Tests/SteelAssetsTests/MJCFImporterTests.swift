@@ -8,6 +8,23 @@ import SteelScene
 import XCTest
 
 final class MJCFImporterTests: XCTestCase {
+    func testImportsAdhesiveGeomDefaults() throws {
+        let xml = """
+            <mujoco>
+                <default><default class="magnet"><geom adhesion="1.5" gap=".003"/></default></default>
+                <worldbody>
+                    <geom name="frame" class="magnet" type="box" size=".1 .1 .01"/>
+                    <geom name="plain" type="box" size=".1 .1 .01"/>
+                    <geom name="strip" class="magnet" type="box" size=".1 .1 .01" adhesion="2"/>
+                </worldbody>
+            </mujoco>
+            """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let geoms = scene.shapes.filter { ["frame", "plain", "strip"].contains($0.name) }
+        XCTAssertEqual(geoms.map(\.adhesion), [1.5, 0, 2])
+        XCTAssertEqual(geoms.map(\.gap), [0.003, 0.001, 0.003])
+    }
+
     /// A pendulum swinging from 10 degrees keeps the small-angle period 2 pi sqrt(L / g) within 1 %,
     /// and the imported model equals the hand-built one.
     func testPendulumPeriodAndHandBuiltEquivalent() throws {

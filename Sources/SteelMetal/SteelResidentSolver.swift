@@ -323,6 +323,25 @@ public final class SteelResidentSolver {
         try completeRuns()
     }
 
+    /// Wait for in-flight steps before editing a compiled scalar mimic row.
+    public func updateMimic(
+        _ index: Int, offset: Float? = nil, scale: Float? = nil, enabled: Bool? = nil
+    ) throws {
+        try checkUsable("update mimic")
+        try solver.updateMimic(index, offset: offset, scale: scale, enabled: enabled)
+    }
+
+    /// Wait for in-flight steps before editing a compiled loop closure.
+    public func updateLoopClosure(
+        _ index: Int, enabled: Bool? = nil, parentAnchor: F3? = nil, childAnchor: F3? = nil,
+        parentHingeAxis: F3? = nil, childHingeAxis: F3? = nil, restRotation: Quat? = nil
+    ) throws {
+        try checkUsable("update loop closure")
+        try solver.updateLoopClosure(
+            index, enabled: enabled, parentAnchor: parentAnchor, childAnchor: childAnchor,
+            parentHingeAxis: parentHingeAxis, childHingeAxis: childHingeAxis, restRotation: restRotation)
+    }
+
     /// Producer checks and the failure policy for the runs since the
     /// diagnostics were last cleared.
     private func completeRuns() throws {
@@ -625,6 +644,7 @@ public final class SteelResidentSolver {
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
+        solver.invalidateObservations(worlds: targets)
         for w in targets { failed[w] = failed[source] }
     }
 
@@ -695,6 +715,7 @@ public final class SteelResidentSolver {
             encoder.endEncoding()
         }
         solver.simulationTime = restoreTime
+        solver.invalidateObservations(worlds: targets)
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
         if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
@@ -1002,6 +1023,12 @@ public final class SteelResidentSolver {
     }
 
     /// Number of sleeping articulations after a completed run.
+    /// Body flags in world-major order after the last submitted step completes.
+    public func bodyAwake() throws -> [Bool] {
+        try synchronize()
+        return solver.bodyAwake
+    }
+
     public var sleepingArticulationCount: Int { solver.sleepingArticulationCount }
 
     /// Closures broken so far (all worlds).

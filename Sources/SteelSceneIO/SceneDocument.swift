@@ -164,6 +164,8 @@ public struct SceneJoints: Codable, Sendable {
     public var qdStart: [Int]
     /// Articulation of each joint; -1 marks a joint outside every articulation (a loop closure).
     public var articulation: [Int]
+    /// Initial `Model.joint_enabled` values. Absent or empty: all enabled.
+    public var enabled: [Bool]?
     /// Initial coordinates: 1 per prismatic/revolute dof (m or rad), ball (qx qy qz qw), free
     /// (px py pz qx qy qz qw: the child body origin's world pose), one per D6 dof, none for fixed.
     public var q: [Double]
@@ -214,7 +216,7 @@ public struct SceneJoints: Codable, Sendable {
         case mimicCoeffs = "mimic_coeffs"
         case qStart = "q_start"
         case qdStart = "qd_start"
-        case articulation, q, armature, ke, kd, effort, lower, upper
+        case articulation, enabled, q, armature, ke, kd, effort, lower, upper
         case velLimit = "vel_limit"
         case friction
         case frictionLoadCoefficient = "friction_load_coefficient"
@@ -332,6 +334,8 @@ public struct SceneShape: Codable, Sendable {
     public var mu: Double
     /// Contact gap (speculative margin), m. Absent: 0.001.
     public var gap: Double?
+    /// Steel per-shape adhesion [N]. Absent: 0.
+    public var adhesion: Double?
     /// Absent: 0.
     public var restitution: Double?
     public var muTorsional: Double?
@@ -353,7 +357,7 @@ public struct SceneShape: Codable, Sendable {
     public var box: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, prim, mu, gap, restitution, box
+        case sid, body, xf, type, plane, hull, prim, mu, gap, adhesion, restitution, box
         case muTorsional = "mu_torsional"
         case muRolling = "mu_rolling"
         case group, world, condim, ke, kd

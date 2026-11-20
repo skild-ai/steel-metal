@@ -72,6 +72,10 @@ extension SceneDescription {
                     joints.indices.contains(m.leader), path + ".mimic.leader", "joint \(m.leader) is out of range")
             }
         }
+        for (i, m) in mimicConstraints.enumerated() {
+            try check(joints.indices.contains(m.follower), "mimicConstraints[\(i)].follower", "joint is out of range")
+            try check(joints.indices.contains(m.relationship.leader), "mimicConstraints[\(i)].leader", "joint is out of range")
+        }
         for (i, s) in shapes.enumerated() {
             let path = "shapes[\(i)] (\(s.name))"
             if let b = s.body { try check(bodies.indices.contains(b), path + ".body", "body \(b) is out of range") }
@@ -80,6 +84,8 @@ extension SceneDescription {
                 s.material.friction >= 0 && s.material.friction.isFinite, path + ".material.friction",
                 "must be finite and non-negative")
             try check(s.gap >= 0 && s.gap.isFinite, path + ".gap", "must be finite and non-negative")
+            try check(s.adhesion >= 0 && Float(s.adhesion).isFinite && s.adhesion <= Double(Float.greatestFiniteMagnitude) / 2,
+                      path + ".adhesion", "must be finite and non-negative [N]")
             if let w = s.world {
                 try check((-1..<worldCount).contains(w), path + ".world", "world \(w) is out of range")
             }

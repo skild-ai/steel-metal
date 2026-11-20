@@ -9,7 +9,7 @@ private func box<T: AnyObject>(_ object: T) -> OpaquePointer {
     OpaquePointer(Unmanaged.passRetained(object).toOpaque())
 }
 
-private func unbox<T: AnyObject>(_ handle: OpaquePointer?, _ type: T.Type) throws -> T {
+func unbox<T: AnyObject>(_ handle: OpaquePointer?, _ type: T.Type) throws -> T {
     guard let handle else { throw SteelCError.invalid("null \(type) handle") }
     return Unmanaged<T>.fromOpaque(UnsafeRawPointer(handle)).takeUnretainedValue()
 }
@@ -64,6 +64,26 @@ public func steelModelAddLink(
     }
 }
 
+@_cdecl("steel_model_add_mimic")
+public func steelModelAddMimic(_ model: OpaquePointer?, _ follower: Int32, _ leader: Int32, _ offset: Float, _ scale: Float, _ enabled: UInt32) -> steel_status {
+    steelCall {
+        guard enabled <= 1 else { throw SteelCError.invalid("enabled must be zero or one") }
+        try unbox(model, SteelModelBuilder.self).addMimic(follower: Int(follower), leader: Int(leader), offset: offset,
+                                                        scale: scale, enabled: enabled != 0)
+    }
+}
+
+@_cdecl("steel_model_add_closure")
+public func steelModelAddClosure(_ model: OpaquePointer?, _ kind: Int32, _ parent: Int32, _ child: Int32,
+                                _ a: UnsafePointer<steel_transform>?, _ b: UnsafePointer<steel_transform>?, _ enabled: UInt32) -> steel_status {
+    steelCall {
+        guard let a, let b else { throw SteelCError.invalid("closure frames are required") }
+        guard enabled <= 1 else { throw SteelCError.invalid("enabled must be zero or one") }
+        try unbox(model, SteelModelBuilder.self).addClosure(kind: kind, parent: Int(parent), child: Int(child),
+                                                          a: a.pointee, b: b.pointee, enabled: enabled != 0)
+    }
+}
+
 // MARK: - Sim
 
 @_cdecl("steel_sim_create")
@@ -113,6 +133,8 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.substep_count = simulation.substepCount
         info.shapes_per_world = UInt32(simulation.shapeLinks.count)
         info.contact_pipeline = simulation.contactPipeline
+        info.contact_response = steel_contact_response(
+            simulation.articulatedResponse == .propagation ? STEEL_RESPONSE_PROPAGATION : STEEL_RESPONSE_IMMEDIATE)
         out.pointee = info
     }
 }
@@ -264,6 +286,68 @@ public func steelSnapshotDestroy(_ snapshot: OpaquePointer?) {
     release(snapshot, SteelSnapshot.self)
 }
 
+@_cdecl("steel_sim_get_contact_forces")
+public func steelSimGetContactForces(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<steel_contact_force>?,
+                                     _ capacity: UInt64, _ count: UnsafeMutablePointer<UInt64>?) -> steel_status {
+    steelCall {
+        guard let count else { throw SteelCError.invalid("contact count is required") }
+        let rows = try unbox(sim, SteelSimulation.self).contactForces()
+        count.pointee = UInt64(rows.count)
+        guard let out else { return }
+        guard capacity >= UInt64(rows.count) else { throw SteelCError.invalid("contact-force output is too small") }
+        for (i, row) in rows.enumerated() {
+            var result = steel_contact_force()
+            result.world = Int32(row.world)
+            result.body_a = Int32(row.bodyA)
+            result.body_b = Int32(row.bodyB)
+            result.shape_a = Int32(row.shapeA)
+            result.shape_b = Int32(row.shapeB)
+            result.feature = row.feature
+            result.point = (row.point.x, row.point.y, row.point.z)
+            result.normal = (row.normal.x, row.normal.y, row.normal.z)
+            let f = row.wrench.force, t = row.wrench.torque
+            result.force = (f.x, f.y, f.z)
+            result.torque = (t.x, t.y, t.z)
+            out[i] = result
+        }
+    }
+}
+
+@_cdecl("steel_sim_get_body_parent_forces")
+public func steelSimGetBodyParentForces(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<Float>?, _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out, count == UInt64(simulation.worlds * simulation.linksPerWorld * 6) else {
+            throw SteelCError.invalid("body-parent force output requires six floats per body")
+        }
+        let forces = try simulation.bodyParentForces()
+        if forces.isEmpty {
+            out.update(repeating: 0, count: Int(count))
+            return
+        }
+        guard forces.count == simulation.worlds * simulation.linksPerWorld else {
+            throw SteelCError(Int32(STEEL_ERROR_METAL), "incomplete body-parent force capture")
+        }
+        for (i, row) in forces.enumerated() {
+            for k in 0..<3 {
+                out[i * 6 + k] = row.force[k]
+                out[i * 6 + 3 + k] = row.torque[k]
+            }
+        }
+    }
+}
+
+@_cdecl("steel_sim_get_body_awake")
+public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?, _ count: UInt64) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out, count == UInt64(simulation.worlds * simulation.linksPerWorld) else {
+            throw SteelCError.invalid("body-awake output requires one byte per body per world")
+        }
+        for (index, awake) in try simulation.bodyAwake().enumerated() { out[index] = awake ? 1 : 0 }
+    }
+}
+
 @_cdecl("steel_sim_get_world_status")
 public func steelSimGetWorldStatus(
     _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?,
@@ -276,6 +360,23 @@ public func steelSimGetWorldStatus(
             throw SteelCError.invalid("status has \(count) entries, expected \(simulation.worlds)")
         }
         for (index, value) in try simulation.worldStatus().enumerated() { out[index] = value }
+    }
+}
+
+@_cdecl("steel_model_set_ground_adhesion")
+public func steelModelSetGroundAdhesion(_ model: OpaquePointer?, _ force: Float) -> steel_status {
+    steelCall {
+        let builder = try unbox(model, SteelModelBuilder.self)
+        guard force.isFinite, force >= 0, builder.ground.enabled else {
+            throw SteelCError.invalid("ground adhesion requires an enabled ground and a finite nonnegative force")
+        }
+        try builder.imported?.edit { scene in
+            guard let index = scene.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) else {
+                throw SteelCError.invalid("ground plane is missing")
+            }
+            scene.shapes[index].adhesion = Double(force)
+        }
+        builder.groundAdhesion = force
     }
 }
 
@@ -293,6 +394,7 @@ public func steelModelSetGround(
             throw SteelCError.invalid("ground restitution must be in [0, 1]")
         }
         builder.ground = (enabled != 0, friction, restitution)
+        builder.groundAdhesion = 0
         // A loaded model's ground is a plane shape of its description (named "ground").
         try builder.imported?.edit { d in
             while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) {
@@ -409,6 +511,11 @@ public func steelModelLoad(
             lenient: lenient)
         out.pointee = box(SteelModelBuilder(imported: model))
     }
+}
+
+@_cdecl("steel_model_prefers_colored")
+public func steelModelPrefersColored(_ model: OpaquePointer?) -> UInt32 {
+    (try? unbox(model, SteelModelBuilder.self).imported?.prefersColored) == true ? 1 : 0
 }
 
 @_cdecl("steel_model_get_import_report")

@@ -6,6 +6,23 @@ import SteelScene
 import XCTest
 
 final class USDAImporterTests: XCTestCase {
+    func testImportsAdhesiveCollisionShape() throws {
+        let source = """
+            #usda 1.0
+            def Cube "magnet" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {
+                float newton:steel:adhesion = 6.25
+            }
+            def Cube "plain" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {}
+            """
+        let scene = try USDAImporter().load(text: source).scene
+        let geoms = scene.shapes.filter { ["/magnet", "/plain"].contains($0.name) }
+        XCTAssertEqual(geoms.map(\.adhesion), [6.25, 0])
+    }
+
     func testPhysicsSchemaSubset() throws {
         let asset = try USDAImporter().load(fixtures.appendingPathComponent("pendulum_and_cube.usda"))
         let d = asset.scene

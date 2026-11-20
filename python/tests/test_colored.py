@@ -55,8 +55,6 @@ def test_control_and_state_contract(solve_mode):
 
 
 def test_colored_reports_unsupported_operations():
-    with pytest.raises(sm.UnsupportedModelError):
-        sm.Sim(floating_model(), 2, solve_mode="colored")
     with sm.Sim(floating_model(), 1, solve_mode="colored") as sim:
         assert sim.contact_pipeline == "colored"
         with pytest.raises(sm.UnsupportedModelError):

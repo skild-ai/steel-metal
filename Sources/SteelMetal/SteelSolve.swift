@@ -1098,6 +1098,15 @@ extension SteelCPUSolver {
         body
     }
 
+    private func depenetrationSpeed(bodyA: Int, bodyB: Int) -> Float {
+        func speed(_ body: Int) -> Float {
+            if body < 0 { return .infinity }
+            let authored = model.bodyMotionParameters[body].z
+            return authored > 0 ? authored : options.maxDepenetrationVelocity
+        }
+        return min(speed(bodyA), speed(bodyB))
+    }
+
     func buildRows(_ state: SteelState, contacts: [ContactPoint], dt: Float) {
         if !options.contactWarmStart {
             for i in warmLambda.indices { warmLambda[i] = 0 }
@@ -1111,39 +1120,76 @@ extension SteelCPUSolver {
         for w in 0..<model.worldCount {
             for i in rowIdentity[w].indices { rowIdentity[w][i] = -1 }
         }
+        for (index, mimic) in model.mimicConstraints.enumerated() {
+            let parameters = mimicParameters(index)
+            let follower = mimic.followerDof
+            let leader = mimic.leaderDof
+            let a = articulationOfDof[follower], b = articulationOfDof[leader]
+            let world = Int(model.articulationWorld[a])
+            let aStart = Int(model.articulationDofStart[a]), bStart = Int(model.articulationDofStart[b])
+            let bSlot = a == b ? 0 : 1
+            appendRow(world: world) { r, i in
+                r.type[i] = .mimic
+                guard parameters.enabled else { return }
+                r.blockStart[i][0] = Int32(aStart)
+                r.blockWidth[i][0] = model.articulationDofCount[a]
+                r.blockStart[i][bSlot] = Int32(bStart)
+                r.blockWidth[i][bSlot] = model.articulationDofCount[b]
+                let base = i * rowStride
+                r.J[base + follower - aStart] = 1
+                r.J[base + bSlot * blockDofs + leader - bStart] = -parameters.scale
+                r.phi[i] = state.q[mimic.followerCoordinate] - parameters.offset - parameters.scale * state.q[mimic.leaderCoordinate]
+            }
+        }
         // 1. Joint position limits (slot prefix).
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
-            guard type == .revolute || type == .prismatic else { continue }
-            let d = Int(model.jointQdStart[j])
-            let c = Int(model.jointQStart[j])
+            let distance = type == .distance
+            guard type.hasScalarCoordinates || distance else { continue }
+            let ds = Int(model.jointQdStart[j]), cs = Int(model.jointQStart[j])
             let art = Int(model.jointArticulation[j])
             let w = Int(model.articulationWorld[art])
-            let qv = state.q[c]
-            let lower = model.limitLower[d]
-            let upper = model.limitUpper[d]
             let artBase = Int(model.articulationDofStart[art])
-            let artWidth = Int(model.articulationDofCount[art])
-            // Newton's speed-aware gate (infinite gap: every finite limit).
-            let reach =
-                options.jointLimitActivationGap
-                + (options.jointLimitActivationSpeedScale > 0
-                    ? options.jointLimitActivationSpeedScale * dt * abs(vHat[d]) : 0)
-            func limitRow(sign: Float, phi: Float) {
-                if reach.isFinite && phi > reach { return }
-                appendRow(world: w) { r, i in
-                    r.blockStart[i] = SIMD2(Int32(artBase), -1)
-                    r.blockWidth[i] = SIMD2(Int32(artWidth), 0)
-                    r.J[i * rowStride + d - artBase] = sign
-                    r.type[i] = .jointLimit
-                    r.phi[i] = phi
+            let artWidth = model.articulationDofCount[art]
+            var radial = F3.zero
+            var radius: Float = 0
+            var radialSpeed: Float = 0
+            if distance {
+                let separation = F3(state.q[cs], state.q[cs + 1], state.q[cs + 2])
+                let speed = F3(vHat[ds], vHat[ds + 1], vHat[ds + 2])
+                radius = simd_length(separation)
+                let norm = simd_length(speed)
+                radial = radius > 1e-8 ? separation / radius : norm > 1e-8 ? speed / norm : F3(1, 0, 0)
+                radialSpeed = simd_dot(radial, speed)
+            }
+            let zeroDistance = distance && model.limitUpper[ds] == 0
+            let de = distance ? ds + (zeroDistance ? 3 : 1) : Int(model.jointQdStart[j + 1])
+            for d in ds..<de {
+                let radialLimit = distance && !zeroDistance
+                let qv = radialLimit ? radius : state.q[cs + d - ds]
+                let lower = zeroDistance ? 0 : model.limitLower[d]
+                let upper = zeroDistance ? 0 : model.limitUpper[d]
+                let speed = radialLimit ? radialSpeed : vHat[d]
+                let reach = options.jointLimitActivationGap
+                    + (options.jointLimitActivationSpeedScale > 0
+                        ? options.jointLimitActivationSpeedScale * dt * abs(speed) : 0)
+                func limitRow(sign: Float, phi: Float) {
+                    if reach.isFinite && phi > reach { return }
+                    appendRow(world: w) { r, i in
+                        r.blockStart[i] = SIMD2(Int32(artBase), -1)
+                        r.blockWidth[i] = SIMD2(artWidth, 0)
+                        let start = i * rowStride + d - artBase
+                        if radialLimit {
+                            for k in 0..<3 { r.J[start + k] = sign * radial[k] }
+                        } else {
+                            r.J[start] = sign
+                        }
+                        r.type[i] = .jointLimit
+                        r.phi[i] = phi
+                    }
                 }
-            }
-            if lower.isFinite {
-                limitRow(sign: 1, phi: qv - lower)
-            }
-            if upper.isFinite {
-                limitRow(sign: -1, phi: upper - qv)
+                if lower.isFinite && (!radialLimit || lower > 0) { limitRow(sign: 1, phi: qv - lower) }
+                if upper.isFinite && (!radialLimit || upper >= 0) { limitRow(sign: -1, phi: upper - qv) }
             }
         }
         // Finite-effort implicit PD drives share the generalized prefix.
@@ -1152,36 +1198,37 @@ extension SteelCPUSolver {
         // Projection bounds the ACTUAL drive impulse, including load response.
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
-            guard type == .revolute || type == .prismatic else { continue }
-            let d = Int(model.jointQdStart[j])
-            let cap = model.effortLimit[d]
-            let ke = model.targetKe[d], kd = model.targetKd[d]
-            let gain = ke * dt + kd
-            guard cap.isFinite, cap > 0, gain > 0 else { continue }
-            let c = Int(model.jointQStart[j])
-            var error = state.targetPos[d] - state.q[c]
-            if type == .revolute {
-                let twoPi = 2 * Float.pi
-                error -= twoPi * ((error + .pi) / twoPi).rounded(.down)
-            }
-            let art = Int(model.jointArticulation[j])
-            let world = Int(model.articulationWorld[art])
-            let base = Int(model.articulationDofStart[art])
-            appendRow(world: world) { r, i in
-                r.blockStart[i] = SIMD2(Int32(base), -1)
-                r.blockWidth[i] = SIMD2(model.articulationDofCount[art], 0)
-                r.J[i * rowStride + d - base] = 1
-                r.type[i] = .drive
-                r.mu[i] = 1 / (dt * gain)
-                r.restitution[i] = dt * cap
-                r.targetVelocity[i] = (ke * error + kd * state.targetVel[d]) / gain
-                // The compiled joint/drive prefix is stable across contact
-                // changes. Reuse its saved position impulse within today's cap.
-                r.lambda[i] = max(
-                    -dt * cap,
-                    min(
-                        dt * cap,
-                        positionLambdaSnapshot[world][i]))
+            guard type.hasScalarCoordinates else { continue }
+            let ds = Int(model.jointQdStart[j]), cs = Int(model.jointQStart[j])
+            for d in ds..<Int(model.jointQdStart[j + 1]) {
+                let cap = model.effortLimit[d]
+                let ke = model.targetKe[d], kd = model.targetKd[d]
+                let gain = ke * dt + kd
+                guard !model.clampsExplicitDriveEffort[d], cap.isFinite, cap > 0, gain > 0 else { continue }
+                var error = state.targetPos[d] - state.q[cs + d - ds]
+                if type == .revolute && options.integrator != .semiImplicitEuler {
+                    let twoPi = 2 * Float.pi
+                    error -= twoPi * ((error + .pi) / twoPi).rounded(.down)
+                }
+                let art = Int(model.jointArticulation[j])
+                let world = Int(model.articulationWorld[art])
+                let base = Int(model.articulationDofStart[art])
+                appendRow(world: world) { r, i in
+                    r.blockStart[i] = SIMD2(Int32(base), -1)
+                    r.blockWidth[i] = SIMD2(model.articulationDofCount[art], 0)
+                    r.J[i * rowStride + d - base] = 1
+                    r.type[i] = .drive
+                    r.mu[i] = 1 / (dt * gain)
+                    r.restitution[i] = dt * cap
+                    r.targetVelocity[i] = (ke * error + kd * state.targetVel[d]) / gain
+                    // The compiled joint/drive prefix is stable across contact
+                    // changes. Reuse its saved position impulse within today's cap.
+                    r.lambda[i] = max(
+                        -dt * cap,
+                        min(
+                            dt * cap,
+                            positionLambdaSnapshot[world][i]))
+                }
             }
         }
         // Dry joint friction (Newton enable_joint_friction): after the limit
@@ -1189,19 +1236,24 @@ extension SteelCPUSolver {
         // row per DOF of a prismatic, revolute or ball joint, cold-started.
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
-            guard type == .revolute || type == .prismatic || type == .ball else { continue }
+            guard type.hasScalarCoordinates || type == .ball else { continue }
             let art = Int(model.jointArticulation[j])
             let world = Int(model.articulationWorld[art])
             let base = Int(model.articulationDofStart[art])
             for d in Int(model.jointQdStart[j])..<Int(model.jointQdStart[j + 1]) {
-                let friction = model.jointFriction[d]
-                guard friction > 0, friction.isFinite else { continue }
+                var friction = model.jointFriction[d]
+                guard friction >= 0, friction.isFinite else { continue }
+                let coefficient = model.jointFrictionLoadCoefficient[d]
+                if coefficient > 0, coefficient.isFinite, !jointFrictionLoad.isEmpty {
+                    friction = min(friction + coefficient * jointFrictionLoad[j], .greatestFiniteMagnitude)
+                }
+                guard friction > 0 else { continue }
                 appendRow(world: world) { r, i in
                     r.blockStart[i] = SIMD2(Int32(base), -1)
                     r.blockWidth[i] = SIMD2(model.articulationDofCount[art], 0)
                     r.J[i * rowStride + d - base] = 1
                     r.type[i] = .jointFriction
-                    r.restitution[i] = friction * dt
+                    r.restitution[i] = min(friction * dt, .greatestFiniteMagnitude)
                 }
             }
         }
@@ -1218,21 +1270,25 @@ extension SteelCPUSolver {
             let ce = Int(model.closureWorldStart[w + 1])
             for c in cs..<ce {
                 guard !closureBroken[c] else { continue }
+                let parameters = closureOverrides[c] ?? model.closureParameters(c)
+                guard parameters.enabled else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])
                 let locksRotation = model.closureLockRotation[c] != 0
+                let localHingeAxis = parameters.parentHingeAxis
+                let isHinge = localHingeAxis != .zero
                 let armature = model.closureArmature[c]
                 let impedance = armature + dt * model.closureDamping[c]
-                let closureRows = locksRotation || impedance > 0 ? 6 : 3
+                let closureRows = isHinge ? 5 : (locksRotation || impedance > 0 ? 6 : 3)
                 guard reserveRows(world: w, count: closureRows) else {
                     continue
                 }
                 let closureEnd = rows[w].count + closureRows
                 let pA =
                     bodyA >= 0
-                    ? bodyQ[bodyA].point(model.closureRA[c])
-                    : model.closureRA[c]
-                let pB = bodyQ[bodyB].point(model.closureRB[c])
+                    ? bodyQ[bodyA].point(parameters.parentAnchor)
+                    : parameters.parentAnchor
+                let pB = bodyQ[bodyB].point(parameters.childAnchor)
                 let gap = pA - pB
                 // Same-articulation closures (cycles inside one tree) must
                 // merge into one block, or GS double-applies the impulse.
@@ -1263,7 +1319,7 @@ extension SteelCPUSolver {
                         r.lambda[i] = self.warmLambda[id]
                     }
                 }
-                if locksRotation || impedance > 0 {
+                if closureRows > 3 {
                     // World-frame shortest-arc error from the authored
                     // relative orientation. Using world axes matches the
                     // angular Jacobian rows below and also supports welds
@@ -1272,7 +1328,7 @@ extension SteelCPUSolver {
                         bodyA >= 0
                         ? bodyQ[bodyA].rotation
                         : Quat(real: 1, imag: .zero)
-                    let desiredB = (qA * model.closureRestRotation[c]).normalized
+                    let desiredB = (qA * parameters.restRotation).normalized
                     let qError =
                         (bodyQ[bodyB].rotation
                         * desiredB.conjugate).normalized
@@ -1289,9 +1345,22 @@ extension SteelCPUSolver {
                     let omegaB = bodyV[bodyB].ang
                     let biasA = bodyA >= 0 ? self.bodyA[bodyA].ang : .zero
                     let target = omegaB - omegaA + dt * (simd_cross(omegaA, omegaB) - self.bodyA[bodyB].ang + biasA)
-                    for axis in 0..<3 {
-                        var dir = F3.zero
-                        dir[axis] = 1
+                    var angularDirections = [F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)]
+                    var angularError = err
+                    if isHinge {
+                        let helper = abs(localHingeAxis.z) > 0.9 ? F3(1, 0, 0) : F3(0, 0, 1)
+                        let t1 = simd_normalize(simd_cross(localHingeAxis, helper))
+                        angularDirections[0] = qA.act(t1)
+                        angularDirections[1] = qA.act(simd_cross(localHingeAxis, t1))
+                        let axisA = qA.act(localHingeAxis)
+                        let axisB = bodyQ[bodyB].rotation.act(parameters.childHingeAxis)
+                        let misalignment = simd_cross(axisA, axisB) * (simd_dot(axisA, axisB) < 0 ? -1 : 1)
+                        angularError = F3(
+                            simd_dot(angularDirections[0], misalignment),
+                            simd_dot(angularDirections[1], misalignment), 0)
+                    }
+                    for axis in 0..<(closureRows - 3) {
+                        let dir = angularDirections[axis]
                         appendRow(world: w, reserved: true) { r, i in
                             if bodyA >= 0 {
                                 self.accumulateAngularBlock(
@@ -1310,7 +1379,7 @@ extension SteelCPUSolver {
                                 r.mu[i] = 1 / impedance
                                 r.targetVelocity[i] = (armature / impedance) * target[axis]
                             } else {
-                                r.phi[i] = err[axis]
+                                r.phi[i] = angularError[axis]
                             }
                             let id = closurePairBase + c * 6 + 3 + axis
                             self.rowIdentity[w][i] = id
@@ -1335,7 +1404,8 @@ extension SteelCPUSolver {
             _ configure: (Rows, Int) -> Void
         ) {
             let sameArt =
-                contact.bodyA >= 0 && contact.bodyB >= 0
+                !(articulatedContactResponse == .propagation && options.propagationSameArticulationRows)
+                && contact.bodyA >= 0 && contact.bodyB >= 0
                 && model.jointArticulation[jointOfBody(contact.bodyA)]
                     == model.jointArticulation[jointOfBody(contact.bodyB)]
             appendRow(world: contact.world, reserved: true) { r, i in
@@ -1385,6 +1455,7 @@ extension SteelCPUSolver {
                     if type == .contact {
                         r.phi[i] = phi
                         r.restitution[i] = contact.restitution
+                        r.depenetration[i] = depenetrationSpeed(bodyA: contact.bodyA, bodyB: contact.bodyB)
                     } else {
                         r.parent[i] = slot
                         r.phi[i] = max(
@@ -1457,6 +1528,7 @@ extension SteelCPUSolver {
                         r.type[i] = .contact
                         r.phi[i] = phi
                         r.restitution[i] = contact.restitution
+                        r.depenetration[i] = depenetrationSpeed(bodyA: contact.bodyA, bodyB: contact.bodyB)
                         r.mu[i] = contact.friction
                     }
                     guard region.anchors.contains(where: { $0.contact == c }) else {
@@ -1876,6 +1948,7 @@ extension SteelCPUSolver {
                     if type == .contact {
                         r.phi[i] = gapTarget.x
                         r.restitution[i] = first.restitution
+                        r.depenetration[i] = depenetrationSpeed(bodyA: first.bodyA, bodyB: first.bodyB)
                     } else {
                         r.parent[i] = slotF
                     }
@@ -2035,7 +2108,7 @@ extension SteelCPUSolver {
                     coplanar =
                         options.contactRegularization == 0
                         && maxGap < -SteelOptions.contactEndGapSlop
-                        && options.beta * minGap > -dt * options.maxDepenetrationVelocity
+                        && options.beta * minGap > -dt * depenetrationSpeed(bodyA: contacts[gIdx].bodyA, bodyB: contacts[gIdx].bodyB)
                         && group.allSatisfy({ ct in
                             let separation = ct.pointB - ct.pointA
                             return ct.restitution == 0 && ct.normal == nRef
@@ -2082,7 +2155,7 @@ extension SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             // AUTHORED limits only (robot velocity specs on 1-DOF joints).
             // No numerical spin cap — see the note in SteelOptions.
-            guard type == .revolute || type == .prismatic else { continue }
+            guard type.hasScalarCoordinates || type == .free else { continue }
             let ds = Int(model.jointQdStart[j])
             let de = Int(model.jointQdStart[j + 1])
             let art = Int(model.jointArticulation[j])
@@ -2096,7 +2169,7 @@ extension SteelCPUSolver {
                 // Bounded motors act in the row solve, after vHat. Their
                 // first kick must already have an authored velocity bound.
                 let boundedDrive =
-                    model.effortLimit[d].isFinite
+                    !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite
                     && model.effortLimit[d] > 0
                     && model.targetKe[d] * dt + model.targetKd[d] > 0
                 if !boundedDrive, frac > 0, abs(vHat[d]) < frac * limit { continue }
@@ -2155,7 +2228,8 @@ extension SteelCPUSolver {
     // Response operators: Y = H̃⁻¹ Jᵀ per articulation block, diagonal.
     // ════════════════════════════════════════════════════════════════════
 
-    func computeResponses(dt: Float) {
+    @discardableResult
+    func computeResponses(dt: Float) -> [BilateralBlock] {
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -2177,6 +2251,15 @@ extension SteelCPUSolver {
                         d += r.J[rb + k] * r.Y[rb + k]
                     }
                 }
+                if r.blockWidth[i][1] > 0, r.blockStart[i][0] == r.blockStart[i][1] {
+                    // Use the combined response rather than adding potentially cancelling cross terms.
+                    let base = i * rowStride
+                    d = options.cfm
+                    for k in 0..<Int(r.blockWidth[i][0]) {
+                        d += (r.J[base + k] + r.J[base + blockDofs + k])
+                            * (r.Y[base + k] + r.Y[base + blockDofs + k])
+                    }
+                }
                 if r.type[i] == .bilateral {
                     // Relative compliance + singular floor
                     // (see SteelOptions.closureCompliance).
@@ -2190,13 +2273,20 @@ extension SteelCPUSolver {
                     d += alpha
                     r.mu[i] = alpha
                 }
-                if r.type[i] == .drive || r.type[i] == .rotor { d += r.mu[i] }
+                if r.type[i] == .drive {
+                    d += r.mu[i]
+                    if options.integrator == .semiImplicitEuler { d -= options.cfm }
+                } else if r.type[i] == .rotor {
+                    d += r.mu[i]
+                }
                 r.diag[i] = d
             }
 
         }
         preparePropagationResponses()
+        let bilateralBlocks = correctBilateralResponses()
         prepareClosureFactors()
+        return bilateralBlocks
     }
 
     /// The closure Schur matrix depends on this step's J, response and
@@ -2297,6 +2387,10 @@ extension SteelCPUSolver {
         base: Int, width: Int
     ) {
         let n = width
+        if kinematicArticulations[art] {
+            for d in 0..<width { x[base + d] = 0 }
+            return
+        }
         if !preciseFactors.isEmpty && !preciseFactors[art].isEmpty {
             solvePhysicalMass(art: art, values: x, base: base, count: n)
             return
@@ -2354,7 +2448,7 @@ extension SteelCPUSolver {
                         // Clamp the recovery bias: a late-detected deep
                         // penetration must not convert into a launch.
                         let recovery = options.beta * phi / dt
-                        rhs += contact ? max(recovery, -options.maxDepenetrationVelocity) : recovery
+                        rhs += contact ? max(recovery, -r.depenetration[i]) : recovery
                     } else {
                         let scale = steelBias && contact ? options.contactSpeculativeScale : 1
                         rhs += scale * phi / dt
@@ -2390,6 +2484,8 @@ extension SteelCPUSolver {
                             Self.contactHardTarget
                             | Self.contactInvalidHistory | Self.contactImpact
                     }
+                case .mimic:
+                    rhs += options.beta * phi / dt
                 case .bilateral:
                     // Velocity-aware clamp — see SteelOptions.
                     let cap =
@@ -2489,7 +2585,7 @@ extension SteelCPUSolver {
                 case .friction:
                     // Keep surface motion, omit only positional anchor recovery.
                     break
-                case .velocityLimit, .bilateral, .patchMoment, .patchTipping, .drive, .rotor, .jointFriction,
+                case .velocityLimit, .bilateral, .mimic, .patchMoment, .patchTipping, .drive, .rotor, .jointFriction,
                     .rolling, .spin:
                     break
                 }
@@ -2593,7 +2689,8 @@ extension SteelCPUSolver {
                                 r.blockWidth[response][responseSlot])
                             guard responseWidth > 0,
                                 Int(r.blockStart[response][responseSlot])
-                                    == testStart
+                                    == testStart,
+                                !usesPrivate(response) || r.slotBody[test][testSlot] == r.slotBody[response][responseSlot]
                             else { continue }
                             let responseBase =
                                 response * rowStride
@@ -2941,7 +3038,7 @@ extension SteelCPUSolver {
                 func solveRow(_ i: Int) -> Int {
                     // Freeze position-pass actuator impulses during relaxation,
                     // preserving their explicit force budget.
-                    if unbiased, r.type[i] == .drive { return i + 1 }
+                    if unbiased, r.type[i] == .drive, !options.activeVelocityDrives { return i + 1 }
                     if r.type[i] == .patchMoment || r.type[i] == .patchTipping {
                         let parent = r.parent[i]
                         let moment = parent + (options.frictionEnabled ? 3 : 1)
@@ -2999,7 +3096,9 @@ extension SteelCPUSolver {
                     }
                     let delta = -residual / solveDiag
                     let old = r.lambda[i]
-                    var new = old + options.omega * delta
+                    let relaxation: Float = r.type[i] == .drive && options.integrator == .semiImplicitEuler
+                        ? 1 : options.omega
+                    var new = old + relaxation * delta
                     var deltaImpulse: Float
 
                     switch r.type[i] {
@@ -3008,10 +3107,7 @@ extension SteelCPUSolver {
                         let cap = r.restitution[i]
                         new = min(max(new, -cap), cap)
                         deltaImpulse = new - old
-                    case .bilateral, .rotor:
-                        // All built bilateral rows are consumed by the block
-                        // path above. Retain a scalar fallback for corrupted or
-                        // future row layouts instead of silently skipping one.
+                    case .bilateral, .rotor, .mimic:
                         deltaImpulse = new - old
                     case .rolling, .spin:
                         // The spin box (and a rolling row whose pair has no response).
@@ -3133,7 +3229,28 @@ extension SteelCPUSolver {
                         for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
                     }
                 } else {
-                    for _ in 0..<iterations {
+                    let accelerate = options.nesterovMomentum && articulatedContactResponse == .immediate
+                    var previous = accelerate ? (0..<m).map { r.lambda[$0] } : []
+                    var extrapolation = [Float](repeating: 0, count: previous.count)
+                    var momentumStep = 0
+                    for iteration in 0..<iterations {
+                        if accelerate && iteration > 0 {
+                            var alignment: Float = 0
+                            for i in 0..<m {
+                                alignment += (r.lambda[i] - previous[i] - extrapolation[i]) * extrapolation[i]
+                            }
+                            momentumStep = alignment < 0 ? 0 : momentumStep + 1
+                            let momentum = momentumStep > 1 ? Float(momentumStep - 1) / Float(momentumStep + 2) : 0
+                            for i in 0..<m {
+                                let impulse = r.lambda[i]
+                                let next = r.type[i] == .velocityLimit
+                                    ? impulse : impulse + momentum * (impulse - previous[i])
+                                previous[i] = impulse
+                                extrapolation[i] = next - impulse
+                                r.lambda[i] = next
+                                applyRow(i, delta: extrapolation[i])
+                            }
+                        }
                         var i = 0
                         while i < m {
                             if solvedRows.contains(i) {
@@ -3164,7 +3281,7 @@ extension SteelCPUSolver {
     /// than carrying positive recovery work into the physical velocity.
     func acceptWarmStart(unbiased: Bool, activeWorlds: [Bool]? = nil) {
         var baseline = vHat
-        if unbiased {
+        if unbiased && !options.activeVelocityDrives {
             for r in rows {
                 for i in 0..<r.count where r.type[i] == .drive {
                     for side in 0..<2 {
@@ -3181,7 +3298,7 @@ extension SteelCPUSolver {
             let r = rows[w]
             if let activeWorlds, !activeWorlds[w] { continue }
             var objective = 0.0
-            for i in 0..<r.count where !unbiased || r.type[i] != .drive {
+            for i in 0..<r.count where !unbiased || options.activeVelocityDrives || r.type[i] != .drive {
                 var value = (unbiased ? r.rhsUnbiased[i] : r.rhs[i]) + rowDotVelocity(w, i, midpoint)
                 if r.type[i] == .drive || r.type[i] == .bilateral || r.type[i] == .rotor {
                     value += 0.5 * r.mu[i] * r.lambda[i]
@@ -3192,7 +3309,7 @@ extension SteelCPUSolver {
                 objective += Double(r.lambda[i]) * Double(value)
             }
             if objective > 0 {
-                for i in 0..<r.count where !unbiased || r.type[i] != .drive { r.lambda[i] = 0 }
+                for i in 0..<r.count where !unbiased || options.activeVelocityDrives || r.type[i] != .drive { r.lambda[i] = 0 }
                 let width = model.dofCount / model.worldCount
                 for d in w * width..<(w + 1) * width { vOut[d] = baseline[d] }
             }
@@ -3223,12 +3340,13 @@ extension SteelCPUSolver {
         var now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.contactRowAssembly += Double(now - start) * 1e-9
         start = now
-        computeResponses(dt: dt)
+        let bilateralBlocks = computeResponses(dt: dt)
         computeRhs(dt: dt)
         now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.responseSolve = Double(now - start) * 1e-9
 
         vOut = vHat
+        projectBilateralVelocity(bilateralBlocks)
         let budget = options.iterationBudget
         // Invalidate stale warm-started contact wrenches before applying them.
         for w in 0..<model.worldCount {
@@ -3326,7 +3444,9 @@ extension SteelCPUSolver {
                         magnitudeSquared += force * force
                     }
                 }
-                if model.closureLockRotation[c] != 0 || model.closureArmature[c] > 0 || model.closureDamping[c] > 0 {
+                if model.closureLockRotation[c] != 0 || model.closureHingeAxisA[c] != .zero
+                    || model.closureArmature[c] > 0 || model.closureDamping[c] > 0
+                {
                     for axis in 3..<6 {
                         let torque = warmLambda[id + axis] * invDt
                         magnitudeSquared += torque * torque

@@ -13,18 +13,21 @@ struct SceneTopology {
 
 extension CompileBuilder {
     /// Every body is the child of exactly one tree joint; trees hang from the world.
-    func deriveTopology() throws -> SceneTopology {
+    func deriveTopology(groupBilateralRoots: Bool = false) throws -> SceneTopology {
         var jointOfChild: [Int: Int] = [:]
         var loops: [Int] = []
         for (j, joint) in d.joints.enumerated() {
             if joint.isLoopClosure {
-                guard joint.kind == .ball || joint.kind == .fixed else {
+                guard joint.kind == .ball || joint.kind == .fixed || joint.kind == .revolute else {
                     throw fail(
                         .loopJoint, "joints[\(j)] (\(joint.name))",
-                        "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+                        "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute or weld closures only")
                 }
                 loops.append(j)
                 continue
+            }
+            guard joint.loopEnabled else {
+                throw fail(.jointType, "joints[\(j)] (\(joint.name))", "Steel supports disabling only loop-closing joints")
             }
             if let other = jointOfChild[joint.child] {
                 throw fail(
@@ -89,6 +92,45 @@ extension CompileBuilder {
             }
             trees.append(ordered)
         }
+        if groupBilateralRoots {
+            // A Newton articulation may collect independent trees under the same world
+            // root. Keep a local mass factor for each coupled group so the projected
+            // response can reach every branch without leaving its row block.
+            var parent: [Int: Int] = [:]
+            func group(_ root: Int) -> Int {
+                var group = root
+                while let next = parent[group] { group = next }
+                return group
+            }
+            func unite(_ a: Int, _ b: Int) {
+                guard let ar = rootOf[a], let br = rootOf[b],
+                    !d.bodies[d.joints[ar].child].kinematic, !d.bodies[d.joints[br].child].kinematic,
+                    bodyWorld(d.joints[ar].child) == bodyWorld(d.joints[br].child) else { return }
+                let ga = group(ar), gb = group(br)
+                if ga != gb { parent[max(ga, gb)] = min(ga, gb) }
+            }
+            if d.solver.options.bilateralPreeliminationIncludeMimics {
+                for (i, joint) in d.joints.enumerated() {
+                    if let mimic = joint.mimic { unite(i, mimic.leader) }
+                }
+                for mimic in d.mimicConstraints { unite(mimic.follower, mimic.relationship.leader) }
+            }
+            for j in loops {
+                guard let parentBody = d.joints[j].parent, let a = jointOfChild[parentBody],
+                    let b = jointOfChild[d.joints[j].child],
+                    let source = d.joints[a].sourceArticulation, d.joints[b].sourceArticulation == source
+                else { continue }
+                unite(a, b)
+            }
+            let grouped = Dictionary(grouping: trees) { group($0[0]) }
+            trees = grouped.keys.sorted().flatMap { key in
+                let branches = grouped[key]!
+                let floating = branches.filter { d.joints[$0[0]].kind == .free || d.joints[$0[0]].kind == .distance }
+                if floating.count > 1 { return branches }
+                let anchored = branches.filter { d.joints[$0[0]].kind != .free && d.joints[$0[0]].kind != .distance }
+                return [(floating + anchored).flatMap { $0 }]
+            }
+        }
         return SceneTopology(trees: trees, loops: loops)
     }
 
@@ -110,10 +152,9 @@ extension CompileBuilder {
                 }
                 parentLocal = p
             } else {
-                guard k == 0 else { throw fail(.articulationTopology, loc, "a second world-rooted joint in one tree") }
                 parentLocal = -1
             }
-            let type = try jointType(j, isRoot: k == 0)
+            let type = try jointType(j, isRoot: joint.parent == nil)
             if type == .free && !joint.parentFrame.isIdentity {
                 throw fail(
                     .freeJoint, "\(loc).parentFrame",
@@ -126,13 +167,17 @@ extension CompileBuilder {
             let childAnchor = frames[joint.child].toPrincipal(joint.childFrame)
             let axis: F3 = scalar ? SIMD3<Float>(joint.dofs[0].axis) : F3(0, 0, 1)
             let passive = try passiveMaterial(j, type: type)
+            let linear: Int
+            if case .d6(let count, _) = joint.kind { linear = count } else { linear = 0 }
             fjoints.append(
                 SteelJoint(
                     type: type, parent: parentLocal, child: Int32(k),
                     parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
                     armature: Float(joint.dofs.first?.armature ?? 0),
-                    passiveStiffness: passive.stiffness, passiveDamping: passive.damping))
-            signature += [type.rawValue, parentLocal]
+                    passiveStiffness: passive.stiffness, passiveDamping: passive.damping,
+                    d6Axes: type == .d6 ? joint.dofs.map { SIMD3<Float>($0.axis) } : [],
+                    d6LinearDofCount: type == .d6 ? linear : 0))
+            signature += [type.rawValue, parentLocal, Int32(type == .d6 ? linear : 0), Int32(joint.dofs.count)]
 
             let b = joint.child
             let body = d.bodies[b]
@@ -150,6 +195,12 @@ extension CompileBuilder {
             let angular = plan.angularFriction[b] ?? .zero
             fbodies[fbodies.count - 1].torsionalFriction = angular.x
             fbodies[fbodies.count - 1].rollingFriction = angular.y
+            fbodies[fbodies.count - 1].kinematic = body.kinematic && supportsKinematicBody(b)
+            fbodies[fbodies.count - 1].angularDamping = Float(body.angularDamping ?? -1)
+            fbodies[fbodies.count - 1].linearDamping = Float(body.linearDamping)
+            fbodies[fbodies.count - 1].maxLinearSpeed = Float(body.maxLinearSpeed ?? 0)
+            fbodies[fbodies.count - 1].maxAngularSpeed = Float(body.maxAngularSpeed ?? 0)
+            fbodies[fbodies.count - 1].maxDepenetrationSpeed = Float(body.maxDepenetrationSpeed ?? 0)
             world.sceneBody.append(b)
             world.sceneJoint.append(j)
         }
@@ -168,19 +219,16 @@ extension CompileBuilder {
         case .ball: type = .ball
         case .fixed: type = .fixed
         case .free: type = .free
-        case .distance:
-            try report(.jointType, loc, "distance joint: the solver has no distance limits (lenient: free)")
-            type = .free
+        case .distance: type = .distance
         case let .d6(linear, angular):
+            guard (0...3).contains(linear), (0...3).contains(angular) else {
+                throw fail(.jointType, loc, "D6 supports up to three linear and three angular axes")
+            }
             switch (linear, angular) {
             case (0, 0): type = .fixed
             case (1, 0): type = .prismatic
             case (0, 1): type = .revolute
-            default:
-                throw fail(
-                    .jointType, loc,
-                    "D6 joint with \(linear) linear and \(angular) angular dofs has no solver equivalent (only single-dof D6 joints compile)"
-                )
+            default: type = .d6
             }
         case .cable:
             throw fail(.jointType, loc, "cable joints have no solver equivalent")
@@ -197,7 +245,8 @@ extension CompileBuilder {
         guard !dofs.isEmpty else { return (0, 0) }
         let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
         let loc = "joints[\(j)] (\(d.joints[j].name))"
-        if type == .free || type == .fixed {
+        if type == .d6 { return (0, 0) }
+        if type == .free || type == .distance || type == .fixed {
             if k.contains(where: { $0 != 0 }) {
                 try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint")
             }
@@ -206,15 +255,13 @@ extension CompileBuilder {
             }
             return (0, 0)
         }
-        if zip(k, ref).contains(where: { $0 != 0 && $1 != 0 }) {
+        if type == .ball && zip(k, ref).contains(where: { $0 != 0 && $1 != 0 }) {
             try report(
                 .passiveSpring, "\(loc).springReference",
-                "spring with a nonzero rest coordinate; the solver's springs rest at q = 0")
+                "a ball spring's rest pose is the identity orientation")
         }
-        if Set(k).count > 1 || Set(c).count > 1 {
-            try report(
-                .passiveSpring, loc,
-                "anisotropic passive spring/damping on a ball joint; the solver's ball material is isotropic")
+        if type == .ball && Set(k).count > 1 {
+            try report(.passiveSpring, loc, "a native ball spring uses isotropic stiffness")
         }
         return (Float(k[0]), Float(c[0]))
     }
@@ -223,27 +270,40 @@ extension CompileBuilder {
     mutating func writeDofs(of j: Int, type: SteelJointType, dofStart ds: Int, model: inout SteelModel) throws {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name))"
-        let scalar = type == .revolute || type == .prismatic
+        let scalar = type == .revolute || type == .prismatic || type == .d6
         let q = joint.position ?? joint.kind.neutralCoordinates
         for (k, dof) in joint.dofs.enumerated() {
             let fd = ds + k
-            // Dry (Coulomb) joint friction: rows on prismatic, revolute and ball dofs.
-            if dof.friction != 0 {
-                guard dof.friction.isFinite, dof.friction > 0, type != .free, type != .fixed else {
+            if dof.friction != 0 || dof.frictionLoadCoefficient != 0 {
+                guard dof.friction.isFinite, dof.friction >= 0,
+                      dof.frictionLoadCoefficient.isFinite, dof.frictionLoadCoefficient >= 0,
+                      type != .free, type != .distance, type != .fixed else {
                     throw fail(
                         .jointFriction, "\(loc).dofs[\(k)].friction",
-                        "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute and ball dofs"
+                        "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute, ball and D6 dofs"
                     )
                 }
             }
             model.jointFriction[fd] = Float(max(dof.friction, 0))
+            model.jointFrictionLoadCoefficient[fd] = Float(dof.frictionLoadCoefficient)
+            if scalar || type == .ball {
+                model.passiveDamping[fd] = Float(dof.passiveDamping)
+            }
+            if scalar {
+                model.passiveStiffness[fd] = Float(dof.passiveStiffness)
+                model.springReference[fd] = Float(dof.springReference)
+            }
+            if type == .distance && k == 0 {
+                model.limitLower[fd] = dof.lower >= 0 ? Float(dof.lower) : -.infinity
+                model.limitUpper[fd] = dof.upper >= 0 ? Float(dof.upper) : .infinity
+            }
             if !scalar {
                 if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
                     try report(
                         .multiDofDrive, "\(loc).dofs[\(k)].drive",
                         "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")
                 }
-                if dof.isLimited && type != .fixed {
+                if dof.isLimited && type != .fixed && !(type == .distance && k == 0) {
                     try report(
                         .multiDofLimit, "\(loc).dofs[\(k)]",
                         "finite limit on a \(type) dof; the solver limits single-dof joints only")
@@ -254,6 +314,7 @@ extension CompileBuilder {
                 continue
             }
             let drive = dof.drive
+            model.clampsExplicitDriveEffort[fd] = drive?.clampsExplicitEffort ?? false
             model.targetKe[fd] = Float(max(drive?.stiffness ?? 0, 0))
             model.targetKd[fd] = Float(max(drive?.damping ?? 0, 0))
             model.initialTargetPos[fd] = Float(drive?.targetPosition ?? (q.indices.contains(k) ? q[k] : 0))
@@ -274,15 +335,54 @@ extension CompileBuilder {
         }
     }
 
+    mutating func addMimicRows(
+        _ entries: [SceneDescription.MimicConstraint],
+        coordinates: [Int], dofs: [Int], coordinateStarts: [Int], dofStarts: [Int],
+        to model: inout SteelModel
+    ) throws {
+        func hasScalarCoordinates(_ kind: SceneDescription.Joint.Kind) -> Bool {
+            switch kind {
+            case .revolute, .prismatic, .fixed, .d6: return true
+            default: return false
+            }
+        }
+        for entry in entries {
+            let j = entry.follower, joint = d.joints[j], mimic = entry.relationship
+            let loc = "joints[\(j)] (\(joint.name)).mimic"
+            let leader = d.joints[mimic.leader]
+            let count = joint.kind.dofCount
+            guard mimic.leader != j, !joint.isLoopClosure, !leader.isLoopClosure,
+                bodyWorld(joint.child) == bodyWorld(leader.child),
+                hasScalarCoordinates(joint.kind), hasScalarCoordinates(leader.kind), leader.kind.dofCount >= count
+            else {
+                try report(.mimic, loc, "mimic requires distinct joints with corresponding scalar coordinates in one world")
+                continue
+            }
+            let offset = Float(mimic.offset), scale = Float(mimic.scale)
+            guard offset.isFinite, scale.isFinite else {
+                try report(.mimic, loc, "mimic coefficients must be finite Float32 values")
+                continue
+            }
+            for k in 0..<count {
+                model.mimicConstraints.append(
+                    SteelMimicConstraint(
+                        followerDof: dofs[dofStarts[j] + k], leaderDof: dofs[dofStarts[mimic.leader] + k],
+                        followerCoordinate: coordinates[coordinateStarts[j] + k],
+                        leaderCoordinate: coordinates[coordinateStarts[mimic.leader] + k],
+                        offset: offset, scale: scale, enabled: entry.enabled))
+            }
+        }
+    }
+
     // MARK: loop closures
 
     mutating func addLoopJoint(_ j: Int, to world: inout World, frames: [BodyFrame]) throws {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name))"
-        guard joint.kind == .ball || joint.kind == .fixed else {
+        guard joint.kind == .ball || joint.kind == .fixed || joint.kind == .revolute else {
             throw fail(
                 .loopJoint, loc,
-                "\(joint.kind.name) loop closure; the solver closes loops with ball or weld closures only")
+                "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute or weld closures only")
         }
         for (k, dof) in joint.dofs.enumerated() {
             if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
@@ -308,13 +408,23 @@ extension CompileBuilder {
         }
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
         let lock = joint.kind == .fixed
+        let hinge = joint.kind == .revolute
+        let hingeAxis = hinge ? SIMD3<Float>(joint.dofs[0].axis) : .zero
+        if hinge, simd_length_squared(hingeAxis) < 1e-12 {
+            throw fail(.loopJoint, loc, "the hinge axis is zero")
+        }
+        if hinge, (armature.first ?? 0) > 0 || (damping.first ?? 0) > 0 {
+            try report(.loopJoint, loc, "armature or damping on a revolute loop closure")
+        }
         world.closures.append(
             SteelLoopClosure(
                 bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position, lockRotation: lock,
-                armature: lock ? 0 : Float(armature.first ?? 0),
-                passiveDamping: lock ? 0 : Float(damping.first ?? 0),
+                armature: lock || hinge ? 0 : Float(armature.first ?? 0),
+                passiveDamping: lock || hinge ? 0 : Float(damping.first ?? 0),
                 // The weld holds the joint frames together: R_A X_p.q == R_B X_c.q.
-                restRotation: (xp.rotation * xc.rotation.inverse).normalized))
-        world.closureSignature.append([aLocal, Int32(bLocal), lock ? 1 : 0])
+                restRotation: (xp.rotation * xc.rotation.inverse).normalized,
+                hingeAxes: hinge ? (xp.rotation.act(hingeAxis), xc.rotation.act(hingeAxis)) : nil,
+                enabled: joint.loopEnabled))
+        world.closureSignature.append([aLocal, Int32(bLocal), lock ? 1 : (hinge ? 2 : 0)])
     }
 }

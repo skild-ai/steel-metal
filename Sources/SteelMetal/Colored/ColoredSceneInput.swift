@@ -31,6 +31,7 @@ public struct ColoredSceneInput: Sendable {
         public var kinematic = false
         public var gravityDisabled = false
         public var angularDamping = 0.05
+        public var linearDamping = 0.0
         /// Speed caps; negative for none.
         public var maxLinearSpeed = -1.0, maxAngularSpeed = -1.0, maxDepenetrationSpeed = -1.0
 
@@ -52,9 +53,13 @@ public struct ColoredSceneInput: Sendable {
         public var armature = 0.0
         /// The drive: stiffness, damping and effort limit.
         public var stiffness = 0.0, damping = 0.0, effort = 0.0
-        /// Position bounds; beyond 1e5 in magnitude means none on that side.
+        /// Overrides the scene mode for this motor. Nil uses the scene option.
+        public var driveAsRow: Bool?
+        /// Newton augmented drives clamp the explicit effort and keep their implicit diagonal.
+        public var clampsExplicitDriveEffort = false
+        /// Position bounds; at or beyond 1e10 in magnitude means none on that side.
         public var lower = -1e10, upper = 1e10
-        /// At or above 1e5: none.
+        /// At or above 1e6: none.
         public var velocityLimit = 1e6
         public var friction = 0.0, frictionLoadCoefficient = 0.0
         public var passiveDamping = 0.0, springStiffness = 0.0, springReference = 0.0
@@ -75,6 +80,10 @@ public struct ColoredSceneInput: Sendable {
         public var parentFrame: Pose, childFrame: Pose
         /// Of a D6 joint: how many of its dofs are linear (they come first).
         public var linearDofs = 0
+        /// A revolute closure can have an axis without allocating a joint coordinate or rate.
+        public var loopAxis: SIMD3<Double>?
+        /// Whether this loop joint emits rows initially.
+        public var loopEnabled = true
         public var dofs: [Dof] = []
         /// Initial coordinates: one per dof of a prismatic, revolute or D6 joint, a quaternion for
         /// a ball joint, position and quaternion for a free one.
@@ -99,8 +108,17 @@ public struct ColoredSceneInput: Sendable {
     public struct Mimic: Sendable {
         public var follower: Int, leader: Int
         public var offset: Double, ratio: Double
-        public init(follower: Int, leader: Int, offset: Double, ratio: Double) {
+        /// A particular DOF pair, or nil to couple all corresponding scalar coordinates.
+        public var coordinatePair: SIMD2<Int32>?
+        public var enabled: Bool
+
+        public init(
+            follower: Int, leader: Int, offset: Double, ratio: Double,
+            coordinatePair: SIMD2<Int32>? = nil, enabled: Bool = true
+        ) {
             (self.follower, self.leader, self.offset, self.ratio) = (follower, leader, offset, ratio)
+            self.coordinatePair = coordinatePair
+            self.enabled = enabled
         }
     }
 
@@ -153,6 +171,8 @@ public struct ColoredSceneInput: Sendable {
         public var round: Round?
         public var friction: Double
         public var gap = 0.001
+        /// Pull per contact point [N], summed over the two shapes.
+        public var adhesion = 0.0
         public var restitution = 0.0, torsionalFriction = 0.0, rollingFriction = 0.0
         /// 3: point friction; from 4 torsional and from 6 rolling rows.
         public var contactDimension = 3
@@ -191,6 +211,8 @@ public struct ColoredSceneInput: Sendable {
         public var driveRows = false, activeVelocityDrives = false
 
         public var frictionMode = FrictionMode.fixedNormal
+        /// Last-substep force outputs to retain.
+        public var observables: SteelObservables = []
         public var frictionCombine = CombineRule.average, restitutionCombine = CombineRule.average
         /// The strength of friction anchors; nil: 0.2.
         public var frictionAnchorBeta: Double?
@@ -219,10 +241,13 @@ public struct ColoredSceneInput: Sendable {
         public var closureCompliance = 0.02
 
         public var momentum = false
+        /// Place contacts between links of one articulation in the colored propagation sweep.
+        public var propagationSameArticulationRows = false
         public var contactsThenJoints = false
         public var velocityIterations = 0.0
 
         public var sleeping = false
+        public var sleepRequiresPhysicalSupport = false
         public var sleepLinearThreshold = 0.05, sleepAngularThreshold = 0.15, sleepQuietTime = 0.5
 
         /// Capacities of the working buffers; nil: sized from the scene (`ColoredScenePacker.Capacities`).
@@ -272,6 +297,9 @@ public struct ColoredSceneInput: Sendable {
         /// The held point in each body's frame (in the world's for the world).
         public var anchorA: SIMD3<Double>, anchorB: SIMD3<Double>
         public var weld = false
+        public var enabled = true
+        /// The hinge line in each local body frame (world space for a world parent).
+        public var hingeAxes: (parent: SIMD3<Double>, child: SIMD3<Double>)?
         /// Of a weld: B's orientation in A's frame.
         public var restRotation = SIMD4<Double>(0, 0, 0, 1)
         /// Of a pin: an inertia and a damping of the two bodies' relative rotation.
@@ -300,6 +328,13 @@ public struct ColoredSceneInput: Sendable {
     public var joints: [Joint] = []
     public var mimics: [Mimic] = []
     public var closures: [Closure] = []
+    enum AuthoredLoop: Hashable, Sendable {
+        case joint(Int)
+        case bodies(Int)
+    }
+
+    /// The compiled-model bridge carries its closure order through packing.
+    var authoredLoopOrder: [AuthoredLoop]?
     public var shapes: [Shape] = []
     public var hulls: [Hull] = []
     /// Pairs of shapes that never collide; of the first copy when there are `replicas`.
@@ -354,8 +389,8 @@ extension ColoredSceneInput {
         var articulationOf = [Int](repeating: -1, count: bodies.count)
         var driven: [Int: Bool] = [:]
         for (articulation, members) in jointsOf {
-            // A lone free or distance joint is a free body.
-            if members.count == 1, joints[members[0]].kind == .free || joints[members[0]].kind == .distance { continue }
+            // A lone free joint is handled by the independent rigid-body solver.
+            if members.count == 1, joints[members[0]].kind == .free { continue }
             driven[articulation] = members.contains { joints[$0].dofs.contains { $0.stiffness > 0 || $0.damping > 0 } }
             for j in members {
                 let joint = joints[j]

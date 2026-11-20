@@ -24,7 +24,7 @@ from this Mac and the evidence is the analytic tests plus the line-by-line compa
 | Feature | Newton | Before | Now | Validated |
 | --- | --- | --- | --- | --- |
 | Contact friction law `friction_mode="fixed_normal"`: coupled tangent pair on the disk `mu * load` (`fr:30-136` `friction_pair_candidate`, used `cf:252-282`, `cf:337-379`) | default | different: static/kinetic band, slip events, Steel anchors (`SteelMetal/SteelSolve.swift:2192` before) | equivalent: `SteelFrictionModel.newtonFixedNormal` (`SteelMetal/SteelContactMaterial.swift:17`); CPU `tangentBlock` (`SteelMetal/SteelSolve.swift:2363`), Metal `steel_solve_tangents` (`SteelMetal/Shaders/steel.metal:4465`) with one coefficient | goldens (all contact goldens) |
-| `friction_mode` `bisection`, `bisection_desaxce`, `coulomb_newton` (`ss:2322-2342`, `fr:238-440`) | CUDA only | missing | missing: `SceneCompiler` rejects (`SteelScene/SolverOptionsMapping.swift:153`) | |
+| `friction_mode` `bisection`, `bisection_desaxce`, `coulomb_newton` | CUDA only | colored contact blocks | serial and colored Metal use the shared point-cone solve in `SteelMetal/Shaders/ContactCone.metal` | analytic `SteelContactParityTests` |
 | Persistent friction patches `friction_anchor_beta` (default `None` = 0.2): regions, one or two anchors per region sharing the region's normal load, carried displacement, release (`fp:113-235` `_prepare`, `fp:237` `_compatible`, `fp:598-1005` `_build`, `fp:1608` `patch_normal_load`, `fp:1624` `link_patch_rows`, `fp:1746` `finish_patch_impulses`; bias `k:6141`) | default | missing (D6: point rows, Steel's own anchors `SteelMetal/SteelFrictionAnchors.swift:12`) | same / equivalent (see "Patches"): CPU `SteelMetal/SteelFrictionPatches.swift:120` (regions), `:277` (`_build`), `:401` (release), `:462` (load), rows `SteelMetal/SteelSolve.swift:1285`; Metal `SteelMetal/Shaders/steel.metal:2264`, `:2467`, `:2556`, `:2742`, `:2453` | goldens `box_drop`, `multi_world`, `floating_base`, `incline_*`, `reset_worlds`, `box_slide`, `box_spin`; analytic `SteelNewtonFrictionTests` |
 | Point friction `friction_anchor_beta=0` (`ss:2284-2286`) | CPU | different (Steel anchors and static band) | same: `frictionAnchorBeta = 0` | golden `box_slide_point` |
 | Contact tangent basis (`fr:19` `contact_tangent_basis`) | | Steel basis | equivalent: rows use Steel's basis (the disk is rotation invariant); patch footprints use Newton's (`SteelMetal/SteelFrictionPatches.swift:59`) | goldens |
@@ -44,12 +44,60 @@ from this Mac and the evidence is the analytic tests plus the line-by-line compa
 | Contact torsion for articulated bodies: `steel:min_torsional_patch_radius` (`ct:59-96`, `ss:1806-1809`, `ss:2422`) | CUDA only | missing (rejected) | missing (rejected, `SteelScene/SceneCompiler.swift:412`) | |
 | Contact compliance `contact_compliance`, shape `ke`/`kd` (`cc`, `ss:2474-2490`) | CUDA only | missing (rejected) | missing (rejected) | |
 | Dry joint friction `enable_joint_friction`, `joint_friction`: one row per prismatic/revolute/ball/D6 DOF, impulse in `[-f dt, f dt]` around zero velocity, after the limits (`ss:2146-2160`, `ss:13522-13660`, `ss:16507-16513`) | CUDA only | missing (rejected) | same (not validated against a Newton trajectory): `SteelJoint.friction` (`SteelMetal/SteelModel.swift:81`), `RowType.jointFriction` (CPU `SteelMetal/SteelSolve.swift:1076`, `:2696`; Metal `SteelMetal/Shaders/steel.metal:1837`, `:4978`); compiler `SteelScene/SceneCompiler.swift:662` | analytic `SteelJointFrictionTests` (slider and hinge break-away, ball joint), CPU and three Metal configurations |
-| Load-dependent joint friction `steel:joint_friction_load_coefficient` (`ss:1857-1870`, `k:1930-2010`) | CUDA only | missing | missing (rejected) | |
+| Load-dependent joint friction `steel:joint_friction_load_coefficient` (`ss:1857-1870`, `k:1930-2010`) | CUDA only | missing | The predicted joint load increases the dry-friction impulse bound. | The loaded-hinge test checks the expected velocity change on CPU and serial Metal. |
 | Free-root angular damping placement (`k:953-955`; D5) and Newton's rotation update (`k:894-950` `jcalc_integrate`) | | different: implicit drag in the solve, exact exponential | same under `semiImplicitEuler`: explicit `w *= max(1 - d dt, 0)` after the pose update (`SteelMetal/SteelIntegrate.swift:119`, Metal `SteelMetal/Shaders/steel.metal:6915`), `steelRotationStep` (`SteelMetal/SteelIntegrate.swift:11`, Metal `:6755`) | goldens `floating_base`, `multi_world` |
 
-Not friction, listed for completeness: `steel:adhesion` (`contact_adhesion.py`) and `nesterov_momentum`
-are rejected; `contact_regularization`, `cfm`, `relaxation`, `contact_speculative_scale` are mapped
-(Documentation/Modes.md).
+## Coupled friction modes
+
+The coupled modes replace a point's normal and two sliding impulses together. The bisection modes
+solve for the normal impulse and recompute the tangent pair at each probe. They expand the upper
+bound when tangential coupling moves the residual outside the initial bracket. De Saxcé adds
+`mu * |tangential velocity|` to the normal target. Coulomb Newton uses the tangent Schur complement
+and a safeguarded Newton iteration on the cone multiplier.
+
+The coupled laws require rigid point contacts with zero contact regularization.
+An omitted friction anchor gain selects point friction. Torsional and rolling rows require the
+fixed-normal law. Serial coupled friction uses immediate response. On dense articulated rows,
+de Saxcé uses plain bisection and Coulomb Newton uses fixed-normal friction. Colored propagation
+rows use the selected coupled mode on free and articulated bodies. Contacts between links of
+one articulation stay on dense rows. Only a standalone world-rooted free joint uses the free-rigid
+contact law. A six-axis D6 joint and a free root with welded children both use dense articulated
+rows in the immediate solver. The Swift CPU reference reports coupled friction and adhesion as
+unsupported; both are available in Metal.
+
+## Adhesion
+
+A shape's `adhesion` is a pull in newtons per retained contact point. The two shapes contribute
+additively. Within the pair's contact gap, `pull = (adhesionA + adhesionB) * dt`. The normal row can
+carry a signed net impulse as low as `-pull`. The friction disk uses the non-negative load
+`netNormalImpulse + pull`, summed across the region when friction patches are active. An open gap
+that the pull cannot close in the step reaches the tensile bound and has zero friction. Warm starts
+and force readback carry signed net normal impulses.
+
+Newton scene folders read a shape's `adhesion` field, MJCF reads geom `adhesion` including default
+classes, and USDA reads `newton:steel:adhesion`. The serial built-in collision path uses its
+configured scene contact margin. The external stream path uses the two shapes' authored gaps,
+and the colored path uses the pair gap from collision detection.
+
+On serial Metal, select a Newton contact law with zero contact regularization and sleeping off.
+On colored Metal, adhesion requires sleeping, contact compliance, positive contact regularization
+and torsion patches to be disabled. These cases change how the solver builds or softens the normal
+constraint and require a separate adhesive law.
+
+## Force observables
+
+Set `SteelOptions.observables` or `ColoredSceneInput.Options.observables` before construction.
+`contactForces()` reports the retained contacts at the last completed substep, with the world-frame
+force on A and a normal pointing from A to B. Side B receives the opposite force. The output has
+no torque component. A native pressure patch reports its resultant at the patch centre.
+
+`bodyParentForces()` reports inbound joint reactions in world axes about each body's centre of
+mass at the start of that substep. It uses the final solved generalized velocities before damping,
+the original geometry and velocity-product bias, and the solved loads at their actual row
+anchors. Full or masked resets clear the corresponding observations until those worlds take
+another step. Sleeping bodies retain their previous solved reaction, or the reaction of the
+transition substep if none has been captured since reset. Serial capture requires the ordinary
+articulated dynamics path.
 
 ## Patches
 
@@ -114,9 +162,7 @@ evidence is the analytic tests and the table's line references to Newton's kerne
 
 ## Remaining gaps
 
-- **Missing, CUDA only in Newton:** load-dependent joint friction, articulated contact torsion
-  (`min_torsional_patch_radius`), contact compliance, the coupled `friction_mode`s. All are rejected
-  by `SceneCompiler`.
+- Serial Metal has no articulated contact torsion (`min_torsional_patch_radius`) or compliant contact law.
 - **Missing, also on Newton's CPU:** `contact_friction_position_iterations`,
   `contact_friction_gap_max`, `contact_warmstart` with patch impulse transport. Rejected.
 - **External contact streams** carry no angular coefficients for static geometry: their static side

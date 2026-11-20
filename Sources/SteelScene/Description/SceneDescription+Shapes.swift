@@ -57,6 +57,8 @@ extension SceneDescription {
         /// Contact margin, m: contacts are produced when two shapes are closer than the sum of
         /// their gaps. The solver has one margin for the scene (mixed values are rejected).
         public var gap = 0.001
+        /// Pull per contact point [N]. The two colliding shapes contribute additively.
+        public var adhesion = 0.0
         /// Collision group: 0 collides with nothing; a positive group with itself and with negative
         /// groups; a negative group with everything except the same negative group. Default 1
         /// (everything with the default collides); put the shapes of one robot in a shared negative

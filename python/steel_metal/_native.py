@@ -8,7 +8,10 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 5
+ABI_VERSION = 6
+
+FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
+                "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
 
 c_float3 = ctypes.c_float * 3
 c_float4 = ctypes.c_float * 4
@@ -17,6 +20,12 @@ c_int64x4 = ctypes.c_int64 * 4
 
 class Transform(ctypes.Structure):
     _fields_ = [("position", c_float3), ("rotation", c_float4)]
+
+
+class DofDesc(ctypes.Structure):
+    _fields_ = [("axis", c_float3)] + [(name, ctypes.c_float) for name in (
+        "armature", "target_ke", "target_kd", "effort_limit", "lower", "upper", "velocity_limit",
+        "passive_stiffness", "passive_damping", "spring_reference", "friction", "friction_load_coefficient")] + [("clamp_explicit_drive_effort", ctypes.c_int32)]
 
 
 class LinkDesc(ctypes.Structure):
@@ -46,6 +55,12 @@ class LinkDesc(ctypes.Structure):
         ("restitution", ctypes.c_float),
         ("name", ctypes.c_char_p),
         ("joint_name", ctypes.c_char_p),
+        ("d6_linear", ctypes.c_uint32), ("d6_angular", ctypes.c_uint32),
+        ("d6_axes", DofDesc * 6), ("adhesion", ctypes.c_float),
+        ("angular_damping", ctypes.c_float), ("linear_damping", ctypes.c_float),
+        ("max_linear_speed", ctypes.c_float), ("max_angular_speed", ctypes.c_float), ("max_depenetration_speed", ctypes.c_float),
+        ("spring_reference", ctypes.c_float), ("joint_friction", ctypes.c_float), ("joint_friction_load_coefficient", ctypes.c_float),
+        ("clamp_explicit_drive_effort", ctypes.c_int32), ("kinematic", ctypes.c_int32),
     ]
 
 
@@ -59,7 +74,7 @@ class ShapeDesc(ctypes.Structure):
         ("restitution", ctypes.c_float),
         ("collision_group", ctypes.c_uint32),
         ("vertices", ctypes.POINTER(ctypes.c_float)),
-        ("vertex_count", ctypes.c_uint32),
+        ("vertex_count", ctypes.c_uint32), ("adhesion", ctypes.c_float),
     ]
 
 
@@ -108,7 +123,22 @@ class SimDesc(ctypes.Structure):
         ("link_mass_scale", ctypes.POINTER(ctypes.c_float)),
         ("link_friction", ctypes.POINTER(ctypes.c_float)),
         ("drive_gain_scale", ctypes.POINTER(ctypes.c_float)),
+        ("friction_law", ctypes.c_int32),
+        ("nesterov", ctypes.c_int32),
+        ("propagation_same_articulation_rows", ctypes.c_int32),
+        ("bilateral_preelimination", ctypes.c_int32),
+        ("bilateral_include_mimics", ctypes.c_int32),
+        ("sleeping", ctypes.c_int32),
+        ("sleep_steps", ctypes.c_uint32),
+        ("sleep_linear_speed", ctypes.c_float),
+        ("sleep_angular_speed", ctypes.c_float), ("sleep_quiet_time", ctypes.c_float),
+        ("contact_regularization", ctypes.c_float), ("observables", ctypes.c_uint32),
     ]
+
+
+class ContactForce(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int32) for name in ("world", "body_a", "body_b", "shape_a", "shape_b")]
+    _fields_ += [("feature", ctypes.c_uint32)] + [(name, c_float3) for name in ("point", "normal", "force", "torque")]
 
 
 class SimInfo(ctypes.Structure):
@@ -122,7 +152,7 @@ class SimInfo(ctypes.Structure):
         ("time", ctypes.c_double),
         ("substep_count", ctypes.c_uint64),
         ("shapes_per_world", ctypes.c_uint32),
-        ("contact_pipeline", ctypes.c_int32),
+        ("contact_pipeline", ctypes.c_int32), ("contact_response", ctypes.c_int32),
     ]
 
 
@@ -149,13 +179,13 @@ class Source(ctypes.Structure):
     ]
 
 
-JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4}
+JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5, "distance": 6}
 SHAPE = {"none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
 CONTACT_NAMES = {code: name for name, code in CONTACTS.items()} | {3: "colored"}
-CONTACT_RESPONSE = {"immediate": 0, "propagation": 1}
-PRESET = {"default": 0, "newton": 1}
+CONTACT_RESPONSE = {"immediate": 0, "propagation": 1, "scene": 2, "auto": 3}
+PRESET = {"default": 0, "newton": 1, "scene": 2}
 FAILURE_POLICY = {"raise": 0, "isolate": 1, "reset": 2}
 BUFFER = {"joint_q": 0, "joint_qd": 1, "target_pos": 2, "target_vel": 3, "joint_torque": 4,
           "body_position": 5, "body_rotation": 6}
@@ -220,6 +250,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_reset": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_set_state": ([vp, P(ctypes.c_float), ctypes.c_uint64, P(ctypes.c_float), ctypes.c_uint64], st),
         "steel_shader_directory": ([P(ctypes.c_char_p)], st),
+        "steel_model_set_ground_adhesion": ([vp, ctypes.c_float], st),
         "steel_model_set_ground": ([vp, ctypes.c_int32, ctypes.c_float, ctypes.c_float], st),
         "steel_sim_reset_history": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_write_state": ([vp, ctypes.c_int32, P(ctypes.c_uint32), ctypes.c_uint64, P(Source), P(Source)], st),
@@ -230,8 +261,16 @@ def _load() -> ctypes.CDLL:
         "steel_snapshot_destroy": ([vp], None),
         "steel_sim_step_async": ([vp, ctypes.c_uint32], st),
         "steel_sim_synchronize": ([vp], st),
+        "steel_sim_get_contact_forces": ([vp, P(ContactForce), ctypes.c_uint64, P(ctypes.c_uint64)], st),
+        "steel_sim_get_body_parent_forces": ([vp, P(ctypes.c_float), ctypes.c_uint64], st),
+        "steel_sim_constraint_counts": ([vp, P(ctypes.c_uint32), P(ctypes.c_uint32)], st),
+        "steel_sim_update_mimic": ([vp, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float), ctypes.c_int32], st),
+        "steel_sim_update_loop_closure": ([vp, ctypes.c_uint32, ctypes.c_int32] + [P(ctypes.c_float)] * 5, st),
+        "steel_sim_get_body_awake": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_shape_desc_init": ([P(ShapeDesc)], None),
+        "steel_model_add_closure": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, P(Transform), P(Transform), ctypes.c_uint32], st),
+        "steel_model_add_mimic": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_uint32], st),
         "steel_model_add_shape": ([vp, ctypes.c_int32, P(ShapeDesc), P(ctypes.c_int32)], st),
         "steel_model_filter_shape_pair": ([vp, ctypes.c_int32, ctypes.c_int32], st),
         "steel_model_link_count": ([vp], ctypes.c_uint32),
@@ -240,6 +279,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_get_link_info": ([vp, ctypes.c_uint32, P(LinkInfo)], st),
         "steel_load_options_init": ([P(LoadOptions)], None),
         "steel_model_load": ([ctypes.c_char_p, P(LoadOptions), P(vp)], st),
+        "steel_model_prefers_colored": ([vp], ctypes.c_uint32),
         "steel_model_get_import_report": ([vp, P(ctypes.c_char_p)], st),
         "steel_last_error_element": ([], ctypes.c_char_p),
     }

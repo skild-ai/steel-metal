@@ -104,6 +104,7 @@ struct SceneValidator {
         try length(j.xP, n, "joints.X_p", "one per joint")
         try length(j.xC, n, "joints.X_c", "one per joint")
         try optionalLength(j.dofDim, n, "joints.dof_dim", "one per joint")
+        try optionalLength(j.enabled, n, "joints.enabled", "one per joint")
         try optionalLength(j.label, n, "joints.label", "one per joint")
         try optionalLength(j.mimicJoint, n, "joints.mimic_joint", "one per joint")
         try optionalLength(j.mimicCoeffs, n, "joints.mimic_coeffs", "one per joint")
