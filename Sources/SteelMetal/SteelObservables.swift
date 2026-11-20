@@ -100,7 +100,8 @@ extension SteelMetalSolver {
     public func contactForces() -> [SteelContactForce] {
         guard observables.contains(.contactForce), bObservationTime != nil else { return [] }
         let totalRows = model.worldCount * maxRows
-        let features = bRowBlockMeta.contents().advanced(by: totalRows * 96).assumingMemoryBound(to: SIMD4<Int32>.self)
+        let linkBytes = compoundPatches == nil ? 0 : Self.compoundLinkWords(rows: totalRows) * 4
+        let features = bRowBlockMeta.contents().advanced(by: totalRows * 96 + linkBytes).assumingMemoryBound(to: SIMD4<Int32>.self)
         let parents = bRowParent.contents().assumingMemoryBound(to: Int32.self)
         var indexOfRow = [Int: Int]()
         var result: [SteelContactForce] = []
@@ -174,7 +175,8 @@ extension SteelMetalSolver {
         guard let bObservationTime else { return }
         let dt = bObservationTime.contents().assumingMemoryBound(to: Float.self)
         let totalRows = model.worldCount * maxRows
-        let records = bRowBlockMeta.contents().advanced(by: totalRows * 32).assumingMemoryBound(to: ObservedRow.self)
+        let linkBytes = compoundPatches == nil ? 0 : Self.compoundLinkWords(rows: totalRows) * 4
+        let records = bRowBlockMeta.contents().advanced(by: totalRows * 32 + linkBytes).assumingMemoryBound(to: ObservedRow.self)
         let counts = bRowCount.contents().assumingMemoryBound(to: Int32.self)
         let types = bRowType.contents().assumingMemoryBound(to: Int32.self)
         let impulse = bRowLambda.contents().assumingMemoryBound(to: Float.self)

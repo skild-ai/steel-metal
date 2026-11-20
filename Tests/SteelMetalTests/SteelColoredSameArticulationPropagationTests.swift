@@ -240,7 +240,7 @@ final class SteelColoredSameArticulationPropagationTests: XCTestCase {
         scene.options.warmStart = true
         scene.options.propagationSameArticulationRows = true
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene)) { error in
-            XCTAssertTrue(String(describing: error).contains("warm start off"))
+            XCTAssertTrue(String(describing: error).contains("contact_warmstart=false"))
         }
     }
 }

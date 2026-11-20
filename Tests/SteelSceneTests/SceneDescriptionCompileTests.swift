@@ -197,6 +197,8 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let compiled = try SceneCompiler.compile(d)
         XCTAssertEqual(compiled.contactSource, .producer)
         XCTAssertEqual(compiled.model.contactBodyOfShape, [-1, 0, -1, -1, -1])
+        XCTAssertEqual(compiled.model.contactShapeSources, [0, 1, 0, 0, 0])
+        XCTAssertEqual(compiled.model.contactPatchLeaves.count, 5)
         let input = try SceneCompiler.coloredInput(d)
         XCTAssertEqual(input.hulls.count, 5)
         XCTAssertEqual(input.excludedShapePairs.count, 4)
@@ -280,6 +282,21 @@ final class SceneDescriptionCompileTests: XCTestCase {
             XCTAssertEqual(z, 0.05, accuracy: 0.01, "\(backend)")
             XCTAssertLessThan(out.peakSpeed, 0.05, "\(backend) at rest")
         }
+    }
+
+    func testPatchLeafSupportUsesAuthoredShapesAfterFiltering() throws {
+        var ignored = SceneDescription.Shape(body: 0, geometry: .sphere(radius: 4))
+        ignored.collisionGroup = 0
+        var capsule = SceneDescription.Shape(body: 0, pose: .translation(0.3, 0, 0), geometry: .capsule(radius: 0.1, halfLength: 0.2))
+        capsule.material.friction = 0.27
+        let c = try SceneCompiler.compile(droppedBox([ignored, capsule]), options: .init(contacts: .producer))
+        XCTAssertEqual(c.model.contactShapeSources, [0, 2])
+        let support = c.model.contactPatchLeaves
+        XCTAssertEqual(support.count, 2)
+        XCTAssertEqual(support[0].radius, 1e6)
+        XCTAssertEqual(support[1].center, F3(0.3, 0, 0))
+        XCTAssertEqual(support[1].radius, 0.3, accuracy: 1e-6)
+        XCTAssertEqual(support[1].dynamicFriction, 0.27, accuracy: 1e-6)
     }
 
     func testCylinderUsesAnAnalyticCollider() throws {

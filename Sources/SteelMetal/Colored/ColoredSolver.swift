@@ -179,6 +179,8 @@ public final class ColoredSolver {
     }
     private var checkedConstraintSnapshot = false
     private var capacityAfterReset: [UInt32]?
+    // Two device history generations, also inspected by the selective invalidation paths.
+    var frictionHistory: MTLBuffer { buffers[.warmStart]! }
     private var buffers: [ColoredBuffer: MTLBuffer] = [:]
     private var observationTimeStep: Float = 0
     private var observationWorlds: Set<Int> = []
@@ -216,7 +218,13 @@ public final class ColoredSolver {
     /// Coloring rounds dispatched over many threadgroups at a detection of the frame being encoded.
     private var coloringRounds = 32
     private var twistObservation: (pipeline: MTLComputePipelineState, scratch: MTLBuffer, output: MTLBuffer)?
-    private var contactMatcher: SteelContactMatcher?
+    private struct ContactMatcher {
+        let history: SteelMatchHistory
+        // Per batch, two selectors indexed by the encoding turn. The GPU publishes the actual
+        // history generation here, since adaptive detection can differ between replicas.
+        let generations: MTLBuffer
+    }
+    private var contactMatcher: ContactMatcher?
     private let parameters: MTLBuffer
     // Each slot holds the viewer world parameters followed by the common unpicked parameters.
     private let parameterStride = 2 * MemoryLayout<StepParameters>.stride
@@ -277,7 +285,7 @@ public final class ColoredSolver {
                 "These cross-world contacts are dropped and reported by constraint status.\n"
             FileHandle.standardError.write(Data(warning.utf8))
         }
-        constraintWarnings.enabled = scene.runtimeOptions.constraintFamilies?.warnConstraintOverflow ?? true
+        constraintWarnings.enabled = scene.runtimeOptions.constraintFamilies?.warnConstraintOverflow ?? scene.runtimeOptions.warnConstraintOverflow
         runtimeOptions = scene.runtimeOptions
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
@@ -366,9 +374,14 @@ public final class ColoredSolver {
             shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
         let contacts = collision.manifolds.capacity
         if scene.runtimeOptions.contactMatching != .disabled {
-            // The colored solver's point impulses live in ContactHistoryTable.
-            contactMatcher = try SteelContactMatcher(device: device, capacity: contacts * batchWorlds,
-                                                    options: scene.runtimeOptions, storesWarmImpulses: false)
+            // Colored stores point impulses in ContactHistoryTable.
+            let history = try SteelMatchHistory(device: device, capacity: contacts * batchWorlds,
+                                                options: scene.runtimeOptions, storesWarmImpulses: false)
+            guard let generations = device.makeBuffer(length: batchWorlds * 2 * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
+                throw ColoredSolverError.device("cannot allocate contact matching generations")
+            }
+            memset(generations.contents(), 0, generations.length)
+            contactMatcher = ContactMatcher(history: history, generations: generations)
         }
         // The sorted list is complete before reduction. Its old raw buffer can hold the
         // current keys and survivor flags.
@@ -503,7 +516,7 @@ public final class ColoredSolver {
 
     private func reset(using packed: ColoredPackedScene) {
         waitUntilIdle()
-        contactMatcher?.reset()
+        contactMatcher?.history.reset()
         for table in [ColoredBuffer.sceneFloats, .sceneWords] {
             let buffer = buffers[table]!
             memset(buffer.contents(), 0, buffer.length)
@@ -1123,14 +1136,15 @@ public final class ColoredSolver {
         let local = max(observationConstant("MATCH_WORLDS"), 1)
         // colored_contact_match stores this replica in its own contiguous MAXC slots.
         let count = scene.capacity.contacts
-        contactMatcher?.invalidate(edit, worlds: Set((batch * local)..<((batch + 1) * local)),
+        contactMatcher?.history.invalidate(edit, worlds: Set((batch * local)..<((batch + 1) * local)),
                                    slots: (batch * count)..<((batch + 1) * count))
         let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
         let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
         let rows = scene.capacity.contacts + scene.capacity.articulationRows
         let anchorKeys = 10 * points, anchorValues = anchorKeys + 2 * anchors
         let words = observationConstant("AVN")
-        let identities = anchorValues + 2 * anchors * words
+        let records = observationConstant("AVCOUNT")
+        let identities = anchorValues + 2 * records * words
         // Geometrically matched point keys already use authored IDs. Unmatched keys store leaves.
         let pointSources = contactMatcher == nil ? scene.contactShapeSources : []
         if edit.source == nil {
@@ -1150,10 +1164,14 @@ public final class ColoredSolver {
             }
         }
         guard scene.constants["PATCH"] == 1 else { return }
-        forEachOccupiedContactSlot(warm + anchorKeys, count: 2 * anchors) { slot, _ in
+        // A generation stores one record per witness. Clearing its presence
+        // forces a sleeping pair to rebuild without breaking the pair hash.
+        for slot in 0..<(2 * records) {
             let record = anchorValues + slot * words
-            guard edit.affects(Int(warm[record + 20]), Int(warm[record + 21]), sources: scene.contactShapeSources) else { return }
-            if edit.retireWitnesses { warm[record] = UInt32.max }
+            guard (warm[record + 1] & 4) != 0,
+                  edit.affects(Int(warm[record + 20]), Int(warm[record + 21]), sources: scene.contactShapeSources)
+            else { continue }
+            if edit.retireWitnesses { warm[record + 1] = 0 }
             else { memset(warm + record + 8, 0, 3 * 4) }
         }
     }
@@ -1191,6 +1209,15 @@ public final class ColoredSolver {
                 runtimeModelFloats[plane, default: [:]][i] = value
                 changed.insert(plane)
             }
+            let patches = observationConstant("PATCH") == 1
+            let patchRadii = observationConstant("SF_PATCH_RADIUS")
+            func collisionRadius(_ index: Int) -> Float { table[patchRadii + index / 4][index % 4] }
+            func writeRadius(_ index: Int, _ value: Float) {
+                let offset = patchRadii + index / 4
+                var packed = table[offset]
+                packed[index % 4] = value
+                write(offset, packed)
+            }
             for (dst, src) in zip(dest, donor) {
                 let a = shapes + 7 * dst, b = shapes + 7 * src
                 let sourceGrid = hasGrid(src)
@@ -1203,6 +1230,7 @@ public final class ColoredSolver {
                     write(a, header)
                     write(a + 3, kind)
                     write(a + 6, table[b + 6])
+                    if patches { writeRadius(dst, collisionRadius(src)) }
                 }
                 if let gap {
                     var head = table[a]
@@ -1242,13 +1270,17 @@ public final class ColoredSolver {
                 // Match the construction radius used for rotational broad-phase sweep and friction patches.
                 let head = bodyTable + body * 8
                 let com = simd_make_float3(table[head + 1])
-                var radius: Float = 0
+                var radius: Float = 0, patchRadius: Float = 0
                 for i in scene.shapeBodies.indices where scene.shapeBodies[i] == body {
                     let start = shapes + 7 * i, primitive = table[start + 3]
+                    if patches {
+                        patchRadius = max(patchRadius, simd_length(simd_make_float3(table[start + 1])) + collisionRadius(i))
+                    }
                     if primitive.x == 4 { continue }
                     let reach = primitive.x != 0 ? primitive.y + primitive.z : scene.hullRadii[Int(table[start].y)]
                     radius = max(radius, simd_distance(com, simd_make_float3(table[start + 1])) + reach)
                 }
+                if patches { writeRadius(scene.shapeBodies.count + body, patchRadius) }
                 var row = table[head + 2]
                 row.w = radius
                 write(head + 2, row)
@@ -1474,7 +1506,7 @@ public final class ColoredSolver {
         }
         waitUntilIdle()
         let global = selection.count > local && selection[local]
-        contactMatcher?.reset(worlds: Set((0..<local).filter { selection[$0] }))
+        contactMatcher?.history.reset(worlds: Set((0..<local).filter { selection[$0] }))
         for batch in 0..<batchWorlds {
             let offset = batch * logicalWorlds
             let worlds = Array(selection[offset..<(offset + logicalWorlds)])
@@ -1534,7 +1566,7 @@ public final class ColoredSolver {
                 }
                 restoreFreeFrames(source, world: batch) { selected(bodyOwners[$0]) }
             }
-            let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
+            let warm = worldContents(frictionHistory, batch).assumingMemoryBound(to: UInt32.self)
             if all {
                 memset(warm, 0, buffers[.warmStart]!.length / batchWorlds)
             } else {
@@ -1598,7 +1630,8 @@ public final class ColoredSolver {
         let rows = scene.capacity.contacts + scene.capacity.articulationRows
         let anchorKeys = 10 * points, anchorValues = anchorKeys + 2 * anchors
         let anchorWords = observationConstant("AVN")
-        let identities = anchorValues + 2 * anchors * anchorWords
+        let records = observationConstant("AVCOUNT")
+        let identities = anchorValues + 2 * records * anchorWords
         let globalSharesZero = global && scene.constants["FAMILY_RESPONDS_GLOBAL"] == 1
         func bodyWorld(_ shape: UInt32) -> Int? {
             guard shape < UInt32(scene.shapeBodies.count) else { return nil }
@@ -1616,9 +1649,9 @@ public final class ColoredSolver {
                     memset(warm + 2 * points + 4 * address, 0, 16)
                 }
             }
-            for slot in 0..<anchors {
-                let address = generation * anchors + slot
-                guard warm[anchorKeys + address] != 0 else { continue }
+            guard scene.constants["PATCH"] == 1 else { continue }
+            for slot in 0..<records {
+                let address = generation * records + slot
                 let record = anchorValues + anchorWords * address, pair = warm[record]
                 func selectedBody(_ encoded: UInt32) -> Bool {
                     guard encoded > 0, encoded <= UInt32(bodyOwners.count) else { return false }
@@ -1626,7 +1659,7 @@ public final class ColoredSolver {
                     return world < 0 ? global : worlds[world]
                 }
                 if selectedBody(pair & 0xffff) || selectedBody(pair >> 16) {
-                    warm[record] = UInt32.max
+                    warm[record + 1] = 0
                 }
             }
         }
@@ -1643,6 +1676,12 @@ public final class ColoredSolver {
             else { throw ColoredSolverError.scene("independent states must share the same model tables") }
         }
         waitUntilIdle()
+        if let history = contactMatcher?.history {
+            let selected = worlds.keys.flatMap { batch in
+                (batch * logicalWorlds)..<((batch + 1) * logicalWorlds)
+            }
+            history.reset(worlds: Set(selected))
+        }
         for (world, packed) in worlds { resetPlane(world, using: packed) }
         refreshCheckedConstraintSnapshot()
         invalidateForceObservations(worlds: worlds.keys)
@@ -2276,23 +2315,22 @@ public final class ColoredSolver {
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
         if dispatch.stage == .contactMatch, let matcher = contactMatcher {
-            func adapt(_ stage: UInt32) {
-                for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-                dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
-                encoder.setBuffer(matcher.frames[matcher.current], offset: 0, index: 8)
-                encoder.setBuffer(matcher.frames[1-matcher.current], offset: 0, index: 9)
-                var part = stage
-                var limits = SIMD2(matcher.parameters.squaredDistance, matcher.parameters.normalDot)
-                encoder.setBytes(&part, length: 4, index: 10)
-                encoder.setBytes(&limits, length: 8, index: 11)
-                encoder.setComputePipelineState(dispatch.pipeline)
+            let history = matcher.history
+            history.current = 1 - history.current
+            encoder.setBuffer(history.frames[0], offset: 0, index: 8)
+            encoder.setBuffer(history.frames[1], offset: 0, index: 9)
+            encoder.setBuffer(history.heads[0], offset: 0, index: 12)
+            encoder.setBuffer(history.heads[1], offset: 0, index: 13)
+            encoder.setBuffer(matcher.generations, offset: 0, index: 14)
+            var limits = SIMD2(history.parameters.squaredDistance, history.parameters.normalDot)
+            encoder.setBytes(&limits, length: MemoryLayout.size(ofValue: limits), index: 11)
+            encoder.setComputePipelineState(dispatch.pipeline)
+            for stage in 0..<5 {
+                var part = SIMD3<UInt32>(UInt32(stage), UInt32(history.current), history.parameters.bodyFrame)
+                encoder.setBytes(&part, length: MemoryLayout.size(ofValue: part), index: 10)
                 encoder.dispatchThreadgroups(MTLSize(width: (scene.capacity.contacts+63)/64, height: 1, depth: batchWorlds),
-                                             threadsPerThreadgroup: MTLSize(width: 64,height: 1,depth: 1))
+                                             threadsPerThreadgroup: dispatch.threads)
             }
-            matcher.begin(encoder)
-            adapt(0)
-            matcher.finish(encoder)
-            adapt(1)
             return
         }
         sequencedParameterSlot = slot
@@ -2477,7 +2515,10 @@ public final class ColoredSolver {
     public func contactMatchReport() throws -> SteelContactMatchReport {
         waitUntilIdle()
         guard let contactMatcher else { throw ColoredSolverError.scene("contact matching is disabled") }
-        return contactMatcher.report()
+        let phases = contactMatcher.generations.contents().assumingMemoryBound(to: UInt32.self)
+        let history = contactMatcher.history
+        let currentFrames = (0..<batchWorlds).map { Int(phases[2 * $0 + history.current]) }
+        return history.report(contactsPerBatch: scene.capacity.contacts, currentFrames: currentFrames)
     }
 
     public func waitUntilIdle() {

@@ -617,6 +617,8 @@ public enum SteelDeterminism: Int32, Sendable {
 public struct SteelOptions: Sendable {
     public var deterministic: SteelDeterminism = .notGuaranteed
     public var constraintFamilies: SteelConstraintFamilyLimits?
+    /// Warning policy when the solver uses its normal row reservation.
+    public var warnConstraintOverflow = true
     public var propagationColorOrder: SteelPropagationColorOrder = .native
     public var rowSchedule: SteelRowSchedule = .interleaved
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
@@ -1028,6 +1030,8 @@ public struct SteelModel: Sendable {
     public var contactBodyOfShape: [Int32] = []
     /// Collision leaf to authored shape for contact observation. Empty when one shape is one collider.
     public var contactShapeSources: [Int] = []
+    /// Optional external support in stream order, shared by every world or supplied world-major.
+    public var contactPatchLeaves: [SteelContactPatchLeaf] = []
     public var contactTerrainGrids: [SteelTerrainContactGrid?] = []
     public var contactShapeGaps: [Float] = []
     /// Published velocities for Newton bodies outside all articulations. Their fixed collision

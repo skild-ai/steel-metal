@@ -137,7 +137,7 @@ public func steelSimWithLimits(_ model: OpaquePointer?, _ desc: UnsafePointer<st
         guard let out else { throw SteelCError.invalid("missing simulation output") }
         out.pointee = nil
         guard let desc, let l = limits?.pointee, l.struct_size == MemoryLayout<steel_constraint_limits>.size,
-              colored <= 1, l.row_watermark <= 1, l.warn_constraint_overflow <= 1,
+              colored <= 1, l.row_watermark <= 1, l.warn_constraint_overflow <= 1 || l.warn_constraint_overflow == UInt32.max,
               l.articulation > 0, l.free_body > 0,
               overrides == nil || overrides!.pointee.struct_size == MemoryLayout<steel_solver_overrides>.size else {
             throw SteelCError.invalid("invalid constraint limits, solver overrides or solve mode")
@@ -149,7 +149,8 @@ public func steelSimWithLimits(_ model: OpaquePointer?, _ desc: UnsafePointer<st
             throw SteelCError.invalid("constraint capacities exceed the packed row index range")
         }
         out.pointee = box(try SteelSimulation(builder: unbox(model, SteelModelBuilder.self), desc: desc.pointee,
-            useColored: colored == 1, overrides: overrides?.pointee, familyLimits: limits))
+            useColored: colored == 1, overrides: overrides?.pointee, familyLimits: limits,
+            inheritFamilyWarning: l.warn_constraint_overflow == UInt32.max))
     }
 }
 

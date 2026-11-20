@@ -132,6 +132,60 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
+    func testWarningOnlyPreservesDefaultCapacityAndExplicitFamilySettings() throws {
+        for limited in [false, true] {
+            let source = try scene("box_drop") { json in
+                Self.edit(&json, "solver") { solver in
+                    for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max", "row_watermark"] {
+                        solver.removeValue(forKey: key)
+                    }
+                    solver["warn_constraint_overflow"] = false
+                    if limited {
+                        solver["free_body_constraint_max"] = 5
+                        solver["row_watermark"] = true
+                    }
+                }
+            }
+            let direct = try ColoredSceneInput(newtonScene: source)
+            let description = try NewtonSceneConversion.description(of: source).description
+            let bridge = try SceneCompiler.coloredInput(description)
+            let compiled = try SceneCompiler.compile(source)
+            let expected = limited ? SteelConstraintFamilyLimits(articulation: 32, freeBody: 5,
+                rowWatermark: true, warnConstraintOverflow: false) : nil
+            XCTAssertEqual(compiled.options.constraintFamilies, expected)
+            XCTAssertFalse(compiled.options.warnConstraintOverflow)
+            let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
+            XCTAssertEqual(cpu.capacity.constraintFamilies, expected)
+            XCTAssertFalse(cpu.warnConstraintOverflow)
+            for input in [direct, bridge] {
+                XCTAssertEqual(input.options.constraintFamilies, expected)
+                XCTAssertFalse(input.options.warnConstraintOverflow)
+            }
+        }
+    }
+
+    func testDirectColoredValidatesAuthoredSolverSelectors() throws {
+        for (key, value) in [("iterations", 876 as Any), ("velocity_drive_mode", "typo" as Any),
+                             ("solve_mode", "typo" as Any), ("articulated_contact_response", "typo" as Any)] {
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = value } }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: source)) { error in
+                XCTAssertTrue(String(describing: error).contains(key))
+            }
+        }
+    }
+
+    func testNewtonPrereleaseSolveModeAliasesUseTheirSupportedResponse() throws {
+        for (key, spelling, mode, response) in [("solve_mode", "matrix_free", SteelSolveMode.serial, SteelArticulatedContactResponse.immediate),
+                                               ("solve_mode", "split", .serial, .immediate),
+                                               ("articulated_contact_response", "propagation_colored", .colored, .propagation)] {
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = spelling } }
+            let d = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
+            XCTAssertEqual(d.solver.solveMode, mode)
+            XCTAssertEqual(d.solver.articulatedContactResponse, response)
+            XCTAssertNoThrow(try ColoredSceneInput(newtonScene: source))
+        }
+    }
+
     func testMappedSolverOptions() throws {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in

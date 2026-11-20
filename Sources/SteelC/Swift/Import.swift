@@ -203,7 +203,8 @@ extension SteelCollisionPipeline {
                 try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }
             self.init(
-                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape)
+                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
+                patchLeaves: model.contactPatchLeaves)
         } catch let error as CollisionSceneError {
             throw SteelCError.invalid("collision shapes: \(error)")
         } catch let error as CollisionConfigurationError {

@@ -818,6 +818,7 @@ extension SteelMetalSolver {
     }
 
     private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        invalidateCompoundPatchHistory(edit, worlds: worlds)
         if let residentContactPreparation {
             residentContactPreparation.invalidateContactHistory(edit, worlds: worlds)
             return
@@ -850,12 +851,35 @@ extension SteelMetalSolver {
                 memset(normals.contents() + id * Self.slotsPerPair * 16, 0, Self.slotsPerPair * 16)
             }
         } else if options.frictionModel != .steelMetal {
-            // Clear the local impulse, keeping the anchor's displacement and supporting witnesses.
             let pair = bFrictionPatches.contents() + id * Self.frictionPatchPairStride
-            let records = (pair + 96).assumingMemoryBound(to: SIMD4<Float>.self)
-            for slot in 0..<Self.slotsPerPair {
-                for field in 1...3 { records[7 * slot + field].w = 0 }
+            invalidateNewtonAnchors(pair, retireWitnesses: false)
+        }
+    }
+
+    private func invalidateCompoundPatchHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        guard let saved = compoundPatches?.history else { return }
+        let stride = CompoundPatches.savedStride, count = capacity.maxContactPairsPerWorld
+        for w in worlds {
+            let base = saved.contents() + w * count * stride
+            // SavedCompoundPair starts with the key, material, and state. Only entry zero holds the count.
+            let header = base.assumingMemoryBound(to: SIMD4<UInt32>.self)
+            for i in 0..<min(Int(header[2].z), count) {
+                let pair = base + i * stride
+                let record = pair.assumingMemoryBound(to: SIMD4<Int32>.self)
+                guard edit.affects(Int(record[0].z), Int(record[0].w), sources: model.contactShapeSources) else { continue }
+                if edit.retireWitnesses { record[2].y = 0 } // A changed leaf cannot repeat the frozen footprint.
+                invalidateNewtonAnchors(pair + 48, retireWitnesses: edit.retireWitnesses)
             }
+        }
+    }
+
+    private func invalidateNewtonAnchors(_ pair: UnsafeMutableRawPointer, retireWitnesses: Bool) {
+        // Keep the two previous poses, build stamp, and unaffected support records.
+        let records = (pair + 96).assumingMemoryBound(to: SIMD4<Float>.self)
+        for slot in 0..<Self.slotsPerPair {
+            let at = 7 * slot
+            if retireWitnesses { records[at + 6].x = 0 } // FrictionAnchorRecord.meta.x (valid)
+            for field in 1...3 { records[at + field].w = 0 } // local friction impulse
         }
     }
 }

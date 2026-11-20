@@ -3,6 +3,17 @@ import SteelMetal
 import SteelScene
 import SteelSceneIO
 
+extension SceneSolverOptions {
+    // Newton accepts the prerelease aliases. Scene folders also use sim.js's contact_response.
+    var newtonSelectors: (mode: String, response: String) {
+        let response = string("articulated_contact_response")
+        if response == "propagation_colored" { return ("colored", "propagation") }
+        var mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
+        if mode == "matrix_free" || mode == "split" { mode = "serial" }
+        return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
+    }
+}
+
 extension SteelScene {
     func validateTorsionDevice(propagation: Bool) throws {
         let key = "contact_torsion_device"
@@ -233,7 +244,7 @@ extension SceneCompiler {
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
         let legacyColored = string("contact_response") == "propagation_colored"
-        let solveMode = string("solve_mode") ?? (legacyColored ? "colored" : "serial")
+        let solveMode = scene.solver.newtonSelectors.mode
         switch solveMode {
         case "serial": break
         case "colored" where acceptsColoredSolveMode: break
@@ -244,12 +255,13 @@ extension SceneCompiler {
         if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
         }
-        var response = string("articulated_contact_response") ?? (colored ? "propagation" : "immediate")
+        var response = scene.solver.newtonSelectors.response
         if colored && response != "propagation" {
             try reject("articulated_contact_response", "colored solve mode requires propagation")
             response = "propagation"
         }
         try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
+        o.warnConstraintOverflow = bool("warn_constraint_overflow") ?? true
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
         if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) || bool("row_watermark") == true {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
@@ -268,7 +280,7 @@ extension SceneCompiler {
             }
             o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
                 freeBody: limit(1, fallback: 512)!, propagation: propagation,
-                rowWatermark: bool("row_watermark") ?? false, warnConstraintOverflow: bool("warn_constraint_overflow") ?? true)
+                rowWatermark: bool("row_watermark") ?? false, warnConstraintOverflow: o.warnConstraintOverflow)
         }
         try applyArticulatedContactResponse(response, to: &o, report: report)
         if !colored && response == "propagation" && o.sleepEnabled {

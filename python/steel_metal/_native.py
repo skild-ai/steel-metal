@@ -382,6 +382,9 @@ def _load() -> ctypes.CDLL:
     if hasattr(lib, "steel_model_set_shape_torsion_radius"):
         lib.steel_model_set_shape_torsion_radius.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
         lib.steel_model_set_shape_torsion_radius.restype = st
+    if hasattr(lib, "steel_sim_get_warn_constraint_overflow"):
+        lib.steel_sim_get_warn_constraint_overflow.argtypes = [vp, P(ctypes.c_uint32)]
+        lib.steel_sim_get_warn_constraint_overflow.restype = st
     if hasattr(lib, "steel_sim_create_with_constraint_limits"):
         for name, args in {
             "steel_sim_create_with_constraint_limits": [vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(ConstraintLimits), P(vp)],

@@ -40,6 +40,7 @@ inline SteelPropVelocity steel_prop_view(
 // endpoint. This distinguishes the two copies even if they share an articulation.
 struct SteelPropMeta {
     const device int* data;
+    int normalLink(uint i) const { return data[i]; }
     int width;
     int operator[](uint i) const { return data[i] + ((i & 7u) == 2u ? width : 0); }
 };

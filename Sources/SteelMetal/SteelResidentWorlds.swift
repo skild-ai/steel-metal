@@ -281,6 +281,12 @@ final class SteelResidentWorldOps {
             newtonHistory.append(S(name: "Newton friction patches", buffer: solver.bFrictionPatches, base: 0,
                                    stride: pairs * record, width: pairs * record, kind: .anchor, record: record, field: 16))
         }
+        if let saved = solver.compoundPatches?.history {
+            let record = SteelMetalSolver.CompoundPatches.savedStride / 4
+            let width = solver.capacity.maxContactPairsPerWorld * record
+            newtonHistory.append(S(name: "compound friction patches", buffer: saved, base: 0,
+                                   stride: width, width: width, kind: .anchor, record: record, field: 28))
+        }
         if let normals = solver.bNewtonWarmNormals {
             let width = pairs * SteelMetalSolver.slotsPerPair * 4
             newtonHistory.append(S(name: "Newton warm contact normals", buffer: normals, base: 0, stride: width, width: width))

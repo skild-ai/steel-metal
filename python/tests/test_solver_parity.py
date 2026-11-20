@@ -1435,6 +1435,26 @@ def test_colored_rejects_invalid_reset_template_atomically():
         sim.reset([True, False])
         np.testing.assert_array_equal(sim.joint_q.numpy()[0], invalid[0])
 
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_overflow_warning_initial_value_inherits_and_overrides_without_budget(tmp_path, mode):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene["solver"] = {"solve_mode": mode, "warn_constraint_overflow": False}
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    for settings, expected in [({}, False), ({"warn_constraint_overflow": True}, True),
+                                ({"free_body_constraint_max": 7}, False)]:
+        with sm.Sim(model, 1, preset="scene", **settings) as sim:
+            assert sim.warn_constraint_overflow is expected
+            sim.warn_constraint_overflow = not expected
+            assert sim.warn_constraint_overflow is not expected
+    with sm.Sim(sm.Model().add_articulation([sm.Link(joint="revolute")]), 1,
+                solve_mode=mode, warn_constraint_overflow=False) as sim:
+        assert sim.warn_constraint_overflow is False
+
+
 @pytest.mark.parametrize("response", [None, "propagation"])
 def test_scene_preset_preserves_authored_colored_mode(tmp_path, response):
     source = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"

@@ -291,6 +291,7 @@ public struct ColoredSceneInput: Sendable {
         public var sleepLinearThreshold = 0.05, sleepAngularThreshold = 0.15, sleepQuietTime = 0.5
 
         /// Capacities of the working buffers; nil: sized from the scene (`ColoredScenePacker.Capacities`).
+        public var warnConstraintOverflow = true
         public var constraintFamilies: SteelConstraintFamilyLimits?
         public var constraintFamilyResponse: SteelArticulatedContactResponse = .propagation
         public var maxPairs: Int?, maxContacts: Int?, maxBodyPairs: Int?, maxArticulationRows: Int?

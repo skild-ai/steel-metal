@@ -27,6 +27,36 @@ final class SteelAngularFrictionTests: XCTestCase {
         return model
     }
 
+    func testColoredConstraintMixingForFreeSpinAndRolling() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0)
+        body.angularDamping = 0
+        let tree = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [tree], worlds: 1, gravity: .zero)
+        model.groundFriction = 0
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.1
+        initial.qd = [0, 0, -1, 1, 0, 1]
+        for cfm: Float in [0, 1] {
+            var options = SteelOptions.newtonSteel
+            options.iterations = 1
+            options.velocityIterations = 0
+            options.cfm = cfm
+            options.angularDamping = 0
+            options.frictionAnchorBeta = 0
+            options.freeRigidTorsionalFriction = 100
+            options.freeRigidRollingFriction = 100
+            let input = try ColoredSceneInput(name: "spin and roll", model: model, state: initial, options: options,
+                                             frameDuration: Double(Self.dt), substeps: 1)
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 1, substeps: 1, dt: Self.dt)
+            var actual = initial
+            solver.download(into: &actual)
+            XCTAssertEqual(actual.qd[3], 1 - 1 / (1 + cfm), accuracy: 0.0001)
+            XCTAssertEqual(actual.qd[5], 1 - 1 / (1 + cfm), accuracy: 0.0001)
+        }
+    }
+
     static func run(_ model: SteelModel, _ initial: SteelState, _ backend: Backend, steps: Int) throws -> SteelState {
         var options = SteelOptions.newtonSteel
         options.angularDamping = 0

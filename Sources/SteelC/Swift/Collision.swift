@@ -14,8 +14,10 @@ struct SteelCollisionPipeline {
     let bodyTargets: [Int]
     /// Collider (shape id) -> Steel body of its world, -1 for the ground.
     let contactBodyOfShape: [Int32]
+    let patchLeaves: [SteelContactPatchLeaf]
 
-    init(producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32]) {
+    init(producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32], patchLeaves: [SteelContactPatchLeaf]) {
+        self.patchLeaves = patchLeaves
         self.producer = producer
         self.bodyTargets = bodyTargets
         self.contactBodyOfShape = contactBodyOfShape
@@ -121,5 +123,9 @@ struct SteelCollisionPipeline {
         }
         bodyTargets = Array(0..<(worlds * perWorld))
         contactBodyOfShape = contactBodies
+        patchLeaves = identities.enumerated().compactMap { i, identity in
+            guard identity.world <= 0 else { return nil }
+            return SteelContactPatchLeaf(scene.colliders[i], in: scene, owner: contactBodies[Int(identity.shape)])
+        }
     }
 }

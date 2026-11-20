@@ -267,6 +267,7 @@ extension CompileBuilder {
             groups.append(c.group)
         }
         model.contactBodyOfShape = bodyOfShape
+        model.setContactPatchLeaves(from: template)
         for (i, c) in plan.colliders.enumerated() where d.shapes[c.sceneShape].material.contactDimension != nil {
             model.externalAngularMaterial[i] = d.shapes[c.sceneShape].material.angular
         }
@@ -278,8 +279,9 @@ extension CompileBuilder {
                 grid.frame = c.pose * shape.pose.transform.inverse * grid.frame
                 return grid
             }
-            model.contactShapeSources = plan.colliders.map { d.shapes[$0.sceneShape].sourceShape ?? $0.sceneShape }
         }
+        let sources = plan.colliders.map { d.shapes[$0.sceneShape].sourceShape ?? $0.sceneShape }
+        if !sources.elementsEqual(sources.indices) { model.contactShapeSources = sources }
         if plan.colliders.contains(where: { $0.angularFriction != .zero }) {
             model.contactShapeAngularFriction = plan.colliders.map(\.angularFriction)
         }

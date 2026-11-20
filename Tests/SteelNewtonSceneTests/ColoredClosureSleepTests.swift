@@ -47,8 +47,8 @@ final class ColoredClosureSleepTests: XCTestCase {
             let solver = try ColoredSolver(scene: packed, device: gpu, keepsGPUWarm: false)
             let points = packed.capacity.warmStartHash, anchors = packed.capacity.anchorHash
             let rows = packed.capacity.contacts + packed.capacity.articulationRows
-            let words = Int(packed.constants["AVN"]!)
-            let keys = 10 * points, values = keys + 2 * anchors, identities = values + 2 * words * anchors
+            let words = Int(packed.constants["AVN"]!), records = Int(packed.constants["AVCOUNT"]!)
+            let keys = 10 * points, values = keys + 2 * anchors, identities = values + 2 * words * records
             let origin = [UInt32](repeating: 0, count: packed.buffers[.warmStart]!.size / 4)
             for (mask, global) in [([true, false], false), ([false, false], true)] {
                 var table = origin
@@ -61,9 +61,10 @@ final class ColoredClosureSleepTests: XCTestCase {
                         table[identity] = UInt32(slot + 1)
                         table[identity + 1] = UInt32(slot + 1)
                         table[2 * points + 4 * p] = 123
-                        table[keys + a] = 99
+                        table[keys + a] = UInt32(slot + 1)
                         // Global support to world-0 body, then a world-1-only anchor.
-                        table[values + words * a] = slot == 0 ? 1 | (2 << 16) : 3 | (3 << 16)
+                        table[values + words * (g * records + slot) + 1] = 5
+                        table[values + words * (g * records + slot)] = slot == 0 ? 1 | (2 << 16) : 3 | (3 << 16)
                     }
                 }
                 table.withUnsafeMutableBufferPointer {
@@ -74,9 +75,9 @@ final class ColoredClosureSleepTests: XCTestCase {
                     XCTAssertEqual(table[g * points + 1], 2)
                     XCTAssertEqual(table[2 * points + 4 * g * points], !global || movingGlobal ? 0 : 123)
                     XCTAssertEqual(table[2 * points + 4 * (g * points + 1)], 123)
-                    XCTAssertEqual(table[keys + g * anchors], 99)
-                    XCTAssertEqual(table[values + words * g * anchors], UInt32.max)
-                    XCTAssertEqual(table[values + words * (g * anchors + 1)], 3 | (3 << 16))
+                    XCTAssertEqual(table[keys + g * anchors], 1)
+                    XCTAssertEqual(table[values + words * g * records + 1], 0)
+                    XCTAssertEqual(table[values + words * (g * records + 1) + 1], 5)
                 }
             }
         }

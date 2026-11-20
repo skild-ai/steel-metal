@@ -87,6 +87,8 @@ extension ColoredSceneInput.Options {
         observables = solver.observables
         deterministic = solver.deterministic
         massMatrixInterval = solver.massMatrixInterval
+        constraintFamilies = solver.constraintFamilies
+        warnConstraintOverflow = solver.warnConstraintOverflow
         fusedVelocityLimits = solver.fuseJointVelocityLimits
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)

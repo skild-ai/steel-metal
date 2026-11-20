@@ -279,6 +279,17 @@ public struct SceneCollider {
     public static let maximumRawHullVertices = Int(UInt32.max)
     package var convexFaceLoops: ConvexFaceLoops?
 
+    /// Raw hulls are stored centered. Their source frame remains the one authored by
+    /// the caller, including when the producer replaces or moves a live shape.
+    package var inlineHullSourceCenter: F3 = .zero
+    package var sourceLocalPose: Transform {
+        get { Transform(position: localPosition - localRotation.act(inlineHullSourceCenter), rotation: localRotation) }
+        set {
+            localPosition = newValue.point(inlineHullSourceCenter)
+            localRotation = newValue.rotation
+        }
+    }
+
     /// The positive local Z half-space boundary. Its broad-phase extent is unbounded.
     public var isInfinitePlane = false
     /// Per-side contact generation distance. Nil uses half the collision scene's resting band.
@@ -1238,7 +1249,7 @@ public struct PhysicsScene {
         let center = (lo + hi) * 0.5
         let centered = vertices.map { $0 - center }
         let normalizedRotation = localRotation.normalized
-        return addCollider(
+        let index = addCollider(
             body: body, size: hi - lo, friction: friction,
             dynamicFriction: dynamicFriction,
             torsionalFriction: torsionalFriction,
@@ -1250,6 +1261,8 @@ public struct PhysicsScene {
             collisionGroup: collisionGroup,
             collidesWithSharedGeometry: collidesWithSharedGeometry,
             collisionEnabled: collisionEnabled, isRendered: isRendered)
+        colliders[index].inlineHullSourceCenter = center
+        return index
     }
 
     @discardableResult

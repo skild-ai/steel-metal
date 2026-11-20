@@ -244,11 +244,11 @@ public final class SteelResidentSolver {
         self.producer = producer
         self.device = device
         self.failurePolicy = failurePolicy
-        constraintWarnings.enabled = capacity.constraintFamilies?.warnConstraintOverflow ?? true
         solver = try SteelMetalSolver(
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
+        constraintWarnings.enabled = solver.capacity.constraintFamilies?.warnConstraintOverflow ?? options.warnConstraintOverflow
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
@@ -348,6 +348,7 @@ public final class SteelResidentSolver {
                 try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
                                                    friction: update.friction, restitution: update.restitution)
             }
+            if let friction = update.friction { solver.updatePatchLeafFriction(friction, shapes: shapes, worlds: worlds) }
             solver.finishShapeEdit(.material(collider.source), worlds: worlds, body: body)
         } else {
             try solver.updateShapeMaterial(body: body, slot: slot, world: world, update: update)
@@ -376,6 +377,7 @@ public final class SteelResidentSolver {
         var changedWorlds = worlds
         func apply(_ edits: [RigidContactGeometryEdit]) throws {
             changedWorlds = try editor.setRigidContactGeometryReportingChanges(edits, worlds: world.map { Set([$0]) }) ?? worlds
+            solver.updatePatchLeafGeometry(edits, worlds: changedWorlds)
         }
         func publish() throws {
             if pose == nil && sourceBody == nil {

@@ -15,6 +15,9 @@ extension ColoredSceneInput {
         localWorldGravities = document.worlds?.gravity?.map(\.simd) ?? []
         framesPerSecond = document.fps
         substeps = document.substeps
+        if let count = scene.solver.integer("iterations"), count != document.iterations {
+            throw ColoredSceneError.unsupported("solver.iterations differs from the top-level iterations")
+        }
         iterations = document.iterations
         options = try Options(newtonSolver: scene.solver)
         try scene.validateTorsionDevice(propagation: true)
@@ -223,8 +226,12 @@ extension ColoredSceneInput.Options {
             return Int(number)
         }
 
-        let coloredMode = value("solve_mode")?.stringValue == "colored"
-            || value("contact_response")?.stringValue == "propagation_colored"
+        let (solveMode, response) = solver.newtonSelectors
+        guard solveMode == "colored" || solveMode == "serial" else { throw ColoredSceneError.unsupported("solver.solve_mode = " + solveMode) }
+        let coloredMode = solveMode == "colored"
+        guard response == "propagation" || (response == "immediate" && !coloredMode) else {
+            throw ColoredSceneError.unsupported("solver.articulated_contact_response = " + response + " for " + solveMode)
+        }
         if let setting = value("propagation_color_order") {
             guard let name = setting.stringValue, let order = SteelPropagationColorOrder(newtonName: name) else {
                 throw ColoredSceneError.unsupported("solver.propagation_color_order")
@@ -243,6 +250,7 @@ extension ColoredSceneInput.Options {
             }
         }
 
+        warnConstraintOverflow = solver.bool("warn_constraint_overflow") ?? true
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
         if dense != nil || free != nil || propagation != nil || isOn("row_watermark") {
@@ -251,7 +259,7 @@ extension ColoredSceneInput.Options {
             }
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
                 propagation: propagation, rowWatermark: isOn("row_watermark"),
-                warnConstraintOverflow: value("warn_constraint_overflow") == nil || isOn("warn_constraint_overflow"))
+                warnConstraintOverflow: warnConstraintOverflow)
         }
         let mode = try capacity("deterministic") ?? 0
         guard let rawMode = Int32(exactly: mode), let mode = SteelDeterminism(rawValue: rawMode) else {
@@ -274,7 +282,11 @@ extension ColoredSceneInput.Options {
             default: throw ColoredSceneError.unsupported("solver.drive_mode = \(mode)")
             }
         }
-        activeVelocityDrives = value("velocity_drive_mode")?.stringValue == "active"
+        switch value("velocity_drive_mode")?.stringValue ?? "freeze" {
+        case "freeze": activeVelocityDrives = false
+        case "active": activeVelocityDrives = true
+        default: throw ColoredSceneError.unsupported("solver.velocity_drive_mode requires freeze or active")
+        }
 
         frictionMode = try choice(
             "friction_mode", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"], default: .fixedNormal
@@ -321,11 +333,8 @@ extension ColoredSceneInput.Options {
 
         momentum = isOn("nesterov_momentum")
         propagationSameArticulationRows = try number("propagation_same_articulation_rows", or: 0) != 0
-        if propagationSameArticulationRows {
-            let response = value("articulated_contact_response")?.stringValue ?? (coloredMode ? "propagation" : nil)
-            guard response == "propagation" || response == "propagation_colored" else {
-                throw ColoredSceneError.unsupported("solver.propagation_same_articulation_rows requires propagation")
-            }
+        if propagationSameArticulationRows && response != "propagation" {
+            throw ColoredSceneError.unsupported("solver.propagation_same_articulation_rows requires propagation")
         }
         guard let schedule = SteelRowSchedule(newtonName: value("row_schedule")?.stringValue ?? "interleaved"),
             value("row_schedule") == nil || value("row_schedule")?.stringValue != nil else {

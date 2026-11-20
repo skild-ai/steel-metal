@@ -119,20 +119,16 @@ static inline uint hash(uint x) {
     return x;
 }
 
-// The friction-anchor table follows the contact warm-start table in `warm`: keys at AK (two
-// generations of AH slots), then AVN words per slot at AV holding the pair key, the anchor index,
-// and the anchor, its displacement, its tangent impulse and the normal, all in body a's frame.
+// Two generations of per-body-pair directories. A nonzero entry is the first
+// contact record + 1. One owner prepares all contacts in a body pair. Records in
+// that range are contiguous, including contacts that were frozen or denied rows.
 constant uint AK = 10u * WH;
-constant uint AV = 10u * WH + 2u * AH;
-// AVN is shared with the host's allocation/reset code. Patches extend the prefix
-// with both local support witnesses, both leaf IDs and their input friction coefficients.
-
+constant uint AV = AK + 2u * AH;
+inline uint patch_record(uint generation, uint row) { return AV + (generation * AVCOUNT + row) * AVN; }
+enum : uint { patch_valid = 1u, patch_used = 2u, patch_present = 4u, patch_flags = 7u, patch_row_shift = 3u, patch_multi = 1u << 31 };
+inline uint patch_owner(float4 metadata) { return as_type<uint>(metadata.x) & ~patch_multi; }
 inline ContactHistoryTable contact_history(device atomic_uint* warm) {
-    return ContactHistoryTable{warm, warm + AV + 2u * AH * AVN, WH, MAXC + MAXDENSE};
-}
-
-static inline uint anchor_hash(uint pair, uint k) {
-    return max(hash(pair * 2u + k), 1u);
+    return ContactHistoryTable{warm, warm + AV + 2u * AVCOUNT * AVN, WH, MAXC + MAXDENSE};
 }
 
 // The body table: eight float4 per body.
@@ -259,6 +255,9 @@ struct Bodies {
     float3 centre_local(int body) const { return scene_f[record(body) + 1].xyz; }
     float mass(int body) const { return scene_f[record(body) + 1].w; }
     float radius(int body) const { return body < 0 ? 1e30f : scene_f[record(body) + 2].w; }
+    float patch_radius(int body) const {
+        return body < 0 ? 1e30f : scene_f[SF_PATCH_RADIUS + (NS + uint(body)) / 4u][(NS + uint(body)) % 4u];
+    }
     uint flags(int body) const { return body < 0 ? 0u : uint(scene_f[record(body) + 7].w); }
     // Angular damping, linear speed cap, angular speed cap, depenetration speed cap (< 0: none).
     float4 limits(int body) const {

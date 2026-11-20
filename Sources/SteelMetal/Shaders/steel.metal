@@ -1,4 +1,7 @@
 #include <metal_stdlib>
+#ifndef STEEL_COMPOUND_PATCH
+#define STEEL_COMPOUND_PATCH 0
+#endif
 using namespace metal;
 
 #ifndef STEEL_EXPERIMENT
@@ -213,6 +216,7 @@ struct Params {
     // Contact friction law (SteelFrictionModel): 0 steel-metal's, 1 Newton
     // fixed_normal point friction, 2 Newton fixed_normal friction patches.
     uint newtonFriction;
+    uint compoundPatchCapacity; // external pairs per world when preparing a compound patch
     float contactFrictionGapMax;
     uint frictionStart;
     float warmDecay;
@@ -248,7 +252,8 @@ struct SteelObservedRow {
 };
 // Append diagnostics after the existing row metadata without shifting its fast layout.
 inline device SteelObservedRow* steel_observed_rows(constant Params& P, device int* meta) {
-    return (device SteelObservedRow*)(meta + P.worldCount * MAX_ROWS * 8u);
+    const uint rows = P.worldCount * MAX_ROWS;
+    return (device SteelObservedRow*)(meta + 8u * rows + STEEL_COMPOUND_PATCH * ((rows + 3u) & ~3u));
 }
 inline device int4* steel_observed_features(constant Params& P, device int* meta) {
     return (device int4*)(steel_observed_rows(P, meta) + P.worldCount * MAX_ROWS);
@@ -1746,14 +1751,48 @@ inline float3 surface_advance(SurfaceRotation motion, float3 point, float dt) {
     float s = sin(speed * dt), c = cos(speed * dt);
     return motion.origin.xyz + c * r + s * cross(axis, r) + (1 - c) * axis * dot(axis, r);
 }
+#if STEEL_COMPOUND_PATCH
+struct CompoundMember {
+    uint owner, next, flags; // sorted per-world witness index and region membership
+    int normalRow;           // emitted world-local normal row, or -1
+    float4 location;         // selected anchor in world coordinates
+};
+constant constexpr uint patchWitness = 1u, patchEligible = 2u, patchAnchor = 4u,
+                        patchCarryOnly = 8u, patchAngular = 16u;
+#endif
 struct StagedPair {
     StagedContact contacts[SLOTS_PER_PAIR];
+#if STEEL_COMPOUND_PATCH
+    // The key orders canonical bodies (static endpoints are keyed by authored shape).
+    int4 patchKey;
+    float4 patchMaterial;
+    float patchOrientation, patchRadius;
+    uint patchMask, patchFrozen;
+    CompoundMember patch[SLOTS_PER_PAIR];
+#endif
 #if STEEL_SHAPE_ANGULAR
     float4 shapeAngular; // per endpoint (spin, roll), negative uses body or ground material
 #endif
 #if STEEL_HAS_KINEMATIC_ROTATION
     SurfaceRotation motionA, motionB;
 #endif
+};
+
+struct FrictionAnchorRecord {
+    float4 anchorA;  // xyz: anchor on body a (local); w: combined mu
+    float4 anchorB;  // xyz: anchor on body b (local)
+    float4 surfaceA; // support witnesses of the anchor's contact (local)
+    float4 surfaceB;
+    float4 normal;       // frame normal, body-a local
+    float4 displacement; // carried tangential displacement, body-a local
+    int4 meta;           // valid, owner (region seed position), first friction row, unused
+};
+struct FrictionPatchPair {
+    XForm poseA; // frame bodies' poses at the build (Newton previous_q)
+    XForm poseB;
+    uint4 meta;   // build step, world, canonical flip, number of supporting witnesses
+    float4 extra; // body radius, frozen witness mask and its step (the last two are uint bit patterns)
+    FrictionAnchorRecord records[SLOTS_PER_PAIR];
 };
 
 // One owner per world builds sleep islands from the current staged contacts.
@@ -1803,6 +1842,8 @@ kernel void steel_update_sleep(
     const device float4* parentObservation [[buffer(21)]],
 #endif
     const device float4* worldGravity [[buffer(22)]],
+    device FrictionPatchPair* patchHistory [[buffer(23)]],
+    const device int* pairIdentity [[buffer(24)]],
     uint world [[thread_position_in_grid]]) {
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
@@ -1910,8 +1951,15 @@ kernel void steel_update_sleep(
         constexpr bool sampleA = false, sampleB = false;
 #endif
         if (p.sleepSkipConstraints && !sampleA && !sampleB && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
-            for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot)
+            uint witnessMask = 0;
+            for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
+                if (staged[pair].contacts[slot].normal.w != 0) witnessMask |= 1u << slot;
                 staged[pair].contacts[slot].normal.w = 0.0f;
+            }
+            if (p.newtonFriction == 2 && witnessMask != 0) {
+                device FrictionPatchPair& previous = patchHistory[pairIdentity[pair]];
+                previous.extra.yz = as_type<float2>(uint2(witnessMask, p.stepIndex));
+            }
         }
     }
 }
@@ -3759,23 +3807,6 @@ inline void steel_contact_row(constant Params& P,
 // Eight normals, four tangents and three angular rows fit in this mask.
 constant constexpr int FP_LOAD_SHIFT = 15;
 
-struct FrictionAnchorRecord {
-    float4 anchorA;  // xyz: anchor on body a (local); w: combined mu
-    float4 anchorB;  // xyz: anchor on body b (local)
-    float4 surfaceA; // support witnesses of the anchor's contact (local)
-    float4 surfaceB;
-    float4 normal;       // frame normal, body-a local
-    float4 displacement; // carried tangential displacement, body-a local
-    int4 meta;           // valid, owner (region seed position), first friction row, unused
-};
-struct FrictionPatchPair {
-    XForm poseA; // frame bodies' poses at the build (Newton previous_q)
-    XForm poseB;
-    uint4 meta;   // build step index, world
-    float4 extra; // x: the pair's body radius r
-    FrictionAnchorRecord records[SLOTS_PER_PAIR];
-};
-
 inline float3 steel_world_point(int body, const device XForm* bodyQ, float3 p) {
     return body >= 0 ? xpoint(bodyQ[body], p) : p;
 }
@@ -3799,6 +3830,10 @@ inline float3 steel_pose_motion(XForm current, XForm previous, float3 point) {
 // two anchor contacts and locations.
 struct FrictionRegions {
     int count;
+#if STEEL_COMPOUND_PATCH
+    bool compound;
+    int angularAnchor[SLOTS_PER_PAIR];
+#endif
     int order[SLOTS_PER_PAIR];
     int start[SLOTS_PER_PAIR + 1];
     int anchors[SLOTS_PER_PAIR]; // contacts with active friction rows
@@ -3990,7 +4025,8 @@ struct FrictionPairContacts {
 };
 
 inline FrictionPairContacts
-steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB, const device float* bodyRadius) {
+steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB,
+                             const device float* bodyRadius, uint frozenWitnesses = 0) {
     FrictionPairContacts p;
     int keyA = bodyA >= 0 ? bodyA : INT_MAX, keyB = bodyB >= 0 ? bodyB : INT_MAX;
     p.flipped = keyA > keyB;
@@ -4005,7 +4041,7 @@ steel_friction_pair_contacts(const device StagedPair& pair, int bodyA, int bodyB
     p.count = 0;
     for (int k = 0; k < SLOTS_PER_PAIR; k++) {
         const device StagedContact& sc = pair.contacts[k];
-        if (sc.normal.w == 0)
+        if (sc.normal.w == 0 && (frozenWitnesses & (1u << k)) == 0)
             continue;
         int c = p.count++;
         p.slot[c] = k;
@@ -4048,10 +4084,40 @@ inline float2 steel_free_rigid_angular(constant Params& P, const device StagedPa
     return max(angular, float2(0));
 }
 
+inline bool steel_compound_enabled(constant Params& p, const device StagedPair& pair) {
+#if STEEL_COMPOUND_PATCH
+    return p.compoundPatchCapacity != 0 && pair.patchKey.x != INT_MIN;
+#else
+    return false;
+#endif
+}
+
 // Plan of a pair's rows under Newton's friction: regions with patches,
 // otherwise one region per contact with its witness points as the anchor.
 inline void
-steel_newton_friction_plan(constant Params& P, thread const FrictionPairContacts& p, thread FrictionRegions& regions) {
+steel_newton_friction_plan(constant Params& P, thread const FrictionPairContacts& p, thread FrictionRegions& regions,
+                           const device StagedPair& pair) {
+#if STEEL_COMPOUND_PATCH
+    regions.compound = steel_compound_enabled(P, pair);
+    if (regions.compound) {
+        regions.count = 0;
+        // Keep the producer's local witnesses in row order. The link pass pools their
+        // solved loads across every manifold of the physical patch after allocation.
+        for (int c = 0; c < p.count; ++c) {
+            const device CompoundMember& member = pair.patch[p.slot[c]];
+            const int r = regions.count++;
+            regions.start[r] = c;
+            regions.order[c] = c;
+            regions.anchors[r] = (member.flags & patchAnchor) ? 1 : 0;
+            regions.historyAnchors[r] = 0; // the body-pair owner matches and carries them
+            regions.angularAnchor[r] = (member.flags & patchAngular) ? c : -1;
+            regions.anchorContact[2 * r] = c;
+            regions.location[2 * r] = member.location.xyz;
+        }
+        regions.start[regions.count] = p.count;
+        return;
+    }
+#endif
     if (P.newtonFriction == 2) {
         float nearest = INFINITY;
         for (int c = 0; c < p.count; c++) nearest = min(nearest, p.gap[c]);
@@ -4085,6 +4151,12 @@ inline float steel_contact_pull(uint gi, RM rowBlockMeta) {
 #endif
 }
 
+#if STEEL_COMPOUND_PATCH
+inline int steel_normal_link(const device int* meta, uint index) { return meta[index]; }
+template<typename Meta>
+inline int steel_normal_link(Meta meta, uint index) { return meta.normalLink(index); }
+#endif
+
 // Coulomb load of a friction row: its region's loads, or its point load.
 template <typename Lambdas, typename RM>
 inline float
@@ -4093,6 +4165,16 @@ steel_friction_load(constant Params& P, uint w, int parent, int packedLoad, Lamb
         uint gi = w * MAX_ROWS + parent;
         return max(rowLambda[gi] + steel_contact_pull(gi, rowBlockMeta), 0.0f);
     }
+#if STEEL_COMPOUND_PATCH
+    if (packedLoad < 0) {
+        float load = 0;
+        const uint base = w * MAX_ROWS;
+        const uint links = P.worldCount * MAX_ROWS * 8u;
+        for (int row = -1 - packedLoad; row >= 0; row = steel_normal_link(rowBlockMeta, links + base + row))
+            load += max(rowLambda[base + row] + steel_contact_pull(base + row, rowBlockMeta), 0.0f);
+        return load;
+    }
+#endif
     int first = packedLoad >> FP_LOAD_SHIFT;
     uint mask = uint(packedLoad) & ((1u << FP_LOAD_SHIFT) - 1u);
     float load = 0;
@@ -4108,14 +4190,23 @@ steel_friction_load(constant Params& P, uint w, int parent, int packedLoad, Lamb
 // _build for one anchor of contact c at `location`: match it against the
 // previous anchors (consuming the match), write its record and return its
 // carried tangential displacement in frame order (a minus b).
+struct LocalAnchorHistory {
+    thread FrictionAnchorRecord* records;
+    thread bool* used;
+    FrictionAnchorRecord at(int i) const { return records[i]; }
+    bool available(int i) const { return !used[i]; }
+    bool valid(int i) const { return true; }
+    void consume(int i) const { used[i] = true; }
+};
+
+template<typename Previous>
 inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     int c,
                                     float3 location,
                                     int owner,
                                     const device StagedContact& sc,
                                     const device XForm* bodyQ,
-                                    thread FrictionAnchorRecord* previous,
-                                    thread bool* used,
+                                    thread Previous& previous,
                                     int previousCount,
                                     bool hasPrevious,
                                     XForm previousA,
@@ -4138,23 +4229,23 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     int chosen = -1;
     float nearest = 1.0e30f;
     for (int q = 0; q < previousCount; q++) {
-        if (used[q] || previous[q].anchorA.w != sc.material.x)
+        if (!previous.available(q) || previous.at(q).anchorA.w != sc.material.x)
             continue;
-        float3 oldNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
+        float3 oldNormal = steel_world_vector(a, bodyQ, previous.at(q).normal.xyz);
         if (!(dot(oldNormal, n) >= friction_anchor::normal_cosine))
             continue;
-        float3 pa = steel_world_point(a, bodyQ, previous[q].anchorA.xyz);
-        float3 pb = steel_world_point(b, bodyQ, previous[q].anchorB.xyz);
+        float3 pa = steel_world_point(a, bodyQ, previous.at(q).anchorA.xyz);
+        float3 pb = steel_world_point(b, bodyQ, previous.at(q).anchorB.xyz);
         float3 offset = 0.5f * (pa + pb) - location;
         float distance = length_squared(offset);
-        float supportGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
-                                   - steel_world_point(b, bodyQ, previous[q].surfaceB.xyz),
+        float supportGap = dot(steel_world_point(a, bodyQ, previous.at(q).surfaceA.xyz)
+                                   - steel_world_point(b, bodyQ, previous.at(q).surfaceB.xyz),
                                n);
         if (!friction_anchor::nearby(pa - pb, offset, n, distance, nearest, r)
             || !friction_anchor::within_support(supportGap, currentGap, supportGapLimit, r, carryOnly))
             continue;
         float3 carried =
-            friction_anchor::transport(steel_world_vector(a, bodyQ, previous[q].displacement.xyz), oldNormal, n);
+            friction_anchor::transport(steel_world_vector(a, bodyQ, previous.at(q).displacement.xyz), oldNormal, n);
         if (!friction_anchor::carries(carried, motion, n, r))
             continue;
         chosen = q;
@@ -4162,28 +4253,28 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     }
     float3 error = 0;
     if (chosen >= 0) {
-        used[chosen] = true;
-        error = friction_anchor::transport(steel_world_vector(a, bodyQ, previous[chosen].displacement.xyz),
-                                           steel_world_vector(a, bodyQ, previous[chosen].normal.xyz), n);
+        previous.consume(chosen);
+        error = friction_anchor::transport(steel_world_vector(a, bodyQ, previous.at(chosen).displacement.xyz),
+                                           steel_world_vector(a, bodyQ, previous.at(chosen).normal.xyz), n);
         float3 oldCenter = 0.5f
-                           * (steel_world_point(a, bodyQ, previous[chosen].anchorA.xyz)
-                              + steel_world_point(b, bodyQ, previous[chosen].anchorB.xyz));
+                           * (steel_world_point(a, bodyQ, previous.at(chosen).anchorA.xyz)
+                              + steel_world_point(b, bodyQ, previous.at(chosen).anchorB.xyz));
         // Two carried samples describe a planar rigid displacement; evaluate
         // that field at the new anchor.
         for (int q = 0; q < previousCount; q++) {
-            if (q == chosen || previous[q].meta.y != previous[chosen].meta.y)
+            if (q == chosen || !previous.valid(q) || previous.at(q).meta.y != previous.at(chosen).meta.y)
                 continue;
-            float3 otherNormal = steel_world_vector(a, bodyQ, previous[q].normal.xyz);
-            float otherGap = dot(steel_world_point(a, bodyQ, previous[q].surfaceA.xyz)
-                                     - steel_world_point(b, bodyQ, previous[q].surfaceB.xyz),
+            float3 otherNormal = steel_world_vector(a, bodyQ, previous.at(q).normal.xyz);
+            float otherGap = dot(steel_world_point(a, bodyQ, previous.at(q).surfaceA.xyz)
+                                     - steel_world_point(b, bodyQ, previous.at(q).surfaceB.xyz),
                                  n);
             if (dot(otherNormal, n) < friction_anchor::normal_cosine || !friction_anchor::within_support(otherGap, currentGap, supportGapLimit, r, false))
                 break;
             float3 otherCenter = 0.5f
-                                 * (steel_world_point(a, bodyQ, previous[q].anchorA.xyz)
-                                    + steel_world_point(b, bodyQ, previous[q].anchorB.xyz));
+                                 * (steel_world_point(a, bodyQ, previous.at(q).anchorA.xyz)
+                                    + steel_world_point(b, bodyQ, previous.at(q).anchorB.xyz));
             const float3 otherError = friction_anchor::transport(
-                steel_world_vector(a, bodyQ, previous[q].displacement.xyz), otherNormal, n);
+                steel_world_vector(a, bodyQ, previous.at(q).displacement.xyz), otherNormal, n);
             error = friction_anchor::resample(error, otherError, oldCenter, otherCenter, location, n, r);
             break;
         }
@@ -4192,7 +4283,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     FrictionAnchorRecord next;
     next.anchorA = float4(steel_local_point(a, bodyQ, location), sc.material.x);
     // The unused w components hold the previous solved tangent in canonical body A's frame.
-    float3 carriedImpulse = chosen >= 0 ? float3(previous[chosen].anchorB.w, previous[chosen].surfaceA.w, previous[chosen].surfaceB.w) : float3(0);
+    float3 carriedImpulse = chosen >= 0 ? float3(previous.at(chosen).anchorB.w, previous.at(chosen).surfaceA.w, previous.at(chosen).surfaceB.w) : float3(0);
     next.anchorB = float4(steel_local_point(b, bodyQ, location), carriedImpulse.x);
     next.surfaceA = float4(steel_local_point(a, bodyQ, witnessA), carriedImpulse.y);
     next.surfaceB = float4(steel_local_point(b, bodyQ, witnessB), carriedImpulse.z);
@@ -4221,7 +4312,7 @@ inline float steel_pair_depenetration(constant Params& P, const device float4* b
 #endif
 
 kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
-                                      const device StagedPair* staged [[buffer(1)]],
+                                      device StagedPair* staged [[buffer(1)]],
                                       const device int* pairBodyA [[buffer(2)]],
                                       const device int* pairBodyB [[buffer(3)]],
                                       const device int* pairRowOffset [[buffer(4)]],
@@ -4258,19 +4349,32 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
         return;
     int w = pairWorld[pair];
     int count = pairRowOffset[pair];
-    if (count < 0)
-        return;
-    int bodies[2] = {pairBodyA[pair], pairBodyB[pair]};
-    FrictionPairContacts p = steel_friction_pair_contacts(staged[pair], bodies[0], bodies[1], bodyRadius);
-    FrictionRegions regions;
-    steel_newton_friction_plan(P, p, regions);
-    bool withPatches = P.newtonFriction == 2;
-    float2 angular = steel_free_rigid_angular(P, staged[pair], bodies[0], pairBodyB[pair], bodyAngular, staticAngular);
-    int persistent = pairIdentity[pair];
+    const bool withPatches = P.newtonFriction == 2;
+    const int persistent = pairIdentity[pair];
     device FrictionPatchPair& history = patches[persistent];
+    const bool compound = steel_compound_enabled(P, staged[pair]);
+    uint frozenWitnesses = 0;
+    if (count < 0) {
+        if (!withPatches || compound) return;
+        if (P.sleepSkipConstraints && as_type<uint>(history.extra.z) == P.stepIndex)
+            frozenWitnesses = as_type<uint>(history.extra.y);
+        if (!frozenWitnesses && count == -1) return;
+        // Contact slots of this persistent collider pair all have the same two shape IDs.
+        // A repeated frozen set keeps its material points and impulse without solving rows.
+        if (frozenWitnesses && history.meta.x + 1u == P.stepIndex && history.meta.w == popcount(frozenWitnesses)) {
+            history.meta.x = P.stepIndex;
+            for (uint k = 0; k < SLOTS_PER_PAIR; ++k) history.records[k].meta.z = -1;
+            return;
+        }
+    }
+    int bodies[2] = {pairBodyA[pair], pairBodyB[pair]};
+    FrictionPairContacts p = steel_friction_pair_contacts(staged[pair], bodies[0], bodies[1], bodyRadius, frozenWitnesses);
+    FrictionRegions regions;
+    steel_newton_friction_plan(P, p, regions, staged[pair]);
+    float2 angular = steel_free_rigid_angular(P, staged[pair], bodies[0], pairBodyB[pair], bodyAngular, staticAngular);
 
     // Previous anchors of this pair (valid only from the previous step).
-    bool hasPrevious = withPatches && history.meta.x + 1u == P.stepIndex;
+    bool hasPrevious = withPatches && !compound && history.meta.x + 1u == P.stepIndex;
     FrictionAnchorRecord previous[SLOTS_PER_PAIR];
     bool used[SLOTS_PER_PAIR];
     int previousCount = 0;
@@ -4282,24 +4386,22 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
             used[previousCount++] = false;
         }
     }
+    LocalAnchorHistory localHistory = {previous, used};
     XForm previousA = history.poseA, previousB = history.poseB;
     int a = p.a, b = p.b;
     float r = p.radius;
     float supportGapLimit = max(P.contactMargin, 0.0f);
-    if (withPatches) {
+    if (withPatches && !compound) {
         XForm identity = {float4(0), float4(0, 0, 0, 1)};
         history.poseA = a >= 0 ? bodyQ[a] : identity;
         history.poseB = b >= 0 ? bodyQ[b] : identity;
-        history.meta = uint4(P.stepIndex, uint(w), uint(p.flipped), 0);
+        history.meta = uint4(P.stepIndex, uint(w), uint(p.flipped), uint(p.count));
         history.extra = float4(r, 0, 0, 0);
         for (int k = 0; k < SLOTS_PER_PAIR; k++)
             history.records[k].meta = int4(0, -1, -1, 0);
     }
 
     for (int region = 0; region < regions.count; region++) {
-        #if STEEL_FAMILY_CAPACITY
-        if (count == pairRowOffset[P.pairCount + pair]) break;
-#endif
         int regionStart = count;
         uint normalMask = 0;
         float share = 1.0f / float(max(regions.anchors[region], 1));
@@ -4310,22 +4412,33 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                 int c = regions.anchorContact[2 * region + k];
                 anchorError[k] =
                     steel_friction_anchor(p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
-                                          staged[pair].contacts[p.slot[c]], bodyQ, previous, used, previousCount, hasPrevious,
+                                          staged[pair].contacts[p.slot[c]], bodyQ, localHistory, previousCount, hasPrevious,
                                           previousA, previousB, supportGapLimit, regions.anchors[region] == 0, history.records[c]);
                 if (regions.anchors[region] == 0 && history.records[c].meta.w == 0)
                     history.records[c].meta.x = 0;
             }
         }
+        // A rejected contact still participates in geometry matching, but has no solved row.
+        if (count < 0) continue;
+#if STEEL_FAMILY_CAPACITY
+        if (count == pairRowOffset[P.pairCount + pair]) continue;
+#endif
+        int emittedAnchors = 0;
+        uint allocatedContacts = 0;
         for (int m = regions.start[region]; m < regions.start[region + 1]; m++) {
-            #if STEEL_FAMILY_CAPACITY
+#if STEEL_FAMILY_CAPACITY
             if (count == pairRowOffset[P.pairCount + pair]) break;
 #endif
             int c = regions.order[m];
+            allocatedContacts |= 1u << c;
             const device StagedContact& sc = staged[pair].contacts[p.slot[c]];
             float3 nBA = -sc.normal.xyz; // internal B→A
             float3 witness[2] = {sc.pointA.xyz, sc.pointB.xyz};
             int warmSlot = pairContactSlot[pair * SLOTS_PER_PAIR + p.slot[c]];
             int normalRow = count;
+#if STEEL_COMPOUND_PATCH
+            if (regions.compound) staged[pair].patch[p.slot[c]].normalRow = normalRow;
+#endif
             uint gi = w * MAX_ROWS + count;
             // Newton's shared anchors (k contact_row_points): the witness midpoint.
             float3 midpoint = 0.5f * (witness[0] + witness[1]);
@@ -4374,11 +4487,18 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                     anchor = k;
             if (anchor < 0)
                 continue;
+            ++emittedAnchors;
             float3 location = regions.location[2 * region + anchor];
             // Contact order: A minus B.
+            if (withPatches) {
+                const int record = compound ? p.slot[c] : c;
+                history.records[record].meta.z = count;
+#if STEEL_COMPOUND_PATCH
+                if (regions.compound)
+                    anchorError[anchor] = steel_world_vector(p.a, bodyQ, history.records[record].displacement.xyz);
+#endif
+            }
             float3 error = p.flipped ? -anchorError[anchor] : anchorError[anchor];
-            if (withPatches)
-                history.records[c].meta.z = count;
             float3 t0, t1;
             float3 refv = fabs(nBA.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
             t0 = normalize(cross(refv, nBA));
@@ -4417,6 +4537,9 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
             int firstAnchor = regions.anchorContact[2 * region];
             if (regions.anchors[region] == 2)
                 firstAnchor = min(firstAnchor, regions.anchorContact[2 * region + 1]);
+#if STEEL_COMPOUND_PATCH
+            if (regions.compound) firstAnchor = regions.angularAnchor[region];
+#endif
             if (c != firstAnchor)
                 continue;
             float3 axes[3] = {t0, t1, nBA};
@@ -4435,16 +4558,24 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                 count++;
             }
         }
-        if (withPatches) {
+        if (withPatches && !compound) {
             int packedLoad = (regionStart << FP_LOAD_SHIFT) | int(normalMask);
             if (regions.anchors[region] == 0) {
-                for (int k = 0; k < regions.historyAnchors[region]; k++)
-                    history.records[regions.anchorContact[2 * region + k]].meta.z = -2 - packedLoad;
+                for (int k = 0; k < regions.historyAnchors[region]; k++) {
+                    const int c = regions.anchorContact[2 * region + k];
+                    if (allocatedContacts & (1u << c)) history.records[c].meta.z = -2 - packedLoad;
+                }
             }
             for (int row = regionStart; row < count; row++) {
                 int type = rowType[w * MAX_ROWS + row];
                 if (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)
                     rowBlockMeta[(w * MAX_ROWS + row) * 8 + 5] = packedLoad;
+#if STEEL_FAMILY_CAPACITY
+                if (type == ROW_FRICTION && emittedAnchors == 1 && regions.anchors[region] == 2) {
+                    rowMu[w * MAX_ROWS + row] *= 2;
+                    rowRest[w * MAX_ROWS + row] *= 2;
+                }
+#endif
             }
         }
     }
@@ -4464,7 +4595,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
                                    const device int* counts [[buffer(6)]], const device int* meta [[buffer(7)]],
                                    const device int* type [[buffer(8)]], const device float* mu [[buffer(9)]],
                                    device float* lambda [[buffer(10)]], const device FrictionPatchPair* patches [[buffer(11)]],
-                                   device float4* oldNormals [[buffer(12)]], uint pair [[thread_position_in_grid]]) {
+                                   device float4* oldNormals [[buffer(12)]], constant uint& stage [[buffer(13)]], uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount || offsets[pair] < 0) return;
     const int w = pairWorld[pair], key = pairIdentity[pair];
     // Store the timestep with the pair, so restored or branched worlds use
@@ -4472,7 +4603,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
     const float previousDt = oldNormals[key * SLOTS_PER_PAIR].w;
     const float scale = previousDt > 0 ? P.warmDecay * (P.dt / previousDt) : 0;
     const uint base = w * MAX_ROWS, end = base + offsets[pair] + counts[pair];
-    for (uint g = base + offsets[pair]; g < end; g++) {
+    if (stage != 2) for (uint g = base + offsets[pair]; g < end; g++) {
         if (type[g] != ROW_CONTACT) continue;
         const int slot = (meta[g * 8 + 4] % WARM_ROWS_PER_PAIR) / 3;
         int c = 0;
@@ -4480,7 +4611,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
         if (c == SLOTS_PER_PAIR) continue;
         const int index = key * SLOTS_PER_PAIR + slot;
         float3 n = -staged[pair].contacts[c].normal.xyz, old = oldNormals[index].xyz;
-        oldNormals[index] = float4(n, 0);
+        oldNormals[index].xyz = n;
         bool valid = dot(n, old) > 0;
         float pull = steel_contact_pull(g, meta);
         lambda[g] = valid ? max(lambda[g] * scale, -pull) : 0;
@@ -4498,6 +4629,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
         lambda[g + 1] = seed.x;
         lambda[g + 2] = seed.y;
     }
+    if (stage == 1) return;
     oldNormals[key * SLOTS_PER_PAIR].w = P.dt;
     if (P.newtonFriction != 2) return;
     const device FrictionPatchPair& history = patches[key];
@@ -4510,7 +4642,10 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
             float sign = history.meta.z ? -1.0f : 1.0f;
             float3 n = sign * qrot(history.poseA.q, record.normal.xyz), u, v;
             steel_warm_tangents(n, u, v);
-            float3 impulse = sign * scale * qrot(history.poseA.q, float3(record.anchorB.w, record.surfaceA.w, record.surfaceB.w));
+            // An anchor can move to a new leaf whose normal has no saved timestep.
+            const float anchorScale = record.normal.w != 0 && history.extra.w > 0
+                ? P.warmDecay * (P.dt / history.extra.w) : scale;
+            float3 impulse = sign * anchorScale * qrot(history.poseA.q, float3(record.anchorB.w, record.surfaceA.w, record.surfaceB.w));
             seed = float2(dot(u, impulse), dot(v, impulse));
         }
         float radius = max(0.0f, mu[g] * steel_friction_load(P, w, record.meta.z - 1, meta[g * 8 + 5], lambda, meta));
@@ -4545,7 +4680,11 @@ kernel void steel_friction_patch_finish(constant Params& P [[buffer(0)]],
         device FrictionAnchorRecord& record = history.records[k];
         if (record.meta.x == 0 || record.meta.z == -1) continue;
         if (record.meta.z < -1) {
-            if (steel_friction_load(P, w, 0, -2 - record.meta.z, rowLambda, rowBlockMeta) <= 0) record.meta.x = 0;
+            int loadKey = -2 - record.meta.z;
+#if STEEL_COMPOUND_PATCH
+            if (record.normal.w != 0) loadKey = rowBlockMeta[(w * MAX_ROWS + loadKey) * 8 + 5];
+#endif
+            if (steel_friction_load(P, w, 0, loadKey, rowLambda, rowBlockMeta) <= 0) record.meta.x = 0;
             continue;
         }
         int first = record.meta.z;
@@ -4615,13 +4754,19 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         FrictionPairContacts p =
             steel_friction_pair_contacts(staged[pair], pairBodyA[pair], pairBodyB[pair], bodyRadius);
         FrictionRegions regions;
-        steel_newton_friction_plan(P, p, regions);
+        steel_newton_friction_plan(P, p, regions, staged[pair]);
         float2 angular =
             steel_free_rigid_angular(P, staged[pair], pairBodyA[pair], pairBodyB[pair], bodyAngular, staticAngular);
         int angularRows = (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0);
         int rows = p.count;
         for (int region = 0; region < regions.count; region++)
-            rows += 2 * regions.anchors[region] + (regions.anchors[region] > 0 ? angularRows : 0);
+            rows += 2 * regions.anchors[region] +
+#if STEEL_COMPOUND_PATCH
+                (regions.compound ? regions.angularAnchor[region] >= 0 : regions.anchors[region] > 0)
+#else
+                (regions.anchors[region] > 0)
+#endif
+                * angularRows;
         pairWrench[pair] = 0;
         pairRowCount[pair] = rows;
 #if STEEL_FAMILY_CAPACITY
@@ -4630,6 +4775,9 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         for (int r = 0; r < regions.count; r++) {
             int first = regions.anchors[r] > 0 ? regions.anchorContact[2 * r] : -1;
             if (regions.anchors[r] == 2) first = min(first, regions.anchorContact[2 * r + 1]);
+#if STEEL_COMPOUND_PATCH
+            if (regions.compound) first = regions.angularAnchor[r];
+#endif
             for (int k = regions.start[r]; k < regions.start[r + 1]; k++) {
                 const int c = regions.order[k];
                 uint width = 1;
@@ -4772,7 +4920,8 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
     for (int pair = worldPairStart[w]; pair < worldPairStart[w + 1]; pair++) {
         int need = pairRowCount[pair];
         demanded += need;
-        pairRowOffset[pair] = -1;
+        // -1 denotes an empty manifold. -2 keeps unallocated witnesses available for patch history.
+        pairRowOffset[pair] = need > 0 && P.newtonFriction == 2 ? -2 : -1;
 #if STEEL_FAMILY_CAPACITY
         const int a = pairA[pair], b = pairB[pair];
         const int ja = a >= 0 ? bodyJoint[a] : -1, jb = b >= 0 ? bodyJoint[b] : -1;
@@ -6417,7 +6566,12 @@ struct SteelMinorI {
 struct SteelMinorMeta {
     const device int* data;
     uint worlds;
-    int operator[](uint index) const { return data[(index & 7u) * worlds * MAX_ROWS + steel_minor(index >> 3, worlds)]; }
+#if STEEL_COMPOUND_PATCH
+    const device int* unpacked;
+    int normalLink(uint i) const { return unpacked[i]; }
+#endif
+    int operator[](uint index) const {
+        return data[(index & 7u) * worlds * MAX_ROWS + steel_minor(index >> 3, worlds)]; }
 };
 struct SteelMinorEntries {
     const device float2* data;
@@ -8545,7 +8699,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_MINOR_ROWS
     const uint W = P.worldCount, rows = W * MAX_ROWS;
-    const SteelMinorMeta solveMeta = {packedMeta, W};
+    const SteelMinorMeta solveMeta = {packedMeta, W
+#if STEEL_COMPOUND_PATCH
+        , rowBlockMeta
+#endif
+    };
     const SteelMinorEntries solveRows = {packedEntries, W};
     const SteelMinorF solveDiag = {packedFloats, W}, solveRhs = {packedFloats + rows, W},
                       solveMu = {packedFloats + 2 * rows, W}, solveStaticMu = {packedFloats + 3 * rows, W};

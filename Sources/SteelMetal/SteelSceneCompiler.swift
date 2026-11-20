@@ -1055,6 +1055,7 @@ public enum SteelSceneCompiler {
             }
             return localOfScene[collider.body] ?? -1
         }
+        model.setContactPatchLeaves(from: scene)
         model.setContactReductionMaterials(scene.colliders.map { c in
             SteelContactReductionMaterial(friction: c.friction, dynamicFriction: c.dynamicFriction,
                                           restitution: c.restitution, angular: .init(SIMD2(c.torsionalFriction, 0)))

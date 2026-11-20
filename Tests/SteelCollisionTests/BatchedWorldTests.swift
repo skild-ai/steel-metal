@@ -82,6 +82,28 @@ final class BatchedWorldTests: XCTestCase {
         XCTAssertEqual(try worldsTouching(2), [0, 1])
     }
 
+    func testRawHullDonorKeepsItsAuthoredOriginWhenCopiedAndMoved() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "off-origin raw hull")
+        CollisionTestSupport.addGround(&scene)
+        let body = scene.addBody(size: F3(repeating: 0.04), density: 100, friction: 0.5,
+                                 position: F3(0, 0, 0.2), shape: .sphere)
+        let leaf = scene.addConvexCollider(body: body,
+            vertices: CollisionTestSupport.boxHull(F3(repeating: 0.05)).map { $0 - F3(0, 0, 0.16) },
+            localPosition: F3(0, 0, 1))
+        let gpu = try RigidContactGPUProducer(scene: scene)
+        func touchesGround() throws -> Bool {
+            let stream = try gpu.detectRigidContacts(capacity: 32)
+            return stream.records.prefix(stream.count).contains { ($0.shapeA == 0 && $0.shapeB == 1) || ($0.shapeA == 1 && $0.shapeB == 0) }
+        }
+        XCTAssertFalse(try touchesGround())
+        try gpu.setRigidContactGeometry(shape: 1, source: leaf, pose: nil, worlds: nil)
+        XCTAssertTrue(try touchesGround())
+        let raised = Transform(position: F3(0, 0, 0.2), rotation: CollisionTestSupport.identity)
+        try gpu.setRigidContactGeometry(shape: 1, source: nil, pose: raised, worlds: nil)
+        XCTAssertFalse(try touchesGround())
+    }
+
     func testWorldsAreIndependentOnBothProducers() throws {
         try CollisionTestSupport.requireMetal()
         let (scene, identities) = Self.batchedScene()

@@ -25,6 +25,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     /// is a load error. (`contact_gap_gate`, `contact_friction_gap_max` and
     /// `joint_limit_activation_gap` may also be null, meaning "off".)
     public static let knownOptions: [String: ValueType] = [
+        "solve_mode": .string, "articulated_contact_response": .string,
         "substeps": .integer, "iterations": .integer, "velocity_iterations": .integer,
         "enable_joint_limits": .bool, "enable_joint_friction": .bool, "enable_joint_velocity_limits": .bool,
         "fuse_joint_velocity_limits": .bool,

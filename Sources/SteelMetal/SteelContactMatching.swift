@@ -172,17 +172,16 @@ struct SteelMatchParameters {
     var bodyFrame: UInt32
 }
 
-final class SteelContactMatcher {
+class SteelMatchHistory {
     // GPU ABI in ContactMatching.metal: nine 16-byte records per contact.
     static let words = 36
     let frames, heads: [MTLBuffer]
-    private let clear, index, probe, resolve, rebase: MTLComputePipelineState
     var current = 0
     var parameters: SteelMatchParameters
     let capacity: Int
     private let storesWarmImpulses: Bool
 
-    init(device: MTLDevice, capacity: Int, options: SteelOptions, storesWarmImpulses: Bool) throws {
+    init(device: MTLDevice, capacity: Int, options: SteelOptions, storesWarmImpulses: Bool = true) throws {
         self.capacity = capacity
         self.storesWarmImpulses = storesWarmImpulses
         guard capacity > 0, capacity <= min(Int(Int32.max) / 2, device.maxBufferLength / (Self.words * 4)) else {
@@ -199,13 +198,86 @@ final class SteelContactMatcher {
         }
         frames = try (0..<2).map { _ in try make(capacity * Self.words * 4) }
         heads = try (0..<2).map { _ in try make(capacity * 4) }
-        let lib = try device.makeLibrary(source: SteelShaderResources.source("ContactMatchingTypes") + "\n" + SteelShaderResources.source("ContactMatching"), options: nil)
+    }
+
+    func reset(worlds: Set<Int>? = nil, shapes: Set<Int>? = nil) {
+        for frame in frames {
+            let p = frame.contents().assumingMemoryBound(to: UInt32.self)
+            for i in 0..<capacity where p[i * Self.words] != 0 &&
+                (worlds == nil || worlds!.contains(Int(p[i * Self.words]) - 1)) &&
+                (shapes == nil || shapes!.contains(Int(p[i * Self.words + 1])) || shapes!.contains(Int(p[i * Self.words + 2]))) {
+                p[i * Self.words] = 0
+            }
+        }
+    }
+
+    func invalidate(_ edit: SteelEditedContactHistory, worlds: Set<Int>, slots: Range<Int>? = nil) {
+        guard edit.retireWitnesses || storesWarmImpulses else { return }
+        for frame in frames {
+            let p = frame.contents().assumingMemoryBound(to: UInt32.self)
+            for i in slots ?? 0..<capacity {
+                let row = p + i * Self.words
+                guard row[0] != 0, worlds.contains(Int(row[0]) - 1),
+                      edit.affects(Int(row[1]), Int(row[2])) else { continue }
+                if edit.retireWitnesses { row[0] = 0 }
+                else { memset(row + 28, 0, 3 * MemoryLayout<Float>.stride) } // MatchSample.impulse.xyz
+            }
+        }
+    }
+
+    /// A colored detector can keep either generation independently for each batch plane.
+    func report(contactsPerBatch: Int, currentFrames: [Int]) -> SteelContactMatchReport {
+        let planes = frames.map { $0.contents().assumingMemoryBound(to: UInt32.self) }
+        func sample(_ slot: Int, previous: Bool) -> UnsafeMutablePointer<UInt32> {
+            let frame = currentFrames[slot / contactsPerBatch]
+            return planes[previous ? 1 - frame : frame] + slot * Self.words
+        }
+        func slots(previous: Bool) -> [Int] {
+            (0..<capacity).filter { sample($0, previous: previous)[0] != 0 }.sorted { a, b in
+                let left = sample(a, previous: previous), right = sample(b, previous: previous)
+                for lane in 0..<4 where left[lane] != right[lane] { return left[lane] < right[lane] }
+                return a < b
+            }
+        }
+        let previous = slots(previous: true), current = slots(previous: false)
+        let oldRanks = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element, $0.offset) })
+        var retained = Set<Int>()
+        func row(_ p: UnsafeMutablePointer<UInt32>, _ index: Int, _ match: Int) -> SteelContactMatch {
+            SteelContactMatch(world: Int(p[0])-1, shapeA: Int(Int32(bitPattern: p[1])), shapeB: Int(Int32(bitPattern: p[2])),
+                index: index, previousIndex: match, feature: p[3])
+        }
+        var report = SteelContactMatchReport()
+        for (i, slot) in current.enumerated() {
+            let entry = sample(slot, previous: false)
+            let local = Int(Int32(bitPattern: entry[34]))
+            let target = local < 0 ? local : slot / contactsPerBatch * contactsPerBatch + local
+            if target >= 0 { retained.insert(target) }
+            report.current.append(row(entry, i, oldRanks[target] ?? min(-1, target)))
+        }
+        for (i, slot) in previous.enumerated() where !retained.contains(slot) {
+            report.broken.append(row(sample(slot, previous: true), i, -2))
+        }
+        return report
+    }
+}
+
+final class SteelContactMatcher: SteelMatchHistory {
+    private let clear, index, probe, resolve, rebase: MTLComputePipelineState
+
+    override init(device: MTLDevice, capacity: Int, options: SteelOptions, storesWarmImpulses: Bool = true) throws {
+        let sources = try ["ContactMatchingTypes", "ContactMatchSearch", "ContactMatching"].map(SteelShaderResources.source)
+        let lib = try device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: lib.makeFunction(name: name)!)
         }
         clear = try pipeline("match_clear"); index = try pipeline("match_index")
         rebase = try pipeline("match_rebase")
         probe = try pipeline("match_probe"); resolve = try pipeline("match_resolve")
+        try super.init(device: device, capacity: capacity, options: options, storesWarmImpulses: storesWarmImpulses)
+    }
+
+    func report() -> SteelContactMatchReport {
+        report(contactsPerBatch: capacity, currentFrames: [current])
     }
 
     func begin(_ encoder: MTLComputeCommandEncoder) {
@@ -236,62 +308,5 @@ final class SteelContactMatcher {
         }
         e.dispatchThreads(MTLSize(width: capacity, height: 1, depth: 1),
                           threadsPerThreadgroup: MTLSize(width: min(128, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-    }
-
-    func reset(worlds: Set<Int>? = nil, shapes: Set<Int>? = nil) {
-        for frame in frames {
-            let p = frame.contents().assumingMemoryBound(to: UInt32.self)
-            for i in 0..<capacity where p[i * Self.words] != 0 &&
-                (worlds == nil || worlds!.contains(Int(p[i * Self.words]) - 1)) &&
-                (shapes == nil || shapes!.contains(Int(p[i * Self.words + 1])) || shapes!.contains(Int(p[i * Self.words + 2]))) {
-                p[i * Self.words] = 0
-            }
-        }
-    }
-
-    func invalidate(_ edit: SteelEditedContactHistory, worlds: Set<Int>, slots: Range<Int>? = nil) {
-        guard edit.retireWitnesses || storesWarmImpulses else { return }
-        for frame in frames {
-            let p = frame.contents().assumingMemoryBound(to: UInt32.self)
-            for i in slots ?? 0..<capacity {
-                let row = p + i * Self.words
-                guard row[0] != 0, worlds.contains(Int(row[0]) - 1),
-                      edit.affects(Int(row[1]), Int(row[2])) else { continue }
-                if edit.retireWitnesses { row[0] = 0 }
-                else { memset(row + 28, 0, 3 * MemoryLayout<Float>.stride) } // MatchSample.impulse.xyz
-            }
-        }
-    }
-
-    func report() -> SteelContactMatchReport {
-        let old = frames[1-current].contents().assumingMemoryBound(to: UInt32.self)
-        let new = frames[current].contents().assumingMemoryBound(to: UInt32.self)
-        func slots(_ p: UnsafeMutablePointer<UInt32>) -> [Int] {
-            (0..<capacity).filter { p[Self.words * $0] != 0 }.sorted { a, b in
-                for lane in 0..<4 {
-                    let x = p[Self.words * a + lane], y = p[Self.words * b + lane]
-                    if x != y { return x < y }
-                }
-                return a < b
-            }
-        }
-        let previous = slots(old), current = slots(new)
-        let oldRanks = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element, $0.offset) })
-        var retained = Set<Int>()
-        func row(_ p: UnsafeMutablePointer<UInt32>, _ slot: Int, _ index: Int, _ match: Int) -> SteelContactMatch {
-            let base = Self.words * slot
-            return SteelContactMatch(world: Int(p[base])-1, shapeA: Int(Int32(bitPattern: p[base+1])), shapeB: Int(Int32(bitPattern: p[base+2])),
-                index: index, previousIndex: match, feature: p[base+3])
-        }
-        var report = SteelContactMatchReport()
-        for (i, slot) in current.enumerated() {
-            let target = Int(Int32(bitPattern: new[Self.words * slot + 34]))
-            if target >= 0 { retained.insert(target) }
-            report.current.append(row(new, slot, i, oldRanks[target] ?? min(-1, target)))
-        }
-        for (i, slot) in previous.enumerated() where !retained.contains(slot) {
-            report.broken.append(row(old, slot, i, -2))
-        }
-        return report
     }
 }

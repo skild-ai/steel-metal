@@ -252,7 +252,7 @@ struct Prepare {
                 art[o + DHDR + 3u * NDA + r * NDA + k] = y[k];
                 diagonal += J[r * NDA + k] * y[k];
             }
-            art[o + 5u + r] = diagonal > 1e-12f ? 1.0f / diagonal : 0.0f;
+            art[o + 5u + r] = diagonal > 1e-12f && diagonal + F_CFM > 0 ? 1.0f / (diagonal + F_CFM) : 0.0f;
         }
         art[o] = float(articulation);
         art[o + 1u] = 0;
@@ -508,7 +508,7 @@ struct Prepare {
         const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
         const Bodies table = bodies();
         const bool articulated = (a >= 0 && table.kind(a) >= 2u) || (b >= 0 && table.kind(b) >= 2u);
-        uint head = end, tail = end, patch = end;
+        uint head = end, tail = end;
         for (uint i = first; i < end; ++i) {
             const uint o = i * ROWS;
             rows[o + TO + 5u] = float4(end, end, i, end);
@@ -517,7 +517,13 @@ struct Prepare {
             const bool touching = rows[o + 6u].w <= 1.0e-5f;
             const bool pooled = PATCH && rows[o + PO].w != 1;
             if (!pooled && (!touching || rows[o + TO + 3u].w <= 0 || rows[o + 2u].w <= 0)) continue;
-            uint group = pooled ? patch : end;
+            uint group = end;
+            if (pooled) {
+                const uint owner = patch_owner(rows[o+PO+3u]);
+                for (uint g=head; g<end; g=uint(rows[g*ROWS+TO+5u].x)) {
+                    if (patch_owner(rows[g*ROWS+PO+3u])==owner) { group=g; break; }
+                }
+            }
             if (!PATCH) {
                 const uint c = contact_of_row(i, unit);
                 const uint2 shapes = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]).words.yz;
@@ -540,7 +546,6 @@ struct Prepare {
                 if (tail == end) head = i;
                 else rows[tail * ROWS + TO + 5u].x = float(i);
                 tail = i;
-                if (pooled) patch = i;
             } else {
                 const uint last = uint(rows[group * ROWS + TO + 5u].z);
                 rows[last * ROWS + TO + 5u].y = float(i);
@@ -592,9 +597,15 @@ struct Prepare {
         rows[first * ROWS + TO + 5u].w = float(active);
     }
 
+    // Each body pair exclusively owns its contiguous values for the duration of
+    // prepare. Only the open-addressed directory and the point-warmstart table
+    // need atomics. Ordinary reads let the shader coalesce history vectors.
+    device uint* history_values() const { return reinterpret_cast<device uint*>(warm); }
+    uint history_word(uint i) const { return history_values()[i]; }
+    void set_history(uint i, uint v) { history_values()[i] = v; }
+    float3 history_vector(uint i) const { return float3(*reinterpret_cast<device packed_float3*>(history_values()+i)); }
     struct PreviousAnchor {
         float3 center, separation, error, normal, support;
-        float2 mu;
         uint2 shapes;
     };
 
@@ -603,24 +614,56 @@ struct Prepare {
         return poses[P_BODY + 2u * uint(body)].xyz + rotate(poses[P_BODY + 2u * uint(body) + 1u], local);
     }
 
-    uint previous_anchor(uint pair, uint index) const {
-        const uint key = anchor_hash(pair, index);
-        uint h = key % AH;
-        for (uint probe = 0; probe < AH; probe++, h = (h + 1u) % AH) {
-            const uint found = warm_word(AK + params.parity * AH + h);
-            if (!found) break;
-            const uint vo = AV + (params.parity * AH + h) * AVN;
-            if (found == key && warm_word(vo) == pair && (warm_word(vo + 1u) & 1u) == index) return h;
+    uint2 previous_patch(uint pair) const {
+        uint h = hash(pair) % AH;
+        for (uint probe = 0; probe < AH; ++probe, h = (h + 1u) % AH) {
+            const uint entry = warm_word(AK + params.parity * AH + h);
+            if (!entry) break;
+            const uint vo = patch_record(params.parity, entry - 1u);
+            if (history_word(vo) == pair) return uint2(entry - 1u, history_word(vo + 25u));
         }
-        return AH;
+        return uint2(0);
+    }
+
+    void publish_patch(uint pair, uint first) {
+        uint h = hash(pair) % AH;
+        for (uint probe = 0; probe < AH;) {
+            uint empty = 0;
+            if (atomic_compare_exchange_weak_explicit(warm + AK + (1u - params.parity) * AH + h,
+                    &empty, first + 1u, memory_order_relaxed, memory_order_relaxed)) return;
+            if (empty != 0u) { ++probe; h = (h + 1u) % AH; }
+        }
+    }
+
+    float patch_shape_radius(uint shape) const {
+        return scene_f[SF_PATCH_RADIUS + shape / 4u][shape % 4u];
+    }
+
+    bool patch_shapes_adjacent(uint sa, uint sb, int body) const {
+        if (sa == sb) return true;
+        if (body < 0) return false; // Newton's pair key distinguishes each world shape.
+        const float r = patch_shape_radius(sa) + patch_shape_radius(sb);
+        const float3 delta = scene_f[SF_SHAPE + sa * 7u + 1u].xyz - scene_f[SF_SHAPE + sb * 7u + 1u].xyz;
+        return friction_anchor::adjacent(delta, r);
+    }
+
+    uint2 patch_shapes(uint c) const {
+        const auto ids=ManifoldContactIDs::from_storage(contacts[5u*c+2u]);
+        const uint2 shapes=ids.words.yz;
+        // Detector feature IDs retain query order while its normal, body pair and raw
+        // friction pair follow body order. Attach history geometry to that same body.
+        return int(scene_f[SF_SHAPE+7u*shapes.x].x)==ids.a() ? shapes : shapes.yx;
+    }
+    bool patch_adjacent(uint2 s, uint2 t, int a, int b) const {
+        return patch_shapes_adjacent(s.x, t.x, a) && patch_shapes_adjacent(s.y, t.y, b);
     }
 
     // The two material anchors start at the same world location. Store one local
     // anchor and reconstruct the second from the previous poses; their two real
     // support witnesses are independent and stored in their own body frames.
     PreviousAnchor read_anchor(uint h, int a, int b, float4 qa) const {
-        const uint vo = AV + (params.parity * AH + h) * AVN;
-        const float3 local = warm_vector(vo + 2u);
+        const uint vo = patch_record(params.parity, h);
+        const float3 local = history_vector(vo + 2u);
         const float3 pa = anchor_world(a, local);
         float3 previous = local;
         if (a >= 0) previous = poses[P_PREV + 2u * uint(a)].xyz
@@ -631,11 +674,93 @@ struct Prepare {
                                              previous - poses[P_PREV + 2u * uint(b)].xyz);
             pb = anchor_world(b, lb);
         }
-        return {0.5f * (pa + pb), pb - pa, rotate(qa, warm_vector(vo + 5u)), rotate(qa, warm_vector(vo + 11u)),
-                anchor_world(b, warm_vector(vo + 17u)) - anchor_world(a, warm_vector(vo + 14u)),
-                as_type<float2>(uint2(warm_word(vo + 22u), warm_word(vo + 23u))),
-                uint2(warm_word(vo + 20u), warm_word(vo + 21u))};
+        return {0.5f * (pa + pb), pb - pa, rotate(qa, history_vector(vo + 5u)), rotate(qa, history_vector(vo + 11u)),
+                anchor_world(b, history_vector(vo + 17u)) - anchor_world(a, history_vector(vo + 14u)),
+                uint2(history_word(vo + 20u), history_word(vo + 21u))};
     }
+
+    // Reduction has released S_SLOT's 26 words per witness before build_rows runs.
+    // Use its first 15 words to transform each old sticking spring once in parallel
+    // across the current pair's witness lanes. Both frame generations stay immutable
+    // here. Rows losing their family reservation can still match this geometry.
+    struct PreviousGeometry { packed_float3 center, separation, error, normal, support; };
+    device PreviousGeometry* previous_geometry(uint index) const {
+        return reinterpret_cast<device PreviousGeometry*>(schedule + S_SLOT + index * 26u);
+    }
+    void cache_previous(uint row, uint unit) {
+        const uint count=unit_size(unit);
+        if (count<8u) return;
+        const uint pair=unit_pair(unit), begin=unit_start(unit);
+        const int a=int(pair & 0xffffu)-1,b=int(pair >> 16)-1;
+        const uint2 range=previous_patch(pair);
+        const float4 qa=a>=0?poses[P_BODY+uint(a)*2u+1u]:float4(0,0,0,1);
+        for (uint i=range.x + row-begin; i<range.y; i+=count) {
+            if (!(history_word(patch_record(params.parity,i)+1u) & patch_valid)) continue;
+            const auto value=read_anchor(i,a,b,qa);
+            *previous_geometry(i) = {packed_float3(value.center),packed_float3(value.separation),
+                packed_float3(value.error),packed_float3(value.normal),packed_float3(value.support)};
+        }
+    }
+    PreviousAnchor previous_anchor(uint i, int a, int b,float4 qa,bool cached) const {
+        if (!cached) return read_anchor(i,a,b,qa);
+        const auto v=*previous_geometry(i);
+        return {float3(v.center),float3(v.separation),float3(v.error),float3(v.normal),float3(v.support),read_patch_shapes(params.parity,i)};
+    }
+
+    // The narrow phase's directional reduction has finished using S_SLOT. For
+    // compact compounds each witness lane now checks its seed's geometric gates
+    // and bounding-sphere adjacencies. The pair lane can then flood the exact
+    // connected component with integer masks, retaining ordered region ownership.
+    bool parallel_compound(uint count) const { return count > 6u && count <= 32u; }
+    uint graph_word(uint row) const { return S_SLOT + row*26u + 24u; }
+    void cache_connections(uint row,uint unit) {
+        const uint count=unit_size(unit);
+        if (!parallel_compound(count)) return;
+        const uint start=unit_start(unit), seed=contact_of_row(row,unit);
+        const auto ids=ManifoldContactIDs::from_storage(contacts[seed*5u+2u]);
+        const Bodies table=bodies();
+        const int a=ids.a(),b=ids.b();
+        const bool angular=ANG && (a<0 || table.kind(a)<2u) && (b<0 || table.kind(b)<2u);
+        const float r=max(min(table.patch_radius(a),table.patch_radius(b)),friction_anchor::minimum_radius);
+        const float2 mu=shape_friction(seed), am=angular?contacts[seed*5u+3u].yz:float2(0);
+        const float3 normal=contacts[seed*5u+1u].xyz,point=contacts[seed*5u].xyz;
+        const uint kept=S_KEPT+load(schedule+S_OSTART+unit);
+        uint compatible=0, adjacent=0;
+        for(uint k=0;k<count;++k){
+            const uint c=load(schedule+kept+k);
+            if(contacts[c*5u].w>contacts[MAXC*5u+c].z)continue;
+            const uint bit=1u<<k;
+            if(friction_anchor::region(contacts[c*5u+1u].xyz,normal,contacts[c*5u].xyz-point,shape_friction(c),mu,
+                    angular?contacts[c*5u+3u].yz:float2(0),am,r)) compatible|=bit;
+            if(patch_adjacent(patch_shapes(seed),patch_shapes(c),a,b)) adjacent|=bit;
+        }
+        store(schedule+graph_word(row),compatible);
+        store(schedule+graph_word(row)+1u,adjacent);
+    }
+
+    struct PatchContacts {
+        thread Prepare& p;
+        uint kept;
+        int a,b;
+        float gap_limit;
+        bool free_angular;
+        uint contact(uint i) const { return load(p.schedule + kept + i); }
+        uint2 shapes(uint i) const { return p.patch_shapes(contact(i)); }
+        float2 mu(uint i) const { return p.shape_friction(contact(i)); }
+        float2 angular(uint i) const { return free_angular ? p.contacts[5u*contact(i)+3u].yz : float2(0); }
+        float3 normal(uint i) const { return p.rows[i*ROWS].xyz; }
+        float3 center(uint i) const { return p.rows[i*ROWS+PO+2u].xyz; }
+        float gap(uint i) const { return p.rows[i*ROWS+PO+2u].w; }
+        bool eligible(uint i) const { return gap(i)<=gap_limit; }
+        bool adjacent(uint2 s, uint2 t) const { return p.patch_adjacent(s,t,a,b); }
+        uint owner(uint i) const { return as_type<uint>(p.rows[i*ROWS+PO+3u].x); }
+        bool available(uint i) const {
+            return owner(i) == MAXC;
+        }
+        void claim(uint i, uint seed) { p.rows[i*ROWS+PO+3u].x=as_type<float>(seed); }
+        uint next(uint i) const { return as_type<uint>(p.rows[i*ROWS+PO+3u].y); }
+        void link(uint i,uint next) { p.rows[i*ROWS+PO+3u].y=as_type<float>(next); }
+    };
 
     // Persistent friction patches. A unit's coplanar contacts with agreeing normals and materials
     // form a region; the region's friction acts at one or two anchors that share its load, and each
@@ -660,147 +785,137 @@ struct Prepare {
             cb = poses[P_BODY + uint(b) * 2u].xyz;
         }
         const Bodies table = bodies();
-        const float r = max(min(table.radius(a), table.radius(b)), friction_anchor::minimum_radius);
-        // build_row stores the contact midpoint and signed gap together. An anchor
-        // replaces them with its displacement and friction limit after these scans.
-        uint seed = first_row;
-        float nearest = 1e30f;
-        for (uint i = first_row; i < end; i++) {
-            if (rows[i * ROWS + PO].w != float(patch_inert)) {
-                nearest = min(nearest, rows[i * ROWS + PO + 2u].w);
-            }
-            if (rows[i * ROWS + 1u].w < rows[seed * ROWS + 1u].w) {
-                seed = i;
-            }
-        }
-        const float3 ns = rows[seed * ROWS].xyz;
+        const float r = max(min(table.patch_radius(a), table.patch_radius(b)), friction_anchor::minimum_radius);
         const uint kept = S_KEPT + load(&schedule[S_OSTART + unit]) - first_row;
-        const float2 mu_seed = shape_friction(load(&schedule[kept + seed]));
+        const uint2 previous = previous_patch(pair);
+        const uint next = 1u - params.parity;
+        const bool sleeping = pair_asleep(a, b);
+        bool repeat = sleeping;
+        uint old = previous.x;
+        float nearest = INFINITY;
+        uint2 first_shapes = patch_shapes(load(schedule + kept + first_row));
+        bool shared_static = false;
+        for (uint i = first_row; i < end; ++i) {
+            const uint c = load(schedule + kept + i), rec = patch_record(next, i);
+            const uint2 shapes = patch_shapes(c);
+            const bool present = contacts[5u*c].w <= contacts[MAXC*5u+c].z;
+            set_history(rec, pair);
+            set_history(rec + 1u, present ? patch_present : 0u);
+            set_history(rec + 20u, shapes.x); set_history(rec + 21u, shapes.y);
+            set_history(rec + 24u, MAXC); // region owner, or unassigned
+            rows[i*ROWS+PO+3u] = as_type<float4>(uint4(present ? uint(MAXC) : ~0u, end, MAXC, pair));
+            if (!present) continue;
+            nearest = min(nearest, contacts[5u*c].w);
+            shared_static |= (a < 0 && shapes.x != first_shapes.x) || (b < 0 && shapes.y != first_shapes.y);
+            if (repeat) {
+                while (old < previous.y && !(history_word(patch_record(params.parity,old)+1u) & patch_present)) ++old;
+                repeat = old < previous.y && all(read_patch_shapes(params.parity,old) == shapes);
+                if (repeat) {
+                    // Remember the new row for this old contact, so even an owner that is not an
+                    // anchor is remapped when another body pair changes the sorted offset.
+                    const uint flags = patch_record(params.parity,old) + 1u;
+                    set_history(flags, (history_word(flags) & patch_flags) | (i << patch_row_shift));
+                    ++old;
+                }
+            }
+        }
+        while (repeat && old < previous.y && !(history_word(patch_record(params.parity,old)+1u) & patch_present)) ++old;
+        repeat = repeat && old == previous.y;
+        set_history(patch_record(next, first_row) + 25u, end);
+        if (!rebuilding) publish_patch(pair, first_row);
+        if (repeat) {
+            // Repeated frozen pairs have no rows; copy the previously established spring unchanged.
+            old = previous.x;
+            for (uint i = first_row; i < end; ++i) {
+                const uint rec = patch_record(next,i);
+                if (!(history_word(rec+1u) & patch_present)) continue;
+                while (!(history_word(patch_record(params.parity,old)+1u) & patch_present)) ++old;
+                const uint prior = patch_record(params.parity,old++);
+                const uint owner = history_word(prior+24u);
+                if (owner < MAXC) set_history(rec+24u, history_word(patch_record(params.parity,owner)+1u) >> patch_row_shift);
+                if (!(history_word(prior+1u) & patch_valid)) continue;
+                for (uint w=2; w<24u; ++w) set_history(rec+w, history_word(prior+w));
+                set_history(rec+1u, patch_present | patch_valid);
+            }
+            return;
+        }
+        // Index the valid former anchors once, in contact order. Most old rows only
+        // supplied normals. The temporary high bits of their flags contain the next
+        // candidate, so each new anchor scans only previous springs in its body pair.
+        uint first_previous = previous.y;
+        for (uint j=previous.y; j>previous.x;) {
+            const uint f=patch_record(params.parity,--j)+1u;
+            const uint flags=history_word(f);
+            if (!(flags & patch_valid)) continue;
+            set_history(f,(flags & (patch_present|patch_valid)) | (first_previous << patch_row_shift));
+            first_previous=j;
+        }
+        uint groups = 0, claimed = 0u;
+        for (uint seed=first_row; seed<end; ++seed) {
+            if (as_type<uint>(rows[seed*ROWS+PO+3u].x)!=MAXC) continue;
+            ++groups;
+            const uint cseed = load(schedule + kept + seed);
+            const uint2 seed_shapes = patch_shapes(cseed);
+            const float2 mu_seed = shape_friction(cseed);
+            const bool free_angular = ANG && (a<0 || table.kind(a)<2u) && (b<0 || table.kind(b)<2u);
+            float pair_gap = nearest;
+            if (shared_static) {
+                pair_gap = INFINITY;
+                for (uint i=first_row; i<end; ++i) {
+                    const uint c=load(schedule+kept+i); const uint2 shapes=patch_shapes(c);
+                    if ((a>=0 || seed_shapes.x==shapes.x) && (b>=0 || seed_shapes.y==shapes.y)
+                        && (history_word(patch_record(next,i)+1u)&patch_present)) pair_gap=min(pair_gap,contacts[5u*c].w);
+                }
+            }
+            const float anchor_gap = min(max(pair_gap, 0.0f) + friction_anchor::touch_tolerance*r, params.friction_gap);
+            PatchContacts data{*this, kept, a, b, anchor_gap, free_angular};
+            uint members;
+            if (parallel_compound(n)) {
+                const uint bit=1u<<(seed-first_row);
+                uint mask=bit, wave=bit;
+                const uint allowed=load(schedule+graph_word(seed)) & ~claimed;
+                while(wave){
+                    const uint q=first_row+ctz(wave);
+                    wave&=wave-1u;
+                    const uint connected=load(schedule+graph_word(q)+1u) & allowed & ~mask;
+                    wave|=connected;mask|=connected;
+                }
+                claimed|=mask;
+                uint tail=seed;
+                data.claim(seed,seed);
+                for(uint rest=mask & ~bit;rest;rest&=rest-1u){
+                    const uint m=first_row+ctz(rest);data.claim(m,seed);data.link(tail,m);tail=m;
+                }
+                data.link(tail,end);
+                members=mask>>(seed-first_row);
+            }else members=friction_anchor::flood(data, seed, end, r);
+            const auto footprint=friction_anchor::footprint(data, seed, end, r, members);
+            for (uint i=seed; i<end; i=data.next(i)) {
+                const uint o=i*ROWS;
+                set_history(patch_record(next,i)+24u,seed);
+                rows[o+PO].w=0;
+                if (!data.eligible(i)) { rows[o+2u].w=0; rows[o+6u].yz=0; }
+            }
+            build_region(footprint,seed,end,kept,pair,a,b,ca,cb,qa,r,mu_seed,uint2(first_previous,previous.y),n>=8u);
+        }
+        if (groups>1u) {
+            for (uint i=first_row; i<end; ++i) rows[i*ROWS+PO+3u].x=as_type<float>(as_type<uint>(rows[i*ROWS+PO+3u].x)|patch_multi);
+        }
+    }
 
-        // Region members lose their own friction; the first anchor is the lexicographically
-        // smallest point. Steel's region rule: agreeing normal and shape coefficients, coplanar
-        // with the seed and within two body radii.
-        const float anchor_gap = min(max(nearest, 0.0f) + friction_anchor::touch_tolerance * r, float(params.friction_gap));
-        uint first = end;
-        for (uint i = first_row; i < end; i++) {
-            const uint o = i * ROWS;
-            const bool eligible = rows[i * ROWS + PO + 2u].w <= anchor_gap;
-            if (!eligible && rows[o + PO].w != float(patch_inert)) {
-                rows[o + 2u].w = 0;
-                rows[o + 6u].yz = 0;
-            }
-            const float3 from_seed = rows[o + PO + 2u].xyz - rows[seed * ROWS + PO + 2u].xyz;
-            if (rows[o + PO].w == float(patch_inert) || dot(rows[o].xyz, ns) < friction_anchor::normal_cosine
-                || any(shape_friction(load(&schedule[kept + i])) != mu_seed) || abs(dot(from_seed, ns)) > friction_anchor::plane_offset * r
-                || length_squared(from_seed) > friction_anchor::radius_squared * r * r) {
-                continue;
-            }
-            rows[o + PO].w = 0;
-            if (!eligible) continue;
-            if (first == end) first = i;
-            const float3 p = rows[o + PO + 2u].xyz, pf = rows[first * ROWS + PO + 2u].xyz;
-            if (p.x < pf.x || (p.x == pf.x && (p.y < pf.y || (p.y == pf.y && p.z < pf.z)))) {
-                first = i;
-            }
-        }
-        const bool carry_only = first == end;
-        if (carry_only) {
-            if (rows[seed * ROWS + PO].w != 0) return;
-            first = seed;
-        }
-        const float3 pf = rows[first * ROWS + PO + 2u].xyz;
-        uint second = first;
-        float farthest = friction_anchor::two_anchor_span_squared * r * r;
-        for (uint i = first_row; i < end; i++) {
-            if (rows[i * ROWS + PO].w != 0 || (!carry_only && rows[i * ROWS + PO + 2u].w > anchor_gap)) {
-                continue;
-            }
-            const float3 d = rows[i * ROWS + PO + 2u].xyz - pf;
-            if (dot(d, d) > farthest) {
-                farthest = dot(d, d);
-                second = i;
-            }
-        }
-        const uint anchors = second != first ? 2u : 1u;
-        float3 loc0 = rows[first * ROWS + PO + 2u].xyz, loc1 = rows[second * ROWS + PO + 2u].xyz;
-        if (anchors == 2u && !carry_only) {
-            // Steel's placement: along the footprint's principal axis, each anchor at an axial
-            // extreme with the transverse offset and height of the members near that end (no
-            // diagonal couple on a strip).
-            float3 t0, t1;
-            contact_patch_basis(ns, t0, t1);
-            float sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, members = 0;
-            float3 sum = float3(0);
-            for (uint i = first_row; i < end; i++) {
-                if (rows[i * ROWS + PO].w != 0 || rows[i * ROWS + PO + 2u].w > anchor_gap) {
-                    continue;
-                }
-                const float3 pc = rows[i * ROWS + PO + 2u].xyz, d = pc - pf;
-                const float x = dot(d, t0), y = dot(d, t1);
-                sx += x;
-                sy += y;
-                sxx += x * x;
-                sxy += x * y;
-                syy += y * y;
-                sum += pc;
-                members += 1.0f;
-            }
-            const float xx = sxx - sx * sx / members, xy = sxy - sx * sy / members, yy = syy - sy * sy / members;
-            const float spread = sqrt((xx - yy) * (xx - yy) + 4.0f * xy * xy);
-            if (spread > friction_anchor::isotropic_spread * (xx + yy)) {
-                const float big = 0.5f * (xx + yy + spread);
-                float2 a2 = float2(xy, big - xx);
-                if (xx >= yy) {
-                    a2 = float2(big - yy, xy);
-                }
-                a2 = normalize(a2);
-                const float3 axis = a2.x * t0 + a2.y * t1;
-                float lo = 1e30f, hi = -1e30f;
-                for (uint i = first_row; i < end; i++) {
-                    if (rows[i * ROWS + PO].w != 0 || rows[i * ROWS + PO + 2u].w > anchor_gap) {
-                        continue;
-                    }
-                    const float pr = dot(rows[i * ROWS + PO + 2u].xyz - pf, axis);
-                    if (pr < lo) {
-                        lo = pr;
-                        first = i;
-                    }
-                    if (pr > hi) {
-                        hi = pr;
-                        second = i;
-                    }
-                }
-                const float3 centroid = sum / members;
-                loc0 = centroid + dot(rows[first * ROWS + PO + 2u].xyz - centroid, axis) * axis;
-                loc1 = centroid + dot(rows[second * ROWS + PO + 2u].xyz - centroid, axis) * axis;
-                const float3 across = normalize(cross(ns, axis));
-                const float tolerance = max(friction_anchor::support_edge_minimum * r, friction_anchor::support_edge_fraction * (hi - lo));
-                float3 e0 = float3(0), e1 = float3(0);
-                float c0 = 0, c1 = 0;
-                for (uint i = first_row; i < end; i++) {
-                    if (rows[i * ROWS + PO].w != 0 || rows[i * ROWS + PO + 2u].w > anchor_gap) {
-                        continue;
-                    }
-                    const float3 pc = rows[i * ROWS + PO + 2u].xyz;
-                    const float pr = dot(pc - pf, axis);
-                    if (pr <= lo + tolerance) {
-                        e0 += pc;
-                        c0 += 1.0f;
-                    }
-                    if (pr >= hi - tolerance) {
-                        e1 += pc;
-                        c1 += 1.0f;
-                    }
-                }
-                e0 /= max(c0, 1.0f);
-                e1 /= max(c1, 1.0f);
-                loc0 += dot(e0 - centroid, across) * across + dot(e0 - centroid, ns) * ns;
-                loc1 += dot(e1 - centroid, across) * across + dot(e1 - centroid, ns) * ns;
-            }
-        }
+    uint2 read_patch_shapes(uint generation, uint row) const {
+        const uint r=patch_record(generation,row);
+        return uint2(history_word(r+20u),history_word(r+21u));
+    }
+
+    void build_region(friction_anchor::Footprint footprint, uint seed, uint end, uint kept, uint pair,
+                      int a, int b, float3 ca, float3 cb, float4 qa, float r, float2 mu_seed, uint2 previous, bool cached) {
+        const uint first=footprint.first, second=footprint.second, anchors=footprint.count;
+        const bool carry_only=footprint.carry_only;
+        const float3 loc0=footprint.location0, loc1=footprint.location1;
         // Members keep no friction of their own; anchors keep their contact-matched warm start.
         float region_load = 0;
-        for (uint i = first_row; i < end; i++) {
+        for (uint i = seed; i < end; i = as_type<uint>(rows[i * ROWS + PO + 3u].y)) {
             if (rows[i * ROWS + PO].w != 0) {
                 continue;
             }
@@ -809,12 +924,6 @@ struct Prepare {
                 rows[i * ROWS + 6u] = float4(rows[i * ROWS + 6u].x, 0, 0, rows[i * ROWS + 6u].w);
             }
         }
-        const uint history[2] = {previous_anchor(pair, 0u), previous_anchor(pair, 1u)};
-        PreviousAnchor previous[2];
-        for (uint j = 0; j < 2u; ++j) {
-            if (history[j] != AH) previous[j] = read_anchor(history[j], a, b, qa);
-        }
-        uint used = AH;
         for (uint k = 0; k < anchors; k++) {
             const uint i = k == 1u ? second : first;
             const uint o = i * ROWS;
@@ -849,49 +958,49 @@ struct Prepare {
             float3 displacement = float3(0), impulse = float3(0);
             bool carried = false;
             const uint c = load(&schedule[kept + i]);
-            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
-            const uint sa = ids.words.y, sb = ids.words.z;
+            const uint2 shapes = patch_shapes(c);
+            const uint sa = shapes.x, sb = shapes.y;
             const float current_gap = rows[o + 6u].w;
             const float support_limit = max(0.0f, min(params.contact_gap,
                 scene_f[SF_SHAPE + sa * 7u].w + scene_f[SF_SHAPE + sb * 7u].w));
-            const float3 motion = history[0] != AH || history[1] != AH
-                ? anchor_motion(poses, b, location) - anchor_motion(poses, a, location) : float3(0);
-            bool same_pair[2] = {false, false};
-            uint chosen = 2u;
-            float best = 1e30f;
-            for (uint j = 0u; j < 2u; ++j) {
-                const uint h = history[j];
-                if (h == AH) continue;
-                const auto sample = previous[j];
-                if (dot(sample.normal, nn) < friction_anchor::normal_cosine) continue;
-                if (any(sample.mu != mu_seed) || (a < 0 && sample.shapes.x != sa)
-                    || (b < 0 && sample.shapes.y != sb)) continue;
-                same_pair[j] = true;
-                if (h == used) continue;
-                const float3 offset = sample.center - location;
-                const float distance = length_squared(offset);
-                if (friction_anchor::nearby(sample.separation, offset, nn, distance, best, r)
-                    && friction_anchor::within_support(dot(sample.support, nn), current_gap, support_limit, r, carry_only)
-                    && friction_anchor::carries(friction_anchor::transport(sample.error, sample.normal, nn), motion, nn, r)) {
-                    best = distance;
-                    chosen = j;
-                }
+            const float3 motion = previous.y > previous.x
+                ? anchor_motion(poses,b,location)-anchor_motion(poses,a,location) : float3(0);
+            uint chosen=MAXC; float best=INFINITY;
+            for (uint j=previous.x; j<previous.y; j=history_word(patch_record(params.parity,j)+1u) >> patch_row_shift) {
+                const uint rec=patch_record(params.parity,j);
+                if ((history_word(rec+1u) & patch_used) || any(as_type<float2>(uint2(history_word(rec+22u),history_word(rec+23u))) != mu_seed)) continue;
+                const auto sample=previous_anchor(j,a,b,qa,cached);
+                if (dot(sample.normal,nn)<friction_anchor::normal_cosine) continue;
+                const float3 offset=sample.center-location;
+                const float distance=length_squared(offset);
+                if (!friction_anchor::nearby(sample.separation,offset,nn,distance,best,r)
+                    || !friction_anchor::within_support(dot(sample.support,nn),current_gap,support_limit,r,carry_only)
+                    || !friction_anchor::carries(friction_anchor::transport(sample.error,sample.normal,nn),motion,nn,r)) continue;
+                bool adjacent=patch_adjacent(sample.shapes,shapes,a,b);
+                for (uint m=seed; !adjacent && m<end; m=as_type<uint>(rows[m*ROWS+PO+3u].y))
+                    adjacent=patch_adjacent(sample.shapes,patch_shapes(load(schedule+kept+m)),a,b);
+                if (adjacent) { best=distance; chosen=j; }
             }
-            if (chosen < 2u) {
-                const auto sample = previous[chosen];
-                used = history[chosen];
-                carried = true;
-                displacement = friction_anchor::transport(sample.error, sample.normal, nn);
-                const uint other = 1u - chosen;
-                if (same_pair[other]
-                    && friction_anchor::within_support(dot(previous[other].support, nn), current_gap, support_limit, r, false)) {
-                    const auto partner = previous[other];
-                    const float3 other_error = friction_anchor::transport(partner.error, partner.normal, nn);
-                    displacement = friction_anchor::resample(displacement, other_error, sample.center,
-                                                            partner.center, location, nn, r);
+            if (chosen<MAXC) {
+                const uint rec=patch_record(params.parity,chosen);
+                set_history(rec+1u,history_word(rec+1u)|patch_used);
+                const auto sample=previous_anchor(chosen,a,b,qa,cached);
+                const uint owner=history_word(rec+24u);
+                carried=true;
+                displacement=friction_anchor::transport(sample.error,sample.normal,nn);
+                for (uint j=previous.x; j<previous.y; j=history_word(patch_record(params.parity,j)+1u) >> patch_row_shift) {
+                    const uint other=patch_record(params.parity,j);
+                    if (j==chosen || !(history_word(other+1u)&patch_valid) || history_word(other+24u)!=owner) continue;
+                    const auto partner=previous_anchor(j,a,b,qa,cached);
+                    if (dot(partner.normal,nn)>=friction_anchor::normal_cosine
+                        && friction_anchor::within_support(dot(partner.support,nn),current_gap,support_limit,r,false)) {
+                        displacement=friction_anchor::resample(displacement,
+                            friction_anchor::transport(partner.error,partner.normal,nn),sample.center,partner.center,location,nn,r);
+                    }
+                    break;
                 }
-                displacement = friction_anchor::tangent(displacement + motion, nn);
-                impulse = rotate(qa, warm_vector(AV + (params.parity * AH + used) * AVN + 8u));
+                displacement=friction_anchor::tangent(displacement+motion,nn);
+                impulse=rotate(qa,history_vector(rec+8u));
             }
             if (carry_only && !carried) continue;
             // Warm start: the carried anchor impulse, else the contact's, projected onto the
@@ -907,13 +1016,13 @@ struct Prepare {
                 }
                 rows[o + 6u] = float4(rows[o + 6u].x, lw, rows[o + 6u].w);
             }
-            rows[o + PO] = float4(fra, carry_only ? float(patch_carried) : 2.0f);
+            rows[o + PO] = float4(fra, rows[o+1u].w == inert_bias ? float(patch_skipped) : (carry_only ? float(patch_carried) : 2.0f));
             // Retain the static leaf with the anchor so a later geometry edit can retire that surface.
             uint tag = k;
             if (a < 0 || b < 0) tag |= ((a < 0 ? sa : sb) + 1u) << 1u;
             rows[o + PO + 1u] = float4(frb, as_type<float>(tag));
             rows[o + PO + 2u] = float4(displacement, 0);
-            rows[o + PO + 3u] = as_type<float4>(uint4(sa, sb, used, pair));
+            rows[o + PO + 3u].z = as_type<float>(chosen);
         }
     }
     uint warm_word(uint o) const { return atomic_load_explicit(&warm[o], memory_order_relaxed); }
@@ -1478,7 +1587,7 @@ struct Prepare {
     // A row's role in its unit's friction patches, in the w of its first patch record: 0 a member
     // that carries no friction of its own, 1 a contact on its own, 2 an anchor, and patch_inert a
     // candidate that is not in contact.
-    enum : uint { patch_inert = 3u, patch_carried = 4u };
+    enum : uint { patch_inert = 3u, patch_carried = 4u, patch_skipped = 5u };
 
     // Whether a contact of the frame's list is within the gap its shapes allow in this substep
     // (ContactRefresh.metal keeps that gap after the contact records). The others are candidates:
@@ -1730,11 +1839,11 @@ struct Prepare {
                 KA[r * 3u + s] = dot(-directions[r], MA[s].angular) + dot(directions[r], MB[s].angular);
             }
         }
-        const float spin = max(KA[0], 1e-12f);
-        const float r00 = KA[4] + 1e-9f, r01 = 0.5f * (KA[5] + KA[7]), r11 = KA[8] + 1e-9f;
+        const float spin = KA[0] + F_CFM;
+        const float r00 = KA[4] + F_CFM + 1e-9f, r01 = 0.5f * (KA[5] + KA[7]), r11 = KA[8] + F_CFM + 1e-9f;
         const float rd = r00 * r11 - r01 * r01;
-        rows[o + row_angular] = float4(material.y, material.z, KA[0] > 1e-12f ? 1.0f / spin : 0.0f, 0);
-        rows[o + row_angular + 1u] = float4(r11 / rd, -r01 / rd, r00 / rd, 0);
+        rows[o + row_angular] = float4(material.y, material.z, KA[0] > 1e-12f && spin > 0 ? 1.0f / spin : 0.0f, 0);
+        rows[o + row_angular + 1u] = rd > 0 && r00 > 0 ? float4(r11 / rd, -r01 / rd, r00 / rd, 0) : float4(0);
         rows[o + row_angular + 2u] = float4(0);
         if (ANG_ART == 1u) {
             // The raw 5 x 5 response over (t1, t2, spin, roll 1, roll 2), upper triangle, for the
@@ -2601,7 +2710,9 @@ struct Prepare {
     void build_rows(uint first, uint stride) {
         const uint row_total = min(unit_start(load(&schedule[S_META])), uint(MAXC));
         for (uint row = first; row < row_total; row += stride) {
-            build_row(row, load(&schedule[S_RUNIT + row]));
+            const uint unit=load(&schedule[S_RUNIT + row]);
+            build_row(row,unit);
+            if (PATCH == 1u) {cache_previous(row,unit);cache_connections(row,unit);}
         }
     }
     // Every `stride`-th unit from `first`: its torsion row, or its friction patches.
@@ -2720,6 +2831,26 @@ struct Prepare {
         }
     }
 
+    // Reservation follows patch construction because the anchor count determines each
+    // block's width. Suppress a rejected row's response while keeping the spring that
+    // the geometry pass already established. A later active step can consume it.
+    void reject_contact_row(uint row) {
+        const uint unit = load(schedule + S_RUNIT + row);
+        if (PATCH == 0u) {
+            build_row(row, unit);
+            return;
+        }
+        device float4* patch = rows + row * ROWS + PO;
+        float4 lever = patch[0];
+        const float4 other = patch[1], displacement = patch[2], members = patch[3];
+        build_row(row, unit);
+        if (lever.w == 2.0f || lever.w == float(patch_carried)) lever.w = float(patch_skipped);
+        patch[0] = lever;
+        patch[1] = other;
+        patch[2] = displacement;
+        patch[3] = members;
+    }
+
     // PATCH and angular preparation have assigned each contact its scalar-row cost.
     // Compact dense contacts on the ordinary regroup pass; inactive unit rows keep
     // their stable slot but the solve recognizes their inert bias.
@@ -2753,7 +2884,7 @@ struct Prepare {
                 } else {
                     dropped[family] += width;
                     store(counters + FAMILY_STATUS + 18u + c, 1u);
-                    if (!dense) build_row(row, load(schedule + S_RUNIT + row));
+                    if (!dense) reject_contact_row(row);
                 }
             }
             reserve_velocity_rows(world, used, requested);

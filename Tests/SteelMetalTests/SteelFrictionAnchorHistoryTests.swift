@@ -139,6 +139,60 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
         }
     }
 
+    /// Read the production history after a completed step. Each record ends with
+    /// validity, region owner, allocated row and whether a previous anchor matched.
+    private func serialRecords(_ solver: SteelMetalSolver) -> [SIMD4<Int32>] {
+        let words = solver.bFrictionPatches.contents().assumingMemoryBound(to: SIMD4<Int32>.self)
+        return (0..<SteelMetalSolver.slotsPerPair).map { words[6 + $0 * 7 + 6] }.filter { $0.x != 0 }
+    }
+
+    func testFrozenSerialContactsRetainTheirAnchorsUntilWake() throws {
+        let m = model(), dt: Float = 1 / 240
+        var state = SteelState(model: m)
+        state.q[2] = 0.05
+        let serial = try SteelMetalSolver(model: m, options: settings)
+        serial.upload(state)
+        try serial.run(steps: 40, dt: dt)
+        XCTAssertEqual(serialRecords(serial).count, 2)
+        serial.options.sleepEnabled = true
+        serial.options.sleepSteps = 2
+        serial.options.sleepLinearSpeed = 0.2
+        serial.options.sleepAngularSpeed = 0.2
+        try serial.run(steps: 8, dt: dt)
+        XCTAssertEqual(serial.bArtAsleep.contents().load(as: UInt32.self), 1)
+        XCTAssertEqual(serial.bRowCount.contents().load(as: UInt32.self), 0)
+        let frozen = serialRecords(serial)
+        XCTAssertEqual(frozen.count, 2)
+        XCTAssertTrue(frozen.allSatisfy { $0.z == -1 })
+        serial.options.sleepEnabled = false
+        try serial.run(steps: 1, dt: dt)
+        let resumed = serialRecords(serial)
+        XCTAssertEqual(resumed.count, 2)
+        XCTAssertTrue(resumed.allSatisfy { $0.z >= 0 && $0.w == 1 }, "both anchors carried through sleep")
+        serial.download(into: &state)
+        XCTAssertEqual(state.q[2], 0.05, accuracy: 0.001)
+    }
+
+    func testCapacityRejectedSerialAnchorRetainsHistoryAndSurvivorUsesFullFriction() throws {
+        let m = model(), dt: Float = 1 / 240
+        var initial = SteelState(model: m)
+        initial.q[2] = 0.05
+        let capacity = SteelCapacity(constraintFamilies: .init(articulation: 4, freeBody: 4,
+                                                               warnConstraintOverflow: false))
+        let solver = try SteelMetalSolver(model: m, options: settings, capacity: capacity)
+        solver.upload(initial)
+        try solver.run(steps: 1, dt: dt)
+        let records = serialRecords(solver)
+        XCTAssertEqual(records.count, 2)
+        let survivor = try XCTUnwrap(records.first { $0.z >= 0 })
+        XCTAssertTrue(records.contains { $0.z == -1 }, "the second anchor has no allocated friction rows")
+        let mu = solver.bRowMu.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(mu[Int(survivor.z)], 0.7, accuracy: 1e-5)
+        try solver.run(steps: 1, dt: dt)
+        XCTAssertTrue(serialRecords(solver).contains { $0.z == -1 && $0.w == 1 },
+                      "a rejected contact still matches the preceding geometric support")
+    }
+
     private static let serialFixture = """
     kernel void set_anchor_case(device Params& p [[buffer(0)]], device FrictionPatchPair& h [[buffer(1)]],
         device int* meta [[buffer(3)]], device float* jacobian [[buffer(4)]], device float* mu [[buffer(5)]],
@@ -148,6 +202,7 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
         h.records[0].normal.z = 1; h.records[0].meta = int4(1, 0, 1, 0);
         meta[8 + 1] = 1; meta[8 + 5] = 9;  // normal rows 0 and 3
         jacobian[ROW_STRIDE] = 1; mu[1] = 0.5f;
+        impulse[4] = 14.0f; // another patch on the same body pair
         impulse[0] = test.z * 0.5f; impulse[3] = test.z * 0.5f; impulse[1] = test.x; speed[0] = test.y;
     }
     kernel void read_anchor_case(const device FrictionPatchPair& h [[buffer(0)]], device uint& value [[buffer(1)]]) {
@@ -160,16 +215,18 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
         device uint* schedule [[buffer(7)]], device float4* rows [[buffer(8)]], device float4* speeds [[buffer(14)]],
         device StepParams& p [[buffer(15)]], device SolveStep& step [[buffer(16)]], constant float4& test [[buffer(21)]]) {
         p.dt = 0.005f; step.color = wide_anchors; step.groups = 1;
-        scene[SF_BODY + 2u].w = 0.5f; poses[P_PREV + 1u].w = 1;
-        schedule[S_META] = 1; schedule[S_USTART + 1u] = 2;
+        scene[SF_PATCH_RADIUS + NS/4u][NS%4u] = 0.5f; poses[P_PREV + 1u].w = 1;
+        schedule[S_META] = 1; schedule[S_USTART + 1u] = 3;
         rows[0].z = 1; rows[1].x = 1; rows[2] = float4(0, 1, 0, 0.5f);
         rows[6] = float4(test.z * 0.5f, test.x, 0, 0); rows[ROWS + 6].x = test.z * 0.5f;
         rows[PO].w = 2; rows[PO + 2u].w = 2; // intentionally different from final radius
-        rows[PO + 3u].w = as_type<float>(1u << 16); speeds[0].x = test.y;
+        rows[PO+3u] = as_type<float4>(uint4(patch_multi,1,MAXC,1u << 16));
+        rows[ROWS+PO+3u].y=as_type<float>(3u);
+        rows[2u*ROWS+6u].x=14.0f; // unrelated patch, same unit
+        speeds[0].x = test.y;
     }
     kernel void read_anchor_case(const device uint* warm [[buffer(0)]], device uint& value [[buffer(1)]]) {
-        const uint h = anchor_hash(1u << 16, 0u) % AH;
-        value = warm[AK + AH + h];
+        value = warm[patch_record(1u,0u)+1u] & patch_valid;
     }
     """
 }

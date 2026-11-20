@@ -39,6 +39,54 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         return (try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false), state)
     }
 
+    func testColoredConstraintMixingForLimitedSliderAndFreeBody() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        body.angularDamping = 0
+        var stop = SteelJoint(type: .prismatic, parent: -1, child: 0)
+        stop.limitUpper = 0
+        var brake = SteelJoint(type: .prismatic, parent: -1, child: 0)
+        brake.friction = 1000
+        var free = body
+        free.maxLinearSpeed = 1
+        free.maxAngularSpeed = 1
+        let pair = SteelArticulation(bodies: [body, body], joints: [
+            SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0)),
+            SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(0, 1, 0))])
+        let trees = [SteelArticulation(bodies: [body], joints: [stop]), SteelArticulation(bodies: [body], joints: [brake]),
+                     SteelArticulation(bodies: [free], joints: [SteelJoint(type: .free, parent: -1, child: 0)]), pair]
+        var model = SteelModel(articulations: trees, worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        model.mimicConstraints = [.init(followerDof: 9, leaderDof: 8, followerCoordinate: 10, leaderCoordinate: 9,
+                                        offset: 0, scale: 1)]
+        var initial = SteelState(model: model)
+        initial.qd = [2, 2, 2, 0, 0, 2, 0, 0, 0, 2]
+        for (cfm, sequenced): (Float, Bool) in [(0, false), (1, false), (1, true)] {
+            var options = SteelOptions.newtonSteel
+            options.cfm = cfm
+            options.angularDamping = 0
+            options.iterations = 1
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "constraint mixing", model: model, state: initial, options: options,
+                                             frameDuration: 0.01, substeps: 1)
+            let packed = try ColoredScenePacker.pack(input, capacities: nil, sequenced: sequenced)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            var state = initial
+            solver.download(into: &state)
+            // Unit response. The position stop and brake target zero, and both free-body caps target one.
+            let step = 1 / (1 + cfm)
+            XCTAssertEqual(state.qd[0], 2 - 2 * step, accuracy: 1e-5)
+            XCTAssertEqual(state.qd[1], 2 - 2 * step, accuracy: 1e-5)
+            XCTAssertEqual(state.qd[2], 2 - step, accuracy: 1e-5)
+            XCTAssertEqual(state.qd[5], 2 - step, accuracy: 1e-5)
+            // The mimic links a two-kilogram parent axis to a one-kilogram child axis.
+            let mimicImpulse = 2 / (1.5 + cfm)
+            XCTAssertEqual(state.qd[8], 0.5 * mimicImpulse, accuracy: 1e-5)
+            XCTAssertEqual(state.qd[9], 2 - mimicImpulse, accuracy: 1e-5)
+        }
+    }
+
     func testMaskedSourceResetRefreshesOnlyItsMassFactor() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let arm = SteelArticulation(bodies: [body, body], joints: [

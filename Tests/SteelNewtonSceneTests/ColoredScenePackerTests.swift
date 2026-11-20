@@ -34,18 +34,27 @@ final class ColoredScenePackerTests: XCTestCase {
             FileManager.default.fileExists(atPath: root.appendingPathComponent($0 + "/manifest.json").path)
         }
         XCTAssertFalse(names.isEmpty, "no reference manifests")
-        var matched = 0
+        var matched = 0, variants = 0
         for name in names {
-            let folder = root.appendingPathComponent(name)
+            var folder = root.appendingPathComponent(name)
+            var input = try ColoredSceneInput(
+                newtonScene: SteelScene.load(from: URL(fileURLWithPath: scenes).appendingPathComponent(name)))
+            if input.options.warmStart && input.shapes.contains(where: { $0.torsionRadius > 0 }) {
+                XCTAssertThrowsError(try ColoredScenePacker.pack(input, capacities: .reference, sequenced: nil), name) {
+                    guard case ColoredSceneError.unsupported(let reason) = $0 else { return XCTFail("\(name): \($0)") }
+                    XCTAssertEqual(reason, "articulated contact torsion requires contact_warmstart=false", name)
+                }
+                input.options.warmStart = false
+                folder = folder.appendingPathComponent("cold-contacts")
+                variants += 1
+            }
             let ref = try JSONDecoder().decode(
                 Reference.self, from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
-            let input = try ColoredSceneInput(
-                newtonScene: SteelScene.load(from: URL(fileURLWithPath: scenes).appendingPathComponent(name)))
             let packed = try ColoredScenePacker.pack(input, capacities: .reference, sequenced: nil)
             let differences = try Self.differences(packed, ref, folder: folder)
             if differences.isEmpty { matched += 1 } else { XCTFail("\(name): " + differences.joined(separator: "; ")) }
         }
-        print("packer: \(matched) of \(names.count) scenes match their reference inputs")
+        print("packer: \(matched) of \(names.count) references matched, including \(variants) cold-contact variants of rejected authored scenes")
     }
 
     // The WebGPU offsets define the reference table lengths. SF and pose offsets count float4s,
@@ -230,10 +239,13 @@ final class ColoredScenePackerTests: XCTestCase {
 
         // Native patch records append two float3 support witnesses, two leaf IDs and
         // two material coefficients. Its contact identity table follows both generations.
-        guard let stride = native["AVN"], stride == 14 + patches * (6 + 2 + 2) else {
+        guard let stride = native["AVN"], stride == 14 + patches * (6 + 2 + 2 + 2) else {
             return "native warm anchor stride"
         }
-        let identityStart = valuesStart + slots * stride
+        guard let records = native["AVCOUNT"], records == (patches == 1 ? contacts : anchors) else {
+            return "native warm contact capacity"
+        }
+        let identityStart = valuesStart + 2 * records * stride
         return Double(nativeBytes) == 4 * (identityStart + 6 * (contacts + dense)) ? nil : "native warm capacity"
     }
 
@@ -243,14 +255,14 @@ final class ColoredScenePackerTests: XCTestCase {
         var reference: [String: Double] = ["WH": 2, "AH": 2, "MAXC": 2, "MAXDENSE": 1, "PATCH": 0]
         func issue(_ stride: Double, _ nativeBytes: Int, referenceBytes: Int = 320) -> String? {
             Self.warmLayoutDifference(reference: reference, referenceBytes: referenceBytes,
-                                      native: ["AVN": stride], nativeBytes: nativeBytes)
+                                      native: ["AVN": stride, "AVCOUNT": 2], nativeBytes: nativeBytes)
         }
         XCTAssertNil(issue(14, 392))
         reference["PATCH"] = 1
-        XCTAssertNil(issue(24, 552))
-        XCTAssertEqual(issue(24, 552, referenceBytes: 336), "WebGPU warm capacity")
-        XCTAssertEqual(issue(24, 552 - 72), "native warm capacity")  // missing identity suffix
-        XCTAssertEqual(issue(24, 552 - 40), "native warm capacity")  // one unextended slot
+        XCTAssertNil(issue(26, 584))
+        XCTAssertEqual(issue(26, 584, referenceBytes: 336), "WebGPU warm capacity")
+        XCTAssertEqual(issue(26, 584 - 72), "native warm capacity")  // missing identity suffix
+        XCTAssertEqual(issue(26, 584 - 40), "native warm capacity")  // one unextended slot
         XCTAssertEqual(issue(14, 392), "native warm anchor stride")  // size and stride corrupted together
     }
 

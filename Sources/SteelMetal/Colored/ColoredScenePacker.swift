@@ -482,6 +482,10 @@ public enum ColoredScenePacker {
             cursor += records
             return table[table.count - 1].1
         }
+        let coupled = options.frictionMode != .fixedNormal
+        let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
+        let anchorBeta = coupled || angularArticulated || compliance ? 0 : options.frictionAnchorBeta ?? 0.2
+        let patchRadii = reserve("SF_PATCH_RADIUS", anchorBeta > 0 ? (shapeCount + bodyCount + 3) / 4 : 0, in: &floatOffsets)
         let fields = input.localWorldGravities
         guard fields.isEmpty || fields.count == input.localWorldCount && fields.allSatisfy({
             $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
@@ -873,6 +877,30 @@ public enum ColoredScenePacker {
             faceVertexCursor += faceVertices.count
         }
 
+        // Newton's patch scale is the enclosure about the authored body origin. The
+        // swept collision radius about the COM is independent and remains in SF_BODY.
+        if anchorBeta > 0 {
+            var radii = [Double](repeating: 0, count: shapeCount + bodyCount)
+            for (i, shape) in shapes.enumerated() {
+                let s = geometryScale(shape).map(abs)
+                let reach: Double
+                switch shape.geometry {
+                case .sphere: reach = s[0]
+                case .capsule, .cylinder, .cone: reach = s[0] + s[1]
+                case .ellipsoid: reach = max(s[0], max(s[1], s[2]))
+                case .box: reach = length(s[0], s[1], s[2])
+                case .plane: reach = 1.0e6
+                case .mesh, .convexHull: reach = 0.5 * hullDiagonals[shape.hull ?? 0]
+                }
+                radii[i] = reach
+                if shape.body >= 0 {
+                    let p = shape.pose.position, body = shapeCount + shape.body
+                    radii[body] = max(radii[body], length(p.x, p.y, p.z) + reach)
+                }
+            }
+            sceneFloats.set(radii, at: 4 * patchRadii)
+        }
+
         // Links: (type, parent, first dof, body), parent frame with the dof count, child frame with
         // the first coordinate, (axis, linear dofs of a D6).
         for (i, link) in links.enumerated() {
@@ -987,9 +1015,7 @@ public enum ColoredScenePacker {
         }
 
         let frictionMode = options.frictionMode.rawValue
-        let coupled = options.frictionMode != .fixedNormal
         let denseCone = options.frictionMode == .bisection || options.frictionMode == .bisectionDeSaxce
-        let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
         let freeTorsional = options.freeTorsionalFriction, freeRolling = options.freeRollingFriction
         let angularShape = shapes.contains { $0.contactDimension >= 4 }
         let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
@@ -1011,7 +1037,6 @@ public enum ColoredScenePacker {
             throw ColoredSceneError.unsupported(
                 "persistent friction anchors require fixed-normal, noncompliant contacts without articulated angular friction")
         }
-        let anchorBeta = coupled || angularArticulated || compliance ? 0 : options.frictionAnchorBeta ?? 0.2
         let sharedFrictionAnchor = options.sharedFrictionAnchor
         let frictionIterations = options.frictionPositionIterations
         guard frictionIterations.isFinite, frictionIterations >= -1,
@@ -1027,7 +1052,7 @@ public enum ColoredScenePacker {
         // The fixed part of a row record is seven records, ten with angular friction
         // (Prepare.metal, build_row); the option blocks follow.
         let patchOffset = angular ? 10 : 7
-        let anchorWords = anchorBeta > 0 ? 24 : 14
+        let anchorWords = anchorBeta > 0 ? 26 : 14
         let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
         let ellipticOffset = torsionOffset + (torsion ? 6 : 0)
@@ -1047,6 +1072,7 @@ public enum ColoredScenePacker {
         let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount,
             staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
+        let anchorRecords = anchorBeta > 0 ? maxContacts : capacity.anchorHash
         let colorsEveryStep = options.propagationColorOrder != .contact || options.deterministic == .runToRun
         if options.propagationColorOrder == .rotating && maxContacts >= 1_048_583 {
             throw ColoredSceneError.unsupported("rotating contact order requires capacity below 1048583 contacts")
@@ -1167,7 +1193,7 @@ public enum ColoredScenePacker {
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,
             "FSTART": frictionIterations < 0 ? 0 : Double(iterations) - min(frictionIterations, Double(iterations)),
-            "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords),
+            "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords), "AVCOUNT": Double(anchorRecords),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
             "F_FR_MUR": freeRolling,
             "JFL": dofs.contains { $0.loadCoefficient > 0 } || prescribedProperties.values.contains { $0.z > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
@@ -1338,7 +1364,7 @@ public enum ColoredScenePacker {
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
-            .warmStart: contents((capacity.warmStartHash * 10 + capacity.anchorHash * 2 * (1 + anchorWords) + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
+            .warmStart: contents((capacity.warmStartHash * 10 + 2 * (capacity.anchorHash + anchorRecords * anchorWords) + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),
@@ -1417,6 +1443,7 @@ public enum ColoredScenePacker {
         for (b, body) in input.bodies.enumerated() {
             if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
         }
+        packed.runtimeOptions.warnConstraintOverflow = options.warnConstraintOverflow
         packed.runtimeOptions.constraintFamilies = options.constraintFamilies
         packed.runtimeOptions.contactMatching = options.contactMatching
         packed.runtimeOptions.matchPositionThreshold = options.matchPositionThreshold

@@ -24,13 +24,10 @@ globalThis.fetch = async url => {
   if (!resolve(path).startsWith(assets + '/')) throw Error('unexpected fetch ' + path);
   return new Response(readFileSync(path));
 };
-let scenes = 0, totalWrites = 0;
+let scenes = 0, coldVariants = 0, totalWrites = 0;
 // Capture every initialization write, including zero-only allocations. Files store initialized
 // bytes padded to the actual WebGPU size; absent files mean the whole allocation starts at zero.
-for (const name of readdirSync(assets).sort()) {
-  const folder = join(assets, name);
-  if (!existsSync(join(folder, 'scene.json'))) continue;
-  const scene = await loadScene(pathToFileURL(folder).href);
+function capture(scene, dest) {
   const allocations = new Map();
   const writes = [];
   const device = {
@@ -71,7 +68,6 @@ for (const name of readdirSync(assets).sort()) {
   const uniform = allocations.get(sim.params[0].buf);
   const f32 = index => uniform.readFloatLE(4 * index);
   const u32 = index => uniform.readUInt32LE(4 * index);
-  const dest = join(output, name);
   mkdirSync(dest, { recursive: true });
   writeFileSync(join(dest, 'uniform.bin'), uniform);
   const buffers = {};
@@ -93,9 +89,21 @@ for (const name of readdirSync(assets).sort()) {
     },
     substeps: sim.opts.substeps, iterations: sim.opts.iterations, writes,
   };
-  if (Object.values(sim.C).some(value => !Number.isFinite(value))) throw Error('non-numeric constants ' + name);
+  if (Object.values(sim.C).some(value => !Number.isFinite(value))) throw Error('non-numeric constants ' + dest);
   writeFileSync(join(dest, 'manifest.json'), JSON.stringify(manifest, null, 2));
   totalWrites += writes.length;
-  scenes++;
 }
-console.log('captured', scenes, 'scenes and', totalWrites, 'initial writes, no GPU dispatch');
+for (const name of readdirSync(assets).sort()) {
+  const folder = join(assets, name);
+  if (!existsSync(join(folder, 'scene.json'))) continue;
+  const scene = await loadScene(pathToFileURL(folder).href);
+  capture(scene, join(output, name));
+  scenes++;
+  if (scene.json.solver?.contact_warmstart && scene.json.shapes.some(s => s.torsion_radius > 0)) {
+    // Newton's articulated torsion requires cold contacts. Keep the untouched WebGPU capture too.
+    const solver = { ...scene.json.solver, contact_warmstart: false };
+    capture({ ...scene, json: { ...scene.json, solver } }, join(output, name, 'cold-contacts'));
+    coldVariants++;
+  }
+}
+console.log('captured', scenes, 'authored scenes,', coldVariants, 'cold-contact variants and', totalWrites, 'initial writes, no GPU dispatch');

@@ -546,11 +546,11 @@ public final class SteelCPUSolver {
         self.contactStorage = contactStorage
         self.options = options
         self.capacity = capacity
-        if let limits = capacity.constraintFamilies {
+        warnConstraintOverflow = capacity.constraintFamilies?.warnConstraintOverflow ?? options.warnConstraintOverflow
+        if capacity.constraintFamilies != nil {
             familyRequested = .init(repeating: .zero, count: model.worldCount)
             familyRetained = familyRequested
             familyDropped = familyRequested
-            warnConstraintOverflow = limits.warnConstraintOverflow
         }
         constraintOverflow = .init(repeating: false, count: model.worldCount + 1)
         gravity = model.gravity

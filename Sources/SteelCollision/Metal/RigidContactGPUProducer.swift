@@ -712,6 +712,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                     guard let native else { throw ProducerError.invalidEncoding("source geometry does not exist in the selected world") }
                     j = native
                     let src = scene.colliders[j]
+                    let receiver = dst.sourceLocalPose
+                    dst.inlineHullSourceCenter = src.inlineHullSourceCenter
+                    dst.sourceLocalPose = receiver
                     dst.shape = src.shape
                     dst.size = src.size
                     dst.convexAssetID = src.convexAssetID
@@ -727,18 +730,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 if var pose = edit.pose {
                     if let donorFrame = edit.donorFrame {
                         let src = scene.colliders[j]
-                        var leaf = Transform(position: src.localPosition, rotation: src.localRotation)
+                        var leaf = src.sourceLocalPose
                         if edit.donorStatic { leaf = owner(src.body, in: domain) * leaf }
                         pose = pose * donorFrame.inverse * leaf
                     }
                     if edit.staticPose { pose = owner(dst.body, in: domain).inverse * pose }
-                    dst.localPosition = pose.position
-                    dst.localRotation = pose.rotation
+                    dst.sourceLocalPose = pose
                 }
                 let asset = convex.colliderAssetIDs[j]
                 if !targets.insert(i).inserted {
                     let previous = updated.colliders[i]
                     guard previous.shape == dst.shape, previous.size == dst.size, previous.isInfinitePlane == dst.isInfinitePlane,
+                          previous.inlineHullSourceCenter == dst.inlineHullSourceCenter,
                           previous.contactGap == dst.contactGap, previous.surfaceMargin == dst.surfaceMargin,
                           upload.colliderAssetIDs[i] == asset, simd_distance_squared(previous.localPosition, dst.localPosition) < 1e-12,
                           abs(simd_dot(previous.localRotation.vector, dst.localRotation.vector)) > 1 - 1e-6 else {
@@ -758,6 +761,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         for i in targets {
             let old = scene.colliders[i], new = updated.colliders[i]
             guard old.shape != new.shape || old.size != new.size || old.isInfinitePlane != new.isInfinitePlane
+                    || old.inlineHullSourceCenter != new.inlineHullSourceCenter
                     || old.contactGap != new.contactGap || old.surfaceMargin != new.surfaceMargin
                     || convex.colliderAssetIDs[i] != upload.colliderAssetIDs[i] || old.localPosition != new.localPosition
                     || (old.localRotation.vector != new.localRotation.vector && old.localRotation.vector != -new.localRotation.vector)

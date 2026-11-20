@@ -249,7 +249,7 @@ class Sim:
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
                  propagation_constraint_max: Optional[int] = None, row_watermark: bool = False,
-                 warn_constraint_overflow: bool = True,
+                 warn_constraint_overflow: Optional[bool] = None,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
                  solve_mode: Optional[str] = None, friction_law: str = "preset", nesterov: Optional[bool] = None,
                  propagation_same_articulation_rows: Optional[bool] = None, bilateral_preelimination: Optional[bool] = None,
@@ -403,6 +403,10 @@ class Sim:
                         raise InvalidArgumentError(f"{name} must be -1 or a nonnegative 32-bit integer")
                     setattr(overrides, name, value)
         limits = None
+        warning = True if warn_constraint_overflow is None else bool(warn_constraint_overflow)
+        warning_flag = int(warning)
+        if warn_constraint_overflow is None and hasattr(native.lib, "steel_sim_get_warn_constraint_overflow"):
+            warning_flag = 0xffffffff  # Inherit the scene or preset when overriding row budgets.
         capacities = (articulation_constraint_max, free_body_constraint_max, propagation_constraint_max)
         if row_watermark or any(value is not None for value in capacities):
             if not hasattr(native.lib, "steel_sim_create_with_constraint_limits"):
@@ -413,8 +417,10 @@ class Sim:
             limits = native.ConstraintLimits(ctypes.sizeof(native.ConstraintLimits),
                 32 if articulation_constraint_max is None else articulation_constraint_max,
                 512 if free_body_constraint_max is None else free_body_constraint_max,
-                0 if propagation_constraint_max is None else propagation_constraint_max, bool(row_watermark), bool(warn_constraint_overflow))
-        self._warn_constraint_overflow = bool(warn_constraint_overflow)
+                0 if propagation_constraint_max is None else propagation_constraint_max, bool(row_watermark), warning_flag)
+        elif warn_constraint_overflow is not None:
+            native.require_symbol("steel_sim_set_warn_constraint_overflow")
+        self._warn_constraint_overflow = warning
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
@@ -430,6 +436,8 @@ class Sim:
         finally:
             model._release(model_handle)
         self._handle = handle
+        if limits is None and warn_constraint_overflow is not None:
+            self.warn_constraint_overflow = warning
         mimic_rows, loop_closures = ctypes.c_uint32(), ctypes.c_uint32()
         native.check(native.lib.steel_sim_constraint_counts(self._handle, ctypes.byref(mimic_rows), ctypes.byref(loop_closures)))
         self.mimic_rows, self.loop_closures = mimic_rows.value, loop_closures.value
@@ -462,7 +470,13 @@ class Sim:
 
     @property
     def warn_constraint_overflow(self) -> bool:
-        return self._warn_constraint_overflow
+        self._check_open()
+        read = getattr(native.lib, "steel_sim_get_warn_constraint_overflow", None)
+        if read is None:
+            return self._warn_constraint_overflow
+        value = ctypes.c_uint32()
+        native.check(read(self._handle, ctypes.byref(value)))
+        return bool(value.value)
 
     @warn_constraint_overflow.setter
     def warn_constraint_overflow(self, enabled: bool) -> None:
