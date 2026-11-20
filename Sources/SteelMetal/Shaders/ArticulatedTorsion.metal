@@ -44,6 +44,7 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
 #if STEEL_FAMILY_CAPACITY
                                       device atomic_uint* accounting [[buffer(29)]],
 #endif
+                                      device uint* materialError [[buffer(30)]],
                                       uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount) return;
     const int externalShapeCount = externalLayout.x;
@@ -122,11 +123,13 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
         const float coefficient = mu[base + contact[r].anchor]; // undivided surface coefficient
         if (coefficient <= 0) continue;
         float radius = 0;
+        bool unmarked = false;
         for (int n = r; n >= 0; n = contact[n].next) {
-            if (contact[n].pointRadius.w <= 0) { radius = 0; break; }
+            unmarked |= contact[n].pointRadius.w <= 0;
             radius = max(radius, contact[n].pointRadius.w);
         }
         if (radius <= 0) continue;
+        if (unmarked) { materialError[w] = 1; continue; }
         ++requested;
 #if !STEEL_FAMILY_CAPACITY
         if (count >= MAX_ROWS) continue;

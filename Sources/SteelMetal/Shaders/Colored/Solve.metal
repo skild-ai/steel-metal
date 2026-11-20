@@ -727,7 +727,7 @@ struct Solve {
             if (TORS == 1u && color < shared_pair.y) {
                 for (uint slot = color_start[color]; slot < color_start[color + 1u]; slot++) {
                     const Slot row = slot_at(slot);
-                    if (rows[row.first * ROWS + TO].w > 0) {
+                    if (uint(rows[row.first * ROWS + TO + 5u].w) < row.end) {
                         needs_device = 1u;
                         break;
                     }
@@ -1223,9 +1223,10 @@ struct Solve {
         }
 
         if (TORS == 1u && mode == solve_rows
-            && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed)
-            && rows[slot.first * ROWS + TO].w > 0) {
-            solve_torsion(ta, tb, s, link_a, link_b, share_a, share_b, slot.first, slot.end, iteration);
+            && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed)) {
+            for (uint g = uint(rows[slot.first * ROWS + TO + 5u].w); g < slot.end; g = uint(rows[g * ROWS + TO + 5u].x)) {
+                solve_torsion(ta, tb, s, link_a, link_b, share_a, share_b, g, slot.end, iteration);
+            }
         }
         finish_row(slot, ta, tb, start_a, start_b);
     }
@@ -1244,11 +1245,8 @@ struct Solve {
         const uint L = first * ROWS;
         const float mu = rows[L + TO].w;
         float load = 0, slide = 0;
-        for (uint m = first; m < end; m++) {
+        for (uint m = first; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
             const uint om = m * ROWS;
-            if (rows[om + TO + 4u].w < 0.5f) {
-                continue;
-            }
             const float4 lm = rows[om + 6u];
             load += max(lm.x, 0.0f);
             if (EXTRA == 0u || rows[om + PO].w != 0) {
@@ -1259,9 +1257,9 @@ struct Solve {
         if (slide > budget && slide > 0) {
             // Later normals lowered the load: project the members' tangent pairs onto it.
             const float scale = budget / slide;
-            for (uint m = first; m < end; m++) {
+            for (uint m = first; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
                 const uint om = m * ROWS;
-                if (rows[om + TO + 4u].w < 0.5f || (EXTRA == 1u && rows[om + PO].w == 0)) {
+                if (EXTRA == 1u && rows[om + PO].w == 0) {
                     continue;
                 }
                 const float4 lm = rows[om + 6u];

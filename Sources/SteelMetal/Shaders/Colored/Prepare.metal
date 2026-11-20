@@ -497,52 +497,99 @@ struct Prepare {
         return (na < 0 || links.node_solve_asleep(na)) && (nb < 0 || links.node_solve_asleep(nb));
     }
 
-    // Contact torsion: one spin row per articulated unit, about the normal of its touching coplanar
-    // cluster, budgeted by r * (mu * N - sliding). Its header lives in the unit's first row:
-    // (response of a linear, mu), (of a angular, 1/K), (of b linear, spin impulse), (of b angular, r),
-    // (normal, member).
+    // One spin row per load group. TO+5 holds row indices (next group, next member,
+    // last member, first active group); the exclusive end index terminates each list.
+    // Build after the tangent rows so a torsion patch spends exactly its anchors' load.
     void build_torsion(uint unit) {
         const uint first = unit_start(unit);
-        const uint n = min(unit_size(unit), MAXC - min(first, uint(MAXC)));
-        if (n == 0u) {
-            return;
-        }
+        const uint end = first + min(unit_size(unit), MAXC - min(first, uint(MAXC)));
+        if (first == end) return;
         const uint pair = unit_pair(unit);
         const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
-        const uint L = first * ROWS;
         const Bodies table = bodies();
         const bool articulated = (a >= 0 && table.kind(a) >= 2u) || (b >= 0 && table.kind(b) >= 2u);
-        uint seed = first;
-        for (uint i = first; i < first + n; i++) {
-            if (rows[i * ROWS + 1u].w < rows[seed * ROWS + 1u].w) {
-                seed = i;
-            }
-        }
-        const float3 normal = rows[seed * ROWS].xyz, point = rows[seed * ROWS + TO + 4u].xyz;
-        float radius = 0;
-        for (uint i = first; i < first + n; i++) {
+        uint head = end, tail = end, patch = end;
+        for (uint i = first; i < end; ++i) {
             const uint o = i * ROWS;
-            const bool member = articulated && rows[o + 6u].w <= 0 && dot(rows[o].xyz, normal) >= 0.995f
-                                && abs(dot(rows[o + TO + 4u].xyz - point, normal)) <= 0.002f;
-            if (member) {
-                radius = max(radius, rows[o + TO + 3u].w);
+            rows[o + TO + 5u] = float4(end, end, i, end);
+            rows[o + TO + 2u].w = 0; // No previous spin impulse survives rebuilding or a row change.
+            if (!articulated || rows[o + 1u].w == inert_bias) continue;
+            const bool touching = rows[o + 6u].w <= 1.0e-5f;
+            const bool pooled = PATCH && rows[o + PO].w != 1;
+            if (!pooled && (!touching || rows[o + TO + 3u].w <= 0 || rows[o + 2u].w <= 0)) continue;
+            uint group = pooled ? patch : end;
+            if (!PATCH) {
+                const uint c = contact_of_row(i, unit);
+                const uint2 shapes = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]).words.yz;
+                const float3 n = rows[o].xyz, p = rows[o + TO + 4u].xyz;
+                for (uint g = head; g < end; g = uint(rows[g * ROWS + TO + 5u].x)) {
+                    const uint other = contact_of_row(g, unit);
+                    if (any(shapes != ManifoldContactIDs::from_storage(contacts[other * 5u + 2u]).words.yz)) continue;
+                    bool coplanar = true;
+                    for (uint m = g; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
+                        const uint member = m * ROWS;
+                        if (dot(n, rows[member].xyz) < 0.999f || abs(dot(n, p - rows[member + TO + 4u].xyz)) > 1.0e-5f) {
+                            coplanar = false;
+                            break;
+                        }
+                    }
+                    if (coplanar) { group = g; break; }
+                }
             }
-            rows[o + TO + 4u].w = member ? 1.0f : 0.0f;
+            if (group == end) {
+                if (tail == end) head = i;
+                else rows[tail * ROWS + TO + 5u].x = float(i);
+                tail = i;
+                if (pooled) patch = i;
+            } else {
+                const uint last = uint(rows[group * ROWS + TO + 5u].z);
+                rows[last * ROWS + TO + 5u].y = float(i);
+                rows[group * ROWS + TO + 5u].z = float(i);
+            }
         }
-        const float mu = rows[seed * ROWS + 2u].w;
-        if (radius <= 0 || mu <= 0) {
-            rows[L + TO] = float4(0);
-            return;
+        uint active = end, lastActive = end;
+        for (uint g = head; g < end;) {
+            const uint L = g * ROWS;
+            const uint next = uint(rows[L + TO + 5u].x);
+            float radius = 0, mu = 0;
+            bool unmarked = false;
+            uint lead = end;
+            for (uint m = g; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
+                const uint o = m * ROWS;
+                unmarked |= rows[o + TO + 3u].w <= 0;
+                radius = max(radius, rows[o + TO + 3u].w);
+                if (lead == end && rows[o + 6u].w <= 1.0e-5f) lead = m;
+                if ((!PATCH || rows[o + PO].w != 0) && rows[o + 2u].w > 0) {
+                    mu = contacts[contact_of_row(m, unit) * 5u + 1u].w * F_FSCALE;
+                }
+            }
+            if (radius > 0 && mu > 0 && lead < end) {
+#if TORSION_STATUS
+                if (unmarked) {
+                    atomic_fetch_or_explicit(counters + TORSION_STATUS, 1u, memory_order_relaxed);
+                    g = next;
+                    continue;
+                }
+#endif
+                const float3 normal = rows[lead * ROWS].xyz;
+                Twist Ma, Mb;
+                contact_response(a, b, float3(0), -normal, float3(0), normal, Ma, Mb);
+                const float k = dot(-normal, Ma.angular) + dot(normal, Mb.angular);
+                if (k > 1e-12f) {
+                    rows[L + TO] = float4(Ma.linear, mu);
+                    rows[L + TO + 1u] = float4(Ma.angular, 1.0f / (k + F_CFM));
+                    rows[L + TO + 2u] = float4(Mb.linear, 0);
+                    rows[L + TO + 3u] = float4(Mb.angular, radius);
+                    rows[L + TO + 4u] = float4(normal, 0);
+                    if (lastActive == end) active = g;
+                    else rows[lastActive * ROWS + TO + 5u].x = float(g);
+                    lastActive = g;
+                    rows[L + TO + 5u].x = float(end);
+                }
+            }
+            g = next;
         }
-        Twist Ma, Mb;
-        contact_response(a, b, float3(0), -normal, float3(0), normal, Ma, Mb);
-        const float k = dot(-normal, Ma.angular) + dot(normal, Mb.angular);
-        const float lead = rows[L + TO + 4u].w;
-        rows[L + TO] = float4(Ma.linear, mu);
-        rows[L + TO + 1u] = float4(Ma.angular, k > 1e-12f ? 1.0f / (k + F_CFM) : 0.0f);
-        rows[L + TO + 2u] = float4(Mb.linear, 0);
-        rows[L + TO + 3u] = float4(Mb.angular, radius);
-        rows[L + TO + 4u] = float4(normal, lead);
+        rows[first * ROWS + TO + 5u].w = float(active);
     }
 
     struct PreviousAnchor {
@@ -2047,12 +2094,10 @@ struct Prepare {
             }
             const uint pair = unit_pair(unit);
             const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
+            if (PATCH == 1u) build_patch(unit);
             if (TORS == 1u) {
                 enter_row(last, a, b);
                 build_torsion(unit);
-            }
-            if (PATCH == 1u) {
-                build_patch(unit);
             }
         }
         rebuilding = false;
@@ -2083,6 +2128,11 @@ struct Prepare {
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
         const float mu = phi <= params.friction_gap ? c1.w * F_FSCALE : 0.0f;
+#if CHECK_DENSE_TORSION
+        if (phi <= 1.0e-5f && mu > 0 && contacts[c * 5u + 3u].w > 0) {
+            atomic_fetch_or_explicit(counters + TORSION_STATUS, 2u, memory_order_relaxed);
+        }
+#endif
         float3 t1 = cross(n, float3(1, 0, 0));
         if (dot(t1, t1) < 0.1f) {
             t1 = cross(n, float3(0, 1, 0));
@@ -2775,15 +2825,15 @@ struct Prepare {
     void run(uint worker) {
         const Share share = open(worker);
         build_rows(worker, PWG);
-        if (TORS == 1u) {
-            threadgroup_barrier(mem_flags::mem_device);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            build_unit_rows(worker, PWG, false);
-        }
         if (PATCH == 1u) {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             build_unit_rows(worker, PWG, true);
+        }
+        if (TORS == 1u) {
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            build_unit_rows(worker, PWG, false);
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);

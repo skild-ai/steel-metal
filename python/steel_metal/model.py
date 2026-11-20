@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence, Union
 
 from . import _native as native
-from .errors import NotAvailableError
+from .errors import InvalidArgumentError, NotAvailableError
 
 Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]  # x, y, z, w
@@ -33,10 +33,17 @@ def _set_shape_gap(handle, link: int, slot: int, gap: float) -> None:
     native.check(native.lib.steel_model_set_shape_gap(handle, link, slot, gap))
 
 
+def _torsion_radius(radius: float) -> ctypes.c_float:
+    value = ctypes.c_float(radius)
+    if radius != 0 and not (math.isfinite(value.value) and value.value >= 2.0**-126):
+        raise InvalidArgumentError("torsional patch radius must be zero or a positive normal float32 [m]")
+    return value
+
+
 def _set_torsion_radius(handle, link: int, slot: int, radius: float) -> None:
     if not hasattr(native.lib, "steel_model_set_shape_torsion_radius"):
         raise NotAvailableError("Rebuild SteelC to use articulated contact torsion")
-    native.check(native.lib.steel_model_set_shape_torsion_radius(handle, link, slot, radius))
+    native.check(native.lib.steel_model_set_shape_torsion_radius(handle, link, slot, _torsion_radius(radius)))
 
 
 @dataclass(frozen=True)

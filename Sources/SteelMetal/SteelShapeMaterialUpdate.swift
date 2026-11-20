@@ -28,8 +28,8 @@ public struct SteelShapeMaterialUpdate: Sendable {
               [torsionalFriction, rollingFriction].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 >= 0 }) else {
             throw SteelConfigurationError.unsupported("adhesion and angular friction must be finite and nonnegative")
         }
-        if let radius = minTorsionalPatchRadius, !radius.isFinite || radius < 0 {
-            throw SteelConfigurationError.unsupported("torsional patch radius must be finite and nonnegative")
+        if let radius = minTorsionalPatchRadius, !SteelContactTorsion.validRadius(Double(radius)) {
+            throw SteelConfigurationError.unsupported(SteelContactTorsion.invalidRadius)
         }
         if let contactDimension, ![3, 4, 6].contains(contactDimension) {
             throw SteelConfigurationError.unsupported("contact dimension must be 3, 4 or 6")

@@ -3,6 +3,38 @@ import SteelMetal
 import SteelScene
 import SteelSceneIO
 
+extension SteelScene {
+    func validateTorsionDevice(propagation: Bool) throws {
+        let key = "contact_torsion_device"
+        if let value = solver.raw[key], value.boolValue == nil {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key, "expected a boolean"))
+        }
+        var active = false
+        for (i, shape) in shapes.enumerated() where (shape.torsionRadius ?? 0) != 0 {
+            guard SteelContactTorsion.validRadius(shape.torsionRadius!) else {
+                throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius", SteelContactTorsion.invalidRadius))
+            }
+            guard shape.heightfield == nil, shape.isPlane || shapeHull[i] != nil else {
+                throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius",
+                    "torsional patch radius requires supported collision geometry"))
+            }
+            active = true
+        }
+        guard active else { return }
+        if solver.bool(key) == false {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "contact_torsion_device=false requests host torsion grouping; Metal implements device grouping only"))
+        }
+        guard propagation else { return }
+        // Native scene folders without Newton solver selectors use Metal device grouping intrinsically.
+        let newtonSelector = solver.raw["articulated_contact_response"] != nil || solver.raw["solve_mode"] != nil
+        if newtonSelector && solver.bool(key) != true {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "articulated propagation torsion requires contact_torsion_device=true"))
+        }
+    }
+}
+
 extension SteelRowSchedule {
     init?(newtonName: String) {
         switch newtonName {
@@ -91,7 +123,7 @@ enum SteelDefaults {
         "substeps", "articulation_constraint_max", "free_body_constraint_max",
         "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
         "reuse_kinematics", "use_parallel_streams", "double_buffer",
-        "contact_torsion_device", "propagation_cached_response", "propagation_cached_response_body_max",
+        "propagation_cached_response", "propagation_cached_response_body_max",
     ]
 }
 
@@ -205,6 +237,7 @@ extension SceneCompiler {
             try reject("articulated_contact_response", "colored solve mode requires propagation")
             response = "propagation"
         }
+        try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
         if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) || bool("row_watermark") == true {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
@@ -369,7 +402,7 @@ extension SceneCompiler {
             "friction_combine", "restitution_combine", "contact_friction_scale",
             "contact_friction_position_iterations", "contact_friction_gap_max", "contact_warmstart", "contact_warmstart_decay",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
-            "contact_shared_anchor", "contact_friction_shared_anchor",
+            "contact_shared_anchor", "contact_friction_shared_anchor", "contact_torsion_device",
             "contact_compliance", "enable_joint_friction", "nesterov_momentum", "propagation_same_articulation_rows",
             "enable_bilateral_preelimination", "bilateral_preelimination_include_mimics",
         ]

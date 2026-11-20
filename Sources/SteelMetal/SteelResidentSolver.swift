@@ -565,7 +565,7 @@ public final class SteelResidentSolver {
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
             if errorBits & 16 != 0 { stickyLegacyCapacity = .init(repeating: 8, count: model.worldCount + 1) }
-            let fatal = solver.capacity.constraintFamilies == nil ? errorBits : errorBits & ~UInt32(16)
+            let fatal = solver.capacity.constraintFamilies == nil || solver.articulatedTorsionK != nil ? errorBits : errorBits & ~UInt32(16)
             guard fatal == 0 else {
                 failure = SteelMetalRunError.invalidContactBuffers(
                     "resident contact preparation failed (bits \(errorBits): "
@@ -579,6 +579,7 @@ public final class SteelResidentSolver {
                 throw failure!
             }
         }
+        try solver.checkTorsionStatus()
         try applyFailurePolicy()
         if solver.capacity.constraintFamilies != nil && constraintWarnings.pending {
             constraintWarnings.report(liveConstraintFlags())
@@ -1232,7 +1233,7 @@ public final class SteelResidentSolver {
             if stickyLegacyCapacity.isEmpty { stickyLegacyCapacity = .init(repeating: 0, count: model.worldCount + 1) }
             stickyLegacyCapacity[failure.world] |= 8
         }
-        let deferCapacityErrors = solver.capacity.constraintFamilies != nil
+        let deferCapacityErrors = solver.capacity.constraintFamilies != nil && solver.articulatedTorsionK == nil
         let failures = deferCapacityErrors ? lastRunFailures.filter(\.nonFinite) : lastRunFailures
         guard !failures.isEmpty else { return }
         let worlds = failures.map(\.world)

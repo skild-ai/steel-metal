@@ -594,6 +594,34 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
+    func testTorsionDeviceSelectionFailsClosedOnBothNewtonImporters() throws {
+        for mode in ["colored", "serial"] {
+            for enabled: Bool? in [false, nil, true] {
+                let input = try scene("floating_base") { json in
+                    Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 }
+                    Self.edit(&json, "solver") {
+                        $0["solve_mode"] = mode
+                        $0["articulated_contact_response"] = "propagation"
+                        $0["contact_torsion_device"] = enabled
+                    }
+                }
+                if enabled == true {
+                    XCTAssertNoThrow(try NewtonSceneConversion.description(of: input, acceptsColoredSolveMode: true))
+                    XCTAssertNoThrow(try ColoredSceneInput(newtonScene: input))
+                } else {
+                    for lenient in [true, false] {
+                        XCTAssertThrowsError(try NewtonSceneConversion.description(of: input, lenient: lenient, acceptsColoredSolveMode: true)) {
+                            XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"))
+                        }
+                    }
+                    XCTAssertThrowsError(try ColoredSceneInput(newtonScene: input)) {
+                        XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"))
+                    }
+                }
+            }
+        }
+    }
+
     func testColoredSameArticulationPropagationRetainsExplicitSceneOption() throws {
         let url = ColoredFixtures.scene("load_friction")
         var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON

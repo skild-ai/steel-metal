@@ -17,6 +17,7 @@ extension ColoredSceneInput {
         substeps = document.substeps
         iterations = document.iterations
         options = try Options(newtonSolver: scene.solver)
+        try scene.validateTorsionDevice(propagation: true)
         let augmentedDrives = !options.driveRows
 
 
@@ -156,11 +157,6 @@ extension ColoredSceneInput {
             }
         }
 
-        if options.propagationSameArticulationRows && shapes.contains(where: { $0.torsionRadius > 0 })
-            && scene.solver.bool("contact_torsion_device") != true
-        {
-            throw ColoredSceneError.unsupported("solver.contact_torsion_device must be enabled for propagation contact torsion")
-        }
         let held = document.targetsHeld ?? false
         if document.targetFrames != 0 || document.driven != 0 || document.integralCount != 0 || held {
             var targets = BakedTargets(
@@ -334,7 +330,7 @@ extension ColoredSceneInput.Options {
             value("row_schedule") == nil || value("row_schedule")?.stringValue != nil else {
             throw ColoredSceneError.unsupported("solver.row_schedule")
         }
-        contactsThenJoints = schedule == .contactThenInternal
+        rowSchedule = schedule
         velocityIterations = try number("velocity_iterations", or: 0)
 
         sleeping = isOn("enable_sleeping")

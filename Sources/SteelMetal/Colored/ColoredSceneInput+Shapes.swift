@@ -81,7 +81,7 @@ extension ColoredSceneInput.Options {
         self.init()
         usesNewtonIntegration = solver.integrator == .semiImplicitEuler
         propagationColorOrder = solver.propagationColorOrder
-        contactsThenJoints = solver.rowSchedule == .contactThenInternal
+        rowSchedule = solver.rowSchedule
         momentum = solver.nesterovMomentum
         propagationSameArticulationRows = solver.propagationSameArticulationRows
         observables = solver.observables

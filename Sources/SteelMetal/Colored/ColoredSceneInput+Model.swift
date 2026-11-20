@@ -247,6 +247,9 @@ extension ColoredSceneInput {
             addBuiltInShapes(of: model, gap: gap)
         }
 
+        if model.hasContactTorsion {
+            try SteelContactTorsion.requireFixedNormal(solver)
+        }
         self.options = Options(solver, stepDuration: frameDuration / Double(substeps))
         // A model's limits, joint friction and velocity limits are what its dofs say.
         self.options.constraintFamilies = solver.constraintFamilies

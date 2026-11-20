@@ -196,6 +196,7 @@ extension SceneCompiler {
         }
         input.excludedShapePairs = description.excludedShapePairs.map { ($0.a, $0.b) }
 
+        if input.shapes.contains(where: { $0.torsionRadius > 0 }) { try SteelContactTorsion.requireFixedNormal(solver) }
         var options = ColoredSceneInput.Options(solver, stepDuration: description.timing.stepDuration)
         // A description's limits, friction and velocity limits are what its dofs say.
         options.jointLimits = true

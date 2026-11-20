@@ -25,6 +25,9 @@ extension SteelResidentSolver {
         let flags = solver.constraintAccounting?.contents().assumingMemoryBound(to: UInt32.self)
         for w in worlds {
             (solver.bRunDiagnostics.contents() + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
+            if solver.articulatedTorsionK != nil {
+                solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)[4 * model.worldCount + w] = 0
+            }
             if let diagnostics = contactGuard?.diagnostics {
                 (diagnostics.contents() + w * 8).initializeMemory(as: UInt32.self, repeating: 0, count: 2)
             }

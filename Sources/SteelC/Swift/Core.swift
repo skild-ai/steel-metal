@@ -18,7 +18,7 @@ func steelClassify(_ error: Error) -> steel_status {
         return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
-        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded, .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
@@ -467,7 +467,7 @@ final class SteelModelBuilder {
     }
 
     func setTorsionRadius(_ radius: Float, link: Int, slot: Int) throws {
-        guard radius >= 0, radius.isFinite else { throw SteelCError.invalid("expected a finite nonnegative torsional radius") }
+        guard SteelContactTorsion.validRadius(Double(radius)) else { throw SteelCError.invalid(SteelContactTorsion.invalidRadius) }
         try editColliderMaterial(link: link, slot: slot, native: { $0.torsionRadius = radius },
                                   ground: { groundTorsionRadius = radius }, importedShape: { $0.minTorsionalPatchRadius = Double(radius) })
     }

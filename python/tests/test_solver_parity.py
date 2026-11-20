@@ -1433,6 +1433,115 @@ def test_live_articulated_patch_radius_controls_spin_per_world(mode, contacts):
         spin_after_contact([.1, 0.])
 
 
+@pytest.mark.parametrize("option,reason", [
+    ({"contact_warmstart": True}, "warmstart"),
+    ({"velocity_iterations": 1}, "velocity_iterations"),
+    ({"contact_compliance": True}, "torsion"),
+    ({"row_schedule": "phased"}, "row_schedule"),
+])
+@pytest.mark.parametrize("self_rows", [False, True])
+def test_colored_torsion_rejects_incompatible_configuration(option, reason, self_rows):
+    model = sm.Model(ground=sm.Ground()).add_articulation([
+        sm.Link(joint="free"),
+        sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
+    with pytest.raises(sm.SteelError, match=reason):
+        sm.Sim(model, 1, solve_mode="colored", preset="newton", contact_response="propagation",
+               propagation_same_articulation_rows=self_rows, **option)
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_torsion_rejects_free_only_and_unrepresentable_radius(mode):
+    for radius, reason in [(.2, "articulated contact partner"), (1e-80, "float32")]:
+        model = sm.Model(ground=sm.Ground()).add_articulation([
+            sm.Link(joint="free", shape=sm.Sphere(.1), min_torsional_patch_radius=radius)])
+        with pytest.raises(sm.SteelError, match=reason):
+            sm.Sim(model, 1, solve_mode=mode, preset="newton")
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_torsion_capacity_loss_raises_even_with_warnings_disabled(mode):
+    model = sm.Model(ground=sm.Ground()).add_articulation([
+        sm.Link(joint="free"),
+        sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
+    with sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_response="propagation",
+                propagation_constraint_max=1, warn_constraint_overflow=False) as sim:
+        sim.set_state([[0., 0., .1, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
+        with pytest.raises(sm.CapacityError, match="capacity"):
+            sim.step()
+
+
+def test_colored_torsion_on_two_links_requires_self_contact_propagation():
+    # Two approaching sliders. The second sphere can also spin around the contact normal.
+    def model(radius, support=0.):
+        return sm.Model(gravity=(0, 0, 0), ground=sm.Ground(min_torsional_patch_radius=support)).add_articulation([
+            sm.Link(joint="fixed", parent_anchor=sm.Pose(position=(0., 0., 1.))),
+            sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0), parent_anchor=sm.Pose(position=(-.1, 0., 0.)),
+                    shape=sm.Sphere(.1), friction=.5, min_torsional_patch_radius=radius),
+            sm.Link(joint="prismatic", parent=0, axis=(1, 0, 0), parent_anchor=sm.Pose(position=(.1, 0., 0.))),
+            sm.Link(joint="revolute", parent=2, axis=(1, 0, 0), shape=sm.Sphere(.1), friction=.5, angular_damping=0)])
+    options = dict(solve_mode="colored", contact_response="propagation", preset="newton", dt=.005)
+    for edited in (False, True):
+        with sm.Sim(model(0., .2) if edited else model(.2), 1, **options) as sim:
+            sim.set_state([[-.1, .1, 0.]], [[0., 0., 1.]])
+            if edited:
+                sim.update_shape_material(1, min_torsional_patch_radius=.2)
+            sim.step()  # The links can collide, but are separated.
+            sim.set_state([[0., 0., 0.]], [[.5, -.5, 1.]])
+            with pytest.raises(sm.UnsupportedModelError, match="propagation_same_articulation_rows"):
+                sim.step()
+    for radius in (0., .2):
+        with sm.Sim(model(radius), 1, propagation_same_articulation_rows=True, **options) as sim:
+            sim.set_state([[0., 0., 0.]], [[.5, -.5, 1.]])
+            sim.step()
+            # The relative speed is 1 m/s, reduced mass 2/3 kg, and rotor inertia 1 kg m².
+            assert sim.joint_qd.numpy()[0, 2] == pytest.approx(1. - radius * .5 * (2./3.), abs=.001)
+
+
+def test_colored_torsion_rejects_a_mixed_persistent_patch():
+    model = sm.Model(ground=sm.Ground(friction=.5), gravity=(0, 0, -10)).add_articulation([
+        sm.Link(joint="free", angular_damping=0),
+        sm.Link(joint="fixed", parent=0, angular_damping=0, colliders=[
+            sm.Collider(sm.Sphere(.1), sm.Pose(position=(0., 0., .1)), friction=.5, min_torsional_patch_radius=.2),
+            sm.Collider(sm.Sphere(.1), sm.Pose(position=(.02, 0., .1)), friction=.5)])])
+    with sm.Sim(model, 1, solve_mode="colored", preset="newton", dt=.01, friction_anchor_beta=.2) as sim:
+        sim.set_state([[0., 0., -.00001, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 1.]])
+        with pytest.raises(sm.UnsupportedModelError, match="patch mixes contacts"):
+            sim.step()
+
+
+@pytest.mark.parametrize("anchors", [0., .2])
+def test_colored_torsion_spends_each_contact_planes_own_load(anchors):
+    # Each corner contact passes through the moving body's COM. Normal and tangential
+    # impulses cannot change its spin, so the measured contact forces predict both spin rates.
+    def spin(x_radius, z_radius):
+        model = sm.Model(gravity=(-10, 0, -10)).add_articulation([
+            sm.Link(joint="fixed", colliders=[
+                sm.Collider(sm.Box((.02, 1., 1.)), sm.Pose(position=(-.02, 0, 0)), group=1, friction=.5,
+                            min_torsional_patch_radius=x_radius),
+                sm.Collider(sm.Box((1., 1., .02)), sm.Pose(position=(0, 0, -.02)), group=2, friction=.5,
+                            min_torsional_patch_radius=z_radius)])]).add_articulation([
+            sm.Link(joint="free", angular_damping=0),
+            sm.Link(joint="fixed", parent=0, angular_damping=0, colliders=[
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(.1, 0, 0)), group=1, friction=.5),
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(0, 0, .1)), group=2, friction=.5)])])
+        with sm.Sim(model, 1, solve_mode="colored", preset="newton", friction_anchor_beta=anchors,
+                    dt=.01, iterations=32, contact_friction_position_iterations=1, observables="contact_f") as sim:
+            sim.set_state([[0., 0., 0., 0., 0., 0., 1.]], [[0., 0., 0., 1., 0., 1.]])
+            sim.step()
+            forces = {int(c["shape_a"]): c["force"] for c in sim.contact_forces}
+            assert set(forces) == {0, 1}
+            for shape, axis, radius in [(0, 0, x_radius), (1, 2, z_radius)]:
+                force = forces[shape]
+                remaining = .5 * abs(force[axis]) - np.linalg.norm(np.delete(force, axis))
+                assert remaining > 5.  # Both contact planes have load to spend on spin.
+                # dt=.01 s and combined spin inertia=2 kg m².
+                expected = 1. - radius * remaining * .01 / 2.
+                assert sim.joint_qd.numpy()[0, 3 + axis] == pytest.approx(expected, abs=2e-4)
+
+    for radii in [(0., 0.), (.2, 0.), (0., .2), (.2, .2)]:
+        spin(*radii)
+
+
 @pytest.mark.parametrize("contacts", ["built-in", "pipeline"])
 def test_authored_torsion_radius_on_welded_sphere(contacts):
     model = sm.Model(ground=sm.Ground(friction=.5), gravity=(0, 0, -10)).add_articulation([

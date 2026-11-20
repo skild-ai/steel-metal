@@ -10,7 +10,7 @@ import numpy as np
 
 from . import _dlpack, _native as native
 from .errors import InvalidArgumentError, NotAvailableError, UnsupportedModelError
-from .model import Model
+from .model import Model, _torsion_radius
 from .randomization import WorldParameters, model_dofs
 
 # A world selection: None (every world), a bool mask of length `worlds`, or a
@@ -634,7 +634,7 @@ class Sim:
         if contact_dimension is not None:
             values.contact_dimension = ctypes.pointer(ctypes.c_int32(contact_dimension))
         if min_torsional_patch_radius is not None:
-            radius = ctypes.c_float(min_torsional_patch_radius)
+            radius = _torsion_radius(min_torsional_patch_radius)
             native.check(native.require_symbol("steel_sim_update_shape_properties_v2")(*target, ctypes.byref(values), ctypes.byref(radius)))
         else:
             native.check(native.require_symbol("steel_sim_update_shape_properties")(*target, ctypes.byref(values)))

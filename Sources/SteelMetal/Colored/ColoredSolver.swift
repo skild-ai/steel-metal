@@ -205,6 +205,7 @@ public final class ColoredSolver {
     /// A scene of thousands of bodies: the host sequences prepare and the solve (Prepare.metal,
     /// Solve.metal).
     private let sequencesSolve: Bool
+    private let torsionStatus: Int
     private let sweepSchedule:
         (contactsThenJoints: Bool, momentum: Bool, patches: Bool, torsion: Bool, velocityIterations: Int, colors: Int)
     /// The exact colors whose rows get a dispatch of their own in a sweep, and the threadgroups of
@@ -333,6 +334,7 @@ public final class ColoredSolver {
         let buckets = try constant("GRID_BUCKETS")
         let grid = try makeBuffer((2 * buckets + 1 + 24 * (try constant("NS"))) * 4, "broad-phase grid")
         sequencesSolve = scene.constants["WIDE"] == 1
+        torsionStatus = Int(scene.constants["TORSION_STATUS"] ?? 0)
         sweepSchedule = (
             contactsThenJoints: scene.constants["CTI"] == 1, momentum: scene.constants["NEST"] == 1,
             patches: scene.constants["PATCH"] == 1, torsion: scene.constants["TORS"] == 1,
@@ -1618,6 +1620,7 @@ public final class ColoredSolver {
             if all {
                 let stats = worldContents(buffers[.statistics]!, batch).assumingMemoryBound(to: UInt32.self)
                 for i in [2, 4, 7, 9, 10, 12] { stats[i] = 0 }
+                if torsionStatus > 0 { counters[torsionStatus] = 0 }
                 if scene.constants["HAS_CURVED"] == 1 { counters[Int(scene.constants["CURVED_QUERY_STATUS"]!)] = 0 }
             }
         }
@@ -2071,7 +2074,24 @@ public final class ColoredSolver {
         try checkCapacity(deferContactLoss: scene.runtimeOptions.constraintFamilies != nil)
     }
 
+    private func checkTorsionMaterials() throws {
+        for world in 0..<batchWorlds {
+            let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
+            if words[torsionStatus] & 1 != 0 {
+                throw ColoredSceneError.unsupported("world \(world): " + SteelContactTorsion.mixedPatch)
+            }
+            if words[torsionStatus] & 2 != 0 {
+                throw ColoredSceneError.unsupported("world \(world): touching links of the same articulation requested patch torsion on dense contact rows; enable propagation_same_articulation_rows or use serial Metal")
+            }
+        }
+    }
+
     private func checkCapacity(deferContactLoss: Bool) throws {
+        if torsionStatus > 0 { try checkTorsionMaterials() }
+        if sweepSchedule.torsion && scene.runtimeOptions.constraintFamilies != nil,
+           let w = liveConstraintFlags().firstIndex(where: { $0 != 0 }) {
+            throw ColoredSolverError.capacity("world \(w): incomplete contact or constraint rows with articulated torsion; increase the contact or constraint row capacity")
+        }
         reportConstraintWarnings()
         for world in 0..<batchWorlds {
             if scene.constants["HAS_CURVED"] == 1 {
@@ -2159,6 +2179,11 @@ public final class ColoredSolver {
         frame += 1
         phase += frameDuration
         time += frameDuration
+        if torsionStatus > 0 || (sweepSchedule.torsion && scene.runtimeOptions.constraintFamilies != nil) {
+            commands.waitUntilCompleted()
+            if let error = commands.error { throw error }
+            try checkStepCapacity()
+        }
         return commands
     }
 
@@ -2402,11 +2427,11 @@ public final class ColoredSolver {
         run(loops, part: Part.clear.rawValue, groups: Self.concurrentGroups, into: encoder)
         run(one, part: Part.open.rawValue, into: encoder)
         run(loops, part: Part.rows.rawValue, groups: updateGroups, into: encoder)
-        if sweepSchedule.torsion {
-            run(loops, part: Part.torsion.rawValue, groups: colorDispatches.unitGroups, into: encoder)
-        }
         if sweepSchedule.patches {
             run(loops, part: Part.patches.rawValue, groups: colorDispatches.unitGroups, into: encoder)
+        }
+        if sweepSchedule.torsion {
+            run(loops, part: Part.torsion.rawValue, groups: colorDispatches.unitGroups, into: encoder)
         }
         run(one, part: Part.close.rawValue, into: encoder)
     }

@@ -29,6 +29,7 @@ public enum SteelMetalRunError: Error, CustomStringConvertible {
     case commandEncoderUnavailable
     case executionFailed(status: Int, message: String)
     case rowCapacityExceeded([SteelRowCapacityUsage])
+    case torsionCapacityExceeded(world: Int)
     case incompatibleContactDevice
     case invalidContactBuffers(String)
     case externalContactsRequireSingleStep(Int)
@@ -47,6 +48,8 @@ public enum SteelMetalRunError: Error, CustomStringConvertible {
             return "Metal compute encoder creation failed"
         case .executionFailed(let status, let message):
             return "Metal execution failed (status \(status)): \(message)"
+        case .torsionCapacityExceeded(let world):
+            return "world \(world): incomplete contact or constraint rows with articulated torsion; increase the contact or constraint row capacity"
         case .rowCapacityExceeded(let usage):
             let worlds = usage.enumerated().compactMap { index, value in
                 value.overflowed
@@ -501,13 +504,19 @@ public final class SteelMetalSolver {
         let torsion = model.hasContactTorsion
         if torsion {
             func valid(_ radii: [Float], count: Int) -> Bool {
-                radii.isEmpty || (radii.count == count && radii.allSatisfy { $0.isFinite && $0 >= 0 })
+                radii.isEmpty || (radii.count == count && radii.allSatisfy { SteelContactTorsion.validRadius(Double($0)) })
             }
-            guard model.groundTorsionRadius.isFinite, model.groundTorsionRadius >= 0,
+            guard SteelContactTorsion.validRadius(Double(model.groundTorsionRadius)),
                 valid(model.bodyTorsionRadius, count: model.bodyCount),
                 valid(model.staticTorsionRadius, count: model.staticShapes.count),
                 valid(model.contactShapeTorsionRadius, count: model.contactBodyOfShape.count)
-            else { throw SteelConfigurationError.unsupported("torsional patch radius must be finite and nonnegative for each shape") }
+            else { throw SteelConfigurationError.unsupported(SteelContactTorsion.invalidRadius + " with one entry per shape") }
+            guard (0..<model.bodyCount).contains(where: { !model.usesFreeRigidContactRoute(body: $0) }) else {
+                throw SteelConfigurationError.unsupported(SteelContactTorsion.needsArticulation)
+            }
+            if zip(model.contactTerrainGrids, model.contactShapeTorsionRadius).contains(where: { $0.0 != nil && $0.1 > 0 }) {
+                throw SteelConfigurationError.unsupported("heightfield shapes do not support torsional patch radii")
+            }
         }
         let adhesive = model.hasContactAdhesion
         builtinAdhesiveCount = (model.groundAdhesion > 0 ? 1 : 0) + model.bodyAdhesion.filter { $0 > 0 }.count
@@ -1202,7 +1211,8 @@ public final class SteelMetalSolver {
             constraintAccounting = makeZeros(count: (torsion ? 11 : 2) * model.worldCount + 17, stride: 4)
             if limits.rowWatermark { constraintMarksKernel = try pipeline("steel_constraint_contact_watermark") }
         }
-        bRunDiagnostics = makeZeros(count: model.worldCount * 4, stride: 4)
+        // Torsion appends one sticky material error word per world to the usual diagnostics.
+        bRunDiagnostics = makeZeros(count: model.worldCount * (torsion ? 5 : 4), stride: 4)
         bArtAsleep = makeZeros(count: max(model.articulationCount, 1), stride: 4)
         bSleepState = makeZeros(count: max(model.articulationCount, 1), stride: 16)
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
@@ -2466,7 +2476,21 @@ public final class SteelMetalSolver {
         try validateCompletedRun()
     }
 
+    func checkTorsionStatus() throws {
+        guard articulatedTorsionK != nil else { return }
+        let material = bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self) + 4 * model.worldCount
+        if let w = (0..<model.worldCount).first(where: { material[$0] != 0 }) {
+            throw SteelConfigurationError.unsupported("world \(w): " + SteelContactTorsion.mixedPatch)
+        }
+        guard let constraintAccounting else { return }
+        let flags = constraintAccounting.contents().assumingMemoryBound(to: UInt32.self)
+        if let w = (0...model.worldCount).first(where: { flags[$0] != 0 }) {
+            throw SteelMetalRunError.torsionCapacityExceeded(world: w)
+        }
+    }
+
     func validateCompletedRun() throws {
+        try checkTorsionStatus()
         let status = bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
         let usage = (0..<model.worldCount).map { world in
             SteelRowCapacityUsage(
@@ -2972,6 +2996,7 @@ public final class SteelMetalSolver {
                             M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS]
                 for (index, buffer) in rows.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 9) }
                 if let constraintAccounting { enc.setBuffer(constraintAccounting, offset: 0, index: 29) }
+                enc.setBuffer(bRunDiagnostics, offset: model.worldCount * 16, index: 30)
                 dispatch(enc, articulatedTorsionK, threads: model.worldCount)
             }
         } else {

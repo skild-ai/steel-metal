@@ -272,7 +272,11 @@ public struct ColoredSceneInput: Sendable {
         /// Place contacts between links of one articulation in the colored propagation sweep.
         public var propagationSameArticulationRows = false
         public var propagationColorOrder: SteelPropagationColorOrder = .native
-        public var contactsThenJoints = false
+        public var rowSchedule: SteelRowSchedule = .interleaved
+        public var contactsThenJoints: Bool {
+            get { rowSchedule == .contactThenInternal }
+            set { rowSchedule = newValue ? .contactThenInternal : .interleaved }
+        }
         public var velocityIterations = 0.0
 
         public var sleeping = false

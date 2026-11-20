@@ -47,6 +47,22 @@ from this Mac and the evidence is the analytic tests plus the line-by-line compa
 | Load-dependent joint friction `steel:joint_friction_load_coefficient` (`ss:1857-1870`, `k:1930-2010`) | CUDA only | missing | The predicted joint load increases the dry-friction impulse bound. | The loaded-hinge test checks the expected velocity change on CPU and serial Metal. |
 | Free-root angular damping placement (`k:953-955`; D5) and Newton's rotation update (`k:894-950` `jcalc_integrate`) | | different: implicit drag in the solve, exact exponential | same under `semiImplicitEuler`: explicit `w *= max(1 - d dt, 0)` after the pose update (`SteelMetal/SteelIntegrate.swift:119`, Metal `SteelMetal/Shaders/steel.metal:6915`), `steelRotationStep` (`SteelMetal/SteelIntegrate.swift:11`, Metal `:6755`) | goldens `floating_base`, `multi_world` |
 
+### Articulated contact torsion on Metal
+
+A positive minimum torsional patch radius on either collider enables resistance to relative spin about the contact normal. The maximum spin impulse is `radius × max(0, μ × normal impulse − sliding impulse)`. An open contact has no normal load, and sliding can spend the entire budget. Both cases can legitimately produce zero spin impulse. Independent free bodies use the separate torsional friction material coefficient.
+
+| Requested configuration | Behavior |
+| --- | --- |
+| Serial Metal, immediate response | Supports touching contact groups, including a velocity pass. |
+| Serial or colored Metal, propagation response | Requires zero velocity iterations. A Newton export selecting propagation requires `contact_torsion_device=true`. Metal prepares these rows on the GPU. An explicit request for host preparation fails. |
+| Any Metal torsion solve | Requires fixed-normal Newton friction, positive solver iterations, interleaved rows, rigid contacts, no adhesion and contact warm starting off. |
+| Two movable links of the same articulation in colored mode | An actual touching, frictional self-contact with a positive patch radius requires same-articulation propagation. The dense path raises on that step, including after live edits. Separated links can still grasp other objects. |
+| CPU, a scene containing only independent free bodies, or a radius authored on a heightfield | Rejected. A supported articulated shape can still carry a radius when its partner is terrain. |
+| Mixed radii within one persistent friction patch | If a touching patch pools marked and unmarked shape pairs, its shared sliding load cannot be assigned to the marked pairs. The step raises. Give each participating pair a positive radius or use point friction. |
+| Insufficient contact or constraint row capacity | With torsion active the checked step raises, even when overflow warnings are disabled. Incomplete contact loads cannot supply a valid spin budget. |
+| Live radius edit | Requires a positive radius at construction. Zero turns off that shape's contribution. The other shape can still supply a radius. |
+
+
 ## Coupled friction modes
 
 The coupled modes replace a point's normal and two sliding impulses together. The bisection modes

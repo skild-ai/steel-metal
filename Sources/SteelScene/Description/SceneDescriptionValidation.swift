@@ -1,4 +1,5 @@
 import simd
+import SteelMetal
 
 /// A description that is not self-consistent: an index out of range, an array of the wrong
 /// length, a non-finite number. `path` names the element, for example `joints[3].dofs`.
@@ -98,8 +99,11 @@ extension SceneDescription {
                 "must be finite and non-negative")
             try check(Float(s.gap).isFinite, path + ".gap", "must be finite")
             try check(Float(s.surfaceMargin).isFinite, path + ".surfaceMargin", "must be finite")
-            try check(s.minTorsionalPatchRadius >= 0 && Float(s.minTorsionalPatchRadius).isFinite,
-                      path + ".minTorsionalPatchRadius", "must be finite and non-negative [m]")
+            try check(SteelContactTorsion.validRadius(s.minTorsionalPatchRadius),
+                      path + ".minTorsionalPatchRadius", SteelContactTorsion.invalidRadius)
+            if case .heightfield = s.geometry, s.minTorsionalPatchRadius > 0 {
+                throw SceneDescriptionError(path + ".minTorsionalPatchRadius", "heightfield shapes do not support torsional patch radii")
+            }
             try check(s.adhesion >= 0 && Float(s.adhesion).isFinite && s.adhesion <= Double(Float.greatestFiniteMagnitude) / 2,
                       path + ".adhesion", "must be finite and non-negative [N]")
             if let w = s.world {

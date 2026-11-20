@@ -172,7 +172,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "A_OBFREE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_MARKS", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
-            "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -732,12 +732,40 @@ public enum ColoredScenePacker {
 
         // Reduction groups: each static shape its own, dynamic shapes by body and exact material.
         let adhesive = shapes.contains { $0.adhesion > 0 }
+        let torsion = shapes.contains { $0.torsionRadius != 0 }
+        var checkDenseTorsion = false
+        if torsion {
+            for (i, shape) in shapes.enumerated() where shape.torsionRadius != 0 {
+                guard SteelContactTorsion.validRadius(shape.torsionRadius) else {
+                    throw ColoredSceneError.unsupported("shape \(i): \(SteelContactTorsion.invalidRadius)")
+                }
+                guard shape.terrainContactGrid == nil else {
+                    throw ColoredSceneError.unsupported("heightfield shapes do not support torsional patch radii")
+                }
+            }
+            guard !articulations.isEmpty else { throw ColoredSceneError.unsupported(SteelContactTorsion.needsArticulation) }
+            if let reason = SteelContactTorsion.unsupportedReason(
+                fixedNormal: options.frictionMode == .fixedNormal, warmStart: options.warmStart, adhesive: adhesive,
+                compliant: options.compliance, schedule: options.rowSchedule, propagation: true,
+                iterations: iterations, velocityIterations: options.velocityIterations) { throw ColoredSceneError.unsupported(reason) }
+
+            // A material edit can move the radius to another shape. Reserve a diagnostic only
+            // if two different movable links of a tree carry collision shapes.
+            if !options.propagationSameArticulationRows {
+                var firstBody: [Int: Int] = [:]
+                for shape in shapes.prefix(copyShapes) where shape.body >= 0 && bodyKind[shape.body] == BodyKind.link {
+                    let art = bodyArticulation[shape.body]
+                    if let other = firstBody[art], other != shape.body { checkDenseTorsion = true; break }
+                    firstBody[art] = shape.body
+                }
+            }
+        }
         let maxAdhesion = Double(Float.greatestFiniteMagnitude) / 2
         guard shapes.allSatisfy({ $0.adhesion >= 0 && $0.adhesion <= maxAdhesion }) else {
             throw ColoredSceneError.unsupported("shape adhesion must be finite and non-negative [N]")
         }
         if adhesive && (options.sleeping || options.compliance || options.regularization > 0
-                        || shapes.contains(where: { $0.torsionRadius > 0 })) {
+                        || torsion) {
             throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, regularization and torsion patches to be disabled")
         }
         let materialKeys = shapes.map { shape in
@@ -972,16 +1000,10 @@ public enum ColoredScenePacker {
         let angularShape = shapes.contains { $0.contactDimension >= 4 }
         let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
         let angular = angularArticulated || freeAngular
-        let torsion = shapes.contains { $0.torsionRadius > 0 }
         if compliance && (iterations <= 0 || options.velocityIterations != 0 || options.warmStart
             || options.regularization != 0 || options.sharedAnchor || options.sharedFrictionAnchor
             || options.frictionPositionIterations != -1) {
             throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no warm starting, shared anchors or delayed friction")
-        }
-        if options.propagationSameArticulationRows && torsion
-            && (compliance || options.warmStart || options.velocityIterations > 0)
-        {
-            throw ColoredSceneError.unsupported("colored propagation contact torsion requires rigid contacts, warm start off and no velocity iterations")
         }
         if coupled {
             if compliance || options.regularization != 0 {
@@ -1014,7 +1036,7 @@ public enum ColoredScenePacker {
         let anchorWords = anchorBeta > 0 ? 24 : 14
         let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
-        let ellipticOffset = torsionOffset + (torsion ? 5 : 0)
+        let ellipticOffset = torsionOffset + (torsion ? 6 : 0)
         // The elliptic block: its 5 x 5 response (4 records), then that response's spectrum (9).
         let complianceOffset = ellipticOffset + (angularArticulated ? 13 : 0)
         let momentumOffset = complianceOffset + (compliance ? 1 : 0)
@@ -1266,7 +1288,11 @@ public enum ColoredScenePacker {
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0
         let family = options.constraintFamilies
-        let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
+        let torsionStatus = curvedQueryStatus + (hasCurved ? 1 : 0)
+        let checkTorsion = checkDenseTorsion || (torsion && anchorBeta > 0)
+        constants["TORSION_STATUS"] = checkTorsion ? Double(torsionStatus) : 0
+        constants["CHECK_DENSE_TORSION"] = checkDenseTorsion ? 1 : 0
+        let familyStart = torsionStatus + (checkTorsion ? 1 : 0)
         let flagsOffset = familyStart + 18 + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
         constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
         constants["FAMILY_WORLDS"] = Double(logical)
