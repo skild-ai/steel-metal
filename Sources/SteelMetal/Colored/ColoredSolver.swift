@@ -170,7 +170,6 @@ public final class ColoredSolver {
     /// Independent buffer planes; topology and clocks are shared, mutable state is not.
     public let batchWorlds: Int
     private let queue: MTLCommandQueue
-    private var contactMarkReduction: MTLComputePipelineState?
     private var capturedCapacity: (bytes: MTLBuffer, command: MTLCommandBuffer)?
     private var constraintWarnings = SteelConstraintWarnings()
     public var warnConstraintOverflow: Bool {
@@ -297,13 +296,6 @@ public final class ColoredSolver {
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
         self.queue = queue
         queue.label = "steel colored step"
-        if batchWorlds > 1 && scene.constants["FAMILY_MARKS"] == 1 {
-            let library = try SteelShaderResources.library(device: device, source: SteelShaderResources.source("ConstraintWatermark"), options: nil)
-            guard let function = library.makeFunction(name: "colored_contact_watermark") else {
-                throw ColoredSolverError.device("missing contact watermark kernel")
-            }
-            contactMarkReduction = try device.makeLabeledPipeline(function)
-        }
         keepWarm = keepsGPUWarm ? try GPUKeepWarm(device: device) : nil
         var strides: [ObjectIdentifier: UInt64] = [:]
         func makeBuffer(_ length: Int, _ label: String, shared: Bool = false) throws -> MTLBuffer {
@@ -554,12 +546,7 @@ public final class ColoredSolver {
         for (key, contents) in packed.buffers where key != .sceneFloats && key != .sceneWords {
             let target = buffers[key]!
             let plane = worldContents(target, world)
-            let family = Int(scene.constants["FAMILY_STATUS"] ?? 0)
-            let preservesMarks = key == .counters && family > 0 && scene.constants["FAMILY_MARKS"] == 1
-            let marks = plane.assumingMemoryBound(to: UInt32.self) + family + 1
-            let saved = preservesMarks ? Array(UnsafeBufferPointer(start: marks, count: 16)) : []
             memset(plane, 0, target.length / batchWorlds)
-            if preservesMarks { marks.update(from: saved, count: saved.count) }
             contents.initial?.withUnsafeBytes { bytes in
                 if let base = bytes.baseAddress { plane.copyMemory(from: base, byteCount: bytes.count) }
             }
@@ -2055,33 +2042,6 @@ public final class ColoredSolver {
         refreshCheckedConstraintSnapshot()
     }
 
-    private func encodeContactWatermark(_ encoder: MTLComputeCommandEncoder) {
-        guard let contactMarkReduction else { return }
-        let counters = buffers[.counters]!
-        var dimensions = SIMD3<UInt32>(UInt32(batchWorlds), UInt32(counters.length / 4 / batchWorlds),
-                                       UInt32(scene.constants["FAMILY_STATUS"]!))
-        encoder.setComputePipelineState(contactMarkReduction)
-        encoder.setBuffer(counters, offset: 0, index: 0)
-        encoder.setBytes(&dimensions, length: MemoryLayout.stride(ofValue: dimensions), index: 1)
-        let size = MTLSize(width: 1, height: 1, depth: 1)
-        encoder.dispatchThreadgroups(size, threadsPerThreadgroup: size)
-    }
-
-    public func constraintRowWatermarks() -> [UInt32] {
-        var marks = [UInt32](repeating: 0, count: 16)
-        let base = Int(scene.constants["FAMILY_STATUS"] ?? 0)
-        guard base > 0, scene.constants["FAMILY_MARKS"] == 1 else { return marks }
-        waitUntilIdle()
-        for w in 0..<batchWorlds {
-            let words = worldContents(buffers[.counters]!, w).assumingMemoryBound(to: UInt32.self) + base + 1
-            for i in marks.indices {
-                if i < 15 && i % 5 == 4 { marks[i] += words[i] }
-                else { marks[i] = max(marks[i], words[i]) }
-            }
-        }
-        return marks
-    }
-
     public func checkCapacity() throws {
         try checkCapacity(deferContactLoss: false)
     }
@@ -2186,7 +2146,6 @@ public final class ColoredSolver {
             for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
                 encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
             }
-            encodeContactWatermark(encoder)
             encoder.popDebugGroup()
         }
         encoder.endEncoding()
@@ -2240,7 +2199,6 @@ public final class ColoredSolver {
                     throw ColoredSolverError.device("no command buffer")
                 }
                 encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
-                if dispatch.stage == .solve { encodeContactWatermark(encoder) }
                 encoder.endEncoding()
                 if let partError { throw partError }
                 commands.commit()

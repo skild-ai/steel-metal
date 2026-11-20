@@ -30,7 +30,7 @@ inline const device T* batch_const_plane(const device T* base, ulong byte_stride
 }
 
 #if FAMILY_STATUS
-enum : uint { family_dofs = FAMILY_STATUS + 18u + MAXC, family_loops = family_dofs + ND,
+enum : uint { family_dofs = FAMILY_STATUS + MAXC, family_loops = family_dofs + ND,
               family_mimics = family_loops + NLOOP, family_pins = family_mimics + NMIMIC,
               family_drive = 4u, family_friction = 8u };
 

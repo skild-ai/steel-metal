@@ -363,9 +363,8 @@ public final class SteelCPUSolver {
     var rows: [Rows]
     var positionLambdaSnapshot: [[Float]]
     public internal(set) var rowCapacityUsage: [SteelRowCapacityUsage]
-    var familyRequested: [SIMD3<Int>] = [], familyRetained: [SIMD3<Int>] = [], familyDropped: [SIMD3<Int>] = []
+    var familyRequested: [SIMD3<Int>] = [], familyRetained: [SIMD3<Int>] = []
     public internal(set) var constraintOverflow: [Bool] = []
-    public internal(set) var constraintRowWatermarks = [Int](repeating: 0, count: 16)
     var familyWarnings: UInt8 = 0
     public var warnConstraintOverflow = true
     var constraintSnapshot: [Bool]?
@@ -550,7 +549,6 @@ public final class SteelCPUSolver {
         if capacity.constraintFamilies != nil {
             familyRequested = .init(repeating: .zero, count: model.worldCount)
             familyRetained = familyRequested
-            familyDropped = familyRequested
         }
         constraintOverflow = .init(repeating: false, count: model.worldCount + 1)
         gravity = model.gravity

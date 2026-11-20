@@ -1749,9 +1749,9 @@ def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, fami
 @pytest.mark.parametrize(("mode", "response", "family"), [
     ("serial", "immediate", "free_body"), ("colored", "propagation", "propagation"),
 ])
-def test_family_capacity_snapshot_reset_and_watermarks(mode, response, family):
+def test_family_capacity_snapshot_and_reset(mode, response, family):
     model = sm.free_box(height=.099)
-    with sm.Sim(model, 2, preset="newton", solve_mode=mode, contact_response=response, row_watermark=True,
+    with sm.Sim(model, 2, preset="newton", solve_mode=mode, contact_response=response,
                 friction_anchor_beta=0., warn_constraint_overflow=False, **{f"{family}_constraint_max": 3}) as sim:
         q = sim.joint_q.numpy().copy()
         q[1, 2] += 2
@@ -1764,14 +1764,6 @@ def test_family_capacity_snapshot_reset_and_watermarks(mode, response, family):
         np.testing.assert_array_equal(sim.constraint_overflow, [True, False, False])
         with pytest.raises(sm.CapacityError, match="dropped contacts or constraint rows"):
             sim.check_constraint_capacity()
-        marks = sim.constraint_row_watermarks()
-        assert len(marks) == 16
-        assert marks[f"{family}_high_water"] == 3
-        assert marks[f"{family}_raw_high_water"] > 3
-        assert marks[f"{family}_overflow_excess_high_water"] == marks[f"{family}_raw_high_water"] - 3
-        assert marks[f"{family}_dropped_contact_rows_high_water"] > 0
-        assert marks[f"{family}_overflow_world_steps"] == 1
-        assert marks["contact_high_water"] >= 2
         sim.warn_constraint_overflow = True
         assert sim.warn_constraint_overflow
         sim.snapshot_constraint_status()
@@ -1781,7 +1773,6 @@ def test_family_capacity_snapshot_reset_and_watermarks(mode, response, family):
             sim.check_constraint_capacity(snapshot=True)
         sim.reset()
         sim.check_constraint_capacity(snapshot=True)
-        assert sim.constraint_row_watermarks() == marks
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -1791,18 +1782,14 @@ def test_family_capacity_drops_dense_drive_and_warns_once(mode, capfd):
         model.add_articulation([sm.Link(joint="prismatic", axis=(0, 0, 1),
             parent_anchor=sm.Pose((2 * axis, 0, 0)), stiffness=100., effort_limit=10.)])
     with sm.Sim(model, 1, solve_mode=mode, preset="newton", articulation_constraint_max=1,
-                row_watermark=True, warn_constraint_overflow=False) as sim:
+                warn_constraint_overflow=False) as sim:
         sim.warn_constraint_overflow = True
         sim.step(target_pos=np.ones((1, 2), np.float32))
         sim.step()
         assert capfd.readouterr().out.count("Steel articulation constraint-row overflow") == 1
         rates = sim.joint_qd.numpy()[0]
         assert (rates != 0).sum() == 1
-        marks = sim.constraint_row_watermarks()
-        assert marks["articulation_high_water"] == 1
-        assert marks["articulation_raw_high_water"] == 2
-        assert marks["articulation_dropped_contact_rows_high_water"] == 0
-        assert marks["articulation_overflow_world_steps"] == 2
+        assert sim.constraint_overflow[0]
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -1829,9 +1816,3 @@ def test_live_joint_friction_under_load(mode):
         with pytest.raises(sm.UnsupportedModelError, match="zero at construction"):
             sim.set_joint_friction(0, load_coefficient=.1)
 
-
-def test_row_watermark_alone_keeps_the_single_row_capacity():
-    # Watermarks need a per-family budget; asking for them alone must not switch to one.
-    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with pytest.raises(sm.InvalidArgumentError, match="row_watermark requires"):
-        sm.Sim(model, 1, row_watermark=True)

@@ -1595,7 +1595,7 @@ struct Prepare {
     // they get inert rows and count for nothing else.
     bool within_gap(uint contact) const {
 #if FAMILY_STATUS
-        if (load(counters + FAMILY_STATUS + 18u + contact) != 0u) return false;
+        if (load(counters + FAMILY_STATUS + contact) != 0u) return false;
 #endif
         return contacts[contact * 5u].w <= contacts[MAXC * 5u + contact].z;
     }
@@ -2500,7 +2500,7 @@ struct Prepare {
     Share open(uint worker) {
 #if FAMILY_STATUS
         const uint candidates = min(load(counters + 1u), uint(MAXC));
-        for (uint c = worker; c < candidates; c += PWG) store(counters + FAMILY_STATUS + 18u + c, 0u);
+        for (uint c = worker; c < candidates; c += PWG) store(counters + FAMILY_STATUS + c, 0u);
         threadgroup_barrier(mem_flags::mem_device);
 #endif
         exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
@@ -2869,7 +2869,7 @@ struct Prepare {
             const uint3 cap(FAMILY_A, FAMILY_F, FAMILY_P);
             uint jointUsed = 0, jointRequested = 0;
             reserve_joint_rows(world, jointUsed, jointRequested);
-            uint3 used(jointUsed, 0, 0), requested(jointRequested, 0, 0), dropped(0);
+            uint3 used(jointUsed, 0, 0), requested(jointRequested, 0, 0);
             for (uint c = 0; c < count; c++) {
                 if (!within_gap(c)) continue;
                 const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
@@ -2889,8 +2889,7 @@ struct Prepare {
                 if ((RUN_TO_RUN ? requested[family] : used[family] + width) <= cap[family]) {
                     used[family] += width;
                 } else {
-                    dropped[family] += width;
-                    store(counters + FAMILY_STATUS + 18u + c, 1u);
+                    store(counters + FAMILY_STATUS + c, 1u);
                     if (!dense) reject_contact_row(row);
                 }
             }
@@ -2901,21 +2900,7 @@ struct Prepare {
                     if (FAMILY_RESPONDS_GLOBAL && world == 0u)
                         atomic_fetch_or_explicit(counters + FAMILY_FLAGS + FAMILY_WORLDS, 1u << f, memory_order_relaxed);
                 }
-#if FAMILY_MARKS
-                device atomic_uint* marks = counters + FAMILY_STATUS + 1u + 5u * f;
-                atomic_fetch_max_explicit(marks, used[f], memory_order_relaxed);
-                atomic_fetch_max_explicit(marks + 1, requested[f], memory_order_relaxed);
-                atomic_fetch_max_explicit(marks + 2, dropped[f], memory_order_relaxed);
-                if (requested[f] > cap[f]) {
-                    atomic_fetch_max_explicit(marks + 3, requested[f] - cap[f], memory_order_relaxed);
-                    atomic_fetch_add_explicit(marks + 4, 1u, memory_order_relaxed);
-                }
-#endif
             }
-#if FAMILY_MARKS
-            store(counters + FAMILY_STATUS + 17u, count);
-            atomic_fetch_max_explicit(counters + FAMILY_STATUS + 16u, count, memory_order_relaxed);
-#endif
         }
         threadgroup_barrier(mem_flags::mem_device);
     }

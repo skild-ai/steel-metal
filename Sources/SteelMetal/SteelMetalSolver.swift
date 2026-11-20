@@ -392,7 +392,6 @@ public final class SteelMetalSolver {
     /// models whose closure rotors couple distinct articulation metrics.
     var bClosureMotion: MTLBuffer?
     var constraintAccounting: MTLBuffer?
-    var constraintMarksKernel: MTLComputePipelineState?
     var bRunDiagnostics: MTLBuffer
     /// The integrator skips articulations marked asleep.
     let bArtAsleep, bSleepState: MTLBuffer
@@ -1240,9 +1239,9 @@ public final class SteelMetalSolver {
         bClosureMotion =
             hasClosureRotors
             ? makeZeros(count: model.bodyCount * 2, stride: 16) : nil
-        if let limits = capacity.constraintFamilies {
-            constraintAccounting = makeZeros(count: (torsion ? 11 : 2) * model.worldCount + 17, stride: 4)
-            if limits.rowWatermark { constraintMarksKernel = try pipeline("steel_constraint_contact_watermark") }
+        if capacity.constraintFamilies != nil {
+            // World flags, the global flag, then (with torsion) each world's used rows per family.
+            constraintAccounting = makeZeros(count: (torsion ? 4 : 1) * model.worldCount + 1, stride: 4)
         }
         // Torsion appends one sticky material error word per world to the usual diagnostics.
         bRunDiagnostics = makeZeros(count: model.worldCount * (torsion ? 5 : 4), stride: 4)
@@ -1473,7 +1472,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_DENSE_CAP \(constraintFamilies?.articulation ?? maxRows)\n"
             + "#define STEEL_FREE_CAP \(constraintFamilies?.freeBody ?? maxRows)\n"
             + "#define STEEL_PROP_CAP \(constraintFamilies?.effectivePropagation ?? maxRows)\n"
-            + "#define STEEL_CAP_WATERMARK \(constraintFamilies?.rowWatermark == true ? 1 : 0)\n"
+
             + "#define STEEL_ROW_SCHEDULE \(rowSchedule.rawValue)\n"
             + "#define STEEL_PRESCALE_JOINT_VELOCITIES \(hasVelocityLimits ? 1 : 0)\n"
             + "#define STEEL_DRIVE_VELOCITY_LIMITS \(hasLimitedDrive ? 1 : 0)\n"
@@ -3033,11 +3032,6 @@ public final class SteelMetalSolver {
             for (i, buffer) in accountingInputs.enumerated() { enc.setBuffer(buffer, offset: 0, index: 22 + i) }
         }
         dispatch(enc, pairScanK, threads: model.worldCount)
-        if let constraintMarksKernel, let constraintAccounting {
-            bindPositionParameters()
-            enc.setBuffer(constraintAccounting, offset: 0, index: 1)
-            dispatch(enc, constraintMarksKernel, threads: 1)
-        }
 
         if options.frictionModel != .steelMetal {
             // Newton contact rows (steel_friction_patch_fill).

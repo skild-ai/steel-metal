@@ -171,7 +171,7 @@ public enum ColoredScenePacker {
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
-            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "A_OBFREE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_MARKS", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
+            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "A_OBFREE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
             "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
@@ -1313,12 +1313,11 @@ public enum ColoredScenePacker {
         constants["TORSION_STATUS"] = checkTorsion ? Double(torsionStatus) : 0
         constants["CHECK_DENSE_TORSION"] = checkDenseTorsion ? 1 : 0
         let familyStart = torsionStatus + (checkTorsion ? 1 : 0)
-        let flagsOffset = familyStart + 18 + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
+        let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
         constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
         constants["FAMILY_WORLDS"] = Double(logical)
         constants["FAMILY_FLAGS"] = family != nil ? Double(flagsOffset) : 0
         constants["FAMILY_RESPONDS_GLOBAL"] = input.bodies.indices.contains { input.bodies[$0].world < 0 && hasResponseDOFs($0) } ? 1 : 0
-        constants["FAMILY_MARKS"] = family?.rowWatermark == true ? 1 : 0
         constants["FAMILY_PROP"] = options.constraintFamilyResponse == .propagation ? 1 : 0
         constants["FAMILY_A"] = Double(family?.articulation ?? 0)
         constants["FAMILY_F"] = Double(family?.freeBody ?? 0)

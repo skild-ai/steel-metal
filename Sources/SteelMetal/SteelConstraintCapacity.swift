@@ -107,12 +107,4 @@ extension SteelResidentSolver {
             throw SteelConfigurationError.unsupported("constraint capacity exceeded: dropped contacts or constraint rows")
         }
     }
-
-    public func constraintRowWatermarks() throws -> [UInt32] {
-        guard let accounting = solver.constraintAccounting, solver.capacity.constraintFamilies?.rowWatermark == true
-        else { return .init(repeating: 0, count: 16) }
-        try synchronize()
-        let start = accounting.contents().assumingMemoryBound(to: UInt32.self) + 2 * model.worldCount + 1
-        return Array(UnsafeBufferPointer(start: start, count: 16))
-    }
 }

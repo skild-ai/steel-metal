@@ -288,6 +288,10 @@ one replica. Omitting `world` applies the supplied fields to every replica and
 preserves each replica's remaining fields. Edits survive a state reset. Anchors
 and axes use the authored endpoint body frames. A world parent uses world coordinates.
 
+Row budgets (`articulation_constraint_max`, `free_body_constraint_max`, `propagation_constraint_max`)
+drop rows past the budget and set `sim.constraint_overflow`. A scene folder's Newton `row_watermark`
+option is accepted with any value and ignored: Steel keeps no row high-water marks.
+
 `load(path)` accepts a scene folder containing `scene.json` and `scene.bin`,
 as well as URDF, MJCF and USDA files. For a folder, `preset="scene"` takes
 the file's solver options, solve mode and contact response. An explicit `solve_mode` takes precedence. `Sim` still sets the timestep

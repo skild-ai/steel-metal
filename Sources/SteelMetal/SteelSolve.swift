@@ -1154,7 +1154,6 @@ extension SteelCPUSolver {
             if !familyRequested.isEmpty {
                 familyRequested[w] = .zero
                 familyRetained[w] = .zero
-                familyDropped[w] = .zero
             }
             rowCapacityUsage[w] = SteelRowCapacityUsage(
                 capacity: capacity.maxRowsPerWorld, demanded: 0, emitted: 0)
@@ -2268,11 +2267,10 @@ extension SteelCPUSolver {
                 }
             }
         }
-        if let limits = capacity.constraintFamilies {
-            let caps = [limits.articulation, limits.freeBody, limits.effectivePropagation]
+        if capacity.constraintFamilies != nil {
             for w in 0..<model.worldCount {
                 for f in 0..<3 {
-                    let raw = familyRequested[w][f], used = familyRetained[w][f], dropped = familyDropped[w][f]
+                    let raw = familyRequested[w][f], used = familyRetained[w][f]
                     if raw > used {
                         constraintOverflow[w] = true
                         if warnConstraintOverflow && (familyWarnings & (1 << f)) == 0 {
@@ -2281,17 +2279,8 @@ extension SteelCPUSolver {
                             familyWarnings |= 1 << f
                         }
                     }
-                    if limits.rowWatermark {
-                        let i = 5 * f
-                        constraintRowWatermarks[i] = max(constraintRowWatermarks[i], used)
-                        constraintRowWatermarks[i + 1] = max(constraintRowWatermarks[i + 1], raw)
-                        constraintRowWatermarks[i + 2] = max(constraintRowWatermarks[i + 2], dropped)
-                        constraintRowWatermarks[i + 3] = max(constraintRowWatermarks[i + 3], raw - caps[f])
-                        if raw > caps[f] { constraintRowWatermarks[i + 4] += 1 }
-                    }
                 }
             }
-            if limits.rowWatermark { constraintRowWatermarks[15] = max(constraintRowWatermarks[15], detected.count) }
         }
     }
 
@@ -2301,7 +2290,6 @@ extension SteelCPUSolver {
             let limit = f == 0 ? limits.articulation : (f == 1 ? limits.freeBody : limits.effectivePropagation)
             familyRequested[world][f] += count
             if familyRetained[world][f] + count > limit {
-                if contactFamily != nil { familyDropped[world][f] += count }
                 return false
             }
             familyRetained[world][f] += count

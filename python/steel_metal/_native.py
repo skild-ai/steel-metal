@@ -151,7 +151,7 @@ class SimDesc(ctypes.Structure):
 
 class ConstraintLimits(ctypes.Structure):
     _fields_ = [(name, ctypes.c_uint32) for name in (
-        "struct_size", "articulation", "free_body", "propagation", "row_watermark", "warn_constraint_overflow")]
+        "struct_size", "articulation", "free_body", "propagation", "warn_constraint_overflow")]
 
 
 class SolverOverrides(ctypes.Structure):
@@ -392,7 +392,6 @@ def _load() -> ctypes.CDLL:
             "steel_sim_check_constraint_capacity": [vp, ctypes.c_uint32],
             "steel_sim_set_warn_constraint_overflow": [vp, ctypes.c_uint32],
             "steel_sim_constraint_overflow": [vp, P(ctypes.c_uint32), ctypes.c_uint32],
-            "steel_sim_constraint_watermarks": [vp, P(ctypes.c_uint32), ctypes.c_uint32],
         }.items():
             function = getattr(lib, name)
             function.argtypes, function.restype = args, st

@@ -4861,18 +4861,6 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
     pairRowCount[pair] = wrench ? (P.frictionEnabled ? 6 : 4) : cnt;
 }
 
-#if STEEL_CAP_WATERMARK
-kernel void steel_constraint_contact_watermark(constant Params& P [[buffer(0)]],
-                                               device atomic_uint* accounting [[buffer(1)]],
-                                               uint tid [[thread_position_in_grid]]) {
-    if (tid != 0) return;
-    uint count = 0;
-    for (uint w = 0; w < P.worldCount; w++)
-        count += atomic_load_explicit(accounting + P.worldCount + 1 + w, memory_order_relaxed);
-    atomic_fetch_max_explicit(accounting + 2 * P.worldCount + 16, count, memory_order_relaxed);
-}
-#endif
-
 // K3c — per-world serial scan: absolute row offsets per pair, then the
 // velocity-limit tail (kept AFTER contacts to preserve the row order the
 // CPU oracle builds). Serial work is O(pairs + limited dofs) adds.
@@ -4911,8 +4899,7 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
     int demanded = rowCount[P.worldCount + w];
 #if STEEL_FAMILY_CAPACITY
     const int3 cap = int3(STEEL_DENSE_CAP, STEEL_FREE_CAP, STEEL_PROP_CAP);
-    int3 used = int3(count, 0, 0), requested = int3(demanded, 0, 0), dropped = 0;
-    uint points = 0;
+    int3 used = int3(count, 0, 0), requested = int3(demanded, 0, 0);
     bool accepting[3] = {true, true, true};
 #else
     bool acceptingContacts = true;
@@ -4929,10 +4916,7 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
         const bool propagation = P.propagation != 0 && (artA < 0 || artA != artB || P.propagationSameArticulationRows != 0);
         const int family = propagation ? 2 : ((steel_free_rigid_or_static(a, bodyAngular) && steel_free_rigid_or_static(b, bodyAngular)) ? 1 : 0);
         requested[family] += need;
-#if STEEL_CAP_WATERMARK
-        for (int k = 0; k < SLOTS_PER_PAIR; k++) points += staged[pair].contacts[k].normal.w != 0;
-#endif
-        if (!accepting[family]) { dropped[family] += need; continue; }
+        if (!accepting[family]) continue;
         if (need == 0)
 #else
         if (!acceptingContacts || need == 0)
@@ -4962,7 +4946,6 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
         }
 #if STEEL_FAMILY_CAPACITY
         used[family] += emit;
-        dropped[family] += need - emit;
         if (emit < need) accepting[family] = false;
 #else
         if (emit < need) acceptingContacts = false;
@@ -5029,26 +5012,11 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
     for (int f = 0; f < 3; f++) {
         if (requested[f] > used[f]) overflow |= 1u << f;
 #if STEEL_ARTICULATED_TORSION
-        device atomic_uint* tally = accounting + 2 * P.worldCount + 17u + 9u * w + 3u * f;
-        atomic_store_explicit(tally, uint(used[f]), memory_order_relaxed);
-        atomic_store_explicit(tally + 1, uint(requested[f]), memory_order_relaxed);
-        atomic_store_explicit(tally + 2, uint(dropped[f]), memory_order_relaxed);
-#endif
-#if STEEL_CAP_WATERMARK
-        device atomic_uint* marks = accounting + 2 * P.worldCount + 1 + 5 * f;
-        atomic_fetch_max_explicit(marks, uint(used[f]), memory_order_relaxed);
-        atomic_fetch_max_explicit(marks + 1, uint(requested[f]), memory_order_relaxed);
-        atomic_fetch_max_explicit(marks + 2, uint(dropped[f]), memory_order_relaxed);
-        if (requested[f] > cap[f]) {
-            atomic_fetch_max_explicit(marks + 3, uint(requested[f] - cap[f]), memory_order_relaxed);
-            atomic_fetch_add_explicit(marks + 4, 1u, memory_order_relaxed);
-        }
+        // Rows each family used, for the articulated torsion rows appended later in the step.
+        atomic_store_explicit(accounting + P.worldCount + 1 + 3 * w + f, uint(used[f]), memory_order_relaxed);
 #endif
     }
     if (overflow) atomic_fetch_or_explicit(accounting + w, overflow, memory_order_relaxed);
-#if STEEL_CAP_WATERMARK
-    atomic_store_explicit(accounting + P.worldCount + 1 + w, points, memory_order_relaxed);
-#endif
 #else
     rowCount[P.worldCount + w] = demanded;
 #endif

@@ -418,10 +418,10 @@ typedef struct steel_solver_overrides {
 void steel_solver_overrides_init(steel_solver_overrides* options);
 steel_status steel_sim_create_with_options(const steel_model* model, const steel_sim_desc* desc,
                                            uint32_t colored, const steel_solver_overrides* options, steel_sim** out);
-/* Per-world row budgets and optional lifetime telemetry. A zero propagation limit inherits
+/* Per-world row budgets. A zero propagation limit inherits
    articulation + free_body. UINT32_MAX for warn_constraint_overflow inherits the preset. */
 typedef struct steel_constraint_limits {
-    uint32_t struct_size, articulation, free_body, propagation, row_watermark, warn_constraint_overflow;
+    uint32_t struct_size, articulation, free_body, propagation, warn_constraint_overflow;
 } steel_constraint_limits;
 steel_status steel_sim_create_with_constraint_limits(const steel_model* model, const steel_sim_desc* desc,
     uint32_t colored, const steel_solver_overrides* options, const steel_constraint_limits* limits, steel_sim** out);
@@ -429,9 +429,8 @@ steel_status steel_sim_get_warn_constraint_overflow(const steel_sim* sim, uint32
 steel_status steel_sim_set_warn_constraint_overflow(steel_sim* sim, uint32_t enabled);
 steel_status steel_sim_snapshot_constraint_status(steel_sim* sim);
 steel_status steel_sim_check_constraint_capacity(steel_sim* sim, uint32_t snapshot);
-/* flags: one uint per world plus a final global entry. Marks: five per family plus global contact peak. */
+/* flags: one uint per world plus a final global entry. */
 steel_status steel_sim_constraint_overflow(steel_sim* sim, uint32_t* flags, uint32_t count);
-steel_status steel_sim_constraint_watermarks(steel_sim* sim, uint32_t* marks, uint32_t count);
 void steel_sim_destroy(steel_sim* sim);
 
 typedef struct steel_sim_info {

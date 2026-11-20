@@ -140,10 +140,9 @@ final class SceneCompilerTests: XCTestCase {
                         solver.removeValue(forKey: key)
                     }
                     solver["warn_constraint_overflow"] = false
-                    if limited {
-                        solver["free_body_constraint_max"] = 5
-                        solver["row_watermark"] = true
-                    }
+                    // row_watermark is accepted and ignored.
+                    solver["row_watermark"] = true
+                    if limited { solver["free_body_constraint_max"] = 5 }
                 }
             }
             let direct = try ColoredSceneInput(newtonScene: source)
@@ -151,7 +150,7 @@ final class SceneCompilerTests: XCTestCase {
             let bridge = try SceneCompiler.coloredInput(description)
             let compiled = try SceneCompiler.compile(source)
             let expected = limited ? SteelConstraintFamilyLimits(articulation: 32, freeBody: 5,
-                rowWatermark: true, warnConstraintOverflow: false) : nil
+                warnConstraintOverflow: false) : nil
             XCTAssertEqual(compiled.options.constraintFamilies, expected)
             XCTAssertFalse(compiled.options.warnConstraintOverflow)
             let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
@@ -881,15 +880,15 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("contact_friction_scale", -0.5)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
-        let watermarked = try compile("box_drop") { json in
+        let ignored = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_mode"] = "fixed_normal"
                 $0["deterministic"] = 1
                 $0["row_watermark"] = true
             }
         }
-        // Watermarks alone keep Steel's single row capacity rather than Newton's family budgets.
-        XCTAssertNil(watermarked.options.constraintFamilies)
+        // row_watermark is accepted and ignored: it never switches to Newton's family budgets.
+        XCTAssertNil(ignored.options.constraintFamilies)
     }
 
     func testImportsCoupledModesAndAdhesiveShapeMaterials() throws {

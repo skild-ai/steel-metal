@@ -248,7 +248,7 @@ class Sim:
                  contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
-                 propagation_constraint_max: Optional[int] = None, row_watermark: bool = False,
+                 propagation_constraint_max: Optional[int] = None,
                  warn_constraint_overflow: Optional[bool] = None,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
                  solve_mode: Optional[str] = None, friction_law: str = "preset", nesterov: Optional[bool] = None,
@@ -408,9 +408,6 @@ class Sim:
         if warn_constraint_overflow is None and hasattr(native.lib, "steel_sim_get_warn_constraint_overflow"):
             warning_flag = 0xffffffff  # Inherit the scene or preset when overriding row budgets.
         capacities = (articulation_constraint_max, free_body_constraint_max, propagation_constraint_max)
-        if row_watermark and all(value is None for value in capacities):
-            raise InvalidArgumentError("row_watermark requires a per-family row budget "
-                                       "(articulation_, free_body_ or propagation_constraint_max)")
         if any(value is not None for value in capacities):
             if not hasattr(native.lib, "steel_sim_create_with_constraint_limits"):
                 raise NotAvailableError("Rebuild SteelC to use per-family constraint budgets")
@@ -420,7 +417,7 @@ class Sim:
             limits = native.ConstraintLimits(ctypes.sizeof(native.ConstraintLimits),
                 32 if articulation_constraint_max is None else articulation_constraint_max,
                 512 if free_body_constraint_max is None else free_body_constraint_max,
-                0 if propagation_constraint_max is None else propagation_constraint_max, bool(row_watermark), warning_flag)
+                0 if propagation_constraint_max is None else propagation_constraint_max, warning_flag)
         elif warn_constraint_overflow is not None:
             native.require_symbol("steel_sim_set_warn_constraint_overflow")
         self._warn_constraint_overflow = warning
@@ -504,19 +501,6 @@ class Sim:
         """Raise if a selected world or the global slot lost contact or constraint rows."""
         self._check_open()
         native.check(native.lib.steel_sim_check_constraint_capacity(self._handle, int(snapshot)))
-
-    def constraint_row_watermarks(self) -> dict[str, int]:
-        """Read retained, requested, dropped and overflow counts accumulated since construction."""
-        self._check_open()
-        marks = (ctypes.c_uint32 * 16)()
-        native.check(native.lib.steel_sim_constraint_watermarks(self._handle, marks, len(marks)))
-        labels = ("high_water", "raw_high_water", "dropped_contact_rows_high_water",
-                  "overflow_excess_high_water", "overflow_world_steps")
-        result = {f"{family}_{label}": marks[5 * i + j]
-                  for i, family in enumerate(("articulation", "free_body", "propagation"))
-                  for j, label in enumerate(labels)}
-        result["contact_high_water"] = marks[15]
-        return result
 
     # -- lifetime ---------------------------------------------------------
     def close(self) -> None:

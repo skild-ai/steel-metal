@@ -253,13 +253,12 @@ extension ColoredSceneInput.Options {
         warnConstraintOverflow = solver.bool("warn_constraint_overflow") ?? true
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
-        // Watermarks without an authored budget are not kept (see SceneCompiler.solverSettings).
         if dense != nil || free != nil || propagation != nil {
             guard [dense, free, propagation].compactMap({ $0 }).allSatisfy({ $0 > 0 && $0 <= Int(UInt16.max) }) else {
                 throw ColoredSceneError.unsupported("constraint capacities must be positive packed row counts")
             }
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
-                propagation: propagation, rowWatermark: isOn("row_watermark"),
+                propagation: propagation,
                 warnConstraintOverflow: warnConstraintOverflow)
         }
         let mode = try capacity("deterministic") ?? 0

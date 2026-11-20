@@ -56,12 +56,3 @@ public func steelConstraintOverflow(_ sim: OpaquePointer?, _ flags: UnsafeMutabl
         flags.update(from: values, count: values.count)
     }
 }
-@_cdecl("steel_sim_constraint_watermarks")
-public func steelConstraintWatermarks(_ sim: OpaquePointer?, _ marks: UnsafeMutablePointer<UInt32>?, _ count: UInt32) -> steel_status {
-    steelCall {
-        let solver = try unbox(sim, SteelSimulation.self)
-        guard let marks, count == 16 else { throw SteelCError.invalid("expected 16 constraint watermarks") }
-        let values = try solver.colored?.solver.constraintRowWatermarks() ?? solver.resident.constraintRowWatermarks()
-        marks.update(from: values, count: values.count)
-    }
-}

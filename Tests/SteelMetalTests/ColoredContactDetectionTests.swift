@@ -32,7 +32,7 @@ final class ColoredContactDetectionTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         var input = ColoredSceneInput(name: "world-local contact budgets")
         input.localWorldCount = 2
-        input.options.constraintFamilies = .init(propagation: 3, rowWatermark: true)
+        input.options.constraintFamilies = .init(propagation: 3)
         input.options.frictionAnchorBeta = 0
         input.bodies = [body(at: SIMD3(0, 0, 0.09)), body(at: SIMD3(3, 0, 2)), body(at: SIMD3(6, 0, 2))]
         input.bodies[1].world = 1

@@ -141,27 +141,13 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
         const int ja = a >= 0 ? bodyJoint[a] : -1, jb = b >= 0 ? bodyJoint[b] : -1;
         bool propagated = P.propagation && (ja < 0 || jb < 0 || jointArt[ja] != jointArt[jb] || P.propagationSameArticulationRows);
         uint f = propagated ? 2u : 0u, cap = propagated ? STEEL_PROP_CAP : STEEL_DENSE_CAP;
-        device atomic_uint* tally = accounting + 2 * P.worldCount + 17u + 9u * w + 3u * f;
+        device atomic_uint* tally = accounting + P.worldCount + 1u + 3u * w + f;
         uint used = atomic_load_explicit(tally, memory_order_relaxed);
-        uint raw = 1u + atomic_fetch_add_explicit(tally + 1, 1u, memory_order_relaxed);
-#if STEEL_CAP_WATERMARK
-        device atomic_uint* marks = accounting + 2 * P.worldCount + 1u + 5u * f;
-        atomic_fetch_max_explicit(marks + 1, raw, memory_order_relaxed);
-        if (raw > cap) atomic_fetch_max_explicit(marks + 3, raw - cap, memory_order_relaxed);
-        if (raw == cap + 1u) atomic_fetch_add_explicit(marks + 4, 1u, memory_order_relaxed);
-#endif
         if (used >= cap) {
             atomic_fetch_or_explicit(accounting + w, 1u << f, memory_order_relaxed);
-#if STEEL_CAP_WATERMARK
-            uint dropped = 1u + atomic_fetch_add_explicit(tally + 2, 1u, memory_order_relaxed);
-            atomic_fetch_max_explicit(marks + 2, dropped, memory_order_relaxed);
-#endif
             continue;
         }
         atomic_store_explicit(tally, used + 1u, memory_order_relaxed);
-#if STEEL_CAP_WATERMARK
-        atomic_fetch_max_explicit(marks, used + 1u, memory_order_relaxed);
-#endif
 #endif
         const device StagedContact& sc = staged[pair].contacts[index % SLOTS_PER_PAIR];
         float3 points[2] = {sc.pointA.xyz, sc.pointB.xyz};

@@ -444,16 +444,14 @@ public struct SteelConstraintFamilyLimits: Sendable, Equatable {
     public var articulation: Int
     public var freeBody: Int
     public var propagation: Int?
-    public var rowWatermark: Bool
     public var warnConstraintOverflow: Bool
 
     public init(articulation: Int = 32, freeBody: Int = 512, propagation: Int? = nil,
-                rowWatermark: Bool = false, warnConstraintOverflow: Bool = true) {
+                warnConstraintOverflow: Bool = true) {
         precondition(articulation > 0 && freeBody > 0 && (propagation ?? 1) > 0)
         self.articulation = articulation
         self.freeBody = freeBody
         self.propagation = propagation
-        self.rowWatermark = rowWatermark
         self.warnConstraintOverflow = warnConstraintOverflow
     }
     public var effectivePropagation: Int { propagation ?? (articulation + freeBody) }
