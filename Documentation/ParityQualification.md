@@ -57,6 +57,20 @@ The serial floating-base landing now matches the refreshed Newton trajectory thr
 
 **Four strict one-step comparisons** are the CPU and serial Metal versions of two single-step tests. Each starts a passive or driven chain at Newton's recorded state and checks its next joint speed against a 0.00001 rad/s tolerance. Across 240 independently initialized steps, maximum passive-chain joint-speed errors were 0.0000203 rad/s on CPU and 0.0000315 rad/s on Metal. Driven-chain maximums were 0.0000591 and 0.0000525 rad/s respectively. Separate regression checks bound those residuals and enforce the original tolerances for the other metrics. On CPU, substituting the two mass matrices into the same solve isolated the leading difference to FP32 inertia accumulation about the center of mass versus the articulation origin. The Metal residuals were measured independently. A matrix-entry difference of 0.0000000298 is amplified in these mechanisms. An experimental CPU implementation matched the target on both chains by changing the arithmetic order. In 24 paired full-step timings, it cost 6.48% on the passive chain and 3.97% on the driven chain. The production solver retains its conditioned factorization. The original tolerances remain part of the tests. [Experiment and results](Conformance.md#the-two-remaining-one-step-chain-comparisons)
 
+### Native gallery mechanisms
+
+The [native gallery](Viewer.md#scene-gallery) includes the [Skild shelf models and controls](https://github.com/skild-ai/steel/tree/a8471c460ba7e36b1c4bb6e63eacd28e282b6e5a/examples/shelf). The measurements below used the solver selected by each card. The gripper and delta references are the shelf’s independent exact-constraint integrations. The floating four-bar and DR Legs comparisons used the same model and preset on pinned Newton CPU `8e248b6`.
+
+| Scene and solver | Observed behavior |
+| --- | --- |
+| Basic mimic joint, serial Metal | Over seven seconds the nut traveled 0.89535 m peak to peak and stayed within 0.000000066 m of the displacement implied by the screw angle. |
+| Joint motors, serial Metal | At 0.5 s the 10 N·m arm reached 0.849 rad with row drives and 0.228 rad with augmented drives. The geometry, target, torque caps and step budget were identical. |
+| Parallelogram gripper and delta robot, colored Metal | Over the first four seconds the maximum jaw position error was 0.589 mm and the maximum platform position error was 0.554 mm against the published references. |
+| Loop fourbar, serial Metal | During four seconds of landing and settling the largest hinge gap was 0.546 mm, versus 0.200 mm on pinned Newton. The final base heights differed (0.005 m and 0.044 m respectively). |
+| DR Legs, serial Metal | With the shelf’s default stance, the pelvis settled at 0.27728 m after four seconds, versus 0.27727 m on pinned Newton. The largest closing-hinge separation was 0.089 mm, versus 0.085 mm. |
+
+Two additional DR Legs runs exposed trajectory gaps. In the default stance the colored Metal route tipped over, reaching a pelvis height of 0.048 m at four seconds. With the optional 100 Hz servo animation, serial Metal reached 0.048 m at one second while pinned Newton remained at 0.240 m. The gallery card uses the verified serial stance.
+
 ## Performance against committed main
 
 Median wall milliseconds per frame with matching authored inputs. The change column is the geometric mean of the three paired PR/main ratios. The range shows the smallest and largest individual changes.
