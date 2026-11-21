@@ -2778,15 +2778,26 @@ struct Prepare {
         }
     }
 #if FAMILY_STATUS
-    static bool admit_rows(uint width, uint cap, thread uint& used, thread uint& requested) {
-        requested += width;
-        if (width > cap - used) return false;
-        used += width;
-        return true;
-    }
+    // Constraint family budgets. Each world admits rows against its families' caps in a fixed
+    // order of priority: its joint rows (limits, drives and dry friction of each dof, then loop
+    // closures, mimics and closures), then its contacts in contact order, then velocity limits.
+    // Each of the three is a stream of requests: its items are numbered in that order, and an
+    // item asks for a width of rows from one family, or for nothing. An ordinary stream admits
+    // greedily: an item is taken while its width fits what is left of the cap, and a smaller
+    // later item may still fit after a larger one did not. Contacts under RUN_TO_RUN are admitted
+    // by the prefix of everything their family requested, so a rejection rejects every later
+    // contact of the family.
+    //
+    // The threadgroup admits a stream together: each thread owns a contiguous run of its items.
+    // A prefix sum of the widths gives each item its running total, and every item before the
+    // first that overflows fits. That item is rejected; what is left of the cap is then less than
+    // its width (at most seven rows), so each further round admits the items that fit what is
+    // left, up to the next one that does not, and leaves strictly less: a stream takes at most
+    // eight rounds, each a prefix sum and a minimum over the threadgroup.
+    enum : uint { stream_joints = 0u, stream_contacts = 1u, stream_speeds = 2u };
+    // A cached contact request (S_FREQ): width, family, the rejection mark, and the world.
+    enum : uint { request_width = 0xfu, request_rejected = 0x80u };
 
-    // Dense joint rows precede contacts. The gate bits select the same position limits,
-    // dry-friction rows and bounded drives the ordinary sweep already visits.
     uint family_owner(int a, int b = -1) const {
 #if FAMILY_WORLDS > 1
         const Bodies table = bodies();
@@ -2796,94 +2807,251 @@ struct Prepare {
         return 0u;
 #endif
     }
+    uint articulation_owner(uint a) const { return family_owner(links.link_body(links.articulation(a).x)); }
 
-    void reserve_joint_rows(uint world, thread uint& used, thread uint& requested) {
-        for (uint a = 0; a < NA; a++) {
-            const uint4 info = links.articulation(a);
-            if (family_owner(links.link_body(info.x)) != world) continue;
-            for (uint k = 0; k < info.w; k++) {
-                const uint d = info.z + k;
-                uint gate = 0;
-                const float4 limit = links.dof_limit(d), passive = links.dof_passive(d), drive = links.dof_drive(d);
-                const uint link = uint(limit.w), kind = links.link_type(link);
-                if (links.node_solve_asleep(int(NB + a))) { store(counters + family_dofs + d, 0u); continue; }
-                if (links.art[A_LG + d] > 0.5f) {
-                    const uint ci = A_Q + links.link_coordinate(link);
-                    float q = links.art[ci + d - links.link_dof(link)];
-                    float qd = abs(links.art[A_QD + d]);
-                    bool radial = false;
+    uint speed_dofs() const { return VLIM_ON ? uint(ND) : 0u; }
+    bool free_speeds() const { return (VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits; }
+    uint stream_length(uint stream) const {
+        if (stream == stream_joints) return 4u * ND + NLOOP + NMIMIC + NPIN;
+        if (stream == stream_contacts) return min(load(counters + 1u), uint(MAXC));
+        return speed_dofs() + (free_speeds() ? 6u * NB : 0u);
+    }
+    static uint request(uint family, uint width) { return (family << 4) | width; }
+
+    // What item i of a joint stream asks of `world`: the rows a dof would solve (its lower and
+    // upper limits, its drive, its dry friction), a loop closure's, a mimic's or a closure's.
+    uint joint_request(uint i, uint world) const {
+        if (i < 4u * ND) {
+            const uint d = i / 4u, k = i % 4u;
+            const float4 limit = links.dof_limit(d);
+            const uint link = uint(limit.w), kind = links.link_type(link);
+            const uint a = uint(bodies().articulation(links.link_body(link)));
+            if (articulation_owner(a) != world || links.node_solve_asleep(int(NB + a))) return 0u;
+            if (k < 2u) {
+                if (links.art[A_LG + d] <= 0.5f) return 0u;
+                const uint ci = A_Q + links.link_coordinate(link);
+                float q = links.art[ci + d - links.link_dof(link)];
+                float qd = abs(links.art[A_QD + d]);
+                bool radial = false;
 #if DISTANCE_ROWS
-                    if (limit.z > 1.5f) {
-                        const float3 p(links.art[ci], links.art[ci + 1], links.art[ci + 2]);
-                        q = length(p);
-                        qd = length(float3(links.art[A_QD + d], links.art[A_QD + d + 1], links.art[A_QD + d + 2]));
-                        radial = true;
-                    }
-#endif
-                    const float gap = F_JL_GAP + F_JL_SPEED * params.dt * qd;
-                    if ((radial ? limit.x > 0 : limit.x > -1e10f) && q <= limit.x + gap
-                        && admit_rows(1u, FAMILY_A, used, requested)) gate |= 1u;
-                    if (limit.y < 1e10f && (!radial || limit.y >= 0) && q >= limit.y - gap
-                        && admit_rows(1u, FAMILY_A, used, requested)) gate |= 2u;
+                if (limit.z > 1.5f) {
+                    const float3 p(links.art[ci], links.art[ci + 1], links.art[ci + 2]);
+                    q = length(p);
+                    qd = length(float3(links.art[A_QD + d], links.art[A_QD + d + 1], links.art[A_QD + d + 2]));
+                    radial = true;
                 }
-                if (links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0)
-                    && admit_rows(1u, FAMILY_A, used, requested)) gate |= family_drive;
-                const float friction = passive.y + (JFL ? links.art[A_JFL + d] : 0.0f);
-                if ((links.dof_is_scalar(d) || kind == JT_BALL) && friction > 0 &&
-                    admit_rows(1u, FAMILY_A, used, requested)) gate |= family_friction;
-                store(counters + family_dofs + d, gate);
+#endif
+                const float gap = F_JL_GAP + F_JL_SPEED * params.dt * qd;
+                const bool active = k == 0u ? ((radial ? limit.x > 0 : limit.x > -1e10f) && q <= limit.x + gap)
+                                            : (limit.y < 1e10f && (!radial || limit.y >= 0) && q >= limit.y - gap);
+                return active ? request(0u, 1u) : 0u;
             }
+            if (k == 2u) {
+                const float4 drive = links.dof_drive(d);
+                return links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0) ? request(0u, 1u) : 0u;
+            }
+            const float friction = links.dof_passive(d).y + (JFL ? links.art[A_JFL + d] : 0.0f);
+            return (links.dof_is_scalar(d) || kind == JT_BALL) && friction > 0 ? request(0u, 1u) : 0u;
         }
-        for (uint i = 0; i < NLOOP; i++) {
+        i -= 4u * ND;
+        if (i < NLOOP) {
             const float4 head = scene_f[SF_LOOP + i * 5u];
-            if (family_owner(links.link_body(uint(head.y))) != world) continue;
-            const uint width = head.w > 0.5f ? 5u : 3u;
+            if (family_owner(links.link_body(uint(head.y))) != world) return 0u;
             // A disabled loop emits no rows, so it takes none of the budget.
             const bool live = scene_f[SF_LOOP + i * 5u + 1u].w == 0.0f;
-            store(counters + family_loops + i, live && admit_rows(width, FAMILY_A, used, requested));
+            return live ? request(0u, head.w > 0.5f ? 5u : 3u) : 0u;
         }
-        for (uint i = 0; i < NMIMIC; i++) {
-            uint art = uint(scene_f[SF_MIMIC + 2u * i].x);
-            if (family_owner(links.link_body(links.articulation(art).x)) == world)
-                store(counters + family_mimics + i, admit_rows(1u, FAMILY_A, used, requested));
+        i -= NLOOP;
+        if (i < NMIMIC) {
+            const uint art = uint(scene_f[SF_MIMIC + 2u * i].x);
+            return family_owner(links.link_body(links.articulation(art).x)) == world ? request(0u, 1u) : 0u;
         }
-        for (uint i = 0; i < NPIN; i++) {
+        i -= NMIMIC;
+        const float4 head = scene_f[SF_PIN + i * 4u];
+        if (family_owner(int(head.x), int(head.y)) != world) return 0u;
+        const uint flags = uint(head.z);
+        // Nor does a disabled or broken closure.
+        const bool live = (flags & pin_disabled) == 0u && pins[i * PINR + pin_state].x == 0.0f;
+        return live ? request(0u, (flags & pin_hinge) ? 5u : ((flags & (pin_weld | pin_resists_rotation)) ? 6u : 3u)) : 0u;
+    }
+    // A joint stream starts by clearing the admissions of every joint row the world owns.
+    void clear_joint_admissions(uint worker, uint world) {
+        for (uint d = worker; d < ND; d += PWG) {
+            const uint a = uint(bodies().articulation(links.link_body(uint(links.dof_limit(d).w))));
+            if (articulation_owner(a) == world) store(counters + family_dofs + d, 0u);
+        }
+        for (uint i = worker; i < NLOOP; i += PWG) {
+            if (family_owner(links.link_body(uint(scene_f[SF_LOOP + i * 5u].y))) == world) store(counters + family_loops + i, 0u);
+        }
+        for (uint i = worker; i < NMIMIC; i += PWG) {
+            const uint art = uint(scene_f[SF_MIMIC + 2u * i].x);
+            if (family_owner(links.link_body(links.articulation(art).x)) == world) store(counters + family_mimics + i, 0u);
+        }
+        for (uint i = worker; i < NPIN; i += PWG) {
             const float4 head = scene_f[SF_PIN + i * 4u];
-            if (family_owner(int(head.x), int(head.y)) != world) continue;
-            const uint flags = uint(head.z);
-            const uint width = (flags & pin_hinge) ? 5u : ((flags & (pin_weld | pin_resists_rotation)) ? 6u : 3u);
-            // Nor does a disabled or broken closure.
-            const bool live = (flags & pin_disabled) == 0u && pins[i * PINR + pin_state].x == 0.0f;
-            store(counters + family_pins + i, live && admit_rows(width, FAMILY_A, used, requested));
+            if (family_owner(int(head.x), int(head.y)) == world) store(counters + family_pins + i, 0u);
+        }
+    }
+    // What item i of a velocity-limit stream asks: two rows of a dof's limit, then of a free
+    // body's limit along each axis.
+    uint speed_request(uint i, uint world) const {
+        if (i < speed_dofs()) {
+            const uint link = uint(links.dof_limit(i).w);
+            if (family_owner(links.link_body(link)) != world) return 0u;
+            if (!links.dof_is_scalar(i) || links.dof_is_fused(i) || links.dof_passive(i).z < 0 ||
+                links.art[A_VLG + i] < 0.5f) return 0u;
+            return request(0u, 2u);
+        }
+        i -= speed_dofs();
+        const uint b = i / 6u, k = i % 6u;
+        const Bodies table = bodies();
+        if (table.kind(int(b)) != body_free || table.is_fixed(int(b)) || family_owner(int(b)) != world) return 0u;
+        const float4 bounds = table.limits(int(b));
+        if ((k < 3 ? bounds.y : bounds.z) <= 0 || links.art[A_VLG + ND + b * 6u + k] < 0.5f) return 0u;
+        return request(1u, 2u);
+    }
+    uint stream_request(uint stream, uint i, uint world) const {
+        if (stream == stream_joints) return joint_request(i, world);
+        if (stream == stream_speeds) return speed_request(i, world);
+        const uint cached = load(&schedule[S_FREQ + i]);
+        return (cached & request_width) != 0u && (cached >> 8) == world ? (cached & 0x3fu) : 0u;
+    }
+    // The decision on one request. A contact's rejection is only marked here and applied once
+    // every world is done, because rejecting a row rewrites what its width was read from.
+    void decide(uint stream, uint i, bool admitted) {
+        if (stream == stream_contacts) {
+            if (!admitted) atomic_fetch_or_explicit(&schedule[S_FREQ + i], uint(request_rejected), memory_order_relaxed);
+        } else if (stream == stream_speeds) {
+            if (!admitted) links.art[i < speed_dofs() ? A_VLG + i : A_VLG + ND + (i - speed_dofs())] = 0;
+        } else if (admitted) {
+            if (i < 4u * ND) {
+                const uint bits[4] = {1u, 2u, family_drive, family_friction};
+                atomic_fetch_or_explicit(counters + family_dofs + i / 4u, bits[i % 4u], memory_order_relaxed);
+                return;
+            }
+            i -= 4u * ND;
+            if (i < NLOOP) { store(counters + family_loops + i, 1u); return; }
+            i -= NLOOP;
+            if (i < NMIMIC) { store(counters + family_mimics + i, 1u); return; }
+            store(counters + family_pins + (i - NMIMIC), 1u);
         }
     }
 
-    void reserve_velocity_rows(uint world, thread uint3& used, thread uint3& requested) {
-        if (VLIM_ON) {
-            for (uint d = 0; d < ND; ++d) {
-                const uint link = uint(links.dof_limit(d).w);
-                if (family_owner(links.link_body(link)) != world) continue;
-                if (!links.dof_is_scalar(d) || links.dof_is_fused(d) || links.dof_passive(d).z < 0 ||
-                    links.art[A_VLG + d] < 0.5f) continue;
-                uint u = used.x, r = requested.x;
-                if (!admit_rows(2u, FAMILY_A, u, r)) links.art[A_VLG + d] = 0;
-                used.x = u; requested.x = r;
+    // Exclusive prefix sums of three values over the threadgroup, and their totals; or, with
+    // `minimum`, the least of each over the threadgroup (in both results). The SIMD groups'
+    // results meet in scan_values.
+    template <bool minimum>
+    uint3 combine3(uint worker, uint3 value, thread uint3& total) {
+        const uint lane = worker % 32u, group = worker / 32u;
+        const uint3 inclusive = minimum ? uint3(simd_min(value.x), simd_min(value.y), simd_min(value.z))
+            : uint3(simd_prefix_inclusive_sum(value.x), simd_prefix_inclusive_sum(value.y), simd_prefix_inclusive_sum(value.z));
+        if (lane == 31u) {
+            scan_values[group] = inclusive.x;
+            scan_values[32u + group] = inclusive.y;
+            scan_values[64u + group] = inclusive.z;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint3 before = minimum ? uint3(0xffffffffu) : uint3(0u), all = before;
+        for (uint g = 0; g < PWG / 32u; ++g) {
+            const uint3 t(scan_values[g], scan_values[32u + g], scan_values[64u + g]);
+            if (minimum) {
+                all = min(all, t);
+            } else {
+                all += t;
+                if (g < group) before += t;
             }
         }
-        if ((VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits) {
-            const Bodies table = bodies();
-            for (uint b = 0; b < NB; ++b) {
-                if (table.kind(int(b)) != body_free || table.is_fixed(int(b)) || family_owner(int(b)) != world) continue;
-                float4 bounds = table.limits(int(b));
-                for (uint k = 0; k < 6; ++k) {
-                    const uint i = A_VLG + ND + b * 6u + k;
-                    if ((k < 3 ? bounds.y : bounds.z) <= 0 || links.art[i] < 0.5f) continue;
-                    uint u = used.y, r = requested.y;
-                    if (!admit_rows(2u, FAMILY_F, u, r)) links.art[i] = 0;
-                    used.y = u; requested.y = r;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = all;
+        return minimum ? all : before + inclusive - value;
+    }
+
+    // Admits one stream of `world` (see above). `used` and `requested` carry the rows of each
+    // family (A, F, P) the world's earlier streams took and asked for.
+    void admit_stream(uint worker, uint stream, uint world, thread uint3& used, thread uint3& requested,
+                      bool by_request) {
+        const uint n = stream_length(stream);
+        const uint per_thread = (n + PWG - 1u) / PWG;
+        const uint first = min(worker * per_thread, n), end = min(first + per_thread, n);
+        const uint3 cap(FAMILY_A, FAMILY_F, FAMILY_P);
+        uint3 mine(0u), total;
+        for (uint i = first; i < end; ++i) {
+            const uint r = stream_request(stream, i, world);
+            if ((r & request_width) != 0u) mine[r >> 4] += r & request_width;
+        }
+        const uint3 before = combine3<false>(worker, mine, total);
+        if (by_request) {
+            // Everything requested before an item, in its family, counts against it.
+            uint3 running = requested + before, admitted(0u);
+            for (uint i = first; i < end; ++i) {
+                const uint r = stream_request(stream, i, world);
+                const uint w = r & request_width, f = r >> 4;
+                if (w == 0u) continue;
+                running[f] += w;
+                const bool fits = running[f] <= cap[f];
+                if (fits) admitted[f] += w;
+                decide(stream, i, fits);
+            }
+            uint3 admitted_total;
+            combine3<false>(worker, admitted, admitted_total);
+            used += admitted_total;
+            requested += total;
+            return;
+        }
+        requested += total;
+        uint3 room = cap - used, start(0u);
+        bool3 open = total != 0u;
+        while (any(open)) {
+            // The widths, in each open family from its start, of the items that fit what is left.
+            uint3 fitting(0u), sums;
+            for (uint i = first; i < end; ++i) {
+                const uint r = stream_request(stream, i, world);
+                const uint w = r & request_width, f = r >> 4;
+                if (w != 0u && open[f] && i >= start[f] && w <= room[f]) fitting[f] += w;
+            }
+            const uint3 carry = combine3<false>(worker, fitting, sums);
+            // The first of them whose running total overflows.
+            uint3 running = carry, overflow(0xffffffffu), admitted_before(0u);
+            for (uint i = first; i < end; ++i) {
+                const uint r = stream_request(stream, i, world);
+                const uint w = r & request_width, f = r >> 4;
+                if (w == 0u || !open[f] || i < start[f] || w > room[f] || overflow[f] != 0xffffffffu) continue;
+                if (running[f] + w > room[f]) {
+                    overflow[f] = i;
+                    admitted_before[f] = running[f];
+                } else {
+                    running[f] += w;
                 }
             }
+            uint3 first_overflow;
+            combine3<true>(worker, overflow, first_overflow);
+            // Before it, an item is admitted if it fits; it is rejected.
+            for (uint i = first; i < end; ++i) {
+                const uint r = stream_request(stream, i, world);
+                const uint w = r & request_width, f = r >> 4;
+                if (w == 0u || !open[f] || i < start[f] || i > first_overflow[f]) continue;
+                decide(stream, i, i < first_overflow[f] && w <= room[f]);
+            }
+            // What is left of each cap: the owner of the overflowing item knows what was admitted before it.
+            uint3 owned(0xffffffffu), taken;
+            for (uint f = 0; f < 3u; ++f) {
+                if (overflow[f] != 0xffffffffu && overflow[f] == first_overflow[f]) owned[f] = admitted_before[f];
+            }
+            combine3<true>(worker, owned, taken);
+            for (uint f = 0; f < 3u; ++f) {
+                if (!open[f]) continue;
+                if (first_overflow[f] == 0xffffffffu) {
+                    room[f] -= sums[f];
+                    open[f] = false;
+                } else {
+                    room[f] -= taken[f];
+                    start[f] = first_overflow[f] + 1u;
+                }
+            }
+            // Each decided item was read before its decision; the next round reads past them.
+            threadgroup_barrier(mem_flags::mem_device);
         }
+        used = cap - room;
     }
 
     // Reservation follows patch construction because the anchor count determines each
@@ -2913,42 +3081,50 @@ struct Prepare {
         const uint count = min(load(counters + 1u), uint(MAXC));
         const uint row_count = min(unit_start(units), uint(MAXC));
         const Bodies table = bodies();
-        if (worker == 0u) for (uint world = 0; world < FAMILY_WORLDS; ++world) {
-            const uint3 cap(FAMILY_A, FAMILY_F, FAMILY_P);
-            uint jointUsed = 0, jointRequested = 0;
-            reserve_joint_rows(world, jointUsed, jointRequested);
-            uint3 used(jointUsed, 0, 0), requested(jointRequested, 0, 0);
-            for (uint c = 0; c < count; c++) {
-                if (!within_gap(c)) continue;
+        // Each contact's request, once: its world, family and block width.
+        for (uint c = worker; c < count; c += PWG) {
+            uint cached = 0u;
+            if (within_gap(c)) {
                 const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
                 const int a = ids.a(), b = ids.b();
-                if (family_owner(a, b) != world || pair_asleep(a, b)) continue;
                 const bool dense = load(schedule + S_CSLOT + c) == class_dense;
                 const uint row = load(schedule + S_ROWOF + c);
-                if (!dense && row >= row_count) continue;
-                const bool linked = (!table.is_fixed(a) && table.kind(a) == body_link)
-                                 || (!table.is_fixed(b) && table.kind(b) == body_link);
-                const uint family = dense ? 0u : (FAMILY_PROP ? 2u : (linked ? 0u : 1u));
-                const uint width = dense ? (contacts[c * 5u].w <= params.friction_gap ? 3u : 1u)
-                                         : block_length(row, c);
-                requested[family] += width;
-                // Ordered reservations use the prefix in contact-buffer order, including
-                // previously rejected blocks. A smaller later block cannot jump the queue.
-                if ((RUN_TO_RUN ? requested[family] : used[family] + width) <= cap[family]) {
-                    used[family] += width;
-                } else {
-                    store(counters + FAMILY_STATUS + c, 1u);
-                    if (!dense) reject_contact_row(row);
+                if (!pair_asleep(a, b) && (dense || row < row_count)) {
+                    const bool linked = (!table.is_fixed(a) && table.kind(a) == body_link)
+                                     || (!table.is_fixed(b) && table.kind(b) == body_link);
+                    const uint family = dense ? 0u : (FAMILY_PROP ? 2u : (linked ? 0u : 1u));
+                    const uint width = dense ? (contacts[c * 5u].w <= params.friction_gap ? 3u : 1u)
+                                             : block_length(row, c);
+                    cached = (family_owner(a, b) << 8) | request(family, width);
                 }
             }
-            reserve_velocity_rows(world, used, requested);
-            for (uint f = 0; f < 3u; f++) {
-                if (used[f] != requested[f]) {
-                    atomic_fetch_or_explicit(counters + FAMILY_FLAGS + world, 1u << f, memory_order_relaxed);
-                    if (FAMILY_RESPONDS_GLOBAL && world == 0u)
-                        atomic_fetch_or_explicit(counters + FAMILY_FLAGS + FAMILY_WORLDS, 1u << f, memory_order_relaxed);
+            store(&schedule[S_FREQ + c], cached);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint world = 0; world < FAMILY_WORLDS; ++world) {
+            clear_joint_admissions(worker, world);
+            threadgroup_barrier(mem_flags::mem_device);
+            uint3 used(0u), requested(0u);
+            admit_stream(worker, stream_joints, world, used, requested, false);
+            // Ordered reservations use the prefix in contact-buffer order, including
+            // previously rejected blocks. A smaller later block cannot jump the queue.
+            admit_stream(worker, stream_contacts, world, used, requested, RUN_TO_RUN);
+            admit_stream(worker, stream_speeds, world, used, requested, false);
+            if (worker == 0u) {
+                for (uint f = 0; f < 3u; f++) {
+                    if (used[f] != requested[f]) {
+                        atomic_fetch_or_explicit(counters + FAMILY_FLAGS + world, 1u << f, memory_order_relaxed);
+                        if (FAMILY_RESPONDS_GLOBAL && world == 0u)
+                            atomic_fetch_or_explicit(counters + FAMILY_FLAGS + FAMILY_WORLDS, 1u << f, memory_order_relaxed);
+                    }
                 }
             }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint c = worker; c < count; c += PWG) {
+            if ((load(&schedule[S_FREQ + c]) & request_rejected) == 0u) continue;
+            store(counters + FAMILY_STATUS + c, 1u);
+            if (load(schedule + S_CSLOT + c) != class_dense) reject_contact_row(load(schedule + S_ROWOF + c));
         }
         threadgroup_barrier(mem_flags::mem_device);
     }

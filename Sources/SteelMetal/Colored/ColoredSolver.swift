@@ -2112,6 +2112,28 @@ public final class ColoredSolver {
         }
     }
 
+    /// For tests: whether the constraint family budgets dropped each contact of the last
+    /// finished substep.
+    func contactFamilyDrops(world: Int = 0) -> [Bool] {
+        waitUntilIdle()
+        guard let start = scene.constants["FAMILY_STATUS"], start > 0 else { return [] }
+        let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
+        return (0..<statistics(world: world).contacts).map { words[Int(start) + $0] != 0 }
+    }
+
+    /// For tests: the two bodies (-1 for the world) of each contact of the last finished substep,
+    /// and how many of its colors are exact.
+    func contactBodies(world: Int = 0) -> (pairs: [SIMD2<Int>], exactColors: Int) {
+        waitUntilIdle()
+        let c = worldContents(buffers[.contacts]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
+        let s = worldContents(buffers[.schedule]!, world).assumingMemoryBound(to: UInt32.self)
+        let pairs = (0..<statistics(world: world).contacts).map { contact in
+            let key = c[contact * 5 + 2].x.bitPattern
+            return SIMD2(Int(key & 65535) - 1, Int(key >> 16) - 1)
+        }
+        return (pairs, min(Int(s[observationConstant("S_META") + 7]), observationConstant("NCOL")))
+    }
+
     public var statistics: ColoredStatistics { statistics(world: 0) }
     public func statistics(world: Int) -> ColoredStatistics {
         readStatistics(worldContents(buffers[.statistics]!, world).assumingMemoryBound(to: UInt32.self))

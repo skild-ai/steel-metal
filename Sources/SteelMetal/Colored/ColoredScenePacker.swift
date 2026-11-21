@@ -1096,7 +1096,11 @@ public enum ColoredScenePacker {
             // shared bodies' accumulators.
             ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches),
             ("S_SHACC", max(bodyCount, 1) * 12),
+            // The ordered coloring's contact list (Prepare.metal, ordered_colors).
             ("S_WALK", colorsEveryStep ? maxContacts : 0),
+            // The constraint families' cached contact requests (Prepare.metal,
+            // reserve_contact_families), live only within the reservation.
+            ("S_FREQ", options.constraintFamilies != nil ? maxContacts : 0),
             ("S_COLMASK", colorsEveryStep ? bodyCount * Capacity.colorWords : 0),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
