@@ -19,7 +19,8 @@
 // schedule[S_META + 4] tells prepare whether this substep's list is a new one.
 //
 // After a detection the candidates are also colored, once, for every substep until the next one
-// (Prepare.metal, "Colors and batches"): a contact keeps its color whichever substeps it is in.
+// (Prepare.metal, "Colors and batches"). For the native torsion order this stage sizes the
+// palette and prepare assigns the colors from the active contacts in each substep.
 //
 // A candidate is eight records: the five of a contact, the shapes' friction pair with the gap the
 // shapes allow in z and the contact's color in w, and the witness on body a and on body b. The
@@ -494,7 +495,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
     }
     if (step.part == refresh_palette) {
         stage.size_palette(worker, bodies_carrying, palette);
-    } else {
+    } else if (!NATIVE_TORSION_ORDER) {
         stage.color_remaining(worker, uint(candidates[0].x), load(&schedule[S_META + 7u]));
     }
 }
@@ -532,6 +533,8 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
         stage.clear_bodies(first, stride);
     } else if (step.part == refresh_count) {
         stage.count_touching(first, stride, found);
+    } else if (NATIVE_TORSION_ORDER) {
+        return;
     } else if (step.part == refresh_mark) {
         stage.mark_uncolored(first, stride, found);
     } else if (step.part == refresh_store_colors) {
@@ -598,6 +601,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
     threadgroup_barrier(mem_flags::mem_threadgroup);
     stage.count_touching(worker, refresh_threads, found);
     const uint exact = stage.size_palette(worker, bodies_carrying, palette);
+#if !NATIVE_TORSION_ORDER
     stage.mark_uncolored(worker, refresh_threads, found);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -610,6 +614,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
 #endif
     stage.color_remaining(worker, found, exact);
     stage.store_colors(worker, refresh_threads, found);
+#endif
 }
 
 #endif

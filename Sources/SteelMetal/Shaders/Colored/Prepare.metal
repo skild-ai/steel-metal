@@ -1982,12 +1982,34 @@ struct Prepare {
     }
 
 #endif
-#if COLOR_ORDER >= 2 || RUN_TO_RUN
+#define ORDERED_CONTACT_COLORS (COLOR_ORDER >= 2 || RUN_TO_RUN || NATIVE_TORSION_ORDER)
+#define REUSE_ACTIVE_COLORS (NATIVE_TORSION_ORDER && !RUN_TO_RUN)
+#if REUSE_ACTIVE_COLORS
+    bool active_rows_changed(uint worker, uint row_total) {
+        if (load(&schedule[S_META + 4u]) != 0u) return true;
+        if (worker == 0u) atomic_store_explicit(&shared_count, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool changed = false;
+        for (uint row = worker; row < row_total; row += PWG) {
+            const uint pair = unit_pair(load(&schedule[S_RUNIT + row]));
+            const bool active = within_gap(load(&schedule[S_RCON + row]))
+                             && !pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
+            changed |= active != (load(&schedule[S_WALK + row]) != 0u);
+        }
+        if (changed) atomic_store_explicit(&shared_count, 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool any_changed = atomic_load_explicit(&shared_count, memory_order_relaxed) != 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return any_changed;
+    }
+#endif
+#if ORDERED_CONTACT_COLORS
     void ordered_colors(uint worker, uint contact_count, uint row_total) {
         for (uint i = worker; i < NB * NCOLW; i += PWG) store(&schedule[S_COLMASK + i], 0u);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (worker == 0u) {
+#if COLOR_ORDER >= 2
             uint n = 0;
             for (uint c = 0; c < contact_count; ++c) {
                 const uint row = load(&schedule[S_ROWOF + c]);
@@ -2019,6 +2041,9 @@ struct Prepare {
             const uint stride = primes[step & 7u] % modulus;
             uint cursor = (step * 0x9e3779b9u) % modulus;
 #endif
+#else
+            const uint n = contact_count;
+#endif
             for (uint i = 0; i < n; ++i) {
 #if COLOR_ORDER == 2
                 const uint c = load(&schedule[S_PORD + i]);
@@ -2027,9 +2052,13 @@ struct Prepare {
                 cursor += stride;
                 if (cursor >= modulus) cursor -= modulus;
 #else
-                const uint c = load(&schedule[S_WALK + i]);
+                const uint c = i;
+                if (load(&schedule[S_ROWOF + c]) >= row_total || !within_gap(c)) continue;
 #endif
                 const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+#if COLOR_ORDER < 2
+                if (pair_asleep(ids.a(), ids.b())) continue;
+#endif
                 // The same conflicts as the greedy colouring (ContactRefresh): a kinematic link whose
                 // rows still move its articulation must claim its colour like any other link.
                 const int a = bodies().contact_conflict_body(ids.a());
@@ -2059,30 +2088,45 @@ struct Prepare {
     // color order (S_PORD) with each color's start (S_CSTART); each unit learns its last row in
     // that order (S_UTP), where its torsion row is solved; and the batches count the rows each
     // body has in them.
-    void color_rows(uint worker, uint contact_count, uint units, uint row_total, bool use_ordered = false) {
-        for (uint c = worker; c < contact_count; c += PWG) {
-            store(&schedule[S_ROWOF + c], 0xffffffffu);
+    enum class ColorRows { detection, map_only, ordered };
+    void color_rows(uint worker, uint contact_count, uint units, uint row_total,
+                    ColorRows phase) {
+        const bool use_ordered = phase == ColorRows::ordered;
+        const bool map_only = phase == ColorRows::map_only;
+        if (!use_ordered) {
+            for (uint c = worker; c < contact_count; c += PWG) {
+                store(&schedule[S_ROWOF + c], 0xffffffffu);
+            }
         }
-        for (uint i = worker; i < NCOL + 2u; i += PWG) {
-            atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed);
-        }
-        for (uint unit = worker; unit < units; unit += PWG) {
-            store(&schedule[S_UTC + unit], 0u);
-            store(&schedule[S_UTP + unit], 0u);
+        if (!map_only) {
+            for (uint i = worker; i < NCOL + 2u; i += PWG) {
+                atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed);
+            }
+            for (uint unit = worker; unit < units; unit += PWG) {
+                store(&schedule[S_UTC + unit], 0u);
+                store(&schedule[S_UTP + unit], 0u);
+            }
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint row = worker; row < row_total; row += PWG) {
-            const uint unit = unit_containing(row, units);
-            const uint c = contact_of_row(row, unit);
-            store(&schedule[S_RUNIT + row], unit);
-            store(&schedule[S_RCON + row], c);
-            if (c < contact_count) {
-                store(&schedule[S_ROWOF + c], row);
+            const uint unit = use_ordered ? load(&schedule[S_RUNIT + row]) : unit_containing(row, units);
+            const uint c = use_ordered ? load(&schedule[S_RCON + row]) : contact_of_row(row, unit);
+            if (!use_ordered) {
+                store(&schedule[S_RUNIT + row], unit);
+                store(&schedule[S_RCON + row], c);
+                if (c < contact_count) {
+                    store(&schedule[S_ROWOF + c], row);
+                }
             }
+            if (map_only) continue;
             // The rows of a pair that is asleep are not solved: they get no place in the order.
             const uint pair = unit_pair(unit);
-            if ((use_ordered && !within_gap(c)) || pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1)) {
+            const bool active = (!use_ordered || within_gap(c)) && !pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
+#if REUSE_ACTIVE_COLORS
+            if (use_ordered) store(&schedule[S_WALK + row], uint(active));
+#endif
+            if (!active) {
                 store(&schedule[S_PCOL + row], 0u);
                 continue;
             }
@@ -2094,6 +2138,7 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (map_only) return;
         for (uint unit = worker; unit < units; unit += PWG) {
             const uint packed = load(&schedule[S_UTP + unit]);
             store(&schedule[S_UTC + unit], packed >> 24);
@@ -2537,7 +2582,10 @@ struct Prepare {
         link_responses(worker);
         if (reschedule) {
             const uint units = load(&schedule[S_META]);
-            color_rows(worker, contact_count, units, min(unit_start(units), uint(MAXC)));
+            // Native torsion only needs the row map here. Its colors are set in close,
+            // once the active rows for this substep are known.
+            color_rows(worker, contact_count, units, min(unit_start(units), uint(MAXC)),
+                       NATIVE_TORSION_ORDER ? ColorRows::map_only : ColorRows::detection);
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2911,11 +2959,18 @@ struct Prepare {
         reserve_contact_families(worker, units);
         share = regroup_contacts(worker, min(load(counters + 1u), uint(MAXC)));
 #endif
-#if COLOR_ORDER >= 2 || RUN_TO_RUN
+#if ORDERED_CONTACT_COLORS
         const uint contact_count = min(load(&counters[1]), uint(MAXC));
         const uint row_total = min(unit_start(units), uint(MAXC));
-        ordered_colors(worker, contact_count, row_total);
-        color_rows(worker, contact_count, units, row_total, true);
+#if REUSE_ACTIVE_COLORS
+        // The contacts and palette stay fixed between detections. Reuse the layout
+        // while the same rows are within gap and awake.
+        if (active_rows_changed(worker, row_total))
+#endif
+        {
+            ordered_colors(worker, contact_count, row_total);
+            color_rows(worker, contact_count, units, row_total, ColorRows::ordered);
+        }
 #endif
         rebuild_shared_rows(worker, units, min(unit_start(units), uint(MAXC)));
 

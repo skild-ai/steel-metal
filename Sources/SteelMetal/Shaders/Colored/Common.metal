@@ -6,6 +6,10 @@
 #define CONTACT_REDUCTION 2
 #endif
 
+// Torsion shares a load budget across contact rows. The native sweep colors sorted
+// active rows in prepare, so inactive candidates cannot change the order of a grasp.
+#define NATIVE_TORSION_ORDER (TORS && COLOR_ORDER == 0)
+
 // Shared by every kernel of the colored step: the per-substep parameters, quaternion helpers and
 // the body table.
 //

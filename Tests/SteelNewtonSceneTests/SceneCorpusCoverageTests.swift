@@ -121,11 +121,15 @@ final class SceneCorpusCoverageTests: XCTestCase {
         let rotation = try components("plate_goal_rotation", count: 4)
         let goalNormal = simd_quatf(ix: rotation[0], iy: rotation[1], iz: rotation[2], r: rotation[3])
             .act(SIMD3(0, 0, 1))
-        let packed = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene))
-        let solver = try ColoredSolver(
-            scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
-        for fresh in [true, false] {
-            solver.reset()
+        let stockInput = try ColoredSceneInput(newtonScene: scene)
+        let freeJoint = try XCTUnwrap(stockInput.joints.firstIndex { $0.child == plate && $0.kind == .free })
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for (fresh, shift) in [(true, 0.0), (false, 0.0), (true, -0.0005), (false, -0.0005)] {
+            var input = stockInput
+            input.bodies[plate].pose.position.x += shift
+            input.joints[freeJoint].coordinates[0] += shift
+            let solver = try ColoredSolver(
+                scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
             solver.detectsContactsEverySubstep = fresh
             var peak = solver.bodyFrame(plate).position.z
             for _ in 0..<scene.document.targetFrames {
@@ -140,7 +144,8 @@ final class SceneCorpusCoverageTests: XCTestCase {
             let point = pose.position + q.act(SIMD3(center[0], center[1], center[2]))
             let normal = q.act(SIMD3(0, 0, 1))
             let velocity = try solver.bodyTwists(world: 0)[plate]
-            let context = fresh ? "fresh contacts" : "refreshed contacts"
+            let cadence = fresh ? "fresh contacts" : "refreshed contacts"
+            let context = "\(cadence), start shift \(shift * 1000) mm"
             XCTAssertGreaterThan(peak, 0.25, context)
             XCTAssertLessThan(abs(point.x - slot), halfWidth, context)
             XCTAssertLessThan(abs(pose.position.y - rack[1]), 0.04, context)
