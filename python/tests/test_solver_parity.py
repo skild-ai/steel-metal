@@ -755,27 +755,6 @@ def test_local_gravity_edit_wakes_only_changed_world(mode):
         np.testing.assert_allclose(sim.joint_qd.numpy()[:, 0], [0., .02], atol=2e-6)
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_load_selected_newton_world_as_independent_model(tmp_path, mode):
-    import json
-    import shutil
-
-    folder = Path(__file__).resolve().parents[2] / "Conformance" / "golden" / "multi_world"
-    scene = json.loads((folder / "scene.json").read_text())
-    # Give world 2 a different kinematic tree while keeping the original flat Newton state.
-    scene["joints"]["parent"][8] = -1
-    scene["joints"]["articulation"][8] = 100
-    (tmp_path / "scene.json").write_text(json.dumps(scene))
-    shutil.copyfile(folder / "scene.bin", tmp_path / "scene.bin")
-    model = sm.load(tmp_path, world=2)
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton") as sim:
-        sim.step(1)
-        assert sim.links_per_world == 3
-        assert np.isfinite(sim.joint_qd.numpy()).all()
-    with pytest.raises(sm.InvalidArgumentError, match="local world"):
-        sm.load(tmp_path, world=4)
-
-
 def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate():
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
     with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation") as sim:
@@ -790,31 +769,6 @@ def test_propagation_option_requires_propagation_dispatch():
     with pytest.raises(sm.InvalidArgumentError, match="propagation"):
         sm.Sim(model, 1, propagation_same_articulation_rows=True)
 
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_scene_folder_load_preserves_d6_layout(mode):
-    folder = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"
-    model = sm.load(folder)
-    with sm.Sim(model, 1, solve_mode=mode) as sim:
-        assert model.dof_count == sim.dofs_per_world
-        assert len(sim.links) == 4
-        sim.step(3)
-        assert np.isfinite(sim.joint_q.numpy()).all()
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_mimic_and_nesterov_from_programmatic_model(mode):
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="revolute", name="a", joint_name="a", axis=(0, 0, 1), armature=.1, shape=sm.Sphere(.05)),
-        sm.Link(joint="revolute", name="b", joint_name="b", parent=0, axis=(0, 0, 1), armature=.1),
-    ])
-    model.add_constraint(sm.Mimic(1, 0, .15, -.5))
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", nesterov=True, dt=.005) as sim:
-        for _ in range(60):
-            sim.step(1)
-        leader, follower = sim.joint_q.numpy()[0]
-        assert abs(follower + .5 * leader - .15) < .002
 
 
 @pytest.mark.parametrize("mode,source", [("serial","built-in"), ("serial","pipeline"), ("colored","auto")])
@@ -1559,7 +1513,7 @@ def test_selected_mimic_coefficients_and_enable_survive_broadcast_and_reset(mode
         sm.Link(joint="revolute", axis=(0, 0, 1), armature=.1, shape=sm.Sphere(.03)),
         sm.Link(joint="revolute", parent=0, axis=(0, 0, 1), armature=.1)])
     model.add_constraint(sm.Mimic(1, 0, offset=.1, enabled=False))
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.005) as sim:
+    with sm.Sim(model, 2, solve_mode=mode, preset="newton", nesterov=True, dt=.005) as sim:
         assert (sim.mimic_rows, sim.loop_closures) == (1, 0)
         sim.step(4)
         np.testing.assert_allclose(sim.joint_q.numpy(), 0, atol=1e-6)

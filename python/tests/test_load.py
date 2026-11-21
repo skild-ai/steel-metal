@@ -179,6 +179,8 @@ MULTI_WORLD = REPO / "Conformance" / "golden" / "multi_world"
 def test_multi_world_scene_folder_loads_one_world_to_replicate():
     with pytest.raises(sm.InvalidArgumentError, match="world="):
         sm.load(MULTI_WORLD)
+    with pytest.raises(sm.InvalidArgumentError, match="local world"):
+        sm.load(MULTI_WORLD, world=4)
     import json
     scene = json.loads((MULTI_WORLD / "scene.json").read_text())
     owner = np.asarray(scene["worlds"]["body"])
