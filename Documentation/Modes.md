@@ -45,23 +45,9 @@ colored step from its own source (a scene folder, a scene description), which ma
 
 ## Parity matrix
 
-### Feature coverage
-
-This table compares the Metal implementation with `skild-ai/newton` at `8e248b6`.
-The evidence column distinguishes analytical checks, integration tests and trajectory replays.
-
-| Feature | Steel Metal behavior | Evidence or remaining limit |
-| --- | --- | --- |
-| Tree joints and drives | Fixed, free, ball, revolute, prismatic, D6 and distance joints. D6 supports per-axis targets and bounds. Distance bounds preserve tangential motion. | The five-D6 ragdoll loads and steps in the Viewer. Both solvers exclude cable joints. [Joint tests](../Tests/SteelMetalTests/SteelGeneralJointTests.swift) |
-| Mimics and loops | Scalar mimic rows and ball, revolute and weld closures, including edits to enabled rows. A hinge leaves axial rotation free. | Serial and colored tests exercise authored constraints. Colored replicas sharing one constraint table share edits. [Constraint edits](#editing-authored-constraints) |
-| Contact friction | Fixed-normal, bisection, De Saxcé and Coulomb-Newton on Metal. As in Newton, dense articulated rows use bisection for De Saxcé and fixed-normal for Coulomb-Newton. | Analytical tests check normal speed, impulse magnitude and slip direction. The CPU reference supports fixed-normal friction. [Contact tests](../Tests/SteelMetalTests/SteelContactParityTests.swift) |
-| Adhesion and angular friction | Metal supports tensile contact impulses and free-rigid rolling and torsional friction. | Holding and pull-off are tested. Articulated torsion and compliant contacts are available in colored mode. Serial still lacks both and Newton’s patch-impulse warm start. [Friction coverage](Friction.md) |
-| Articulated response | Serial immediate and propagation responses, plus colored propagation with contacts between links of one articulation. | Self-contact tests check the combined impulse and reaction. Colored supports contact-order coloring. Newton also offers longest-first ordering. The floating-base propagation replay differs at first contact. [Self-contact tests](../Tests/SteelMetalTests/SteelColoredSameArticulationPropagationTests.swift) |
-| Solver acceleration | Nesterov momentum and optional bilateral pre-elimination. Serial pre-elimination uses immediate response with zero velocity iterations. | Newton and Steel Metal both cap pre-elimination at eight rows per articulation. [Serial constraint tests](../Tests/SteelMetalTests/SteelSerialConstraintParityTests.swift) |
-| Sleeping | Supported contact islands sleep and wake. Closure owners and independent bodies are tracked separately. | Serial propagation with sleeping is rejected by both implementations. [Closure and sleep tests](../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift) |
-| Articulation size | CPU, serial and colored Metal step the tested 300-joint, 300-DOF chain. | Large serial workspaces use device buffers. Device buffer length, signed factor offsets and the immediate solver's threadgroup budget bound the problem size. |
-| Python and force readback | Model construction, both solve modes, live mimic and loop edits, per-contact forces and parent-body wrenches. | Python tests exercise force signs, reset behavior and constraint edits. [Python parity tests](../python/tests/test_solver_parity.py) |
-| Trajectory agreement | Newton scene replays and one-step checks cover selected fixtures. | The passive and driven chains retain small one-step velocity residuals. The suite records these as expected failures. [Replay tests](../Tests/SteelNewtonSceneTests/GoldenReplayTests.swift) |
+Feature coverage against Newton, with the evidence for each row, is in
+[Newton Steel feature parity](NewtonFeatureParity.md). The tables below map Newton options to
+steel-metal.
 
 Status: **same** (same algorithm), **equivalent** (same algorithm structure, differences listed),
 **missing**.

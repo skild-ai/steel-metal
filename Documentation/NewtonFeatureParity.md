@@ -1,6 +1,6 @@
 # Newton Steel feature parity
 
-This comparison covers Steel Metal PR #3 against Newton `SolverSteel` at `8e248b6`. The initial audit used Steel Metal `f7ca3ba`. The rows reflect subsequent PR changes. Newton's CUDA implementation defines GPU-only behavior. The immediate and propagation floating-base landings, multi-world drops, and driven four-bar use pinned Newton CPU exports. Older bundled fixtures retain Newton CPU `a7a32688` as their recorded producer. A local analytical test, a CPU-to-Metal comparison and a recorded Newton replay answer different questions. None measures agreement with a fresh execution of the pinned Newton CUDA revision. [Newton solver][up] · [Newton test suite][nt] · [Fixture provenance][fixtures]
+This comparison covers Steel Metal against Newton `SolverSteel` at `8e248b6`. Newton's CUDA implementation defines GPU-only behavior. The immediate and propagation floating-base landings, multi-world drops, and driven four-bar use pinned Newton CPU exports. Older bundled fixtures retain Newton CPU `a7a32688` as their recorded producer. A local analytical test, a CPU-to-Metal comparison and a recorded Newton replay answer different questions. None measures agreement with a fresh execution of the pinned Newton CUDA revision. [Newton solver][up] · [Newton test suite][nt] · [Fixture provenance][fixtures]
 
 **Status.** **Covered** means the behavior is implemented on the indicated path. **Partial** identifies a missing mode, input route, supported domain or observable behavior. **Open** identifies a missing feature. **Verify** identifies implemented behavior whose Newton numerical agreement remains unestablished. A checked-in test in the evidence column identifies what it exercises. A source link alone records a code comparison.
 
@@ -97,6 +97,25 @@ The pinned `SolverSteel.__init__` declares 59 keyword-only solver options. Each 
 | Sleep | `enable_sleeping`, `sleep_linear_threshold`, `sleep_angular_threshold`, `sleep_quiet_time`, `sleep_skip_constraints` | Supported thresholds, island wake/freeze and selectable constraint-skip policy. |
 | Capacity and status | `articulation_constraint_max`, `free_body_constraint_max`, `propagation_constraint_max`, `warn_constraint_overflow`, `row_watermark` | Both routes expose the three row-family budgets, sticky status and snapshots. `warn_constraint_overflow` and `row_watermark` are accepted with any value and ignored: overflow is reported by the status flags, never printed, and neither changes the row budgets. |
 | Factor refresh, execution and determinism | `update_mass_matrix_interval`, `parallel_tree`, `reuse_kinematics`, `use_parallel_streams`, `double_buffer`, `propagation_cached_response`, `propagation_cached_response_body_max`, `deterministic` | Both Metal routes support refresh intervals. Backend-specific scheduling, visibility and repeatability contracts are described above. |
+
+## Accuracy and workload qualification
+
+The reference is Newton Steel `8e248b6` on Warp CPU. CUDA-specific behavior still needs a matched GPU reference.
+
+| Fixture | Maximum error on serial Metal | Maximum error on colored Metal |
+| --- | ---: | ---: |
+| Welded four-bar, body position over 250 substeps | 0.0164 mm | 0.0166 mm |
+| Driven four-bar, body position over 720 substeps | 0.0325 mm | 0.000137 mm |
+| Damped hinge, joint angle over 1,200 substeps | 5.96 × 10⁻⁸ rad | 5.96 × 10⁻⁸ rad |
+
+Four strict one-step chain checks exceed the original joint-speed tolerance of 0.00001 rad/s. Three opt-in native-preset checks also exceed their limits for reverse conveyor closure, separating impact position and sliding speed under load. [Conformance results](Conformance.md)
+
+- **Manipulation.** A moving grasp held its payload for three seconds. The cup and drawer fixtures check lift and placement. The pushing-arm control checks that the box moves when the arm is driven and stays at rest when parked.
+- **Articulations and contacts.** Tests cover a 300-DOF chain, a bridge with 70 closures, a reversing conveyor and a settling 201-body pile. The ten-cube tower held for 600 steps on 30 of 40 CPU seeds and four of five serial Metal seeds.
+- **Terrain.** Both Metal solvers sustained a 1 kg load on a ridged heightfield with contact reduction enabled and disabled.
+- **Scene import.** The stock corpus at `066488d` loaded all 46 scenes and compiled 37 in strict serial mode. The independent WebGPU packing checks cover all 46. [Import coverage](Assets.md) · [Packing checks](Colored.md)
+
+To reproduce, run the [Swift conformance tests](Conformance.md#running) and [Python tests](../python/README.md). The [functional workloads](../Conformance/functional_workloads.py) accept `--feature on` and `--feature off` for matched runs. See the [benchmark commands](Performance.md#benchmarking) for release timing.
 
 ## Scope and verification
 

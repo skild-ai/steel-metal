@@ -37,7 +37,7 @@ with a fresh run and the other worlds with an uninterrupted run, bit for bit.
 
 ## Current replay status
 
-See the [qualification summary](ParityQualification.md) for mechanism accuracy, workload coverage and known limits.
+See the [qualification summary](NewtonFeatureParity.md#accuracy-and-workload-qualification) for mechanism accuracy, workload coverage and known limits.
 
 **Update (ws/friction):** the preset now also selects Newton's `fixed_normal` friction with persistent
 friction patches (D6 closed), Steel's rebound target for restitution, and Newton's free-root
@@ -68,67 +68,6 @@ of the free-root damping `d dt w`; moving the damping after integration (D5) clo
 error started at the first leg contact (5.8e-5 m > 5e-5 at step 52, identical on CPU and Metal, also
 with point friction), while the same contacts under the immediate response matched: the difference is
 in the propagation sweep and was not isolated.
-
-## Historical results before the friction and fixture updates
-
-At the earlier `ws/parity` revision, the compiler started from `SteelOptions.newtonSteel` (semi-implicit Euler,
-no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
-mapped `articulated_contact_response="propagation"`. On that revision, `chain`, `chain_limits_drive`,
-`incline_stick`, `incline_slip` and `reset_worlds` pass on CPU and Metal; `box_drop`, `floating_base`,
-`multi_world` and `floating_base_propagation` were still expected failures, and the
-masked reset `resetHistory(worldMask:)` passes the bitwise test. See Documentation/Modes.md. The
-table below is the state before that change.
-
-
-Steel goldens of Newton `a7a32688` (Conformance/README.md); Steel of this branch. "First" is the first
-step and metric that leaves tolerance, with the error and the tolerance. CPU and Metal agree to the
-digits shown unless both are given.
-
-| Golden | Horizon | CPU | Metal serial | First out of tolerance | Max over horizon | Cause |
-| --- | --- | --- | --- | --- | --- | --- |
-| `box_drop` | 240 | fail (expected) | fail (expected) | body_lin_vel, step 48: 1.89 m/s > 5e-4 | body_pos 3.6e-6 m; body_lin_vel 1.89 m/s at step 48 only | D1 |
-| `incline_stick` | 240 | fail (expected) | fail (expected) | body_lin_vel, step 4: 9.8e-3 > 5e-3 | body_pos 1.6e-6 m; lin vel 9.8e-3 at step 4 only | D1 |
-| `incline_slip` | 240 | **pass** | **pass** | none | body_pos 1.7e-5 m (tol 1e-4); lin vel 1.0e-2 (tol 2e-2) at step 4 | (D1 within tolerance) |
-| `chain` | 240 | fail (expected) | fail (expected) | joint_qd, step 2: 1.5e-3 > 1e-3 | body_pos 1.3e-2 m, joint_qd 1.05 rad/s at step 240 | D2, D4 |
-| `chain_limits_drive` | 240 | fail (expected) | fail (expected) | CPU: body_pos, step 2: 4.2e-3 m > 1e-5. Metal: body_pos, step 1: 2.8e-4 m | CPU joint_qd 15.2 rad/s at step 2; Metal 22 rad/s at step 1, body_pos 5.1e-2 m | D1 (limits), D3 (Metal) |
-| `floating_base` | 120 | fail (expected) | fail (expected) | body_pos, step 1: 8.5e-5 m > 5e-5 | CPU body_pos 1.4e-2 m, Metal 1.7e-2 m (step 86) | D2 (centroidal), then D1 |
-| `floating_base_propagation` | 120 | not compiled (expected) | not compiled (expected) | compiler rejects `articulated_contact_response="propagation"` | | missing option |
-| `multi_world` | 240 | fail (expected) | fail (expected) | joint_q, step 10: 2.6e-4 > 2e-4 | body_pos 3.1e-2 m, body_rot 0.74 rad (step 133) | D2 (chains), D1 (boxes) |
-| `reset_worlds` | 240 | fail (expected) | fail (expected) | joint_qd, step 8: 1.3e-2 > 1e-2 | body_pos 1.0e-2 m (step 240) | D2, D4 (chains); boxes pass |
-
-One-step (teacher-forced) replays:
-
-| Golden | CPU | Metal | First out of tolerance | Max | Cause |
-| --- | --- | --- | --- | --- | --- |
-| `chain` | fail (expected) | fail (expected) | body_lin_vel, step 1: 1.4e-5 (Metal 1.6e-5) > 1e-5 | joint_qd 8.1e-2 rad/s in one step (step 89) | D2, D4 |
-| `chain_limits_drive` | fail (expected) | fail (expected) | CPU body_lin_vel step 1: 6.3e-5 > 5e-5; Metal body_pos step 1: 2.8e-4 > 5e-6 | joint_qd 15.2 (CPU) / 22 (Metal) rad/s | D1, D3 |
-
-No compiler mapping error remains. The first steps prove the mapping where nothing else interferes:
-free fall of `box_drop` matches to 2e-6 m for 47 steps, the first step of `chain_limits_drive`
-(two violated limits, implicit drives, initial joint velocities) matches Newton on the CPU to
-8.5e-4 rad/s out of 15 (6e-5 relative, consistent with D4; joint 0's Baumgarte recovery of -9.6 rad/s
-needs Steel's 0.2, Steel's default 0.1 would give -4.8), `incline_slip` passes over the whole
-second, and with D2 switched off (experiment below) the chains of `multi_world` and `reset_worlds`
-stay inside tolerance. The compiled initial state reproduces Newton's `bodies.q`, twists, joint_q
-and joint_qd of every golden (`testGoldensCompileAndReproduceInitialBodies`).
-
-How the causes were isolated (experiments run on modified copies of the compiled model; not kept as tests):
-
-- Disabling Steel's kinetic drift (by giving the passive dofs an unreachable finite velocity limit,
-  which takes them out of `scalarKineticArticulations`) brings `chain` from 1.05 to 0.046 rad/s and
-  from step 2 to step 16, the `multi_world` chains inside tolerance, and `reset_worlds` from step 8 to
-  step 99 (joint_q 1.02e-4 against 1e-4).
-- The remaining one-step error of `chain` from rest, (-2.2, 2.6, 3.0, -5.7)e-5 rad/s, equals the
-  difference between solving `H` and `H + 1e-5 diag(H)` in float64 to two digits; Newton's step is
-  within 4e-7 of the float64 solution of `H` (computed with numpy from scene.json).
-- `box_drop` at the landing step: positions agree to 5e-8 m, Newton's velocity is -1.893 m/s, Steel's
-  -1.2e-7 m/s. One step later both rest.
-- `floating_base`, step 1 in free flight: rotation and joint coordinates agree to 1e-7, the torso
-  height differs by 8.5e-5 m = g dt^2 / 2.
-- Steel's `patchWrenchContacts` on or off changes no golden result by more than 1e-6 (the goldens
-  do not discriminate D6).
-- CPU vs Metal on the first step of `chain_limits_drive` with limits removed and only `ke`: 8.2 vs
-  10.7 rad/s; with neither drives nor limits the two agree to 4e-4.
 
 ## Diagnosed differences
 

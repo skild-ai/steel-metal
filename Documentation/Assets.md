@@ -237,7 +237,7 @@ articulation (linkages) compile as separate trees.
 
 ### Historical coverage of 42 exported scenes
 
-The [current qualification](ParityQualification.md) covers the expanded scene set, strict import and both native stepping paths. The table below records the November 13 baseline.
+The [current qualification](NewtonFeatureParity.md#accuracy-and-workload-qualification) covers the expanded scene set, strict import and both native stepping paths. The table below records the November 13 baseline.
 
 `SteelNewtonSceneTests/SceneCorpusCoverageTests` (opt-in): `STEEL_WEBGPU_SCENES=<steel-webgpu>/assets/scenes
 swift test -c release -Xswiftc -enable-testing --filter SceneCorpusCoverageTests`
