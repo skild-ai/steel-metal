@@ -6,7 +6,7 @@ import ctypes
 import os
 from pathlib import Path
 
-from .errors import NotAvailableError, raise_for_status
+from .errors import raise_for_status
 
 ABI_VERSION = 6
 
@@ -322,8 +322,7 @@ def _load() -> ctypes.CDLL:
         "steel_model_get_import_report": ([vp, P(ctypes.c_char_p)], st),
         "steel_last_error_element": ([], ctypes.c_char_p),
     }
-    # ABI 6 libraries may predate these additive features.
-    optional = {
+    sigs.update({
         "steel_sim_imported_equality_count": ([vp, P(ctypes.c_uint32)], st),
         "steel_sim_set_imported_equality_enabled": ([vp, ctypes.c_uint32, ctypes.c_uint32], st),
         "steel_sim_update_body_motion": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 5, st),
@@ -353,8 +352,21 @@ def _load() -> ctypes.CDLL:
         "steel_sim_update_shape_properties_v2": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate), P(ctypes.c_float)], st),
         "steel_sim_update_shape_properties": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate)], st),
         "steel_sim_update_shape_material": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
-    }
-    sigs.update({name: signature for name, signature in optional.items() if hasattr(lib, name)})
+        "steel_sim_update_step_settings": ([vp, P(StepSettings)], st),
+        "steel_model_add_heightfield": ([vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
+                                         ctypes.c_uint64, P(Transform), ctypes.c_float, ctypes.c_float, ctypes.c_float], st),
+        "steel_model_set_free_armature": ([vp, ctypes.c_int32, P(ctypes.c_float)], st),
+        "steel_model_set_shape_angular_friction": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float], st),
+        "steel_model_set_shape_gap": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float], st),
+        "steel_model_set_shape_torsion_radius": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float], st),
+        "steel_sim_create_with_constraint_limits": ([vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(ConstraintLimits), P(vp)], st),
+        "steel_sim_snapshot_constraint_status": ([vp], st),
+        "steel_sim_check_constraint_capacity": ([vp, ctypes.c_uint32], st),
+        "steel_sim_constraint_overflow": ([vp, P(ctypes.c_uint32), ctypes.c_uint32], st),
+        "steel_solver_overrides_init": ([P(SolverOverrides)], None),
+        "steel_sim_create_with_options": ([vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(vp)], st),
+        "steel_sim_create_colored": ([vp, P(SimDesc), P(vp)], st),
+    })
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
         fn.argtypes = argtypes
@@ -362,54 +374,12 @@ def _load() -> ctypes.CDLL:
     abi = lib.steel_abi_version()
     if abi != ABI_VERSION:
         raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
-    if hasattr(lib, "steel_sim_update_step_settings"):
-        lib.steel_sim_update_step_settings.argtypes = [vp, P(StepSettings)]
-        lib.steel_sim_update_step_settings.restype = st
-    if hasattr(lib, "steel_model_add_heightfield"):
-        lib.steel_model_add_heightfield.argtypes = [
-            vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
-            ctypes.c_uint64, P(Transform), ctypes.c_float, ctypes.c_float, ctypes.c_float]
-        lib.steel_model_add_heightfield.restype = st
-    if hasattr(lib, "steel_model_set_free_armature"):
-        lib.steel_model_set_free_armature.argtypes = [vp, ctypes.c_int32, ctypes.POINTER(ctypes.c_float)]
-        lib.steel_model_set_free_armature.restype = st
-    if hasattr(lib, "steel_model_set_shape_angular_friction"):
-        lib.steel_model_set_shape_angular_friction.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float]
-        lib.steel_model_set_shape_angular_friction.restype = st
-    if hasattr(lib, "steel_model_set_shape_gap"):
-        lib.steel_model_set_shape_gap.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
-        lib.steel_model_set_shape_gap.restype = st
-    if hasattr(lib, "steel_model_set_shape_torsion_radius"):
-        lib.steel_model_set_shape_torsion_radius.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
-        lib.steel_model_set_shape_torsion_radius.restype = st
-    if hasattr(lib, "steel_sim_create_with_constraint_limits"):
-        for name, args in {
-            "steel_sim_create_with_constraint_limits": [vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(ConstraintLimits), P(vp)],
-            "steel_sim_snapshot_constraint_status": [vp],
-            "steel_sim_check_constraint_capacity": [vp, ctypes.c_uint32],
-            "steel_sim_constraint_overflow": [vp, P(ctypes.c_uint32), ctypes.c_uint32],
-        }.items():
-            function = getattr(lib, name)
-            function.argtypes, function.restype = args, st
-    if hasattr(lib, "steel_sim_create_with_options"):
-        lib.steel_solver_overrides_init.argtypes = [P(SolverOverrides)]
-        lib.steel_solver_overrides_init.restype = None
-        lib.steel_sim_create_with_options.argtypes = [vp, P(SimDesc), ctypes.c_uint32, P(SolverOverrides), P(vp)]
-        lib.steel_sim_create_with_options.restype = st
-    if hasattr(lib, "steel_sim_create_colored"):
-        lib.steel_sim_create_colored.argtypes = lib.steel_sim_create.argtypes
-        lib.steel_sim_create_colored.restype = lib.steel_sim_create.restype
     return lib
 
 
 lib = _load()
 
 
-def require_symbol(name: str):
-    function = getattr(lib, name, None)
-    if function is None:
-        raise NotAvailableError(f"The loaded SteelC library predates {name}; rebuild SteelC to use this feature")
-    return function
 library_path = Path(lib._name)
 
 

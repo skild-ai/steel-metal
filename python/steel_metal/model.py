@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence, Union
 
 from . import _native as native
-from .errors import InvalidArgumentError, NotAvailableError
+from .errors import InvalidArgumentError
 
 Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]  # x, y, z, w
@@ -18,18 +18,14 @@ Quat = tuple[float, float, float, float]  # x, y, z, w
 def _set_contact_dimension(handle, link: int, slot: int, dimension: int) -> None:
     if not isinstance(dimension, Integral) or dimension not in (3, 4, 6):
         raise ValueError("contact_dimension must be 3, 4 or 6")
-    native.check(native.require_symbol("steel_model_set_shape_contact_dimension")(handle, link, slot, dimension))
+    native.check(native.lib.steel_model_set_shape_contact_dimension(handle, link, slot, dimension))
 
 
 def _set_angular_friction(handle, link: int, slot: int, spin: float, roll: float) -> None:
-    if not hasattr(native.lib, "steel_model_set_shape_angular_friction"):
-        raise NotAvailableError("Rebuild SteelC to use spin and rolling friction materials")
     native.check(native.lib.steel_model_set_shape_angular_friction(handle, link, slot, spin, roll))
 
 
 def _set_shape_gap(handle, link: int, slot: int, gap: float) -> None:
-    if not hasattr(native.lib, "steel_model_set_shape_gap"):
-        raise NotAvailableError("Rebuild SteelC to use per-shape contact gaps")
     native.check(native.lib.steel_model_set_shape_gap(handle, link, slot, gap))
 
 
@@ -41,8 +37,6 @@ def _torsion_radius(radius: float) -> ctypes.c_float:
 
 
 def _set_torsion_radius(handle, link: int, slot: int, radius: float) -> None:
-    if not hasattr(native.lib, "steel_model_set_shape_torsion_radius"):
-        raise NotAvailableError("Rebuild SteelC to use articulated contact torsion")
     native.check(native.lib.steel_model_set_shape_torsion_radius(handle, link, slot, _torsion_radius(radius)))
 
 
@@ -69,8 +63,6 @@ class Heightfield:
         cols = len(self.heights[0]) if rows else 0
         if rows < 2 or cols < 2 or any(len(row) != cols for row in self.heights):
             raise ValueError("heightfield needs a rectangular grid with at least two rows and columns")
-        if not hasattr(native.lib, "steel_model_add_heightfield"):
-            raise NotAvailableError("Rebuild SteelC to use sampled heightfields")
         data = (ctypes.c_float * (rows * cols))(*(x for row in self.heights for x in row))
         frame = native.Transform()
         frame.position[:], frame.rotation[:] = self.pose.position, self.pose.rotation
@@ -301,7 +293,7 @@ class Link:
             spin = self.torsional_friction if collider.torsional_friction is None else collider.torsional_friction
             margin = self.margin if collider.margin is None else collider.margin
             if margin:
-                native.check(native.require_symbol("steel_model_set_shape_surface_margin")(handle, link_index, slot, margin))
+                native.check(native.lib.steel_model_set_shape_surface_margin(handle, link_index, slot, margin))
             gap = self.gap if collider.gap is None else collider.gap
             if gap is not None:
                 _set_shape_gap(handle, link_index, slot, gap)
@@ -540,7 +532,7 @@ class Model:
             if self.ground is not None and self.ground.contact_dimension is not None:
                 _set_contact_dimension(handle, -1, 0, self.ground.contact_dimension)
             if self.ground is not None and self.ground.margin:
-                native.check(native.require_symbol("steel_model_set_shape_surface_margin")(handle, -1, 0, self.ground.margin))
+                native.check(native.lib.steel_model_set_shape_surface_margin(handle, -1, 0, self.ground.margin))
             if self.ground is not None and self.ground.gap is not None:
                 _set_shape_gap(handle, -1, 0, self.ground.gap)
             if self.ground is not None and self.ground.min_torsional_patch_radius != 0:

@@ -160,5 +160,5 @@ def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: floa
     else:
         if not isinstance(world, int) or not 0 <= world <= 0xffffffff:
             raise InvalidArgumentError("world must be a nonnegative local world index")
-        native.check(native.require_symbol("steel_model_load_world")(os.fsencode(path), ctypes.byref(options), world, ctypes.byref(handle)))
+        native.check(native.lib.steel_model_load_world(os.fsencode(path), ctypes.byref(options), world, ctypes.byref(handle)))
     return NativeModel(handle, str(path))
