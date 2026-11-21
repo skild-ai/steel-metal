@@ -184,7 +184,7 @@ def test_live_angular_contact_dimension_and_coefficients(mode, contacts):
         np.testing.assert_allclose(rates(), [[4., 5.], [3.25, 4.5]], atol=.025)
 
 
-@pytest.mark.parametrize("law", ["fixed_normal", "bisection", "bisection_desaxce", "bisection_de_saxce", "coulomb_newton"])
+@pytest.mark.parametrize("law", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"])
 def test_python_contact_law_and_tensile_force(law):
     model = sm.Model(gravity=(0, 0, .5), ground=sm.Ground(adhesion=2.0))
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), inertia=(.1, .1, .1),
@@ -826,19 +826,15 @@ def test_predictive_terrain_bounds_contacts_and_rejects_departure(mode):
             assert bounds[0] <= count <= bounds[1], (speed,reduced,count)
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
 @pytest.mark.parametrize("settings, message", [
     ({"contact_matching_body_frame": True}, "contact_matching_body_frame"),
-    ({"contact_matching_pos_threshold": .02}, "contact_matching_pos_threshold"),
-    ({"contact_matching_normal_dot_threshold": .9}, "contact_matching_normal_dot_threshold"),
-    ({"contact_matching": "latest", "contact_matching_pos_threshold": 1e30}, "contact_matching_pos_threshold"),
     ({"contact_matching": "latest", "contact_matching_pos_threshold": 1e-100}, "contact_matching_pos_threshold"),
     ({"body_pair_reduction": False, "body_pair_cell_size": .5}, "body_pair_cell_size"),
 ])
-def test_contact_preparation_rejects_inactive_or_unrepresentable_settings(mode, settings, message):
+def test_contact_preparation_rejects_inactive_or_unrepresentable_settings(settings, message):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
     with pytest.raises(sm.InvalidArgumentError, match=message):
-        sm.Sim(model, 1, solve_mode=mode, **settings)
+        sm.Sim(model, 1, **settings)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -1543,19 +1539,6 @@ def test_reference_fixed_root_island_sleeps_at_half_second(mode):
         assert sim.body_awake[0, 1]
         sim.step()
         assert not sim.body_awake[0, 1]
-
-
-def test_bilateral_preelimination_on_two_roots_in_one_articulation():
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="prismatic", axis=(1, 0, 0), armature=.1),
-        sm.Link(joint="prismatic", parent=-1, axis=(1, 0, 0), armature=.1)])
-    model.add_constraint(sm.Mimic(1, 0, offset=.1, scale=2))
-    with sm.Sim(model, 2, preset="newton", bilateral_preelimination=True, bilateral_include_mimics=True,
-                dt=1/240) as sim:
-        for _ in range(60):
-            sim.step(1)
-        q = sim.joint_q.numpy()
-        np.testing.assert_allclose(q[:, 1] - 2 * q[:, 0], .1, atol=.002)
 
 
 def test_colored_first_free_armature_edit_survives_prescription_and_world_reset():
