@@ -235,6 +235,67 @@ final class SteelForceObservablesTests: XCTestCase {
         XCTAssertEqual(reset[3], solved[3])
     }
 
+    /// A branched tree whose deepest link rests on the ground, with a free sphere on one branch
+    /// and that branch pinned to the world: every source of a parent wrench at once (the levels of
+    /// the tree, contact rows on links, a closure). The expected wrenches are the ones the
+    /// single-thread capture computed before it ran over the threadgroup, which sums the same
+    /// terms in another order (recorded at 035f800; they agree to 4e-9 N here).
+    func testColoredParentForcesOfABranchedTreeWithContactsAndAClosure() throws {
+        func translation(_ x: Float, _ z: Float = 0) -> Transform {
+            Transform(position: F3(x, 0, z), rotation: Quat(real: 1, imag: .zero))
+        }
+        let y = F3(0, 1, 0)
+        let tree = SteelArticulation(bodies: [
+            SteelBody(mass: 3, inertia: F3(repeating: 0.02), shape: .box(F3(repeating: 0.1)), friction: 0.5),
+            SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.08), friction: 0.5),
+            SteelBody(mass: 1.5, inertia: F3(repeating: 0.01), shape: .box(F3(0.1, 0.1, 0.05)), friction: 0.5),
+            SteelBody(mass: 0.5, inertia: F3(repeating: 0.005), shape: .sphere(radius: 0.1), friction: 0.5),
+        ], joints: [
+            SteelJoint(type: .fixed, parent: -1, child: 0, parentAnchor: translation(0, 0.6)),
+            SteelJoint(type: .revolute, parent: 0, child: 1, parentAnchor: translation(0.25), axis: y),
+            SteelJoint(type: .revolute, parent: 0, child: 2, parentAnchor: translation(-0.3), axis: y),
+            SteelJoint(type: .revolute, parent: 1, child: 3, parentAnchor: translation(0.25), axis: y),
+        ])
+        let ball = SteelArticulation(bodies: [SteelBody(mass: 0.2, inertia: F3(repeating: 0.001),
+                                                        shape: .sphere(radius: 0.05), friction: 0.5)],
+                                     joints: [SteelJoint(type: .free, parent: -1, child: 0,
+                                                         parentAnchor: translation(-0.3, 0.71), armature: 0)])
+        var model = SteelModel(articulations: [tree, ball], worlds: 1, gravity: F3(0, 0, -10))
+        model.groundEnabled = true
+        var options = SteelOptions.newtonSteel
+        options.observables = [.bodyParentForce]
+        var input = try ColoredSceneInput(name: "branched tree", model: model, state: SteelState(model: model),
+                                          options: options, frameDuration: Double(dt), substeps: 2)
+        input.closures = [ColoredSceneInput.Closure(bodyA: -1, bodyB: 2, anchorA: SIMD3(-0.4, 0, 0.6),
+                                                    anchorB: SIMD3(-0.1, 0, 0))]
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                       device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        var observed: [[Float]] = []
+        for frame in 1...40 {
+            let command = try solver.step()
+            command.waitUntilCompleted()
+            if let error = command.error { throw error }
+            if [1, 10, 40].contains(frame) {
+                observed.append(solver.bodyParentForces().prefix(4).flatMap { [$0.force.x, $0.force.y, $0.force.z,
+                                                                               $0.torque.x, $0.torque.y, $0.torque.z] })
+            }
+        }
+        try solver.checkCapacity()
+        let expected: [[Float]] = [
+            [-85.834656, 0.0, 56.212124, 0.0, 1.6969693, 0.0, -0.0039859246, 0.0, 11.212123, 0.0, 0.0, 0.0, -85.83067, 0.0, 15.0, 0.0, 0.0, 0.0, -0.0039859246, 0.0, 1.2121233, 0.0, -2.861024e-08, 0.0],
+            [-86.92118, 0.0, 58.321457, 0.0, 2.269636, 0.0, -1.0905105, 0.0, 11.321456, 0.0, -4.172325e-07, 0.0, -85.83067, 0.0, 17.0, 0.0, 0.0, 0.0, -1.0905105, 0.0, 1.3214557, 0.0, 9.83823e-09, 0.0],
+            [-86.32158, 0.0, 69.54885, 0.0, -0.53721476, 0.0, -0.49090314, 0.0, 22.548853, 0.0, -2.047047e-06, 0.0, -85.83067, 0.0, 17.0, 0.0, 0.0, 0.0, -0.49090314, 0.0, 12.548853, 0.0, 2.198663e-09, 0.0],
+        ]
+        XCTAssertEqual(observed.count, expected.count)
+        for (frame, (got, want)) in zip(observed, expected).enumerated() {
+            for (k, (g, w)) in zip(got, want).enumerated() {
+                XCTAssertEqual(g, w, accuracy: 1e-4 + 1e-5 * abs(w), "sample \(frame), component \(k)")
+            }
+        }
+        // The deepest link rests on the ground and the closure holds the other branch: both load the tree.
+        XCTAssertGreaterThan(abs(expected[2][6 * 3 + 2]), 0.1)
+    }
+
     func testColoredForceObservationsAreWorldLocalAndResetWithThePlane() throws {
         let bodies = [SteelBody(mass: 2, inertia: F3(repeating: 1)),
                       SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.025))]
