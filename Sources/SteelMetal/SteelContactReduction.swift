@@ -1,36 +1,6 @@
 import simd
 import SteelCore
 
-/// Authored terrain coordinates used to select one deepest contact per occupied voxel.
-public struct SteelTerrainContactGrid: Sendable {
-    public let lower, upper: SIMD3<Float>
-    public let dimensions: SIMD3<Int32>
-    public var frame: Transform
-
-    public init(lower: SIMD3<Float>, upper: SIMD3<Float>, frame: Transform = .identity) {
-        self.lower = lower
-        self.upper = upper
-        self.frame = frame
-        let size = simd_max(SIMD3<Double>(upper) - SIMD3<Double>(lower), SIMD3(repeating: 1e-6))
-        let span = max(pow(size.x * size.y * size.z / 100, 1.0 / 3), 1e-6)
-        var n = SIMD3<Int32>(clamping: SIMD3<Int>([size.x, size.y, size.z].map { Int(min(100, max(1, ($0 / span).rounded(.toNearestOrEven)))) }))
-        while n.x * n.y * n.z > 100 {
-            if n.x >= n.y && n.x >= n.z { n.x -= 1 }
-            else if n.y >= n.z { n.y -= 1 }
-            else { n.z -= 1 }
-        }
-        dimensions = n
-    }
-
-    func packed(source: Int) -> [SIMD4<Float>] {
-        let size = upper - lower
-        let scales = SIMD3<Float>((0..<3).map { size[$0] > 1e-6 ? Float(dimensions[$0]) / size[$0] : 0 })
-        let code = dimensions.x | (dimensions.y << 7) | (dimensions.z << 14)
-        return [SIMD4(frame.position, Float(source + 1)), frame.rotation.vector, SIMD4(lower, Float(code)),
-                SIMD4(scales, simd_length(size) * 0.0001)]
-    }
-}
-
 /// The witness set consumed by constraint assembly. Compact support polygons
 /// apply to compound body pairs. Spatial extremes preserve distinct material,
 /// direction, separation and position groups within a body pair.

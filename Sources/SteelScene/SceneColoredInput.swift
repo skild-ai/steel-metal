@@ -9,7 +9,7 @@ import SteelMetal
 /// hulls, and spheres and capsules as their analytic form next to a hull that bounds them.
 extension SceneCompiler {
     public static func coloredInput(_ source: SceneDescription) throws -> ColoredSceneInput {
-        let description = try source.resolvingPassthroughBodies().expandingHeightfields()
+        let description = try source.resolvingPassthroughBodies()
         let builder = CompileBuilder(description: description, options: SceneCompileOptions())
         do { try description.validate() } catch let error as SceneDescriptionError {
             throw builder.fail(.malformed, error.path, error.message)
@@ -71,7 +71,7 @@ extension SceneCompiler {
             case .ball: kind = .ball
             case .fixed: kind = .fixed
             case .free: kind = .free
-            case .distance: kind = .distance
+            case .distance: throw builder.fail(.jointType, location, "distance joints are not supported")
             case .d6(let linear, _):
                 kind = .d6
                 linearDofs = linear
@@ -169,13 +169,10 @@ extension SceneCompiler {
                 shape = input.curved(body: body, pose: frame, kind: .cone, size: SIMD3(r, h, 0), friction: friction)
             case let .ellipsoid(r):
                 shape = input.curved(body: body, pose: frame, kind: .ellipsoid, size: r, friction: friction)
-            case .heightfield:
-                throw builder.fail(.malformed, "shapes[\(i)]", "heightfield must be decomposed before packing")
             case .convexHull(let given):
                 shape = hullShape(.convexHull, given)
             }
             shape.sourceShape = source.sourceShape
-            shape.terrainContactGrid = source.terrainContactGrid
             shape.gap = source.gap
             shape.surfaceMargin = source.surfaceMargin
             shape.adhesion = source.adhesion

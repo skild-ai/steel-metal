@@ -174,8 +174,6 @@ extension CompileBuilder {
         case let .cylinder(r, h, b): return collider(.cylinder, F3(Float(r), Float(h), Float(b)))
         case let .cone(r, h): return collider(.cone, F3(Float(r), Float(h), 0))
         case let .ellipsoid(r): return collider(.ellipsoid, F3(r))
-        case .heightfield:
-            throw fail(.malformed, loc, "heightfield must be decomposed before producer binding")
         case .convexHull(let hull):
             var result = try hullCollider(hull.vertices)
             // Small inline hulls retain their existing canonical feature ordering. Larger
@@ -272,14 +270,6 @@ extension CompileBuilder {
             model.externalAngularMaterial[i] = d.shapes[c.sceneShape].material.angular
         }
         model.contactShapeGaps = plan.colliders.map { Float(d.shapes[$0.sceneShape].gap) }
-        if plan.colliders.contains(where: { d.shapes[$0.sceneShape].sourceShape != nil }) {
-            model.contactTerrainGrids = plan.colliders.map { c in
-                let shape = d.shapes[c.sceneShape]
-                guard var grid = shape.terrainContactGrid else { return nil }
-                grid.frame = c.pose * shape.pose.transform.inverse * grid.frame
-                return grid
-            }
-        }
         let sources = plan.colliders.map { d.shapes[$0.sceneShape].sourceShape ?? $0.sceneShape }
         if !sources.elementsEqual(sources.indices) { model.contactShapeSources = sources }
         if plan.colliders.contains(where: { $0.angularFriction != .zero }) {

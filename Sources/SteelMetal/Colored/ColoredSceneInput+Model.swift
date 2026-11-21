@@ -21,6 +21,9 @@ extension ColoredSceneInput {
         guard model.worldCount == 1 else {
             throw ColoredSceneError.unsupported("\(model.worldCount) worlds; it runs one")
         }
+        guard !model.jointType.contains(SteelJointType.distance.rawValue) else {
+            throw ColoredSceneError.unsupported("distance joints")
+        }
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
@@ -91,7 +94,7 @@ extension ColoredSceneInput {
             case .free: kind = .free
             case .ball: kind = .ball
             case .d6: kind = .d6
-            case .distance: kind = .distance
+            case .distance: throw ColoredSceneError.unsupported("distance joints")
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(
@@ -436,7 +439,6 @@ extension ColoredSceneInput {
                         torsionRadius: model.contactShapeTorsionRadius.indices.contains(index) ? model.contactShapeTorsionRadius[index] : 0)
                 shape.group = Int(collider.collisionGroup)
                 shape.collidesWithSharedGeometry = collider.collidesWithSharedGeometry
-                if model.contactTerrainGrids.indices.contains(index) { shape.terrainContactGrid = model.contactTerrainGrids[index] }
                 shape.sourceShape = model.contactShapeSources.indices.contains(index) ? model.contactShapeSources[index] : index
                 shapes.append(shape)
             }

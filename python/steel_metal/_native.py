@@ -318,8 +318,6 @@ def _load() -> ctypes.CDLL:
         "steel_model_set_shape_contact_dimension": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32], st),
         "steel_sim_update_shape_material": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
         "steel_sim_update_step_settings": ([vp, P(StepSettings)], st),
-        "steel_model_add_heightfield": ([vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
-                                         ctypes.c_uint64, P(Transform), ctypes.c_float, ctypes.c_float, ctypes.c_float], st),
         "steel_model_set_free_armature": ([vp, ctypes.c_int32, P(ctypes.c_float)], st),
         "steel_model_set_shape_angular_friction": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float], st),
         "steel_model_set_shape_gap": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float], st),

@@ -68,7 +68,7 @@ extension SteelModel {
     }
 }
 
-/// Keep the public shape index stable when a heightfield produces several independent manifolds.
+/// Keep the public shape index stable when one authored shape produces several independent manifolds.
 func contactIdentity(_ a: Int, _ b: Int, feature: UInt32, sources: [Int]) -> (Int, Int, UInt32) {
     guard !sources.isEmpty else { return (a, b, feature) }
     let sa = sources.indices.contains(a) ? sources[a] : a

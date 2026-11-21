@@ -48,11 +48,8 @@ extension SteelMetalSolver {
 
     func prepareReductionStorage() throws {
         guard bReductionKeys == nil else { return }
-        var groups = model.contactReductionGroups.count == model.contactBodyOfShape.count
+        let groups = model.contactReductionGroups.count == model.contactBodyOfShape.count
             ? model.contactReductionGroups : model.contactBodyOfShape.indices.map(UInt32.init)
-        for i in groups.indices where model.contactTerrainGrids.indices.contains(i) && model.contactTerrainGrids[i] != nil {
-            groups[i] |= 1 << 31
-        }
         let keyBytes = max(externalPairCapacity, 1) * Self.slotsPerPair * 32
         let groupBytes = max(groups.count, 1) * MemoryLayout<UInt32>.stride
         guard let keys = device.makeBuffer(length: keyBytes, options: .storageModePrivate),
@@ -137,12 +134,6 @@ extension SteelMetalSolver {
             }
             dispatchPairs(externalContacts)
             predict(records.points)
-            if options.reduceHeightfieldContacts, let reduceTerrain, let grids = bModel["terrainGrids"] {
-                bind([bExternalWorldPairStart, bodyA, bodyB, bStaged, bExternalSourcePair, pairWorld, records.points, bBodyQ, grids])
-                var layout = SIMD2(UInt32(model.contactTerrainGrids.count), terrainGridWorldStride)
-                encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 10)
-                dispatchPairs(reduceTerrain)
-            }
             if options.contactReductionPolicy == .supportPolygon {
                 bind([bExternalWorldPairStart, bodyA, bodyB, bStaged, bExternalSourcePair, pairWorld])
                 dispatchPairs(reduceSupportPolygon)

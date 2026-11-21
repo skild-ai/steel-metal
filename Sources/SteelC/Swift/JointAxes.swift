@@ -19,6 +19,9 @@ extension steel_link_desc {
     }
 
     func validateAxes() throws {
+        guard joint_type != STEEL_JOINT_DISTANCE else {
+            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "distance joints are not supported")
+        }
         guard d6_linear <= 3, d6_angular <= 3,
             (joint_type == STEEL_JOINT_D6) == (d6_linear + d6_angular > 0)
         else {

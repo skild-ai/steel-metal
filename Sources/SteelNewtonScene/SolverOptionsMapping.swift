@@ -25,7 +25,7 @@ extension SteelScene {
             guard SteelContactTorsion.validRadius(shape.torsionRadius!) else {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius", SteelContactTorsion.invalidRadius))
             }
-            guard shape.heightfield == nil, shape.isPlane || shapeHull[i] != nil else {
+            guard shape.isPlane || shapeHull[i] != nil else {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius",
                     "torsional patch radius requires supported collision geometry"))
             }
@@ -107,6 +107,8 @@ enum SteelDefaults {
         "contact_matching_pos_threshold": .number(0.0005),
         "contact_matching_normal_dot_threshold": .number(0.995),
         "contact_matching_body_frame": .bool(false),
+        // Heightfields are not supported, so their contact reduction cannot be switched off.
+        "reduce_heightfield_contacts": .bool(true),
         // sim.js spellings of the same switches.
         "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
@@ -180,7 +182,6 @@ extension SceneCompiler {
         if let reason = o.contactPreparationError {
             throw SceneCompileError.unsupported(.init(.solverOption, "solver", reason))
         }
-        o.reduceHeightfieldContacts = bool("reduce_heightfield_contacts") ?? true
         o.iterations = scene.document.iterations
         if let sub = scene.solver.integer("iterations"), sub != scene.document.iterations {
             try reject(
@@ -368,7 +369,7 @@ extension SceneCompiler {
         }
         let mapped: Set<String> = [
             "speculative_contact_gap_max",
-            "body_pair_reduction", "body_pair_cell_size", "reduce_heightfield_contacts",
+            "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",

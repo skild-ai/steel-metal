@@ -94,19 +94,6 @@ struct SteelCollisionPipeline {
             identities.append(RigidContactShapeIdentity(shape: Int32(shapes.count), world: -1))
             contactBodies.append(-1)
         }
-        for terrain in builder.heightfields {
-            let body = scene.bodies.count
-            scene.bodies.append(SceneBody(size: F3(repeating: 1), density: 0, friction: terrain.friction, position: .zero))
-            terrain.field.forEachPrism { center, hull in
-                let offset = terrain.pose.act(SIMD3<Double>(center))
-                let index = scene.addConvexCollider(
-                    body: body, vertices: hull.vertices, friction: terrain.friction, restitution: terrain.restitution,
-                    localPosition: F3(offset), localRotation: terrain.pose.transform.rotation)
-                scene.colliders[index].contactGap = terrain.gap
-                identities.append(RigidContactShapeIdentity(shape: Int32(contactBodies.count), world: -1))
-                contactBodies.append(-1)
-            }
-        }
         let filter = RigidCollisionFilter(
             excludedShapePairs: (0..<worlds).flatMap { w in
                 builder.filters.map { SIMD2(Int32(w * shapes.count + $0.0), Int32(w * shapes.count + $0.1)) }

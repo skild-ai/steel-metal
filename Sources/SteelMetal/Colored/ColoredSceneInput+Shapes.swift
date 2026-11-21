@@ -94,7 +94,6 @@ extension ColoredSceneInput.Options {
         frictionAnchorBeta = Double(solver.frictionAnchorBeta)
         contactReductionPolicy = solver.contactReductionPolicy
         bodyPairCellSize = Double(solver.contactReductionCellSize)
-        reduceHeightfieldContacts = solver.reduceHeightfieldContacts
         speculativeContactGapMax = solver.speculativeContactGapMax
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
         restitutionCombine =

@@ -2029,61 +2029,12 @@ kernel void steel_predict_contacts(constant Params& p [[buffer(0)]],
         device StagedContact& c = staged[i].contacts[k];
         if (!c.normal.w) continue;
         const float separation=dot(c.pointB.xyz-c.pointA.xyz,c.normal.xyz);
-        if (external) c.pointA.w=-1.0f; // room for the terrain predictive impact score
         if (separation<=base) continue;
         const float closing=dot(c.normal.xyz,steel_predict_velocity(ba,c.pointA.xyz,motion,com)-steel_predict_velocity(bb,c.pointB.xyz,motion,com));
         if (separation > min(p.predictiveMax, max(0.0f,closing)*p.dt)) c.normal.w=0;
-        else if (external) c.pointA.w=max(0.0f,p.dt-separation/closing);
     }
 }
 #endif
-kernel void steel_reduce_terrain(constant Params& p [[buffer(0)]],
-                                 const device int* worldStart [[buffer(1)]],
-                                 const device int* bodyA [[buffer(2)]], const device int* bodyB [[buffer(3)]],
-                                 device StagedPair* staged [[buffer(4)]], const device int* sources [[buffer(5)]],
-                                 const device int* world [[buffer(6)]], const device RigidContactRecordGPU* records [[buffer(7)]],
-                                 const device XForm* poses [[buffer(8)]], const device float4* grids [[buffer(9)]],
-                                 constant uint2& layout [[buffer(10)]], uint pair [[thread_position_in_grid]]) {
-    if (pair >= p.pairCount || sources[pair] < 0) return;
-    const uint count = layout.x;
-    grids += world[pair] * layout.y;
-    const TerrainPair own = terrain_pair(grids, records[sources[pair] * SLOTS_PER_PAIR].metadata.xy, count);
-    if (own.terrain < 0) return;
-    const int start = worldStart[world[pair]], end = worldStart[world[pair] + 1];
-    for (int j = start; j < int(pair); ++j)
-        if (sources[j] >= 0 && own.matches(terrain_pair(grids, records[sources[j] * SLOTS_PER_PAIR].metadata.xy, count))) return;
-    const int body = own.first ? bodyA[pair] : bodyB[pair];
-    const device float4* grid = grids + 4 * own.leaf;
-    XForm field = {grid[0], grid[1]};
-    if (body >= 0) field = xmul(poses[body], field);
-    const XForm inverse = xinv(field);
-    TerrainWinners winners;
-    winners.clear();
-    for (int j = int(pair); j < end; ++j) {
-        if (sources[j] < 0) continue;
-        const int base = sources[j] * SLOTS_PER_PAIR;
-        const TerrainPair other = terrain_pair(grids, records[base].metadata.xy, count);
-        if (!own.matches(other)) continue;
-        for (int k = 0; k < SLOTS_PER_PAIR; ++k) {
-            device StagedContact& c = staged[j].contacts[k];
-            if (c.normal.w == 0) continue;
-            auto witness = ManifoldWitness::from_surfaces(c.pointA.xyz, c.pointB.xyz, c.normal.xyz);
-            if (!other.first) witness.normal = -witness.normal;
-#if STEEL_PREDICT_CONTACTS
-            if (c.pointA.w >= 0) winners.predict(witness.pointGap.w, c.pointA.w, uint2(other.leaf,records[base + k].metadata.w), j*SLOTS_PER_PAIR+k);
-            else
-#endif
-            winners.sample(witness, xpoint(inverse, witness.pointGap.xyz), grid,
-                           uint2(other.leaf, records[base + k].metadata.w), j * SLOTS_PER_PAIR + k);
-            c.normal.w = 0;
-        }
-    }
-    for (uint slot = 0; slot < TerrainWinners::capacity; ++slot) {
-        const int i = winners.indices[slot];
-        if (i >= 0) staged[i / SLOTS_PER_PAIR].contacts[i % SLOTS_PER_PAIR].normal.w = 1;
-    }
-}
-
 struct SerialSupportPoints {
     enum : int { slots = SLOTS_PER_PAIR };
     const device int *a, *b, *source;

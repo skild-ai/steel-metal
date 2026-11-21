@@ -317,15 +317,6 @@ public struct SceneHullRef: Codable, Hashable, Sendable {
     }
 }
 
-/// Row-major surface elevations in metres. Columns run along the local X axis.
-public struct SceneHeightfieldRef: Codable, Sendable {
-    public var rows: Int
-    public var columns: Int
-    public var hx: Float
-    public var hy: Float
-    public var heights: BinRange
-}
-
 /// One collision shape (or a plane).
 public struct SceneShape: Codable, Sendable {
     /// Newton's shape index (the exporter drops non-colliding shapes, so it differs from the array
@@ -342,7 +333,6 @@ public struct SceneShape: Codable, Sendable {
     /// The collision geometry for every non-plane shape: boxes, cylinders, cones, meshes and convex
     /// meshes are all convex hulls; spheres and capsules have a hull and a `prim`.
     public var hull: SceneHullRef?
-    public var heightfield: SceneHeightfieldRef?
     public var prim: ScenePrimitive?
     /// Coulomb friction coefficient.
     public var mu: Double
@@ -375,7 +365,7 @@ public struct SceneShape: Codable, Sendable {
     public var scale: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, heightfield, prim, mu, gap, margin, adhesion, restitution, box, scale
+        case sid, body, xf, type, plane, hull, prim, mu, gap, margin, adhesion, restitution, box, scale
         case muTorsional = "mu_torsional"
         case muRolling = "mu_rolling"
         case group, world, condim, ke, kd

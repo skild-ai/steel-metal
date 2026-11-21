@@ -101,7 +101,7 @@ func steelValidateContactMaterial(friction: Float?, restitution: Float?) throws 
 
 extension SteelModel {
     /// A local body's collider slot (body -1 selects static colliders), expanded into the
-    /// collision producer's leaf identities for terrains represented by multiple convex pieces.
+    /// collision producer's leaf identities for compound colliders represented by several convex pieces.
     func editedCollider(body: Int, slot: Int) throws -> SteelEditedCollider {
         try SteelEditedCollider(body: body, slot: slot, owners: contactBodyOfShape, sources: contactShapeSources)
     }

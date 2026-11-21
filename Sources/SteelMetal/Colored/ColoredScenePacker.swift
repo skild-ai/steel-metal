@@ -171,7 +171,7 @@ public enum ColoredScenePacker {
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
-            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
+            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
             "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
@@ -293,6 +293,7 @@ public enum ColoredScenePacker {
             var linkOfBody: [Int: Int] = [:]
             for j in members {
                 let joint = joints[j]
+                guard joint.kind != .distance else { throw ColoredSceneError.unsupported("distance joints") }
                 let type = Double(joint.kind.rawValue)
                 let body = joint.child, link = links.count
                 linkOfBody[body] = link
@@ -300,10 +301,7 @@ public enum ColoredScenePacker {
                 let dofCount = joint.dofs.count
                 let dof = dofs.count, coordinate = initialCoordinates.count
                 let scalar = type == JointType.revolute || type == JointType.prismatic || type == JointType.d6
-                let zeroDistance = type == JointType.distance && joint.dofs.first?.upper == 0
-                for (k, source) in joint.dofs.enumerated() {
-                    let coincident = zeroDistance && k < 3
-                    let radial = type == JointType.distance && !zeroDistance && k == 0
+                for source in joint.dofs {
                     if isKinematic(body) {
                         prescribedProperties[dofs.count] = SIMD3(Float(source.armature), jointFrictionEnabled ? Float(source.friction) : 0,
                             jointFrictionEnabled && (scalar || type == JointType.ball) ? Float(source.frictionLoadCoefficient) : 0)
@@ -314,13 +312,8 @@ public enum ColoredScenePacker {
                             stiffness: source.stiffness, damping: source.damping,
                             effort: source.clampsExplicitDriveEffort && !(source.effort > 0 && source.effort.isFinite)
                                 ? Double(Float.greatestFiniteMagnitude) : source.effort,
-                            lower: coincident ? 0 : source.lower, upper: coincident ? 0 : source.upper,
-                            // A radial row reads the distance and the first three translational
-                            // response columns, instead of one signed coordinate.
-                            limitKind: coincident ? 1
-                                : radial && ((source.lower > 0 && source.lower < 1e10)
-                                    || (source.upper >= 0 && source.upper < 1e10)) ? 2
-                                : limitsEnabled && scalar && (source.lower > -1e10 || source.upper < 1e10) ? 1 : 0,
+                            lower: source.lower, upper: source.upper,
+                            limitKind: limitsEnabled && scalar && (source.lower > -1e10 || source.upper < 1e10) ? 1 : 0,
                             driveAsRow: source.driveAsRow,
                             clampsExplicitDriveEffort: source.clampsExplicitDriveEffort && scalar
                                 && !(source.driveAsRow ?? options.driveRows),
@@ -488,11 +481,9 @@ public enum ColoredScenePacker {
         let freeArmatureTable = reserve("SF_FREE_ARMATURE", hasFreeArmature ? 3 * bodyCount : 0, in: &floatOffsets)
         let hasLinearDamping = options.usesNewtonIntegration || input.bodies.contains { $0.linearDamping > 0 }
         let linearDampingTable = reserve("SF_LINEAR_DAMPING", hasLinearDamping ? (bodyCount + 3) / 4 : 0, in: &floatOffsets)
-        let hasTerrain = shapes.contains { $0.terrainContactGrid != nil }
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 {
             throw ColoredSolverError.scene("speculative_contact_gap_max must be finite and nonnegative")
         }
-        let terrainTable = reserve("SF_TERRAIN", hasTerrain ? shapeCount * 4 : 0, in: &floatOffsets)
         let shapeTable = reserve("SF_SHAPE", shapeCount * 7, in: &floatOffsets)
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
         var hullDiagonals = [Double](repeating: 0, count: hullCount)
@@ -724,9 +715,6 @@ public enum ColoredScenePacker {
                 guard SteelContactTorsion.validRadius(shape.torsionRadius) else {
                     throw ColoredSceneError.unsupported("shape \(i): \(SteelContactTorsion.invalidRadius)")
                 }
-                guard shape.terrainContactGrid == nil else {
-                    throw ColoredSceneError.unsupported("heightfield shapes do not support torsional patch radii")
-                }
             }
             guard !articulations.isEmpty else { throw ColoredSceneError.unsupported(SteelContactTorsion.needsArticulation) }
             if let reason = SteelContactTorsion.unsupportedReason(
@@ -790,12 +778,6 @@ public enum ColoredScenePacker {
                 let responds = !isKinematic(b) && (a < 0 || links[bodyLink[b]].movable)
                 // Zero is neutral. Owner 1 is global; owners 2 and above are local worlds 0 and up.
                 sceneWords[worldWords + i] = UInt32((input.bodies[b].world + 2) * 2 + (responds ? 1 : 0))
-            }
-            if let grid = shape.terrainContactGrid {
-                let records = grid.packed(source: shape.sourceShape ?? i)
-                for (j, v) in records.enumerated() {
-                    sceneFloats.set([Double(v.x), Double(v.y), Double(v.z), Double(v.w)], at: 4 * (terrainTable + 4 * i + j))
-                }
             }
             let frame = array(shape.pose), plane = shape.geometry == .plane
             let hull = shape.hull ?? 0
@@ -1180,7 +1162,7 @@ public enum ColoredScenePacker {
             "HAS_PREDICT_CONTACTS": options.speculativeContactGapMax == nil ? 0 : 1,
             "F_PREDICT_CAP": Double(options.speculativeContactGapMax ?? 0),
             "REFRESH_SPHERE_PLANE": shapes.contains { $0.geometry == .sphere } && shapes.contains { $0.geometry == .plane } ? 1 : 0,
-            "HAS_TERRAIN": hasTerrain ? 1 : 0, "REDUCE_TERRAIN": hasTerrain && options.reduceHeightfieldContacts ? 1 : 0,
+
             "F_CREEP": options.angularFrictionCreepSpeed, "F_BP_CELL": options.bodyPairCellSize,
             "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels),
             "F_GRID_CELL": grid.cell,
@@ -1193,7 +1175,6 @@ public enum ColoredScenePacker {
             "VLIM_FREE": input.bodies.contains { $0.maxLinearSpeed > 0 || $0.maxAngularSpeed > 0 } ? 1 : 0,
             "JT_REVOLUTE": JointType.revolute, "JT_PRISMATIC": JointType.prismatic, "JT_BALL": JointType.ball,
             "JT_FIXED": JointType.fixed, "JT_FREE": JointType.free, "JT_D6": JointType.d6, "JT_DISTANCE": JointType.distance,
-            "DISTANCE_ROWS": dofs.contains { $0.limitKind == 2 } ? 1 : 0,
             "BODY_LINEAR_DAMPING": hasLinearDamping ? 1 : 0,
             "NEWTON_INTEGRATION": options.usesNewtonIntegration ? 1 : 0,
             "PER_DOF_DRIVE_MODE": dofs.contains { $0.driveAsRow != nil } ? 1 : 0,
@@ -1307,7 +1288,7 @@ public enum ColoredScenePacker {
         let maskWords = shapes.count * ((shapes.count + 31) / 32)
         constants["PAIR_CELL_MASKS"] = maskWords <= 2 * grid.buckets + 1 + 16 * shapes.count ? 1 : 0
         constants["PACK_MANIFOLDS"] = parallelPairs ? 1 : 0
-        constants["REDUCE_RUNS"] = !hasTerrain && parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
+        constants["REDUCE_RUNS"] = parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
         guard wide || jointRatesFit else {
             throw ColoredSceneError.unsupported(
                 "\(dofCount) joint dofs with the step not sequenced: the one-threadgroup solve holds the joint rates in threadgroup memory, which fits about \((Capacity.threadgroupBytes - 1400) / 4)"

@@ -317,7 +317,7 @@ def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate
     ("propagation_same_articulation_rows", True), ("bilateral_preelimination", True),
     ("bilateral_include_mimics", False), ("row_schedule", "phased"), ("row_schedule", "contact_then_internal"),
     ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
-    ("sleep_skip_constraints", False),
+    ("sleep_skip_constraints", False), ("reduce_heightfield_contacts", False),
 ])
 def test_unprovided_newton_options_accept_only_their_default(option, value):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
@@ -397,75 +397,6 @@ def test_compound_body_reduction_keeps_material_boundaries(mode):
             sim.step()
             return len(sim.contact_forces)
     assert (count(False,.1), count(True,.1), count(True,.3)) == (5, 4, 5)
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_heightfield_reduction_preserves_large_support_patch(mode):
-    field = sm.Heightfield(np.zeros((6,6)), (1.,1.))
-    model = sm.Model(gravity=(0.,0.,-10.), heightfields=[field]).add_articulation([
-        sm.Link(joint="free", shape=sm.Box((.60,.61,.075)), parent_anchor=sm.Pose((.13,.12,.07499)))])
-    def measure(reduced, grouped):
-        capacity = {"max_contact_pairs_per_world": 256, "max_rows_per_world": 1024} if mode == "serial" else {}
-        with sm.Sim(model,1, dt=.005, solve_mode=mode, preset="newton", iterations=20, observables=["contact_f"],
-                    reduce_heightfield_contacts=reduced, body_pair_reduction=grouped, body_pair_cell_size=2. if grouped else None, **capacity) as sim:
-            sim.step()
-            c = sim.contact_forces
-            assert set(np.where(c["body_a"] == 0, c["shape_b"], c["shape_a"])) == {1}
-            load = np.sum(np.where(c["body_a"] == 0, 1., -1.) * c["force"][:,2])
-            return len(c), np.ptp(c["point"][:,:2], axis=0), load
-    raw, footprint, load = measure(False, False)
-    kept, reduced_footprint, reduced_load = measure(True, False)
-    assert 8 < kept < raw
-    np.testing.assert_allclose(reduced_footprint, footprint, atol=2e-4)
-    np.testing.assert_allclose([load, reduced_load], 10.08, atol=.003)
-    grouped, _, _ = measure(True, True)
-    assert grouped == kept
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_heightfield_keeps_cell_diagonal_pose_and_outer_edge(mode):
-    # One tilted and one level triangle in the first cell. Rotate their normals into world space.
-    origin = np.array([4., -2., 1.])
-    rotation = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
-    field = sm.Heightfield([[0., .4, .4], [0., 0., .4]], (1., 1.),
-                           pose=sm.Pose(tuple(origin), (0., 0., 2**-.5, 2**-.5)))
-    model = sm.Model(heightfields=[field], gravity=(0., 0., 0.))
-    normal = np.array([-.4, .2, 1.])
-    normal /= np.linalg.norm(normal)
-    points = [([-.35, -.6, .18], normal), ([-.75, .4, 0.], [0., 0., 1.]), ([1.4, 0., .4], [0., 0., 1.])]
-    for point, n in points:
-        inside = np.array(point) + .096 * np.array(n)
-        model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1),
-                                        parent_anchor=sm.Pose(tuple(origin + rotation @ inside)))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", observables=["contact_f"]) as sim:
-        sim.step()
-        contacts = sim.contact_forces
-        bodies = np.maximum(contacts["body_a"], contacts["body_b"])
-        assert set(bodies.tolist()) == {0, 1}
-        terrain_ids = np.where(contacts["body_a"] < 0, contacts["shape_a"], contacts["shape_b"])
-        assert terrain_ids.tolist() == [3] * len(bodies)
-        for body in (0, 1):
-            reported = contacts["normal"][bodies == body]
-            np.testing.assert_allclose(np.abs(reported @ (rotation @ points[body][1])), 1., atol=.006)
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_small_shared_heightfield_supports_a_box_over_two_seconds(mode):
-    field = sm.Heightfield(np.zeros((3, 3)), (.5, .5), pose=sm.Pose((4., -2., 0.)))
-    model = sm.Model(heightfields=[field]).add_articulation([
-        sm.Link(joint="free", shape=sm.Box((.29, .30, .075)), parent_anchor=sm.Pose((4.13, -1.88, .066)))
-    ])
-    capacity = dict(max_contact_pairs_per_world=64, max_rows_per_world=256) if mode == "serial" else {}
-    with sm.Sim(model, 1, preset="newton", solve_mode=mode, dt=1/240, iterations=10,
-                reduce_heightfield_contacts=False, observables=["contact_f"], **capacity) as sim:
-        sim.step()
-        assert len(sim.contact_forces["force"]) > 0
-        for _ in range(60):
-            sim.step(substeps=8)
-            position = sim.body_position.numpy()[0, 0, :3]
-            np.testing.assert_allclose(position[:2], [4.13, -1.88], atol=.025)
-            assert .065 < position[2] < .085
-        assert np.linalg.norm(sim.joint_qd.numpy()) < .15
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -916,3 +847,10 @@ def test_body_parent_f_is_rejected(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="revolute", mass=1.)])
     with pytest.raises(sm.UnsupportedModelError, match="body_parent_f"):
         sm.Sim(model, 1, solve_mode=mode, observables=["body_parent_f"])
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_distance_joints_are_rejected(mode):
+    model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="distance", mass=1.)])
+    with pytest.raises(sm.UnsupportedModelError, match="distance"):
+        sm.Sim(model, 1, solve_mode=mode)

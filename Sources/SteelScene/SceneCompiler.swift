@@ -33,7 +33,7 @@ public enum SceneCompiler {
         options: SceneCompileOptions = SceneCompileOptions()
     ) throws -> CompiledScene {
         let input = try options.sourceWorld.map { try description.localWorld($0) } ?? description
-        var builder = CompileBuilder(description: try input.resolvingPassthroughBodies().expandingHeightfields(), options: options)
+        var builder = CompileBuilder(description: try input.resolvingPassthroughBodies(), options: options)
         return try builder.build()
     }
 }

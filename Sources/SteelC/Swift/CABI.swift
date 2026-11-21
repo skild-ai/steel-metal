@@ -593,41 +593,6 @@ public func steelModelAddShape(
     }
 }
 
-/// Adds shared static terrain. Heights are metres in row-major (Y, X) order.
-@_cdecl("steel_model_add_heightfield")
-public func steelModelAddHeightfield(
-    _ model: OpaquePointer?, _ rows: UInt32, _ columns: UInt32, _ hx: Float, _ hy: Float,
-    _ heights: UnsafePointer<Float>?, _ count: UInt64, _ pose: UnsafePointer<steel_transform>?,
-    _ friction: Float, _ restitution: Float, _ gap: Float
-) -> steel_status {
-    steelCall {
-        let builder = try unbox(model, SteelModelBuilder.self)
-        guard rows >= 2, columns >= 2, count == UInt64(rows) * UInt64(columns), count <= UInt32.max,
-              let heights, let pose, friction.isFinite, friction >= 0, (0...1).contains(restitution),
-              gap.isFinite, gap == -1 || gap >= 0 else { throw SteelCError.invalid("invalid heightfield dimensions, material or gap") }
-        let q = pose.pointee.rotation, p = pose.pointee.position
-        let rotation = [q.0, q.1, q.2, q.3]
-        guard [p.0, p.1, p.2].allSatisfy(\.isFinite), rotation.allSatisfy(\.isFinite),
-              rotation.reduce(0, { $0 + $1 * $1 }) > 1e-12 else { throw SteelCError.invalid("invalid heightfield pose") }
-        let field: SceneHeightfield
-        do {
-            field = try SceneHeightfield(rows: Int(rows), columns: Int(columns), halfExtents: SIMD2(hx, hy),
-                                        heights: Array(UnsafeBufferPointer(start: heights, count: Int(count))))
-        } catch { throw SteelCError.invalid("invalid heightfield: \(error)") }
-        let frame = SteelImportedModel.pose(pose.pointee)
-        if let imported = builder.imported {
-            try imported.edit { scene in
-                var shape = SceneDescription.Shape(body: nil, pose: frame, geometry: .heightfield(field),
-                                                   material: .init(friction: Double(friction), restitution: Double(restitution)))
-                if gap >= 0 { shape.gap = Double(gap) }
-                scene.shapes.append(shape)
-            }
-        } else {
-            builder.heightfields.append((field, frame, friction, restitution, gap >= 0 ? gap : nil))
-        }
-    }
-}
-
 @_cdecl("steel_sim_update_step_settings")
 public func steelSimUpdateStepSettings(_ sim: OpaquePointer?, _ input: UnsafePointer<steel_step_settings>?) -> steel_status {
     steelCall {

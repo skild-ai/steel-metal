@@ -23,7 +23,6 @@ extension SceneDescription {
             case let .cylinder(r, h, b): return .cylinder(radius: r * s, halfLength: h * s, barrelRadius: b * s)
             case let .ellipsoid(r): return .ellipsoid(radii: r * s)
             case let .cone(r, h): return .cone(radius: r * s, halfLength: h * s)
-            case .heightfield(let field): return .heightfield(field.scaled(by: Float(s)))
             case .convexHull(let h): return .convexHull(hull(h))
             case .rectangularPlane(let h): return .rectangularPlane(halfExtents: h * s)
             case .plane: return .plane

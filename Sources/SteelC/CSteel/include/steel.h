@@ -254,11 +254,6 @@ steel_status steel_model_add_link(steel_model* model, const steel_link_desc* des
    (several shapes, a pose, a torus or a hull, a nonzero group) or that has
    shape-pair filters needs the collision pipeline (steel_sim_desc.contacts). */
 steel_status steel_model_add_shape(steel_model* model, int32_t link, const steel_shape_desc* desc, int32_t* out_shape);
-/* Shared static terrain, centered at pose. heights holds rows*columns samples in metres.
-   hx and hy are positive half extents. Pass -1 for the default speculative contact gap. */
-steel_status steel_model_add_heightfield(steel_model* model, uint32_t rows, uint32_t columns, float hx, float hy,
-                                         const float* heights, uint64_t count, const steel_transform* pose,
-                                         float friction, float restitution, float gap);
 
 /* Change the position iteration count at the next step boundary. A null pointer leaves it unchanged.
    Other solver settings are fixed at construction. */
@@ -411,7 +406,8 @@ typedef struct steel_solver_overrides {
     float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
     int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
     int32_t deterministic; /* -1 inherits, 0 = not guaranteed, 1 = run to run */
-    int32_t body_pair_reduction, reduce_heightfield_contacts; /* -1 inherits, 0 disables, 1 enables */
+    int32_t body_pair_reduction; /* -1 inherits, 0 disables, 1 enables */
+    int32_t reduce_heightfield_contacts; /* heightfields are not supported: -1 or 1 only */
     float body_pair_cell_size; /* NaN inherits; positive cell width in metres */
     /* Newton's geometric contact matching is not provided: -1/NaN or the default (0, 0, 0.0005, 0.995)
        are accepted, any other value fails with STEEL_ERROR_UNSUPPORTED. */

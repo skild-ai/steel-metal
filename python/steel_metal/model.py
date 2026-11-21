@@ -49,29 +49,6 @@ class Pose:
 
 
 @dataclass(frozen=True)
-class Heightfield:
-    """Shared static terrain. Heights are metres in Y-major rows, centered at the local origin."""
-    heights: Sequence[Sequence[float]]
-    half_extents: tuple[float, float]
-    pose: Pose = Pose()
-    friction: float = 0.8
-    restitution: float = 0.0
-    gap: Optional[float] = None
-
-    def _add(self, handle) -> None:
-        rows = len(self.heights)
-        cols = len(self.heights[0]) if rows else 0
-        if rows < 2 or cols < 2 or any(len(row) != cols for row in self.heights):
-            raise ValueError("heightfield needs a rectangular grid with at least two rows and columns")
-        data = (ctypes.c_float * (rows * cols))(*(x for row in self.heights for x in row))
-        frame = native.Transform()
-        frame.position[:], frame.rotation[:] = self.pose.position, self.pose.rotation
-        native.check(native.lib.steel_model_add_heightfield(
-            handle, rows, cols, *self.half_extents, data, len(data), ctypes.byref(frame),
-            self.friction, self.restitution, -1.0 if self.gap is None else self.gap))
-
-
-@dataclass(frozen=True)
 class Plane:
     """A local XY sheet, unbounded when both half extents are zero."""
 
@@ -413,8 +390,6 @@ class Model:
 
     constraints: list[Union[Mimic, Closure]] = field(default_factory=list)
 
-    heightfields: list[Heightfield] = field(default_factory=list)
-
     def add_constraint(self, constraint: Union[Mimic, Closure]) -> "Model":
         self.constraints.append(constraint)
         return self
@@ -537,8 +512,6 @@ class Model:
                 _set_shape_gap(handle, -1, 0, self.ground.gap)
             if self.ground is not None and self.ground.min_torsional_patch_radius != 0:
                 _set_torsion_radius(handle, -1, 0, self.ground.min_torsional_patch_radius)
-            for terrain in self.heightfields:
-                terrain._add(handle)
             for constraint in self.constraints:
                 constraint._add(handle)
             for a, b in self.filters:

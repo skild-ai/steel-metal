@@ -323,7 +323,7 @@ struct NewtonSceneConverter {
         guard let geo = s.geoType else { throw fail(.malformed, "\(loc).type", "unknown geometry type \(s.type)") }
         let hull = scene.hull(ofShape: i)
         switch geo {
-        case .heightField: return .heightfield(try scene.heightfield(at: i))
+        case .heightField: throw fail(.shapeType, loc, "heightfields are not supported")
         case .sphere:
             if let r = s.prim?.r { return .sphere(radius: r) }
             if let hull, let r = hull.vertices.map({ simd_length($0) }).max() { return .sphere(radius: Double(r)) }

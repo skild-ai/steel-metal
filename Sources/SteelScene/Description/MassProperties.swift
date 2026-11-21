@@ -89,7 +89,7 @@ public enum MassProperties {
             return (v, SIMD3(0, 0, -h + height / 4), diagonal(SIMD3(side, side, 0.3 * v * r * r)))
         case .convexHull(let hull):
             return hull.massProperties
-        case .heightfield, .rectangularPlane, .plane:
+        case .rectangularPlane, .plane:
             return nil
         }
     }

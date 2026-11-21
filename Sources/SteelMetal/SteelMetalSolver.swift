@@ -195,13 +195,10 @@ public final class SteelMetalSolver {
     let reducePrimitiveManifold: MTLComputePipelineState
     let reduceSupportPolygon: MTLComputePipelineState
     let predictContactsKernel: MTLComputePipelineState?
-    /// Zero while every world shares the authored terrain table. A subset edit separates it.
-    var terrainGridWorldStride: UInt32 = 0
     let supportsFreeAngularMaterials: Bool
     /// External shape material tables are shared by every world (stride zero).
     let externalMaterialWorldStride: UInt32 = 0
     var externalAdhesiveCount = 0, builtinAdhesiveCount = 0
-    let reduceTerrain: MTLComputePipelineState?
     var reduceContacts: MTLComputePipelineState
     let reductionLibrary: MTLLibrary
     let buildRows: MTLComputePipelineState
@@ -488,6 +485,9 @@ public final class SteelMetalSolver {
         if capacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
             throw SteelConfigurationError.unsupported("propagation_constraint_max requires propagation")
         }
+        if model.jointType.contains(SteelJointType.distance.rawValue) {
+            throw SteelConfigurationError.unsupported("distance joints are not supported")
+        }
         let model = model.integrated(by: options.integrator)
         try model.validateContactPatchLeaves()
         if let reason = model.mimicUnsupportedReason() {
@@ -505,9 +505,6 @@ public final class SteelMetalSolver {
             else { throw SteelConfigurationError.unsupported(SteelContactTorsion.invalidRadius + " with one entry per shape") }
             guard (0..<model.bodyCount).contains(where: { !model.usesFreeRigidContactRoute(body: $0) }) else {
                 throw SteelConfigurationError.unsupported(SteelContactTorsion.needsArticulation)
-            }
-            if zip(model.contactTerrainGrids, model.contactShapeTorsionRadius).contains(where: { $0.0 != nil && $0.1 > 0 }) {
-                throw SteelConfigurationError.unsupported("heightfield shapes do not support torsional patch radii")
             }
         }
         let adhesive = model.hasContactAdhesion
@@ -785,7 +782,6 @@ public final class SteelMetalSolver {
         reducePrimitiveManifold = try pipeline("steel_reduce_primitive_manifold")
         reduceSupportPolygon = try pipeline("steel_reduce_support_polygon")
         predictContactsKernel = options.speculativeContactGapMax == nil ? nil : try pipeline("steel_predict_contacts")
-        reduceTerrain = model.contactTerrainGrids.contains { $0 != nil } ? try pipeline("steel_reduce_terrain") : nil
         reductionLibrary = library
         reduceContacts = try Self.reductionPipeline(device: dev, library: library)
         buildRows = try pipeline("steel_build_rows")
@@ -928,13 +924,6 @@ public final class SteelMetalSolver {
         bModel["bodyAngularFriction"] = makeBuf(model.bodyAngularFriction.enumerated().map { body, friction in
             SIMD4(friction.x, friction.y, model.usesFreeRigidContactRoute(body: body) ? 1 : 0, 0)
         })
-        if reduceTerrain != nil {
-            let lookup = model.contactTerrainGrids.enumerated().flatMap { leaf, grid in
-                grid?.packed(source: model.contactShapeSources.indices.contains(leaf) ? model.contactShapeSources[leaf] : leaf)
-                    ?? Array(repeating: SIMD4<Float>.zero, count: 4)
-            }
-            bModel["terrainGrids"] = makeBuf(lookup)
-        }
         if shapeAngular {
             bModel["shapeAngularFriction"] = makeBuf(model.contactShapeAngularFriction.isEmpty
                 ? Array(repeating: SIMD2<Float>(repeating: -1), count: model.contactBodyOfShape.count)

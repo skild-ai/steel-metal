@@ -204,15 +204,9 @@ struct SceneValidator {
                 throw fail(field + ".type", "unknown geometry type code \(s.type) (Newton codes 0-11)")
             }
             if s.geoType == .heightField {
-                guard let h = s.heightfield else { throw fail(field, "heightfield requires its sampled grid") }
-                let (count, overflow) = h.rows.multipliedReportingOverflow(by: h.columns)
-                guard h.rows >= 2, h.columns >= 2, !overflow, count == h.heights.n,
-                      h.hx > 0, h.hy > 0, h.hx.isFinite, h.hy.isFinite else {
-                    throw fail(field + ".heightfield", "invalid dimensions, sample count or extent")
-                }
-                try binary.check(h.heights, field: field + ".heightfield.heights")
+                throw fail(field + ".type", "heightfields (HFIELD) are not supported; model terrain as convex pieces")
             }
-            guard s.isPlane || s.geoType == .heightField || s.hull != nil else {
+            guard s.isPlane || s.hull != nil else {
                 throw fail(field, "a non-plane shape needs a \"hull\"")
             }
             if let hull = s.hull {

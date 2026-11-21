@@ -110,10 +110,9 @@ extension ColoredSceneInput {
                 faceStart: hull.faceStart, faceVertices: hull.faceVertices)
         }
         // The shapes that collide: planes, and everything with a hull.
-        let hasTerrain = scene.shapes.contains { $0.heightfield != nil }
         var collisionIndex: [Int: Range<Int>] = [:]
-        for (i, source) in scene.shapes.enumerated() where source.isPlane || source.heightfield != nil || scene.shapeHull[i] != nil {
-            guard let geometry = source.isPlane ? Geometry.plane : (source.heightfield != nil ? .convexHull : Geometry(rawValue: source.type)) else {
+        for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil {
+            guard let geometry = source.isPlane ? Geometry.plane : Geometry(rawValue: source.type) else {
                 throw ColoredSceneError.unsupported("shape \(i)'s geometry type \(source.type)")
             }
             let first = shapes.count
@@ -126,7 +125,6 @@ extension ColoredSceneInput {
             if let primitive = source.prim, primitive.kind == 1 || primitive.kind == 2 {
                 shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
             }
-            if hasTerrain { shape.sourceShape = i }
             shape.gap = source.resolvedGap
             shape.surfaceMargin = source.margin ?? 0
             shape.adhesion = source.adhesion ?? 0
@@ -144,14 +142,7 @@ extension ColoredSceneInput {
                 friction: source.mu, restitution: source.restitution, torsionalFriction: source.muTorsional,
                 rollingFriction: source.muRolling, contactDimension: source.condim.map(Double.init),
                 adhesion: shape.adhesion, torsionRadius: source.torsionRadius, other: [source.ke, source.kd])
-            if source.heightfield != nil {
-                guard source.body < 0 || bodies.isKinematic(source.body) else {
-                    throw ColoredSceneError.unsupported("heightfields require a static or prescribed body")
-                }
-                try appendHeightfield(scene.heightfield(at: i), shape: shape)
-            } else {
-                shapes.append(shape)
-            }
+            shapes.append(shape)
             collisionIndex[i] = first..<shapes.count
         }
         for pair in document.filters {
@@ -317,7 +308,7 @@ extension ColoredSceneInput.Options {
         try requireDefault("contact_matching_normal_dot_threshold", .number(0.995))
         try requireDefault("contact_matching_body_frame", .bool(false))
         if value("body_pair_reduction") != nil { contactReductionPolicy = isOn("body_pair_reduction") ? .spatialExtremes : .allWitnesses }
-        reduceHeightfieldContacts = value("reduce_heightfield_contacts") == nil || isOn("reduce_heightfield_contacts")
+        try requireDefault("reduce_heightfield_contacts", .bool(true))
         if let cell = solver.number("body_pair_cell_size") { bodyPairCellSize = cell }
         if let reason = contactPreparationError { throw ColoredSceneError.unsupported(reason) }
 

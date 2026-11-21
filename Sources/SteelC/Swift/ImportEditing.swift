@@ -29,7 +29,8 @@ extension SteelImportedModel {
         case steel_joint_type(STEEL_JOINT_FREE): kind = .free
         case steel_joint_type(STEEL_JOINT_BALL): kind = .ball
         case steel_joint_type(STEEL_JOINT_D6): kind = .d6(linear: Int(link.d6_linear), angular: Int(link.d6_angular))
-        case steel_joint_type(STEEL_JOINT_DISTANCE): kind = .distance
+        case steel_joint_type(STEEL_JOINT_DISTANCE):
+            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "link \(index): distance joints are not supported")
         default: throw SteelCError.invalid("link \(index): unknown joint type \(link.joint_type)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""
@@ -90,10 +91,6 @@ extension SteelImportedModel {
                 joint.dofs = [dof]
             }
             if link.joint_type == STEEL_JOINT_D6 { joint.dofs = link.axes.map(\.sceneDof) }
-            if kind == .distance {
-                joint.dofs[0].lower = Double(link.limit_lower)
-                joint.dofs[0].upper = Double(link.limit_upper)
-            }
             if let root = addedArticulation.first,
                let group = d.joints.first(where: { $0.child == root })?.sourceArticulation {
                 joint.sourceArticulation = group

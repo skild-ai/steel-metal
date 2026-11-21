@@ -104,6 +104,7 @@ extension SteelModel {
     public func serialOptionsUnsupportedReason(
         _ options: SteelOptions, response: SteelArticulatedContactResponse
     ) -> String? {
+        if jointType.contains(SteelJointType.distance.rawValue) { return "distance joints are not supported" }
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
         if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }

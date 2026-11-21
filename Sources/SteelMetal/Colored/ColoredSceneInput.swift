@@ -175,7 +175,6 @@ public struct ColoredSceneInput: Sendable {
         public var pose: Pose
         /// Source shape for contact observations when a collision shape has several leaves.
         public var sourceShape: Int?
-        public var terrainContactGrid: SteelTerrainContactGrid?
         public var geometry: Geometry
         /// The index of the shape's hull in `hulls`; every shape but a plane has one.
         public var hull: Int?
@@ -260,7 +259,6 @@ public struct ColoredSceneInput: Sendable {
         public var speculativeScale = 1.0, gapGate = 1e30
         public var contactReductionPolicy: SteelContactReductionPolicy = .spatialExtremes
         public var bodyPairCellSize = SteelContactReductionPolicy.defaultCellSize
-        public var reduceHeightfieldContacts = true
         public var speculativeContactGapMax: Float?
         public var contactPreparationError: String? {
             contactReductionPolicy.cellSizeError(Float(bodyPairCellSize))

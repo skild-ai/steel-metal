@@ -149,15 +149,6 @@ final class SteelColoredSimulation {
             ground.restitution = Double(builder.ground.restitution)
             input.shapes.append(ground)
         }
-        for (index, terrain) in builder.heightfields.enumerated() {
-            let pose = ColoredSceneInput.Pose(position: terrain.pose.position, rotation: terrain.pose.rotation.vector)
-            var shape = ColoredSceneInput.Shape(body: -1, pose: pose, geometry: .convexHull, friction: Double(terrain.friction))
-            shape.sourceShape = builder.shapes.count + (builder.ground.enabled ? 1 : 0) + index
-            shape.restitution = Double(terrain.restitution)
-            shape.gap = terrain.gap.map(Double.init) ?? gap
-            shape.group = 0
-            try input.appendHeightfield(terrain.field, shape: shape)
-        }
         return input
     }
 

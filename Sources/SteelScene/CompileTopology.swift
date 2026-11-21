@@ -175,7 +175,7 @@ extension CompileBuilder {
         case .ball: type = .ball
         case .fixed: type = .fixed
         case .free: type = .free
-        case .distance: type = .distance
+        case .distance: throw fail(.jointType, loc, "distance joints are not supported")
         case let .d6(linear, angular):
             guard (0...3).contains(linear), (0...3).contains(angular) else {
                 throw fail(.jointType, loc, "D6 supports up to three linear and three angular axes")

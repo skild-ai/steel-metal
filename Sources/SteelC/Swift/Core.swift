@@ -125,7 +125,6 @@ final class SteelModelBuilder {
     private(set) var articulations: [[steel_link_desc]] = []
     private(set) var links: [SteelLinkRecord] = []
     private(set) var shapes: [SteelShapeRecord] = []
-    var heightfields: [(field: SceneHeightfield, pose: ScenePose, friction: Float, restitution: Float, gap: Float?)] = []
     private(set) var filters: [(Int, Int)] = []
     private var freeArmatures: [Int: [Float]] = [:]
     let names = SteelNameTable()
@@ -501,7 +500,6 @@ final class SteelModelBuilder {
         if groundSurfaceMargin != 0 || (groundContactGap ?? 0) < 0 || shapes.contains(where: { $0.surfaceMargin != 0 || ($0.contactGap ?? 0) < 0 }) {
             return "physical surface margins and negative generation gaps require the collision pipeline"
         }
-        if !heightfields.isEmpty { return "sampled terrain requires the collision pipeline" }
         if let filter = filters.first { return "shape-pair filter (\(filter.0), \(filter.1))" }
         var count = [Int](repeating: 0, count: links.count)
         for (index, shape) in shapes.enumerated() {
@@ -893,26 +891,10 @@ final class SteelSimulation {
             model.contactBodyOfShape = pipeline.contactBodyOfShape
             model.contactPatchLeaves = pipeline.patchLeaves
             model.setContactPatchLinkFriction(linkFriction)
-            let terrainLeaves = pipeline.contactBodyOfShape.count - builder.shapes.count - (builder.ground.enabled ? 1 : 0)
-            if terrainLeaves > 0 {
-                let start = pipeline.contactBodyOfShape.count - terrainLeaves
-                model.contactShapeSources = Array(0..<start)
-                model.contactTerrainGrids = Array(repeating: nil, count: start)
-                for (index, terrain) in builder.heightfields.enumerated() {
-                    let leaves = 2 * (terrain.field.columns - 1) * (terrain.field.rows - 1)
-                    model.contactShapeSources.append(contentsOf: repeatElement(start + index, count: leaves))
-                    model.contactTerrainGrids.append(contentsOf: repeatElement(terrain.field.contactGrid(frame: terrain.pose.transform) as SteelTerrainContactGrid?, count: leaves))
-                }
-            }
-            if options.speculativeContactGapMax != nil || builder.groundContactGap != nil || builder.shapes.contains(where: { $0.contactGap != nil })
-                || builder.heightfields.contains(where: { $0.gap != nil }) {
+            if options.speculativeContactGapMax != nil || builder.groundContactGap != nil || builder.shapes.contains(where: { $0.contactGap != nil }) {
                 let fallback = options.contactMargin / 2
                 model.contactShapeGaps = builder.shapes.map { $0.contactGap ?? fallback }
                 if builder.ground.enabled { model.contactShapeGaps.append(builder.groundContactGap ?? fallback) }
-                for terrain in builder.heightfields {
-                    let leaves = 2 * (terrain.field.columns - 1) * (terrain.field.rows - 1)
-                    model.contactShapeGaps.append(contentsOf: repeatElement(terrain.gap ?? fallback, count: leaves))
-                }
             }
             model.setContactReductionMaterials(pipeline.contactBodyOfShape.indices.map { i in
                 guard builder.shapes.indices.contains(i) else { return SteelContactReductionMaterial() }
@@ -931,17 +913,14 @@ final class SteelSimulation {
             if builder.shapes.contains(where: { $0.angularFriction != .zero }) || builder.groundAngularFriction != .zero {
                 model.contactShapeAngularFriction = builder.shapes.map { SteelShapeAngularMaterial($0.angularFriction, dimension: $0.contactDimension).effective }
                 if builder.ground.enabled { model.contactShapeAngularFriction.append(groundAngular.effective) }
-                model.contactShapeAngularFriction.append(contentsOf: repeatElement(.zero, count: terrainLeaves))
             }
             if builder.shapes.contains(where: { $0.torsionRadius != 0 }) || builder.groundTorsionRadius != 0 {
                 model.contactShapeTorsionRadius = builder.shapes.map(\.torsionRadius)
                 if builder.ground.enabled { model.contactShapeTorsionRadius.append(builder.groundTorsionRadius) }
-                model.contactShapeTorsionRadius.append(contentsOf: repeatElement(0, count: terrainLeaves))
             }
             if (builder.ground.enabled && builder.groundAdhesion > 0) || builder.shapes.contains(where: { $0.adhesion != 0 }) {
                 model.contactShapeAdhesion = builder.shapes.map { SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2) }
                 if builder.ground.enabled { model.contactShapeAdhesion.append(SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2)) }
-                model.contactShapeAdhesion.append(contentsOf: repeatElement(.zero, count: terrainLeaves))
             }
             backend = .serial(
                 try SteelResidentSolver(

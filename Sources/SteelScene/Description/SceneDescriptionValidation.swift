@@ -101,9 +101,6 @@ extension SceneDescription {
             try check(Float(s.surfaceMargin).isFinite, path + ".surfaceMargin", "must be finite")
             try check(SteelContactTorsion.validRadius(s.minTorsionalPatchRadius),
                       path + ".minTorsionalPatchRadius", SteelContactTorsion.invalidRadius)
-            if case .heightfield = s.geometry, s.minTorsionalPatchRadius > 0 {
-                throw SceneDescriptionError(path + ".minTorsionalPatchRadius", "heightfield shapes do not support torsional patch radii")
-            }
             try check(s.adhesion >= 0 && Float(s.adhesion).isFinite && s.adhesion <= Double(Float.greatestFiniteMagnitude) / 2,
                       path + ".adhesion", "must be finite and non-negative [N]")
             if let w = s.world {
@@ -118,9 +115,6 @@ extension SceneDescription {
             case let .capsule(r, h), let .cone(r, h):
                 try check(r > 0 && h >= 0, path, "radius must be positive and half length non-negative")
             case .box(let h): try check(h.min() > 0, path, "box half extents must be positive")
-            case .heightfield(let field):
-                try field.validate()
-                try check(s.body == nil || s.body.map { bodies[$0].kinematic } == true, path, "heightfields require a static or prescribed body")
             case .convexHull(let hull): try check(hull.vertices.count >= 4, path, "a hull needs at least 4 vertices")
             case .rectangularPlane(let h):
                 try check(h.x.isFinite && h.y.isFinite && h.min() >= 0 && h.max() > 0,

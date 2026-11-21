@@ -187,28 +187,6 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(solver.bodyPoses(world: 0)[2], 1.2, accuracy: 0.003)
     }
 
-    func testHeightfieldPreservesTheGridAndFiltersEveryLeaf() throws {
-        XCTAssertThrowsError(try SceneHeightfield(rows: 3, columns: 2, halfExtents: SIMD2(1, 1), heights: [0, 1]))
-        let grid = try SceneHeightfield(rows: 2, columns: 3, halfExtents: SIMD2(2, 1), heights: [0, 1, 0, -1, 0, 1])
-        XCTAssertEqual(grid.surface.triangles, [SIMD3(0, 1, 4), SIMD3(0, 4, 3), SIMD3(1, 2, 5), SIMD3(1, 5, 4)])
-        var d = droppedBox([.init(body: 0, geometry: .sphere(radius: 0.1))])
-        d.shapes[0] = .init(body: nil, pose: .translation(4, -2, 1), geometry: .heightfield(grid))
-        d.excludedShapePairs = [.init(0, 1)]
-        let compiled = try SceneCompiler.compile(d)
-        XCTAssertEqual(compiled.contactSource, .producer)
-        XCTAssertEqual(compiled.model.contactBodyOfShape, [-1, 0, -1, -1, -1])
-        XCTAssertEqual(compiled.model.contactShapeSources, [0, 1, 0, 0, 0])
-        XCTAssertEqual(compiled.model.contactPatchLeaves.count, 5)
-        let input = try SceneCompiler.coloredInput(d)
-        XCTAssertEqual(input.hulls.count, 5)
-        XCTAssertEqual(input.excludedShapePairs.count, 4)
-        XCTAssertTrue(input.excludedShapePairs.allSatisfy { $0.0 == 1 || $0.1 == 1 })
-        for (i, shape) in input.shapes.enumerated() where i != 1 {
-            let hull = input.hulls[try XCTUnwrap(shape.hull)]
-            XCTAssertEqual(hull.vertexCount, 6)
-        }
-    }
-
     func testRunnerHonorsAuthoredContactResponseAndReportsInvalidOptions() throws {
         var scene = droppedBox([.init(body: 0, geometry: .box(halfExtents: SIMD3(repeating: 0.1)))])
         scene.solver.articulatedContactResponse = .propagation

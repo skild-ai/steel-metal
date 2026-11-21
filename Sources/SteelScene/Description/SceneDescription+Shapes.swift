@@ -13,7 +13,6 @@ extension SceneDescription {
         case cylinder(radius: Double, halfLength: Double, barrelRadius: Double = 0)
         /// Axis along local Z, apex at +halfLength.
         case cone(radius: Double, halfLength: Double)
-        case heightfield(SceneHeightfield)
         case convexHull(ConvexHull)
         /// A zero-thickness rectangle in local XY. Each dimension is a half extent.
         case rectangularPlane(halfExtents: SIMD2<Double>)
@@ -38,9 +37,6 @@ extension SceneDescription {
                     upper = simd_max(upper, point)
                 }
                 return 0.5 * Double(simd_length(upper - lower))
-            case let .heightfield(field):
-                let heights = field.heights
-                return Double(simd_length(SIMD3(2 * field.halfExtents, heights.max()! - heights.min()!))) * 0.5
             }
         }
 
@@ -52,7 +48,6 @@ extension SceneDescription {
             case .ellipsoid: return "ellipsoid"
             case .cylinder: return "cylinder"
             case .cone: return "cone"
-            case .heightfield: return "heightfield"
             case .convexHull: return "convex hull"
             case .rectangularPlane: return "rectangular plane"
             case .plane: return "plane"
@@ -84,7 +79,6 @@ extension SceneDescription {
     public struct Shape: Sendable {
         /// Authored shape index for a collision leaf generated during compilation.
         var sourceShape: Int?
-        var terrainContactGrid: SteelTerrainContactGrid?
         public var name: String
         /// Owning body; nil for static geometry.
         public var body: Int?

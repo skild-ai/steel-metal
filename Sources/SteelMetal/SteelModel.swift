@@ -750,8 +750,6 @@ public struct SteelOptions: Sendable {
     }
     /// Width of a body-pair reduction cell in meters.
     public var contactReductionCellSize = Float(SteelContactReductionPolicy.defaultCellSize)
-    /// Reduce each heightfield/convex pair across all of its terrain triangles.
-    public var reduceHeightfieldContacts = true
     /// Maximum clearance admitted by Newton's witness-velocity prediction, in metres.
     public var speculativeContactGapMax: Float? = nil
     public var contactPreparationError: String? {
@@ -996,7 +994,6 @@ public struct SteelModel: Sendable {
     public var contactPatchLeaves: [SteelContactPatchLeaf] = []
     /// Envelope contributions from collision-disabled shapes, in world-major body order.
     package var nonCollidingPatchRadii: [Float] = []
-    public var contactTerrainGrids: [SteelTerrainContactGrid?] = []
     public var contactShapeGaps: [Float] = []
     /// Published velocities for Newton bodies outside all articulations. Their fixed collision
     /// anchors have zero solver velocity, independently of the state copied out.

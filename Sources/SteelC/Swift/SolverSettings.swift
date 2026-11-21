@@ -21,10 +21,8 @@ extension steel_solver_overrides {
             guard (0...1).contains(body_pair_reduction) else { throw SteelCError.invalid("invalid body_pair_reduction") }
             options.contactReductionPolicy = body_pair_reduction == 1 ? .spatialExtremes : .allWitnesses
         }
-        if reduce_heightfield_contacts != -1 {
-            guard (0...1).contains(reduce_heightfield_contacts) else { throw SteelCError.invalid("invalid reduce_heightfield_contacts") }
-            options.reduceHeightfieldContacts = reduce_heightfield_contacts == 1
-        }
+        // Heightfields are not supported; their reduction switch accepts only its default.
+        try steelRequireDefault("reduce_heightfield_contacts", reduce_heightfield_contacts == -1 || reduce_heightfield_contacts == 1, "1")
         if !body_pair_cell_size.isNaN {
             options.contactReductionCellSize = body_pair_cell_size
         }

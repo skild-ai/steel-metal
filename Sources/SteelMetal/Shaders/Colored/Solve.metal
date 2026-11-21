@@ -1625,56 +1625,6 @@ struct Solve {
             update_link_twists(a);
         }
     }
-#if DISTANCE_ROWS
-    bool solve_distance_rows(uint a, uint link, uint d, float4 bounds) {
-        device float* art = links.art;
-        if (art[A_LG + d] < 0.5f)
-            return false;
-
-        const uint4 info = links.articulation(a);
-        const uint cs = A_Q + links.link_coordinate(link), local = d - info.z;
-        const float3 separation = float3(art[cs], art[cs + 1u], art[cs + 2u]);
-        const float radius = length(separation);
-        const float3 start = float3(art[A_QDH + d], art[A_QDH + d + 1u], art[A_QDH + d + 2u]);
-        const float incomingSpeed = length(start);
-        const float3 normal = radius > 1e-8f ? separation / radius
-            : incomingSpeed > 1e-8f ? start / incomingSpeed : float3(1, 0, 0);
-        float inverseInertia = 0;
-        for (uint i = 0; i < 3u; i++) {
-            const uint offset = (d + i) * NDA + local;
-            inverseInertia += normal[i] * dot(normal, float3(joint_response[offset],
-                joint_response[offset + 1u], joint_response[offset + 2u]));
-        }
-        if (!(inverseInertia > 1e-12f && inverseInertia + F_CFM > 0))
-            return false;
-
-        bool changed = false;
-        for (uint side = 0; side < 2u; side++) {
-#if FAMILY_STATUS
-            if (!(load(counters + family_dofs + d) & (1u << side))) continue;
-#endif
-            const float bound = side == 0u ? bounds.x : bounds.y;
-            if (bound >= 1e10f || (side == 0u ? bound <= 0.0f : bound < 0.0f))
-                continue;
-            const float sign = side == 0u ? 1.0f : -1.0f;
-            const float gap = side == 0u ? radius - bound : bound - radius;
-            const float speed = dot(normal, float3(joint_rate[d], joint_rate[d + 1u], joint_rate[d + 2u]));
-            const float bias = gap >= 0 ? gap / params.dt
-                : velocity_pass ? 0.0f : max(params.beta * gap / params.dt, -params.max_depenetration);
-            const uint slot = A_LIM + 2u * d + side;
-            const float old = art[slot];
-            const float impulse = max(old - params.relaxation * (sign * speed + bias) / (inverseInertia + F_CFM), 0.0f);
-            const float delta = sign * (impulse - old);
-            if (delta != 0.0f) {
-                art[slot] = impulse;
-                for (uint i = 0; i < 3u; i++)
-                    apply_dof_impulse(a, d + i, delta * normal[i]);
-                changed = true;
-            }
-        }
-        return changed;
-    }
-#endif
 
     // Returns whether any row changed the joint rates.
     bool solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
@@ -1682,10 +1632,6 @@ struct Solve {
         device float* art = links.art;
         const float dt = params.dt;
         const float4 limit = links.dof_limit(d);
-#if DISTANCE_ROWS
-        if (limit.z > 1.5f)
-            return joint_rows && solve_distance_rows(a, link, d, limit);
-#endif
         const float inverse_inertia = max(art[A_HINV + d], 1e-12f);
         // Newton loads the effective mass of non-drive rows. Force drives use the raw response.
         const float diagonal = inverse_inertia + F_CFM;

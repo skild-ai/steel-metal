@@ -1138,16 +1138,6 @@ struct Prepare {
             bool on = false;
             if (limit.z > 0.5f) {
                 const uint link = uint(limit.w), cs = A_Q + links.link_coordinate(link);
-#if DISTANCE_ROWS
-                if (limit.z > 1.5f) {
-                    const float3 separation = float3(art[cs], art[cs + 1u], art[cs + 2u]);
-                    const float radius = length(separation);
-                    const float3 speed = float3(art[A_QD + d], art[A_QD + d + 1u], art[A_QD + d + 2u]);
-                    const float reach = F_JL_GAP + F_JL_SPEED * params.dt * length(speed);
-                    on = (limit.x > 0.0f && limit.x < 1e10f && radius <= limit.x + reach)
-                         || (limit.y >= 0.0f && limit.y < 1e10f && radius >= limit.y - reach);
-                } else
-#endif
                 {
                     const float q = art[cs + d - links.link_dof(link)];
                     const float gap = F_JL_GAP + F_JL_SPEED * params.dt * abs(art[A_QD + d]);
@@ -1396,58 +1386,6 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-#if HAS_TERRAIN
-    TerrainPair terrain_at(uint p) const {
-        const uint c = load(&schedule[S_CORDER + p]);
-        const auto ids = ManifoldContactIDs::from_storage(contacts[5u * c + 2u]);
-        return terrain_pair(scene_f + SF_TERRAIN, int2(ids.words.yz), NS);
-    }
-
-    // All contacts of this body pair belong to one worker. The terrain/convex
-    // selection is independent of the optional compound body-pair reducer.
-    void select_terrain(uint start, uint end) {
-        for (uint p = start; p < end; ++p) {
-            const TerrainPair own = terrain_at(p);
-            if (own.terrain < 0) continue;
-#if REDUCE_TERRAIN
-            bool earlier = false;
-            for (uint j = start; j < p && !earlier; ++j) earlier = own.matches(terrain_at(j));
-            if (earlier) continue;
-            TerrainWinners winners;
-            winners.clear();
-            const device float4* grid = scene_f + SF_TERRAIN + 4 * own.leaf;
-            const int body = int(scene_f[SF_SHAPE + 7 * own.leaf].x);
-            float4 rotation = grid[1];
-            float3 origin = grid[0].xyz;
-            if (body >= 0) {
-                const device float4* pose = poses + P_BODY + 2 * body;
-                origin = pose[0].xyz + rotate(pose[1], origin - bodies().centre_local(body));
-                rotation = multiply(pose[1], rotation);
-            }
-            for (uint j = p; j < end; ++j) {
-                const TerrainPair other = terrain_at(j);
-                if (!own.matches(other)) continue;
-                const uint c = load(&schedule[S_CORDER + j]);
-                const auto ids = ManifoldContactIDs::from_storage(contacts[5u * c + 2u]);
-                const auto contact = ManifoldWitness{contacts[5u * c], contacts[5u * c + 1u].xyz * (other.first ? 1.0f : -1.0f)};
-#if HAS_PREDICT_CONTACTS
-                const float impact = contacts[MAXC*5u+c].w;
-                if (impact >= 0) winners.predict(contact.pointGap.w, impact, uint2(other.leaf, ids.words.w), int(j));
-                else
-#endif
-                winners.sample(contact, rotate_inverse(rotation, contact.pointGap.xyz - origin), grid, uint2(other.leaf, ids.words.w), int(j));
-                store(&schedule[S_LEAD + j], 0u);
-            }
-            for (uint slot = 0; slot < TerrainWinners::capacity; ++slot) {
-                const int j = winners.indices[slot];
-                if (j >= 0) store(&schedule[S_LEAD + j], 1u);
-            }
-#else
-            store(&schedule[S_LEAD + p], 1u);
-#endif
-        }
-    }
-#endif
 
     // The body-pair reduction of a detection, as eight passes, each a loop over every `stride`-th
     // contact or unit from `first`, with everything of one pass finished before the next: list each
@@ -1545,9 +1483,6 @@ struct Prepare {
         } else if (pass == 6u) {
             for (uint unit = first; unit < units; unit += stride) {
                 const uint n = unit_size(unit), start = unit_start(unit);
-#if HAS_TERRAIN
-                select_terrain(start, min(start + n, uint(MAXC)));
-#endif
                 uint kept = 0u;
                 for (uint j = 0; j < n; j++) {
                     if (start + j >= MAXC) {
@@ -2877,14 +2812,6 @@ struct Prepare {
                 float q = links.art[ci + d - links.link_dof(link)];
                 float qd = abs(links.art[A_QD + d]);
                 bool radial = false;
-#if DISTANCE_ROWS
-                if (limit.z > 1.5f) {
-                    const float3 p(links.art[ci], links.art[ci + 1], links.art[ci + 2]);
-                    q = length(p);
-                    qd = length(float3(links.art[A_QD + d], links.art[A_QD + d + 1], links.art[A_QD + d + 2]));
-                    radial = true;
-                }
-#endif
                 const float gap = F_JL_GAP + F_JL_SPEED * params.dt * qd;
                 const bool active = k == 0u ? ((radial ? limit.x > 0 : limit.x > -1e10f) && q <= limit.x + gap)
                                             : (limit.y < 1e10f && (!radial || limit.y >= 0) && q >= limit.y - gap);

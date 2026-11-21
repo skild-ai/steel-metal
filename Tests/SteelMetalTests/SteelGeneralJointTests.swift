@@ -181,66 +181,6 @@ final class SteelGeneralJointTests: XCTestCase {
         compare(actual, expected, tolerance: 0.0002)
     }
 
-    func testDistanceJointBoundsUseAnchorRadiusAndAllowTangentialMotion() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.5))
-        let joints = [
-            SteelJoint(type: .fixed, parent: -1, child: 0),
-            SteelJoint(
-                type: .distance, parent: 0, child: 1,
-                childAnchor: Transform(position: F3(0, 0, 0.1), rotation: Quat(real: 1, imag: .zero)),
-                limitLower: 0.8, limitUpper: 1.2),
-        ]
-        var model = SteelModel(articulations: [SteelArticulation(bodies: [body, body], joints: joints)], worlds: 2, gravity: .zero)
-        model.groundEnabled = false
-        var initial = SteelState(model: model)
-        initial.q[1] = 1.19
-        initial.q[8] = 0.81
-        initial.qd[0] = 0.25
-        initial.qd[1] = 1
-        initial.qd[7] = -1
-        let (expected, actual, _) = try runMatched(model, initial: initial, steps: 10, dt: 0.005)
-        XCTAssertLessThanOrEqual(simd_length(F3(actual.q[0], actual.q[1], actual.q[2])), 1.201)
-        XCTAssertGreaterThanOrEqual(simd_length(F3(actual.q[7], actual.q[8], actual.q[9])), 0.799)
-        XCTAssertGreaterThan(actual.q[0], 0.005)
-        compare(actual, expected, tolerance: 0.0002)
-    }
-
-    func testColoredModelRouteEnforcesDistanceAndPreservesD6Targets() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        let distance = SteelJoint(type: .distance, parent: -1, child: 0, limitUpper: 1.2)
-        let driven = SteelJoint(
-            type: .d6, parent: -1, child: 0, d6Axes: [F3(0, 1, 0), F3(1, 0, 0)], d6LinearDofCount: 1)
-        var model = SteelModel(articulations: [
-            SteelArticulation(bodies: [body], joints: [distance]),
-            SteelArticulation(bodies: [body], joints: [driven]),
-        ], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        model.targetKe[6] = 20
-        model.targetKd[7] = 5
-        model.effortLimit[7] = 2
-        var initial = SteelState(model: model)
-        initial.q[1] = 1.19
-        initial.qd[1] = 1
-        initial.targetPos[6] = 0.5
-        initial.targetVel[7] = -0.6
-        var options = SteelOptions()
-        options.angularDamping = 0
-        options.iterations = 8
-        let input = try ColoredSceneInput(
-            name: "distance and D6", model: model, state: initial,
-            options: options, frameDuration: 0.005, substeps: 1)
-        XCTAssertEqual(input.initialState.targetPos, initial.targetPos)
-        XCTAssertEqual(input.initialState.targetVel, initial.targetVel)
-        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
-            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
-        try solver.advance(frames: 12, substeps: 1, dt: 0.005)
-        var actual = initial
-        solver.download(into: &actual)
-        XCTAssertLessThanOrEqual(actual.q[1], 1.201)
-        XCTAssertGreaterThan(actual.q[7], 0.01)
-        XCTAssertLessThan(actual.q[8], -0.002)
-    }
-
     func testJointFrictionDependsOnUnconstrainedLoad() throws {
         let body = SteelBody(mass: 2, inertia: F3(repeating: 1))
         var joint = SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(1, 0, 0))
@@ -362,9 +302,24 @@ final class SteelGeneralJointTests: XCTestCase {
         }
     }
 
-    func testResidentRejectsInvalidDistanceQuaternionWithoutMutation() throws {
+    func testDistanceJointsAreRejected() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        let joint = SteelJoint(type: .distance, parent: -1, child: 0)
+        var model = SteelModel(articulations: [
+            SteelArticulation(bodies: [body], joints: [SteelJoint(type: .distance, parent: -1, child: 0, limitUpper: 1.2)])
+        ], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        XCTAssertThrowsError(try SteelMetalSolver(model: model)) { error in
+            XCTAssertTrue(String(describing: error).contains("distance"), "\(error)")
+        }
+        XCTAssertThrowsError(try ColoredSceneInput(name: "distance", model: model, state: SteelState(model: model),
+                                                   options: SteelOptions(), frameDuration: 0.01, substeps: 1)) { error in
+            XCTAssertTrue(String(describing: error).contains("distance"), "\(error)")
+        }
+    }
+
+    func testResidentRejectsInvalidFreeQuaternionWithoutMutation() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let joint = SteelJoint(type: .free, parent: -1, child: 0)
         var model = SteelModel(articulations: [
             SteelArticulation(bodies: [body], joints: [joint])
         ], worlds: 2, gravity: .zero)

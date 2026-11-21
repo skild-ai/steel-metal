@@ -442,17 +442,10 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(general.model.jointQdStart[2] - general.model.jointQdStart[1], 2)
     }
 
-    func testDistanceJointKeepsRadialBounds() throws {
-        func distance(_ json: inout JSON, lower: Double, upper: Double) {
-            Self.setArray(&json, "joints", "type", 0, 5)
-            Self.setArray(&json, "joints", "lower", 0, lower)
-            Self.setArray(&json, "joints", "upper", 0, upper)
-        }
-        let result = try compile("box_drop") { distance(&$0, lower: -1, upper: 1.2) }
-        XCTAssertEqual(result.model.jointType, [SteelJointType.distance.rawValue])
-        XCTAssertEqual(result.model.limitLower[0], -.infinity)
-        XCTAssertEqual(result.model.limitUpper[0], 1.2, accuracy: 1e-6)
-        try assertRejects("box_drop", .malformed) { distance(&$0, lower: 2, upper: 1.2) }
+    func testDistanceJointsAreRejected() throws {
+        try assertRejects("box_drop", .jointType) { Self.setArray(&$0, "joints", "type", 0, 5) }
+        let source = try scene("box_drop") { Self.setArray(&$0, "joints", "type", 0, 5) }
+        XCTAssertThrowsError(try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: source)))
     }
 
     func testStandaloneKinematicBodyCompilesAsPrescribed() throws {
