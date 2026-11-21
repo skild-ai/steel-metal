@@ -76,20 +76,6 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:5025`) over `steel_gs_iterations` (`steel.metal:4959`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
 | `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve` (`steel_propagation.metal:292`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
 
-### Nesterov on a coupled mimic chain
-
-On an M5, a release build stepped 1,024 worlds with the same eight slider DOFs, seven mimic
-rows and one world per GPU lane. The first-step maximum equality velocity residual reached
-0.01 in 15 PGS sweeps and 12 Nesterov sweeps. Steady-state timing used those respective sweep
-counts. Five alternating rounds used five-second cooldowns and discarded the first round.
-Every measured run passed the finite-state and row-capacity checks. [Timing fixture](../Tests/SteelMetalTests/SteelNesterovTimingTests.swift)
-
-| | PGS, 15 sweeps | Nesterov, 12 sweeps | Paired Nesterov / PGS time |
-| --- | ---: | ---: | ---: |
-| Wall time (ms/substep) | 0.373–0.418 | 0.401–0.422 | 1.058× |
-| Position solve (ms/substep) | 0.136–0.137 | 0.167–0.168 | 1.225× |
-| First-step maximum residual | 0.00866167 | 0.00879805 | |
-
 ## Editing authored constraints
 
 Use `updateMimic` with a compiled scalar row index and `updateLoopClosure` with a compiled
