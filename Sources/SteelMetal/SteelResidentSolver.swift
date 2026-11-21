@@ -111,11 +111,6 @@ public final class SteelResidentSolver {
     var checkedCapacitySnapshot = false
     var capacityAfterReset: [UInt32]?
     var stickyLegacyCapacity: [UInt32] = []
-    private var constraintWarnings = SteelConstraintWarnings()
-    public var warnConstraintOverflow: Bool {
-        get { constraintWarnings.enabled }
-        set { constraintWarnings.enabled = newValue }
-    }
     /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: SteelDeviceMotionPublication
     private let bodyPositions, bodyRotations: MTLBuffer
@@ -248,7 +243,6 @@ public final class SteelResidentSolver {
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
-        constraintWarnings.enabled = solver.capacity.constraintFamilies?.warnConstraintOverflow ?? options.warnConstraintOverflow
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
@@ -569,9 +563,6 @@ public final class SteelResidentSolver {
         }
         try solver.checkTorsionStatus()
         try applyFailurePolicy()
-        if solver.capacity.constraintFamilies != nil && constraintWarnings.pending {
-            constraintWarnings.report(liveConstraintFlags())
-        }
     }
 
     /// One synchronous command outside a run: reserve the producer, encode,

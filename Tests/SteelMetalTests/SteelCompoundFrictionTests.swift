@@ -28,7 +28,7 @@ final class SteelCompoundFrictionTests: XCTestCase {
         scene.options.sleepLinearThreshold = 0.2
         scene.options.sleepAngularThreshold = 0.2
         scene.options.contactReductionPolicy = .allWitnesses
-        if let capacity { scene.options.constraintFamilies = .init(propagation: capacity, warnConstraintOverflow: false) }
+        if let capacity { scene.options.constraintFamilies = .init(propagation: capacity) }
         let foot = try XCTUnwrap(scene.shapes.first { $0.body == 0 })
         let floor = try XCTUnwrap(scene.shapes.first { $0.body < 0 })
         // The gap between consecutive feet 0/1/2 is below their combined enclosing radii.

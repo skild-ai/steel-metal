@@ -707,20 +707,6 @@ final class SteelSimulation {
     }
     private let backend: Backend
     let deterministic: SteelDeterminism
-    var warnConstraintOverflow: Bool {
-        get {
-            switch backend {
-            case .serial(let solver, _): return solver.warnConstraintOverflow
-            case .colored(let colored): return colored.solver.warnConstraintOverflow
-            }
-        }
-        set {
-            switch backend {
-            case .serial(let solver, _): solver.warnConstraintOverflow = newValue
-            case .colored(let colored): colored.solver.warnConstraintOverflow = newValue
-            }
-        }
-    }
     var importedEqualities: [SceneDescription.ImportedEquality]
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
@@ -756,8 +742,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc, useColored: Bool = false, overrides: steel_solver_overrides? = nil, familyLimits: SteelConstraintFamilyLimits? = nil,
-         inheritFamilyWarning: Bool = false) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc, useColored: Bool = false, overrides: steel_solver_overrides? = nil, familyLimits: SteelConstraintFamilyLimits? = nil) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -776,10 +761,7 @@ final class SteelSimulation {
         }
         let mode: SteelSolveMode = useColored ? .colored : .serial
         let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
-        var familyLimits = familyLimits ?? requestedOptions.constraintFamilies
-        if inheritFamilyWarning {
-            familyLimits?.warnConstraintOverflow = requestedOptions.constraintFamilies?.warnConstraintOverflow ?? requestedOptions.warnConstraintOverflow
-        }
+        let familyLimits = familyLimits ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
         }

@@ -1450,7 +1450,6 @@ public enum ColoredScenePacker {
         for (b, body) in input.bodies.enumerated() {
             if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
         }
-        packed.runtimeOptions.warnConstraintOverflow = options.warnConstraintOverflow
         packed.runtimeOptions.constraintFamilies = options.constraintFamilies
         packed.runtimeOptions.contactMatching = options.contactMatching
         packed.runtimeOptions.matchPositionThreshold = options.matchPositionThreshold

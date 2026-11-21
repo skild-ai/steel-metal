@@ -21,7 +21,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         options.contactWarmStart = true
         options.iterations = 12
         if !limited { options.observables = [.contactForce] }
-        let limits: SteelConstraintFamilyLimits? = limited ? .init(articulation: 1, freeBody: 1, warnConstraintOverflow: false) : nil
+        let limits: SteelConstraintFamilyLimits? = limited ? .init(articulation: 1, freeBody: 1) : nil
         let solver = try SteelMetalSolver(model: model, options: options, capacity: .init(maxRowsPerWorld: 65, maxContactPairsPerWorld: 5,
             constraintFamilies: limits), contactStorage: .externalOnly)
         var initial = SteelState(model: model)

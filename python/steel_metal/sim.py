@@ -249,7 +249,6 @@ class Sim:
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
                  propagation_constraint_max: Optional[int] = None,
-                 warn_constraint_overflow: Optional[bool] = None,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
                  solve_mode: Optional[str] = None, friction_law: str = "preset", nesterov: Optional[bool] = None,
                  propagation_same_articulation_rows: Optional[bool] = None, bilateral_preelimination: Optional[bool] = None,
@@ -403,10 +402,6 @@ class Sim:
                         raise InvalidArgumentError(f"{name} must be -1 or a nonnegative 32-bit integer")
                     setattr(overrides, name, value)
         limits = None
-        warning = True if warn_constraint_overflow is None else bool(warn_constraint_overflow)
-        warning_flag = int(warning)
-        if warn_constraint_overflow is None and hasattr(native.lib, "steel_sim_get_warn_constraint_overflow"):
-            warning_flag = 0xffffffff  # Inherit the scene or preset when overriding row budgets.
         capacities = (articulation_constraint_max, free_body_constraint_max, propagation_constraint_max)
         if any(value is not None for value in capacities):
             if not hasattr(native.lib, "steel_sim_create_with_constraint_limits"):
@@ -417,10 +412,7 @@ class Sim:
             limits = native.ConstraintLimits(ctypes.sizeof(native.ConstraintLimits),
                 32 if articulation_constraint_max is None else articulation_constraint_max,
                 512 if free_body_constraint_max is None else free_body_constraint_max,
-                0 if propagation_constraint_max is None else propagation_constraint_max, warning_flag)
-        elif warn_constraint_overflow is not None:
-            native.require_symbol("steel_sim_set_warn_constraint_overflow")
-        self._warn_constraint_overflow = warning
+                0 if propagation_constraint_max is None else propagation_constraint_max)
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
@@ -436,8 +428,6 @@ class Sim:
         finally:
             model._release(model_handle)
         self._handle = handle
-        if limits is None and warn_constraint_overflow is not None:
-            self.warn_constraint_overflow = warning
         mimic_rows, loop_closures = ctypes.c_uint32(), ctypes.c_uint32()
         native.check(native.lib.steel_sim_constraint_counts(self._handle, ctypes.byref(mimic_rows), ctypes.byref(loop_closures)))
         self.mimic_rows, self.loop_closures = mimic_rows.value, loop_closures.value
@@ -467,22 +457,6 @@ class Sim:
         self.links: list[LinkLayout] = layouts
         self._by_joint = {l.joint_name: l for l in layouts if l.joint_name}
         self._by_link = {l.name: l for l in layouts if l.name}
-
-    @property
-    def warn_constraint_overflow(self) -> bool:
-        self._check_open()
-        read = getattr(native.lib, "steel_sim_get_warn_constraint_overflow", None)
-        if read is None:
-            return self._warn_constraint_overflow
-        value = ctypes.c_uint32()
-        native.check(read(self._handle, ctypes.byref(value)))
-        return bool(value.value)
-
-    @warn_constraint_overflow.setter
-    def warn_constraint_overflow(self, enabled: bool) -> None:
-        self._check_open()
-        native.check(native.lib.steel_sim_set_warn_constraint_overflow(self._handle, int(bool(enabled))))
-        self._warn_constraint_overflow = bool(enabled)
 
     @property
     def constraint_overflow(self) -> np.ndarray:
@@ -647,17 +621,12 @@ class Sim:
 
         Accepts baumgarte, relaxation, velocity_drive_mode, contact_warmstart_decay,
         restitution_velocity_threshold, contact_speculative_scale, contact_gap_gate and
-        contact_friction_gap_max and warn_constraint_overflow. None removes the contact gap gate. Friction-row layout
+        contact_friction_gap_max. None removes the contact gap gate. Friction-row layout
         (all contacts or only contacts within a finite gap) is fixed when the solver is built.
         """
         self._check_open()
         if not hasattr(native.lib, "steel_sim_update_step_settings"):
             raise NotAvailableError("Rebuild SteelC to change solver settings between steps")
-        warning = settings.pop("warn_constraint_overflow", None)
-        if warning is not None:
-            if not isinstance(warning, (bool, np.bool_)):
-                raise InvalidArgumentError("warn_constraint_overflow must be a boolean")
-            native.require_symbol("steel_sim_set_warn_constraint_overflow")
         update = native.StepSettings()
         names = dict(update._fields_)
         for key, value in settings.items():
@@ -673,8 +642,6 @@ class Sim:
                 pointer = ctypes.pointer(ctypes.c_float(value))
             setattr(update, key, pointer)
         native.check(native.lib.steel_sim_update_step_settings(self._handle, ctypes.byref(update)))
-        if warning is not None:
-            self.warn_constraint_overflow = warning
 
     def set_body_kinematic(self, link: int, enabled: bool, *, world: Optional[int] = None) -> None:
         """Switch a retained body's DOFs between prescribed and dynamic response without changing state."""

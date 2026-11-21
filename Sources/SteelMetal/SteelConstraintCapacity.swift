@@ -1,24 +1,6 @@
 import Foundation
 import Metal
 
-struct SteelConstraintWarnings {
-    var enabled = true
-    private var emitted: UInt32 = 0
-
-    mutating func report(_ flags: [UInt32]) {
-        for (i, name) in ["articulation", "matrix-free", "propagation"].enumerated() {
-            let bit = UInt32(1) << i
-            if emitted & bit == 0, let w = flags.firstIndex(where: { $0 & bit != 0 }) {
-                let message = "Warning: Steel \(name) constraint-row overflow in world \(w): contact or constraint rows exceeded capacity.\n"
-                FileHandle.standardOutput.write(Data(message.utf8))
-                emitted |= bit
-            }
-        }
-    }
-
-    var pending: Bool { enabled && emitted != 7 }
-}
-
 extension SteelResidentSolver {
     func clearConstraintFlags(_ worlds: [Int], global: Bool) {
         capturedCapacity?.1.waitUntilCompleted()

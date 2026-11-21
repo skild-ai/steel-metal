@@ -1052,13 +1052,11 @@ def test_runtime_contact_gate_changes_the_next_step_without_reset(mode):
         clock = sim.time
         sim.update_step_settings(contact_gap_gate=.025, contact_friction_gap_max=-.001, baumgarte=.3,
                                  relaxation=1.1, velocity_drive_mode="active", contact_speculative_scale=.6,
-                                 contact_warmstart_decay=.7, restitution_velocity_threshold=.2, warn_constraint_overflow=False)
-        assert not sim.warn_constraint_overflow
+                                 contact_warmstart_decay=.7, restitution_velocity_threshold=.2)
         np.testing.assert_array_equal(sim.joint_q.numpy(), before)
         assert sim.time == clock
         with pytest.raises(sm.InvalidArgumentError):
-            sim.update_step_settings(contact_gap_gate=.002, contact_friction_gap_max=None, warn_constraint_overflow=True)
-        assert not sim.warn_constraint_overflow
+            sim.update_step_settings(contact_gap_gate=.002, contact_friction_gap_max=None, unknown_setting=True)
         sim.step()
         assert len(sim.contact_forces) == 1
         sim.update_step_settings(contact_gap_gate=.001)
@@ -1270,7 +1268,7 @@ def test_torsion_capacity_loss_raises_even_with_warnings_disabled(mode):
         sm.Link(joint="free"),
         sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
     with sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_response="propagation",
-                propagation_constraint_max=1, warn_constraint_overflow=False) as sim:
+                propagation_constraint_max=1) as sim:
         sim.set_state([[0., 0., .1, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
         with pytest.raises(sm.CapacityError, match="capacity"):
             sim.step()
@@ -1389,23 +1387,16 @@ def test_colored_rejects_invalid_reset_template_atomically():
         np.testing.assert_array_equal(sim.joint_q.numpy()[0], invalid[0])
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_overflow_warning_initial_value_inherits_and_overrides_without_budget(tmp_path, mode):
+def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
     source = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"
     shutil.copytree(source, tmp_path / "scene")
     path = tmp_path / "scene" / "scene.json"
     scene = json.loads(path.read_text())
     scene["solver"] = {"solve_mode": mode, "warn_constraint_overflow": False}
     path.write_text(json.dumps(scene))
-    model = sm.load(path)
-    for settings, expected in [({}, False), ({"warn_constraint_overflow": True}, True),
-                                ({"free_body_constraint_max": 7}, False)]:
-        with sm.Sim(model, 1, preset="scene", **settings) as sim:
-            assert sim.warn_constraint_overflow is expected
-            sim.warn_constraint_overflow = not expected
-            assert sim.warn_constraint_overflow is not expected
-    with sm.Sim(sm.Model().add_articulation([sm.Link(joint="revolute")]), 1,
-                solve_mode=mode, warn_constraint_overflow=False) as sim:
-        assert sim.warn_constraint_overflow is False
+    with sm.Sim(sm.load(path), 1, preset="scene") as sim:
+        sim.step()
+        assert not sim.constraint_overflow.any()
 
 
 @pytest.mark.parametrize("response", [None, "propagation"])
@@ -1687,7 +1678,7 @@ def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, fami
 
     def step_at_capacity():
         with sm.Sim(model, 1, solve_mode=mode, contact_response=response, preset="newton",
-                    deterministic="run_to_run", friction_anchor_beta=0., warn_constraint_overflow=False,
+                    deterministic="run_to_run", friction_anchor_beta=0.,
                     **{f"{family}_constraint_max": 3}) as sim:
             assert sim.deterministic == "run_to_run"
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
@@ -1706,7 +1697,7 @@ def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, fami
 def test_family_capacity_snapshot_and_reset(mode, response, family):
     model = sm.free_box(height=.099)
     with sm.Sim(model, 2, preset="newton", solve_mode=mode, contact_response=response,
-                friction_anchor_beta=0., warn_constraint_overflow=False, **{f"{family}_constraint_max": 3}) as sim:
+                friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
         q = sim.joint_q.numpy().copy()
         q[1, 2] += 2
         sim.set_state(q)
@@ -1718,8 +1709,6 @@ def test_family_capacity_snapshot_and_reset(mode, response, family):
         np.testing.assert_array_equal(sim.constraint_overflow, [True, False, False])
         with pytest.raises(sm.CapacityError, match="dropped contacts or constraint rows"):
             sim.check_constraint_capacity()
-        sim.warn_constraint_overflow = True
-        assert sim.warn_constraint_overflow
         sim.snapshot_constraint_status()
         sim.reset()
         sim.check_constraint_capacity()
@@ -1730,17 +1719,14 @@ def test_family_capacity_snapshot_and_reset(mode, response, family):
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_family_capacity_drops_dense_drive_and_warns_once(mode, capfd):
+def test_family_capacity_drops_dense_drive(mode):
     model = sm.Model(gravity=(0, 0, 0))
     for axis in range(2):
         model.add_articulation([sm.Link(joint="prismatic", axis=(0, 0, 1),
             parent_anchor=sm.Pose((2 * axis, 0, 0)), stiffness=100., effort_limit=10.)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", articulation_constraint_max=1,
-                warn_constraint_overflow=False) as sim:
-        sim.warn_constraint_overflow = True
+    with sm.Sim(model, 1, solve_mode=mode, preset="newton", articulation_constraint_max=1) as sim:
         sim.step(target_pos=np.ones((1, 2), np.float32))
         sim.step()
-        assert capfd.readouterr().out.count("Steel articulation constraint-row overflow") == 1
         rates = sim.joint_qd.numpy()[0]
         assert (rates != 0).sum() == 1
         assert sim.constraint_overflow[0]

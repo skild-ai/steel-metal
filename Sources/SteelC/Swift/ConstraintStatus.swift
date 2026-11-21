@@ -32,20 +32,6 @@ public func steelCheckConstraintCapacity(_ sim: OpaquePointer?, _ snapshot: UInt
         }
     }
 }
-@_cdecl("steel_sim_get_warn_constraint_overflow")
-public func steelGetWarnConstraintOverflow(_ sim: OpaquePointer?, _ enabled: UnsafeMutablePointer<UInt32>?) -> steel_status {
-    steelCall {
-        guard let enabled else { throw SteelCError.invalid("missing warning setting output") }
-        enabled.pointee = try unbox(sim, SteelSimulation.self).warnConstraintOverflow ? 1 : 0
-    }
-}
-@_cdecl("steel_sim_set_warn_constraint_overflow")
-public func steelWarnConstraintOverflow(_ sim: OpaquePointer?, _ enabled: UInt32) -> steel_status {
-    steelCall {
-        guard enabled <= 1 else { throw SteelCError.invalid("warn_constraint_overflow must be boolean") }
-        try unbox(sim, SteelSimulation.self).warnConstraintOverflow = enabled != 0
-    }
-}
 @_cdecl("steel_sim_constraint_overflow")
 public func steelConstraintOverflow(_ sim: OpaquePointer?, _ flags: UnsafeMutablePointer<UInt32>?, _ count: UInt32) -> steel_status {
     steelCall {

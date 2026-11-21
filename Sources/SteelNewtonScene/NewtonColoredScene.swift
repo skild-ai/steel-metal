@@ -250,7 +250,7 @@ extension ColoredSceneInput.Options {
             }
         }
 
-        warnConstraintOverflow = solver.bool("warn_constraint_overflow") ?? true
+        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
         if dense != nil || free != nil || propagation != nil {
@@ -258,8 +258,7 @@ extension ColoredSceneInput.Options {
                 throw ColoredSceneError.unsupported("constraint capacities must be positive packed row counts")
             }
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
-                propagation: propagation,
-                warnConstraintOverflow: warnConstraintOverflow)
+                propagation: propagation)
         }
         let mode = try capacity("deterministic") ?? 0
         guard let rawMode = Int32(exactly: mode), let mode = SteelDeterminism(rawValue: rawMode) else {

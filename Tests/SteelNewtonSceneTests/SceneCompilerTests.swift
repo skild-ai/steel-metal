@@ -132,15 +132,15 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
-    func testWarningOnlyPreservesDefaultCapacityAndExplicitFamilySettings() throws {
+    func testIgnoredWarningKeyPreservesDefaultCapacityAndExplicitFamilySettings() throws {
         for limited in [false, true] {
             let source = try scene("box_drop") { json in
                 Self.edit(&json, "solver") { solver in
                     for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max", "row_watermark"] {
                         solver.removeValue(forKey: key)
                     }
+                    // warn_constraint_overflow and row_watermark are accepted and ignored.
                     solver["warn_constraint_overflow"] = false
-                    // row_watermark is accepted and ignored.
                     solver["row_watermark"] = true
                     if limited { solver["free_body_constraint_max"] = 5 }
                 }
@@ -149,16 +149,12 @@ final class SceneCompilerTests: XCTestCase {
             let description = try NewtonSceneConversion.description(of: source).description
             let bridge = try SceneCompiler.coloredInput(description)
             let compiled = try SceneCompiler.compile(source)
-            let expected = limited ? SteelConstraintFamilyLimits(articulation: 32, freeBody: 5,
-                warnConstraintOverflow: false) : nil
+            let expected = limited ? SteelConstraintFamilyLimits(articulation: 32, freeBody: 5) : nil
             XCTAssertEqual(compiled.options.constraintFamilies, expected)
-            XCTAssertFalse(compiled.options.warnConstraintOverflow)
             let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
             XCTAssertEqual(cpu.capacity.constraintFamilies, expected)
-            XCTAssertFalse(cpu.warnConstraintOverflow)
             for input in [direct, bridge] {
                 XCTAssertEqual(input.options.constraintFamilies, expected)
-                XCTAssertFalse(input.options.warnConstraintOverflow)
             }
         }
     }

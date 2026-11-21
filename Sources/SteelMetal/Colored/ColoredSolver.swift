@@ -171,11 +171,6 @@ public final class ColoredSolver {
     public let batchWorlds: Int
     private let queue: MTLCommandQueue
     private var capturedCapacity: (bytes: MTLBuffer, command: MTLCommandBuffer)?
-    private var constraintWarnings = SteelConstraintWarnings()
-    public var warnConstraintOverflow: Bool {
-        get { constraintWarnings.enabled }
-        set { constraintWarnings.enabled = newValue }
-    }
     private var checkedConstraintSnapshot = false
     private var capacityAfterReset: [UInt32]?
     // Two device history generations, also inspected by the selective invalidation paths.
@@ -284,7 +279,6 @@ public final class ColoredSolver {
                 "These cross-world contacts are dropped and reported by constraint status.\n"
             FileHandle.standardError.write(Data(warning.utf8))
         }
-        constraintWarnings.enabled = scene.runtimeOptions.constraintFamilies?.warnConstraintOverflow ?? scene.runtimeOptions.warnConstraintOverflow
         runtimeOptions = scene.runtimeOptions
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
@@ -2076,7 +2070,6 @@ public final class ColoredSolver {
            let w = liveConstraintFlags().firstIndex(where: { $0 != 0 }) {
             throw ColoredSolverError.capacity("world \(w): incomplete contact or constraint rows with articulated torsion; increase the contact or constraint row capacity")
         }
-        reportConstraintWarnings()
         for world in 0..<batchWorlds {
             if scene.constants["HAS_CURVED"] == 1 {
                 let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
@@ -2528,14 +2521,6 @@ public final class ColoredSolver {
     public func waitUntilIdle() {
         for _ in 0..<Self.framesInFlight { inFlight.wait() }
         for _ in 0..<Self.framesInFlight { inFlight.signal() }
-        reportConstraintWarnings()
-    }
-
-    /// Call once queued frames have finished; warning state lives with the native solver.
-    private func reportConstraintWarnings() {
-        if scene.runtimeOptions.constraintFamilies != nil && constraintWarnings.pending {
-            constraintWarnings.report(liveConstraintFlags())
-        }
     }
 
     private func writeParameters(slot: Int, substep: Int) {

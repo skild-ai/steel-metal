@@ -594,7 +594,7 @@ final class SteelSystemTests: XCTestCase {
         var options = SteelOptions()
         options.frictionModel = .newtonFixedNormal
         options.frictionAnchorBeta = 0
-        options.constraintFamilies = SteelConstraintFamilyLimits(freeBody: 3, warnConstraintOverflow: false)
+        options.constraintFamilies = SteelConstraintFamilyLimits(freeBody: 3)
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
         solver.snapshotConstraintStatus()

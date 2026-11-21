@@ -445,7 +445,7 @@ final class ColoredContactDetectionTests: XCTestCase {
         XCTAssertEqual(solver.statistics.peakPairs, 32)
 
         input.excludedShapePairs = []
-        input.options.constraintFamilies = .init(warnConstraintOverflow: false)
+        input.options.constraintFamilies = .init()
         let deferred = try ColoredSolver(scene: ColoredScenePacker.pack(input),
                                          device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
         try deferred.advance(frames: 2, substeps: 1, dt: 1.0 / 240)

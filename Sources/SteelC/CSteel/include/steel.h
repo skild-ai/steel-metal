@@ -418,15 +418,12 @@ typedef struct steel_solver_overrides {
 void steel_solver_overrides_init(steel_solver_overrides* options);
 steel_status steel_sim_create_with_options(const steel_model* model, const steel_sim_desc* desc,
                                            uint32_t colored, const steel_solver_overrides* options, steel_sim** out);
-/* Per-world row budgets. A zero propagation limit inherits
-   articulation + free_body. UINT32_MAX for warn_constraint_overflow inherits the preset. */
+/* Per-world row budgets. A zero propagation limit inherits articulation + free_body. */
 typedef struct steel_constraint_limits {
-    uint32_t struct_size, articulation, free_body, propagation, warn_constraint_overflow;
+    uint32_t struct_size, articulation, free_body, propagation;
 } steel_constraint_limits;
 steel_status steel_sim_create_with_constraint_limits(const steel_model* model, const steel_sim_desc* desc,
     uint32_t colored, const steel_solver_overrides* options, const steel_constraint_limits* limits, steel_sim** out);
-steel_status steel_sim_get_warn_constraint_overflow(const steel_sim* sim, uint32_t* enabled);
-steel_status steel_sim_set_warn_constraint_overflow(steel_sim* sim, uint32_t enabled);
 steel_status steel_sim_snapshot_constraint_status(steel_sim* sim);
 steel_status steel_sim_check_constraint_capacity(steel_sim* sim, uint32_t snapshot);
 /* flags: one uint per world plus a final global entry. */

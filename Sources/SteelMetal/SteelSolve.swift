@@ -2286,11 +2286,6 @@ extension SteelCPUSolver {
                     let raw = familyRequested[w][f], used = familyRetained[w][f]
                     if raw > used {
                         constraintOverflow[w] = true
-                        if warnConstraintOverflow && (familyWarnings & (1 << f)) == 0 {
-                            let name = ["articulation", "matrix-free", "propagation"][f]
-                            print("Warning: Steel \(name) constraint-row overflow in world \(w): contact or constraint rows exceeded capacity.")
-                            familyWarnings |= 1 << f
-                        }
                     }
                 }
             }

@@ -483,7 +483,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         let resident = try SteelResidentSolver(
             model: compiled.model, initialState: compiled.initialState, producer: bad,
             bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero],
-            capacity: SteelCapacity(constraintFamilies: globalOverflow ? .init(warnConstraintOverflow: false) : nil))
+            capacity: SteelCapacity(constraintFamilies: globalOverflow ? .init() : nil))
         var state = compiled.initialState
         if !globalOverflow {
             XCTAssertThrowsError(try resident.run(steps: 4, dt: 1 / 240))

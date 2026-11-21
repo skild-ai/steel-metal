@@ -151,7 +151,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         let on = ColoredSceneInput.Closure(bodyA: -1, bodyB: 1, anchorA: SIMD3(2, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
         input.closures = [off, on]
         // Room for one pin's three rows.
-        input.options.constraintFamilies = .init(articulation: 3, warnConstraintOverflow: false)
+        input.options.constraintFamilies = .init(articulation: 3)
         let (colored, _) = try solver(input)
         try advance(colored, 30)
         XCTAssertTrue(colored.constraintOverflow().allSatisfy { $0 == 0 })

@@ -177,8 +177,7 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
         let m = model(), dt: Float = 1 / 240
         var initial = SteelState(model: m)
         initial.q[2] = 0.05
-        let capacity = SteelCapacity(constraintFamilies: .init(articulation: 4, freeBody: 4,
-                                                               warnConstraintOverflow: false))
+        let capacity = SteelCapacity(constraintFamilies: .init(articulation: 4, freeBody: 4))
         let solver = try SteelMetalSolver(model: m, options: settings, capacity: capacity)
         solver.upload(initial)
         try solver.run(steps: 1, dt: dt)

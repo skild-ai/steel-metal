@@ -74,7 +74,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
         var observed: [String] = []
         for runToRun in [false, true] {
             let input = try pile {
-                $0.constraintFamilies = .init(articulation: 1, freeBody: 60, warnConstraintOverflow: false)
+                $0.constraintFamilies = .init(articulation: 1, freeBody: 60)
                 $0.deterministic = runToRun ? .runToRun : .notGuaranteed
             }
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)

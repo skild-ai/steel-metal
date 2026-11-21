@@ -290,7 +290,9 @@ and axes use the authored endpoint body frames. A world parent uses world coordi
 
 Row budgets (`articulation_constraint_max`, `free_body_constraint_max`, `propagation_constraint_max`)
 drop rows past the budget and set `sim.constraint_overflow`. A scene folder's Newton `row_watermark`
-option is accepted with any value and ignored: Steel keeps no row high-water marks.
+option is accepted with any value and ignored: Steel keeps no row high-water marks. So is
+`warn_constraint_overflow`: overflow is reported by `sim.constraint_overflow` and
+`sim.check_constraint_capacity()`, never printed.
 
 `load(path)` accepts a scene folder containing `scene.json` and `scene.bin`,
 as well as URDF, MJCF and USDA files. For a folder, `preset="scene"` takes
@@ -343,7 +345,7 @@ apply on top of either preset.
 `sim.update_step_settings(baumgarte=0.2, relaxation=1.0, contact_gap_gate=None)` changes the
 next step and preserves the clock, state buffers and contact history. Other accepted keys are
 `velocity_drive_mode`, `contact_warmstart_decay`, `restitution_velocity_threshold`,
-`contact_speculative_scale`, `contact_friction_gap_max` and `warn_constraint_overflow`.
+`contact_speculative_scale` and `contact_friction_gap_max`.
 A contact gap gate of `None` removes the normal-row cutoff. The friction cutoff can move within
 its configured layout. Switching between finite cutoff and every-contact friction requires
 constructing a new simulation. Use `set_body_inertia`, `update_joint_dof`, `set_joint_limits`

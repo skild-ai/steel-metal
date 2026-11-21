@@ -320,7 +320,7 @@ final class SteelResidentProducerTests: XCTestCase {
         let initial = try splitStart(setup)
         let capacity = SteelCapacity(
             maxRowsPerWorld: 256, maxContactPairsPerWorld: 64,
-            constraintFamilies: .init(articulation: 64, freeBody: 512, warnConstraintOverflow: false))
+            constraintFamilies: .init(articulation: 64, freeBody: 512))
         let (resident, _) = try setup.resident(capacity: capacity, worldPairCapacity: 3)
         try resident.upload(initial)
         try resident.run(steps: 5, dt: Self.dt)

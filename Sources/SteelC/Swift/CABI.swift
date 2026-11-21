@@ -137,20 +137,18 @@ public func steelSimWithLimits(_ model: OpaquePointer?, _ desc: UnsafePointer<st
         guard let out else { throw SteelCError.invalid("missing simulation output") }
         out.pointee = nil
         guard let desc, let l = limits?.pointee, l.struct_size == MemoryLayout<steel_constraint_limits>.size,
-              colored <= 1, l.warn_constraint_overflow <= 1 || l.warn_constraint_overflow == UInt32.max,
+              colored <= 1,
               l.articulation > 0, l.free_body > 0,
               overrides == nil || overrides!.pointee.struct_size == MemoryLayout<steel_solver_overrides>.size else {
             throw SteelCError.invalid("invalid constraint limits, solver overrides or solve mode")
         }
         let limits = SteelConstraintFamilyLimits(articulation: Int(l.articulation), freeBody: Int(l.free_body),
-            propagation: l.propagation == 0 ? nil : Int(l.propagation),
-            warnConstraintOverflow: l.warn_constraint_overflow != 0)
+            propagation: l.propagation == 0 ? nil : Int(l.propagation))
         guard limits.articulation + limits.freeBody + limits.effectivePropagation <= Int(UInt16.max) else {
             throw SteelCError.invalid("constraint capacities exceed the packed row index range")
         }
         out.pointee = box(try SteelSimulation(builder: unbox(model, SteelModelBuilder.self), desc: desc.pointee,
-            useColored: colored == 1, overrides: overrides?.pointee, familyLimits: limits,
-            inheritFamilyWarning: l.warn_constraint_overflow == UInt32.max))
+            useColored: colored == 1, overrides: overrides?.pointee, familyLimits: limits))
     }
 }
 

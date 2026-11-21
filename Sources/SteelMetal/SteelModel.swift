@@ -444,15 +444,12 @@ public struct SteelConstraintFamilyLimits: Sendable, Equatable {
     public var articulation: Int
     public var freeBody: Int
     public var propagation: Int?
-    public var warnConstraintOverflow: Bool
 
-    public init(articulation: Int = 32, freeBody: Int = 512, propagation: Int? = nil,
-                warnConstraintOverflow: Bool = true) {
+    public init(articulation: Int = 32, freeBody: Int = 512, propagation: Int? = nil) {
         precondition(articulation > 0 && freeBody > 0 && (propagation ?? 1) > 0)
         self.articulation = articulation
         self.freeBody = freeBody
         self.propagation = propagation
-        self.warnConstraintOverflow = warnConstraintOverflow
     }
     public var effectivePropagation: Int { propagation ?? (articulation + freeBody) }
 }
@@ -615,8 +612,6 @@ public enum SteelDeterminism: Int32, Sendable {
 public struct SteelOptions: Sendable {
     public var deterministic: SteelDeterminism = .notGuaranteed
     public var constraintFamilies: SteelConstraintFamilyLimits?
-    /// Warning policy when the solver uses its normal row reservation.
-    public var warnConstraintOverflow = true
     public var propagationColorOrder: SteelPropagationColorOrder = .native
     public var rowSchedule: SteelRowSchedule = .interleaved
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.

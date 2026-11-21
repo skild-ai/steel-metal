@@ -366,8 +366,6 @@ public final class SteelCPUSolver {
     public internal(set) var rowCapacityUsage: [SteelRowCapacityUsage]
     var familyRequested: [SIMD3<Int>] = [], familyRetained: [SIMD3<Int>] = []
     public internal(set) var constraintOverflow: [Bool] = []
-    var familyWarnings: UInt8 = 0
-    public var warnConstraintOverflow = true
     var constraintSnapshot: [Bool]?
     var checkedConstraintSnapshot = false
     /// Global DOF → owning articulation (block responses need it).
@@ -548,7 +546,6 @@ public final class SteelCPUSolver {
         self.contactStorage = contactStorage
         self.options = options
         self.capacity = capacity
-        warnConstraintOverflow = capacity.constraintFamilies?.warnConstraintOverflow ?? options.warnConstraintOverflow
         if capacity.constraintFamilies != nil {
             familyRequested = .init(repeating: .zero, count: model.worldCount)
             familyRetained = familyRequested

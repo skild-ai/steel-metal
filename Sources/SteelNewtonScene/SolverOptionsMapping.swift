@@ -261,7 +261,7 @@ extension SceneCompiler {
             response = "propagation"
         }
         try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
-        o.warnConstraintOverflow = bool("warn_constraint_overflow") ?? true
+        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
         if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
@@ -279,8 +279,7 @@ extension SceneCompiler {
                 propagation = nil
             }
             o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
-                freeBody: limit(1, fallback: 512)!, propagation: propagation,
-                warnConstraintOverflow: o.warnConstraintOverflow)
+                freeBody: limit(1, fallback: 512)!, propagation: propagation)
         }
         try applyArticulatedContactResponse(response, to: &o, report: report)
         if !colored && response == "propagation" && o.sleepEnabled {
