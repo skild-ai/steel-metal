@@ -20,6 +20,30 @@ extension SceneDescription {
         /// The infinite plane z = 0 of the shape frame, normal +Z.
         case plane
 
+        /// Bounding radius when a shape contributes to a body envelope without a contact leaf.
+        var patchRadius: Double {
+            switch self {
+            case let .sphere(radius): return radius
+            case let .capsule(radius, halfLength), let .cylinder(radius, halfLength, _),
+                 let .cone(radius, halfLength): return radius + halfLength
+            case let .box(halfExtents): return simd_length(halfExtents)
+            case let .ellipsoid(radii): return radii.max()
+            case let .rectangularPlane(halfExtents): return simd_length(halfExtents)
+            case .plane: return 1e6
+            case let .convexHull(hull):
+                guard let first = hull.vertices.first else { return 0 }
+                var lower = first, upper = first
+                for point in hull.vertices.dropFirst() {
+                    lower = simd_min(lower, point)
+                    upper = simd_max(upper, point)
+                }
+                return 0.5 * Double(simd_length(upper - lower))
+            case let .heightfield(field):
+                let heights = field.heights
+                return Double(simd_length(SIMD3(2 * field.halfExtents, heights.max()! - heights.min()!))) * 0.5
+            }
+        }
+
         public var name: String {
             switch self {
             case .sphere: return "sphere"

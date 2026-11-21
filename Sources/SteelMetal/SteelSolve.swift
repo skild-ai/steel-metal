@@ -1556,11 +1556,10 @@ extension SteelCPUSolver {
         // (Newton `link_patch_rows`); the bias is `frictionAnchorBeta *
         // displacement / dt` (`compute_world_contact_bias`). Point friction
         // puts friction rows at every contact's witness points.
-        func newtonContactRows(_ group: ArraySlice<ContactPoint>, pairId: Int) {
-            let contacts = Array(group)
-            let patches =
-                options.frictionAnchorBeta > 0 && options.frictionEnabled
-                ? buildFrictionPatches(group, pairId: pairId) : nil
+        func newtonContactRows(
+            _ contacts: [ContactPoint], pair: SteelFrictionPair? = nil, previous: SteelFrictionPatchHistory? = nil
+        ) {
+            let patches = pair.map { buildFrictionPatches(contacts, pair: $0, previous: previous) }
             let regions =
                 patches?.regions
                 ?? contacts.indices.map {
@@ -1575,13 +1574,12 @@ extension SteelCPUSolver {
                 let firstAnchor = activeAnchors.map(\.contact).min()
                 let angularRows =
                     firstAnchor.map { c -> Int in
-                        let angular = freeRigidAngularFriction(contacts[c], pairId: pairId)
+                        let angular = freeRigidAngularFriction(contacts[c], pairId: contacts[c].identity / SteelWarmLayout.contactsPerPair)
                         return (angular.y > 0 ? 2 : 0) + (angular.x > 0 ? 1 : 0)
                     } ?? 0
                 if capacity.constraintFamilies == nil &&
                     !reserveRows(world: w, count: region.members.count + 2 * activeAnchors.count + angularRows) { continue }
                 let regionStart = rows[w].count
-                var normalMask: Int32 = 0
                 for c in region.members {
                     let contact = contacts[c]
                     if capacity.constraintFamilies != nil {
@@ -1591,7 +1589,6 @@ extension SteelCPUSolver {
                     let n = -contact.normal
                     let phi = simd_dot(n, contact.pointA - contact.pointB)
                     let slot = rows[w].count
-                    normalMask |= 1 << Int32(slot - regionStart)
                     // Newton's shared anchors (k contact_row_points): the witness midpoint.
                     let midpoint = 0.5 * (contact.pointA + contact.pointB)
                     let normalPoints =
@@ -1628,13 +1625,13 @@ extension SteelCPUSolver {
                                 options.frictionAnchorBeta * simd_dot(anchor?.displacement ?? .zero, direction) / dt
                         }
                     }
-                    if anchor != nil { frictionPatchHistory[pairId].records[c].row = slot + 1 }
+                    if let pair, anchor != nil { frictionPatchHistory[pair]?.records[c].row = slot + 1 }
                     seedContactRows(contact, slot: slot, rowsInContact: [0, 1, 2])
                     // Free-rigid rolling pair and spin row on the region's first
                     // anchor in contact order (Newton _first_patch_anchor),
                     // with the region's whole coefficients.
-                    if c == region.anchors.map(\.contact).min() {
-                        let angular = freeRigidAngularFriction(contact, pairId: pairId)
+                    if c == firstAnchor {
+                        let angular = freeRigidAngularFriction(contact, pairId: contact.identity / SteelWarmLayout.contactsPerPair)
                         func angularRow(_ axis: F3, _ type: RowType, _ mu: Float) {
                             appendRow(world: w, reserved: true) { r, i in
                                 self.accumulateAngularBlock(
@@ -1660,15 +1657,17 @@ extension SteelCPUSolver {
                         if angular.x > 0 { angularRow(n, .spin, angular.x) }
                     }
                 }
-                if patches != nil {
+                if let pair {
+                    // Compound regions can span more normal rows than a bit mask can represent.
+                    let range = SIMD2(Int32(regionStart), Int32(rows[w].count))
                     if region.carryOnly {
                         for (c, _) in region.anchors {
-                            frictionPatchHistory[pairId].records[c].supportRows = SIMD2(Int32(regionStart), normalMask)
+                            frictionPatchHistory[pair]?.records[c].supportRows = range
                         }
                     }
                     for i in regionStart..<rows[w].count
                     where [.friction, .rolling, .spin].contains(rows[w].type[i]) {
-                        rows[w].frictionLoad[i] = SIMD2(Int32(regionStart), normalMask)
+                        rows[w].frictionLoad[i] = range
                     }
                 }
             }
@@ -2138,8 +2137,22 @@ extension SteelCPUSolver {
                     > SteelOptions.contactEndGapSlop
         }
 
+        let usesNewtonPatches = options.frictionModel == .newtonFixedNormal
+            && options.frictionEnabled && options.frictionAnchorBeta > 0
+        let previousPatches = frictionPatchHistory
+        frictionPatchHistory = [:]
+        if usesNewtonPatches {
+            var groups: [SteelFrictionPair: [ContactPoint]] = [:]
+            var order: [SteelFrictionPair] = []
+            for contact in contacts {
+                let pair = frictionPair(contact)
+                if groups[pair] == nil { order.append(pair) }
+                groups[pair, default: []].append(contact)
+            }
+            for pair in order { newtonContactRows(groups[pair]!, pair: pair, previous: previousPatches[pair]) }
+        }
         var gIdx = 0
-        while gIdx < contacts.count {
+        while !usesNewtonPatches && gIdx < contacts.count {
             let pairId =
                 contacts[gIdx].identity
                 / SteelWarmLayout.contactsPerPair
@@ -2214,7 +2227,7 @@ extension SteelCPUSolver {
                 }
             }
             if options.frictionModel == .newtonFixedNormal {
-                newtonContactRows(group, pairId: pairId)
+                newtonContactRows(Array(group))
             } else if coplanar {
                 wrenchRows(group, pairId: pairId, affine: affine)
             } else {

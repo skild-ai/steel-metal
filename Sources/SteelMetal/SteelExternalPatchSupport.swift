@@ -51,7 +51,36 @@ public struct SteelContactPatchLeaf: Sendable, Equatable {
     }
 }
 
+extension SteelShape {
+    var patchRadius: Float {
+        switch self {
+        case .none: return 0
+        case let .sphere(r): return r
+        case let .box(half): return simd_length(half)
+        case let .capsule(r, half): return r + half
+        }
+    }
+}
+
 extension SteelModel {
+    func patchBodies(world: Int) -> [Int32: (radius: Float, count: Int)] {
+        let n = contactBodyOfShape.count
+        let base = contactPatchLeaves.count == n ? 0 : world * n
+        var bodies: [Int32: (radius: Float, count: Int)] = [:]
+        for (i, owner) in contactBodyOfShape.enumerated() where owner >= 0 {
+            let leaf = contactPatchLeaves[base + i]
+            var summary = bodies[owner] ?? (0, 0)
+            if leaf.radius > 0 { summary.radius = max(summary.radius, simd_length(leaf.center) + leaf.radius) }
+            summary.count += 1
+            bodies[owner] = summary
+        }
+        return bodies
+    }
+
+    func patchRadius(body: Int, active: Float) -> Float {
+        nonCollidingPatchRadii.isEmpty ? active : max(active, nonCollidingPatchRadii[body])
+    }
+
     package mutating func setContactPatchLeaves(from scene: PhysicsScene) {
         contactPatchLeaves = zip(scene.colliders, contactBodyOfShape).map {
             SteelContactPatchLeaf($0.0, in: scene, owner: $0.1)
@@ -73,7 +102,40 @@ extension SteelModel {
         }
     }
 
+    /// Low-level stream callers may supply only a body map. Use the known model
+    /// primitive and coefficient. Zero radius marks a body without shape geometry.
+    mutating func preparePatchLeafDefaults() {
+        guard contactPatchLeaves.isEmpty else { return }
+        let perWorld = bodyCount / worldCount
+        contactPatchLeaves = (0..<worldCount).flatMap { w in
+            contactBodyOfShape.enumerated().map { s, owner in
+                var leaf = SteelContactPatchLeaf(center: .zero, radius: 0, dynamicFriction: 0)
+                if owner >= 0, Int(owner) < perWorld {
+                    let b = w * perWorld + Int(owner)
+                    leaf.radius = bodyShape[b].patchRadius
+                    leaf.dynamicFriction = bodyFriction[b]
+                } else if owner == -1 {
+                    leaf.radius = 1e6
+                    leaf.dynamicFriction = groundFriction
+                    if let i = contactShapeOfStatic.firstIndex(of: Int32(s)), staticShapes.indices.contains(i) {
+                        leaf.radius = staticShapes[i].patchRadius
+                        if staticPoses.indices.contains(i) { leaf.center = staticPoses[i].position }
+                        if staticFriction.indices.contains(i) { leaf.dynamicFriction = staticFriction[i] }
+                    }
+                }
+                if contactReductionMaterials.indices.contains(s) {
+                    leaf.dynamicFriction = contactReductionMaterials[s].dynamicFriction
+                }
+                return leaf
+            }
+        }
+    }
+
     func validateContactPatchLeaves() throws {
+        guard nonCollidingPatchRadii.isEmpty || (nonCollidingPatchRadii.count == bodyCount
+            && nonCollidingPatchRadii.allSatisfy({ $0.isFinite && $0 >= 0 })) else {
+            throw SteelConfigurationError.unsupported("collision-disabled patch bounds require one finite nonnegative radius per body")
+        }
         let n = contactBodyOfShape.count
         guard contactShapeSources.isEmpty || (contactShapeSources.count == n
             && contactShapeSources.allSatisfy { $0 >= 0 && Int32(exactly: $0) != nil }) else {
@@ -119,50 +181,13 @@ extension SteelMetalSolver {
         guard let radii = device.makeBuffer(bytes: builtin.contents(), length: builtin.length, options: .storageModeShared) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "external friction body radii", bytes: builtin.length)
         }
-        preparePatchLeafDefaults()
+        model.preparePatchLeafDefaults()
         bModel["patchLeafSupport"] = buffer
         bModel["externalPatchBodyRadius"] = radii
-        if model.contactPatchLeaves.count == n {
+        if model.contactPatchLeaves.count == n, model.nonCollidingPatchRadii.isEmpty {
             refreshExternalPatchWorld(0, copies: model.worldCount)
         } else {
             for w in 0..<model.worldCount { refreshExternalPatchWorld(w) }
-        }
-    }
-
-    /// Low-level stream callers may supply only a body map. Use the known model
-    /// primitive and coefficient. Zero radius marks a body without shape geometry.
-    private func preparePatchLeafDefaults() {
-        guard model.contactPatchLeaves.isEmpty else { return }
-        func radius(_ shape: SteelShape) -> Float {
-            switch shape {
-            case .none: return 0
-            case let .sphere(r): return r
-            case let .box(half): return simd_length(half)
-            case let .capsule(r, half): return r + half
-            }
-        }
-        let perWorld = model.bodyCount / model.worldCount
-        model.contactPatchLeaves = (0..<model.worldCount).flatMap { w in
-            model.contactBodyOfShape.enumerated().map { s, owner in
-                var leaf = SteelContactPatchLeaf(center: .zero, radius: 0, dynamicFriction: 0)
-                if owner >= 0, Int(owner) < perWorld {
-                    let b = w * perWorld + Int(owner)
-                    leaf.radius = radius(model.bodyShape[b])
-                    leaf.dynamicFriction = model.bodyFriction[b]
-                } else if owner == -1 {
-                    leaf.radius = 1e6
-                    leaf.dynamicFriction = model.groundFriction
-                    if let i = model.contactShapeOfStatic.firstIndex(of: Int32(s)), model.staticShapes.indices.contains(i) {
-                        leaf.radius = radius(model.staticShapes[i])
-                        if model.staticPoses.indices.contains(i) { leaf.center = model.staticPoses[i].position }
-                        if model.staticFriction.indices.contains(i) { leaf.dynamicFriction = model.staticFriction[i] }
-                    }
-                }
-                if model.contactReductionMaterials.indices.contains(s) {
-                    leaf.dynamicFriction = model.contactReductionMaterials[s].dynamicFriction
-                }
-                return leaf
-            }
         }
     }
 
@@ -171,43 +196,36 @@ extension SteelMetalSolver {
         let n = externalPatchLeafStride
         let base = model.contactPatchLeaves.count == n ? 0 : w * n
         let packed = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self) + 2 * w * n
-        var bodies = [Int32: (radius: Float, count: Int)]()
-        for (i, owner) in model.contactBodyOfShape.enumerated() where owner >= 0 {
-            let leaf = model.contactPatchLeaves[base + i]
-            var summary = bodies[owner] ?? (0, 0)
-            if leaf.radius > 0 { summary.radius = max(summary.radius, simd_length(leaf.center) + leaf.radius) }
-            summary.count += 1
-            bodies[owner] = summary
-        }
-        var missing: [Int] = []
-        for (i, owner) in model.contactBodyOfShape.enumerated() {
-            let leaf = model.contactPatchLeaves[base + i]
-            let body = bodies[owner]
-            let source = model.contactShapeSources.isEmpty ? i : model.contactShapeSources[i]
-            packed[2 * i] = SIMD4(leaf.center, leaf.radius)
-            packed[2 * i + 1] = SIMD4(leaf.dynamicFriction, body?.radius ?? 0,
-                                       Float(bitPattern: UInt32(source)), (body?.count ?? 0) > 1 ? 1 : 0)
-            if owner >= 0, body?.radius == 0 { missing.append(i) }
-        }
+        let bodies = model.patchBodies(world: w)
         let perWorld = model.bodyCount / model.worldCount
         let builtin = bModel["bodyRadius"]!.contents().assumingMemoryBound(to: Float.self)
         let envelope = radii.contents().assumingMemoryBound(to: Float.self)
-        for target in w..<(w + copies) {
-            let out = packed + (target - w) * 2 * n
-            if target != w { out.update(from: packed, count: 2 * n) }
-            for (owner, body) in bodies where Int(owner) < perWorld {
+        for (owner, body) in bodies where Int(owner) < perWorld {
+            for target in w..<(w + copies) {
                 let index = target * perWorld + Int(owner)
-                envelope[index] = body.radius > 0 ? body.radius : builtin[index]
+                envelope[index] = model.patchRadius(body: index, active: body.radius > 0 ? body.radius : builtin[index])
             }
-            for i in missing {
-                let owner = Int(model.contactBodyOfShape[i])
-                if owner < perWorld { out[2 * i + 1].y = envelope[target * perWorld + owner] }
+        }
+        for (i, owner) in model.contactBodyOfShape.enumerated() {
+            let leaf = model.contactPatchLeaves[base + i]
+            let source = model.contactShapeSources.isEmpty ? i : model.contactShapeSources[i]
+            let radius = owner >= 0 && Int(owner) < perWorld ? envelope[w * perWorld + Int(owner)] : 0
+            packed[2 * i] = SIMD4(leaf.center, leaf.radius)
+            packed[2 * i + 1] = SIMD4(leaf.dynamicFriction, radius, Float(bitPattern: UInt32(source)),
+                                       (bodies[owner]?.count ?? 0) > 1 ? 1 : 0)
+        }
+        for target in (w + 1)..<(w + copies) {
+            let out = packed + (target - w) * 2 * n
+            out.update(from: packed, count: 2 * n)
+            for (i, owner) in model.contactBodyOfShape.enumerated()
+            where owner >= 0 && Int(owner) < perWorld && bodies[owner]?.radius == 0 {
+                out[2 * i + 1].y = envelope[target * perWorld + Int(owner)]
             }
         }
     }
 
     func updatePatchLeafFriction(_ friction: Float, shapes: Set<Int>, worlds: Set<Int>) {
-        preparePatchLeafDefaults()
+        model.preparePatchLeafDefaults()
         if worlds.count < model.worldCount { model.separateContactPatchWorlds() }
         let n = externalPatchLeafStride
         for w in worlds {
@@ -222,7 +240,7 @@ extension SteelMetalSolver {
 
     func updatePatchLeafGeometry(_ edits: [RigidContactGeometryEdit], worlds: Set<Int>) {
         guard !worlds.isEmpty, edits.contains(where: { $0.source != nil || $0.pose != nil }) else { return }
-        preparePatchLeafDefaults()
+        model.preparePatchLeafDefaults()
         if worlds.count < model.worldCount || edits.contains(where: { $0.world != nil }) { model.separateContactPatchWorlds() }
         let old = model.contactPatchLeaves, n = externalPatchLeafStride
         for w in worlds {

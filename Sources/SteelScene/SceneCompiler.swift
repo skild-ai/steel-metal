@@ -223,6 +223,18 @@ struct CompileBuilder {
             }
             for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfSteelBody[w * bodiesPerWorld + l] = sb }
         }
+        var disabledRadii: [Int: Float] = [:]
+        for shape in d.shapes where shape.collisionGroup == 0 {
+            guard let body = shape.body else { continue }
+            let reach = Float(simd_length(shape.pose.position) + shape.geometry.patchRadius)
+            guard reach.isFinite else {
+                throw fail(.malformed, "shapes", "collision-disabled shape bound must be representable")
+            }
+            disabledRadii[body] = max(disabledRadii[body, default: 0], reach)
+        }
+        if !disabledRadii.isEmpty {
+            model.nonCollidingPatchRadii = sceneBodyOfSteelBody.map { disabledRadii[$0, default: 0] }
+        }
         // Use the compiled coordinate maps so mimic rows follow articulation reordering.
         var mimicRowsByWorld = [[SceneDescription.MimicConstraint]](repeating: [], count: worldCount)
         for (j, joint) in d.joints.enumerated() {

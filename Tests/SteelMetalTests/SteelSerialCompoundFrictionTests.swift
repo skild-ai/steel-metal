@@ -61,9 +61,18 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
 
     func testCompoundFeetPoolLoadsAcrossManifoldsAndRetainAnchorsOnReorder() throws {
         let engine = try solver()
+        let cpu = SteelCPUSolver(model: engine.model, options: engine.options, contactStorage: .externalOnly)
+        var cpuState = SteelState(model: engine.model)
+        cpuState.q[2] = 0.04
         for step in 0..<4 {
-            try engine.run(steps: 1, dt: 1/240, contacts: contacts(step % 2 == 0 ? [0,1,2,3,4] : [3,2,0,4,1],
-                                                                   reverseCorners: step % 2 == 1))
+            let stream = contacts(step % 2 == 0 ? [0, 1, 2, 3, 4] : [3, 2, 0, 4, 1], reverseCorners: step % 2 == 1)
+            try engine.run(steps: 1, dt: 1/240, contacts: stream)
+            try cpu.step(&cpuState, contacts: stream, dt: 1/240)
+            let cpuRows = cpu.debugSnapshot(state: cpuState)
+            XCTAssertEqual(cpuRows.rowCount, 32)
+            let cpuAnchors = cpu.frictionPatchHistory.values.flatMap(\.records).filter { $0.row >= 0 }
+            XCTAssertEqual(cpuAnchors.count, 6)
+            if step > 0 { XCTAssertTrue(cpuAnchors.allSatisfy(\.matched)) }
             let stored = try anchors(engine)
             let rows = engine.debugSnapshot(world: 0)
             XCTAssertEqual(rows.rowCount, 32) // twenty normals plus two tangent rows at each of six anchors
@@ -83,6 +92,40 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
                 XCTAssertEqual(seen.count, anchor.leaf < 3 ? 12 : 4)
             }
             if step > 0 { XCTAssertTrue(stored.allSatisfy(\.matched)) }
+        }
+    }
+
+    func testDisabledColliderContributesToTheFrictionEnvelope() throws {
+        for (radius, rows): (Float, Int) in [(0.1, 4), (1, 6)] {
+            var scene = PhysicsScene(name: "collision-disabled patch geometry")
+            let body = scene.addBody(size: F3(repeating: 0.2), density: 0, friction: 0.5,
+                position: F3(0, 0, 0.1), mass: 1, diagonalInertia: F3(repeating: 0.04), collisionEnabled: false)
+            let active = scene.addCollider(body: body, size: F3(repeating: 0.2), shape: .sphere, convexAssetID: nil)
+            let disabled = scene.addCollider(body: body, size: F3(repeating: 2 * radius), shape: .sphere,
+                                             convexAssetID: nil, collisionEnabled: false)
+            scene.addBody(size: F3(4, 4, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
+            let model = try SteelSceneCompiler.compile(from: scene, worlds: 1).model
+            let floor = scene.colliders.count - 1
+            XCTAssertEqual(model.contactBodyOfShape[disabled], Int32.min)
+            var options = SteelOptions.newtonSteel
+            options.contactReductionPolicy = .allWitnesses
+            options.frictionAnchorBeta = 0.2
+            let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+            let cpu = SteelCPUSolver(model: model, options: options, contactStorage: .externalOnly)
+            var state = SteelState(model: model)
+            state.q[2] = 0.1
+            gpu.upload(state)
+            var stream = RigidContactStream(capacity: 2)
+            for (i, gap): (Int32, Float) in [(0, 0), (1, 0.005)] {
+                let x: Float = i == 0 ? -0.04 : 0.04
+                stream.append(.init(shapeA: Int32(active), shapeB: Int32(floor), worldIndex: 0, feature: i,
+                    pointA: F3(x, 0, gap - 0.1), thicknessA: 0, pointB: F3(x, 0, 0), thicknessB: 0,
+                    normal: F3(0, 0, -1), friction: 0.5), material: .init(restitution: 0, staticFriction: 0.5))
+            }
+            try gpu.run(steps: 1, dt: 1/240, contacts: stream)
+            try cpu.step(&state, contacts: stream, dt: 1/240)
+            XCTAssertEqual(gpu.debugSnapshot().rowCount, rows)
+            XCTAssertEqual(cpu.debugSnapshot(state: state).rowCount, rows)
         }
     }
 

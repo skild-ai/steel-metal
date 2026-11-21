@@ -957,15 +957,11 @@ public final class SteelMetalSolver {
         if hasBodyDamping { packedBodyCom += model.bodyMotionParameters }
         bModel["bodyCom"] = makeBuf(packedBodyCom)
         bModel["bodyFriction"] = makeBuf(model.bodyFriction)
-        bModel["bodyRadius"] = makeBuf(
-            model.bodyShape.map { shape -> Float in
-                switch shape {
-                case .none: return 0
-                case .sphere(let r): return r
-                case .box(let h): return simd_length(h)
-                case .capsule(let r, let hl): return r + hl
-                }
-            })
+        let radii = model.bodyShape.map(\.patchRadius)
+        bModel["bodyRadius"] = makeBuf(radii)
+        if !model.nonCollidingPatchRadii.isEmpty {
+            bModel["frictionBodyRadius"] = makeBuf(radii.enumerated().map { model.patchRadius(body: $0, active: $1) })
+        }
         bModel["bodyRestitution"] = makeBuf(model.bodyRestitution)
         bModel["bodyAngularFriction"] = makeBuf(model.bodyAngularFriction.enumerated().map { body, friction in
             SIMD4(friction.x, friction.y, model.usesFreeRigidContactRoute(body: body) ? 1 : 0, 0)
@@ -2997,7 +2993,9 @@ public final class SteelMetalSolver {
         enc.setBuffer(bJointS, offset: 0, index: 11)
         enc.setBuffer(bQdWork, offset: 0, index: 12)
         enc.setBuffer(bVHat, offset: 0, index: 13)
-        let frictionBodyRadius = (useExternalContacts && p.newtonFriction == 2 ? externalPatchBodyRadius : nil) ?? M("bodyRadius")
+        let frictionBodyRadius = p.newtonFriction == 2
+            ? ((useExternalContacts ? externalPatchBodyRadius : nil) ?? bModel["frictionBodyRadius"] ?? M("bodyRadius"))
+            : M("bodyRadius")
         enc.setBuffer(frictionBodyRadius, offset: 0, index: 14)
         enc.setBuffer(M("bodyAngularFriction"), offset: 0, index: 15)
         enc.setBuffer(M("staticAngularFriction"), offset: 0, index: 16)

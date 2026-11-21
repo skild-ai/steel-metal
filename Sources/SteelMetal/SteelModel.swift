@@ -1030,6 +1030,8 @@ public struct SteelModel: Sendable {
     public var contactShapeSources: [Int] = []
     /// Optional external support in stream order, shared by every world or supplied world-major.
     public var contactPatchLeaves: [SteelContactPatchLeaf] = []
+    /// Envelope contributions from collision-disabled shapes, in world-major body order.
+    package var nonCollidingPatchRadii: [Float] = []
     public var contactTerrainGrids: [SteelTerrainContactGrid?] = []
     public var contactShapeGaps: [Float] = []
     /// Published velocities for Newton bodies outside all articulations. Their fixed collision

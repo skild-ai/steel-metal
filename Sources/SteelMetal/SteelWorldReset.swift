@@ -38,11 +38,11 @@ extension SteelCPUSolver {
         previousMatchWitnesses.removeAll { worlds.contains(Int($0.pair.x)) }
         matchReport.current.removeAll { worlds.contains($0.world) }
         matchReport.broken.removeAll { worlds.contains($0.world) }
+        frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         func clearPair(_ identity: Int) {
             for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
             patchFrictionAnchors[identity] = PatchFrictionAnchor()
-            frictionPatchHistory[identity] = SteelFrictionPatchHistory()
         }
         for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p])) {
             nativeFeatureSlots[p] = SteelContactFeatureSlots()

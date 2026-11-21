@@ -356,6 +356,7 @@ public final class SteelCPUSolver {
     /// Per-body point-speed bound feeding the speculative contact margin.
     var bodySpeedBound: [Float] = []
     let bodyRadius: [Float]
+    let externalPatchRadii: [Float]
     var bodyHasResponseDof: [Bool]
     var kinematicArticulations: [Bool]
     var prescribedDofs: [Int]
@@ -409,7 +410,7 @@ public final class SteelCPUSolver {
     }
     var patchFrictionAnchors: [PatchFrictionAnchor]
     /// Newton friction patches: the carried anchors of every collider pair.
-    var frictionPatchHistory: [SteelFrictionPatchHistory]
+    var frictionPatchHistory: [SteelFrictionPair: SteelFrictionPatchHistory] = [:]
 
     struct ExternalPairKey: Hashable {
         let world: Int32
@@ -510,7 +511,9 @@ public final class SteelCPUSolver {
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
-        let model = model.integrated(by: options.integrator)
+        var model = model.integrated(by: options.integrator)
+        precondition((try? model.validateContactPatchLeaves()) != nil, "invalid contact patch geometry")
+        model.preparePatchLeafDefaults()
         precondition(
             articulatedContactResponse == .immediate
                 || model.propagationUnsupportedReason() == nil,
@@ -595,12 +598,15 @@ public final class SteelCPUSolver {
                 capacity: capacity.maxRowsPerWorld,
                 demanded: 0, emitted: 0)
         }
-        bodyRadius = model.bodyShape.map { shape -> Float in
-            switch shape {
-            case .none: return 0
-            case .sphere(let r): return r
-            case .box(let h): return simd_length(h)
-            case .capsule(let r, let hl): return r + hl
+        let shapeRadii = model.bodyShape.map(\.patchRadius)
+        bodyRadius = shapeRadii
+        let perWorld = model.bodyCount / model.worldCount
+        externalPatchRadii = model.contactBodyOfShape.isEmpty ? [] : (0..<model.worldCount).flatMap { world -> [Float] in
+            let bounds = model.patchBodies(world: world)
+            return (0..<perWorld).map { local in
+                let body = world * perWorld + local
+                let active = bounds[Int32(local)]?.radius ?? 0
+                return model.patchRadius(body: body, active: active > 0 ? active : shapeRadii[body])
             }
         }
         bodyHasResponseDof = model.bodyHasResponseDof
@@ -641,8 +647,6 @@ public final class SteelCPUSolver {
             count: model.closureBodyA.count)
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
-        frictionPatchHistory = Array(
-            repeating: SteelFrictionPatchHistory(), count: contactPairWarmCapacity)
         externalPairIdentityLimit = externalCapacity
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)
@@ -693,8 +697,7 @@ public final class SteelCPUSolver {
         }
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
-        frictionPatchHistory = Array(
-            repeating: SteelFrictionPatchHistory(), count: contactPairWarmCapacity)
+        frictionPatchHistory.removeAll(keepingCapacity: true)
         externalPairIdentity.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)

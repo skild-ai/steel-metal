@@ -1056,6 +1056,17 @@ public enum SteelSceneCompiler {
             return localOfScene[collider.body] ?? -1
         }
         model.setContactPatchLeaves(from: scene)
+        var disabledRadii: [Int32: Float] = [:]
+        for collider in scene.colliders where !collider.collisionEnabled {
+            guard let body = localOfScene[collider.body] else { continue }
+            let leaf = SteelContactPatchLeaf(collider, in: scene, owner: body)
+            disabledRadii[body] = max(disabledRadii[body, default: 0], simd_length(leaf.center) + leaf.radius)
+        }
+        if !disabledRadii.isEmpty {
+            model.nonCollidingPatchRadii = (0..<worlds).flatMap { _ in
+                compiled.sceneBodyOf.indices.map { disabledRadii[Int32($0), default: 0] }
+            }
+        }
         model.setContactReductionMaterials(scene.colliders.map { c in
             SteelContactReductionMaterial(friction: c.friction, dynamicFriction: c.dynamicFriction,
                                           restitution: c.restitution, angular: .init(SIMD2(c.torsionalFriction, 0)))

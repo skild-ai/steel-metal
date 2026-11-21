@@ -521,14 +521,21 @@ extension SteelCPUSolver {
         let rows = SteelWarmLayout.rowsPerPair
         func clearImpulse(_ identity: Int) {
             for i in identity * rows..<(identity + 1) * rows { warmLambda[i] = 0 }
-            for i in frictionPatchHistory[identity].records.indices {
-                frictionPatchHistory[identity].records[i].tangentImpulse = .zero
-            }
         }
         for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p]))
             && edit.affects(model.builtInShapeID(body: Int(pairBodyA[p])), model.builtInShapeID(body: Int(pairBodyB[p]))) { clearImpulse(p) }
         for (key, id) in externalPairIdentity where worlds.contains(Int(key.world))
             && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) { clearImpulse(id) }
+        for pair in Array(frictionPatchHistory.keys) where worlds.contains(pair.world) {
+            var history = frictionPatchHistory[pair]!
+            for i in history.records.indices {
+                let shapes = history.records[i].shapes
+                let affects = shapes.map { edit.affects(Int($0.x), Int($0.y), sources: model.contactShapeSources) }
+                    ?? edit.affects(model.builtInShapeID(body: pair.bodyA), model.builtInShapeID(body: pair.bodyB))
+                if affects { history.records[i].tangentImpulse = .zero }
+            }
+            frictionPatchHistory[pair] = history
+        }
     }
 }
 
