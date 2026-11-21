@@ -437,15 +437,10 @@ class Sim:
         native.check(native.lib.steel_sim_constraint_overflow(self._handle, flags, len(flags)))
         return np.asarray(flags, dtype=bool)
 
-    def snapshot_constraint_status(self) -> None:
-        """Capture status after the steps submitted so far."""
+    def check_constraint_capacity(self) -> None:
+        """Raise CapacityError if any world or the global slot lost contact or constraint rows."""
         self._check_open()
-        native.check(native.lib.steel_sim_snapshot_constraint_status(self._handle))
-
-    def check_constraint_capacity(self, *, snapshot: bool = False) -> None:
-        """Raise if a selected world or the global slot lost contact or constraint rows."""
-        self._check_open()
-        native.check(native.lib.steel_sim_check_constraint_capacity(self._handle, int(snapshot)))
+        native.check(native.lib.steel_sim_check_constraint_capacity(self._handle))
 
     # -- lifetime ---------------------------------------------------------
     def close(self) -> None:

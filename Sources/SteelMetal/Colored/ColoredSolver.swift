@@ -174,9 +174,6 @@ public final class ColoredSolver {
     /// Independent buffer planes; topology and clocks are shared, mutable state is not.
     public let batchWorlds: Int
     private let queue: MTLCommandQueue
-    private var capturedCapacity: (bytes: MTLBuffer, command: MTLCommandBuffer)?
-    private var checkedConstraintSnapshot = false
-    private var capacityAfterReset: [UInt32]?
     // Two device history generations, also inspected by the selective invalidation paths.
     var frictionHistory: MTLBuffer { buffers[.warmStart]! }
     private var buffers: [ColoredBuffer: MTLBuffer] = [:]
@@ -487,7 +484,6 @@ public final class ColoredSolver {
             uploadedModel = model
         }
         for world in 0..<batchWorlds { resetPlane(world, using: packed) }
-        refreshCheckedConstraintSnapshot()
         narrowGroups = 1024
         frame = 0
         observationTimeStep = 0
@@ -500,9 +496,6 @@ public final class ColoredSolver {
     }
 
     private func resetPlane(_ world: Int, using packed: ColoredPackedScene) {
-        // Frames and snapshot blits use the same queue; CPU reset writes must also
-        // wait for a pending copy of the old counters.
-        capturedCapacity?.command.waitUntilCompleted()
         hadBodyWrenches = hadBodyWrenches || packed.hasInitialBodyWrenches
         for (key, contents) in packed.buffers where key != .sceneFloats && key != .sceneWords {
             let target = buffers[key]!
@@ -924,7 +917,6 @@ public final class ColoredSolver {
         }
         waitUntilIdle()
         for (world, packed) in worlds { resetPlane(world, using: packed) }
-        refreshCheckedConstraintSnapshot()
         invalidateForceObservations(worlds: worlds.keys)
     }
 
@@ -1174,34 +1166,6 @@ public final class ColoredSolver {
 
     private var logicalWorlds: Int { Int(scene.constants["FAMILY_WORLDS"] ?? 1) }
 
-    /// Queue a device copy after prior steps. Later steps keep writing the live counters.
-    public func snapshotConstraintStatus() throws {
-        let n = logicalWorlds + 1, stride = 16 + 2 * n
-        guard let bytes = device.makeBuffer(length: batchWorlds * stride * 4, options: .storageModeShared),
-              let command = queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() else {
-            throw ColoredSolverError.device("cannot capture constraint status")
-        }
-        memset(bytes.contents(), 0, bytes.length)
-        let stats = buffers[.statistics]!, counters = buffers[.counters]!
-        let family = Int(scene.constants["FAMILY_FLAGS"] ?? 0)
-        for w in 0..<batchWorlds {
-            let start = w * stride * 4, counterBase = w * (counters.length / batchWorlds)
-            blit.copy(from: stats, sourceOffset: w * (stats.length / batchWorlds), to: bytes,
-                      destinationOffset: start, size: 64)
-            if family > 0 {
-                blit.copy(from: counters, sourceOffset: counterBase + 4 * family, to: bytes, destinationOffset: start + 64, size: n * 4)
-            }
-            if globalContactWorlds > 0 {
-                blit.copy(from: counters, sourceOffset: counterBase + 64, to: bytes, destinationOffset: start + 64 + n * 4, size: n * 4)
-            }
-        }
-        blit.endEncoding()
-        command.commit()
-        capturedCapacity = (bytes, command)
-        capacityAfterReset = nil
-        checkedConstraintSnapshot = false
-    }
-
     private func combinedFlags(_ read: (Int) -> (UnsafePointer<UInt32>, UnsafePointer<UInt32>?, UnsafePointer<UInt32>?)) -> [UInt32] {
         let n = logicalWorlds, globalSlot = batchWorlds * n
         var result = [UInt32](repeating: 0, count: globalSlot + 1)
@@ -1217,31 +1181,10 @@ public final class ColoredSolver {
         return result
     }
 
-    public func constraintOverflowSnapshot() throws -> [UInt32] {
-        guard let (bytes, command) = capturedCapacity else {
-            throw ColoredSolverError.scene("call snapshot_constraint_status before checking its snapshot")
-        }
-        checkedConstraintSnapshot = true
-        if let capacityAfterReset { return capacityAfterReset }
-        command.waitUntilCompleted()
-        if let error = command.error { throw error }
-        let n = logicalWorlds + 1, stride = 16 + 2 * n
-        let base = UnsafePointer(bytes.contents().assumingMemoryBound(to: UInt32.self))
-        return combinedFlags { batch in
-            let p = base + batch * stride
-            return (p, scene.runtimeOptions.constraintFamilies == nil ? nil : p + 16, p + 16 + n)
-        }
-    }
-
-    public func checkConstraintCapacity(snapshot: Bool = false) throws {
-        let flags = try snapshot ? constraintOverflowSnapshot() : constraintOverflow()
-        if flags.contains(where: { $0 != 0 }) {
+    public func checkConstraintCapacity() throws {
+        if constraintOverflow().contains(where: { $0 != 0 }) {
             throw ColoredSolverError.capacity("dropped contacts or constraint rows")
         }
-    }
-
-    private func refreshCheckedConstraintSnapshot() {
-        if checkedConstraintSnapshot { capacityAfterReset = constraintOverflow() }
     }
 
     public func constraintOverflow() -> [UInt32] {
@@ -1262,7 +1205,6 @@ public final class ColoredSolver {
         let n = logicalWorlds, globalSlot = batchWorlds * n
         guard mask.count == globalSlot || mask.count == globalSlot + 1 else { return }
         waitUntilIdle()
-        capturedCapacity?.command.waitUntilCompleted()
         let family = Int(scene.constants["FAMILY_FLAGS"] ?? 0)
         for batch in 0..<batchWorlds {
             let counters = worldContents(buffers[.counters]!, batch).assumingMemoryBound(to: UInt32.self)
@@ -1274,7 +1216,6 @@ public final class ColoredSolver {
                 }
             }
         }
-        refreshCheckedConstraintSnapshot()
     }
 
     public func checkCapacity() throws {

@@ -326,9 +326,7 @@ final class SteelResidentProducerTests: XCTestCase {
         try resident.run(steps: 5, dt: Self.dt)
         XCTAssertEqual(try resident.constraintOverflow(), [0, 8, 0, 0])
         XCTAssertTrue(resident.failedWorlds.isEmpty)
-        try resident.snapshotConstraintStatus()
         try resident.reset(worlds: [1])
-        XCTAssertEqual(try resident.constraintOverflow(snapshot: true), [0, 8, 0, 0])
         XCTAssertEqual(try resident.constraintOverflow(), [0, 0, 0, 0])
     }
 

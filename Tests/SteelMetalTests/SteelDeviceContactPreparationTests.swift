@@ -490,9 +490,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         XCTAssertEqual(state.qd, expected.qd)
         if globalOverflow {
             XCTAssertEqual(try resident.constraintOverflow(), [8, 8])
-            try resident.snapshotConstraintStatus()
             try resident.reset(worldMask: [true, false])
-            XCTAssertEqual(try resident.constraintOverflow(snapshot: true), [8, 8])
             XCTAssertEqual(try resident.constraintOverflow(), [0, 8])
         }
     }

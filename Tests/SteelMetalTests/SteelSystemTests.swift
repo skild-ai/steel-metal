@@ -597,11 +597,9 @@ final class SteelSystemTests: XCTestCase {
         options.constraintFamilies = SteelConstraintFamilyLimits(freeBody: 3)
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
-        solver.snapshotConstraintStatus()
         try solver.stepChecked(&state, dt: 1.0 / 240)
         XCTAssertEqual(solver.constraintOverflow, [true, false])
         XCTAssertThrowsError(try solver.checkConstraintCapacity())
-        XCTAssertNoThrow(try solver.checkConstraintCapacity(snapshot: true))
         solver.resetHistory()
         XCTAssertNoThrow(try solver.checkConstraintCapacity())
     }

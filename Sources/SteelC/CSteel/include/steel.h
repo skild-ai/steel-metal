@@ -424,9 +424,10 @@ typedef struct steel_constraint_limits {
 } steel_constraint_limits;
 steel_status steel_sim_create_with_constraint_limits(const steel_model* model, const steel_sim_desc* desc,
     uint32_t colored, const steel_solver_overrides* options, const steel_constraint_limits* limits, steel_sim** out);
-steel_status steel_sim_snapshot_constraint_status(steel_sim* sim);
-steel_status steel_sim_check_constraint_capacity(steel_sim* sim, uint32_t snapshot);
-/* flags: one uint per world plus a final global entry. */
+/* Fails with STEEL_ERROR_CAPACITY if any world or the global entry has lost contacts or rows since
+   it was last reset. Call after the steps have completed (it synchronizes). */
+steel_status steel_sim_check_constraint_capacity(steel_sim* sim);
+/* flags: one uint per world plus a final global entry, kept until the world is reset. */
 steel_status steel_sim_constraint_overflow(steel_sim* sim, uint32_t* flags, uint32_t count);
 void steel_sim_destroy(steel_sim* sim);
 

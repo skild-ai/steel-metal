@@ -3,7 +3,6 @@ import Metal
 
 extension SteelResidentSolver {
     func clearConstraintFlags(_ worlds: [Int], global: Bool) {
-        capturedCapacity?.1.waitUntilCompleted()
         let flags = solver.constraintAccounting?.contents().assumingMemoryBound(to: UInt32.self)
         for w in worlds {
             (solver.bRunDiagnostics.contents() + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
@@ -22,58 +21,11 @@ extension SteelResidentSolver {
             flags?[model.worldCount] = 0
             if !stickyLegacyCapacity.isEmpty { stickyLegacyCapacity[model.worldCount] = 0 }
         }
-        if checkedCapacitySnapshot { capacityAfterReset = liveConstraintFlags() }
-    }
-
-    /// Copy live flags, run diagnostics and producer diagnostics in queue order.
-    public func snapshotConstraintStatus() throws {
-        let w = model.worldCount, size = (8 * w + 3) * 4
-        guard let copy = solver.device.makeBuffer(length: size, options: .storageModeShared),
-              let command = solver.queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() else {
-            throw SteelMetalRunError.commandBufferUnavailable
-        }
-        memset(copy.contents(), 0, size)
-        if !stickyLegacyCapacity.isEmpty {
-            stickyLegacyCapacity.withUnsafeBytes { copy.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        }
-        if let flags = solver.constraintAccounting {
-            blit.copy(from: flags, sourceOffset: 0, to: copy, destinationOffset: (w + 1) * 4, size: (w + 1) * 4)
-        }
-        blit.copy(from: solver.bRunDiagnostics, sourceOffset: 0, to: copy, destinationOffset: (2 * w + 2) * 4, size: w * 16)
-        if let guardBuffer = contactGuard?.diagnostics {
-            blit.copy(from: guardBuffer, sourceOffset: 0, to: copy, destinationOffset: (6 * w + 2) * 4, size: w * 8)
-        }
-        if let globalErrors = preparation?.errors {
-            blit.copy(from: globalErrors, sourceOffset: 0, to: copy, destinationOffset: size - 4, size: 4)
-        }
-        blit.endEncoding()
-        command.commit()
-        capturedCapacity = (copy, command)
-        checkedCapacitySnapshot = false
-        capacityAfterReset = nil
     }
 
     /// World entries followed by the global entry. Bits 0–2 name the row families;
     /// bit 3 names a dropped producer contact or a physical row-storage overflow.
-    public func constraintOverflow(snapshot: Bool = false) throws -> [UInt32] {
-        let w = model.worldCount
-        if snapshot {
-            guard let (copy, command) = capturedCapacity else {
-                throw SteelConfigurationError.unsupported("call snapshot_constraint_status before checking its snapshot")
-            }
-            checkedCapacitySnapshot = true
-            if let capacityAfterReset { return capacityAfterReset }
-            command.waitUntilCompleted()
-            if let error = command.error { throw error }
-            let words = copy.contents().assumingMemoryBound(to: UInt32.self)
-            let globalLoss = words[8 * w + 2] & 16 != 0 ? UInt32(8) : 0
-            var result = (0...w).map { words[$0] | words[w + 1 + $0] | globalLoss }
-            for i in 0..<w {
-                let r = 2 * w + 2 + 4 * i, c = 6 * w + 2 + 2 * i
-                if words[r] > words[r + 1] || words[c] != 0 { result[i] |= 8 }
-            }
-            return result
-        }
+    public func constraintOverflow() throws -> [UInt32] {
         try synchronize()
         return liveConstraintFlags()
     }
@@ -84,8 +36,8 @@ extension SteelResidentSolver {
         return (0...w).map { (flags?[$0] ?? 0) | (stickyLegacyCapacity.isEmpty ? 0 : stickyLegacyCapacity[$0]) }
     }
 
-    public func checkConstraintCapacity(snapshot: Bool = false) throws {
-        if try constraintOverflow(snapshot: snapshot).contains(where: { $0 != 0 }) {
+    public func checkConstraintCapacity() throws {
+        if try constraintOverflow().contains(where: { $0 != 0 }) {
             throw SteelConfigurationError.unsupported("constraint capacity exceeded: dropped contacts or constraint rows")
         }
     }

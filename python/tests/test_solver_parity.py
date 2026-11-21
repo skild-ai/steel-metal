@@ -783,28 +783,20 @@ def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, fami
 @pytest.mark.parametrize(("mode", "response", "family"), [
     ("serial", "immediate", "free_body"), ("colored", "propagation", "propagation"),
 ])
-def test_family_capacity_snapshot_and_reset(mode, response, family):
+def test_family_capacity_and_reset(mode, response, family):
     model = sm.free_box(height=.099)
     with sm.Sim(model, 2, preset="newton", solve_mode=mode, contact_response=response,
                 friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
         q = sim.joint_q.numpy().copy()
         q[1, 2] += 2
         sim.set_state(q)
-        with pytest.raises(RuntimeError, match="snapshot_constraint_status"):
-            sim.check_constraint_capacity(snapshot=True)
-        sim.snapshot_constraint_status()
+        sim.check_constraint_capacity()
         sim.step()
-        sim.check_constraint_capacity(snapshot=True)
         np.testing.assert_array_equal(sim.constraint_overflow, [True, False, False])
         with pytest.raises(sm.CapacityError, match="dropped contacts or constraint rows"):
             sim.check_constraint_capacity()
-        sim.snapshot_constraint_status()
         sim.reset()
         sim.check_constraint_capacity()
-        with pytest.raises(sm.CapacityError):
-            sim.check_constraint_capacity(snapshot=True)
-        sim.reset()
-        sim.check_constraint_capacity(snapshot=True)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])

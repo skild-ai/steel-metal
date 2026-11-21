@@ -354,8 +354,6 @@ public final class SteelCPUSolver {
     public internal(set) var rowCapacityUsage: [SteelRowCapacityUsage]
     var familyRequested: [SIMD3<Int>] = [], familyRetained: [SIMD3<Int>] = []
     public internal(set) var constraintOverflow: [Bool] = []
-    var constraintSnapshot: [Bool]?
-    var checkedConstraintSnapshot = false
     /// Global DOF → owning articulation (block responses need it).
     let articulationOfDof: [Int]
     /// Deterministic collision pair list (ground pairs then body-body pairs
@@ -635,24 +633,14 @@ public final class SteelCPUSolver {
 
     /// Clear persistent solver state while keeping the compiled model and
     /// allocations. Ordinary state edits deliberately preserve history.
-    public func snapshotConstraintStatus() {
-        constraintSnapshot = constraintOverflow
-        checkedConstraintSnapshot = false
-    }
-
-    public func checkConstraintCapacity(snapshot: Bool = false) throws {
-        if snapshot && constraintSnapshot == nil {
-            throw SteelConfigurationError.unsupported("call snapshotConstraintStatus before checking a snapshot")
-        }
-        if snapshot { checkedConstraintSnapshot = true }
-        if (snapshot ? constraintSnapshot! : constraintOverflow).contains(true) {
+    public func checkConstraintCapacity() throws {
+        if constraintOverflow.contains(true) {
             throw SteelConfigurationError.unsupported("constraint capacity exceeded: dropped contacts or constraint rows")
         }
     }
 
     public func resetHistory() {
         constraintOverflow = .init(repeating: false, count: model.worldCount + 1)
-        if checkedConstraintSnapshot { snapshotConstraintStatus() }
         invalidateMassMatrix()
         nativeFeatureSlots = Array(repeating: SteelContactFeatureSlots(), count: pairBodyA.count)
         for i in warmLambda.indices { warmLambda[i] = 0 }

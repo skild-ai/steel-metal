@@ -102,9 +102,6 @@ public final class SteelResidentSolver {
     let preparation: SteelDeviceContactPreparation?
     /// Per-world contact failure isolation (producer only).
     let contactGuard: SteelResidentContactGuard?
-    var capturedCapacity: (MTLBuffer, MTLCommandBuffer)?
-    var checkedCapacitySnapshot = false
-    var capacityAfterReset: [UInt32]?
     var stickyLegacyCapacity: [UInt32] = []
     /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: SteelDeviceMotionPublication

@@ -47,12 +47,10 @@ final class ColoredContactDetectionTests: XCTestCase {
         let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
         try advance(solver)
         XCTAssertEqual(solver.constraintOverflow(), [4, 0, 4])
-        try solver.snapshotConstraintStatus()
         solver.resetConstraintFlags(mask: [true, false, false])
         XCTAssertEqual(solver.constraintOverflow(), [0, 0, 4])
-        XCTAssertEqual(try solver.constraintOverflowSnapshot(), [4, 0, 4])
         solver.resetConstraintFlags(mask: [false, false, true])
-        XCTAssertEqual(try solver.constraintOverflowSnapshot(), [0, 0, 0])
+        XCTAssertEqual(solver.constraintOverflow(), [0, 0, 0])
     }
 
     private func compareFrame(_ solver: ColoredSolver, _ reference: ColoredSolver) throws {

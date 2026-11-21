@@ -3,29 +3,16 @@ import Foundation
 import SteelMetal
 
 extension SteelSimulation {
-    func snapshotConstraintStatus() throws {
-        if let colored { try colored.solver.snapshotConstraintStatus() }
-        else { try resident.snapshotConstraintStatus() }
+    func capacityFlags() throws -> [UInt32] {
+        if let colored { return colored.solver.constraintOverflow() }
+        return try resident.constraintOverflow()
     }
-
-    func capacityFlags(snapshot: Bool) throws -> [UInt32] {
-        if let colored {
-            return try snapshot ? colored.solver.constraintOverflowSnapshot() : colored.solver.constraintOverflow()
-        }
-        return try resident.constraintOverflow(snapshot: snapshot)
-    }
-
 }
 
-@_cdecl("steel_sim_snapshot_constraint_status")
-public func steelSnapshotConstraintStatus(_ sim: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(sim, SteelSimulation.self).snapshotConstraintStatus() }
-}
 @_cdecl("steel_sim_check_constraint_capacity")
-public func steelCheckConstraintCapacity(_ sim: OpaquePointer?, _ snapshot: UInt32) -> steel_status {
+public func steelCheckConstraintCapacity(_ sim: OpaquePointer?) -> steel_status {
     steelCall {
-        let solver = try unbox(sim, SteelSimulation.self)
-        let flags = try solver.capacityFlags(snapshot: snapshot != 0)
+        let flags = try unbox(sim, SteelSimulation.self).capacityFlags()
         let bad = flags.indices.filter { flags[$0] != 0 }
         if !bad.isEmpty {
             throw SteelCError(Int32(STEEL_ERROR_CAPACITY), "Steel capacity exceeded: dropped contacts or constraint rows in entries \(bad)")
@@ -37,7 +24,7 @@ public func steelConstraintOverflow(_ sim: OpaquePointer?, _ flags: UnsafeMutabl
     steelCall {
         let solver = try unbox(sim, SteelSimulation.self)
         guard let flags, Int(count) == solver.worlds + 1 else { throw SteelCError.invalid("expected worlds + 1 overflow flags") }
-        let values = try solver.capacityFlags(snapshot: false)
+        let values = try solver.capacityFlags()
         guard values.count == Int(count) else { throw SteelCError.invalid("the solver has \(values.count) overflow flags, expected \(count)") }
         flags.update(from: values, count: values.count)
     }
