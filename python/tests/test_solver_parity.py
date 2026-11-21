@@ -313,10 +313,16 @@ def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate
         sm.Sim(model, 1, solve_mode="colored", contact_response="immediate")
 
 
-def test_propagation_option_requires_propagation_dispatch():
+@pytest.mark.parametrize("option, value", [
+    ("propagation_same_articulation_rows", True), ("bilateral_preelimination", True),
+    ("bilateral_include_mimics", False), ("row_schedule", "phased"), ("row_schedule", "contact_then_internal"),
+    ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
+    ("sleep_skip_constraints", False),
+])
+def test_unprovided_newton_options_accept_only_their_default(option, value):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with pytest.raises(sm.InvalidArgumentError, match="propagation"):
-        sm.Sim(model, 1, propagation_same_articulation_rows=True)
+    with pytest.raises(sm.UnsupportedModelError, match=option):
+        sm.Sim(model, 1, contact_response="propagation", **{option: value})
 
 
 
@@ -563,7 +569,6 @@ def test_contact_observation_balances_weight(mode):
     ("serial", {"contact_warmstart": True}, "warmstart"),
     ("colored", {"velocity_iterations": 1}, "velocity_iterations"),
     ("colored", {"contact_compliance": True}, "torsion"),
-    ("colored", {"row_schedule": "phased"}, "row_schedule"),
 ])
 def test_torsion_rejects_incompatible_configuration(mode, option, reason):
     model = sm.Model(ground=sm.Ground()).add_articulation([

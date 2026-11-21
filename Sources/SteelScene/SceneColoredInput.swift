@@ -24,12 +24,6 @@ extension SceneCompiler {
         input.framesPerSecond = 1 / description.timing.frameDuration
         input.substeps = description.timing.substeps
         let solver = description.solver.options
-        if solver.enableBilateralPreelimination {
-            throw builder.fail(.solverOption, "solver", "serial bilateral projection")
-        }
-        if solver.propagationSameArticulationRows && description.solver.articulatedContactResponse != .propagation {
-            throw builder.fail(.solverOption, "solver", "same-articulation rows require propagation")
-        }
         input.iterations = solver.iterations
 
         // Joints go over tree by tree, parents first, then the loop closures.

@@ -89,7 +89,6 @@ public final class SteelMetalSolver {
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
-    private let compiledRowSchedule: SteelRowSchedule
     let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     let hasCompiledFrictionLoad: Bool
@@ -225,8 +224,6 @@ public final class SteelMetalSolver {
     let newtonWarmStore: MTLComputePipelineState?
     let frictionPatchFinishK: MTLComputePipelineState
     let response: MTLComputePipelineState
-    let prepareBilateral: MTLComputePipelineState?
-    let projectBilateral: MTLComputePipelineState?
     let prepareClosures: MTLComputePipelineState
     let velocityRhs: MTLComputePipelineState
     let contactTrees: MTLComputePipelineState?
@@ -351,11 +348,7 @@ public final class SteelMetalSolver {
         var freeRigidRolling: Float = -1
         var contactSharedAnchor: UInt32 = 0
         var contactFrictionSharedAnchor: UInt32 = 0
-        var propagationSameArticulationRows: UInt32 = 0
         var nesterovMomentum: UInt32 = 0
-        var bilateralPreElimination: UInt32 = 0
-        var preEliminateMimics: UInt32 = 0
-        var activeVelocityDrives: UInt32 = 0
         var hasBodyWrenches: UInt32 = 0
         var hasWorldGravity: UInt32 = 0
         var posesPublished: UInt32 = 0
@@ -394,7 +387,6 @@ public final class SteelMetalSolver {
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var mimicRecordIndices: [Int] = []
     var bMomentumHistory: MTLBuffer?
-    var bBilateralBlocks: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
     var bPairWrench: MTLBuffer
     var bPatchSupport: MTLBuffer
@@ -501,9 +493,6 @@ public final class SteelMetalSolver {
         if let reason = model.mimicUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if let reason = model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse) {
-            throw SteelConfigurationError.unsupported(reason)
-        }
         let torsion = model.hasContactTorsion
         if torsion {
             func valid(_ radii: [Float], count: Int) -> Bool {
@@ -548,7 +537,6 @@ public final class SteelMetalSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        compiledRowSchedule = options.rowSchedule
         compiledLateFriction = options.contactFrictionPositionIterations >= 0
         compiledCoupledFrictionMode = options.frictionModel.coupledMode
         observables = options.observables
@@ -574,12 +562,11 @@ public final class SteelMetalSolver {
         let packedDofs = model.dofCount / max(model.worldCount, 1)
         let widest = Int(model.articulationDofCount.max() ?? 0)
         // Newton point friction cannot use the direct wrench-tree accelerator.
-        let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal && options.rowSchedule == .interleaved
-            && !options.nesterovMomentum && !options.enableBilateralPreelimination
+        let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal
+            && !options.nesterovMomentum
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
             articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees && !hasKinematicBodies
-            && !options.enableBilateralPreelimination
             && ProcessInfo.processInfo.environment["STEEL_ROWS"] != "dense"
         // Independent narrow worlds can fill SIMD lanes with useful work.
         // Bound private velocity storage; wider articulations keep one SIMD
@@ -768,8 +755,7 @@ public final class SteelMetalSolver {
                 hasBreakableClosures: hasBreakableClosures,
                 hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
                 hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
-                hasNesterov: options.nesterovMomentum, rowSchedule: options.rowSchedule, lateFriction: options.contactFrictionPositionIterations >= 0,
-                hasBilateralProjection: options.enableBilateralPreelimination,
+                hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
                 hasKinematicRotation: !model.kinematicRotations.isEmpty,
                 hasFreeRotationFlow: model.freeRotationFlows.contains(true),
                 hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
@@ -829,8 +815,6 @@ public final class SteelMetalSolver {
         newtonWarmSeed = options.contactWarmStart && options.frictionModel != .steelMetal ? try pipeline("steel_newton_warm_seed") : nil
         frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
         response = try pipeline("steel_response")
-        prepareBilateral = options.enableBilateralPreelimination ? try pipeline("steel_prepare_bilateral") : nil
-        projectBilateral = options.enableBilateralPreelimination ? try pipeline("steel_project_bilateral") : nil
         prepareClosures = try pipeline("steel_prepare_closures")
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
@@ -1307,11 +1291,6 @@ public final class SteelMetalSolver {
         bRowDiag = makeZeros(count: rowsTotal, stride: 4)
         bClosureRowStart = makeZeros(count: model.closureBodyA.count, stride: 8)
         bClosureFactors = makeZeros(count: model.closureBodyA.count * 36, stride: 4)
-        if options.enableBilateralPreelimination {
-            // SteelBilateralBlock contains a count, row indices, a factor and response columns.
-            let rows = SteelModel.bilateralRowCapacity
-            bBilateralBlocks = makeZeros(count: model.articulationCount, stride: (1 + rows + rows * rows + rows * rowBlockDofs) * 4)
-        }
         if options.nesterovMomentum {
             bMomentumHistory = makeZeros(count: model.worldCount * maxRows * 2, stride: 4)
         }
@@ -1406,8 +1385,7 @@ public final class SteelMetalSolver {
         hasScaledGravity: Bool = false,
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
-        hasNesterov: Bool = false, rowSchedule: SteelRowSchedule = .interleaved, lateFriction: Bool = false,
-        hasBilateralProjection: Bool = false,
+        hasNesterov: Bool = false, lateFriction: Bool = false,
         hasKinematicRotation: Bool = false,
         hasFreeRotationFlow: Bool = false,
         hasCentroidalTranslation: Bool = false,
@@ -1433,7 +1411,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_FREE_CAP \(constraintFamilies?.freeBody ?? maxRows)\n"
             + "#define STEEL_PROP_CAP \(constraintFamilies?.effectivePropagation ?? maxRows)\n"
 
-            + "#define STEEL_ROW_SCHEDULE \(rowSchedule.rawValue)\n"
             + "#define STEEL_PRESCALE_JOINT_VELOCITIES \(hasVelocityLimits ? 1 : 0)\n"
             + "#define STEEL_DRIVE_VELOCITY_LIMITS \(hasLimitedDrive ? 1 : 0)\n"
             + "#define STEEL_PREDICT_CONTACTS \(predictsContacts ? 1 : 0)\n"
@@ -1466,8 +1443,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_MIMICS " + (hasMimics ? "1\n" : "0\n")
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
-            + "#define STEEL_BILATERAL_ROWS \(SteelModel.bilateralRowCapacity)\n"
-            + "#define STEEL_HAS_BILATERAL_PROJECTION " + (hasBilateralProjection ? "1\n" : "0\n")
             + "#define STEEL_HAS_FREE_ROTATION_FLOW "
             + (hasFreeRotationFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CENTROIDAL_TRANSLATION "
@@ -1532,10 +1507,7 @@ public final class SteelMetalSolver {
             budget.closureIterationsPerIteration)
         p.patchWrench = usesPatchWrenches ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
-        p.propagationSameArticulationRows = p.propagation != 0 && options.propagationSameArticulationRows ? 1 : 0
         p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
-        p.bilateralPreElimination = options.enableBilateralPreelimination ? 1 : 0
-        p.preEliminateMimics = options.bilateralPreeliminationIncludeMimics ? 1 : 0
         p.massLoad = max(options.massMatrixRelativeLoad, 0)
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
         p.limitGap = options.jointLimitActivationGap
@@ -1553,7 +1525,6 @@ public final class SteelMetalSolver {
         p.frictionCombine = UInt32(options.frictionCombine.rawValue)
         p.restitutionCombine = UInt32(options.restitutionCombine.rawValue)
         p.newtonIntegrator = options.integrator == .semiImplicitEuler ? 1 : 0
-        p.activeVelocityDrives = options.activeVelocityDrives ? 1 : 0
         p.hasBodyWrenches = readsBodyWrenches ? 1 : 0
         p.groundTorsional = model.groundAngularFriction.x
         p.groundAdhesion = model.groundAdhesion
@@ -1566,7 +1537,8 @@ public final class SteelMetalSolver {
         p.contactMargin = options.contactMargin
         p.contactGapGate = options.contactGapGate
         p.predictiveMax = options.speculativeContactGapMax ?? -1
-        p.sleepSkipConstraints = options.sleepEnabled && options.sleepSkipConstraints ? 1 : 0
+        // Sleeping islands skip their contact constraints (Newton's sleep_skip_constraints=true).
+        p.sleepSkipConstraints = options.sleepEnabled ? 1 : 0
         p.contactSpecScale = options.contactSpeculativeScale
         p.iterations = UInt32(budget.positionIterations)
         p.velocityIterations = UInt32(budget.velocityIterations)
@@ -2299,9 +2271,6 @@ public final class SteelMetalSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if options.rowSchedule != compiledRowSchedule {
-            throw SteelConfigurationError.unsupported("row_schedule is selected at solver construction")
-        }
         if options.contactFrictionPositionIterations >= 0 && !compiledLateFriction {
             throw SteelConfigurationError.unsupported("delayed friction must be enabled at solver construction")
         }
@@ -2314,14 +2283,8 @@ public final class SteelMetalSolver {
         if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if let reason = model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse) {
-            throw SteelConfigurationError.unsupported(reason)
-        }
         if options.nesterovMomentum && bMomentumHistory == nil {
             throw SteelConfigurationError.unsupported("nesterov_momentum must be enabled at solver construction")
-        }
-        if options.enableBilateralPreelimination && bBilateralBlocks == nil {
-            throw SteelConfigurationError.unsupported("enable_bilateral_preelimination must be enabled at solver construction")
         }
         guard articulatedContactResponse == .immediate else { return }
         let velocityBytes = ((model.maxWorldDofs * 4 + 15) / 16) * 16
@@ -3031,16 +2994,6 @@ public final class SteelMetalSolver {
         }
         try splitStage("Steel response")
 
-        if p.bilateralPreElimination != 0, let prepareBilateral, let bBilateralBlocks {
-            bindPositionParameters()
-            let buffers = [
-                bRowCount, bRowType, bRowBlockMeta, M("artWorld"), M("artDofStart"), M("artDofCount"),
-                M("artLStart"), bL, bRowJ, bBilateralBlocks,
-            ]
-            for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
-            enc.setBuffer(M("artRootIsFree"), offset: 0, index: 11)
-            dispatch(enc, prepareBilateral, threads: model.articulationCount)
-        }
 
         // K4 response + rhs.
         bindPositionParameters()
@@ -3065,7 +3018,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bQdWork, offset: 0, index: 19)
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
-        if let bBilateralBlocks { enc.setBuffer(bBilateralBlocks, offset: 0, index: 21) }
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
         dispatch(enc, response, threads: model.worldCount * maxRows)
         if !model.closureBodyA.isEmpty {
@@ -3249,12 +3201,6 @@ public final class SteelMetalSolver {
         }
         linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)
-        if p.bilateralPreElimination != 0, let projectBilateral, let bBilateralBlocks {
-            bindPositionParameters()
-            let buffers = [M("artDofStart"), M("artDofCount"), bBilateralBlocks, bRowJ, bRowRhs, bVOut]
-            for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
-            dispatch(enc, projectBilateral, threads: model.articulationCount)
-        }
         if !options.contactWarmStart {
             enc.setComputePipelineState(fillZero)
             enc.setBuffer(bWarmStore, offset: 0, index: 0)

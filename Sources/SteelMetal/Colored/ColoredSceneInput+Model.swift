@@ -24,9 +24,6 @@ extension ColoredSceneInput {
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
-        if solver.enableBilateralPreelimination {
-            throw ColoredSceneError.unsupported("serial bilateral projection")
-        }
         if let reason = model.mimicUnsupportedReason() {
             throw ColoredSceneError.unsupported(reason)
         }
@@ -42,8 +39,6 @@ extension ColoredSceneInput {
         // Where the model's forward kinematics puts every body, and how it moves.
         var poseOptions = solver
         // This helper evaluates only forward kinematics.
-        poseOptions.propagationSameArticulationRows = false
-        poseOptions.rowSchedule = .interleaved
         poseOptions.contactCompliance = false
         let states = SteelCPUSolver(model: model, options: poseOptions).worldBodyStates(state)
         let fields = model.initialArticulationGravities

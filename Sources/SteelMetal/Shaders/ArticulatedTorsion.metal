@@ -139,7 +139,7 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
 #if STEEL_FAMILY_CAPACITY
         int a = bodies[0], b = bodies[1];
         const int ja = a >= 0 ? bodyJoint[a] : -1, jb = b >= 0 ? bodyJoint[b] : -1;
-        bool propagated = P.propagation && (ja < 0 || jb < 0 || jointArt[ja] != jointArt[jb] || P.propagationSameArticulationRows);
+        bool propagated = P.propagation && (ja < 0 || jb < 0 || jointArt[ja] != jointArt[jb]);
         uint f = propagated ? 2u : 0u, cap = propagated ? STEEL_PROP_CAP : STEEL_DENSE_CAP;
         device atomic_uint* tally = accounting + P.worldCount + 1u + 3u * w + f;
         uint used = atomic_load_explicit(tally, memory_order_relaxed);

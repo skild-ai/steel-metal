@@ -104,7 +104,6 @@ public final class SteelCPUSolver {
     public internal(set) var model: SteelModel
     let contactTreeLayoutSupported: Bool
     private let supportsNesterovMomentum: Bool
-    private let supportsBilateralPreelimination: Bool
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     public var options: SteelOptions {
@@ -331,14 +330,6 @@ public final class SteelCPUSolver {
         case spin = 12
         /// An authored equality between two scalar joint coordinates.
         case mimic = 13
-
-        var phase: SteelSweepPhase {
-            switch self {
-            case .contact, .friction, .patchMoment, .patchTipping, .rolling, .spin: .contact
-            case .velocityLimit: .velocityLimit
-            default: .internalRows
-            }
-        }
     }
 
     var stepCounter = 0
@@ -455,10 +446,7 @@ public final class SteelCPUSolver {
         if options.nesterovMomentum && !supportsNesterovMomentum {
             return "nesterov_momentum must be enabled at solver construction"
         }
-        if options.enableBilateralPreelimination && !supportsBilateralPreelimination {
-            return "enable_bilateral_preelimination must be enabled at solver construction"
-        }
-        return model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse)
+        return nil
     }
 
     /// Throws `SteelConfigurationError.unsupported` for a model the
@@ -484,11 +472,6 @@ public final class SteelCPUSolver {
         if let reason = model.serialOptionsUnsupportedReason(options, response: configuration.articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if let reason = model.bilateralPreeliminationFallbackReason(
-            options, response: configuration.articulatedContactResponse
-        ) {
-            throw SteelConfigurationError.unsupported(reason)
-        }
         self.init(
             model: model, options: options, capacity: capacity,
             contactStorage: contactStorage,
@@ -512,22 +495,18 @@ public final class SteelCPUSolver {
                 || model.propagationUnsupportedReason() == nil,
             model.propagationUnsupportedReason() ?? "")
         if let reason = model.mimicUnsupportedReason() { preconditionFailure(reason) }
-        if let reason = model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse) {
-            preconditionFailure(reason)
-        }
         precondition(
             model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) == nil,
             model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) ?? "")
         self.articulatedContactResponse = articulatedContactResponse
         supportsNesterovMomentum = options.nesterovMomentum
-        supportsBilateralPreelimination = options.enableBilateralPreelimination
         propagationDofJoint = articulatedContactResponse == .propagation ? model.dofJoint : []
         propagationDofParent = articulatedContactResponse == .propagation ? model.dofParentLocal : []
         self.model = model
         hasContactAdhesion = model.hasContactAdhesion
         hasContactTorsion = model.hasContactTorsion
         contactTreeLayoutSupported = steelSupportsContactTreeLayout(model)
-            && !options.nesterovMomentum && !options.enableBilateralPreelimination
+            && !options.nesterovMomentum
         let kineticArts = model.scalarKineticArticulations
         scalarDriftArts = kineticArts
         scalarDriftJoints = (0..<model.jointCount).filter { j in

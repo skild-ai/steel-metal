@@ -172,7 +172,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
-            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -208,14 +208,6 @@ public enum ColoredScenePacker {
             throw ColoredSceneError.unsupported("update_mass_matrix_interval requires a positive 32-bit integer")
         }
         var joints = input.joints
-        if options.propagationSameArticulationRows {
-            guard !options.momentum else {
-                throw ColoredSceneError.unsupported("Nesterov momentum with same-articulation propagation rows")
-            }
-            guard input.closures.isEmpty && joints.allSatisfy({ $0.articulation >= 0 }) else {
-                throw ColoredSceneError.unsupported("loop closures with same-articulation propagation rows")
-            }
-        }
         guard joints.allSatisfy({ $0.articulation < 0 || $0.loopEnabled }) else {
             throw ColoredSceneError.unsupported("disabling an articulation tree joint")
         }
@@ -739,12 +731,12 @@ public enum ColoredScenePacker {
             guard !articulations.isEmpty else { throw ColoredSceneError.unsupported(SteelContactTorsion.needsArticulation) }
             if let reason = SteelContactTorsion.unsupportedReason(
                 fixedNormal: options.frictionMode == .fixedNormal, adhesive: adhesive,
-                compliant: options.compliance, schedule: options.rowSchedule, propagation: true,
+                compliant: options.compliance, propagation: true,
                 iterations: iterations, velocityIterations: options.velocityIterations) { throw ColoredSceneError.unsupported(reason) }
 
             // A material edit can move the radius to another shape. Reserve a diagnostic only
             // if two different movable links of a tree carry collision shapes.
-            if !options.propagationSameArticulationRows {
+            do {
                 var firstBody: [Int: Int] = [:]
                 for shape in shapes.prefix(copyShapes) where shape.body >= 0 && bodyKind[shape.body] == BodyKind.link {
                     let art = bodyArticulation[shape.body]
@@ -1066,9 +1058,6 @@ public enum ColoredScenePacker {
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         let anchorRecords = anchorBeta > 0 ? maxContacts : capacity.anchorHash
         let colorsEveryStep = options.propagationColorOrder != .contact || options.deterministic == .runToRun
-        if options.propagationColorOrder == .rotating && maxContacts >= 1_048_583 {
-            throw ColoredSceneError.unsupported("rotating contact order requires capacity below 1048583 contacts")
-        }
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
         for (name, words) in [
@@ -1161,7 +1150,6 @@ public enum ColoredScenePacker {
             "OBSERVE": observe ? 1 : 0, "OBS_CONTACT": options.observables.contains(.contactForce) ? 1 : 0,
             "DOBS": Double(denseObservationOffset),
             "PRESCRIBED_JOINTS": links.isEmpty ? 0 : 1,
-            "SAME_ART_PROPAGATION": options.propagationSameArticulationRows ? 1 : 0,
             "DENSE_CONE": denseCone ? 1 : 0, "DCONE": Double(denseConeOffset),
             "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits),
             "WH": Double(capacity.warmStartHash),
@@ -1175,7 +1163,7 @@ public enum ColoredScenePacker {
             // Threads of the prepare threadgroup, and keys per contact-sort block.
             "PWG": 1024, "CSB": 1024,
             "CTI": options.contactsThenJoints ? 1 : 0,
-            "SLEEP": options.sleeping ? 1 : 0, "SKIP_SLEEP_CONSTRAINTS": options.sleepSkipConstraints ? 1 : 0, "REQUIRE_SLEEP_SUPPORT": options.sleepRequiresPhysicalSupport ? 1 : 0, "F_SLEEP_LIN": options.sleepLinearThreshold,
+            "SLEEP": options.sleeping ? 1 : 0, "REQUIRE_SLEEP_SUPPORT": options.sleepRequiresPhysicalSupport ? 1 : 0, "F_SLEEP_LIN": options.sleepLinearThreshold,
             "F_SLEEP_ANG": options.sleepAngularThreshold, "F_SLEEP_TIME": options.sleepQuietTime,
             "DRIVE_ROWS": options.driveRows ? 1 : 0,
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
@@ -1423,7 +1411,7 @@ public enum ColoredScenePacker {
         packed.runtimeOptions.contactSpeculativeScale = Float(options.speculativeScale)
         packed.runtimeOptions.contactGapGate = Float(options.gapGate)
         packed.runtimeOptions.contactFrictionGapMax = Float(options.frictionGapMax)
-        packed.runtimeOptions.activeVelocityDrives = options.activeVelocityDrives
+        packed.constants["VEL_DRIVE_ACTIVE"] = options.activeVelocityDrives ? 1 : 0
         return packed
     }
 

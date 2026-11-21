@@ -93,38 +93,6 @@ final class SteelSerialConstraintParityTests: XCTestCase {
         XCTAssertEqual(result.metal.rowCapacityUsage[0].emitted, 5)
     }
 
-    func testSameArticulationPropagationUsesExactCrossResponse() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        let x = F3(1, 0, 0)
-        let root = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: x, armature: 0)
-        let slide = SteelJoint(type: .prismatic, parent: 0, child: 1, axis: x, armature: 0)
-        let chain = SteelArticulation(bodies: [body, body], joints: [root, slide])
-        let fixed = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .fixed, parent: -1, child: 0)])
-        let separate = SteelArticulation(bodies: [body], joints: [root])
-        // Fixed-only trees deliberately separate the active articulation indices.
-        var model = SteelModel(articulations: [chain, fixed, fixed, fixed, fixed, separate], worlds: 1, gravity: .zero)
-        model.contactBodyOfShape = [0, 1, 6, -1]
-        var initial = SteelState(model: model)
-        initial.qd = [0.5, -1, -0.8]
-        var contacts = RigidContactStream(capacity: 2)
-        for (a, b, normal) in [(0, 1, x), (2, 3, -x)] {
-            contacts.append(
-                RigidContactRecord(
-                    shapeA: Int32(a), shapeB: Int32(b), worldIndex: 0, pointA: .zero, thicknessA: 0,
-                    pointB: .zero, thicknessB: 0, normal: normal, friction: 0),
-                material: RigidContactMaterial(restitution: 0))
-        }
-        var options = SteelOptions.newtonSteel
-        options.iterations = 1
-        options.frictionEnabled = false
-        options.propagationSameArticulationRows = true
-        let result = try compare(model, options: options, initial: initial, configuration: .propagation, contacts: contacts)
-        XCTAssertTrue(result.cpu.rows[0].isPropagation[0])
-        XCTAssertEqual(result.state.qd[0], 0, accuracy: 1e-4)
-        XCTAssertEqual(result.state.qd[1], 0, accuracy: 1e-4)
-        XCTAssertEqual(result.state.qd[2], 0, accuracy: 1e-4)
-    }
-
     func testNesterovExtrapolatesCoupledRowsAfterTwoSweeps() throws {
         var model = slideChain([F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)])
         model.mimicConstraints = [mimic(1, 0), mimic(2, 1)]
@@ -150,74 +118,6 @@ final class SteelSerialConstraintParityTests: XCTestCase {
                 XCTAssertEqual(v, reference, accuracy: 3e-6)
             }
         }
-    }
-
-    func testBilateralProjectionActsOnPredictorBeforeAnySweep() throws {
-        let hinge = SteelLoopClosure(bodyA: 0, bodyB: 2, rA: .zero, rB: .zero, lockRotation: false)
-        var model = slideChain([F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)], closures: [hinge])
-        model.mimicConstraints = [mimic(1, 0)]
-        var initial = SteelState(model: model)
-        initial.qd = [1, 2, -1]
-        var options = SteelOptions.newtonSteel
-        options.iterations = 0
-        options.enableBilateralPreelimination = true
-        options.bilateralPreeliminationIncludeMimics = false
-        let closureOnly = try compare(model, options: options, initial: initial)
-        XCTAssertEqual(closureOnly.state.qd[0], 1, accuracy: 1e-5)
-        XCTAssertLessThan(abs(closureOnly.state.qd[1]) + abs(closureOnly.state.qd[2]), 0.004)
-        options.bilateralPreeliminationIncludeMimics = true
-        let combined = try compare(model, options: options, initial: initial)
-        XCTAssertLessThan(combined.state.qd.reduce(0) { $0 + abs($1) }, 0.02)
-    }
-    func testBilateralProjectionCorrectsContactResponse() throws {
-        for separateRoots in [false, true] {
-            var model = slideChain([F3(1, 0, 0), F3(0, 1, 0)], separateRoots: separateRoots)
-            model.mimicConstraints = [mimic(1, 0)]
-            model.contactBodyOfShape = [separateRoots ? 0 : 1, -1]
-            var initial = SteelState(model: model)
-            initial.qd = [-1, -1]
-            var contacts = RigidContactStream(capacity: 1)
-            contacts.append(
-                RigidContactRecord(
-                    shapeA: 0, shapeB: 1, worldIndex: 0, pointA: .zero, thicknessA: 0,
-                    pointB: .zero, thicknessB: 0, normal: F3(-1, 0, 0), friction: 0),
-                material: RigidContactMaterial(restitution: 0))
-            var options = SteelOptions.newtonSteel
-            options.iterations = 1
-            options.frictionEnabled = false
-            let original = try compare(model, options: options, initial: initial, contacts: contacts).state
-            XCTAssertLessThan(original.qd[1], -0.99)
-            options.enableBilateralPreelimination = true
-            let projected = try compare(model, options: options, initial: initial, contacts: contacts).state
-            XCTAssertLessThan(abs(projected.qd[0]), 1e-4)
-            XCTAssertLessThan(abs(projected.qd[1]), 0.005)
-        }
-    }
-
-    func testCPUMutableProjectionOptionsRejectIncompatibleSchedule() throws {
-        var model = slideChain([F3(1, 0, 0), F3(0, 1, 0)])
-        model.mimicConstraints = [mimic(1, 0)]
-        var state = SteelState(model: model)
-        var options = SteelOptions.newtonSteel
-        let ordinary = SteelCPUSolver(model: model, options: options)
-        ordinary.options.enableBilateralPreelimination = true
-        XCTAssertThrowsError(try ordinary.stepChecked(&state, dt: 1 / 240)) { error in
-            guard case SteelConfigurationError.unsupported(let reason) = error else {
-                return XCTFail("unexpected configuration error \(error)")
-            }
-            XCTAssertTrue(reason.contains("construction"))
-        }
-        options.enableBilateralPreelimination = true
-        let projected = SteelCPUSolver(model: model, options: options)
-        projected.options.velocityIterations = 1
-        XCTAssertThrowsError(try projected.stepChecked(&state, dt: 1 / 240)) { error in
-            guard case SteelConfigurationError.unsupported(let reason) = error else {
-                return XCTFail("unexpected configuration error \(error)")
-            }
-            XCTAssertTrue(reason.contains("no velocity iterations"))
-        }
-        projected.options.velocityIterations = 0
-        XCTAssertNoThrow(try projected.stepChecked(&state, dt: 1 / 240))
     }
 
 }

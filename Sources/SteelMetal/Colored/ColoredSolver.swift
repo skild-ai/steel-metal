@@ -1754,7 +1754,7 @@ public final class ColoredSolver {
         block.contactGap = min(runtimeOptions.contactGapGate, .greatestFiniteMagnitude)
         block.frictionGap = min(max(runtimeOptions.contactFrictionGapMax, -.greatestFiniteMagnitude), .greatestFiniteMagnitude)
         block.freeSpeedLimits = hasFreeSpeedLimits ? 1 : 0
-        block.activeVelocityDrives = runtimeOptions.activeVelocityDrives ? 1 : 0
+        block.activeVelocityDrives = scene.constants["VEL_DRIVE_ACTIVE"] == 1 ? 1 : 0
         block.maxDepenetration = scene.settings.maxDepenetration
         block.gravity = SIMD4(gravity, usesAuthoredGravity ? -1 : (worldGravities.isEmpty ? 0 : 1))
         block.warmStartScale = runtimeOptions.contactWarmStart ? runtimeOptions.contactWarmStartDecay : 0

@@ -62,24 +62,8 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
     public var description: String { articulatedContactResponse.rawValue }
 }
 
-enum SteelSweepPhase: Int { case internalRows, contact, velocityLimit }
-
-extension SteelRowSchedule {
-    func phase(sweep: Int, iterations: Int) -> (iteration: Int, phase: SteelSweepPhase?) {
-        switch self {
-        case .interleaved: return (sweep, nil)
-        case .contactThenInternal:
-            if sweep < iterations { return (sweep, .contact) }
-            let tail = sweep - iterations
-            return (tail / 2, tail.isMultiple(of: 2) ? .internalRows : .velocityLimit)
-        case .phased:
-            return (sweep / 3, SteelSweepPhase(rawValue: sweep % 3))
-        }
-    }
-}
 
 extension SteelModel {
-    static let bilateralRowCapacity = 8
 
     /// Newton classifies only a single world-rooted FREE joint as a free rigid body.
     func usesFreeRigidContactRoute(body: Int) -> Bool {
@@ -127,17 +111,6 @@ extension SteelModel {
             || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {
             return "external angular friction requires finite, nonnegative coefficients per shape"
         }
-        if options.rowSchedule != .interleaved {
-            if options.contactCompliance || hasContactTorsion || options.nesterovMomentum {
-                return "contact compliance, articulated contact torsion and Nesterov momentum require row_schedule=interleaved"
-            }
-            if options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil
-                || groundAngularFriction != .zero || bodyAngularFriction.contains(where: { $0 != .zero })
-                || staticAngularFriction.contains(where: { $0 != .zero })
-                || contactShapeAngularFriction.contains(where: { $0 != .zero }) {
-                return "free-rigid angular friction requires row_schedule=interleaved"
-            }
-        }
         func invalidGap(_ value: Float?) -> Bool { value.map { !$0.isFinite || $0 < 0 } ?? false }
         if (!bodyContactGaps.isEmpty && bodyContactGaps.count != bodyCount)
             || (!staticContactGaps.isEmpty && staticContactGaps.count != staticShapes.count)
@@ -165,50 +138,6 @@ extension SteelModel {
         }
         if options.nesterovMomentum && response != .immediate {
             return "nesterov_momentum requires articulated_contact_response='immediate'"
-        }
-        if options.propagationSameArticulationRows && response != .propagation {
-            return "propagation_same_articulation_rows requires articulated_contact_response='propagation'"
-        }
-        return nil
-    }
-
-    /// A requested pre-elimination that falls back to the ordinary bilateral sweep.
-    public func bilateralPreeliminationFallbackReason(
-        _ options: SteelOptions, response: SteelArticulatedContactResponse
-    ) -> String? {
-        if !options.enableBilateralPreelimination { return nil }
-        if closureBodyA.isEmpty && (!options.bilateralPreeliminationIncludeMimics || mimicConstraints.isEmpty) {
-            return nil
-        }
-        if response != .immediate || options.velocityIterations > 0 {
-            return "enable_bilateral_preelimination requires immediate response and no velocity iterations"
-        }
-        if options.integrator != .semiImplicitEuler || options.impactModel != .steelBias {
-            return "enable_bilateral_preelimination requires Newton integration and impact bias"
-        }
-        let dofJoint = dofJoint
-        var rows = [Int](repeating: 0, count: articulationCount)
-        if options.bilateralPreeliminationIncludeMimics {
-            for mimic in mimicConstraints {
-                let a = jointArticulation[Int(dofJoint[mimic.followerDof])]
-                let b = jointArticulation[Int(dofJoint[mimic.leaderDof])]
-                guard a == b else { return "pre-eliminated mimic rows require a shared mass factor" }
-                rows[Int(a)] += 1
-            }
-        }
-        for c in closureBodyA.indices {
-            let parent = Int(closureBodyA[c]), child = Int(closureBodyB[c])
-            guard parent >= 0, bodyMotionParameters[parent].w == 0,
-                jointArticulation[parent] == jointArticulation[child] else {
-                return "pre-eliminated loop closures require both endpoints in the same dynamic articulation"
-            }
-            guard closureArmature[c] == 0, closureDamping[c] == 0 else {
-                return "pre-elimination and Steel Metal's physical loop rotor extension cannot be combined"
-            }
-            rows[Int(jointArticulation[child])] += closureLockRotation[c] != 0 ? 6 : (closureHingeAxisA[c] == .zero ? 3 : 5)
-        }
-        if rows.contains(where: { $0 > Self.bilateralRowCapacity }) {
-            return "enable_bilateral_preelimination supports up to \(Self.bilateralRowCapacity) bilateral rows per articulation"
         }
         return nil
     }

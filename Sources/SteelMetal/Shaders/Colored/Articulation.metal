@@ -208,7 +208,6 @@ struct Articulations {
     bool node_asleep(int node) const { return SLEEP == 1u && node >= 0 && art[A_SLP + uint(node) * 4u + 1u] > 0.5f; }
     // The first transition after reset still needs one solve for its cached reaction.
     bool node_solve_asleep(int node) const {
-        if (!SKIP_SLEEP_CONSTRAINTS) return false;
         return node_asleep(node);
     }
 
@@ -1110,46 +1109,6 @@ struct Articulations {
         }
     }
 
-#if SAME_ART_PROPAGATION
-    // Project a COM wrench onto the joints on this endpoint's root path.
-    void add_generalized_wrench(uint link, Spatial wrench, uint first_dof, thread float* tau) const {
-        for (int l = int(link); l >= 0; l = link_parent(uint(l))) {
-            const uint k = uint(l);
-            for (uint r = 0; r < link_dof_count(k); r++) {
-                tau[link_dof(k) + r - first_dof] += dot(motion_column(k, r), wrench);
-            }
-            wrench = shift_force(wrench, arm_from_parent(k));
-        }
-    }
-
-    Spatial endpoint_response(uint link, uint first_dof, thread const float* rates) const {
-        const float3 centre = load3(block(link) + link_centre);
-        Spatial result = spatial_zero();
-        for (int l = int(link); l >= 0; l = link_parent(uint(l))) {
-            const uint k = uint(l);
-            const float3 arm = centre - load3(block(k) + link_centre);
-            for (uint r = 0; r < link_dof_count(k); r++) {
-                result = result + shift_motion(motion_column(k, r), arm) * rates[link_dof(k) + r - first_dof];
-            }
-        }
-        return result;
-    }
-
-    // Apply both sides of one contact through the same mass factor. Each endpoint sees the
-    // response to both wrenches, including the cross response through their shared joints.
-    void respond_pair(uint a, int link_a, int link_b, Spatial wa, Spatial wb,
-                      thread Twist& answer_a, thread Twist& answer_b) const {
-        const uint first = articulation(a).z;
-        float tau[NDA] = {}, rates[NDA];
-        if (link_a >= 0) add_generalized_wrench(uint(link_a), wa, first, tau);
-        if (link_b >= 0) add_generalized_wrench(uint(link_b), wb, first, tau);
-        solve_generalized(a, tau, rates);
-        const Spatial da = link_a < 0 ? spatial_zero() : endpoint_response(uint(link_a), first, rates);
-        const Spatial db = link_b < 0 ? spatial_zero() : endpoint_response(uint(link_b), first, rates);
-        answer_a = Twist{da.linear, da.angular};
-        answer_b = Twist{db.linear, db.angular};
-    }
-#endif
 };
 
 // Re-evaluate COM twists at the published coordinates and rates. This query uses a private

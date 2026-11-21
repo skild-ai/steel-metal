@@ -101,7 +101,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
     /// bit from run to run.
     func testOrderedColorsShareNoBodyAndRepeatRunToRun() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for order in [SteelPropagationColorOrder.longestFirst, .rotating, .contact] {
+        for order in [SteelPropagationColorOrder.contact] {
             let input = try pile {
                 $0.deterministic = .runToRun
                 $0.propagationColorOrder = order

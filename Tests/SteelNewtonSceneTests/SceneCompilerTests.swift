@@ -189,11 +189,8 @@ final class SceneCompilerTests: XCTestCase {
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
                 s["sleep_quiet_time"] = 0.25
-                s["sleep_skip_constraints"] = false
                 s["joint_limit_activation_gap"] = 0.125
                 s["contact_gap_gate"] = 0.002
-                s["row_schedule"] = "phased"
-                s["propagation_color_order"] = "rotating"
                 s["fuse_joint_velocity_limits"] = false
                 s["update_mass_matrix_interval"] = 4
             }
@@ -203,13 +200,10 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
         XCTAssertEqual(c.options.sleepSteps, 60)
-        XCTAssertFalse(c.options.sleepSkipConstraints)
         XCTAssertFalse(c.options.fuseJointVelocityLimits)
         XCTAssertEqual(c.options.jointLimitActivationGap, 0.125)
         XCTAssertEqual(c.options.jointLimitActivationSpeedScale, 0)
         XCTAssertEqual(c.options.contactGapGate, 0.002)
-        XCTAssertEqual(c.options.rowSchedule, .phased)
-        XCTAssertEqual(c.options.propagationColorOrder, .rotating)
         XCTAssertEqual(c.options.massMatrixInterval, 4)
     }
 
@@ -632,7 +626,6 @@ final class SceneCompilerTests: XCTestCase {
         let cases: [(JSON, SteelPropagationColorOrder)] = [
             ([:], .native), (["solve_mode": "serial"], .native), (["solve_mode": "colored"], .contact),
             (["contact_response": "propagation_colored"], .contact), (["propagation_color_order": "contact"], .contact),
-            (["solve_mode": "colored", "propagation_color_order": "rotating"], .rotating),
         ]
         for (settings, expected) in cases {
             let source = try scene("box_drop") { $0["solver"] = settings }
@@ -697,58 +690,6 @@ final class SceneCompilerTests: XCTestCase {
                 }
             }
         }
-    }
-
-    func testColoredSameArticulationPropagationRetainsExplicitSceneOption() throws {
-        let url = ColoredFixtures.scene("load_friction")
-        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON
-        Self.edit(&json, "solver") {
-            $0["solve_mode"] = "colored"
-            $0["articulated_contact_response"] = "propagation"
-            $0["propagation_same_articulation_rows"] = true
-        }
-        let scene = try SteelScene.load(
-            json: JSONSerialization.data(withJSONObject: json),
-            bin: Data(contentsOf: url.appendingPathComponent("scene.bin")), folder: url)
-        let direct = try ColoredSceneInput(newtonScene: scene)
-        XCTAssertTrue(direct.options.propagationSameArticulationRows)
-        let description = try NewtonSceneConversion.description(of: scene, acceptsColoredSolveMode: true).description
-        let converted = try SceneCompiler.coloredInput(description)
-        XCTAssertTrue(converted.options.propagationSameArticulationRows)
-        XCTAssertNoThrow(try ColoredScenePacker.pack(direct))
-
-        Self.edit(&json, "solver") { $0.removeValue(forKey: "articulated_contact_response") }
-        let inferred = try SteelScene.load(
-            json: JSONSerialization.data(withJSONObject: json),
-            bin: Data(contentsOf: url.appendingPathComponent("scene.bin")), folder: url)
-        XCTAssertTrue(try ColoredSceneInput(newtonScene: inferred).options.propagationSameArticulationRows)
-    }
-
-    func testBilateralProjectionPreservesNewtonArticulationWithSeveralRoots() throws {
-        let compiled = try compile("chain") { json in
-            Self.setArray(&json, "joints", "parent", 2, -1)
-            Self.edit(&json, "joints") {
-                $0["mimic_joint"] = [-1, -1, 1, -1]
-                $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
-            }
-            Self.edit(&json, "solver") { $0["enable_bilateral_preelimination"] = true }
-        }
-        XCTAssertTrue(compiled.options.enableBilateralPreelimination)
-        XCTAssertEqual(compiled.model.articulationCount, 1)
-        XCTAssertEqual(compiled.model.jointParent.filter { $0 == -1 }.count, 2)
-        XCTAssertEqual(compiled.model.mimicConstraints.count, 1)
-    }
-
-    func testNewtonLoopToWorldReportsPreEliminationFallback() throws {
-        let url = ColoredFixtures.scene("linkages")
-        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON
-        Self.edit(&json, "solver") { $0["enable_bilateral_preelimination"] = true }
-        let scene = try SteelScene.load(
-            json: JSONSerialization.data(withJSONObject: json),
-            bin: Data(contentsOf: url.appendingPathComponent("scene.bin")), folder: url)
-        let compiled = try SceneCompiler.compile(scene)
-        XCTAssertFalse(compiled.options.enableBilateralPreelimination)
-        XCTAssertEqual(compiled.issues.map(\.location), ["solver.enable_bilateral_preelimination"])
     }
 
     func testNewtonLegacyMimicsReplaceJointOwnedRows() throws {
@@ -837,8 +778,29 @@ final class SceneCompilerTests: XCTestCase {
             }
         }
         try rejects("friction_mode", "invalid_cone")
-        try rejects("row_schedule", "joints_only")
-        try rejects("propagation_color_order", "random")
+        // Options Steel does not provide accept only Newton's default.
+        for (key, value) in [("row_schedule", "phased" as Any), ("row_schedule", "contact_then_internal"),
+                             ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
+                             ("sleep_skip_constraints", false), ("velocity_drive_mode", "active"),
+                             ("enable_bilateral_preelimination", true), ("bilateral_preelimination_include_mimics", false),
+                             ("propagation_same_articulation_rows", true)] {
+            try rejects(key, value)
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = value } }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: source)) { error in
+                XCTAssertTrue(String(describing: error).contains(key), "\(error)")
+            }
+        }
+        let defaults = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["row_schedule"] = "interleaved"
+                $0["propagation_color_order"] = "contact"
+                $0["sleep_skip_constraints"] = true
+                $0["velocity_drive_mode"] = "freeze"
+                $0["enable_bilateral_preelimination"] = false
+                $0["propagation_same_articulation_rows"] = false
+            }
+        }
+        XCTAssertEqual(defaults.options.propagationColorOrder, .contact)
         try rejects("contact_gap_gate", -0.1)
         try rejects("joint_limit_activation_gap", -0.1)
         try rejects("contact_warmstart_decay", -0.5)
@@ -859,7 +821,6 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertTrue(warm.options.contactWarmStart)
         XCTAssertEqual(warm.options.contactWarmStartDecay, 0.25)
         XCTAssertEqual(warm.options.contactFrictionGapMax, -0.002)
-        try rejects("propagation_same_articulation_rows", true)
         try assertRejects("box_drop", .solverOption) { json in
             Self.edit(&json, "solver") {
                 $0["articulated_contact_response"] = "propagation"

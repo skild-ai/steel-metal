@@ -45,14 +45,10 @@ extension steel_solver_overrides {
             }
             options.fuseJointVelocityLimits = fuse_joint_velocity_limits != 0
         }
-        if row_schedule != -1 {
-            guard let schedule = SteelRowSchedule(rawValue: row_schedule) else { throw SteelCError.invalid("invalid row_schedule") }
-            options.rowSchedule = schedule
-        }
-        if propagation_color_order != -1 {
-            guard let order = SteelPropagationColorOrder(rawValue: propagation_color_order) else { throw SteelCError.invalid("invalid propagation_color_order") }
-            options.propagationColorOrder = order
-        }
+        // Newton's other row schedules and color orders are not provided.
+        try steelRequireDefault("row_schedule", row_schedule == -1 || row_schedule == 0, "interleaved (0)")
+        try steelRequireDefault("propagation_color_order", propagation_color_order == -1 || propagation_color_order == 0, "contact (0)")
+        if propagation_color_order == 0 { options.propagationColorOrder = .contact }
         if !joint_limit_activation_gap.isNaN {
             guard joint_limit_activation_gap >= 0 else { throw SteelCError.invalid("joint_limit_activation_gap must be nonnegative") }
             options.jointLimitActivationGap = joint_limit_activation_gap
@@ -64,12 +60,7 @@ extension steel_solver_overrides {
             }
             options.contactGapGate = contact_gap_gate
         }
-        if sleep_skip_constraints != -1 {
-            guard sleep_skip_constraints == 0 || sleep_skip_constraints == 1 else {
-                throw SteelCError.invalid("sleep_skip_constraints must be zero or one")
-            }
-            options.sleepSkipConstraints = sleep_skip_constraints != 0
-        }
+        try steelRequireDefault("sleep_skip_constraints", sleep_skip_constraints == -1 || sleep_skip_constraints == 1, "1")
         if !free_rigid_torsional_friction.isNaN {
             guard free_rigid_torsional_friction.isFinite && free_rigid_torsional_friction >= 0 else {
                 throw SteelCError.invalid("invalid free_rigid_torsional_friction")
@@ -183,15 +174,11 @@ extension steel_sim_desc {
         options.sleepLinearSpeed = try speed(sleep_linear_speed, preset: options.sleepLinearSpeed)
         options.sleepAngularSpeed = try speed(sleep_angular_speed, preset: options.sleepAngularSpeed)
         options.nesterovMomentum = try flag(nesterov, preset: options.nesterovMomentum)
-        options.enableBilateralPreelimination = try flag(
-            bilateral_preelimination, preset: options.enableBilateralPreelimination)
-        options.bilateralPreeliminationIncludeMimics = try flag(
-            bilateral_include_mimics, preset: options.bilateralPreeliminationIncludeMimics)
-        options.propagationSameArticulationRows = try flag(
-            propagation_same_articulation_rows, preset: options.propagationSameArticulationRows)
-        if options.propagationSameArticulationRows && response != .propagation {
-            throw SteelCError.invalid("propagation_same_articulation_rows requires the propagation contact response")
-        }
+        // Bilateral pre-elimination and same-articulation propagation rows are not provided.
+        try steelRequireDefault("bilateral_preelimination", try !flag(bilateral_preelimination, preset: false), "0")
+        try steelRequireDefault("bilateral_include_mimics", try flag(bilateral_include_mimics, preset: true), "1")
+        try steelRequireDefault("propagation_same_articulation_rows",
+                                try !flag(propagation_same_articulation_rows, preset: false), "0")
         return (response, options)
     }
 }

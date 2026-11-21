@@ -2015,10 +2015,10 @@ struct Solve {
     void sweep_colors(uint worker, uint mode, uint first, uint color_count, uint iteration, uint phase) {
         const uint colors = phase == phase_joints ? 0u : color_count;
         const uint first_batch = exact_colors;
-        const uint limit = SAME_ART_PROPAGATION ? min(first_batch, colors) : colors;
+        const uint limit = colors;
         for (uint color = first; color < NCOL && color < limit; color++) {
             const uint begin = color_start[color], end = color_start[color + 1u];
-            if (BIG == 0u && WIDE == 0u && TORS == 0u && SAME_ART_PROPAGATION == 0u
+            if (BIG == 0u && WIDE == 0u && TORS == 0u
                 && color > first && color < first_batch && begin == end) continue;
             for (uint slot = begin + worker; slot < end; slot += solve_threads) {
                 solve_row(slot_at(slot), mode, iteration);
@@ -2038,21 +2038,6 @@ struct Solve {
                 fold_shared(worker);
             }
         }
-#if SAME_ART_PROPAGATION
-        // Overflow contacts have no disjoint color. Solve them serially in row order;
-        // splitting their endpoint twists would lose the exact same-articulation response.
-        if (first <= first_batch && colors > first_batch) {
-            if (worker == 0u) {
-                const uint count = min(atomic_load_explicit(&schedule[S_USTART + shared_pair.x], memory_order_relaxed), uint(MAXC));
-                for (uint row = 0u; row < count; row++) {
-                    const uint color = atomic_load_explicit(&schedule[S_PCOL + row], memory_order_relaxed);
-                    if (color >= first_batch) solve_row(scheduled(row), mode, iteration);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-#endif
     }
     void finish_sweep(uint worker, uint mode, uint phase) {
         const bool solve_limits = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
@@ -2187,7 +2172,7 @@ struct Solve {
                                 min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL)));
             shared_bodies = atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed);
             // Without shared bodies no color is a batch.
-            exact_colors = !SAME_ART_PROPAGATION && shared_bodies == 0u
+            exact_colors = shared_bodies == 0u
                 ? uint(NCOL) : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
         }
         for (uint i = worker; i < NCOL + 2u; i += solve_threads) {
@@ -3041,7 +3026,7 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
     }
     // The batches, and any color past those prepare used, are not rows of an exact color.
     const uint colors = min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL));
-    const uint first_batch = !SAME_ART_PROPAGATION && atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed) == 0u
+    const uint first_batch = atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed) == 0u
                                  ? uint(NCOL)
                                  : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
     if (step.color >= min(first_batch, colors)) {

@@ -239,23 +239,15 @@ extension ColoredSceneInput.Options {
         guard response == "propagation" || (response == "immediate" && !coloredMode) else {
             throw ColoredSceneError.unsupported("solver.articulated_contact_response = " + response + " for " + solveMode)
         }
-        if let setting = value("propagation_color_order") {
-            guard let name = setting.stringValue, let order = SteelPropagationColorOrder(newtonName: name) else {
-                throw ColoredSceneError.unsupported("solver.propagation_color_order")
-            }
-            propagationColorOrder = order
-        } else if coloredMode {
+        try requireDefault("propagation_color_order", .string("contact"))
+        if value("propagation_color_order") != nil || coloredMode {
             // An authored Newton colored solve defaults to contact order. A caller
             // choosing the native colored engine for a serial scene keeps its ordering.
             propagationColorOrder = .contact
         }
-        for (key, standard) in [
-            ("enable_bilateral_preelimination", 0.0),
-        ] {
-            if value(key) != nil, try number(key, or: standard) != standard {
-                throw ColoredSceneError.unsupported("solver.\(key) = \(value(key)!)")
-            }
-        }
+        try requireDefault("enable_bilateral_preelimination", .bool(false))
+        try requireDefault("bilateral_preelimination_include_mimics", .bool(true))
+        try requireDefault("propagation_same_articulation_rows", .bool(false))
 
         // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
@@ -288,11 +280,7 @@ extension ColoredSceneInput.Options {
             default: throw ColoredSceneError.unsupported("solver.drive_mode = \(mode)")
             }
         }
-        switch value("velocity_drive_mode")?.stringValue ?? "freeze" {
-        case "freeze": activeVelocityDrives = false
-        case "active": activeVelocityDrives = true
-        default: throw ColoredSceneError.unsupported("solver.velocity_drive_mode requires freeze or active")
-        }
+        try requireDefault("velocity_drive_mode", .string("freeze"))
 
         frictionMode = try choice(
             "friction_mode", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"], default: .fixedNormal
@@ -334,19 +322,11 @@ extension ColoredSceneInput.Options {
         if let reason = contactPreparationError { throw ColoredSceneError.unsupported(reason) }
 
         momentum = isOn("nesterov_momentum")
-        propagationSameArticulationRows = try number("propagation_same_articulation_rows", or: 0) != 0
-        if propagationSameArticulationRows && response != "propagation" {
-            throw ColoredSceneError.unsupported("solver.propagation_same_articulation_rows requires propagation")
-        }
-        guard let schedule = SteelRowSchedule(newtonName: value("row_schedule")?.stringValue ?? "interleaved"),
-            value("row_schedule") == nil || value("row_schedule")?.stringValue != nil else {
-            throw ColoredSceneError.unsupported("solver.row_schedule")
-        }
-        rowSchedule = schedule
+        try requireDefault("row_schedule", .string("interleaved"))
         velocityIterations = try number("velocity_iterations", or: 0)
 
         sleeping = isOn("enable_sleeping")
-        sleepSkipConstraints = value("sleep_skip_constraints") == nil || isOn("sleep_skip_constraints")
+        try requireDefault("sleep_skip_constraints", .bool(true))
         sleepRequiresPhysicalSupport = true
         sleepLinearThreshold = try number("sleep_linear_threshold", or: 0.05)
         sleepAngularThreshold = try number("sleep_angular_threshold", or: 0.15)

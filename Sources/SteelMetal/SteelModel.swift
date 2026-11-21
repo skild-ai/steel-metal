@@ -588,19 +588,12 @@ public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
     case steelBias
 }
 
-/// Order of Newton's internal constraints, contact constraints and joint velocity limits.
-public enum SteelRowSchedule: Int32, Sendable, CaseIterable {
-    case interleaved = 0
-    case contactThenInternal = 1
-    case phased = 2
-}
-
 /// Priority used to assign conflicting contact blocks to propagation colors.
+/// Steel's own order (`native`) or Newton's contact order. Newton's longest_first and rotating
+/// orders are not provided.
 public enum SteelPropagationColorOrder: Int32, Sendable, CaseIterable {
     case native = -1
     case contact = 0
-    case longestFirst = 1
-    case rotating = 2
 }
 
 /// Repeatability for identical ordered inputs on the same GPU and software build.
@@ -613,7 +606,6 @@ public struct SteelOptions: Sendable {
     public var deterministic: SteelDeterminism = .notGuaranteed
     public var constraintFamilies: SteelConstraintFamilyLimits?
     public var propagationColorOrder: SteelPropagationColorOrder = .native
-    public var rowSchedule: SteelRowSchedule = .interleaved
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
     public var fuseJointVelocityLimits = false
     public var iterations: Int = 12
@@ -622,18 +614,9 @@ public struct SteelOptions: Sendable {
     /// This includes plastic contacts and joint stops: partial-step displacement
     /// differs from terminal velocity.
     public var velocityIterations: Int = 0
-    /// Continue solving bounded motor rows during the velocity-only pass.
-    public var activeVelocityDrives = false
     /// Accelerate each immediate row sweep with Newton's gradient-restarted Nesterov momentum.
     /// Enable when constructing the solver.
     public var nesterovMomentum = false
-    /// Include contacts between two links of one articulation in the propagation sweep.
-    public var propagationSameArticulationRows = false
-    /// Project the predictor and other row responses through the bilateral Schur complement.
-    /// Enable when constructing the solver.
-    public var enableBilateralPreelimination = false
-    /// Include mimic rows in the Schur complement along with loop closures.
-    public var bilateralPreeliminationIncludeMimics = true
     /// Cap on the terminal-velocity sweeps an impact world runs beyond
     /// `velocityIterations`; nil keeps the full position budget. A lower cap
     /// trades completion accuracy for latency and must be qualified per task.
@@ -645,8 +628,6 @@ public struct SteelOptions: Sendable {
     /// contact pairs with other sleepers are dropped before upload.
     /// Require an anchored fixed root or touching static/prescribed geometry, including in zero gravity.
     public var sleepRequiresPhysicalSupport = false
-    /// Keep solving sleeping islands when false, while their published state stays frozen.
-    public var sleepSkipConstraints = true
     public var sleepEnabled: Bool = false
     /// Speeds a body must stay below to be considered at rest.
     public var sleepLinearSpeed: Float = 0.004  // m/s

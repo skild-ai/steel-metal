@@ -107,7 +107,7 @@ enum : uint { uncolored = 0xffffffffu, no_color = 0xfffffffeu };
 // body) fit, and it is used only when it and the batches together are shorter than the palette
 // every body would fit. Otherwise every contact gets an exact color.
 static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
-    const uint limit = NCOL - (SAME_ART_PROPAGATION ? 1u : NBATCH);
+    const uint limit = NCOL - NBATCH;
     uint largest = 0u, carrying = 0u;
     for (uint n = 1u; n <= NCOL; n++) {
         const uint bodies = atomic_load_explicit(&bodies_carrying[n], memory_order_relaxed);
@@ -116,9 +116,6 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
             largest = n;
         }
     }
-#if SAME_ART_PROPAGATION
-    return max(min(largest, limit), 1u);
-#else
     const uint outliers = max(carrying / 50u, 1u);
     // Walking down from the top bucket, bodies_over is the number of bodies carrying more than k.
     uint palette = min(largest, limit), bodies_over = 0u;
@@ -132,11 +129,10 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
         bodies_over += atomic_load_explicit(&bodies_carrying[k], memory_order_relaxed);
     }
     return max(palette, 1u);
-#endif
 }
 
 static inline uint overflow_color(uint exact, uint contact) {
-    return SAME_ART_PROPAGATION ? exact : exact + contact % NBATCH;
+    return exact + contact % NBATCH;
 }
 
 // What a detection does to the candidates, as loops over every `stride`-th candidate or body from
@@ -240,7 +236,7 @@ struct Refresh {
             const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
             const bool live = candidates[o].w <= candidates[o + 5u].z;
             const bool colored = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
-#if SAME_ART_PROPAGATION || COLOR_ORDER == 1
+#if COLOR_ORDER == 1
             uint bid = (live ? 0x80000000u : 0u) | (0x7fffffffu - c);
 #if COLOR_ORDER == 1
             // Consecutive witnesses with identical conflicts and priority class can take their

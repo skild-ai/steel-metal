@@ -13,7 +13,7 @@ struct SceneTopology {
 
 extension CompileBuilder {
     /// Every body is the child of exactly one tree joint; trees hang from the world.
-    func deriveTopology(groupBilateralRoots: Bool = false) throws -> SceneTopology {
+    func deriveTopology() throws -> SceneTopology {
         var jointOfChild: [Int: Int] = [:]
         var loops: [Int] = []
         for (j, joint) in d.joints.enumerated() {
@@ -91,45 +91,6 @@ extension CompileBuilder {
                 throw fail(.worlds, "joints[\(other)]", "a tree spans several worlds")
             }
             trees.append(ordered)
-        }
-        if groupBilateralRoots {
-            // A Newton articulation may collect independent trees under the same world
-            // root. Keep a local mass factor for each coupled group so the projected
-            // response can reach every branch without leaving its row block.
-            var parent: [Int: Int] = [:]
-            func group(_ root: Int) -> Int {
-                var group = root
-                while let next = parent[group] { group = next }
-                return group
-            }
-            func unite(_ a: Int, _ b: Int) {
-                guard let ar = rootOf[a], let br = rootOf[b],
-                    !d.bodies[d.joints[ar].child].kinematic, !d.bodies[d.joints[br].child].kinematic,
-                    bodyWorld(d.joints[ar].child) == bodyWorld(d.joints[br].child) else { return }
-                let ga = group(ar), gb = group(br)
-                if ga != gb { parent[max(ga, gb)] = min(ga, gb) }
-            }
-            if d.solver.options.bilateralPreeliminationIncludeMimics {
-                for (i, joint) in d.joints.enumerated() {
-                    if let mimic = joint.mimic { unite(i, mimic.leader) }
-                }
-                for mimic in d.mimicConstraints { unite(mimic.follower, mimic.relationship.leader) }
-            }
-            for j in loops {
-                guard let parentBody = d.joints[j].parent, let a = jointOfChild[parentBody],
-                    let b = jointOfChild[d.joints[j].child],
-                    let source = d.joints[a].sourceArticulation, d.joints[b].sourceArticulation == source
-                else { continue }
-                unite(a, b)
-            }
-            let grouped = Dictionary(grouping: trees) { group($0[0]) }
-            trees = grouped.keys.sorted().flatMap { key in
-                let branches = grouped[key]!
-                let floating = branches.filter { d.joints[$0[0]].kind == .free || d.joints[$0[0]].kind == .distance }
-                if floating.count > 1 { return branches }
-                let anchored = branches.filter { d.joints[$0[0]].kind != .free && d.joints[$0[0]].kind != .distance }
-                return [(floating + anchored).flatMap { $0 }]
-            }
         }
         return SceneTopology(trees: trees, loops: loops)
     }

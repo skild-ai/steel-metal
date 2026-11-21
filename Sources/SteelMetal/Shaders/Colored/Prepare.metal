@@ -152,16 +152,6 @@ struct Prepare {
 
     void contact_response(int a, int b, float3 force_a, float3 torque_a, float3 force_b, float3 torque_b,
                           thread Twist& answer_a, thread Twist& answer_b) const {
-#if SAME_ART_PROPAGATION
-        const Bodies table = bodies();
-        if (table.same_articulation_propagation(a, b)) {
-            const int link_a = table.contact_conflict_body(a) < 0 ? -1 : table.link(a);
-            const int link_b = table.contact_conflict_body(b) < 0 ? -1 : table.link(b);
-            links.respond_pair(uint(table.articulation(a)), link_a, link_b,
-                               Spatial{torque_a, force_a}, Spatial{torque_b, force_b}, answer_a, answer_b);
-            return;
-        }
-#endif
         answer_a = respond(a, force_a, torque_a);
         answer_b = respond(b, force_b, torque_b);
     }
@@ -1796,7 +1786,7 @@ struct Prepare {
         // Steel regularizes a split row against its unsplit diagonal, so the split changes the
         // step and not the fixed point: w' = w d / (w d + (1 - w) d_unsplit).
         float weight = row_weight(phi);
-        if (weight < 1.0f && !table.same_articulation_propagation(a, b)
+        if (weight < 1.0f
             && ((a >= 0 && table.kind(a) == body_link) || (b >= 0 && table.kind(b) == body_link))) {
             const Twist ua = respond_unsplit(a, -n, -cross(ra, n)), ub = respond_unsplit(b, n, cross(rb, n));
             const float unsplit =
@@ -1958,7 +1948,7 @@ struct Prepare {
         }
     }
 
-#if COLOR_ORDER >= 2 || FAMILY_STATUS
+#if FAMILY_STATUS
     // Newton colors one contact block at a time. Its size includes the normal, the friction
     // pair at an eligible anchor, and any angular rows. Patch preparation determines those
     // roles in this substep, even when the broad phase reused the candidate stream.
@@ -1977,7 +1967,7 @@ struct Prepare {
     }
 
 #endif
-#define ORDERED_CONTACT_COLORS (COLOR_ORDER >= 2 || RUN_TO_RUN || NATIVE_TORSION_ORDER)
+#define ORDERED_CONTACT_COLORS (RUN_TO_RUN || NATIVE_TORSION_ORDER)
 #define REUSE_ACTIVE_COLORS (NATIVE_TORSION_ORDER && !RUN_TO_RUN)
 #if REUSE_ACTIVE_COLORS
     bool active_rows_changed(uint worker, uint row_total) {
@@ -2034,7 +2024,7 @@ struct Prepare {
     }
     // The lowest exact color neither body holds, which both then hold; else the contact's batch.
     uint take_color(uint c, int a, int b) {
-        uint color = SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH;
+        uint color = exact_colors + c % NBATCH;
         for (uint w = 0; w * 32u < exact_colors; ++w) {
             const uint ma = a < 0 ? 0u : load(&schedule[S_COLMASK + uint(a) * NCOLW + w]);
             const uint mb = b < 0 ? 0u : load(&schedule[S_COLMASK + uint(b) * NCOLW + w]);
@@ -2054,7 +2044,7 @@ struct Prepare {
         const int2 bodies_ab = conflict_bodies(load(&schedule[S_WALK + head]));
         for (uint k = head; k < n && (k == head || load(&schedule[S_PORD + k]) == 0u); ++k) {
             const uint c = load(&schedule[S_WALK + k]);
-            const uint color = batches ? (SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH)
+            const uint color = batches ? (exact_colors + c % NBATCH)
                                        : take_color(c, bodies_ab.x, bodies_ab.y);
             store(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])], color);
         }
@@ -2087,43 +2077,18 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Each run's priority (S_PORD at its first position; 0 at the others), higher first.
-#if COLOR_ORDER == 3
-        // The walk visits position (start + i * stride) mod n at step i; the stride is prime to n.
-        const uint primes[8] = {1048583u, 1048589u, 1048601u, 1048609u, 1048627u, 1048633u, 1048661u, 1048681u};
-        const uint step = params.color_step, modulus = max(n, 1u);
-        const uint stride = primes[step & 7u] % modulus, start = (step * 0x9e3779b9u) % modulus;
-        for (uint i = worker; i < n; i += PWG) {
-            const uint position = uint((ulong(start) + ulong(i) * ulong(stride)) % ulong(modulus));
-            store(&schedule[S_PORD + position], n - i);
-            const uint c = load(&schedule[S_WALK + position]);
-            store(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])], not_colored);
-        }
-#else
         for (uint i = worker; i < n; i += PWG) {
             const uint c = load(&schedule[S_WALK + i]);
             const uint row = load(&schedule[S_ROWOF + c]);
-#if COLOR_ORDER == 2
-            // Stable by descending block length: the largest Newton block has seven rows (normal,
-            // two tangents, spin, two rolls and a torsion spare).
-            const uint length = block_length(row, c);
-            const uint priority = (length << 28) | (0x0fffffffu - c);
-#else
-            const uint length = 0u;
             const uint priority = 0xffffffffu - c;
-#endif
             bool head = true;
             if (i > 0u) {
                 const uint previous = load(&schedule[S_WALK + i - 1u]);
-                head = any(conflict_bodies(previous) != conflict_bodies(c))
-#if COLOR_ORDER == 2
-                       || block_length(load(&schedule[S_ROWOF + previous]), previous) != length
-#endif
-                    ;
+                head = any(conflict_bodies(previous) != conflict_bodies(c));
             }
             store(&schedule[S_PORD + i], head ? priority : 0u);
             store(&schedule[S_PCOL + row], not_colored);
         }
-#endif
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint round = 0; round < ordered_color_rounds; ++round) {
@@ -2303,10 +2268,6 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     void rebuild_shared_rows(uint worker, uint units, uint row_total) {
-#if SAME_ART_PROPAGATION
-        // Overflow rows are solved in contact order, so their responses stay unsplit by color.
-        if (worker == 0u) store(&schedule[S_META + 6u], 0u);
-#else
         if (worker == 0u) {
             atomic_store_explicit(&shared_count, 0u, memory_order_relaxed);
         }
@@ -2355,7 +2316,6 @@ struct Prepare {
         multiplicity = float2(1.0f);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
     }
 
     uint loop_row_count() const {

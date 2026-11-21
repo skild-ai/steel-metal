@@ -366,7 +366,8 @@ typedef struct steel_sim_desc {
     const float* link_friction;    /* [worlds * links_per_world], >= 0: replaces the link's friction */
     const float* drive_gain_scale; /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
     steel_friction_law friction_law;
-    /* Booleans accept -1 to inherit the preset, 0 or 1 to override it. */
+    /* Booleans accept -1 to inherit the preset, 0 or 1 to override it. Same-articulation propagation
+       rows and bilateral pre-elimination are not provided: only -1 or their defaults (0, 0, 1) are accepted. */
     int32_t nesterov, propagation_same_articulation_rows, bilateral_preelimination, bilateral_include_mimics;
     int32_t sleeping;
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
@@ -402,6 +403,8 @@ typedef struct steel_solver_overrides {
     float contact_warmstart_decay, friction_anchor_beta; /* -1 inherits */
     int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */
     float contact_friction_gap_max; /* NaN inherits; positive infinity disables the gate */
+    /* row_schedule, propagation_color_order and sleep_skip_constraints accept only -1 or Newton's
+       defaults: interleaved (0), contact (0) and 1. */
     int32_t contact_compliance, row_schedule, propagation_color_order, sleep_skip_constraints;
     float contact_gap_gate, joint_limit_activation_gap; /* NaN inherits */
     int32_t fuse_joint_velocity_limits; /* -1 inherits */

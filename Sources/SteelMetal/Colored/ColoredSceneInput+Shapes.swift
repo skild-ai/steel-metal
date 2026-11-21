@@ -81,9 +81,7 @@ extension ColoredSceneInput.Options {
         self.init()
         usesNewtonIntegration = solver.integrator == .semiImplicitEuler
         propagationColorOrder = solver.propagationColorOrder
-        rowSchedule = solver.rowSchedule
         momentum = solver.nesterovMomentum
-        propagationSameArticulationRows = solver.propagationSameArticulationRows
         observables = solver.observables
         deterministic = solver.deterministic
         massMatrixInterval = solver.massMatrixInterval
@@ -117,10 +115,8 @@ extension ColoredSceneInput.Options {
         relaxation = Double(solver.omega)
         speculativeScale = Double(solver.contactSpeculativeScale)
         velocityIterations = Double(solver.velocityIterations)
-        activeVelocityDrives = solver.activeVelocityDrives
         gapGate = min(Double(solver.contactGapGate), 1e30)
         sleeping = solver.sleepEnabled
-        sleepSkipConstraints = solver.sleepSkipConstraints
         sleepRequiresPhysicalSupport = solver.sleepRequiresPhysicalSupport
         sleepLinearThreshold = Double(solver.sleepLinearSpeed)
         sleepAngularThreshold = Double(solver.sleepAngularSpeed)

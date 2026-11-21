@@ -212,7 +212,6 @@ final class SceneDescriptionCompileTests: XCTestCase {
     func testRunnerHonorsAuthoredContactResponseAndReportsInvalidOptions() throws {
         var scene = droppedBox([.init(body: 0, geometry: .box(halfExtents: SIMD3(repeating: 0.1)))])
         scene.solver.articulatedContactResponse = .propagation
-        scene.solver.options.propagationSameArticulationRows = true
         var compiled = try SceneCompiler.compile(scene)
         XCTAssertTrue(try CompiledSceneRunner(compiled: compiled, backend: .cpu).run(frames: 1).finite)
 
@@ -369,7 +368,6 @@ final class SceneDescriptionCompileTests: XCTestCase {
     func testPrescribedLoopParentKeepsItsOwnArticulation() throws {
         var d = SceneDescription(name: "prescribed loop parent")
         d.solver.options = .newtonSteel
-        d.solver.options.enableBilateralPreelimination = true
         d.bodies = ["driver", "slider"].map { .box(name: $0, mass: 1, halfExtents: SIMD3(repeating: 0.1)) }
         d.bodies[0].kinematic = true
         d.joints = [
@@ -384,8 +382,6 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(compiled.model.articulationCount, 2)
         XCTAssertEqual(compiled.model.closureBodyA, [0])
         XCTAssertEqual(compiled.model.closureBodyB, [1])
-        XCTAssertFalse(compiled.options.enableBilateralPreelimination)
-        XCTAssertEqual(compiled.issues.map(\.location), ["solver.enable_bilateral_preelimination"])
     }
 
     func testPrescribedFreeAndRevoluteJointsCompile() throws {

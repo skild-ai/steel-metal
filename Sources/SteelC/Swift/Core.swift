@@ -769,13 +769,6 @@ final class SteelSimulation {
         func compileImported(_ imported: SteelImportedModel, worlds: Int, contacts: SceneContactSource) throws -> CompiledScene {
             let compiled = try SteelImportedModel.compile(imported.description, worlds: worlds, contacts: contacts,
                                                          lenient: imported.lenient, options: options, response: response, mode: mode)
-            if requestedOptions.enableBilateralPreelimination && !compiled.options.enableBilateralPreelimination {
-                let cause = compiled.issues.first { $0.location == "solver.enable_bilateral_preelimination" }
-                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), cause?.detail ?? "bilateral pre-elimination unavailable")
-            }
-            if desc.propagation_same_articulation_rows == 1 && !compiled.options.propagationSameArticulationRows {
-                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "same-articulation rows require propagation")
-            }
             return compiled
         }
         observables = options.observables

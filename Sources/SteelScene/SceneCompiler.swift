@@ -113,7 +113,7 @@ struct CompileBuilder {
         }
         var solverOptions = d.solver.options
         let frames = d.bodies.map { BodyFrame(axes: PrincipalAxes(rowMajor: $0.inertia)) }
-        let topology = try deriveTopology(groupBilateralRoots: solverOptions.enableBilateralPreelimination)
+        let topology = try deriveTopology()
 
         let source = try contactSource(frames: frames)
         var plan = ShapePlan()
@@ -154,8 +154,7 @@ struct CompileBuilder {
 
         var model = SteelModel(
             articulations: worlds[0].articulations, worlds: worldCount,
-            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures,
-            allowWorldRootForest: solverOptions.enableBilateralPreelimination)
+            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
         if !d.worldGravities.isEmpty { try model.setWorldGravity(d.worldGravities.map(SIMD3<Float>.init)) }
         let bodiesPerWorld = worlds[0].sceneBody.count
         let jointsPerWorld = worlds[0].sceneJoint.count
@@ -250,22 +249,9 @@ struct CompileBuilder {
                 entries, coordinates: steelCoordOfSceneCoord, dofs: steelDofOfSceneDof,
                 coordinateStarts: coordStarts, dofStarts: dofStarts, to: &model)
         }
-        if d.solver.solveMode == .colored, solverOptions.enableBilateralPreelimination {
-            throw fail(.solverOption, "solver.enable_bilateral_preelimination", "bilateral pre-elimination requires the serial immediate solver")
-        }
         if d.solver.solveMode == .serial, let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse) {
             try report(.solverOption, "solver", reason)
-            if d.solver.articulatedContactResponse == .propagation {
-                solverOptions.nesterovMomentum = false
-            } else {
-                solverOptions.propagationSameArticulationRows = false
-            }
-        }
-        if let reason = model.bilateralPreeliminationFallbackReason(
-            solverOptions, response: d.solver.articulatedContactResponse
-        ) {
-            issues.append(SceneCompileIssue(.solverOption, "solver.enable_bilateral_preelimination", reason))
-            solverOptions.enableBilateralPreelimination = false
+            solverOptions.nesterovMomentum = false
         }
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions

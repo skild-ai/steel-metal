@@ -287,29 +287,6 @@ final class SteelGeneralJointTests: XCTestCase {
         compare(actual, expected, tolerance: 0.0001)
     }
 
-    func testBoundedMotorCanStayActiveDuringVelocityRelaxation() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0,
-            targetKe: 1000, targetPosition: 1, effortLimit: 1000, limitUpper: 0)
-        var model = SteelModel(articulations: [
-            SteelArticulation(bodies: [body], joints: [joint])
-        ], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        let initial = SteelState(model: model)
-        var velocities: [Float] = []
-        for active in [false, true] {
-            let (expected, actual, _) = try runMatched(model, initial: initial, steps: 1, dt: 0.01) {
-                $0.iterations = 1
-                $0.velocityIterations = 1
-                $0.impactModel = .steelBias
-                $0.activeVelocityDrives = active
-            }
-            compare(actual, expected, tolerance: 0.0001)
-            velocities.append(actual.qd[0])
-        }
-        XCTAssertGreaterThan(velocities[1] - velocities[0], 0.1)
-    }
-
     func testBodyVelocityRowsAndIndividualDamping() throws {
         var body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         body.maxLinearSpeed = 0.3

@@ -107,26 +107,6 @@ constant constexpr int ROW_ROLLING = 11;
 constant constexpr int ROW_SPIN = 12;
 constant constexpr int ROW_MIMIC = 13;
 constant constexpr int ROW_TORSION = 14;
-#if STEEL_ROW_SCHEDULE
-enum SteelRowPhase { phaseInternal, phaseContact, phaseVelocityLimit };
-inline SteelRowPhase steel_row_phase(int type) {
-    if (type == ROW_VELOCITY_LIMIT) return phaseVelocityLimit;
-    if (type == ROW_CONTACT || type == ROW_FRICTION || type == ROW_PATCH_MOMENT || type == ROW_PATCH_TIPPING
-        || type == ROW_SPIN || type == ROW_ROLLING || type == ROW_TORSION) return phaseContact;
-    return phaseInternal;
-}
-// Both schedules visit each family once per requested iteration. Only the order differs.
-inline SteelRowPhase steel_schedule_phase(uint sweep, uint count, thread uint& iteration) {
-#if STEEL_ROW_SCHEDULE == 1
-    if (sweep < count) { iteration = sweep; return phaseContact; }
-    iteration = (sweep - count) / 2;
-    return (sweep - count) % 2 == 0 ? phaseInternal : phaseVelocityLimit;
-#else
-    iteration = sweep / 3;
-    return SteelRowPhase(sweep % 3);
-#endif
-}
-#endif
 // Row of the per-DOF parameter table (SteelMetalSolver dofParams) holding the
 // dry joint friction.
 constant constexpr int DOF_JOINT_FRICTION = 9;
@@ -233,9 +213,7 @@ struct Params {
     float freeRigidTorsional, freeRigidRolling;
     // Newton contact_shared_anchor / contact_friction_shared_anchor.
     uint contactSharedAnchor, contactFrictionSharedAnchor;
-    uint propagationSameArticulationRows, nesterovMomentum;
-    uint bilateralPreElimination, preEliminateMimics;
-    uint activeVelocityDrives;
+    uint nesterovMomentum;
     uint hasBodyWrenches;
     uint hasWorldGravity;
     uint posesPublished;
@@ -3531,7 +3509,7 @@ inline void steel_contact_row(constant Params& P,
     const float signs[2] = {1.0f, -1.0f};
     int artA = bodies[0] >= 0 ? jointArticulation[bodyJoint[bodies[0]]] : -1;
     int artB = bodies[1] >= 0 ? jointArticulation[bodyJoint[bodies[1]]] : -1;
-    bool sameArt = artA >= 0 && artA == artB && P.propagationSameArticulationRows == 0;
+    bool sameArt = artA >= 0 && artA == artB;
     uint gi = w * MAX_ROWS + count;
     for (uint k = 0; k < (paired ? 2u : 1u); ++k) {
         const uint r = gi + k;
@@ -4707,7 +4685,7 @@ kernel void steel_pair_scan(constant Params& P [[buffer(0)]],
         const int a = pairA[pair], b = pairB[pair];
         const int ja = a >= 0 ? bodyJoint[a] : -1, jb = b >= 0 ? bodyJoint[b] : -1;
         const int artA = ja >= 0 ? jointArticulation[ja] : -1, artB = jb >= 0 ? jointArticulation[jb] : -1;
-        const bool propagation = P.propagation != 0 && (artA < 0 || artA != artB || P.propagationSameArticulationRows != 0);
+        const bool propagation = P.propagation != 0 && (artA < 0 || artA != artB);
         const int family = propagation ? 2 : ((steel_free_rigid_or_static(a, bodyAngular) && steel_free_rigid_or_static(b, bodyAngular)) ? 1 : 0);
         requested[family] += need;
         if (!accepting[family]) continue;
@@ -5649,160 +5627,6 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
     }
 }
 
-#if STEEL_HAS_BILATERAL_PROJECTION
-// One regularized Schur factor per articulation. The selected rows keep their
-// original responses in the sweep; other rows use the projected response.
-constant constexpr int BILATERAL_ROWS = STEEL_BILATERAL_ROWS;
-struct SteelBilateralBlock {
-    int count;
-    int rows[BILATERAL_ROWS];
-    float L[BILATERAL_ROWS * BILATERAL_ROWS];
-    float response[BILATERAL_ROWS * BLOCK_DOFS];
-};
-
-inline void steel_bilateral_solve(const device SteelBilateralBlock& block, thread float* rhs) {
-    int n = block.count;
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < i; j++)
-            rhs[i] -= block.L[i * n + j] * rhs[j];
-        rhs[i] /= block.L[i * n + i];
-    }
-    for (int i = n - 1; i >= 0; i--) {
-        for (int j = i + 1; j < n; j++)
-            rhs[i] -= block.L[j * n + i] * rhs[j];
-        rhs[i] /= block.L[i * n + i];
-    }
-}
-
-inline void steel_bilateral_correct(const device SteelBilateralBlock& block, int row, int width,
-                                     const device float* jacobian, thread float* response) {
-    float rhs[BILATERAL_ROWS] = {};
-    bool nonzero = false;
-    for (int i = 0; i < block.count; i++) {
-        if (block.rows[i] == row)
-            return;
-        const device float* J = jacobian + block.rows[i] * ROW_STRIDE;
-        for (int d = 0; d < width; d++)
-            rhs[i] += J[d] * response[d];
-        nonzero = nonzero || rhs[i] != 0;
-    }
-    if (!nonzero)
-        return;
-    steel_bilateral_solve(block, rhs);
-    for (int d = 0; d < width; d++) {
-        float correction = 0;
-        for (int i = 0; i < block.count; i++)
-            correction += block.response[i * BLOCK_DOFS + d] * rhs[i];
-        response[d] -= correction;
-    }
-}
-
-kernel void steel_prepare_bilateral(constant Params& P [[buffer(0)]],
-                                     const device int* rowCount [[buffer(1)]],
-                                     const device int* rowType [[buffer(2)]],
-                                     const device int* rowBlockMeta [[buffer(3)]],
-                                     const device int* artWorld [[buffer(4)]],
-                                     const device int* artDofStart [[buffer(5)]],
-                                     const device int* artDofCount [[buffer(6)]],
-                                     const device int* artLStart [[buffer(7)]],
-                                     const device float* Lbuf [[buffer(8)]],
-                                     const device float* rowJ [[buffer(9)]],
-                                     device SteelBilateralBlock* blocks [[buffer(10)]],
-#if STEEL_HAS_KINEMATIC_BODIES
-                                     const device int* artFlags [[buffer(11)]],
-#endif
-                                     uint art [[thread_position_in_grid]]) {
-    if (art >= P.articulationCount)
-        return;
-    const int world = artWorld[art], width = artDofCount[art], start = artDofStart[art];
-    device SteelBilateralBlock& block = blocks[art];
-    block.count = 0;
-#if STEEL_HAS_KINEMATIC_BODIES
-    if ((artFlags[art] & 16) != 0)
-        return;
-#endif
-    if (width == 0)
-        return;
-
-    const device float* L = Lbuf + artLStart[art];
-    int n = 0;
-    for (int i = 0; i < rowCount[world] && n < BILATERAL_ROWS; i++) {
-        int row = world * MAX_ROWS + i;
-        int type = rowType[row];
-        if (type != ROW_BILATERAL && !(P.preEliminateMimics != 0 && type == ROW_MIMIC))
-            continue;
-        if (rowBlockMeta[row * 8] != start || rowBlockMeta[row * 8 + 1] != width || rowBlockMeta[row * 8 + 3] != 0)
-            continue;
-        const device float* J = rowJ + row * ROW_STRIDE;
-        float norm = 0;
-        for (int d = 0; d < width; d++)
-            norm += J[d] * J[d];
-        if (norm <= 1e-10f)
-            continue;
-        block.rows[n] = row;
-        device float* y = block.response + n * BLOCK_DOFS;
-        for (int d = 0; d < width; d++)
-            y[d] = J[d];
-        // y = L^-1 L^-T J^T, using the same mass factor as steel_response.
-        for (int d = width - 1; d >= 0; d--) {
-            y[d] /= L[d * width + d];
-            for (int k = 0; k < d; k++)
-                y[k] -= L[d * width + k] * y[d];
-        }
-        for (int d = 0; d < width; d++) {
-            for (int k = 0; k < d; k++)
-                y[d] -= L[d * width + k] * y[k];
-            y[d] /= L[d * width + d];
-        }
-        n++;
-    }
-    block.count = n;
-    for (int i = 0; i < n; i++) {
-        const device float* J = rowJ + block.rows[i] * ROW_STRIDE;
-        for (int j = 0; j <= i; j++) {
-            const device float* Y = block.response + j * BLOCK_DOFS;
-            float value = 0;
-            for (int d = 0; d < width; d++)
-                value += J[d] * Y[d];
-            if (i == j)
-                value += 1e-3f * value + max(P.cfm, 1e-7f);
-            for (int k = 0; k < j; k++)
-                value -= block.L[i * n + k] * block.L[j * n + k];
-            block.L[i * n + j] = i == j ? sqrt(max(value, 1e-20f)) : value / block.L[j * n + j];
-        }
-    }
-}
-
-kernel void steel_project_bilateral(constant Params& P [[buffer(0)]],
-                                     const device int* artDofStart [[buffer(1)]],
-                                     const device int* artDofCount [[buffer(2)]],
-                                     const device SteelBilateralBlock* blocks [[buffer(3)]],
-                                     const device float* rowJ [[buffer(4)]],
-                                     const device float* rowRhs [[buffer(5)]],
-                                     device float* v [[buffer(6)]],
-                                     uint art [[thread_position_in_grid]]) {
-    if (art >= P.articulationCount || blocks[art].count == 0)
-        return;
-    const device SteelBilateralBlock& block = blocks[art];
-    int width = artDofCount[art];
-    v += artDofStart[art];
-    float rhs[BILATERAL_ROWS];
-    for (int i = 0; i < block.count; i++) {
-        int row = block.rows[i];
-        const device float* J = rowJ + row * ROW_STRIDE;
-        rhs[i] = rowRhs[row];
-        for (int d = 0; d < width; d++)
-            rhs[i] += J[d] * v[d];
-    }
-    steel_bilateral_solve(block, rhs);
-    for (int d = 0; d < width; d++) {
-        float correction = 0;
-        for (int i = 0; i < block.count; i++)
-            correction += block.response[i * BLOCK_DOFS + d] * rhs[i];
-        v[d] -= correction;
-    }
-}
-#endif
 
 kernel void steel_response(constant Params& P [[buffer(0)]],
                            device int* rowBlockMeta [[buffer(1)]],
@@ -5824,9 +5648,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                            device float* rowContactFlags [[buffer(18)]],
                            const device float* vStart [[buffer(19)]],
                            device float* rowRhsU [[buffer(20)]],
-#if STEEL_HAS_BILATERAL_PROJECTION
-                           const device SteelBilateralBlock* bilateral [[buffer(21)]],
-#endif
 #if STEEL_HAS_KINEMATIC_BODIES
                            const device int* articulationFlags [[buffer(22)]],
 #endif
@@ -5929,10 +5750,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                 sv -= L[r * n + k] * y[k];
             y[r] = sv / L[r * n + r];
         }
-#if STEEL_HAS_BILATERAL_PROJECTION
-        if (P.bilateralPreElimination != 0)
-            steel_bilateral_correct(bilateral[art], int(gi), width, rowJ, y);
-#endif
         for (int k = 0; k < n; k++) {
 #if !STEEL_FACTOR_ROWS
             Y[slot * BLOCK_DOFS + k] = y[k];
@@ -5962,15 +5779,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
             }
         }
     }
-#if !STEEL_FACTOR_ROWS
-    if (P.propagationSameArticulationRows != 0
-        && rowBlockMeta[gi * 8] == rowBlockMeta[gi * 8 + 2] && rowBlockMeta[gi * 8 + 3] > 0) {
-        int width = rowBlockMeta[gi * 8 + 1];
-        diag = P.cfm;
-        for (int k = 0; k < width; k++)
-            diag += (J[k] + J[BLOCK_DOFS + k]) * (Y[k] + Y[BLOCK_DOFS + k]);
-    }
-#endif
     if (rowType[gi] == ROW_BILATERAL) {
         // Relative compliance + singular floor — see SteelOptions.
         float raw = max(diag - P.cfm, 0.0f);
@@ -7767,7 +7575,7 @@ inline int steel_solve_row(int i,
                            bool recordPointHistory = true) {
     uint gi = w * MAX_ROWS + i;
     int t = rowType[gi];
-    if (t == ROW_DRIVE && P.velocityPass != 0 && P.activeVelocityDrives == 0)
+    if (t == ROW_DRIVE && P.velocityPass != 0)
         return i + 1;
 
 #if STEEL_COUPLED_MODE
@@ -7890,7 +7698,7 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
             continue;
         }
 #endif
-        if (t == ROW_DRIVE && P.velocityPass != 0 && P.activeVelocityDrives == 0) {
+        if (t == ROW_DRIVE && P.velocityPass != 0) {
             i++;
             continue;
         }
@@ -8076,13 +7884,7 @@ inline void steel_gs_iterations(int m,
             simdgroup_barrier(mem_flags::mem_device);
     }
 #endif
-#if STEEL_ROW_SCHEDULE
-    for (uint sweep = 0; sweep < iterations * 3; ++sweep) {
-        uint iter;
-        const SteelRowPhase phase = steel_schedule_phase(sweep, iterations, iter);
-#else
     for (uint iter = 0; iter < iterations; iter++) {
-#endif
 #if STEEL_HAS_NESTEROV
         if (P.nesterovMomentum != 0 && iter > 0) {
             float alignment = 0;
@@ -8127,9 +7929,6 @@ inline void steel_gs_iterations(int m,
             int2 unit = nextUnit;
             int kind = unit.x & 7, i = unit.x >> 3, parent = unit.y;
             nextUnit = units[w * MAX_ROWS + min(u + 1, unitCount - 1)];
-#if STEEL_ROW_SCHEDULE
-            if (steel_row_phase(rowType[w * MAX_ROWS + i]) != phase) continue;
-#endif
 #if STEEL_LATE_FRICTION
             if (!P.velocityPass && iter < P.frictionStart) {
                 int type = rowType[w * MAX_ROWS + i];
@@ -8280,9 +8079,6 @@ inline void steel_gs_iterations(int m,
         // contacts, so contact impulses cannot be its final writer. Further
         // passes remain exactly the public closureExtraIters budget.
         if (bilStart < bilEnd
-#if STEEL_ROW_SCHEDULE
-            && phase == phaseInternal
-#endif
         ) {
             for (uint e = 0; e <= P.closureExtraIters; e++) {
                 for (int i = bilStart; i < bilEnd;) {
@@ -8299,9 +8095,6 @@ inline void steel_gs_iterations(int m,
             }
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
-#if STEEL_ROW_SCHEDULE
-        if (phase == phaseVelocityLimit)
-#endif
             steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
 #endif
     }

@@ -1449,8 +1449,7 @@ extension SteelCPUSolver {
             _ configure: (Rows, Int) -> Void
         ) {
             let sameArt =
-                !(articulatedContactResponse == .propagation && options.propagationSameArticulationRows)
-                && contact.bodyA >= 0 && contact.bodyB >= 0
+                contact.bodyA >= 0 && contact.bodyB >= 0
                 && model.jointArticulation[jointOfBody(contact.bodyA)]
                     == model.jointArticulation[jointOfBody(contact.bodyB)]
             appendRow(world: contact.world, reserved: true) { r, i in
@@ -1508,7 +1507,7 @@ extension SteelCPUSolver {
             guard capacity.constraintFamilies != nil else { return 0 }
             let a = contact.bodyA, b = contact.bodyB
             let same = a >= 0 && b >= 0 && model.jointArticulation[jointOfBody(a)] == model.jointArticulation[jointOfBody(b)]
-            if articulatedContactResponse == .propagation && (!same || options.propagationSameArticulationRows) { return 2 }
+            if articulatedContactResponse == .propagation && !same { return 2 }
             return isFreeRigidOrStatic(a) && isFreeRigidOrStatic(b) ? 1 : 0
         }
         func classicRows(_ contact: ContactPoint, bias: F3 = .zero, retained: Bool = false) {
@@ -2342,8 +2341,7 @@ extension SteelCPUSolver {
     // Response operators: Y = H̃⁻¹ Jᵀ per articulation block, diagonal.
     // ════════════════════════════════════════════════════════════════════
 
-    @discardableResult
-    func computeResponses(dt: Float) -> [BilateralBlock] {
+    func computeResponses(dt: Float) {
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -2398,9 +2396,7 @@ extension SteelCPUSolver {
 
         }
         preparePropagationResponses()
-        let bilateralBlocks = correctBilateralResponses()
         prepareClosureFactors()
-        return bilateralBlocks
     }
 
     /// The closure Schur matrix depends on this step's J, response and
@@ -3156,7 +3152,7 @@ extension SteelCPUSolver {
                     if !frictionActive && (r.type[i] == .friction || r.type[i] == .rolling || r.type[i] == .spin) { return i + 1 }
                     // Freeze position-pass actuator impulses during relaxation,
                     // preserving their explicit force budget.
-                    if unbiased, r.type[i] == .drive, !options.activeVelocityDrives { return i + 1 }
+                    if unbiased, r.type[i] == .drive { return i + 1 }
                     if r.type[i] == .patchMoment || r.type[i] == .patchTipping {
                         let parent = r.parent[i]
                         let moment = parent + (options.frictionEnabled ? 3 : 1)
@@ -3316,8 +3312,6 @@ extension SteelCPUSolver {
                         if diagonal > 0 { applyRow(i, delta: (min(max(speed, -limit), limit) - speed) / diagonal) }
                     }
                 }
-                let schedule = options.rowSchedule
-                let sweepCount = schedule == .interleaved ? iterations : 3 * iterations
                 if propagationWorld {
                     // Newton's propagation iteration: dense rows (limits, drives and
                     // same-articulation contacts), then the propagation rows against
@@ -3326,20 +3320,15 @@ extension SteelCPUSolver {
                     // propagation row (the tree propagation), then velocity limits.
                     var startLambda = [Float](repeating: 0, count: m)
                     let bodies = propagationBodies[w]
-                    for sweep in 0..<sweepCount {
-                        let (iteration, phase) = schedule.phase(sweep: sweep, iterations: iterations)
+                    for iteration in 0..<iterations {
                         frictionActive = iteration >= frictionStart
                         var i = 0
                         while i < m {
-                            if r.isPropagation[i] || (phase.map { r.type[i].phase != $0 } ?? (r.type[i] == .velocityLimit)) {
+                            if r.isPropagation[i] || r.type[i] == .velocityLimit {
                                 i += 1
                                 continue
                             }
                             i = solveRow(i)
-                        }
-                        if let phase, phase != .contact {
-                            if phase == .velocityLimit { clampDrivenSpeeds() }
-                            continue
                         }
                         if let pv {
                             for body in bodies {
@@ -3364,18 +3353,15 @@ extension SteelCPUSolver {
                         for row in 0..<m where r.isPropagation[row] {
                             applyRow(row, delta: r.lambda[row] - startLambda[row])
                         }
-                        if phase == nil {
-                            for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
-                            clampDrivenSpeeds()
-                        }
+                        for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
+                        clampDrivenSpeeds()
                     }
                 } else {
                     let accelerate = options.nesterovMomentum && articulatedContactResponse == .immediate
                     var previous = accelerate ? (0..<m).map { r.lambda[$0] } : []
                     var extrapolation = [Float](repeating: 0, count: previous.count)
                     var momentumStep = 0
-                    for sweep in 0..<sweepCount {
-                        let (iteration, phase) = schedule.phase(sweep: sweep, iterations: iterations)
+                    for iteration in 0..<iterations {
                         frictionActive = iteration >= frictionStart
                         if accelerate && iteration > 0 {
                             var alignment: Float = 0
@@ -3396,7 +3382,7 @@ extension SteelCPUSolver {
                         }
                         var i = 0
                         while i < m {
-                            if solvedRows.contains(i) || (phase != nil && r.type[i].phase != phase) {
+                            if solvedRows.contains(i) {
                                 i += 1
                                 continue
                             }
@@ -3411,11 +3397,9 @@ extension SteelCPUSolver {
                             }
                             i = solveRow(i)
                         }
-                        if phase == nil || phase == .internalRows {
-                            closureBlockSweep()
-                            for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
-                        }
-                        if phase == nil || phase == .velocityLimit { clampDrivenSpeeds() }
+                        closureBlockSweep()
+                        for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
+                        clampDrivenSpeeds()
                     }
                 }
             }  // vOut.withUnsafeMutableBufferPointer
@@ -3427,7 +3411,7 @@ extension SteelCPUSolver {
     /// than carrying positive recovery work into the physical velocity.
     func acceptWarmStart(unbiased: Bool, activeWorlds: [Bool]? = nil) {
         var baseline = vHat
-        if unbiased && !options.activeVelocityDrives {
+        if unbiased {
             for r in rows {
                 for i in 0..<r.count where r.type[i] == .drive {
                     for side in 0..<2 {
@@ -3444,7 +3428,7 @@ extension SteelCPUSolver {
             let r = rows[w]
             if let activeWorlds, !activeWorlds[w] { continue }
             var objective = 0.0
-            for i in 0..<r.count where !unbiased || options.activeVelocityDrives || r.type[i] != .drive {
+            for i in 0..<r.count where !unbiased || r.type[i] != .drive {
                 var value = (unbiased ? r.rhsUnbiased[i] : r.rhs[i]) + rowDotVelocity(w, i, midpoint)
                 if r.type[i] == .drive || r.type[i] == .bilateral || r.type[i] == .rotor {
                     value += 0.5 * r.mu[i] * r.lambda[i]
@@ -3455,7 +3439,7 @@ extension SteelCPUSolver {
                 objective += Double(r.lambda[i]) * Double(value)
             }
             if objective > 0 {
-                for i in 0..<r.count where !unbiased || options.activeVelocityDrives || r.type[i] != .drive { r.lambda[i] = 0 }
+                for i in 0..<r.count where !unbiased || r.type[i] != .drive { r.lambda[i] = 0 }
                 let width = model.dofCount / model.worldCount
                 for d in w * width..<(w + 1) * width { vOut[d] = baseline[d] }
             }
@@ -3487,13 +3471,12 @@ extension SteelCPUSolver {
         var now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.contactRowAssembly += Double(now - start) * 1e-9
         start = now
-        let bilateralBlocks = computeResponses(dt: dt)
+        computeResponses(dt: dt)
         computeRhs(dt: dt)
         now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.responseSolve = Double(now - start) * 1e-9
 
         vOut = vHat
-        projectBilateralVelocity(bilateralBlocks)
         let budget = options.iterationBudget
         // Invalidate stale warm-started contact wrenches before applying them.
         for w in 0..<model.worldCount {

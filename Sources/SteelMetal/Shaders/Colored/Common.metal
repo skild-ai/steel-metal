@@ -302,23 +302,11 @@ struct Bodies {
     bool same_articulation(int a, int b) const {
         return a >= 0 && b >= 0 && kind(a) == body_link && kind(b) == body_link && articulation(a) == articulation(b);
     }
-    bool same_articulation_propagation(int a, int b) const {
-#if SAME_ART_PROPAGATION
-        return a >= 0 && b >= 0 && articulation(a) >= 0 && articulation(a) == articulation(b)
-            && (kind(a) == body_link || kind(b) == body_link);
-#else
-        return false;
-#endif
-    }
-    bool dense_contact(int a, int b) const { return same_articulation(a, b) && !same_articulation_propagation(a, b); }
+    bool dense_contact(int a, int b) const { return same_articulation(a, b); }
     // No contact can move it: world geometry, an immovable link or a kinematic body.
     bool is_fixed(int body) const { return body < 0 || kind(body) == body_immovable || (flags(body) & 1u) != 0u; }
     int contact_conflict_body(int body) const {
-#if SAME_ART_PROPAGATION
-        return is_fixed(body) ? -1 : body;
-#else
         return body;
-#endif
     }
 };
 
