@@ -1994,7 +1994,7 @@ struct Prepare {
             const uint pair = unit_pair(load(&schedule[S_RUNIT + row]));
             const bool active = within_gap(load(&schedule[S_RCON + row]))
                              && !pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
-            changed |= active != (load(&schedule[S_WALK + row]) != 0u);
+            changed |= active != (load(&schedule[S_ACTIVE + row]) != 0u);
         }
         if (changed) atomic_store_explicit(&shared_count, 1u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2004,80 +2004,178 @@ struct Prepare {
     }
 #endif
 #if ORDERED_CONTACT_COLORS
+    // The ordered coloring, in parallel. Its order of priority: by descending block length then
+    // contact order (longest_first), a walk that changes every substep (rotating), or contact
+    // order (the native order under run-to-run determinism or with articulated torsion, whose
+    // shared load budget needs a sweep order that inactive candidates cannot change). Each contact takes the lowest exact color neither of its conflict bodies holds (the
+    // same conflicts as the greedy coloring in ContactRefresh: a kinematic link whose rows still
+    // move its articulation claims its color like any other link), or, when there is none, the
+    // batch its index picks.
+    //
+    // That is the greedy coloring in the order, computed in rounds instead of one contact at a
+    // time. A run of consecutive contacts in the order with the same two bodies is colored
+    // together. In a round every waiting run bids its priority on its two bodies, and a run that
+    // holds the highest bid on both takes its colors, one contact after another. Every run of
+    // higher priority that shares a body has its colors by then, and none of lower priority has,
+    // so it sees exactly what the one-at-a-time coloring saw. A run on a body that already holds
+    // every exact color can only take batches, so it takes them without waiting. The colors do
+    // not depend on how threads are scheduled. A body's runs are colored one a round, so a pile
+    // takes tens of rounds (a 256-box pile at most 166, the stacks fewer). After
+    // ordered_color_rounds rounds the runs still waiting take batches, as contacts do that find no
+    // exact color free.
+    enum : uint { ordered_color_rounds = 256u, not_colored = 0xffffffffu };
+
+    int2 conflict_bodies(uint c) const {
+        const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+        return int2(bodies().contact_conflict_body(ids.a()), bodies().contact_conflict_body(ids.b()));
+    }
+    bool holds_every_exact_color(int body) const {
+        if (body < 0) return false;
+        for (uint w = 0; w * 32u < exact_colors; ++w) {
+            const uint all = exact_colors < w * 32u + 32u ? ~(0xffffffffu << (exact_colors - w * 32u)) : 0xffffffffu;
+            if ((load(&schedule[S_COLMASK + uint(body) * NCOLW + w]) & all) != all) return false;
+        }
+        return true;
+    }
+    // The lowest exact color neither body holds, which both then hold; else the contact's batch.
+    uint take_color(uint c, int a, int b) {
+        uint color = SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH;
+        for (uint w = 0; w * 32u < exact_colors; ++w) {
+            const uint ma = a < 0 ? 0u : load(&schedule[S_COLMASK + uint(a) * NCOLW + w]);
+            const uint mb = b < 0 ? 0u : load(&schedule[S_COLMASK + uint(b) * NCOLW + w]);
+            const uint available = ~(ma | mb);
+            if (available == 0u) continue;
+            const uint bit = ctz(available), candidate = w * 32u + bit;
+            if (candidate >= exact_colors) break;
+            if (a >= 0) store(&schedule[S_COLMASK + uint(a) * NCOLW + w], ma | (1u << bit));
+            if (b >= 0) store(&schedule[S_COLMASK + uint(b) * NCOLW + w], mb | (1u << bit));
+            color = candidate;
+            break;
+        }
+        return color;
+    }
+    // The run that starts at position `head` of the list: its contacts, in order, take colors.
+    void color_run(uint head, uint n, bool batches) {
+        const int2 bodies_ab = conflict_bodies(load(&schedule[S_WALK + head]));
+        for (uint k = head; k < n && (k == head || load(&schedule[S_PORD + k]) == 0u); ++k) {
+            const uint c = load(&schedule[S_WALK + k]);
+            const uint color = batches ? (SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH)
+                                       : take_color(c, bodies_ab.x, bodies_ab.y);
+            store(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])], color);
+        }
+    }
+
     void ordered_colors(uint worker, uint contact_count, uint row_total) {
         for (uint i = worker; i < NB * NCOLW; i += PWG) store(&schedule[S_COLMASK + i], 0u);
+        // The awake contacts within their gaps, in contact order (S_WALK), by a prefix sum over
+        // contiguous runs of contacts, one per thread.
+        const uint per_thread = (contact_count + PWG - 1u) / PWG;
+        const uint first = min(worker * per_thread, contact_count), end = min(first + per_thread, contact_count);
+        uint mine = 0u;
+        for (uint c = first; c < end; ++c) {
+            const uint row = load(&schedule[S_ROWOF + c]);
+            if (row >= row_total || !within_gap(c)) continue;
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            if (!pair_asleep(ids.a(), ids.b())) ++mine;
+        }
+        scan_values[worker] = mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix_sum(worker);
+        uint slot = scan_values[worker] - mine;
+        const uint n = scan_values[PWG - 1u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = first; c < end; ++c) {
+            const uint row = load(&schedule[S_ROWOF + c]);
+            if (row >= row_total || !within_gap(c)) continue;
+            const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+            if (!pair_asleep(ids.a(), ids.b())) store(&schedule[S_WALK + slot++], c);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        // Each run's priority (S_PORD at its first position; 0 at the others), higher first.
+#if COLOR_ORDER == 3
+        // The walk visits position (start + i * stride) mod n at step i; the stride is prime to n.
+        const uint primes[8] = {1048583u, 1048589u, 1048601u, 1048609u, 1048627u, 1048633u, 1048661u, 1048681u};
+        const uint step = params.color_step, modulus = max(n, 1u);
+        const uint stride = primes[step & 7u] % modulus, start = (step * 0x9e3779b9u) % modulus;
+        for (uint i = worker; i < n; i += PWG) {
+            const uint position = uint((ulong(start) + ulong(i) * ulong(stride)) % ulong(modulus));
+            store(&schedule[S_PORD + position], n - i);
+            const uint c = load(&schedule[S_WALK + position]);
+            store(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])], not_colored);
+        }
+#else
+        for (uint i = worker; i < n; i += PWG) {
+            const uint c = load(&schedule[S_WALK + i]);
+            const uint row = load(&schedule[S_ROWOF + c]);
+#if COLOR_ORDER == 2
+            // Stable by descending block length: the largest Newton block has seven rows (normal,
+            // two tangents, spin, two rolls and a torsion spare).
+            const uint length = block_length(row, c);
+            const uint priority = (length << 28) | (0x0fffffffu - c);
+#else
+            const uint length = 0u;
+            const uint priority = 0xffffffffu - c;
+#endif
+            bool head = true;
+            if (i > 0u) {
+                const uint previous = load(&schedule[S_WALK + i - 1u]);
+                head = any(conflict_bodies(previous) != conflict_bodies(c))
+#if COLOR_ORDER == 2
+                       || block_length(load(&schedule[S_ROWOF + previous]), previous) != length
+#endif
+                    ;
+            }
+            store(&schedule[S_PORD + i], head ? priority : 0u);
+            store(&schedule[S_PCOL + row], not_colored);
+        }
+#endif
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (worker == 0u) {
-#if COLOR_ORDER >= 2
-            uint n = 0;
-            for (uint c = 0; c < contact_count; ++c) {
-                const uint row = load(&schedule[S_ROWOF + c]);
-                if (row >= row_total || !within_gap(c)) continue;
-                const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
-                if (!pair_asleep(ids.a(), ids.b())) store(&schedule[S_WALK + n++], c);
-            }
-            // Stable counting sort by descending block length. The largest Newton block
-            // has seven rows (normal, two tangents, spin, two rolls and a torsion spare).
-#if COLOR_ORDER == 2
-            uint starts[8] = {};
-            for (uint i = 0; i < n; ++i) {
+        for (uint round = 0; round < ordered_color_rounds; ++round) {
+            for (uint i = worker; i < n; i += PWG) {
                 const uint c = load(&schedule[S_WALK + i]);
-                ++starts[block_length(load(&schedule[S_ROWOF + c]), c)];
+                if (load(&schedule[S_PORD + i]) == 0u || load(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])]) != not_colored) continue;
+                const int2 ab = conflict_bodies(c);
+                if (ab.x >= 0) store(&schedule[S_CBID + uint(ab.x)], 0u);
+                if (ab.y >= 0) store(&schedule[S_CBID + uint(ab.y)], 0u);
             }
-            uint offset = 0;
-            for (int k = 7; k >= 1; --k) {
-                const uint count = starts[k];
-                starts[k] = offset;
-                offset += count;
-            }
-            for (uint i = 0; i < n; ++i) {
-                const uint c = load(&schedule[S_WALK + i]);
-                store(&schedule[S_PORD + starts[block_length(load(&schedule[S_ROWOF + c]), c)]++], c);
-            }
-#elif COLOR_ORDER == 3
-            const uint primes[8] = {1048583u, 1048589u, 1048601u, 1048609u, 1048627u, 1048633u, 1048661u, 1048681u};
-            const uint step = params.color_step, modulus = max(n, 1u);
-            const uint stride = primes[step & 7u] % modulus;
-            uint cursor = (step * 0x9e3779b9u) % modulus;
-#endif
-#else
-            const uint n = contact_count;
-#endif
-            for (uint i = 0; i < n; ++i) {
-#if COLOR_ORDER == 2
-                const uint c = load(&schedule[S_PORD + i]);
-#elif COLOR_ORDER == 3
-                const uint c = load(&schedule[S_WALK + cursor]);
-                cursor += stride;
-                if (cursor >= modulus) cursor -= modulus;
-#else
-                const uint c = i;
-                if (load(&schedule[S_ROWOF + c]) >= row_total || !within_gap(c)) continue;
-#endif
-                const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
-#if COLOR_ORDER < 2
-                if (pair_asleep(ids.a(), ids.b())) continue;
-#endif
-                // The same conflicts as the greedy colouring (ContactRefresh): a kinematic link whose
-                // rows still move its articulation must claim its colour like any other link.
-                const int a = bodies().contact_conflict_body(ids.a());
-                const int b = bodies().contact_conflict_body(ids.b());
-                uint color = SAME_ART_PROPAGATION ? exact_colors : exact_colors + c % NBATCH;
-                for (uint w = 0; w * 32u < exact_colors; ++w) {
-                    const uint ma = a < 0 ? 0u : load(&schedule[S_COLMASK + uint(a) * NCOLW + w]);
-                    const uint mb = b < 0 ? 0u : load(&schedule[S_COLMASK + uint(b) * NCOLW + w]);
-                    const uint available = ~(ma | mb);
-                    if (available == 0u) continue;
-                    const uint bit = ctz(available), candidate = w * 32u + bit;
-                    if (candidate >= exact_colors) break;
-                    if (a >= 0) store(&schedule[S_COLMASK + uint(a) * NCOLW + w], ma | (1u << bit));
-                    if (b >= 0) store(&schedule[S_COLMASK + uint(b) * NCOLW + w], mb | (1u << bit));
-                    color = candidate;
-                    break;
+            if (worker == 0u) atomic_store_explicit(&color_count[0], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = worker; i < n; i += PWG) {
+                const uint c = load(&schedule[S_WALK + i]), priority = load(&schedule[S_PORD + i]);
+                if (priority == 0u || load(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])]) != not_colored) continue;
+                const int2 ab = conflict_bodies(c);
+                if (holds_every_exact_color(ab.x) || holds_every_exact_color(ab.y)) {
+                    color_run(i, n, true);
+                    continue;
                 }
-                store(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])], color);
+                if (ab.x >= 0) atomic_fetch_max_explicit(&schedule[S_CBID + uint(ab.x)], priority, memory_order_relaxed);
+                if (ab.y >= 0) atomic_fetch_max_explicit(&schedule[S_CBID + uint(ab.y)], priority, memory_order_relaxed);
             }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = worker; i < n; i += PWG) {
+                const uint c = load(&schedule[S_WALK + i]), priority = load(&schedule[S_PORD + i]);
+                if (priority == 0u || load(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])]) != not_colored) continue;
+                const int2 ab = conflict_bodies(c);
+                if ((ab.x < 0 || load(&schedule[S_CBID + uint(ab.x)]) == priority) &&
+                    (ab.y < 0 || load(&schedule[S_CBID + uint(ab.y)]) == priority)) {
+                    color_run(i, n, false);
+                } else {
+                    atomic_fetch_add_explicit(&color_count[0], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint waiting = atomic_load_explicit(&color_count[0], memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (waiting == 0u) break;
+        }
+        for (uint i = worker; i < n; i += PWG) {
+            const uint c = load(&schedule[S_WALK + i]);
+            if (load(&schedule[S_PORD + i]) != 0u && load(&schedule[S_PCOL + load(&schedule[S_ROWOF + c])]) == not_colored)
+                color_run(i, n, true);
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2124,7 +2222,7 @@ struct Prepare {
             const uint pair = unit_pair(unit);
             const bool active = (!use_ordered || within_gap(c)) && !pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
 #if REUSE_ACTIVE_COLORS
-            if (use_ordered) store(&schedule[S_WALK + row], uint(active));
+            if (use_ordered) store(&schedule[S_ACTIVE + row], uint(active));
 #endif
             if (!active) {
                 store(&schedule[S_PCOL + row], 0u);

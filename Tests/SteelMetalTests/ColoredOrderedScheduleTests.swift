@@ -95,4 +95,40 @@ final class ColoredOrderedScheduleTests: XCTestCase {
         // Contacts were dropped, and both the joint rows (1) and the contacts (4) overflowed.
         XCTAssertTrue(expected.allSatisfy { $0.hasSuffix(" / 5,0") && !$0.hasPrefix(" ") }, "\(expected)")
     }
+
+    /// The ordered coloring (longest blocks first, and the run-to-run order) colors in parallel
+    /// rounds: no exact color may hold two contacts on one moving body, and the poses repeat bit for
+    /// bit from run to run.
+    func testOrderedColorsShareNoBodyAndRepeatRunToRun() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for order in [SteelPropagationColorOrder.longestFirst, .rotating, .contact] {
+            let input = try pile {
+                $0.deterministic = .runToRun
+                $0.propagationColorOrder = order
+            }
+            var runs: [[UInt32]] = []
+            for run in 0..<3 {
+                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device,
+                                               keepsGPUWarm: run > 0)
+                for frame in 0..<40 {
+                    try advance(solver, 1)
+                    guard frame % 13 == 0 else { continue }
+                    let (pairs, exact) = solver.contactBodies()
+                    let colors = solver.propagationContactColors()
+                    XCTAssertGreaterThan(colors.count, 1)
+                    var colored = 0
+                    for (color, contacts) in colors.enumerated() {
+                        colored += contacts.count
+                        guard color < exact else { continue }
+                        let bodies = contacts.flatMap { [pairs[$0].x, pairs[$0].y] }.filter { $0 >= 0 }
+                        XCTAssertEqual(Set(bodies).count, bodies.count, "\(order), frame \(frame), color \(color)")
+                    }
+                    XCTAssertGreaterThan(colored, 30, "\(order), frame \(frame)")
+                }
+                runs.append(solver.bodyPoses(world: 0).map(\.bitPattern))
+            }
+            XCTAssertEqual(runs[0], runs[1], "\(order)")
+            XCTAssertEqual(runs[0], runs[2], "\(order)")
+        }
+    }
 }

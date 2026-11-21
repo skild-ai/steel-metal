@@ -1102,6 +1102,12 @@ public enum ColoredScenePacker {
             // reserve_contact_families), live only within the reservation.
             ("S_FREQ", options.constraintFamilies != nil ? maxContacts : 0),
             ("S_COLMASK", colorsEveryStep ? bodyCount * Capacity.colorWords : 0),
+            // Each body's highest bid in a round of the ordered coloring.
+            ("S_CBID", colorsEveryStep ? bodyCount : 0),
+            // Whether each row was active when the native torsion order last colored the rows
+            // (Prepare.metal, active_rows_changed). It outlives the substep, so it has its own
+            // region apart from S_WALK, which the ordered coloring rewrites.
+            ("S_ACTIVE", colorsEveryStep ? maxContacts : 0),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }

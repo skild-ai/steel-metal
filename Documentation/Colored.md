@@ -188,6 +188,10 @@ rows is colored exactly. Contacts are colored once, at detection, in parallel ro
 uncolored contact bids a priority on its two bodies, and the one that holds the highest bid on both
 takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
+The ordered colorings (`longest_first`, `rotating`, every order under run-to-run determinism, and
+the native order with articulated torsion) color each substep in prepare with the same rounds, the priority being a contact's place in the
+order: the result is the one-contact-at-a-time greedy coloring in that order. A pile of 256 boxes
+takes up to 166 rounds; after 256 the contacts still waiting take batches.
 
 A step repeats exactly: the same scene stepped twice gives the same poses bit for bit. That takes
 every loop that reads what another thread wrote to wait for it. Missing waits show only sometimes,
