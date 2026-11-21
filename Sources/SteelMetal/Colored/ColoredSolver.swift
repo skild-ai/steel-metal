@@ -2052,11 +2052,14 @@ public final class ColoredSolver {
 
     private func checkTorsionMaterials() throws {
         // Reported once, as the serial run diagnostics are: a later step that no longer meets the
-        // condition runs normally. Every world's status is taken before any is reported.
+        // condition runs normally. Every world's status is taken before any is reported. Frames
+        // may still be running, so the word is cleared only once it has something to report: a
+        // clear of an unread zero could drop a bit a running frame sets meanwhile.
         let statuses = (0..<batchWorlds).map { world in
             let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
-            defer { words[torsionStatus] = 0 }
-            return words[torsionStatus]
+            let status = words[torsionStatus]
+            if status != 0 { words[torsionStatus] = 0 }
+            return status
         }
         for (world, status) in statuses.enumerated() {
             if status & 1 != 0 {
@@ -2123,6 +2126,11 @@ public final class ColoredSolver {
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
     /// GPU is already `framesInFlight` frames behind.
+    ///
+    /// What a frame reports (a capacity overflow, a torsion material error) is thrown by the first
+    /// `step()` or `checkCapacity()` after that frame has run, not by the step that encoded it.
+    /// `advance(frames:substeps:dt:)` waits for each frame and checks it, so it throws on the
+    /// frame itself.
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
         inFlight.wait()
@@ -2160,11 +2168,8 @@ public final class ColoredSolver {
         frame += 1
         phase += frameDuration
         time += frameDuration
-        if torsionStatus > 0 || (sweepSchedule.torsion && scene.runtimeOptions.constraintFamilies != nil) {
-            commands.waitUntilCompleted()
-            if let error = commands.error { throw error }
-            try checkStepCapacity()
-        }
+        // A torsion error, like a capacity overflow, is read by the next step (or checkCapacity)
+        // once the frame that raised it has run: the step never waits for the GPU here.
         return commands
     }
 

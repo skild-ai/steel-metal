@@ -128,6 +128,42 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         }
     }
 
+    /// A torsion material error is read like a capacity overflow: `step()` does not wait for its
+    /// frame, and the first `step()` after the frame has run raises it, once.
+    func testColoredTorsionErrorRaisesOnTheStepAfterItsFrame() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
+        let art = SteelArticulation(bodies: [body, body], joints: [
+            .init(type: .free, parent: -1, child: 0, armature: 0),
+            .init(type: .fixed, parent: 0, child: 1)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.q[2] = 0.1 - 1e-5
+        var options = SteelOptions.newtonSteel
+        options.frictionAnchorBeta = 0.2
+        var input = try ColoredSceneInput(name: "mixed patch", model: model, state: state, options: options,
+                                          frameDuration: 0.01, substeps: 1)
+        input.shapes.removeAll { $0.body == 0 }
+        // One persistent patch pools a pair with a torsion radius and one without.
+        let marked = try XCTUnwrap(input.shapes.firstIndex { $0.body == 1 })
+        var unmarked = input.shapes[marked]
+        input.shapes[marked].torsionRadius = 0.2
+        unmarked.pose.position.x += 0.02
+        input.shapes.append(unmarked)
+        input.shapes.append(ColoredSceneInput.plane(friction: 0.5))
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+        let first = try solver.step()
+        first.waitUntilCompleted()
+        XCTAssertThrowsError(try solver.step()) { error in
+            XCTAssertTrue("\(error)".contains("patch mixes contacts"), "\(error)")
+        }
+        XCTAssertEqual(solver.frame, 1)
+        // Reported once: the status was cleared when it was raised.
+        solver.waitUntilIdle()
+        XCTAssertNoThrow(try solver.checkCapacity())
+    }
+
     func testOpenPointContactHasNoTorsion() throws {
         let open = try spin(response: .immediate, patches: false, sliding: false, gap: 0.001)
         XCTAssertEqual(open.1, 0)
