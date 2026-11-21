@@ -295,12 +295,8 @@ class Sim:
         if sleep_steps is not None and not 1 <= sleep_steps <= 0xffffffff:
             raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
         if sleep_quiet_time is not None:
-            if not np.isfinite(sleep_quiet_time) or sleep_quiet_time < 0 or sleep_steps is not None:
-                raise InvalidArgumentError("sleep_quiet_time requires nonnegative seconds and no sleep_steps override")
             desc.sleep_quiet_time = sleep_quiet_time
         if contact_regularization is not None:
-            if not np.isfinite(contact_regularization) or contact_regularization < 0:
-                raise InvalidArgumentError("contact_regularization must be finite and nonnegative")
             desc.contact_regularization = contact_regularization
         names = {observables} if isinstance(observables, str) else set(observables)
         unknown = names - {"contact_f", "body_parent_f", "body_awake"}
@@ -337,36 +333,24 @@ class Sim:
                     raise InvalidArgumentError(f"{name} has shape {array.shape}, expected ({int(worlds)}, {width})")
                 keep.append(array)
                 setattr(desc, name, array.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-        if contact_gap_gate is not None and (not np.isfinite(contact_gap_gate) or contact_gap_gate < 0):
-            raise InvalidArgumentError("contact_gap_gate must be finite and nonnegative")
         schedules = {"interleaved": 0, "contact_then_internal": 1, "phased": 2}
         color_orders = {"contact": 0, "longest_first": 1, "rotating": 2}
         if row_schedule is not None and row_schedule not in schedules:
             raise InvalidArgumentError(f"unknown row_schedule: {row_schedule}")
         if propagation_color_order is not None and propagation_color_order not in color_orders:
             raise InvalidArgumentError(f"unknown propagation_color_order: {propagation_color_order}")
-        if joint_limit_activation_gap is not None and not joint_limit_activation_gap >= 0:
-            raise InvalidArgumentError("joint_limit_activation_gap must be nonnegative")
         if update_mass_matrix_interval is not None and not (isinstance(update_mass_matrix_interval, int) and 1 <= update_mass_matrix_interval < 2**31):
             raise InvalidArgumentError("update_mass_matrix_interval requires a positive 32-bit integer")
         modes = {"not_guaranteed": 0, "run_to_run": 1}
         if deterministic is not None and deterministic not in modes:
             raise InvalidArgumentError("deterministic must be 'not_guaranteed' or 'run_to_run'")
         matching_modes = {"disabled": 0, "latest": 1, "sticky": 2}
-        if speculative_contact_gap_max is not None and not (np.isfinite(speculative_contact_gap_max) and speculative_contact_gap_max >= 0):
-            raise InvalidArgumentError("speculative_contact_gap_max must be finite and nonnegative")
         if contact_matching is not None and contact_matching not in matching_modes:
             raise InvalidArgumentError("contact_matching must be 'disabled', 'latest' or 'sticky'")
-        if contact_matching_pos_threshold is not None:
-            position = ctypes.c_float(contact_matching_pos_threshold).value
-            if not np.isfinite(position) or position < 0 or (position == 0 and contact_matching_pos_threshold != 0):
-                raise InvalidArgumentError("contact_matching_pos_threshold must be a representable nonnegative float")
-        if contact_matching_normal_dot_threshold is not None and not (-1 <= contact_matching_normal_dot_threshold <= 1):
-            raise InvalidArgumentError("contact_matching_normal_dot_threshold must lie in [-1, 1]")
-        if contact_matching == "sticky" and body_pair_reduction:
-            raise InvalidArgumentError("sticky contact matching is incompatible with body-pair reduction")
-        if body_pair_cell_size is not None and not (np.isfinite(body_pair_cell_size) and body_pair_cell_size > 0):
-            raise InvalidArgumentError("body_pair_cell_size must be finite and positive")
+        # A float32 conversion can round a small threshold to zero, which the C layer would accept.
+        if contact_matching_pos_threshold is not None and contact_matching_pos_threshold != 0 \
+                and ctypes.c_float(contact_matching_pos_threshold).value == 0:
+            raise InvalidArgumentError("contact_matching_pos_threshold must be a representable nonnegative float")
         override_values = {
             "body_pair_reduction": body_pair_reduction, "body_pair_cell_size": body_pair_cell_size,
             "reduce_heightfield_contacts": reduce_heightfield_contacts, "speculative_contact_gap_max": speculative_contact_gap_max,
@@ -388,11 +372,11 @@ class Sim:
         if any(value is not None for value in override_values.values()):
             overrides = native.SolverOverrides()
             native.lib.steel_solver_overrides_init(ctypes.byref(overrides))
+            floats = {name for name, kind in overrides._fields_ if kind is ctypes.c_float}
             for name, value in override_values.items():
                 if value is not None:
-                    if name in ("friction_anchor_beta", "contact_warmstart_decay", "free_rigid_torsional_friction", "free_rigid_rolling_friction") and (not np.isfinite(value) or value < 0):
-                        raise InvalidArgumentError(f"{name} must be finite and nonnegative")
-                    if name == "contact_friction_gap_max" and np.isnan(value):
+                    # NaN means "inherit" to the C layer, so a NaN argument cannot pass through.
+                    if name in floats and np.isnan(value):
                         raise InvalidArgumentError(f"{name} must not be NaN")
                     if name == "contact_friction_position_iterations" and (int(value) != value or not -1 <= value <= 2147483647):
                         raise InvalidArgumentError(f"{name} must be -1 or a nonnegative 32-bit integer")
