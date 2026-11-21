@@ -757,28 +757,40 @@ public final class SteelMetalSolver {
             && model.contactBodyOfShape.contains { $0 >= 0 && !compoundOwners.insert($0).inserted }
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
-        let library = try Self.makeLibrary(
-            device: dev, maxRows: capacity.maxRowsPerWorld,
-            blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
-            dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-            hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
-            hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
-            hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
-            hasBreakableClosures: hasBreakableClosures,
-            hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
-            hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
-            hasNesterov: options.nesterovMomentum, rowSchedule: options.rowSchedule, lateFriction: options.contactFrictionPositionIterations >= 0,
-            hasBilateralProjection: options.enableBilateralPreelimination,
-            hasKinematicRotation: !model.kinematicRotations.isEmpty,
-            hasFreeRotationFlow: model.freeRotationFlows.contains(true),
-            hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
-            hasContactTree: useContactTrees,
-            hasPassiveMaterial: hasCompiledPassiveMaterial,
-            hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
-            hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
-            hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
-            coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
-            worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow)
+        // The kernels' library, specialized for this model; STEEL_SHADOW builds a variant of it.
+        // Captured by value: the closure must not capture self before every property is set.
+        let makeLibrary = { [
+            adhesive, articulatedContactResponse, capacity, compounds, cooperativeLambdaBytes, dev,
+            dynamicsBlockDofs, dynamicsCentroidal, dynamicsDofs, dynamicsJoints, dynamicsWorldDofs,
+            factorRows, hasBodyDamping, hasBodyDepenetration, hasBreakableClosures, hasClosureRotors,
+            hasCompiledLimitedDrive, hasCompiledPassiveMaterial, hasGeneralJoints, hasJointFrictionLoad,
+            hasVelocityLimits, linkedEligibility, longestFactorRow, model, observables, options,
+            serialWorldDofs, shapeAngular, supportsPrescription, torsion, useContactTrees, worldLanes
+        ] (experiment: Int) throws -> MTLLibrary in
+            try Self.makeLibrary(
+                device: dev, maxRows: capacity.maxRowsPerWorld,
+                blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
+                dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
+                hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
+                hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
+                hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
+                hasBreakableClosures: hasBreakableClosures,
+                hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
+                hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
+                hasNesterov: options.nesterovMomentum, rowSchedule: options.rowSchedule, lateFriction: options.contactFrictionPositionIterations >= 0,
+                hasBilateralProjection: options.enableBilateralPreelimination,
+                hasKinematicRotation: !model.kinematicRotations.isEmpty,
+                hasFreeRotationFlow: model.freeRotationFlows.contains(true),
+                hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
+                hasContactTree: useContactTrees,
+                hasPassiveMaterial: hasCompiledPassiveMaterial,
+                hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
+                hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
+                hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
+                coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
+                worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow, experiment: experiment)
+        }
+        let library = try makeLibrary(0)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -843,28 +855,7 @@ public final class SteelMetalSolver {
                 throw SteelConfigurationError.unsupported(
                     "STEEL_SHADOW=\(shadow) requires factor rows; this model uses dense response rows.")
             }
-            let shadowLibrary = try Self.makeLibrary(
-                device: dev, maxRows: capacity.maxRowsPerWorld,
-                blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
-                dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-                hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
-                hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
-                hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
-                hasBreakableClosures: hasBreakableClosures,
-                hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
-                hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
-                hasNesterov: options.nesterovMomentum, rowSchedule: options.rowSchedule, lateFriction: options.contactFrictionPositionIterations >= 0,
-                hasBilateralProjection: options.enableBilateralPreelimination,
-                hasKinematicRotation: !model.kinematicRotations.isEmpty,
-                hasFreeRotationFlow: model.freeRotationFlows.contains(true),
-                hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
-                hasContactTree: useContactTrees,
-                hasPassiveMaterial: hasCompiledPassiveMaterial,
-                hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
-            hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
-            hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
-                coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
-                worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow, experiment: shadow)
+            let shadowLibrary = try makeLibrary(shadow)
             gsShadow = try dev.makeLabeledPipeline(
                 shadowLibrary.makeFunction(name: "steel_gs_solve")!, variant: "shadow \(shadow)")
         }
