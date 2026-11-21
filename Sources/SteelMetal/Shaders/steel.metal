@@ -3848,29 +3848,13 @@ inline bool steel_precedes(float3 p, float3 q) {
 
 // The long axis of a projected square is the intersection of its face with the tangent plane.
 // Use it for nearly equal covariance eigenvalues after checking the four surface witnesses.
-inline float3 steel_projected_square_axis(thread const float3* centers, thread const float* gaps,
-                                           thread const int* corners, float3 normal, float3 axis) {
-    int base = corners[0];
-    for (int side = 0; side < 2; ++side) {
-        float3 edges[3];
-        float lengths[3];
-        int diagonal = 0;
-        for (int k = 0; k < 3; ++k) {
-            int c = corners[k + 1];
-            edges[k] = centers[c] - centers[base] + (side == 0 ? 0.5f : -0.5f) * (gaps[c] - gaps[base]) * normal;
-            lengths[k] = length_squared(edges[k]);
-            if (lengths[k] > lengths[diagonal]) diagonal = k;
-        }
-        float3 u = edges[(diagonal + 1) % 3], v = edges[(diagonal + 2) % 3];
-        float size = lengths[diagonal], tol = 32.0f * FLT_EPSILON;
-        if (!(size > 0) || length_squared(u + v - edges[diagonal]) > tol * tol * size
-            || fabs(dot(u, v)) > tol * size || fabs(length_squared(u) - length_squared(v)) > tol * size) continue;
-        float3 direction = cross(cross(u, v), normal);
-        if (length_squared(direction) > FLT_EPSILON * size * size)
-            return normalize(direction) * (dot(direction, axis) < 0 ? -1.0f : 1.0f);
-    }
-    return axis;
-}
+// The serial path's contact arrays as friction_anchor's data interface.
+struct SteelFootprintPoints {
+    thread const float3* centers;
+    thread const float* gaps;
+    float3 center(uint c) const { return centers[c]; }
+    float gap(uint c) const { return gaps[c]; }
+};
 
 inline void steel_friction_regions(thread const float3* centers, thread const float* gaps,
                                    thread const float3* normals,
@@ -3954,10 +3938,11 @@ inline void steel_friction_regions(thread const float3* centers, thread const fl
                 float2 axis2 = normalize(xx >= yy ? float2(largest - yy, xy) : float2(xy, largest - xx));
                 float3 axis = axis2.x * t0 + axis2.y * t1;
                 if (n == 4 && spread < sqrt(FLT_EPSILON) * (xx + yy)) {
-                    int corners[4], count = 0;
+                    uint corners[4], count = 0;
                     for (int m = memberStart; m < memberEnd; ++m)
-                        if (eligible & (1u << out.order[m])) corners[count++] = out.order[m];
-                    axis = steel_projected_square_axis(centers, gaps, corners, normal, axis);
+                        if (eligible & (1u << out.order[m])) corners[count++] = uint(out.order[m]);
+                    SteelFootprintPoints points{centers, gaps};
+                    axis = friction_anchor::projected_square_axis(points, corners, normal, axis);
                 }
                 float low = 1.0e30f, high = -1.0e30f;
                 for (int m = memberStart; m < memberEnd; m++) {
