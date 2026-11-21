@@ -171,8 +171,8 @@ public enum ColoredScenePacker {
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
-            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "A_OBFREE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "OBS_PARENT", "DOBS", "A_OBQD", "A_OBLINK", "A_OBPIN",
-            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "A_OBREACT", "A_OBVALID", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
+            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -1111,7 +1111,6 @@ public enum ColoredScenePacker {
         let scheduleWords = cursor
         let widestArticulation = max(1, articulations.map(\.dofCount).max() ?? 0)
         let denseAdhesionOffset = denseHeader
-        let observeParent = options.observables.contains(.bodyParentForce)
         let observe = !options.observables.isEmpty
         let denseObservationOffset = denseHeader + (adhesive ? 1 : 0)
         let denseConeOffset = denseObservationOffset + (observe ? 12 : 0)
@@ -1137,17 +1136,6 @@ public enum ColoredScenePacker {
             _ = reserve("A_MASS_AXES", dofCount * 6, in: &articulationOffsets)
             _ = reserve("A_MASS_ARM", linkCount * 3, in: &articulationOffsets)
             _ = reserve("A_MASS_DIAG", dofCount, in: &articulationOffsets)
-        }
-        if observeParent {
-            _ = reserve("A_OBQD", dofCount * 2, in: &articulationOffsets)
-            _ = reserve("A_OBLINK", linkCount * 25, in: &articulationOffsets)
-            _ = reserve("A_OBPIN", bodyClosures.count * 6, in: &articulationOffsets)
-            _ = reserve("A_OBREACT", linkCount * 6, in: &articulationOffsets)
-            // Per standalone FREE body: applied joint wrench then joint reaction, both in world axes.
-            _ = reserve("A_OBFREE", bodyKind.contains(BodyKind.free) ? 12 * bodyCount : 0, in: &articulationOffsets)
-            if options.sleeping {
-                _ = reserve("A_OBVALID", bodyCount + articulationCount, in: &articulationOffsets)
-            }
         }
         let articulationFloats = cursor
         func offset(_ name: String, in table: [(String, Int)]) -> Int { table.first { $0.0 == name }!.1 }
@@ -1176,7 +1164,7 @@ public enum ColoredScenePacker {
             "MAXDENSE": Double(capacity.articulationRows), "DHDR": Double(denseHeaderWords), "DPS": Double(denseRowSize),
             "ADHESION": adhesive ? 1 : 0, "ADHO": Double(adhesionOffset), "DADH": Double(denseAdhesionOffset),
             "OBSERVE": observe ? 1 : 0, "OBS_CONTACT": options.observables.contains(.contactForce) ? 1 : 0,
-            "OBS_PARENT": observeParent ? 1 : 0, "DOBS": Double(denseObservationOffset),
+            "DOBS": Double(denseObservationOffset),
             "PRESCRIBED_JOINTS": links.isEmpty ? 0 : 1,
             "SAME_ART_PROPAGATION": options.propagationSameArticulationRows ? 1 : 0,
             "DENSE_CONE": denseCone ? 1 : 0, "DCONE": Double(denseConeOffset),

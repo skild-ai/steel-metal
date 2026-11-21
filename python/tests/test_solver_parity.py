@@ -274,7 +274,7 @@ def test_local_world_gravity_drives_free_and_articulated_bodies_after_reset(mode
     model.add_articulation([sm.Link(joint="fixed", mass=2.)])
     model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=1., gravity_scale=0.)])
     initial = np.array([[0., -4., 0.], [0., 0., 9.], [-3., 0., 0.]], np.float32)
-    with sm.Sim(model, 3, solve_mode=mode, dt=.01, preset="newton", observables="body_parent_f",
+    with sm.Sim(model, 3, solve_mode=mode, dt=.01, preset="newton",
                 world_parameters=sm.WorldParameters(gravity=initial)) as sim:
         def check(gravity):
             sim.step(1)
@@ -282,7 +282,6 @@ def test_local_world_gravity_drives_free_and_articulated_bodies_after_reset(mode
             np.testing.assert_allclose(qd[:, :3], gravity * .01, atol=2e-6)
             np.testing.assert_allclose(qd[:, 6], gravity[:, 1] * .01, atol=2e-6)
             np.testing.assert_allclose(qd[:, 7], 0., atol=2e-6)
-            np.testing.assert_allclose(sim.body_parent_f[:, 2, :3], -2 * gravity, atol=2e-4)
 
         check(initial)
         sim.set_gravity([1., 2., 3.], world=1)
@@ -624,8 +623,6 @@ def test_contact_observation_balances_weight(mode):
         indexed = sim.indexed_contact_forces(slots)
         np.testing.assert_array_equal(indexed[:, 3:], 0.)
         np.testing.assert_allclose(indexed[:, :3], [-c["force"], [0., 0., 0.], c["force"]], atol=1e-6)
-        with pytest.raises(sm.InvalidArgumentError, match="body_parent_f"):
-            _ = sim.body_parent_f
 
 
 @pytest.mark.parametrize("mode,option,reason", [
@@ -849,11 +846,10 @@ def test_free_armature_anisotropic_wrench_and_effort(mode):
     dt = .001
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="free", mass=2, inertia=(3, 4, 5), armature=arm, com=(.03, -.02, .01), angular_damping=0)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=dt, observables=["body_parent_f"]) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=dt) as sim:
         sim.step(1, joint_torque=effort.reshape(1, 6), body_wrench=wrench.reshape(1, 1, 6))
         acceleration = (effort + wrench) / (physical + arm)
         np.testing.assert_allclose(sim.joint_qd.numpy()[0] / dt, acceleration, atol=.0005)
-        np.testing.assert_allclose(sim.body_parent_f[0, 0], effort - arm * acceleration, atol=.0005)
 
 
 def test_ordered_articulated_contact_repeats_across_anchored_steps():
@@ -974,3 +970,10 @@ def test_live_joint_friction(mode):
             assert abs(v[1]) < 1e-5 if held else 0 < v[1] <= v[0] + 1e-6
         with pytest.raises(sm.InvalidArgumentError):
             sim.update_joint_dof(0, friction=-1., world=1)
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_body_parent_f_is_rejected(mode):
+    model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="revolute", mass=1.)])
+    with pytest.raises(sm.UnsupportedModelError, match="body_parent_f"):
+        sm.Sim(model, 1, solve_mode=mode, observables=["body_parent_f"])

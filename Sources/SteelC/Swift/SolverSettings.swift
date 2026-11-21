@@ -140,9 +140,12 @@ extension steel_sim_desc {
         case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
         default: throw SteelCError.invalid("unknown options preset \(options_preset)")
         }
-        let supported: SteelObservables = [.contactForce, .bodyParentForce]
+        // Bit 2 was body_parent_f, which Steel does not provide.
+        guard observables & 2 == 0 else {
+            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "body_parent_f is not supported; only contact_f can be observed")
+        }
         let requested = SteelObservables(rawValue: observables)
-        guard requested.isSubset(of: supported) else { throw SteelCError.invalid("unknown observable flag") }
+        guard requested.isSubset(of: .contactForce) else { throw SteelCError.invalid("unknown observable flag") }
         options.observables = requested
         switch friction_law {
         case steel_friction_law(STEEL_FRICTION_PRESET): break

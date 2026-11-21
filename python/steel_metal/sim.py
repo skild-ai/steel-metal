@@ -1020,19 +1020,6 @@ class Sim:
         return np.concatenate((rows["force"], rows["torque"]), axis=1)
 
     @property
-    def body_parent_f(self) -> np.ndarray:
-        """Joint reaction from the final solve, shaped (worlds, links, 6).
-
-        Force and torque use world axes. Torque is about the body's COM at the
-        start of the substep. Sleeping bodies retain their last solved reaction.
-        """
-        self._check_open()
-        output = np.empty((self.worlds, self.links_per_world, 6), dtype=np.float32)
-        native.check(native.lib.steel_sim_get_body_parent_forces(
-            self._handle, output.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), output.size))
-        return output
-
-    @property
     def body_awake(self) -> np.ndarray:
         """Snapshot of each body's wake state, shaped (worlds, links)."""
         self._check_open()

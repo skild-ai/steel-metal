@@ -55,42 +55,6 @@ final class SteelColoredRegressionTests: XCTestCase {
         }
     }
 
-    func testPinReactionsOfConvertedHingeLoopsKeepTheirOwnObservation() throws {
-        // Two pendulums of different mass pinned together at their tips by a revolute loop the
-        // packer converts to an inter-body closure, observed through their parent forces beside an
-        // unrelated pendulum. The pinned pair's reactions must not depend on the unrelated one.
-        func pendulum(mass: Float, at x: Float) -> SteelArticulation {
-            SteelArticulation(bodies: [SteelBody(mass: mass, inertia: F3(repeating: 0.01), com: F3(0.5, 0, 0))],
-                joints: [SteelJoint(type: .revolute, parent: -1, child: 0,
-                                    parentAnchor: Transform(position: F3(x, 0, 1), rotation: identity), axis: F3(0, 1, 0))])
-        }
-        var options = SteelOptions.newtonSteel
-        options.observables = [.bodyParentForce]
-        func reactions(unrelatedMass: Float) throws -> [SteelSpatialForce] {
-            let model = SteelModel(articulations: [pendulum(mass: unrelatedMass, at: 0), pendulum(mass: 1, at: 3),
-                                                   pendulum(mass: 3, at: 3)], worlds: 1, gravity: F3(0, 0, -10))
-            var input = try ColoredSceneInput(name: "pin observation", model: model, state: SteelState(model: model),
-                                              options: options, frameDuration: Double(dt), substeps: 1)
-            var loop = ColoredSceneInput.Joint(
-                kind: .revolute, parent: 1, child: 2, articulation: -1,
-                parentFrame: .init(position: SIMD3(0.5, 0, 0)), childFrame: .init(position: SIMD3(0.5, 0, 0)))
-            loop.loopAxis = SIMD3(0, 1, 0)
-            input.joints.append(loop)
-            XCTAssertTrue(input.closures.isEmpty)
-            let (colored, scene) = try solver(input)
-            XCTAssertEqual(scene.constants["NPIN"], 1)
-            try advance(colored, 2)
-            return colored.bodyParentForces()
-        }
-        let light = try reactions(unrelatedMass: 1), heavy = try reactions(unrelatedMass: 5)
-        XCTAssertGreaterThan(simd_distance(light[0].force, heavy[0].force), 0.001)
-        for body in 1...2 {
-            XCTAssertGreaterThan(simd_length(light[body].force), 0.01)
-            XCTAssertEqual(simd_distance(light[body].force, heavy[body].force), 0, accuracy: 1e-4, "body \(body)")
-            XCTAssertEqual(simd_distance(light[body].torque, heavy[body].torque), 0, accuracy: 1e-4, "body \(body)")
-        }
-    }
-
     func testSingleWorldResetForgetsMatchedContacts() throws {
         var options = SteelOptions.newtonSteel
         options.contactMatching = .sticky
@@ -159,9 +123,9 @@ final class SteelColoredRegressionTests: XCTestCase {
         XCTAssertLessThan(colored.bodyFrame(0).position.z, 0.95)
     }
 
-    func testSleepingArticulationRestsWhetherOrNotItsParentForceIsObserved() throws {
+    func testSleepingArticulationRestsWhetherOrNotItsContactForceIsObserved() throws {
         // A slider held by friction against a tilted gravity falls asleep; its skipped contact must
-        // not let gravity move it, with or without a parent-force observable compiled in.
+        // not let gravity move it, with or without a contact-force observable compiled in.
         let body = SteelBody(mass: 2, inertia: F3(repeating: 1), shape: .sphere(radius: 0.25), friction: 1)
         let slide = SteelJoint(type: .prismatic, parent: -1, child: 0,
                                parentAnchor: Transform(position: F3(0, 0, 0.25), rotation: identity),
@@ -171,7 +135,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         var traces: [[Float]] = []
         for observed in [false, true] {
             var options = SteelOptions.newtonSteel
-            options.observables = observed ? [.bodyParentForce] : []
+            options.observables = observed ? [.contactForce] : []
             options.sleepEnabled = true
             options.sleepSteps = 1
             let input = try ColoredSceneInput(name: "sleeping slider", model: model, state: SteelState(model: model),

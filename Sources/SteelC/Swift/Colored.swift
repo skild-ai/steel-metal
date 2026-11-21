@@ -185,7 +185,6 @@ final class SteelColoredSimulation {
     }
 
     func contactForces() -> [SteelContactForce] { solver.contactForces() }
-    func bodyParentForces() -> [SteelSpatialForce] { solver.bodyParentForces() }
     var bodyAwake: [Bool] { status.indices.flatMap { solver.bodyAwake(world: $0) } }
 
     func setState(q: [Float], qd: [Float], dt: Float) throws {

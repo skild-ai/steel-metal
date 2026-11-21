@@ -101,8 +101,6 @@ public final class SteelMetalSolver {
     private let compiledCoupledFrictionMode: UInt32
     public let observables: SteelObservables
     var bObservationTime: MTLBuffer?
-    var bParentReactions: MTLBuffer?
-    let captureParentReactions: MTLComputePipelineState?
     public var options: SteelOptions {
         didSet {
             if options.angularDamping != oldValue.angularDamping { invalidateMassMatrix() }
@@ -580,9 +578,6 @@ public final class SteelMetalSolver {
         let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal && options.rowSchedule == .interleaved
             && !options.nesterovMomentum && !options.enableBilateralPreelimination
         let linkedEligibility = SteelLinkedFlow.eligibility(model)
-        if observables.contains(.bodyParentForce) && linkedEligibility.contains(true) {
-            throw SteelConfigurationError.unsupported("bodyParentForce requires Newton or semi-implicit articulated integration")
-        }
         factorRows =
             articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees && !hasKinematicBodies
             && !options.enableBilateralPreelimination
@@ -795,7 +790,6 @@ public final class SteelMetalSolver {
         deviceContactParams = try pipeline("steel_device_contact_params")
         publishMotion = try pipeline("steel_publish_motion")
         updateSleep = try pipeline("steel_update_sleep")
-        captureParentReactions = observables.contains(.bodyParentForce) ? try pipeline("steel_capture_parent_reactions") : nil
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
         dynamics = try pipeline("steel_dynamics")
         wideMassFactor = wideArticulations.isEmpty ? nil : try pipeline("steel_wide_mass_factor")
@@ -1209,7 +1203,7 @@ public final class SteelMetalSolver {
         bCentroidalBias = makeZeros(
             count: hasCentroidalTranslation
                 ? model.articulationCount + (largeDynamics ? model.jointCount * 3 : 0) : 1, stride: 16)
-        bBodyIs = makeZeros(count: model.bodyCount * (observables.contains(.bodyParentForce) ? 32 : 16), stride: 4)
+        bBodyIs = makeZeros(count: model.bodyCount * 16, stride: 4)
         bBodySpeed = makeZeros(count: model.bodyCount * (options.speculativeContactGapMax == nil ? 1 : 7), stride: 4)
         if options.speculativeContactGapMax != nil {
             let gaps = model.contactShapeGaps
@@ -1303,10 +1297,6 @@ public final class SteelMetalSolver {
         let linkWords = compounds ? Self.compoundLinkWords(rows: rowsTotal) : 0
         bRowBlockMeta = makeZeros(count: rowsTotal * 8 + linkWords + observationWords, stride: 4)
         bObservationTime = observables.isEmpty ? nil : makeZeros(count: model.worldCount, stride: 4)
-        if observables.contains(.bodyParentForce) {
-            // Reaction and acceleration as two float4s each per body, then history-valid by articulation.
-            bParentReactions = makeZeros(count: 4 * model.bodyCount + model.articulationCount, stride: 16)
-        }
         // Allocated below for the propagation response only.
         bRowBodies = makeZeros(count: 1, stride: 8)
         bWarmStore = makeZeros(
@@ -1449,7 +1439,6 @@ public final class SteelMetalSolver {
         // and must never be concatenated into the release library.
         let source =
             "#define STEEL_OBSERVE \(observables.isEmpty ? 0 : 1)\n"
-            + "#define STEEL_OBSERVE_PARENT \(observables.contains(.bodyParentForce) ? 1 : 0)\n"
             + "#define STEEL_FAMILY_CAPACITY \(constraintFamilies == nil ? 0 : 1)\n"
             + "#define STEEL_DENSE_CAP \(constraintFamilies?.articulation ?? maxRows)\n"
             + "#define STEEL_FREE_CAP \(constraintFamilies?.freeBody ?? maxRows)\n"
@@ -2899,9 +2888,6 @@ public final class SteelMetalSolver {
             let kinematics = [M("artJointStart"), M("jointChild"), M("jointAncestor"), M("jointQdStart"),
                               bJointS, bBodyComWorld, bArtOrigin]
             for (index, buffer) in kinematics.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 14) }
-            if let bParentReactions {
-                enc.setBuffer(bParentReactions, offset: 0, index: 21)
-            }
             enc.setBuffer(M("worldGravity"), offset: 0, index: 22)
             enc.setBuffer(bFrictionPatches, offset: 0, index: 23)
             enc.setBuffer(pairIdentity, offset: 0, index: 24)
@@ -3462,19 +3448,6 @@ public final class SteelMetalSolver {
             positionVelocity: MTLBuffer,
             finalVelocity: MTLBuffer
         ) {
-            if let captureParentReactions, let bParentReactions {
-                bindPositionParameters()
-                let biases = model.bodyCount * 64
-                let buffers = [
-                    M("topo"), M("bodyMass"), M("bodyInertia"), bBodyIs, bArtOrigin, bJointS,
-                    bQdWork, finalVelocity, bRowBlockMeta, bRowCount, bRowType, bRowLambda,
-                    M("jointArticulation"), bArtAsleep, bParentReactions,
-                ]
-                for (i, buffer) in buffers.enumerated() {
-                    enc.setBuffer(buffer, offset: i == 3 ? biases : 0, index: i + 1)
-                }
-                dispatch(enc, captureParentReactions, threads: model.worldCount)
-            }
             bindPositionParameters()
             enc.setBuffer(M("artJointStart"), offset: 0, index: 1)
             enc.setBuffer(M("artDofStart"), offset: 0, index: 2)

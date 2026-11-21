@@ -41,7 +41,7 @@ final class SteelColoredSameArticulationPropagationTests: XCTestCase {
         options.contactWarmStart = false
         options.frictionAnchorBeta = 0
         options.frictionModel = frictionModel
-        options.observables = [.contactForce, .bodyParentForce]
+        options.observables = [.contactForce]
         options.propagationSameArticulationRows = propagation
         var input = try ColoredSceneInput(
             name: "articulated sphere contacts", model: model, state: initial, options: options,
@@ -117,11 +117,6 @@ final class SteelColoredSameArticulationPropagationTests: XCTestCase {
             for contact in forces {
                 // J = [0, 0.8] and H = diag(2, 1), so the impulse is 0.8 / 0.64 = 1.25 N s.
                 XCTAssertEqual(-simd_dot(contact.wrench.force, contact.normal), 125, accuracy: 0.01)
-            }
-            let parentForces = solver.bodyParentForces()
-            XCTAssertEqual(parentForces.count, 4)
-            for world in 0..<2 {
-                XCTAssertEqual(abs(parentForces[2 * world + 1].force.x), 75, accuracy: 0.01)
             }
         }
         let (dense, rates) = try solve(model, initial: state, propagation: false, wide: false, iterations: 1)

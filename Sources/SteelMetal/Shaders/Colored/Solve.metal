@@ -1966,15 +1966,6 @@ struct Solve {
         }
         row[pin_impulse] = float4(held, 0);
         row[pin_impulse + 1u] = float4(twisted, 0);
-#if OBS_PARENT
-        links.store3(A_OBPIN + i * 6u, held);
-#if PIN_HINGES
-        if (hinge)
-            links.store3(A_OBPIN + i * 6u + 3u, hingeBasis[0] * twisted.x + hingeBasis[1] * twisted.y);
-        else
-#endif
-            links.store3(A_OBPIN + i * 6u + 3u, twisted);
-#endif
         float3 linear_a = float3(0), angular_a = float3(0), linear_b = float3(0), angular_b = float3(0);
         for (uint k = 0; k < directions; k++) {
             const float amount = k < 3u ? push[k] : twist_by[k - 3u];
@@ -2483,21 +2474,6 @@ struct Solve {
             const uint flags = table.flags(int(b));
             const bool kinematic = (flags & 1u) != 0u;
             if (kinematic && (flags & 4u) == 0u) continue;
-#if OBS_PARENT
-            if (!kinematic && !links.node_asleep(int(b))) {
-                const uint o = A_OBFREE + 12u * b;
-                float3 force = links.load3(o), torque = links.load3(o + 3u);
-#if HAS_FREE_ARMATURE
-                const FreeRotor rotor = free_rotor(table, int(b));
-                if (rotor.active) {
-                    force -= rotated_diagonal(rotor.axes, rotor.linear) * ((v - twists[b * 2u].xyz) / dt);
-                    torque -= rotated_diagonal(rotor.axes, rotor.angular) * ((w - twists[b * 2u + 1u].xyz) / dt);
-                }
-#endif
-                links.store3(o + 6u, force);
-                links.store3(o + 9u, torque);
-            }
-#endif
             const float damping = kinematic ? 1.0f : max(1.0f - table.limits(int(b)).x * dt, 0.0f);
             const float linear_damping = kinematic ? 1.0f : max(1.0f - table.linear_damping(b) * dt, 0.0f);
             twists[b * 2u] = float4(v * linear_damping, 0);
@@ -2522,9 +2498,6 @@ struct Solve {
         const Bodies table = bodies();
         const float dt = params.dt;
         for (uint i = worker; i < ND; i += solve_threads) {
-#if OBS_PARENT
-            art[A_OBQD + ND + i] = joint_rate[i];
-#endif
 #if PRESCRIBED_JOINTS
             if ((table.flags(links.link_body(uint(links.dof_limit(i).w))) & 1u) != 0u) continue;
 #endif
@@ -2561,22 +2534,6 @@ struct Solve {
             for (uint k = 0; k < info.y; k++) {
                 const uint link = info.x + k;
                 const uint qs = A_Q + links.link_coordinate(link), d = links.link_dof(link);
-#if OBS_PARENT
-                Spatial solved_acceleration = spatial_zero();
-                for (uint c = 0; c < links.link_dof_count(link); c++) {
-                    const float qdd = (art[A_OBQD + ND + d + c] - art[A_OBQD + d + c]) / dt;
-                    solved_acceleration = solved_acceleration + links.motion_column(link, c) * qdd;
-                }
-                links.store_spatial(A_OBLINK + 25u * link + 19u, solved_acceleration);
-#if SLEEP
-                if (links.node_asleep(int(NB + a))) {
-                    for (uint c = 0; c < links.link_dof_count(link); ++c) {
-                        art[A_QD + d + c] = 0.0f;
-                    }
-                    continue;
-                }
-#endif
-#endif
 #if PRESCRIBED_JOINTS
                 if ((table.flags(links.link_body(link)) & 1u) != 0u) continue;
 #endif
@@ -2790,173 +2747,6 @@ struct Solve {
         finish(worker, units);
     }
 
-#if OBS_PARENT
-    bool refresh_parent_reaction(int body) const {
-        return body >= 0 && bodies().link(body) >= 0 && !links.node_solve_asleep(links.node_of(body));
-    }
-
-    float3 observed_centre(int body) const {
-        const int link = body >= 0 ? bodies().link(body) : -1;
-        return link >= 0 ? links.load3(A_OBLINK + 25u * uint(link)) : float3(0);
-    }
-
-    // A link's distance below its root (0 for a root).
-    uint link_depth(uint link) const {
-        uint depth = 0;
-        for (int p = links.link_parent(link); p >= 0 && depth < MAXPATH; p = links.link_parent(uint(p))) {
-            ++depth;
-        }
-        return depth;
-    }
-
-    // Each link's wrench from its parent, from the final row impulses, in three passes over the
-    // threadgroup: the links' accelerations down the trees a level at a time (a link reads its
-    // parent's); then one SIMD group per link sums what the contact rows, dense rows and closures
-    // apply to it, each lane every 32nd of them and the lanes in one fixed reduction, so the
-    // result repeats run to run; then the subtrees' wrenches up the trees a level at a time, each
-    // parent gathering its children in descending order. A frozen node retains its previous value.
-    void capture_parent_reactions(uint worker, uint units) {
-        threadgroup_barrier(mem_flags::mem_device);
-        const Bodies table = bodies();
-        const float inv_dt = 1.0f / params.dt;
-        for (uint level = 0; level < MAXPATH; ++level) {
-            for (uint link = worker; link < NL; link += solve_threads) {
-                const int body = links.link_body(link), parent = links.link_parent(link);
-                if (link_depth(link) != level || !refresh_parent_reaction(body)) {
-                    continue;
-                }
-                const uint source = A_OBLINK + 25u * link;
-                Spatial acceleration = Spatial{float3(0), -world_gravity(params, poses, scene_f, body)};
-                if (parent >= 0) {
-                    const uint p = A_OBLINK + 25u * uint(parent);
-                    acceleration = shift_motion(links.load_spatial(p + 19u), links.load3(source) - links.load3(p));
-                }
-                acceleration = acceleration + links.load_spatial(source + 13u) + links.load_spatial(source + 19u);
-                links.store_spatial(source + 19u, acceleration);
-                const float4 q = float4(links.load3(source + 3u), links.art[source + 6u]);
-                const float3x3 R = rotation_matrix(q);
-                const Spatial inertial{
-                    R * (table.inertia(body) * (transpose(R) * acceleration.angular)),
-                    table.mass(body) * acceleration.linear
-                };
-                links.store_spatial(A_OBREACT + 6u * link, inertial + links.load_spatial(source + 7u));
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-        }
-        const uint lane = worker % 32u;
-        const uint unit_count = min(units, uint(MAXU));
-        const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
-        for (uint link = worker / 32u; link < NL; link += solve_threads / 32u) {
-            const int body = links.link_body(link);
-            if (!refresh_parent_reaction(body)) {
-                continue;
-            }
-            Spatial sum = spatial_zero();
-            for (uint unit = lane; unit < unit_count; unit += 32u) {
-                const uint key = atomic_load_explicit(&schedule[S_UKEY + unit], memory_order_relaxed);
-                const int a = int(key & 0xffffu) - 1, b = int(key >> 16) - 1;
-                if (a != body && b != body) {
-                    continue;
-                }
-                const uint first = atomic_load_explicit(&schedule[S_USTART + unit], memory_order_relaxed);
-                const uint end = min(atomic_load_explicit(&schedule[S_USTART + unit + 1u], memory_order_relaxed), uint(MAXC));
-                for (uint i = first; i < end; ++i) {
-                    const uint row = i * ROWS;
-                    if (rows[row + 1u].w == inert_bias) {
-                        continue;
-                    }
-                    const RowFrame f = frame(i);
-                    const float3 impulse = rows[row + 6u].xyz;
-                    const float3 normal = f.n * (impulse.x * inv_dt);
-                    const float3 tangent = (f.t1 * impulse.y + f.t2 * impulse.z) * inv_dt;
-                    float3 spin = float3(0);
-                    if (ANG == 1u) {
-                        const float3 w = rows[row + row_angular + 2u].xyz;
-                        spin += f.n * w.x + f.t1 * w.y + f.t2 * w.z;
-                    }
-                    if (TORS == 1u) {
-                        spin += rows[row + TO + 4u].xyz * rows[row + TO + 2u].w;
-                    }
-                    spin *= inv_dt;
-                    if (a == body) {
-                        sum = sum + Spatial{cross(f.ra, normal) + cross(f.fra, tangent) + spin, normal + tangent};
-                    }
-                    if (b == body) {
-                        sum = sum + Spatial{-cross(f.rb, normal) - cross(f.frb, tangent) - spin, -normal - tangent};
-                    }
-                }
-            }
-            for (uint i = lane; i < dense; i += 32u) {
-                const uint row = A_DENSE + i * DPS, source = row + DOBS;
-                const float kind = links.art[source];
-                if (kind < -2.0f) { // Mimics act in joint space.
-                    continue;
-                }
-                const int a = int(links.art[source + 1u]), b = int(links.art[source + 2u]);
-                if (a != body && b != body) {
-                    continue;
-                }
-                const float3 impulse = links.load3(row + 9u) * inv_dt;
-                if (kind == -2.0f) {
-                    const float3 torque = links.load3(source + 3u) * impulse.x + links.load3(source + 6u) * impulse.y;
-                    if (a == body) sum = sum + Spatial{torque, float3(0)};
-                    if (b == body) sum = sum + Spatial{-torque, float3(0)};
-                } else {
-                    const float3 point = links.load3(source + 3u);
-                    const float3 force = kind == -1.0f ? impulse
-                        : (links.load3(row + 18u) * impulse.x + links.load3(row + 12u) * impulse.y
-                           + links.load3(row + 15u) * impulse.z);
-                    if (a == body) sum = sum + Spatial{cross(point - observed_centre(a), force), force};
-                    if (b == body) sum = sum + Spatial{cross(point - observed_centre(b), -force), -force};
-                }
-            }
-            for (uint i = lane; i < NPIN; i += 32u) {
-                const int2 ends = int2(scene_f[SF_PIN + 4u * i].xy);
-                if (ends.x != body && ends.y != body) {
-                    continue;
-                }
-                const device float4* row = pins + i * PINR;
-                const Spatial reaction = links.load_spatial(A_OBPIN + 6u * i);
-                const float3 force = reaction.angular * inv_dt, torque = reaction.linear * inv_dt;
-                if (ends.x == body) sum = sum + Spatial{cross(row[0].xyz, force) + torque, force};
-                if (ends.y == body) sum = sum + Spatial{-cross(row[1].xyz, force) - torque, -force};
-            }
-            sum.angular = float3(simd_sum(sum.angular.x), simd_sum(sum.angular.y), simd_sum(sum.angular.z));
-            sum.linear = float3(simd_sum(sum.linear.x), simd_sum(sum.linear.y), simd_sum(sum.linear.z));
-            if (lane == 0u) {
-                const uint output = A_OBREACT + 6u * link;
-                links.store_spatial(output, links.load_spatial(output) + sum);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-        for (uint level = MAXPATH - 1u; level >= 1u; --level) {
-            for (uint link = worker; link < NL; link += solve_threads) {
-                const int body = links.link_body(link);
-                if (link_depth(link) != level - 1u || !refresh_parent_reaction(body)) {
-                    continue;
-                }
-                const uint4 info = links.articulation(uint(table.articulation(body)));
-                const uint output = A_OBREACT + 6u * link;
-                Spatial total = links.load_spatial(output);
-                const float3 centre = observed_centre(body);
-                for (uint child = info.x + info.y - 1u; child > link; --child) {
-                    const int child_body = links.link_body(child);
-                    if (links.link_parent(child) != int(link) || !refresh_parent_reaction(child_body)) {
-                        continue;
-                    }
-                    total = total + shift_force(links.load_spatial(A_OBREACT + 6u * child), observed_centre(child_body) - centre);
-                }
-                links.store_spatial(output, total);
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-        }
-#if SLEEP
-        for (uint node = worker; node < NB + NA; node += solve_threads) {
-            links.art[A_OBVALID + node] = 1.0f;
-        }
-#endif
-    }
-#endif
 
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
@@ -2981,9 +2771,6 @@ struct Solve {
         break_closures(worker);
         integrate_bodies(worker, solve_threads);
         integrate_joints(worker);
-#if OBS_PARENT
-        capture_parent_reactions(worker, units);
-#endif
         if (PATCH == 1u) {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3013,9 +2800,6 @@ struct Solve {
         if (step.color == part_joints) {
             break_closures(worker);
             integrate_joints(worker);
-#if OBS_PARENT
-            capture_parent_reactions(worker, units);
-#endif
             return;
         }
         if (step.color == part_close) {

@@ -1162,13 +1162,6 @@ public final class ColoredSolver {
             let d = forces.startIndex + root.dof
             let force = axes.act(SIMD3(forces[d], forces[d + 1], forces[d + 2]))
             let torque = axes.act(SIMD3(forces[d + 3], forces[d + 4], forces[d + 5]))
-            if let start = scene.constants["A_OBFREE"] {
-                let observer = Int(start) + 12 * root.body
-                for k in 0..<3 {
-                    state[observer + k] = force[k]
-                    state[observer + 3 + k] = torque[k]
-                }
-            }
             for k in 0..<3 {
                 let source = (world * bodiesPerWorld + root.body) * 6
                 state[firstBody + root.body * 8 + k] = force[k] + (wrenches.isEmpty ? 0 : wrenches[source + k])
@@ -1882,32 +1875,6 @@ extension ColoredSolver {
             }
         }
         return result
-    }
-
-    /// Inbound joint force and torque about each body's start-of-substep centre
-    /// of mass, in world axes. A sleeping articulation keeps its last valid result.
-    /// Output is in batch-plane then packed-body order.
-    public func bodyParentForces() -> [SteelSpatialForce] {
-        guard scene.constants["OBS_PARENT"] == 1, observationTimeStep > 0 else { return [] }
-        waitUntilIdle()
-        let bodyTable = observationConstant("SF_BODY")
-        let sceneRecords = buffers[.sceneFloats]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let output = observationConstant("A_OBREACT")
-        return (0..<batchWorlds).flatMap { world in
-            let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
-            return (0..<scene.bodyCount).map { body in
-                let link = Int(sceneRecords[bodyTable + 8 * body].w)
-                guard observationWorlds.contains(world) else { return SteelSpatialForce() }
-                if link < 0 {
-                    guard sceneRecords[bodyTable + 8 * body].y == 1,
-                          let free = scene.constants["A_OBFREE"] else { return SteelSpatialForce() }
-                    let slot = Int(free) + body * 12
-                    return SteelSpatialForce(force: vector3(art, slot + 6), torque: vector3(art, slot + 9))
-                }
-                return SteelSpatialForce(force: vector3(art, output + 6 * link + 3),
-                                         torque: vector3(art, output + 6 * link))
-            }
-        }
     }
 
     private func vector3(_ source: UnsafePointer<Float>, _ offset: Int) -> SIMD3<Float> {

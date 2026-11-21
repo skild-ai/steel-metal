@@ -303,11 +303,6 @@ final class SteelResidentWorldOps {
         if let clock = solver.bObservationTime {
             clearList.append(S(name: "force observations", buffer: clock, base: 0, stride: 1, width: 1))
         }
-        if let reactions = solver.bParentReactions {
-            clearList.append(S(
-                name: "parent reaction history", buffer: reactions, base: 16 * model.bodyCount,
-                stride: 4 * arts, width: 4 * arts))
-        }
         let matchWords = matchStride * SteelContactMatcher.words
         if let matcher = solver.contactMatcher, matchWords > 0 {
             // Empty the records without severing hash chains shared with other worlds.

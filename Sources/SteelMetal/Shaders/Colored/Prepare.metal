@@ -2403,11 +2403,6 @@ struct Prepare {
 #if OBSERVE
         art[o + DOBS] = float(c);
 #endif
-#if OBS_PARENT
-        art[o + DOBS + 1u] = float(a);
-        art[o + DOBS + 2u] = float(b);
-        links.store3(o + DOBS + 3u, p);
-#endif
         float K[9] = {};
         for (uint r = 0; r < 3u; r++) {
             float tau[NDA] = {};
@@ -2721,10 +2716,6 @@ struct Prepare {
     // world axes for the held points and weld, or the two forbidden hinge directions.
     // An impulse acts on b and, reversed, on a.
     void build_closure(uint i) {
-#if OBS_PARENT
-        links.store3(A_OBPIN + i * 6u, float3(0));
-        links.store3(A_OBPIN + i * 6u + 3u, float3(0));
-#endif
         device float4* row = pins + i * PINR;
         if (row[pin_state].x != 0.0f) {
             return;

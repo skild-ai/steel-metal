@@ -632,7 +632,7 @@ enum {
                                         were dropped in that substep */
 };
 /* out receives one status byte per world; count must equal worlds. */
-enum { STEEL_OBSERVE_CONTACT_FORCE = 1u, STEEL_OBSERVE_BODY_PARENT_FORCE = 2u };
+enum { STEEL_OBSERVE_CONTACT_FORCE = 1u };
 typedef struct steel_contact_match {
     int32_t world, shape_a, shape_b, index, previous_index;
     uint32_t feature;
@@ -647,14 +647,12 @@ typedef struct steel_contact_force {
     float point[3], normal[3], force[3], torque[3];
 } steel_contact_force;
 
-/* Snapshots of the last completed substep, in world axes. Query contact count with out=NULL.
-   Parent wrench is six floats per body, force followed by moment at the body COM. */
+/* Snapshots of the last completed substep, in world axes. Query contact count with out=NULL. */
 /* Write one wrench per supplied (world, shape_a, shape_b, feature) key, preserving input slots.
  * Each wrench is float force xyz followed by three zeros. Dropped, missing and unused slots are zero. */
 steel_status steel_sim_get_indexed_contact_forces(steel_sim* sim, const int32_t* keys_xyzw,
                                                   uint64_t count, float* wrench);
 steel_status steel_sim_get_contact_forces(steel_sim* sim, steel_contact_force* out, uint64_t capacity, uint64_t* count);
-steel_status steel_sim_get_body_parent_forces(steel_sim* sim, float* out, uint64_t float_count);
 steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t count);
 
 steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);

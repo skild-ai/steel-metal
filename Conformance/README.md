@@ -320,16 +320,7 @@ solvers retain a touching corner's anchor when a separated corner belongs to ano
 patch. They resolve the projected long axis of a nearly horizontal square from its
 face normal to keep roundoff from switching two support edges to diagonal corners.
 
-The driven four-bar uses the same Newton revision. Its full three-second trajectory records the motion of the powered crank, coupler and passive rocker. Native replay checks a 2 mm maximum body-position difference, 0.015 rad attitude/joint error and separate velocity bounds. The public-API test measures the distance between the closure anchors, then releases the same bearing to check that the rocker stops following the crank. Each fixture records its producer in its own manifest.
-
-### Welded four-bar and body reaction forces
-
-The `test_link_break` model from pinned Newton `8e248b6` uses a shadow coupler and a fixed loop. The exporter checks the reference crank angle against the upstream analytic solution, then saves all four body positions, joint speeds and parent wrenches for 250 steps. The Metal comparison resolves each link by name and reports maximum errors across the whole trajectory. Run the first command with the pinned CPU Newton environment and the second with the Steel Metal Python environment.
-
-```sh
-python Conformance/check_weld_four_bar.py export /tmp/steel-weld-four-bar
-Tools/gpu_lock.sh python Conformance/check_weld_four_bar.py compare /tmp/steel-weld-four-bar
-```
+The driven four-bar uses the same Newton revision. Its full three-second trajectory records the motion of the powered crank, coupler and passive rocker. Native replay checks a 2 mm maximum body-position difference, 0.015 rad attitude/joint error and separate velocity bounds. The public-API test measures the distance between the closure anchors. Each fixture records its producer in its own manifest.
 
 ### Public-API workload pairs
 

@@ -209,11 +209,7 @@ struct Articulations {
     // The first transition after reset still needs one solve for its cached reaction.
     bool node_solve_asleep(int node) const {
         if (!SKIP_SLEEP_CONSTRAINTS) return false;
-#if OBS_PARENT && SLEEP
-        return node_asleep(node) && art[A_OBVALID + uint(node)] > 0.5f;
-#else
         return node_asleep(node);
-#endif
     }
 
 
@@ -594,17 +590,6 @@ struct Articulations {
                 force = force + Spatial{-cross(r, F), -F};
             }
             store_spatial(L + link_bias_force, force);
-#if OBS_PARENT
-            const uint observation = A_OBLINK + 25u * link;
-            store3(observation, load3(L + link_centre));
-            const float4 q = rotation(link);
-            for (uint r = 0; r < 4u; r++)
-                art[observation + 3u + r] = q[r];
-            store_spatial(observation + 7u, force);
-            store_spatial(observation + 13u, bias);
-            for (uint d = 0; d < dofs; d++)
-                art[A_OBQD + link_dof(link) + d] = art[d0 + d];
-#endif
         }
 
 #if MASS_INTERVAL > 1

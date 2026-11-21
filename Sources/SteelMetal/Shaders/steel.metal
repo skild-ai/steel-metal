@@ -846,13 +846,6 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             force -= float3(wrench[0]);
             torque -= float3(wrench[1]);
         }
-#if STEEL_OBSERVE_PARENT
-        device float4* observedBias = (device float4*)(bodyIsBuf + P.bodyCount);
-        observedBias[child * 4] = float4(force, 0);
-        observedBias[child * 4 + 1] = float4(torque, 0);
-        observedBias[child * 4 + 2] = bodyComWorld[child];
-        observedBias[child * 4 + 3] = rotation;
-#endif
         // Bias torque remains at the body COM throughout backward RNEA.
         float3x3 R =
             float3x3(qrot(rotation, float3(1, 0, 0)), qrot(rotation, float3(0, 1, 0)), qrot(rotation, float3(0, 0, 1)));
@@ -1603,96 +1596,6 @@ inline void steel_centroidal_reconstruct(constant Params& P,
 }
 #endif
 
-#if STEEL_OBSERVE_PARENT
-// One writer per world. Keep the final reaction of every sleeping articulation,
-// while awake articulations use the current substep's pre-integration kinematics.
-kernel void steel_capture_parent_reactions(
-    constant Params& P [[buffer(0)]],
-    const device int* topo [[buffer(1)]],
-    const device float* mass [[buffer(2)]],
-    const device float4* inertia [[buffer(3)]],
-    const device float4* bias [[buffer(4)]],
-    const device float4* origin [[buffer(5)]],
-    const device float* motion [[buffer(6)]],
-    const device float* before [[buffer(7)]],
-    const device float* after [[buffer(8)]],
-    device int* meta [[buffer(9)]],
-    const device int* rowCount [[buffer(10)]],
-    const device int* rowType [[buffer(11)]],
-    const device float* impulse [[buffer(12)]],
-    const device int* bodyArticulation [[buffer(13)]],
-    const device uint* asleep [[buffer(14)]],
-    device float4* output [[buffer(15)]],
-    uint world [[thread_position_in_grid]]) {
-    const uint count = P.articulationCount / P.worldCount;
-    const uint first = world * count, end = first + count;
-    device float4* acceleration = output + 2 * P.bodyCount;
-    device float4* valid = output + 4 * P.bodyCount;
-    const float inv_dt = 1.0f / P.dt;
-    for (uint art = first; art < end; ++art) {
-        if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
-            continue;
-        for (int j = T_AJS(art); j < T_AJS(art + 1u); ++j) {
-            const int child = T_JC(j), parent = T_JP(j);
-            float3 linear = parent >= 0 ? acceleration[2 * parent].xyz : float3(0);
-            float3 angular = parent >= 0 ? acceleration[2 * parent + 1].xyz : float3(0);
-            for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) {
-                const float qdd = (after[d] - before[d]) * inv_dt;
-                const device float* axis = motion + 6 * d;
-                linear += float3(axis[0], axis[1], axis[2]) * qdd;
-                angular += float3(axis[3], axis[4], axis[5]) * qdd;
-            }
-            acceleration[2 * child] = float4(linear, 0);
-            acceleration[2 * child + 1] = float4(angular, 0);
-            const float3 arm = bias[4 * child + 2].xyz - origin[art].xyz;
-            const float4 rotation = bias[4 * child + 3];
-            const float3 force = mass[child] * (linear + cross(angular, arm));
-            const float3 torque = qrot(rotation, inertia[child].xyz * qrot(qconj(rotation), angular));
-            output[2 * child] = float4(force, 0) + bias[4 * child];
-            output[2 * child + 1] = float4(torque, 0) + bias[4 * child + 1];
-        }
-    }
-    const device SteelObservedRow* rows = steel_observed_rows(P, meta);
-    for (int i = 0; i < min(rowCount[world], MAX_ROWS); ++i) {
-        const uint row = world * MAX_ROWS + i;
-        const int kind = rowType[row];
-        if (kind != ROW_CONTACT && kind != ROW_FRICTION && kind != ROW_BILATERAL && kind != ROW_PATCH_MOMENT
-            && kind != ROW_PATCH_TIPPING && kind != ROW_ROTOR && kind != ROW_ROLLING && kind != ROW_SPIN && kind != ROW_TORSION)
-            continue;
-        const SteelObservedRow value = rows[row];
-        const float3 applied = value.direction.xyz * (impulse[row] * inv_dt);
-        for (uint side = 0; side < 2u; ++side) {
-            const int body = value.ids[side];
-            if (body < 0)
-                continue;
-            const int art = bodyArticulation[body];
-            if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
-                continue;
-            const float3 reaction = side == 0u ? -applied : applied;
-            if (value.ids.w != 0) {
-                output[2 * body + 1] += float4(reaction, 0);
-            } else {
-                const float3 point = side == 0u ? value.pointA.xyz : value.pointB.xyz;
-                output[2 * body] += float4(reaction, 0);
-                output[2 * body + 1] += float4(cross(point - bias[4 * body + 2].xyz, reaction), 0);
-            }
-        }
-    }
-    for (uint art = first; art < end; ++art) {
-        if (P.sleepSkipConstraints && asleep[art] != 0u && valid[art].x > 0.0f)
-            continue;
-        for (int j = T_AJS(art + 1u) - 1; j >= T_AJS(art); --j) {
-            const int child = T_JC(j), parent = T_JP(j);
-            if (parent < 0)
-                continue;
-            const float3 arm = bias[4 * child + 2].xyz - bias[4 * parent + 2].xyz;
-            output[2 * parent] += output[2 * child];
-            output[2 * parent + 1] += output[2 * child + 1] + float4(cross(arm, output[2 * child].xyz), 0);
-        }
-        valid[art].x = 1.0f;
-    }
-}
-#endif
 
 #undef T_AJS
 #undef T_ADS
@@ -1831,9 +1734,6 @@ kernel void steel_update_sleep(
     const device float* motionAxis [[buffer(18)]],
     const device float4* com [[buffer(19)]],
     const device float4* origin [[buffer(20)]],
-#if STEEL_OBSERVE_PARENT
-    const device float4* parentObservation [[buffer(21)]],
-#endif
     const device float4* worldGravity [[buffer(22)]],
     device FrictionPatchPair* patchHistory [[buffer(23)]],
     const device int* pairIdentity [[buffer(24)]],
@@ -1935,14 +1835,7 @@ kernel void steel_update_sleep(
     for (int pair = firstPair; pair < endPair; ++pair) {
         const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
         const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
-#if STEEL_OBSERVE_PARENT
-        // With no earlier force, the transition itself supplies the frozen wrench.
-        const device float4* valid = parentObservation + 4 * p.bodyCount;
-        const bool sampleA = a >= 0 && valid[a].x == 0.0f;
-        const bool sampleB = b >= 0 && valid[b].x == 0.0f;
-#else
         constexpr bool sampleA = false, sampleB = false;
-#endif
         if (p.sleepSkipConstraints && !sampleA && !sampleB && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
             uint witnessMask = 0;
             for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
@@ -3150,9 +3043,6 @@ inline void steel_write_closure_rows(int c,
         int gi = w * MAX_ROWS + count;
         device float* Jr = J + count * ROW_STRIDE;
         float3 dir = float3(axis == 0, axis == 1, axis == 2);
-#if STEEL_OBSERVE_PARENT
-        steel_observe_row(P, rowBlockMeta, gi, bodyA, bodyB, dir, pA, pB, false);
-#endif
         int bodies2[2] = {bodyA, bodyB};
         float signs2[2] = {1.0f, -1.0f};
         float3 pts2[2] = {pA, pB};
@@ -3221,9 +3111,6 @@ inline void steel_write_closure_rows(int c,
             int gi = w * MAX_ROWS + count;
             device float* Jr = J + count * ROW_STRIDE;
             float3 dir = dirs[axis];
-#if STEEL_OBSERVE_PARENT
-            steel_observe_row(P, rowBlockMeta, gi, bodyA, bodyB, -dir, pA, pB, true);
-#endif
             int bodies2[2] = {bodyA, bodyB};
             float signs2[2] = {-1.0f, 1.0f};
             for (int sd = 0; sd < 2; sd++) {

@@ -392,30 +392,6 @@ public func steelSimGetContactForces(_ sim: OpaquePointer?, _ out: UnsafeMutable
     }
 }
 
-@_cdecl("steel_sim_get_body_parent_forces")
-public func steelSimGetBodyParentForces(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<Float>?, _ count: UInt64) -> steel_status {
-    steelCall {
-        let simulation = try unbox(sim, SteelSimulation.self)
-        guard let out, count == UInt64(simulation.worlds * simulation.linksPerWorld * 6) else {
-            throw SteelCError.invalid("body-parent force output requires six floats per body")
-        }
-        let forces = try simulation.bodyParentForces()
-        if forces.isEmpty {
-            out.update(repeating: 0, count: Int(count))
-            return
-        }
-        guard forces.count == simulation.worlds * simulation.linksPerWorld else {
-            throw SteelCError(Int32(STEEL_ERROR_METAL), "incomplete body-parent force capture")
-        }
-        for (i, row) in forces.enumerated() {
-            for k in 0..<3 {
-                out[i * 6 + k] = row.force[k]
-                out[i * 6 + 3 + k] = row.torque[k]
-            }
-        }
-    }
-}
-
 @_cdecl("steel_sim_get_body_awake")
 public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {

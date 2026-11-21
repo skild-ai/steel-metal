@@ -1212,14 +1212,6 @@ final class SteelSimulation {
         }
     }
 
-    func bodyParentForces() throws -> [SteelSpatialForce] {
-        guard observables.contains(.bodyParentForce) else { throw SteelCError.invalid("body_parent_f was not requested at construction") }
-        switch backend {
-        case .serial(let serial, _): return try serial.bodyParentForces()
-        case .colored(let colored): return colored.bodyParentForces()
-        }
-    }
-
     func updateShapeMaterial(body: Int, slot: Int, world: Int?, friction: Float?, restitution: Float?) throws {
         guard body >= -1, body < linksPerWorld, slot >= 0, world.map({ (0..<worlds).contains($0) }) ?? true else {
             throw SteelCError.invalid("invalid body, slot or world for contact material")

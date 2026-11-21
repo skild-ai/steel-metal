@@ -7,7 +7,6 @@ public struct SteelObservables: OptionSet, Sendable {
     public init(rawValue: UInt32) { self.rawValue = rawValue }
 
     public static let contactForce = Self(rawValue: 1 << 0)
-    public static let bodyParentForce = Self(rawValue: 1 << 1)
 }
 
 public struct SteelSpatialForce: Equatable, Sendable {
@@ -142,31 +141,10 @@ extension SteelMetalSolver {
         return live + Array(repeating: SteelSpatialForce(), count: stream.records.count - live.count)
     }
 
-    /// Inbound joint wrenches in model body order, in world axes about each body's
-    /// start-of-substep centre of mass. Uses the final solved velocity before damping
-    /// and retains the last valid result of each sleeping articulation.
-    public func bodyParentForces() -> [SteelSpatialForce] {
-        guard let bParentReactions else { return [] }
-        let values = bParentReactions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let valid = values + 4 * model.bodyCount
-        return (0..<model.bodyCount).map { body in
-            let art = Int(model.jointArticulation[body])
-            guard valid[art].x > 0 else { return SteelSpatialForce() }
-            return SteelSpatialForce(force: values[2 * body].steelXYZ, torque: values[2 * body + 1].steelXYZ)
-        }
-    }
-
     func invalidateObservations(worlds: some Sequence<Int>) {
         guard let bObservationTime else { return }
         let dt = bObservationTime.contents().assumingMemoryBound(to: Float.self)
-        let valid = bParentReactions?.contents().assumingMemoryBound(to: SIMD4<Float>.self).advanced(by: 4 * model.bodyCount)
-        let artPerWorld = model.articulationCount / model.worldCount
-        for world in worlds {
-            dt[world] = 0
-            if let valid {
-                valid.advanced(by: world * artPerWorld).update(repeating: .zero, count: artPerWorld)
-            }
-        }
+        for world in worlds { dt[world] = 0 }
     }
 
     private func forEachObservedRow(
@@ -195,10 +173,5 @@ extension SteelResidentSolver {
     public func contactForces() throws -> [SteelContactForce] {
         try synchronize()
         return solver.contactForces()
-    }
-
-    public func bodyParentForces() throws -> [SteelSpatialForce] {
-        try synchronize()
-        return solver.bodyParentForces()
     }
 }
