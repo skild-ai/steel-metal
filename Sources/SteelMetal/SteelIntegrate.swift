@@ -267,7 +267,6 @@ extension SteelCPUSolver {
         contacts: [ContactPoint], dt: Float
     ) throws {
         let start = DispatchTime.now().uptimeNanoseconds
-        let contacts = matchPoints(contacts)
         buildRows(state, contacts: contacts, dt: dt)
         lastStageTimings.contactRowAssembly +=
             Double(

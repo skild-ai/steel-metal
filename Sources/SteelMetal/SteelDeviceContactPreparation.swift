@@ -35,9 +35,6 @@ final class SteelDeviceContactPreparation {
         let stride = Int(parameters.capacity), sources = solver.model.contactShapeSources
         for w in worlds {
             let base = w * stride
-            let slots = SteelMetalSolver.slotsPerPair
-            // The matcher uses the same persistent per-world identity to index its samples.
-            solver.contactMatcher?.invalidate(edit, worlds: [w], slots: (base * slots)..<((base + stride) * slots))
             forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
                 let id = base + slot
                 guard edit.affects(Int(keys[id].x), Int(keys[id].y), sources: sources) else { return }

@@ -5,8 +5,7 @@ import steel_metal as sm
 
 
 @pytest.mark.parametrize("mode,contacts", [("serial", "pipeline"), ("colored", "auto")])
-@pytest.mark.parametrize("matching", ["disabled", "latest"])
-def test_material_edit_preserves_an_independent_stack_warm_start(mode, contacts, matching):
+def test_material_edit_preserves_an_independent_stack_warm_start(mode, contacts):
     model = sm.Model(ground=sm.Ground(), gravity=(0., 0., -10.))
     for i in range(3):
         model.add_articulation([sm.Link(joint="free", shape=sm.Box((.1, .1, .1)),
@@ -15,7 +14,7 @@ def test_material_edit_preserves_an_independent_stack_warm_start(mode, contacts,
                                     parent_anchor=sm.Pose((1., 0., .10)))])
     # A single sweep makes the next stack velocity sensitive to a lost warm start.
     with sm.Sim(model, 2, solve_mode=mode, contacts=contacts, preset="newton", dt=1/240,
-                iterations=1, deterministic="run_to_run", contact_matching=matching,
+                iterations=1, deterministic="run_to_run",
                 contact_warmstart=True) as sim:
         for _ in range(20):
             sim.step()

@@ -171,7 +171,7 @@ public enum ColoredScenePacker {
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
-            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "MATCH_CONTACTS", "SF_MATCH_SHAPE", "MATCH_WORLDS", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
+            "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_TERRAIN", "REDUCE_TERRAIN", "SF_TERRAIN", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
             "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "SAME_ART_PROPAGATION", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
@@ -500,8 +500,6 @@ public enum ColoredScenePacker {
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 {
             throw ColoredSolverError.scene("speculative_contact_gap_max must be finite and nonnegative")
         }
-        let matching = options.contactMatching != .disabled
-        let matchShapeTable = reserve("SF_MATCH_SHAPE", matching ? shapeCount : 0, in: &floatOffsets)
         let terrainTable = reserve("SF_TERRAIN", hasTerrain ? shapeCount * 4 : 0, in: &floatOffsets)
         let shapeTable = reserve("SF_SHAPE", shapeCount * 7, in: &floatOffsets)
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
@@ -800,9 +798,6 @@ public enum ColoredScenePacker {
                 let responds = !isKinematic(b) && (a < 0 || links[bodyLink[b]].movable)
                 // Zero is neutral. Owner 1 is global; owners 2 and above are local worlds 0 and up.
                 sceneWords[worldWords + i] = UInt32((input.bodies[b].world + 2) * 2 + (responds ? 1 : 0))
-            }
-            if matching {
-                sceneFloats.set([Double(shape.sourceShape ?? i), Double(shape.world), 0, 0], at: 4*(matchShapeTable+i))
             }
             if let grid = shape.terrainContactGrid {
                 let records = grid.packed(source: shape.sourceShape ?? i)
@@ -1196,7 +1191,6 @@ public enum ColoredScenePacker {
             "CONTACT_REDUCTION": Double(options.contactReductionPolicy.rawValue),
             "HAS_PREDICT_CONTACTS": options.speculativeContactGapMax == nil ? 0 : 1,
             "F_PREDICT_CAP": Double(options.speculativeContactGapMax ?? 0),
-            "MATCH_CONTACTS": Double(options.contactMatching.rawValue), "MATCH_WORLDS": Double(input.localWorldCount),
             "REFRESH_SPHERE_PLANE": shapes.contains { $0.geometry == .sphere } && shapes.contains { $0.geometry == .plane } ? 1 : 0,
             "HAS_TERRAIN": hasTerrain ? 1 : 0, "REDUCE_TERRAIN": hasTerrain && options.reduceHeightfieldContacts ? 1 : 0,
             "F_CREEP": options.angularFrictionCreepSpeed, "F_BP_CELL": options.bodyPairCellSize,
@@ -1350,7 +1344,7 @@ public enum ColoredScenePacker {
             .counters: contents(4 * (family != nil ? flagsOffset + logical + 1 : familyStart), [UInt32]?.none),
             .pairs: contents(capacity.pairs * 8, [UInt32]?.none),
             // Contact records, then the shapes' friction pair per contact.
-            .contacts: contents(maxContacts * (matching ? 7 : 6) * 16, [UInt32]?.none),
+            .contacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .rawContacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .schedule: contents(scheduleWords * 4, [UInt32]?.none),
             // Row records, then the slot table (three records per scheduled row).
@@ -1421,10 +1415,6 @@ public enum ColoredScenePacker {
             if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
         }
         packed.runtimeOptions.constraintFamilies = options.constraintFamilies
-        packed.runtimeOptions.contactMatching = options.contactMatching
-        packed.runtimeOptions.matchPositionThreshold = options.matchPositionThreshold
-        packed.runtimeOptions.matchNormalDotThreshold = options.matchNormalDotThreshold
-        packed.runtimeOptions.matchBodyFrame = options.matchBodyFrame
         packed.runtimeOptions.beta = Float(options.baumgarte)
         packed.runtimeOptions.omega = Float(options.relaxation)
         packed.runtimeOptions.contactWarmStart = options.warmStart

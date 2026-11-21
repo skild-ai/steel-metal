@@ -46,17 +46,6 @@ extension SteelScene {
     }
 }
 
-extension SceneSolverOptions {
-    func matchPositionThreshold() throws -> Float {
-        guard let value = number("contact_matching_pos_threshold") else { return SteelContactMatching.defaultPositionThreshold }
-        let position = Float(value)
-        guard value == 0 || position != 0 else {
-            throw SceneCompileError.unsupported(.init(.solverOption, "solver.contact_matching_pos_threshold",
-                                                      "value underflows the solver's Float distance"))
-        }
-        return position
-    }
-}
 
 extension SteelRowSchedule {
     init?(newtonName: String) {
@@ -134,11 +123,25 @@ enum SteelDefaults {
         "free_rigid_torsional_friction": .null,
         "free_rigid_rolling_friction": .null,
         "nesterov_momentum": .bool(false),
+        // Geometric contact matching is not provided; history uses the producer's contact identities.
+        "contact_matching": .string("disabled"),
+        "contact_matching_pos_threshold": .number(0.0005),
+        "contact_matching_normal_dot_threshold": .number(0.995),
+        "contact_matching_body_frame": .bool(false),
         // sim.js spellings of the same switches.
         "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
         "contact_warmstart_scale": .number(1.0),
     ]
+
+    static func matches(_ value: JSONValue, _ def: Value) -> Bool {
+        switch def {
+        case .bool(let b): return value.boolValue == b
+        case .number(let x): return value.doubleValue.map { abs($0 - x) <= 1e-12 * max(1, abs(x)) } ?? false
+        case .string(let s): return value.stringValue == s
+        case .null: return value.isNull
+        }
+    }
 
     /// Options that only change capacity, scheduling of host work, diagnostics or memory reuse, not
     /// the trajectory. They are accepted with any value.
@@ -193,13 +196,6 @@ extension SceneCompiler {
             if cap >= 0 && Float(cap).isFinite { o.speculativeContactGapMax = Float(cap) }
             else { try reject("speculative_contact_gap_max", "must be finite and nonnegative") }
         }
-        if let value = string("contact_matching") {
-            if let mode = SteelContactMatching(newton: value) { o.contactMatching = mode }
-            else { throw SceneCompileError.unsupported(.init(.solverOption, "solver.contact_matching", "expected disabled, latest or sticky")) }
-        }
-        o.matchBodyFrame = bool("contact_matching_body_frame") ?? false
-        o.matchPositionThreshold = try scene.solver.matchPositionThreshold()
-        if let dot = number("contact_matching_normal_dot_threshold") { o.matchNormalDotThreshold = Float(dot) }
         if let grouped = bool("body_pair_reduction") { o.contactReductionPolicy = grouped ? .spatialExtremes : .allWitnesses }
         if let cell = number("body_pair_cell_size") { o.contactReductionCellSize = Float(cell) }
         if let reason = o.contactPreparationError {
@@ -413,7 +409,7 @@ extension SceneCompiler {
         }
         o.sleepSkipConstraints = bool("sleep_skip_constraints") ?? true
         let mapped: Set<String> = [
-            "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold", "contact_matching_normal_dot_threshold", "contact_matching_body_frame",
+            "speculative_contact_gap_max",
             "body_pair_reduction", "body_pair_cell_size", "reduce_heightfield_contacts",
             "fuse_joint_velocity_limits", "row_schedule", "propagation_color_order", "joint_limit_activation_gap", "contact_gap_gate", "sleep_skip_constraints",
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
@@ -435,14 +431,7 @@ extension SceneCompiler {
                 continue
             }
             let value = raw[key]!
-            let matches: Bool
-            switch def {
-            case .bool(let b): matches = value.boolValue == b
-            case .number(let x): matches = value.doubleValue.map { abs($0 - x) <= 1e-12 * max(1, abs(x)) } ?? false
-            case .string(let s): matches = value.stringValue == s
-            case .null: matches = value.isNull
-            }
-            if !matches {
+            if !SteelDefaults.matches(value, def) {
                 try reject(key, "non-default value \(value) has no Steel counterpart (Steel default \(def))")
             }
         }

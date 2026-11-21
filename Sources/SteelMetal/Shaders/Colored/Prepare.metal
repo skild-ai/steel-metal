@@ -1616,12 +1616,7 @@ struct Prepare {
     }
     // The warm-start impulse of a contact from the previous substep's table: (normal, world friction).
     float4 warm_start(uint contact, uint row) const {
-#if MATCH_CONTACTS
-        const uint3 stable = as_type<uint4>(contacts[6u*MAXC + contact]).xyz;
-        const ContactIdentity id = ContactIdentity{int2(stable.xy), stable.z};
-#else
         const ContactIdentity id = ManifoldContactIDs::from_storage(contacts[5u * contact + 2u]).identity();
-#endif
         const ContactHistoryTable table = contact_history(warm);
         table.identify(1u - params.parity, row, id);
         const uint h = table.find(params.parity, id);

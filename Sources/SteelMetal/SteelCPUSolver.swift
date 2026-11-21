@@ -374,8 +374,6 @@ public final class SteelCPUSolver {
     let pairBodyB: [Int32]
     /// Built-in box manifold features use the same bounded slot assignment
     /// as external contacts; geometry is never discarded to preserve a slot.
-    var previousMatchWitnesses: [MatchWitness] = []
-    var matchReport = SteelContactMatchReport()
     var nativeFeatureSlots: [SteelContactFeatureSlots]
     var closureFactors: [Float]
     var previousWarmDt: Float?
@@ -674,7 +672,6 @@ public final class SteelCPUSolver {
     }
 
     public func resetHistory() {
-        previousMatchWitnesses.removeAll(); matchReport = SteelContactMatchReport()
         constraintOverflow = .init(repeating: false, count: model.worldCount + 1)
         if checkedConstraintSnapshot { snapshotConstraintStatus() }
         invalidateMassMatrix()

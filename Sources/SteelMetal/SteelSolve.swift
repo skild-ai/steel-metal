@@ -3473,7 +3473,7 @@ extension SteelCPUSolver {
         lastStageTimings.contactProduction +=
             Double(
                 DispatchTime.now().uptimeNanoseconds - start) * 1e-9
-        solveConstraints(&state, contacts: matchPoints(contacts), dt: dt)
+        solveConstraints(&state, contacts: contacts, dt: dt)
     }
 
     func solveConstraints(
@@ -3482,7 +3482,7 @@ extension SteelCPUSolver {
         preparedRows: Bool = false
     ) {
         var start = DispatchTime.now().uptimeNanoseconds
-        defer { previousWarmDt = dt; saveMatchImpulses() }
+        defer { previousWarmDt = dt }
         if !preparedRows { buildRows(state, contacts: contacts, dt: dt) }
         var now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.contactRowAssembly += Double(now - start) * 1e-9

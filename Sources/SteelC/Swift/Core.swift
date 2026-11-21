@@ -1197,13 +1197,6 @@ final class SteelSimulation {
         substepCount = 0
     }
 
-    func contactMatches() throws -> SteelContactMatchReport {
-        switch backend {
-        case .serial(let resident, _): return try resident.contactMatchReport()
-        case .colored(let colored): return try colored.solver.contactMatchReport()
-        }
-    }
-
     func contactForces() throws -> [SteelContactForce] {
         guard observables.contains(.contactForce) else { throw SteelCError.invalid("contact_f was not requested at construction") }
         switch backend {

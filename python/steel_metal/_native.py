@@ -162,10 +162,6 @@ class SolverOverrides(ctypes.Structure):
     ]
 
 
-class ContactMatch(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_int32) for name in ("world", "shape_a", "shape_b", "index", "previous_index")] + [("feature", ctypes.c_uint32)]
-
-
 class ContactForce(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in ("world", "body_a", "body_b", "shape_a", "shape_b")]
     _fields_ += [("feature", ctypes.c_uint32)] + [(name, c_float3) for name in ("point", "normal", "force", "torque")]
@@ -312,7 +308,6 @@ def _load() -> ctypes.CDLL:
     sigs.update({
         "steel_sim_update_link_frames": ([vp, ctypes.c_int32, ctypes.c_uint32, P(Transform), P(Transform)], st),
         "steel_sim_get_determinism": ([vp, P(ctypes.c_int32)], st),
-        "steel_sim_get_contact_matches": ([vp, ctypes.c_uint32, P(ContactMatch), ctypes.c_uint64, P(ctypes.c_uint64)], st),
         "steel_sim_get_indexed_contact_forces": ([vp, P(ctypes.c_int32), ctypes.c_uint64, P(ctypes.c_float)], st),
         "steel_model_load_world": ([ctypes.c_char_p, P(LoadOptions), ctypes.c_uint32, P(vp)], st),
         "steel_sim_set_world_gravity": ([vp, P(ctypes.c_float), ctypes.c_uint32], st),

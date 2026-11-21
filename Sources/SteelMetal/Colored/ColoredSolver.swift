@@ -216,13 +216,6 @@ public final class ColoredSolver {
     /// Coloring rounds dispatched over many threadgroups at a detection of the frame being encoded.
     private var coloringRounds = 32
     private var twistObservation: (pipeline: MTLComputePipelineState, scratch: MTLBuffer, output: MTLBuffer)?
-    private struct ContactMatcher {
-        let history: SteelMatchHistory
-        // Per batch, two selectors indexed by the encoding turn. The GPU publishes the actual
-        // history generation here, since adaptive detection can differ between replicas.
-        let generations: MTLBuffer
-    }
-    private var contactMatcher: ContactMatcher?
     private let parameters: MTLBuffer
     // Each slot holds the viewer world parameters followed by the common unpicked parameters.
     private let parameterStride = 2 * MemoryLayout<StepParameters>.stride
@@ -346,16 +339,6 @@ public final class ColoredSolver {
             rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
             shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
         let contacts = collision.manifolds.capacity
-        if scene.runtimeOptions.contactMatching != .disabled {
-            // Colored stores point impulses in ContactHistoryTable.
-            let history = try SteelMatchHistory(device: device, capacity: contacts * batchWorlds,
-                                                options: scene.runtimeOptions, storesWarmImpulses: false)
-            guard let generations = device.makeBuffer(length: batchWorlds * 2 * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
-                throw ColoredSolverError.device("cannot allocate contact matching generations")
-            }
-            memset(generations.contents(), 0, generations.length)
-            contactMatcher = ContactMatcher(history: history, generations: generations)
-        }
         // The sorted list is complete before reduction. Its old raw buffer can hold the
         // current keys and survivor flags.
         let reductionInputs: [(Int, ColoredBuffer)] = [
@@ -388,7 +371,6 @@ public final class ColoredSolver {
                 ],
                 nil, size(Code.wideThreads)
             ),
-            (.contactMatch, [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule)], size((contacts+63)/64), size(64)),
             (
                 .contactRefresh,
                 [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)],
@@ -489,16 +471,20 @@ public final class ColoredSolver {
 
     private func reset(using packed: ColoredPackedScene) {
         waitUntilIdle()
-        contactMatcher?.history.reset()
-        if !modelTablesUploaded {
+        let model = (floats: packed.buffers[.sceneFloats], words: packed.buffers[.sceneWords])
+        if uploadedModel.map({ $0.floats != model.floats || $0.words != model.words }) ?? true {
             for table in [ColoredBuffer.sceneFloats, .sceneWords] {
                 let buffer = buffers[table]!
                 memset(buffer.contents(), 0, buffer.length)
                 packed.buffers[table]?.initial?.withUnsafeBytes { bytes in
-                    if let base = bytes.baseAddress { buffer.contents().copyMemory(from: base, byteCount: bytes.count) }
+                    guard let base = bytes.baseAddress else { return }
+                    let planes = table == .sceneFloats && perWorldSceneFloats ? batchWorlds : 1
+                    for world in 0..<planes {
+                        (buffer.contents() + world * (buffer.length / planes)).copyMemory(from: base, byteCount: bytes.count)
+                    }
                 }
             }
-            modelTablesUploaded = true
+            uploadedModel = model
         }
         for world in 0..<batchWorlds { resetPlane(world, using: packed) }
         refreshCheckedConstraintSnapshot()
@@ -676,11 +662,6 @@ public final class ColoredSolver {
     }
 
     private func invalidateContactHistory(_ edit: SteelEditedContactHistory, batch: Int) {
-        let local = max(observationConstant("MATCH_WORLDS"), 1)
-        // colored_contact_match stores this replica in its own contiguous MAXC slots.
-        let count = scene.capacity.contacts
-        contactMatcher?.history.invalidate(edit, worlds: Set((batch * local)..<((batch + 1) * local)),
-                                   slots: (batch * count)..<((batch + 1) * count))
         let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
         let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
         let rows = scene.capacity.contacts + scene.capacity.articulationRows
@@ -688,8 +669,8 @@ public final class ColoredSolver {
         let words = observationConstant("AVN")
         let records = observationConstant("AVCOUNT")
         let identities = anchorValues + 2 * records * words
-        // Geometrically matched point keys already use authored IDs. Unmatched keys store leaves.
-        let pointSources = contactMatcher == nil ? scene.contactShapeSources : []
+        // Point keys store collision leaves; compare them by authored shape.
+        let pointSources = scene.contactShapeSources
         if edit.source == nil {
             memset(warm + 2 * points, 0, 8 * points * 4)
         } else {
@@ -845,7 +826,6 @@ public final class ColoredSolver {
             }
             clearHistory(plane: batch, fractures: source != nil)
         }
-        contactMatcher?.history.reset(worlds: Set(planes.flatMap { ($0 * logicalWorlds)..<(($0 + 1) * logicalWorlds) }))
         if source != nil { invalidateForceObservations(worlds: planes) }
         resetConstraintFlags(mask: selection)
         if mask == nil { substepCount = 0 }
@@ -943,12 +923,6 @@ public final class ColoredSolver {
             try validateSameModel(packed)
         }
         waitUntilIdle()
-        if let history = contactMatcher?.history {
-            let selected = worlds.keys.flatMap { batch in
-                (batch * logicalWorlds)..<((batch + 1) * logicalWorlds)
-            }
-            history.reset(worlds: Set(selected))
-        }
         for (world, packed) in worlds { resetPlane(world, using: packed) }
         refreshCheckedConstraintSnapshot()
         invalidateForceObservations(worlds: worlds.keys)
@@ -1579,25 +1553,6 @@ public final class ColoredSolver {
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
         encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
         dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
-        if dispatch.stage == .contactMatch, let matcher = contactMatcher {
-            let history = matcher.history
-            history.current = 1 - history.current
-            encoder.setBuffer(history.frames[0], offset: 0, index: 8)
-            encoder.setBuffer(history.frames[1], offset: 0, index: 9)
-            encoder.setBuffer(history.heads[0], offset: 0, index: 12)
-            encoder.setBuffer(history.heads[1], offset: 0, index: 13)
-            encoder.setBuffer(matcher.generations, offset: 0, index: 14)
-            var limits = SIMD2(history.parameters.squaredDistance, history.parameters.normalDot)
-            encoder.setBytes(&limits, length: MemoryLayout.size(ofValue: limits), index: 11)
-            encoder.setComputePipelineState(dispatch.pipeline)
-            for stage in 0..<5 {
-                var part = SIMD3<UInt32>(UInt32(stage), UInt32(history.current), history.parameters.bodyFrame)
-                encoder.setBytes(&part, length: MemoryLayout.size(ofValue: part), index: 10)
-                encoder.dispatchThreadgroups(MTLSize(width: (scene.capacity.contacts+63)/64, height: 1, depth: batchWorlds),
-                                             threadsPerThreadgroup: dispatch.threads)
-            }
-            return
-        }
         sequencedParameterSlot = slot
         guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, parameterSlot: slot, into: encoder) }
         switch dispatch.stage {
@@ -1777,15 +1732,6 @@ public final class ColoredSolver {
     }
 
     /// Waits for every committed frame to finish.
-    public func contactMatchReport() throws -> SteelContactMatchReport {
-        waitUntilIdle()
-        guard let contactMatcher else { throw ColoredSolverError.scene("contact matching is disabled") }
-        let phases = contactMatcher.generations.contents().assumingMemoryBound(to: UInt32.self)
-        let history = contactMatcher.history
-        let currentFrames = (0..<batchWorlds).map { Int(phases[2 * $0 + history.current]) }
-        return history.report(contactsPerBatch: scene.capacity.contacts, currentFrames: currentFrames)
-    }
-
     public func waitUntilIdle() {
         for _ in 0..<Self.framesInFlight { inFlight.wait() }
         for _ in 0..<Self.framesInFlight { inFlight.signal() }

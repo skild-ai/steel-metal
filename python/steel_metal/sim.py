@@ -347,10 +347,6 @@ class Sim:
         matching_modes = {"disabled": 0, "latest": 1, "sticky": 2}
         if contact_matching is not None and contact_matching not in matching_modes:
             raise InvalidArgumentError("contact_matching must be 'disabled', 'latest' or 'sticky'")
-        # A float32 conversion can round a small threshold to zero, which the C layer would accept.
-        if contact_matching_pos_threshold is not None and contact_matching_pos_threshold != 0 \
-                and ctypes.c_float(contact_matching_pos_threshold).value == 0:
-            raise InvalidArgumentError("contact_matching_pos_threshold must be a representable nonnegative float")
         override_values = {
             "body_pair_reduction": body_pair_reduction, "body_pair_cell_size": body_pair_cell_size,
             "reduce_heightfield_contacts": reduce_heightfield_contacts, "speculative_contact_gap_max": speculative_contact_gap_max,
@@ -951,25 +947,6 @@ class Sim:
         mode = ctypes.c_int32()
         native.check(native.lib.steel_sim_get_determinism(self._handle, ctypes.byref(mode)))
         return ("not_guaranteed", "run_to_run")[mode.value]
-
-    @property
-    def contact_matches(self):
-        """Current, new and broken contacts from the most recent collision detection.
-
-        previous_index addresses the preceding sorted current array. -1 means the shape pair was absent,
-        -2 means the current witness moved beyond the thresholds or lost a one-to-one claim.
-        """
-        self._check_open()
-        read = native.lib.steel_sim_get_contact_matches
-        def rows(broken):
-            count = ctypes.c_uint64()
-            native.check(read(self._handle, broken, None, 0, ctypes.byref(count)))
-            result = np.empty(count.value, dtype=np.dtype(native.ContactMatch))
-            if result.size:
-                native.check(read(self._handle, broken, result.ctypes.data_as(ctypes.POINTER(native.ContactMatch)), result.size, ctypes.byref(count)))
-            return result
-        current = rows(0)
-        return {"current": current, "new": current[current["previous_index"] < 0], "broken": rows(1)}
 
     @property
     def contact_forces(self) -> np.ndarray:

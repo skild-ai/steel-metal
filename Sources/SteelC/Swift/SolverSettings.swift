@@ -10,16 +10,13 @@ extension steel_solver_overrides {
             }
             options.speculativeContactGapMax = speculative_contact_gap_max
         }
-        if contact_matching != -1 {
-            guard let mode = SteelContactMatching(rawValue: contact_matching) else { throw SteelCError.invalid("invalid contact_matching") }
-            options.contactMatching = mode
-        }
-        if contact_matching_body_frame != -1 {
-            guard (0...1).contains(contact_matching_body_frame) else { throw SteelCError.invalid("invalid contact_matching_body_frame") }
-            options.matchBodyFrame = contact_matching_body_frame == 1
-        }
-        if !contact_matching_pos_threshold.isNaN { options.matchPositionThreshold = contact_matching_pos_threshold }
-        if !contact_matching_normal_dot_threshold.isNaN { options.matchNormalDotThreshold = contact_matching_normal_dot_threshold }
+        // Geometric contact matching is not provided: only Newton's defaults are accepted.
+        try steelRequireDefault("contact_matching", contact_matching == -1 || contact_matching == 0, "disabled (0)")
+        try steelRequireDefault("contact_matching_body_frame", contact_matching_body_frame == -1 || contact_matching_body_frame == 0, "0")
+        try steelRequireDefault("contact_matching_pos_threshold",
+                                contact_matching_pos_threshold.isNaN || contact_matching_pos_threshold == 0.0005, "0.0005")
+        try steelRequireDefault("contact_matching_normal_dot_threshold",
+                                contact_matching_normal_dot_threshold.isNaN || contact_matching_normal_dot_threshold == 0.995, "0.995")
         if body_pair_reduction != -1 {
             guard (0...1).contains(body_pair_reduction) else { throw SteelCError.invalid("invalid body_pair_reduction") }
             options.contactReductionPolicy = body_pair_reduction == 1 ? .spatialExtremes : .allWitnesses
@@ -196,5 +193,12 @@ extension steel_sim_desc {
             throw SteelCError.invalid("propagation_same_articulation_rows requires the propagation contact response")
         }
         return (response, options)
+    }
+}
+
+/// A Newton option Steel does not provide: its default is accepted, any other value is rejected.
+func steelRequireDefault(_ name: String, _ isDefault: Bool, _ value: String) throws {
+    guard isDefault else {
+        throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "\(name) supports only its default value \(value)")
     }
 }

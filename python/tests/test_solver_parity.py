@@ -334,12 +334,12 @@ def test_speculative_gate_matches_newton_closing_speed_and_gap(mode, source):
             model.add_articulation([sm.Link(joint="free", colliders=[sm.Collider(sm.Sphere(.1),gap=gap)],
                                             parent_anchor=sm.Pose((x,0.,0.)))])
         with sm.Sim(model, 1, dt=dt, solve_mode=mode, contacts=source, preset="newton",
-                    speculative_contact_gap_max=cap, contact_matching="latest") as sim:
+                    speculative_contact_gap_max=cap, observables=["contact_f"]) as sim:
             velocity = np.zeros_like(sim.joint_qd.numpy())
             velocity[0,0] = speed
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
             sim.step()
-            assert len(sim.contact_matches["current"]) == expected, (speed,separation,gap,dt,cap)
+            assert len(sim.contact_forces) == expected, (speed,separation,gap,dt,cap)
 
 
 @pytest.mark.parametrize("mode,source", [("serial","built-in"), ("colored","auto")])
@@ -358,91 +358,25 @@ def test_rotating_box_predicts_only_the_approaching_edge(mode, source):
         np.testing.assert_allclose(contacts["point"][:,0], .3, atol=1e-5)
 
 
-@pytest.mark.parametrize("mode", ["serial","colored"])
-def test_predictive_terrain_bounds_contacts_and_rejects_departure(mode):
-    model = sm.Model(gravity=(0.,0.,0.), heightfields=[sm.Heightfield(np.zeros((6,6)),(1.,1.),gap=0.)])
-    model.add_articulation([sm.Link(joint="free", colliders=[sm.Collider(sm.Box((.60,.61,.075)),gap=0.)],
-                                    parent_anchor=sm.Pose((.13,.12,.095)))])
-    capacity = {"max_contact_pairs_per_world":256,"max_rows_per_world":1024} if mode == "serial" else {}
-    for speed, reduced, bounds in [(3.,True,(0,0)),(-3.,False,(8,256)),(-3.,True,(1,7))]:
-        with sm.Sim(model,1,dt=.01,solve_mode=mode,preset="newton",speculative_contact_gap_max=.05,
-                    reduce_heightfield_contacts=reduced,body_pair_reduction=False,contact_matching="latest",**capacity) as sim:
-            velocity = np.zeros_like(sim.joint_qd.numpy())
-            velocity[0,2] = speed
-            sim.set_state(sim.joint_q.numpy().copy(),velocity)
-            sim.step()
-            count = len(sim.contact_matches["current"])
-            assert bounds[0] <= count <= bounds[1], (speed,reduced,count)
-
-
-@pytest.mark.parametrize("settings, message", [
-    ({"contact_matching_body_frame": True}, "contact_matching_body_frame"),
-    ({"contact_matching": "latest", "contact_matching_pos_threshold": 1e-100}, "contact_matching_pos_threshold"),
-    ({"body_pair_reduction": False, "body_pair_cell_size": .5}, "body_pair_cell_size"),
-])
-def test_contact_preparation_rejects_inactive_or_unrepresentable_settings(settings, message):
+def test_contact_preparation_rejects_an_inactive_cell_size():
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
-    with pytest.raises(sm.InvalidArgumentError, match=message):
-        sm.Sim(model, 1, **settings)
+    with pytest.raises(sm.InvalidArgumentError, match="body_pair_cell_size"):
+        sm.Sim(model, 1, body_pair_reduction=False, body_pair_cell_size=.5)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-@pytest.mark.parametrize("matching", ["latest", "sticky"])
-def test_geometric_match_reports_persistence_and_reset(mode, matching):
-    model = sm.Model(ground=sm.Ground(), gravity=(0., 0., 0.)).add_articulation([
-        sm.Link(joint="free", shape=sm.Box((.1, .1, .1)), parent_anchor=sm.Pose((0., 0., .1)))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_matching=matching,
-                contact_matching_body_frame=True, contact_warmstart=True, body_pair_reduction=False) as sim:
-        sim.step()
-        first = sim.contact_matches
-        assert len(first["new"]) >= 3 and not len(first["broken"])
-        sim.step()
-        second = sim.contact_matches
-        assert not len(second["new"]) and not len(second["broken"])
-        assert sorted(second["current"]["previous_index"].tolist()) == list(range(len(first["current"])))
-        sim.reset_history()
-        sim.step()
-        assert sim.contact_matches["current"]["previous_index"].tolist() == [-1] * len(first["current"])
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_geometric_matching_can_follow_two_translating_bodies(mode):
-    model = sm.Model(gravity=(0., 0., 0.))
-    for z in (0., .19999):
-        model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), parent_anchor=sm.Pose((0.,0.,z)))])
-    for body_frame, expected in [(False, -2), (True, 0)]:
-        with sm.Sim(model, 1, dt=.01, solve_mode=mode, preset="newton", contact_matching="latest",
-                    contact_matching_body_frame=body_frame) as sim:
-            q = sim.joint_q.numpy().copy()
-            qd = np.zeros_like(sim.joint_qd.numpy())
-            qd[0,[0,6]] = 1.
-            sim.set_state(q, qd)
-            sim.step()
-            assert sim.contact_matches["current"]["previous_index"].tolist() == [-1]
-            sim.step()
-            assert sim.contact_matches["current"]["previous_index"].tolist() == [expected]
-
-
-@pytest.mark.parametrize("source", ["built-in", "pipeline"])
-def test_geometric_matching_preserves_world_history_across_branch_and_restore(source):
-    model = sm.Model(gravity=(0.,0.,0.), ground=sm.Ground()).add_articulation([
-        sm.Link(joint="free", shape=sm.Box((.1,.1,.1)), parent_anchor=sm.Pose((0.,0.,.1)))])
-    with sm.Sim(model, 2, contacts=source, preset="newton", contact_matching="latest") as sim:
-        sim.step()
-        sim.step()
-        snap = sim.snapshot(worlds=[0])
-        sim.reset_history([False, True])
-        sim.step()
-        contacts = sim.contact_matches["current"]
-        assert np.all(contacts["previous_index"][contacts["world"] == 0] >= 0)
-        assert np.all(contacts["previous_index"][contacts["world"] == 1] == -1)
-        sim.restore(snap, worlds=[1])
-        sim.step()
-        assert np.all(sim.contact_matches["current"]["previous_index"] >= 0)
-        sim.reset_history([True,False])
-        sim.branch(1, [0])
-        sim.step()
-        assert np.all(sim.contact_matches["current"]["previous_index"] >= 0)
+@pytest.mark.parametrize("settings, message", [
+    ({"contact_matching": "latest"}, "contact_matching"),
+    ({"contact_matching": "sticky"}, "contact_matching"),
+    ({"contact_matching_body_frame": True}, "contact_matching_body_frame"),
+    ({"contact_matching_pos_threshold": .01}, "contact_matching_pos_threshold"),
+])
+def test_contact_matching_accepts_only_its_default(mode, settings, message):
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
+    with pytest.raises(sm.UnsupportedModelError, match=message):
+        sm.Sim(model, 1, solve_mode=mode, **settings)
+    sm.Sim(model, 1, solve_mode=mode, contact_matching="disabled", contact_matching_body_frame=False,
+           contact_matching_pos_threshold=.0005, contact_matching_normal_dot_threshold=.995).close()
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])

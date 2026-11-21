@@ -195,8 +195,7 @@ public final class SteelMetalSolver {
     /// Body-pair contact reduction after staging (`steel_reduce_contacts`).
     let reducePrimitiveManifold: MTLComputePipelineState
     let reduceSupportPolygon: MTLComputePipelineState
-    let matchContactsKernel, predictContactsKernel: MTLComputePipelineState?
-    var contactMatcher: SteelContactMatcher?
+    let predictContactsKernel: MTLComputePipelineState?
     /// Zero while every world shares the authored terrain table. A subset edit separates it.
     var terrainGridWorldStride: UInt32 = 0
     let supportsFreeAngularMaterials: Bool
@@ -800,7 +799,6 @@ public final class SteelMetalSolver {
         reducePrimitiveManifold = try pipeline("steel_reduce_primitive_manifold")
         reduceSupportPolygon = try pipeline("steel_reduce_support_polygon")
         predictContactsKernel = options.speculativeContactGapMax == nil ? nil : try pipeline("steel_predict_contacts")
-        matchContactsKernel = options.contactMatching == .disabled ? nil : try pipeline("steel_match_contacts")
         reduceTerrain = model.contactTerrainGrids.contains { $0 != nil } ? try pipeline("steel_reduce_terrain") : nil
         reductionLibrary = library
         reduceContacts = try Self.reductionPipeline(device: dev, library: library)
@@ -1225,15 +1223,6 @@ public final class SteelMetalSolver {
         bSleepState = makeZeros(count: max(model.articulationCount, 1), stride: 16)
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
         let pairWorkCapacity = max(warmPairCapacity, 1)
-        if options.contactMatching != .disabled {
-            contactMatcher = try SteelContactMatcher(device: dev, capacity: pairWorkCapacity * Self.slotsPerPair,
-                                                    options: options, storesWarmImpulses: options.contactWarmStart)
-            let bodies = model.bodyCount / model.worldCount
-            let builtin = (0..<bodies).map { Int32(model.builtInShapeID(body: $0)) } +
-                (0...model.staticShapes.count).map { Int32(model.builtInShapeID(body: -1 - $0)) }
-            bModel["matchBuiltInShapes"] = makeBuf(builtin)
-            bModel["matchStreamShapes"] = makeBuf(model.contactShapeSources.isEmpty ? [Int32(0)] : model.contactShapeSources.map(Int32.init))
-        }
         let pairRowEntries = pairWorkCapacity * (capacity.constraintFamilies == nil ? 1 : 2)
         bPairRowCount = makeZeros(count: pairRowEntries, stride: 4)
         bPairRowOffset = makeZeros(count: pairRowEntries, stride: 4)
@@ -1640,7 +1629,6 @@ public final class SteelMetalSolver {
     /// without recompiling the model or reallocating Metal resources.
     public func resetHistory() {
         invalidateObservations(worlds: 0..<model.worldCount)
-        contactMatcher?.reset()
         linkedFlow?.reset()
         invalidateMassMatrix()
         for buffer in [
@@ -2326,14 +2314,6 @@ public final class SteelMetalSolver {
         if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
         }
-        guard (options.contactMatching != .disabled) == (contactMatcher != nil) else {
-            throw SteelConfigurationError.unsupported("enable or disable contact_matching at solver construction")
-        }
-        if let matcher = contactMatcher {
-            matcher.parameters.squaredDistance = options.matchPositionThreshold * options.matchPositionThreshold
-            matcher.parameters.normalDot = options.matchNormalDotThreshold
-            matcher.parameters.bodyFrame = options.matchBodyFrame ? 1 : 0
-        }
         if let reason = model.bilateralPreeliminationFallbackReason(options, response: articulatedContactResponse) {
             throw SteelConfigurationError.unsupported(reason)
         }
@@ -2843,37 +2823,10 @@ public final class SteelMetalSolver {
         try splitStage("Steel contacts")
 
         bindPositionParameters()
-        func matchPass(_ stage: UInt32, _ matcher: SteelContactMatcher, _ kernel: MTLComputePipelineState) {
-            bindPositionParameters()
-            let buffers = [bStaged, pairBodyA, pairBodyB, pairWorld, bBodyQ, bExternalSourcePair,
-                contactStream?.manifolds.records.points ?? bExternalRecords, M(useExternalContacts ? "matchStreamShapes" : "matchBuiltInShapes"),
-                matcher.frames[matcher.current], matcher.frames[1-matcher.current], pairIdentity, pairContactSlot, bWarmStore]
-            for (i, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: i+1) }
-            enc.setBuffer(bNewtonWarmNormals ?? bWarmStore, offset: 0, index: 14)
-            var mode = UInt32(options.contactMatching.rawValue)
-            if options.contactWarmStart { mode |= 256 }
-            if bNewtonWarmNormals != nil { mode |= 512 }
-            var settings = SIMD4(stage, useExternalContacts ? 1 : 0, mode, UInt32(model.contactShapeSources.count))
-            var limits = SIMD2(matcher.parameters.squaredDistance, matcher.parameters.normalDot)
-            enc.setBytes(&settings, length: 16, index: 15)
-            enc.setBytes(&limits, length: 8, index: 16)
-            dispatchPairs(kernel)
-        }
         encodeContactStage(
             into: enc, stream: contactStream, bodyA: pairBodyA, bodyB: pairBodyB, pairWorld: pairWorld,
             parameters: p, detectionInterval: contactInterval, reusesContacts: reusesContacts,
             dispatchPairs: dispatchPairs)
-        if let matcher = contactMatcher, let kernel = matchContactsKernel, !reusesContacts {
-            matcher.begin(enc)
-            matchPass(0, matcher, kernel)
-            matcher.finish(enc)
-            matchPass(1, matcher, kernel)
-            bindPositionParameters()
-            if contactInterval > 1, let local = bStagedLocal {
-                captureContactWitnesses(into: enc, stream: contactStream, bodyA: pairBodyA, bodyB: pairBodyB,
-                                        local: local, dispatchPairs: dispatchPairs)
-            }
-        }
         if options.sleepEnabled || hadSleepEnabled {
             bindPositionParameters()
             var thresholds = SIMD4(options.sleepLinearSpeed, options.sleepAngularSpeed, options.sleepRequiresPhysicalSupport ? 1 : 0, 0)
@@ -3553,9 +3506,6 @@ public final class SteelMetalSolver {
             encodeIntegrate(
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
-        }
-        if let matcher = contactMatcher, let kernel = matchContactsKernel, options.contactWarmStart {
-            matchPass(2, matcher, kernel)
         }
         if debugGroups { enc.popDebugGroup() }
         return enc

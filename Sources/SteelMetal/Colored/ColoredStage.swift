@@ -26,7 +26,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case contactReduce
     /// One pass of the reduction, on a scene of thousands of bodies.
     case contactReduceWide
-    case contactMatch
     /// After a detection: keeps the frame's contact candidates and colors them. On a scene of
     /// thousands of bodies, the parts of that which one threadgroup does.
     case contactRefresh
@@ -52,7 +51,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .shapePoses: return ["Shapes.metal"]
         case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
         case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
-        case .contactMatch: return ["ContactMatch.metal"]
         case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
@@ -67,7 +65,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .contactSortBlocks,
-            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide, .contactMatch:
+            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
             return true
         case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide:
             return false
@@ -91,7 +89,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         let loops = allCases.compactMap(\.loops)
         let available = allCases.filter { stage in
             switch stage {
-            case .contactMatch: return (constants["MATCH_CONTACTS"] ?? 0) != 0
             case .gridFill: return constants["PAIR_CELL_MASKS"] != 1
             case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
             case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
@@ -105,7 +102,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// The kernel's name in the compiled library.
     public var kernel: String {
         switch self {
-        case .contactMatch: return "colored_contact_match"
         case .shapePoses: return "shape_poses"
         case .gridCount: return "grid_count"
         case .gridOffsets: return "grid_offsets"
@@ -223,7 +219,6 @@ public struct ColoredShaders {
     /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
         var headers = ["ContactHistory", "ContactGeometry", "FrictionAnchorHistory"]
-        if stage == .contactMatch { headers += ["ContactMatchingTypes", "ContactMatchSearch"] }
         if stage.sourceFiles.contains("Prepare.metal") {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
         }

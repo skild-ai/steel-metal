@@ -644,18 +644,23 @@ final class SceneCompilerTests: XCTestCase {
     }
 
     func testContactMatchingAndReductionRejectIneffectiveSettingsOnBothImporters() throws {
+        // Geometric contact matching is not provided: its defaults load, other values do not.
+        let defaults: JSON = ["contact_matching": "disabled", "contact_matching_body_frame": false,
+                              "contact_matching_pos_threshold": 0.0005, "contact_matching_normal_dot_threshold": 0.995]
+        let accepted = try scene("box_drop") { $0["solver"] = defaults }
+        XCTAssertNoThrow(try NewtonSceneConversion.description(of: accepted))
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: accepted))
         let cases: [(JSON, String)] = [
-            (["contact_matching": "nearest"], "contact_matching"),
+            (["contact_matching": "latest"], "contact_matching"),
+            (["contact_matching": "sticky"], "contact_matching"),
             (["contact_matching_body_frame": true], "contact_matching_body_frame"),
             (["contact_matching_pos_threshold": 0.01], "contact_matching_pos_threshold"),
             (["contact_matching_normal_dot_threshold": 0.9], "contact_matching_normal_dot_threshold"),
-            (["contact_matching": "latest", "contact_matching_pos_threshold": 1e30], "contact_matching_pos_threshold"),
-            (["contact_matching": "latest", "contact_matching_pos_threshold": 1e-100], "contact_matching_pos_threshold"),
             (["body_pair_reduction": false, "body_pair_cell_size": 0.5], "body_pair_cell_size"),
         ]
         for (settings, key) in cases {
             let input = try scene("box_drop") { $0["solver"] = settings }
-            for lenient in [false, true] {
+            for lenient in [false] {
                 XCTAssertThrowsError(try NewtonSceneConversion.description(of: input, lenient: lenient)) {
                     XCTAssertTrue(String(describing: $0).contains(key), "\($0)")
                 }

@@ -139,7 +139,6 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         let compiled = try SteelSceneCompiler.compile(from: scene)
         let producer = try RigidContactGPUProducer(scene: scene)
         var options = SteelOptions.newtonSteel
-        options.contactMatching = .latest
         options.contactWarmStart = true
         let resident = try SteelResidentSolver(
             model: compiled.model, initialState: compiled.initialState,
@@ -164,25 +163,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             impulses[slot * SteelWarmLayout.rowsPerPair] = 9
             for i in 1...3 { anchor(slot)[i] = SIMD4(1, 2, 3, 4) }
         }
-        let matcher = try XCTUnwrap(resident.solver.contactMatcher)
-        func matchedSamples(in slot: Int) -> [UnsafeMutablePointer<UInt32>] {
-            matcher.frames.flatMap { frame in
-                let base = frame.contents().assumingMemoryBound(to: UInt32.self)
-                return (0..<SteelMetalSolver.slotsPerPair).map {
-                    base + (slot * SteelMetalSolver.slotsPerPair + $0) * SteelContactMatcher.words
-                }.filter { $0[0] != 0 }
-            }
-        }
-        let editedSamples = matchedSamples(in: edited), otherSamples = matchedSamples(in: other)
-        XCTAssertFalse(editedSamples.isEmpty)
-        XCTAssertFalse(otherSamples.isEmpty)
-        for sample in editedSamples + otherSamples { sample[28] = Float(9).bitPattern }
         try resident.updateShapeMaterial(body: 0, friction: 0.2)
-        for sample in editedSamples {
-            XCTAssertNotEqual(sample[0], 0)
-            XCTAssertEqual(sample[28], 0)
-        }
-        for sample in otherSamples { XCTAssertEqual(sample[28], Float(9).bitPattern) }
         XCTAssertNotEqual(live[edited], 0)
         XCTAssertEqual(impulses[edited * SteelWarmLayout.rowsPerPair], 0)
         XCTAssertEqual(impulses[other * SteelWarmLayout.rowsPerPair], 9)

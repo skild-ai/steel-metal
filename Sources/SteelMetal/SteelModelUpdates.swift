@@ -288,10 +288,6 @@ extension SteelCPUSolver {
     }
 
     private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
-        for i in previousMatchWitnesses.indices {
-            let pair = previousMatchWitnesses[i].pair
-            if worlds.contains(Int(pair.x)), edit.affects(Int(pair.y), Int(pair.z)) { previousMatchWitnesses[i].impulse = .zero }
-        }
         let rows = SteelWarmLayout.rowsPerPair
         func clearImpulse(_ identity: Int) {
             for i in identity * rows..<(identity + 1) * rows { warmLambda[i] = 0 }
@@ -407,7 +403,6 @@ extension SteelMetalSolver {
             residentContactPreparation.invalidateContactHistory(edit, worlds: worlds)
             return
         }
-        contactMatcher?.invalidate(edit, worlds: worlds)
         if lastRunUsedExternalContacts == true || contactStorage == .externalOnly {
             for (key, id) in externalPairIdentities where worlds.contains(Int(key.world))
                 && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) {

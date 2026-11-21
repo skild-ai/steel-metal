@@ -177,8 +177,6 @@ final class SteelResidentWorldOps {
     /// identity history (keys, features, occupancy, reservations and the
     /// high-water mark); the producer itself is stateless across queries.
     let carried: [SteelResidentSegment]
-    /// Geometric contact samples occupy persistent, world-local contact slots.
-    let matchStride: Int
 
     /// Local start of every quaternion in a world's coordinates.
     let quaternionStarts: [UInt32]
@@ -224,7 +222,6 @@ final class SteelResidentWorldOps {
                 throw SteelResidentError.unsupported("contact pairs are not replicated uniformly across worlds")
             }
         }
-        matchStride = pairs * SteelMetalSolver.slotsPerPair
         var lPerWorld = 0
         for a in 0..<arts { lPerWorld += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
 
@@ -302,14 +299,6 @@ final class SteelResidentWorldOps {
         }
         if let clock = solver.bObservationTime {
             clearList.append(S(name: "force observations", buffer: clock, base: 0, stride: 1, width: 1))
-        }
-        let matchWords = matchStride * SteelContactMatcher.words
-        if let matcher = solver.contactMatcher, matchWords > 0 {
-            // Empty the records without severing hash chains shared with other worlds.
-            for frame in matcher.frames {
-                clearList.append(S(name: "geometric contact validity", buffer: frame, base: 0, stride: matchWords,
-                                   width: matchWords, kind: .field, record: SteelContactMatcher.words, field: 0))
-            }
         }
         history = clearList.filter { $0.width > 0 }
 

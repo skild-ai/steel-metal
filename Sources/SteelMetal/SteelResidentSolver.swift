@@ -92,11 +92,6 @@ public final class SteelResidentSolver {
         options = changed
         solver.options = changed
     }
-    public func contactMatchReport() throws -> SteelContactMatchReport {
-        try synchronize()
-        guard let matcher = solver.contactMatcher else { throw SteelConfigurationError.unsupported("contact matching is disabled") }
-        return matcher.report()
-    }
 
     public let device: MTLDevice
     public let failurePolicy: SteelResidentFailurePolicy
@@ -687,15 +682,7 @@ public final class SteelResidentSolver {
     // MARK: - Branching and snapshots
 
     private func carriedSegments(_ what: String) throws -> [SteelResidentSegment] {
-        var segments = ops.state + ops.carried
-        if let matcher = solver.contactMatcher, ops.matchStride > 0 {
-            let width = ops.matchStride * SteelContactMatcher.words
-            for frame in [matcher.current, 1 - matcher.current] {
-                segments.append(SteelResidentSegment(name: "geometric contact samples", buffer: matcher.frames[frame],
-                                                     base: 0, stride: width, width: width))
-            }
-        }
-        return segments
+        ops.state + ops.carried
     }
 
     /// Copy the complete state of `source` (q, qd and all solver history) to
@@ -717,7 +704,6 @@ public final class SteelResidentSolver {
             ops.encodeCopy(
                 ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
-            solver.contactMatcher?.reindex(worldStride: ops.matchStride, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -788,7 +774,6 @@ public final class SteelResidentSolver {
                 ops.fromCompact(segments, snapshot.buffers),
                 buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
-            solver.contactMatcher?.reindex(worldStride: ops.matchStride, into: encoder)
             encodePoses(into: encoder, time: restoreTime)
             encoder.endEncoding()
         }

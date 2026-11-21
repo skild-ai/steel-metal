@@ -225,6 +225,13 @@ extension ColoredSceneInput.Options {
             }
             return Int(number)
         }
+        // An option Steel does not provide: its Newton default is accepted, any other value is not.
+        func requireDefault(_ key: String, _ fallback: SteelDefaults.Value) throws {
+            guard let given = value(key) else { return }
+            guard SteelDefaults.matches(given, fallback) else {
+                throw ColoredSceneError.unsupported("solver.\(key) = \(given.stringValue ?? "\(given)") is not supported (only the default)")
+            }
+        }
 
         let (solveMode, response) = solver.newtonSelectors
         guard solveMode == "colored" || solveMode == "serial" else { throw ColoredSceneError.unsupported("solver.solve_mode = " + solveMode) }
@@ -317,14 +324,10 @@ extension ColoredSceneInput.Options {
         speculativeScale = try number("contact_speculative_scale", or: 1)
         gapGate = try number("contact_gap_gate", or: 1e30)
         if let cap = value("speculative_contact_gap_max")?.doubleValue { speculativeContactGapMax = Float(cap) }
-        if let name = value("contact_matching")?.stringValue {
-            guard let mode = SteelContactMatching(newton: name) else { throw ColoredSceneError.unsupported("unsupported contact_matching") }
-            contactMatching = mode
-            if mode == .sticky && value("body_pair_reduction") == nil { contactReductionPolicy = .allWitnesses }
-        }
-        matchBodyFrame = isOn("contact_matching_body_frame")
-        matchPositionThreshold = try solver.matchPositionThreshold()
-        if let dot = solver.number("contact_matching_normal_dot_threshold") { matchNormalDotThreshold = Float(dot) }
+        try requireDefault("contact_matching", .string("disabled"))
+        try requireDefault("contact_matching_pos_threshold", .number(0.0005))
+        try requireDefault("contact_matching_normal_dot_threshold", .number(0.995))
+        try requireDefault("contact_matching_body_frame", .bool(false))
         if value("body_pair_reduction") != nil { contactReductionPolicy = isOn("body_pair_reduction") ? .spatialExtremes : .allWitnesses }
         reduceHeightfieldContacts = value("reduce_heightfield_contacts") == nil || isOn("reduce_heightfield_contacts")
         if let cell = solver.number("body_pair_cell_size") { bodyPairCellSize = cell }

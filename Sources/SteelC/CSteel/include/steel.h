@@ -410,8 +410,10 @@ typedef struct steel_solver_overrides {
     int32_t deterministic; /* -1 inherits, 0 = not guaranteed, 1 = run to run */
     int32_t body_pair_reduction, reduce_heightfield_contacts; /* -1 inherits, 0 disables, 1 enables */
     float body_pair_cell_size; /* NaN inherits; positive cell width in metres */
-    int32_t contact_matching, contact_matching_body_frame; /* -1 inherits; modes 0 disabled, 1 latest, 2 sticky */
-    float contact_matching_pos_threshold, contact_matching_normal_dot_threshold; /* NaN inherits */
+    /* Newton's geometric contact matching is not provided: -1/NaN or the default (0, 0, 0.0005, 0.995)
+       are accepted, any other value fails with STEEL_ERROR_UNSUPPORTED. */
+    int32_t contact_matching, contact_matching_body_frame;
+    float contact_matching_pos_threshold, contact_matching_normal_dot_threshold;
     float speculative_contact_gap_max; /* NaN inherits, otherwise a nonnegative prediction distance in metres */
 } steel_solver_overrides;
 void steel_solver_overrides_init(steel_solver_overrides* options);
@@ -633,14 +635,6 @@ enum {
 };
 /* out receives one status byte per world; count must equal worlds. */
 enum { STEEL_OBSERVE_CONTACT_FORCE = 1u };
-typedef struct steel_contact_match {
-    int32_t world, shape_a, shape_b, index, previous_index;
-    uint32_t feature;
-} steel_contact_match;
-/* Current rows or broken rows of the preceding detection, in canonical shape/feature order. */
-steel_status steel_sim_get_contact_matches(steel_sim* sim, uint32_t broken, steel_contact_match* out,
-                                           uint64_t capacity, uint64_t* count);
-
 typedef struct steel_contact_force {
     int32_t world, body_a, body_b, shape_a, shape_b;
     uint32_t feature;

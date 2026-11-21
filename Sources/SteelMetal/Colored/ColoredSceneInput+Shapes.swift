@@ -98,10 +98,6 @@ extension ColoredSceneInput.Options {
         bodyPairCellSize = Double(solver.contactReductionCellSize)
         reduceHeightfieldContacts = solver.reduceHeightfieldContacts
         speculativeContactGapMax = solver.speculativeContactGapMax
-        contactMatching = solver.contactMatching
-        matchPositionThreshold = solver.matchPositionThreshold
-        matchNormalDotThreshold = solver.matchNormalDotThreshold
-        matchBodyFrame = solver.matchBodyFrame
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
         restitutionCombine =
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average

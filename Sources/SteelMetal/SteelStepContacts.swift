@@ -181,7 +181,7 @@ extension SteelMetalSolver {
                 dispatchPairs(reducePrimitiveManifold)
             }
         }
-        if detectionInterval > 1, options.contactMatching == .disabled, let local = bStagedLocal {
+        if detectionInterval > 1, let local = bStagedLocal {
             captureContactWitnesses(into: encoder, stream: stream, bodyA: bodyA, bodyB: bodyB,
                                     local: local, dispatchPairs: dispatchPairs)
         }

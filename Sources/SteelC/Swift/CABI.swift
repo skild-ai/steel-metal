@@ -348,23 +348,6 @@ public func steelSimGetIndexedContactForces(_ sim: OpaquePointer?, _ keys: Unsaf
     }
 }
 
-@_cdecl("steel_sim_get_contact_matches")
-public func steelSimGetContactMatches(_ sim: OpaquePointer?, _ broken: UInt32, _ out: UnsafeMutablePointer<steel_contact_match>?,
-                                      _ capacity: UInt64, _ count: UnsafeMutablePointer<UInt64>?) -> steel_status {
-    steelCall {
-        guard let count, broken <= 1 else { throw SteelCError.invalid("invalid contact match query") }
-        let report = try unbox(sim, SteelSimulation.self).contactMatches()
-        let rows = broken == 0 ? report.current : report.broken
-        count.pointee = UInt64(rows.count)
-        guard let out else { return }
-        guard capacity >= rows.count else { throw SteelCError.invalid("contact match output is too small") }
-        for (index, row) in rows.enumerated() {
-            out[index] = steel_contact_match(world: Int32(row.world), shape_a: Int32(row.shapeA), shape_b: Int32(row.shapeB),
-                index: Int32(row.index), previous_index: Int32(row.previousIndex), feature: row.feature)
-        }
-    }
-}
-
 @_cdecl("steel_sim_get_contact_forces")
 public func steelSimGetContactForces(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<steel_contact_force>?,
                                      _ capacity: UInt64, _ count: UnsafeMutablePointer<UInt64>?) -> steel_status {
