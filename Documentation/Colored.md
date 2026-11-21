@@ -188,7 +188,7 @@ rows is colored exactly. Contacts are colored once, at detection, in parallel ro
 uncolored contact bids a priority on its two bodies, and the one that holds the highest bid on both
 takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
-The ordered colorings (`longest_first`, `rotating`, every order under run-to-run determinism, and
+The ordered colorings (every order under run-to-run determinism, and
 the native order with articulated torsion) color each substep in prepare with the same rounds, the priority being a contact's place in the
 order: the result is the one-contact-at-a-time greedy coloring in that order. A pile of 256 boxes
 takes up to 166 rounds; after 256 the contacts still waiting take batches.
@@ -241,9 +241,12 @@ block's spectrum, which prepare stores with the row.
 - **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
   one world. The colored demo path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
   free roots only, and no cable joints.
-- **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
-  which change every substep, and the packer refuses it.
-- **Settings while running.** Substeps, iterations and gravity can change. The velocity iteration
+- **Color order.** Newton input is colored in contact order: `propagation_color_order` is accepted
+  only at `contact`, and `longest_first` and `rotating` are refused. Input that is not from Newton
+  keeps Steel's native colored order.
+- **Settings while running.** Substeps, iterations and gravity can change. Live model edits
+  (shape friction and restitution, joint DOF gains, link frames, body mass and principal moments)
+  persist through resets; a reset with different model tables of the same layout replaces them. The velocity iteration
   count, and the iteration at which friction starts when the scene sets one, are compiled into the
   kernels; changing them is refused with the reason.
 
@@ -295,4 +298,8 @@ and capacities set in the scene's `solver` block scale with the copies. A scene 
 controller is refused. A copy matches the single scene bit for bit until contact order starts to
 matter (in `cup_unpacking`, until the pieces land), and statistically after. Throughput against
 the serial solver: Documentation/Modes.md, Batch throughput.
+
+Solver history is kept per batch plane. A masked reset or history reset that selects any local
+world of a combined plane clears the history of that whole plane: warm starts, friction anchors,
+sleep, closure impulses and mass factors.
 

@@ -70,7 +70,7 @@ On the producer path:
 | several shapes per body, offset and rotated shapes | one collider each (compound bodies) | exact |
 | cylinder (including barrel), cone, ellipsoid | analytic local support map | exact curved surfaces |
 | convex hull, mesh | raw support vertices and indexed face polygons | CPU and Metal retain the full source hull by default. An explicit `maxHullVertices` rejects a larger hull in strict mode or reduces it from inside and reports the deviation in lenient mode |
-| sampled heightfield | two convex triangle prisms per grid cell, in the terrain frame | preserves the sampled surface, finite boundary, source shape ID and collision filters |
+| sampled heightfield | not supported | rejected; model terrain as convex pieces |
 | unbounded plane | analytic plane in the collider frame, with local +Z outward | exact for static and body-attached planes |
 | bounded plane | zero-thickness rectangle in the local XY frame | Newton’s two authored half extents define its edges |
 | friction, restitution per shape | per collider | exact |
@@ -91,7 +91,7 @@ mode applies the approximation in brackets and lists it in `CompiledScene.issues
 
 | `SceneFeature` | Rejected |
 | --- | --- |
-| `jointType` | D6 with more than one dof (always), cable (always), distance (lenient: free) |
+| `jointType` | D6 with more than one dof (always), cable (always), distance (always) |
 | `freeJoint` | a free joint below its tree root |
 | `articulationTopology` | a body that is the child of two tree joints or of none, joints forming a cycle (always) |
 | `loopJoint` | closures other than ball/fixed (always); drives, limits, anisotropic armature/damping on closures |

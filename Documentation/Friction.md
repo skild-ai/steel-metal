@@ -57,12 +57,11 @@ A positive minimum torsional patch radius on either collider enables resistance 
 | Serial or colored Metal, propagation response | Requires zero velocity iterations. A Newton export selecting propagation requires `contact_torsion_device=true`. Metal prepares these rows on the GPU. An explicit request for host preparation fails. |
 | Any Metal torsion solve | Requires fixed-normal Newton friction, positive solver iterations, interleaved rows, rigid contacts and no adhesion. |
 | Contact warm starting with torsion | Colored Metal warm-starts normal and sliding impulses. The spin impulse is solved from zero against the current patch load. Serial Metal requires warm starting off. |
-| Two movable links of the same articulation in colored mode | An actual touching, frictional self-contact with a positive patch radius requires same-articulation propagation. The dense path raises for that step, including after live edits. Separated links can still grasp other objects. |
-| CPU, a scene containing only independent free bodies, or a radius authored on a heightfield | Rejected. A supported articulated shape can still carry a radius when its partner is terrain. |
+| Two movable links of the same articulation in colored mode | Not supported for an actual touching, frictional self-contact with a positive patch radius. Same-articulation contacts use dense rows, and the dense path raises for that step. Separated links can still grasp other objects. |
+| CPU, or a scene containing only independent free bodies | Rejected. |
 | Mixed radii within one persistent friction patch | If a touching patch pools marked and unmarked shape pairs, its shared sliding load cannot be assigned to the marked pairs. The step raises. Give each participating pair a positive radius or use point friction. |
 | Insufficient contact or constraint row capacity | With torsion active the checked step raises, even when overflow warnings are disabled. Incomplete contact loads cannot supply a valid spin budget. |
 | When a colored error is raised | The GPU reports these errors in a status word. Colored Metal reads it without waiting for the frame, like the capacity overflow flags: `ColoredSolver.step()` returns as soon as the frame is committed, and the first `step()` or `checkCapacity()` after the frame has run raises. With frames in flight that is one or more frames later. `advance(frames:substeps:dt:)`, and therefore the C and Python `step`, waits for each frame and raises on the frame itself. |
-| Live radius edit | Requires a positive radius at construction. Zero turns off that shape's contribution. The other shape can still supply a radius. |
 
 
 ## Coupled friction modes
@@ -109,13 +108,7 @@ Set `SteelOptions.observables` or `ColoredSceneInput.Options.observables` before
 force on A and a normal pointing from A to B. Side B receives the opposite force. The output has
 no torque component. A native pressure patch reports its resultant at the patch centre.
 
-`bodyParentForces()` reports inbound joint reactions in world axes about each body's centre of
-mass at the start of that substep. It uses the final solved generalized velocities before damping,
-the original geometry and velocity-product bias, and the solved loads at their actual row
-anchors. Full or masked resets clear the corresponding observations until those worlds take
-another step. Sleeping bodies retain their previous solved reaction, or the reaction of the
-transition substep if none has been captured since reset. Serial capture requires the ordinary
-articulated dynamics path.
+`SteelObservables` has only `contactForce`. Steel does not report joint parent reactions: a C `observables` mask with value 2 set, or Python `"body_parent_f"`, raises an unsupported error.
 
 ## Patches
 

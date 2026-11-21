@@ -347,4 +347,5 @@ PRISMATIC / D6 / DISTANCE joints, mimic joints, weld and hinge closures, bilater
 kinematic bodies, sleeping, contact regularization, velocity iterations, adhesion, shared anchors,
 `update_mass_matrix_interval > 1`, a time-varying control,
 spheres, cylinders and meshes, and global (world -1) articulations. Add a scene to `golden_scenes.py`
-to cover one.
+to cover one. Steel rejects DISTANCE joints, bilateral pre-elimination and nondefault `contact_matching`,
+so a golden for one of those would only check the rejection.

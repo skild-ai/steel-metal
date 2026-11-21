@@ -78,7 +78,8 @@ A masked reset leaves these alone: "other worlds keep their refresh cadence and 
 - The simulation state, the model and the control (see above).
 - The collision pipeline and its `Contacts` buffer. With `contact_matching` enabled the pipeline keeps
   its own matching history across steps; it is not solver state. The goldens use
-  `contact_matching="disabled"` (the default), so the pipeline is stateless between steps.
+  `contact_matching="disabled"` (the default, and the only value Steel accepts), so the pipeline is
+  stateless between steps.
 - The friction-patch pose history `previous_q` (`friction_patches.py:1353`, written every step by
   `_store_history`, `:1116-1125`). It only serves to transport live anchors and every anchor of a
   selected world is already invalid.

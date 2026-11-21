@@ -83,7 +83,7 @@ Newton and Steel number joint types differently:
 | 2 BALL | 4 `.ball` | conversion (code) |
 | 3 FIXED | 2 `.fixed` | conversion (code) |
 | 4 FREE | 3 `.free` | conversion (code); only as an articulation root (SteelModel precondition) |
-| 5 DISTANCE | `.distance` | direct | Relative anchor pose and twist. The first DOF carries radial lower and upper bounds. A negative bound is unlimited on that side. An upper bound of zero enforces coincident anchors. |
+| 5 DISTANCE | none | rejected by the scene compiler and colored packer |
 | 6 D6 | `.d6` | direct | Up to three translations followed by up to three intrinsic rotations. The compiled starts preserve the per-axis coordinate and velocity layout. A one-axis D6 uses the corresponding scalar joint fast path. |
 | 7 CABLE | none | solver gap (also rejected by sim.js) |
 
@@ -139,7 +139,7 @@ construction.
 | `target_qd` | `initialTargetVel` / `targetVel` | direct (scalar dofs) | |
 | `target_mode` | none | not needed | Like sim.js, drive when `ke > 0 || kd > 0`. |
 | drive error convention | | direct | Newton integration uses the scalar coordinate error. The native scalar revolute drive uses the shortest angular error. |
-| `lower`, `upper` | `limitLower`, `limitUpper` | direct | Revolute, prismatic and D6 bounds honor `enable_joint_limits`. A distance joint uses the first DOF for radial bounds. |
+| `lower`, `upper` | `limitLower`, `limitUpper` | direct | Revolute, prismatic and D6 bounds honor `enable_joint_limits`. |
 | `vel_limit` | `velocityLimit` | direct | With `enable_joint_velocity_limits`, prismatic, revolute and D6 DOFs have signed velocity-limit rows. |
 | `friction` | `SteelJoint.friction` / `SteelModel.jointFriction` | direct | With `solver.enable_joint_friction` (Documentation/Friction.md). |
 | `friction_load_coefficient` | `jointFrictionLoadCoefficient` | direct | Each dry friction bound adds the coefficient times the force norm plus torque norm of the joint wrench from unconstrained dynamics. |
@@ -201,8 +201,9 @@ Steel has two contact paths:
 | `enable_joint_limits`, `enable_joint_velocity_limits` | per-dof limit arrays | conversion | Gates applied at compile time (above). |
 | `enable_joint_friction` | `SteelModel.jointFriction` | conversion | false -> zero joint friction. |
 | `enable_restitution` | material restitution | conversion | false -> zero restitution. |
-| `drive_mode`, `velocity_drive_mode` | bounded drive rows and `activeVelocityDrives` | direct | Select augmented or row drives and whether bounded rows keep solving during velocity relaxation. |
-| `friction_mode`, `nesterov_momentum`, `propagation_same_articulation_rows`, `enable_bilateral_preelimination` | `SteelOptions` | direct | The solve configuration validates dependencies between the selected response, contact law and bilateral rows. |
+| `drive_mode`, `velocity_drive_mode` | bounded drive rows | direct / default only | `drive_mode` selects augmented or row drives. `velocity_drive_mode` is accepted only as `freeze` (bounded rows stop during velocity relaxation) and rejected otherwise. |
+| `friction_mode`, `nesterov_momentum` | `SteelOptions` | direct | The solve configuration validates dependencies between the selected response and contact law. |
+| `propagation_same_articulation_rows`, `enable_bilateral_preelimination`, `bilateral_preelimination_include_mimics`, `row_schedule`, `propagation_color_order`, `sleep_skip_constraints`, `contact_matching*` | none | default only | Accepted only at Newton's defaults (`false`, `false`, `true`, `"interleaved"`, `"contact"`, `true`, disabled) and rejected otherwise. |
 | `contact_warmstart`, `contact_warmstart_decay`, `contact_friction_position_iterations`, `contact_friction_gap_max` | `SteelOptions` | direct | Newton warm-start transport, late position friction and signed friction gap. Delayed friction requires warm starting to be disabled. |
 | `friction_anchor_beta`, `contact_friction_scale`, `contact_(friction_)shared_anchor`, `free_rigid_*_friction` | `SteelOptions.frictionAnchorBeta`, folded coefficients, `contactSharedAnchor`/`contactFrictionSharedAnchor`, `freeRigid*Friction` | direct | Documentation/Friction.md. |
 
@@ -240,7 +241,7 @@ Steel has two contact paths:
 | Friction/restitution combine other than average | supported | `incline_combine` golden |
 | Multi-world Newton models (`world` >= 0) | solver gap (Steel replicates one template) | none exported today |
 | Other algorithm options, including compliant contact and nondefault row schedules | Coverage varies by solver mode | Refer to the option mapping and import report for a particular scene. |
-| DISTANCE, CABLE joints | native radial bounds for distance joints. Cable joints are unsupported. | none exported today |
+| DISTANCE, CABLE joints | Rejected: Steel does not provide distance or cable joints. | none exported today |
 | Full inertia tensors | conversion (principal-axis rebase) | 27 scenes |
 | Non-z=0 ground planes | direct | Automatic contact selection uses the analytic plane producer. |
 | Box sizes | format gap filled by conversion (hull bounds) | all scenes with boxes |

@@ -62,29 +62,22 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:5025`) over `steel_gs_iterations` (`steel.metal:4959`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
 | `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve` (`steel_propagation.metal:292`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
 
-## Editing authored constraints
+## Authored constraints
 
-Use `updateMimic` with a compiled scalar row index and `updateLoopClosure` with a compiled
-closure index. Edits can change the coefficients, enable flags, closure anchors, hinge axes
-or a weld's rest rotation. The resident solver waits for queued substeps before changing
-their buffers. A disabled mimic retains its row slot and contributes no impulse. The
-pre-elimination pass rebuilds its factor from enabled rows and current Jacobians.
-
-A closure edit clears that closure's retained impulse. An enable flag is independent of a
-closure's physical fracture. State resets preserve constraint edits. The colored solver
-uses the input's closure order even when it packs several constraint kinds separately.
-Omitting `world` applies the edit to all replicas. Editing one replica preserves the other
-replicas’ current constraint parameters and closure impulses.
+Mimic coefficients, enable flags, closure anchors, hinge axes and a weld's rest rotation are
+fixed at construction; there are no between-step edits for them. Author the values on the model.
+A closure's physical fracture is independent of its authored enable flag. The colored solver uses
+the input's closure order even when it packs several constraint kinds separately.
 
 ## Propagation options
 
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
-| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | Serial propagation and colored with `propagation_same_articulation_rows` reject loop-closing joints, including initially released joints. The default native colored route retains its loop support. | same for the opt-in paths |
+| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | Serial propagation rejects loop-closing joints, including initially released joints. The native colored route retains its loop support. | same for serial propagation |
 | `propagation_same_articulation_rows=False` (default): same-articulation contacts stay dense (`k:5018-5023`) | same rule (`SteelPropagation.swift:45`, `steel_propagation.metal:107`) | same |
-| `propagation_same_articulation_rows=True` (exact cross response of two links) | `SteelOptions.propagationSameArticulationRows` and `ColoredSceneInput.Options.propagationSameArticulationRows` evaluate both endpoint wrenches through one mass factor. The colored path uses the resulting responses in its contact law and colors by responding endpoint. Rows beyond its palette run in contact order. | serial and colored propagation |
+| `propagation_same_articulation_rows=True` (exact cross response of two links) | not provided: the option is accepted only at `False` and rejected otherwise; same-articulation contacts use dense articulation rows | missing (rejected) |
 | `propagation_cached_response` / `_body_max` (cached `R`/`B` blocks instead of the tree walk; "equals the tree walk up to float reassociation") | not applicable: the response is formed once per step in generalized coordinates (see below), there is no per-iteration tree walk to cache | equivalent (performance option only) |
-| `propagation_color_order` (colored mode only) | the colored step colors in contact order; `longest_first` is refused by its packer | `longest_first` missing |
+| `propagation_color_order` (colored mode only) | Newton input is accepted only with `contact`, and the colored step colors in contact order; `longest_first` and `rotating` are rejected. Steel's native colored order remains the default for non-Newton colored input. | `longest_first` and `rotating` missing (rejected) |
 | `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `SteelCapacity.maxRowsPerWorld` (default 64); overflow throws `SteelMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
 | Sleeping and coupled friction with serial propagation | Construction rejects these combinations. Sleeping uses immediate-response contact islands. Coupled laws use the immediate contact response. | Explicit validation |
 
@@ -113,9 +106,9 @@ conformance work (golden replay) can close them one by one. None of them is chan
 | Drives | `drive_mode="augmented"`: implicit PD stays in `H` when the explicit force saturates | Serial and colored Newton imports retain the implicit diagonal and clamp the explicit force. Native finite-effort drive rows bound the solved impulse. |
 | Velocity pass | `velocity_iterations` (default 0) | `velocityIterations` (default 0) plus an automatic terminal pass for impacts and joint stops (`SteelSolve.swift:2821`) |
 | Integration | symplectic Euler from the solved velocity (`ss:7895`) | CPU: its own integrator; Metal: adaptive kinetic integration (Heun/SSPRK3) with up to two contact curvature corrections (`SteelLinkedFlow.swift`, Documentation/Solver.md) |
-| Loop closures | bilateral rows, optional pre-elimination | Ball, revolute and fixed closures use 3-, 5- and 6-row blocks after contacts. Revolute closures pin the anchors and align the hinge line, leaving axial spin free. |
+| Loop closures | bilateral rows, optional pre-elimination (not provided in Steel) | Ball, revolute and fixed closures use 3-, 5- and 6-row blocks after contacts. Revolute closures pin the anchors and align the hinge line, leaving axial spin free. |
 | Mimics | bilateral equality rows between scalar coordinates | Joint-owned rows and enabled legacy constraints compile to `q_follower = offset + scale * q_leader`; Swift serial can also couple trees within one world. |
-| Bilateral pre-elimination | regularized Schur complement per articulation | Optional serial immediate projection of the predictor and other row responses. Up to eight rows per articulation, with mimic inclusion independently selectable. Requires Newton integration and bias, zero velocity iterations, and same-articulation dynamic endpoints for projected closures. Steel Metal’s physical loop rotor extension is iterative. Unsupported options in Newton scene files are recorded as compilation issues; explicit Swift/C/Python solver options are rejected. |
+| Bilateral pre-elimination | regularized Schur complement per articulation | Not provided. `enable_bilateral_preelimination` is accepted only at `false` and `bilateral_preelimination_include_mimics` only at `true`; other values are rejected by both scene importers, C and Python. Bilateral rows use the iterative solve. |
 | Nesterov momentum | serial immediate interleaved sweep with gradient restart | `SteelOptions.nesterovMomentum` uses the same extrapolation coefficient and gradient restart for each position and velocity pass. |
 | Capacity | `articulation_constraint_max=32`, `free_body_constraint_max=512`; overflow drops rows and sets `constraint_overflow` | `maxRowsPerWorld=64`; overflow throws |
 
@@ -188,7 +181,7 @@ steel-metal implements the same iteration in generalized coordinates (`SteelProp
   Newton forms the diagonal from the split response as well (`k:8896-8928`).
 - The tree propagation is `v += Y (λ_end - λ_start)` over the sweep's propagation rows, the exact
   response of the same impulses.
-- Phase order per iteration is Newton's: dense rows (limits, drives, and same-articulation contacts by default),
+- Phase order per iteration is Newton's: dense rows (limits, drives, and same-articulation contacts),
   then the propagation rows, then the propagation, then velocity limits (`ss:12796-12879`).
 - All contacts, free bodies included, use propagation rows, as in Newton.
 
@@ -221,7 +214,7 @@ above.
 
 ## Not done
 
-- The serial scene-to-model compiler reports a request for `solve_mode="colored"`. The colored packer runs same-articulation contacts in the dense sweep by default and in the colored propagation sweep when `propagation_same_articulation_rows` is enabled.
+- The serial scene-to-model compiler reports a request for `solve_mode="colored"`. The colored packer runs same-articulation contacts in the dense sweep.
 - The serial + immediate equations listed in the first table remain steel-metal's own; matching
   Newton trajectories needs those closed (golden replay is workstream E).
 - No Newton-produced reference was replayed for the propagation modes here; the parity evidence is

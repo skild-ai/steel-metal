@@ -315,16 +315,15 @@ Open:
 
 ## 12. Missing versus Newton's collision pipeline
 
-Both Metal solve modes expose analytic cylinders, cones and ellipsoids, sampled heightfields,
-torsional and rolling friction, per-contact forces and geometric contact matching. Ordinary
-convex face manifolds fit the eight slots per narrow-phase pair. Heightfields collect candidates
-across triangle pairs and reduce them by authored terrain/convex pair, using six extreme points
-and the deepest point in each occupied normal bin, plus the deepest point per terrain-local voxel.
-The optional body-pair reducer groups touching points by material, contact normal and position.
-A custom `body_pair_cell_size` requires spatial body-pair reduction. Selecting `latest` or
-`sticky` matching enables the body-frame and distance/normal threshold settings. Both Metal
-routes reject nondefault settings for a disabled matcher. The position threshold is measured in
-metres and its square must fit the solver's Float distance comparison. Zero is valid.
+Both Metal solve modes expose analytic cylinders, cones and ellipsoids, torsional and rolling
+friction and per-contact forces. Ordinary convex face manifolds fit the eight slots per
+narrow-phase pair. The optional body-pair reducer groups touching points by material, contact
+normal and position. A custom `body_pair_cell_size` requires spatial body-pair reduction.
+Heightfields are not supported: scene IO and the importers reject them, and
+`reduce_heightfield_contacts` is accepted only at its default. Geometric contact matching is not
+provided: `contact_matching` and its threshold and body-frame settings are accepted only at their
+defaults (disabled, 0.0005, 0.995, false) and rejected otherwise. Warm starts and friction anchors
+use the producer's contact identities.
 
 For sampled convex face manifolds, the colored detector follows Newton’s feature-scale clipping
 rule. It estimates each face width as projected area divided by its longest bounding-box extent
@@ -338,8 +337,7 @@ that face. A slightly warped resting hull therefore retains each penetrating cor
 Triangle mesh contacts, signed distance fields and hydroelastic contacts are outside this
 implementation. Enabling `speculative_contact_gap_max` admits a separated witness if its
 normal closing velocity brings it into contact by the next collision query, up to the chosen
-cap. Each terrain/convex pair reserves six closest-clearance candidates and the earliest
-predicted impact in addition to its current contact patch. See [the feature comparison](NewtonFeatureParity.md).
+cap. See [the feature comparison](NewtonFeatureParity.md).
 
 ## 13. Tests
 
