@@ -579,8 +579,7 @@ public final class ColoredSolver {
         else { throw ColoredSolverError.scene("reset changed the packed scene layout") }
     }
 
-    /// The number of scalar mimic rows and authored loop closures in the input's order.
-    public var mimicConstraintCount: Int { scene.mimicLayout.count }
+    /// The number of authored loop closures in the input's order.
     public var loopClosureCount: Int { scene.loopLayout.count }
 
     /// Model edits persist through reset. Applying a partial edit to all replicas reads the
