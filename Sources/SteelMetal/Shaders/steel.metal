@@ -239,10 +239,8 @@ struct Params {
     uint hasBodyWrenches;
     uint hasWorldGravity;
     uint posesPublished;
-    uint hasLiveBodyGravity;
     uint hasPrescribedMotion;
     uint usesBodyCorrectionLimits, usesPassiveMaterial, prescalesJointVelocities, clampsDrivenVelocities;
-    uint rotatedInertia;
 };
 
 #if STEEL_OBSERVE
@@ -287,9 +285,6 @@ inline float3 qrot(float4 q, float3 v) {
 }
 inline float4 qmul(float4 a, float4 b) {
     return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
-}
-inline float4 steel_inertia_rotation(constant Params& p, const device float4* inertia, uint body, float4 frame) {
-    return p.rotatedInertia ? qmul(frame, inertia[p.bodyCount + body]) : frame;
 }
 inline float4 qconj(float4 q) {
     return float4(-q.xyz, q.w);
@@ -601,7 +596,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     const bool uniformTranslation = false;
 #else
     const bool uniformTranslation =
-        !P.hasLiveBodyGravity && kineticFlow && (T_ARF(art) & 1) && D_ARM(dofBase) == 0 && D_ARM(dofBase + 1) == 0 && D_ARM(dofBase + 2) == 0;
+        kineticFlow && (T_ARF(art) & 1) && D_ARM(dofBase) == 0 && D_ARM(dofBase + 1) == 0 && D_ARM(dofBase + 2) == 0;
 #endif
     float3 translationVelocity = 0;
 
@@ -808,7 +803,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         }
 
         float3 comLocal = bodyComWorld[child].xyz - origin;
-        float4 rotation = steel_inertia_rotation(P, bodyInertia, child, bodyQ[child].q);
+        float4 rotation = bodyQ[child].q;
         float3 principal = bodyInertia[child].xyz;
         float m = bodyMass[child];
 #if STEEL_HAS_CENTROIDAL_TRANSLATION
@@ -844,9 +839,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_SCALED_GRAVITY
         float3 force = m * (aCom - gravity * bodyInertia[child].w) + drag * vCom;
 #else
-        float3 force = P.hasLiveBodyGravity
-            ? m * (aCom - gravity * bodyInertia[child].w) + drag * vCom
-            : m * (aCom - gravity) + drag * vCom;
+        float3 force = m * (aCom - gravity) + drag * vCom;
 #endif
         if (P.hasBodyWrenches) {
             const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * child);
@@ -928,7 +921,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                     }
                 float3 arm = bodyComWorld[body].xyz - origin;
                 v += cross(w, arm);
-                float4 rotation = steel_inertia_rotation(P, bodyInertia, body, bodyQ[body].q);
+                float4 rotation = bodyQ[body].q;
                 float3 momentum = qrot(rotation, bodyInertia[body].xyz * qrot(qconj(rotation), w));
                 float rootDrag = T_JP(j) < 0 && T_JT(j) == JOINT_FREE ? rootRate : 0;
                 float3 force = bodyMass[body]
@@ -1192,7 +1185,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         const float3 w(qdWork[d], qdWork[d + 1], qdWork[d + 2]);
         const float3 predicted(vHat[d], vHat[d + 1], vHat[d + 2]);
         if (bodyCom[body].w == 0 && any(inertia != inertia.xxx) && (any(w != 0) || any(predicted != 0))) {
-            const float4 frame = qmul(qconj(jointXp[jStart].q), steel_inertia_rotation(P, bodyInertia, body, bodyQ[body].q));
+            const float4 frame = qmul(qconj(jointXp[jStart].q), bodyQ[body].q);
             const float3x3 basis(qrot(frame, float3(1,0,0)), qrot(frame, float3(0,1,0)), qrot(frame, float3(0,0,1)));
             const float3x3 effective = transpose(basis) * steel_free_angular_mass(L) * basis;
             const float3x3 physical(float3(inertia.x,0,0), float3(0,inertia.y,0), float3(0,0,inertia.z));
@@ -1237,7 +1230,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             float3 alpha = float3(bodyAacc[li][3], bodyAacc[li][4], bodyAacc[li][5]);
             float3 a = float3(bodyAacc[li][0], bodyAacc[li][1], bodyAacc[li][2]);
             float3 com = bodyComWorld[child].xyz - origin;
-            float4 rotation = steel_inertia_rotation(P, bodyInertia, child, bodyQ[child].q);
+            float4 rotation = bodyQ[child].q;
             float3 force = bodyMass[child] * (a + cross(alpha, com));
             float3 torque = qrot(rotation, bodyInertia[child].xyz * qrot(qconj(rotation), alpha));
             for (int k = 0; k < 3; ++k) {
@@ -2408,7 +2401,6 @@ kernel void steel_reduce_primitive_manifold(constant Params& p [[buffer(0)]],
 
 // One thread owns all live slots of one body pair. Score candidates with the
 // same rule as the parallel reducer. Temporary flags live only in this dispatch.
-constant bool STEEL_PER_WORLD_REDUCTION [[function_constant(10)]];
 kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
                                   const device int* worldPairStart [[buffer(1)]],
                                   const device int* bodyA [[buffer(2)]],
@@ -2431,7 +2423,6 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
         if (sources[q] >= 0 && min(bodyA[q], bodyB[q]) == lo && max(bodyA[q], bodyB[q]) == hi)
             return;
 
-    if (STEEL_PER_WORLD_REDUCTION) groups += uint(world) * groupCount;
     // Link only the slots owned by this body pair.
     const int reference = lo >= 0 ? lo : hi;
     const float3 origin = reference >= 0 ? poses[reference].p.xyz : float3(0);

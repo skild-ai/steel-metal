@@ -70,11 +70,6 @@ public struct SteelShapeAngularMaterial: Sendable {
             throw SteelConfigurationError.unsupported("torsional and rolling friction require the fixed-normal friction law")
         }
     }
-
-    func applying(_ update: SteelShapeMaterialUpdate) -> Self {
-        Self(SIMD2(update.torsionalFriction ?? coefficients.x, update.rollingFriction ?? coefficients.y),
-             dimension: update.contactDimension ?? resolvedDimension)
-    }
 }
 
 /// Material identity used when editing the Coulomb coefficients and restitution of a collider.

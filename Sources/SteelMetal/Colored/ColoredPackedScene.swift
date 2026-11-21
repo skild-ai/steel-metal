@@ -122,14 +122,6 @@ public struct ColoredPackedScene: Sendable {
         public var parentFrame: ColoredSceneInput.Pose, childFrame: ColoredSceneInput.Pose
     }
     var positionLimitsEnabled = true
-    /// Newton material values retain the distinction between omitted and explicitly supplied values.
-    var hullRadii: [Float] = []
-    var supportsFreeAngularMaterials = false
-    var shapeMaterialKeys: [ColoredMaterialKey] = []
-    /// Unmasked rotor and dry/load friction coefficients for a DOF initially prescribed.
-    var d6AngularPairs: [Int: SteelD6AngularPair] = [:]
-    var prescribedDOFProperties: [Int: SIMD3<Float>] = [:]
-    var initiallyElidedBodies: Set<Int> = []
     struct ArticulationState: Sendable {
         var world: Int
         var coordinates, rates: Range<Int>

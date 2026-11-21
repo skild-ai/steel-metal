@@ -149,26 +149,6 @@ final class SteelGeneralJointTests: XCTestCase {
         compare(actual, expected, tolerance: 0.0002)
     }
 
-    func testLiveD6AngularDirectionsAgreeWithPinnedTorqueResponse() throws {
-        let body = SteelBody(mass: 2, inertia: F3(0.35, 0.56, 0.72))
-        let joint = SteelJoint(type: .d6, parent: -1, child: 0, armature: 0.1,
-                               d6Axes: [F3(1, 0, 0), F3(0, 1, 0)], d6LinearDofCount: 0)
-        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
-        let edits = [(1, F3(0.6, 0.8, 0.2), SIMD2<Float>(0.001192912, 0.003466718)),
-                     (0, F3(0.8, -0.3, 0.1), SIMD2<Float>(-0.0004882114, 0.003503092))]
-        for (dof, axis, expected) in edits {
-            try solver.updateJointDOFs([dof], SteelJointDOFUpdate(axis: axis))
-            var state = SteelState(model: model)
-            state.q = [0.17, -0.13]
-            state.bodyWrenches = [0.6, -0.4, 1, 0.3, 0.7, -0.5]
-            try solver.stepChecked(&state, dt: 1/240)
-            XCTAssertEqual(state.qd[0], expected.x, accuracy: 2e-6)
-            XCTAssertEqual(state.qd[1], expected.y, accuracy: 2e-6)
-        }
-    }
-
     func testD6UsesIntrinsicAxesAndPerCoordinateLimitsAndDrives() throws {
         let body = SteelBody(mass: 1, inertia: F3(0.4, 0.6, 0.8), com: F3(0.2, 0.1, 0.3))
         let joint = SteelJoint(
@@ -352,31 +332,6 @@ final class SteelGeneralJointTests: XCTestCase {
             XCTAssertEqual(actual.qd[4], 0.5 * 0.96, accuracy: 0.0001)
             compare(actual, expected, tolerance: 0.0001)
         }
-    }
-
-    func testReleasedScalarDOFRecoversAuthoredRotorInTheCPUReference() throws {
-        var body = SteelBody(mass: 2, inertia: F3(repeating: 1))
-        body.kinematic = true
-        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
-        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        model.armature[0] = 1
-        var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
-        options.massMatrixInterval = 100
-        let solver = SteelCPUSolver(model: model, options: options)
-        var state = SteelState(model: model)
-        state.appliedTau[0] = 3
-        try solver.stepChecked(&state, dt: 0.01)
-        XCTAssertEqual(state.qd[0], 0, accuracy: 1e-6)
-        try solver.setBodyPrescribed([0], prescribed: false)
-        try solver.stepChecked(&state, dt: 0.01)
-        XCTAssertEqual(state.qd[0], 0.01, accuracy: 1e-6)
-        try solver.setBodyPrescribed([0], prescribed: true)
-        let frozen = state
-        try solver.stepChecked(&state, dt: 0.01)
-        XCTAssertEqual(state.q, frozen.q)
-        XCTAssertEqual(state.qd, frozen.qd)
     }
 
     func testPrescribedJointKeepsItsInputWhileTheNeighborAccelerates() throws {

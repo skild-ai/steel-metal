@@ -19,16 +19,7 @@ c_int64x4 = ctypes.c_int64 * 4
 
 
 class StepSettings(ctypes.Structure):
-    _fields_ = [(name, ctypes.POINTER(ctypes.c_float)) for name in
-                ("baumgarte", "relaxation", "contact_warmstart_decay", "restitution_velocity_threshold",
-                 "contact_speculative_scale", "contact_gap_gate", "contact_friction_gap_max")]
-    _fields_ += [("velocity_drive_mode", ctypes.POINTER(ctypes.c_int32))]
-
-
-class ShapeMaterialUpdate(ctypes.Structure):
-    _fields_ = [(name, ctypes.POINTER(ctypes.c_float)) for name in
-                ("friction", "restitution", "adhesion", "torsional_friction", "rolling_friction")]
-    _fields_ += [("contact_dimension", ctypes.POINTER(ctypes.c_int32))]
+    _fields_ = [("iterations", ctypes.POINTER(ctypes.c_uint32))]
 
 
 class Transform(ctypes.Structure):
@@ -302,9 +293,6 @@ def _load() -> ctypes.CDLL:
         "steel_sim_synchronize": ([vp], st),
         "steel_sim_get_contact_forces": ([vp, P(ContactForce), ctypes.c_uint64, P(ctypes.c_uint64)], st),
         "steel_sim_get_body_parent_forces": ([vp, P(ctypes.c_float), ctypes.c_uint64], st),
-        "steel_sim_constraint_counts": ([vp, P(ctypes.c_uint32), P(ctypes.c_uint32)], st),
-        "steel_sim_update_mimic": ([vp, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float), ctypes.c_int32], st),
-        "steel_sim_update_loop_closure": ([vp, ctypes.c_uint32, ctypes.c_int32] + [P(ctypes.c_float)] * 5, st),
         "steel_sim_get_body_awake": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_shape_desc_init": ([P(ShapeDesc)], None),
@@ -323,13 +311,7 @@ def _load() -> ctypes.CDLL:
         "steel_last_error_element": ([], ctypes.c_char_p),
     }
     sigs.update({
-        "steel_sim_imported_equality_count": ([vp, P(ctypes.c_uint32)], st),
-        "steel_sim_set_imported_equality_enabled": ([vp, ctypes.c_uint32, ctypes.c_uint32], st),
-        "steel_sim_update_body_motion": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 5, st),
-        "steel_sim_set_body_kinematic": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32], st),
-        "steel_sim_set_body_gravity": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32], st),
-        "steel_sim_update_link_frames": ([vp, ctypes.c_int32, ctypes.c_uint32, P(Transform), P(Transform), P(ctypes.c_float)], st),
-        "steel_sim_set_joint_limits": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 3, st),
+        "steel_sim_update_link_frames": ([vp, ctypes.c_int32, ctypes.c_uint32, P(Transform), P(Transform)], st),
         "steel_sim_get_determinism": ([vp, P(ctypes.c_int32)], st),
         "steel_sim_get_contact_matches": ([vp, ctypes.c_uint32, P(ContactMatch), ctypes.c_uint64, P(ctypes.c_uint64)], st),
         "steel_sim_get_indexed_contact_forces": ([vp, P(ctypes.c_int32), ctypes.c_uint64, P(ctypes.c_float)], st),
@@ -337,20 +319,9 @@ def _load() -> ctypes.CDLL:
         "steel_sim_set_world_gravity": ([vp, P(ctypes.c_float), ctypes.c_uint32], st),
         "steel_sim_set_gravity_at_world": ([vp, ctypes.c_uint32, P(ctypes.c_float)], st),
         "steel_sim_set_body_inertia": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float, P(ctypes.c_float)], st),
-        "steel_sim_set_body_inertia_tensor": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float, P(ctypes.c_float)], st),
-        "steel_sim_update_mimic_world": ([vp, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float), ctypes.c_int32], st),
-        "steel_sim_update_loop_closure_world": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int32] + [P(ctypes.c_float)] * 5, st),
-        "steel_sim_set_joint_axis": ([vp, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float)], st),
-        "steel_sim_set_joint_limits_and_effort": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 3 + [ctypes.c_float], st),
-        "steel_sim_set_joint_friction": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 2, st),
-        "steel_sim_update_joint_dof": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 6, st),
-        "steel_sim_update_shape_geometry_properties": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32,
-            P(Transform), ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
-        "steel_sim_update_shape_geometry": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(Transform), ctypes.c_int32, ctypes.c_uint32], st),
+        "steel_sim_update_joint_dof": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 5, st),
         "steel_model_set_shape_surface_margin": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float], st),
         "steel_model_set_shape_contact_dimension": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32], st),
-        "steel_sim_update_shape_properties_v2": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate), P(ctypes.c_float)], st),
-        "steel_sim_update_shape_properties": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ShapeMaterialUpdate)], st),
         "steel_sim_update_shape_material": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
         "steel_sim_update_step_settings": ([vp, P(StepSettings)], st),
         "steel_model_add_heightfield": ([vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float, P(ctypes.c_float),

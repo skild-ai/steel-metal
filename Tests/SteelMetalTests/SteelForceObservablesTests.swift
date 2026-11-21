@@ -154,22 +154,6 @@ final class SteelForceObservablesTests: XCTestCase {
         }
     }
 
-    func testCPULiveInertiaAboutObliqueHinge() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        let axis = simd_normalize(F3(1, 1, 0))
-        let joint = SteelJoint(type: .revolute, parent: -1, child: 0, axis: axis, armature: 0)
-        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        var state = SteelState(model: model)
-        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
-        try solver.stepChecked(&state, dt: dt)
-        let tensor = simd_float3x3(rows: [F3(2, 0.5, 0), F3(0.5, 3, 0), F3(0, 0, 4)])
-        try solver.setBodyInertia([0], mass: 1, tensor: tensor)
-        state.appliedTau[0] = 3
-        try solver.stepChecked(&state, dt: dt)
-        XCTAssertEqual(state.qd[0], dt, accuracy: 2e-6)
-    }
-
     func testCPUChildCOMWrenchAcceleratesTheHinge() throws {
         let base = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let tip = SteelBody(mass: 2, inertia: F3(repeating: 2), com: F3(0.5, 0, 0))

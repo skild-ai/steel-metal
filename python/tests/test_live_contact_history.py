@@ -6,8 +6,7 @@ import steel_metal as sm
 
 @pytest.mark.parametrize("mode,contacts", [("serial", "pipeline"), ("colored", "auto")])
 @pytest.mark.parametrize("matching", ["disabled", "latest"])
-@pytest.mark.parametrize("edit", ["geometry", "material"])
-def test_edit_preserves_an_independent_stack_warm_start(mode, contacts, matching, edit):
+def test_material_edit_preserves_an_independent_stack_warm_start(mode, contacts, matching):
     model = sm.Model(ground=sm.Ground(), gravity=(0., 0., -10.))
     for i in range(3):
         model.add_articulation([sm.Link(joint="free", shape=sm.Box((.1, .1, .1)),
@@ -21,9 +20,6 @@ def test_edit_preserves_an_independent_stack_warm_start(mode, contacts, matching
         for _ in range(20):
             sim.step()
         np.testing.assert_allclose(sim.joint_qd.numpy()[0, :18], sim.joint_qd.numpy()[1, :18], atol=2e-6, rtol=0)
-        if edit == "geometry":
-            sim.update_shape_geometry(3, pose=sm.Pose((.0001, 0., 0.)), world=1)
-        else:
-            sim.update_shape_material(3, friction=.3, world=1)
+        sim.update_shape_material(3, friction=.3, world=1)
         sim.step()
         np.testing.assert_allclose(sim.joint_qd.numpy()[0, :18], sim.joint_qd.numpy()[1, :18], atol=2e-6, rtol=0)

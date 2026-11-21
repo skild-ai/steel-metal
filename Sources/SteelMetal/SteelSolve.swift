@@ -1315,7 +1315,7 @@ extension SteelCPUSolver {
             let ce = Int(model.closureWorldStart[w + 1])
             for c in cs..<ce {
                 guard !closureBroken[c] else { continue }
-                let parameters = closureOverrides[c] ?? model.closureParameters(c)
+                let parameters = model.closureParameters(c)
                 guard parameters.enabled else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])

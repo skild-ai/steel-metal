@@ -40,7 +40,7 @@ func steelClassify(_ error: Error) -> steel_status {
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         }
     case is SteelMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
-    case is SteelConstraintUpdateError, is SteelInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+    case is SteelInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
     case is SteelShaderResourceError: return steel_status(STEEL_ERROR_METAL)
     default: return steel_status(STEEL_ERROR_METAL)
     }
@@ -707,7 +707,6 @@ final class SteelSimulation {
     }
     private let backend: Backend
     let deterministic: SteelDeterminism
-    var importedEqualities: [SceneDescription.ImportedEquality]
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
 
@@ -746,10 +745,6 @@ final class SteelSimulation {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
-        }
-        // An unconverted equality compiles (leniently) disabled.
-        importedEqualities = (builder.imported?.description.importedEqualities ?? []).map {
-            $0.hasProjection ? $0 : .init(hasProjection: false, enabled: false, world: $0.world)
         }
         guard desc.worlds >= 1 else { throw SteelCError.invalid("worlds must be at least 1") }
         guard desc.dt.isFinite && desc.dt > 0 else {
@@ -1202,51 +1197,6 @@ final class SteelSimulation {
         substepCount = 0
     }
 
-    var constraintCounts: (mimics: Int, closures: Int) {
-        let copies = model.worldCount
-        return (model.mimicConstraints.count / copies, model.closureBodyA.count / copies)
-    }
-
-    func updateMimic(_ index: Int, offset: Float?, scale: Float?, enabled: Bool?, world: Int? = nil) throws {
-        let count = constraintCounts.mimics
-        guard (0..<count).contains(index) else { throw SteelCError.invalid("mimic row index is out of range") }
-        guard world.map({ (0..<worlds).contains($0) }) ?? true else { throw SteelCError.invalid("world index is out of range") }
-        switch backend {
-        case .serial(let serial, _):
-            for world in world.map({ [$0] }) ?? Array(0..<worlds) {
-                try serial.updateMimic(world * count + index, offset: offset, scale: scale, enabled: enabled)
-            }
-        case .colored(let colored):
-            try colored.solver.updateMimic(index, offset: offset, scale: scale, enabled: enabled, world: world)
-        }
-    }
-
-    func updateLoopClosure(_ index: Int, enabled: Bool?, parentAnchor: F3?, childAnchor: F3?,
-                           parentAxis: F3?, childAxis: F3?, rotation: Quat?, world: Int? = nil) throws {
-        let count = constraintCounts.closures
-        guard (0..<count).contains(index) else { throw SteelCError.invalid("loop closure index is out of range") }
-        func principalFrame(_ body: Int32) -> Quat {
-            guard body >= 0, !principalRotation.isEmpty else { return Quat(ix: 0, iy: 0, iz: 0, r: 1) }
-            return principalRotation[Int(body)]
-        }
-        let parent = principalFrame(model.closureBodyA[index]), child = principalFrame(model.closureBodyB[index])
-        let a = parentAnchor.map(parent.inverse.act), b = childAnchor.map(child.inverse.act)
-        let axisA = parentAxis.map(parent.inverse.act), axisB = childAxis.map(child.inverse.act)
-        let rest = rotation.map { parent.inverse * $0 * child }
-        guard world.map({ (0..<worlds).contains($0) }) ?? true else { throw SteelCError.invalid("world index is out of range") }
-        switch backend {
-        case .serial(let serial, _):
-            for world in world.map({ [$0] }) ?? Array(0..<worlds) {
-                try serial.updateLoopClosure(world * count + index, enabled: enabled,
-                                            parentAnchor: a, childAnchor: b, parentHingeAxis: axisA,
-                                            childHingeAxis: axisB, restRotation: rest)
-            }
-        case .colored(let colored):
-            try colored.solver.updateLoopClosure(index, enabled: enabled, parentAnchor: a, childAnchor: b,
-                                                parentHingeAxis: axisA, childHingeAxis: axisB, restRotation: rest, world: world)
-        }
-    }
-
     func contactMatches() throws -> SteelContactMatchReport {
         switch backend {
         case .serial(let resident, _): return try resident.contactMatchReport()
@@ -1270,29 +1220,15 @@ final class SteelSimulation {
         }
     }
 
-    func updateShapeGeometry(body: Int, slot: Int, pose: Transform?, source: Int?, sourceSlot: Int, world: Int?,
-                             gap: Float? = nil, margin: Float? = nil) throws {
-        guard (-1..<linksPerWorld).contains(body), source.map({ (-1..<linksPerWorld).contains($0) }) ?? true,
-              world.map({ (0..<worlds).contains($0) }) ?? true else { throw SteelCError.invalid("invalid shape owner or world") }
-        try synchronize()
-        let local = pose.map { authored in
-            guard principalRotation.indices.contains(body) else { return authored }
-            let axes = principalRotation[body].inverse
-            return Transform(position: axes.act(authored.position), rotation: axes * authored.rotation)
-        }
-        if let colored {
-            try colored.solver.updateShapeGeometry(body: body, slot: slot, pose: local, sourceBody: source, sourceSlot: sourceSlot, world: world, gap: gap, margin: margin)
-        } else {
-            try resident.updateShapeGeometry(body: body, slot: slot, pose: local, sourceBody: source, sourceSlot: sourceSlot, world: world, gap: gap, margin: margin)
-        }
-    }
-
-    func updateShapeMaterial(body: Int, slot: Int, world: Int?, update: SteelShapeMaterialUpdate) throws {
+    func updateShapeMaterial(body: Int, slot: Int, world: Int?, friction: Float?, restitution: Float?) throws {
         guard body >= -1, body < linksPerWorld, slot >= 0, world.map({ (0..<worlds).contains($0) }) ?? true else {
             throw SteelCError.invalid("invalid body, slot or world for contact material")
         }
-        if let colored { try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, update: update) }
-        else { try resident.updateShapeMaterial(body: body, slot: slot, world: world, update: update) }
+        if let colored {
+            try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+        } else {
+            try resident.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+        }
     }
 
     func updateJointDOF(_ dof: Int, _ update: SteelJointDOFUpdate, world: Int?) throws {
@@ -1310,39 +1246,6 @@ final class SteelSimulation {
         try synchronize()
         if let colored { try colored.solver.updateStepSettings(update) }
         else { try resident.updateStepSettings(update) }
-    }
-
-    func setBodyPrescribed(_ body: Int, prescribed: Bool, world: Int?) throws {
-        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
-            throw SteelCError.invalid("body or world is out of range")
-        }
-        if let colored { try colored.solver.setBodyPrescribed(body, prescribed: prescribed, world: world) }
-        else {
-            let selected = world.map { [$0] } ?? Array(0..<worlds)
-            try resident.setBodyPrescribed(selected.map { $0 * linksPerWorld + body }, prescribed: prescribed)
-        }
-    }
-
-    func updateBodyMotion(_ body: Int, _ update: SteelBodyMotionUpdate, world: Int?) throws {
-        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
-            throw SteelCError.invalid("body or world is out of range")
-        }
-        if let colored { try colored.solver.updateBodyMotion(body, update, world: world) }
-        else {
-            let selected = world.map { [$0] } ?? Array(0..<worlds)
-            try resident.updateBodyMotion(selected.map { $0 * linksPerWorld + body }, update)
-        }
-    }
-
-    func setBodyGravity(_ body: Int, enabled: Bool, world: Int?) throws {
-        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
-            throw SteelCError.invalid("body or world is out of range")
-        }
-        if let colored { try colored.solver.setBodyGravity(body, enabled: enabled, world: world) }
-        else {
-            let selected = world.map { [$0] } ?? Array(0..<worlds)
-            try resident.setBodyGravity(selected.map { $0 * linksPerWorld + body }, enabled: enabled)
-        }
     }
 
     func updateLinkFrames(_ body: Int, _ update: SteelLinkFrameUpdate, world: Int?) throws {
@@ -1374,7 +1277,7 @@ final class SteelSimulation {
             Transform(position: q.act(x.position), rotation: (q * x.rotation).normalized)
         }
         return SteelLinkFrameUpdate(parent: update.parent.map { frame(parent, $0) },
-                                    child: update.child.map { frame(child, $0) }, com: update.com.map(child.act))
+                                    child: update.child.map { frame(child, $0) })
     }
 
     func setBodyInertia(_ body: Int, mass: Float, inertia: SIMD3<Float>, world: Int?) throws {
@@ -1386,24 +1289,6 @@ final class SteelSimulation {
         } else {
             let selected = world.map { [$0] } ?? Array(0..<worlds)
             try resident.setBodyInertia(selected.map { $0 * linksPerWorld + body }, mass: mass, inertia: inertia)
-        }
-    }
-
-    func setBodyInertia(_ body: Int, mass: Float, tensor: simd_float3x3, world: Int?) throws {
-        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
-            throw SteelCError.invalid("body or world is out of range")
-        }
-        do { _ = try SteelBodyInertiaTensor(mass: mass, tensor: tensor) }
-        catch { throw SteelCError.invalid("mass and body-frame tensor must be finite, symmetric and positive definite") }
-        // Imported links keep their original description frame as the public basis.
-        // Independent replicas are assembled from that same authored model.
-        let basis = principalRotation.isEmpty ? matrix_identity_float3x3 : simd_float3x3(principalRotation[body])
-        let compiled = basis.transpose * tensor * basis
-        if let colored {
-            try colored.solver.setBodyInertia(body, mass: mass, tensor: compiled, world: world)
-        } else {
-            let selected = world.map { [$0] } ?? Array(0..<worlds)
-            try resident.setBodyInertia(selected.map { $0 * linksPerWorld + body }, mass: mass, tensor: compiled)
         }
     }
 

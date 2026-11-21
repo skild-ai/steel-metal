@@ -550,27 +550,6 @@ public func steelSimSetWorldGravity(
     }
 }
 
-@_cdecl("steel_sim_update_shape_geometry")
-public func steelSimUpdateShapeGeometry(_ handle: OpaquePointer?, _ world: Int32, _ body: Int32, _ slot: UInt32,
-    _ pose: UnsafePointer<steel_transform>?, _ sourceBody: Int32, _ sourceSlot: UInt32) -> steel_status {
-    steelSimUpdateShapeGeometryProperties(handle, world, body, slot, pose, sourceBody, sourceSlot, nil, nil)
-}
-
-@_cdecl("steel_sim_update_shape_geometry_properties")
-public func steelSimUpdateShapeGeometryProperties(_ handle: OpaquePointer?, _ world: Int32, _ body: Int32, _ slot: UInt32,
-    _ pose: UnsafePointer<steel_transform>?, _ sourceBody: Int32, _ sourceSlot: UInt32,
-    _ gap: UnsafePointer<Float>?, _ margin: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard world >= -1, sourceBody >= -2, sourceBody != -2 || pose != nil || gap != nil || margin != nil,
-              [gap?.pointee, margin?.pointee].compactMap({ $0 }).allSatisfy({ $0.isFinite && abs($0) <= .greatestFiniteMagnitude / 4 }) else {
-            throw SteelCError.invalid("invalid world, geometry, gap or surface margin")
-        }
-        try unbox(handle, SteelSimulation.self).updateShapeGeometry(body: Int(body), slot: Int(slot),
-            pose: pose.map { transform($0.pointee) }, source: sourceBody == -2 ? nil : Int(sourceBody),
-            sourceSlot: Int(sourceSlot), world: world < 0 ? nil : Int(world), gap: gap?.pointee, margin: margin?.pointee)
-    }
-}
-
 @_cdecl("steel_sim_update_shape_material")
 public func steelSimUpdateShapeMaterial(_ sim: OpaquePointer?, _ world: Int32, _ body: Int32, _ slot: UInt32,
                                         _ friction: UnsafePointer<Float>?, _ restitution: UnsafePointer<Float>?) -> steel_status {
@@ -581,138 +560,31 @@ public func steelSimUpdateShapeMaterial(_ sim: OpaquePointer?, _ world: Int32, _
         }
         try unbox(sim, SteelSimulation.self).updateShapeMaterial(body: Int(body), slot: Int(slot),
             world: world >= 0 ? Int(world) : nil,
-            update: SteelShapeMaterialUpdate(friction: friction?.pointee, restitution: restitution?.pointee))
-    }
-}
-
-@_cdecl("steel_sim_update_shape_properties")
-public func steelSimUpdateShapeProperties(_ sim: OpaquePointer?, _ world: Int32, _ body: Int32, _ slot: UInt32,
-                                          _ values: UnsafePointer<steel_shape_material_update>?) -> steel_status {
-    steelSimUpdateShapePropertiesV2(sim, world, body, slot, values, nil)
-}
-
-@_cdecl("steel_sim_update_shape_properties_v2")
-public func steelSimUpdateShapePropertiesV2(_ sim: OpaquePointer?, _ world: Int32, _ body: Int32, _ slot: UInt32,
-                                            _ values: UnsafePointer<steel_shape_material_update>?,
-                                            _ patchRadius: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard world >= -1, let p = values?.pointee else { throw SteelCError.invalid("invalid world or missing shape material") }
-        let update = SteelShapeMaterialUpdate(friction: p.friction?.pointee, restitution: p.restitution?.pointee,
-            adhesion: p.adhesion?.pointee, torsionalFriction: p.torsional_friction?.pointee,
-            rollingFriction: p.rolling_friction?.pointee, contactDimension: p.contact_dimension.map { Int($0.pointee) },
-            minTorsionalPatchRadius: patchRadius?.pointee)
-        do { try update.validate() }
-        catch { throw SteelCError.invalid(String(describing: error)) }
-        try unbox(sim, SteelSimulation.self).updateShapeMaterial(body: Int(body), slot: Int(slot),
-            world: world >= 0 ? Int(world) : nil, update: update)
-    }
-}
-
-@_cdecl("steel_sim_set_body_kinematic")
-public func steelSimSetBodyKinematic(_ sim: OpaquePointer?, _ world: Int32, _ link: UInt32, _ enabled: UInt32) -> steel_status {
-    steelCall {
-        guard world >= -1, enabled <= 1 else { throw SteelCError.invalid("invalid kinematic flag or world") }
-        try unbox(sim, SteelSimulation.self).setBodyPrescribed(Int(link), prescribed: enabled != 0, world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_update_body_motion")
-public func steelSimUpdateBodyMotion(_ sim: OpaquePointer?, _ world: Int32, _ body: UInt32,
-    _ linearDamping: UnsafePointer<Float>?, _ angularDamping: UnsafePointer<Float>?,
-    _ maxLinearSpeed: UnsafePointer<Float>?, _ maxAngularSpeed: UnsafePointer<Float>?,
-    _ maxDepenetrationSpeed: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard world >= -1 else { throw SteelCError.invalid("invalid world for body motion properties") }
-        let update = SteelBodyMotionUpdate(linearDamping: linearDamping?.pointee, angularDamping: angularDamping?.pointee,
-            maxLinearSpeed: maxLinearSpeed?.pointee, maxAngularSpeed: maxAngularSpeed?.pointee,
-            maxDepenetrationSpeed: maxDepenetrationSpeed?.pointee)
-        do { try update.validate() } catch { throw SteelCError.invalid(String(describing: error)) }
-        try unbox(sim, SteelSimulation.self).updateBodyMotion(Int(body), update, world: world < 0 ? nil : Int(world))
-    }
-}
-
-@_cdecl("steel_sim_set_body_gravity")
-public func steelSimSetBodyGravity(_ sim: OpaquePointer?, _ world: Int32, _ link: UInt32, _ enabled: UInt32) -> steel_status {
-    steelCall {
-        guard world >= -1, enabled <= 1 else { throw SteelCError.invalid("invalid body gravity flag or world") }
-        try unbox(sim, SteelSimulation.self).setBodyGravity(Int(link), enabled: enabled != 0, world: world >= 0 ? Int(world) : nil)
+            friction: friction?.pointee, restitution: restitution?.pointee)
     }
 }
 
 @_cdecl("steel_sim_update_link_frames")
 public func steelSimUpdateLinkFrames(_ sim: OpaquePointer?, _ world: Int32, _ link: UInt32,
-    _ parent: UnsafePointer<steel_transform>?, _ child: UnsafePointer<steel_transform>?,
-    _ com: UnsafePointer<Float>?) -> steel_status {
+    _ parent: UnsafePointer<steel_transform>?, _ child: UnsafePointer<steel_transform>?) -> steel_status {
     steelCall {
         guard world >= -1 else { throw SteelCError.invalid("invalid world") }
-        let update = SteelLinkFrameUpdate(parent: parent.map { transform($0.pointee) },
-            child: child.map { transform($0.pointee) }, com: com.map { SIMD3($0[0], $0[1], $0[2]) })
+        let update = SteelLinkFrameUpdate(parent: parent.map { transform($0.pointee) }, child: child.map { transform($0.pointee) })
         try unbox(sim, SteelSimulation.self).updateLinkFrames(Int(link), update, world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_set_joint_limits")
-public func steelSimSetJointLimits(_ sim: OpaquePointer?, _ world: Int32, _ dof: UInt32,
-    _ lower: UnsafePointer<Float>?, _ upper: UnsafePointer<Float>?, _ velocity: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard world >= -1 else { throw SteelCError.invalid("invalid world") }
-        let update = SteelJointDOFUpdate(lower: lower?.pointee, upper: upper?.pointee, velocityLimit: velocity?.pointee)
-        try unbox(sim, SteelSimulation.self).updateJointDOF(Int(dof), update, world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_set_joint_axis")
-public func steelSimSetJointAxis(_ sim: OpaquePointer?, _ world: Int32, _ dof: UInt32,
-                                 _ xyz: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard let xyz, world >= -1 else { throw SteelCError.invalid("invalid joint axis or world") }
-        let axis = SIMD3(xyz[0], xyz[1], xyz[2])
-        guard axis.x.isFinite, axis.y.isFinite, axis.z.isFinite, axis != .zero else {
-            throw SteelCError.invalid("a joint axis must be finite and nonzero")
-        }
-        try unbox(sim, SteelSimulation.self).updateJointDOF(Int(dof), SteelJointDOFUpdate(axis: axis),
-                                                            world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_set_joint_limits_and_effort")
-public func steelSimSetJointLimitsAndEffort(_ sim: OpaquePointer?, _ world: Int32, _ dof: UInt32,
-    _ lower: UnsafePointer<Float>?, _ upper: UnsafePointer<Float>?, _ velocity: UnsafePointer<Float>?,
-    _ effort: Float) -> steel_status {
-    steelCall {
-        guard world >= -1, !effort.isNaN else { throw SteelCError.invalid("invalid world or NaN effort limit") }
-        let update = SteelJointDOFUpdate(lower: lower?.pointee, upper: upper?.pointee,
-                                         velocityLimit: velocity?.pointee, effortLimit: effort)
-        try unbox(sim, SteelSimulation.self).updateJointDOF(Int(dof), update, world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_set_joint_friction")
-public func steelSimSetJointFriction(_ sim: OpaquePointer?, _ world: Int32, _ dof: UInt32,
-                                    _ friction: UnsafePointer<Float>?, _ load: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard world >= -1, friction != nil || load != nil,
-              [friction, load].compactMap({ $0?.pointee }).allSatisfy({ $0.isFinite && $0 >= 0 }) else {
-            throw SteelCError.invalid("supply a nonnegative, finite joint friction coefficient and a valid world")
-        }
-        let update = SteelJointDOFUpdate(friction: friction?.pointee, frictionLoadCoefficient: load?.pointee)
-        try unbox(sim, SteelSimulation.self).updateJointDOF(Int(dof), update, world: world >= 0 ? Int(world) : nil)
     }
 }
 
 @_cdecl("steel_sim_update_joint_dof")
 public func steelSimUpdateJointDOF(_ sim: OpaquePointer?, _ world: Int32, _ dof: UInt32,
     _ armature: UnsafePointer<Float>?, _ stiffness: UnsafePointer<Float>?, _ damping: UnsafePointer<Float>?,
-    _ passiveStiffness: UnsafePointer<Float>?, _ passiveDamping: UnsafePointer<Float>?,
-    _ reference: UnsafePointer<Float>?) -> steel_status {
+    _ effort: UnsafePointer<Float>?, _ friction: UnsafePointer<Float>?) -> steel_status {
     steelCall {
-        let values = [armature, stiffness, damping, passiveStiffness, passiveDamping].compactMap { $0?.pointee }
-        guard world >= -1, values.allSatisfy({ $0.isFinite && $0 >= 0 }), reference?.pointee.isFinite != false else {
-            throw SteelCError.invalid("invalid world or nonfinite/negative joint coefficient")
+        let values = [armature, stiffness, damping, friction].compactMap { $0?.pointee }
+        guard world >= -1, values.allSatisfy({ $0.isFinite && $0 >= 0 }), effort?.pointee.isNaN != true else {
+            throw SteelCError.invalid("invalid world, nonfinite or negative joint coefficient, or NaN effort")
         }
         let update = SteelJointDOFUpdate(armature: armature?.pointee, stiffness: stiffness?.pointee,
-            damping: damping?.pointee, passiveStiffness: passiveStiffness?.pointee,
-            passiveDamping: passiveDamping?.pointee, springReference: reference?.pointee)
+            damping: damping?.pointee, effortLimit: effort?.pointee, friction: friction?.pointee)
         try unbox(sim, SteelSimulation.self).updateJointDOF(Int(dof), update, world: world >= 0 ? Int(world) : nil)
     }
 }
@@ -728,17 +600,6 @@ public func steelSimSetBodyInertia(_ sim: OpaquePointer?, _ world: Int32, _ link
         }
         try unbox(sim, SteelSimulation.self).setBodyInertia(
             Int(link), mass: mass, inertia: moments, world: world >= 0 ? Int(world) : nil)
-    }
-}
-
-@_cdecl("steel_sim_set_body_inertia_tensor")
-public func steelSimSetBodyInertiaTensor(_ sim: OpaquePointer?, _ world: Int32, _ link: UInt32, _ mass: Float,
-                                         _ values: UnsafePointer<Float>?) -> steel_status {
-    steelCall {
-        guard let values, world >= -1 else { throw SteelCError.invalid("invalid inertia or world") }
-        let tensor = simd_float3x3(rows: (0..<3).map { r in SIMD3(values[3*r], values[3*r+1], values[3*r+2]) })
-        try unbox(sim, SteelSimulation.self).setBodyInertia(Int(link), mass: mass, tensor: tensor,
-                                                           world: world >= 0 ? Int(world) : nil)
     }
 }
 
@@ -813,17 +674,7 @@ public func steelSimUpdateStepSettings(_ sim: OpaquePointer?, _ input: UnsafePoi
     steelCall {
         guard let p = input?.pointee else { throw SteelCError.invalid("missing step settings") }
         var update = SteelRuntimeSettings()
-        update.baumgarte = p.baumgarte?.pointee
-        update.relaxation = p.relaxation?.pointee
-        update.warmStartDecay = p.warmstart_decay?.pointee
-        update.restitutionSpeed = p.restitution_speed?.pointee
-        update.speculativeScale = p.speculative_scale?.pointee
-        update.contactGap = p.contact_gap?.pointee
-        update.frictionGap = p.friction_gap?.pointee
-        if let active = p.active_velocity_drives?.pointee {
-            guard active == 0 || active == 1 else { throw SteelCError.invalid("invalid velocity drive mode") }
-            update.activeVelocityDrives = active == 1
-        }
+        update.iterations = p.iterations.map { Int($0.pointee) }
         do { try unbox(sim, SteelSimulation.self).updateStepSettings(update) }
         catch let error as SteelConfigurationError { throw SteelCError.invalid("\(error)") }
     }

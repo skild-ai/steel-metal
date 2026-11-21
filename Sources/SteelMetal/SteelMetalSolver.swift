@@ -144,7 +144,6 @@ public final class SteelMetalSolver {
     }
     private var uniformGravity: F3
     private var hasWorldGravity = false
-    var hasLiveBodyGravity = false
     var hasPrescribedMotion = false
     let supportsPrescription: Bool
 
@@ -203,8 +202,8 @@ public final class SteelMetalSolver {
     /// Zero while every world shares the authored terrain table. A subset edit separates it.
     var terrainGridWorldStride: UInt32 = 0
     let supportsFreeAngularMaterials: Bool
-    var externalMaterialWorldStride: UInt32 = 0
-    var externalRawAngularEdits: [SIMD2<Int>: SteelShapeAngularMaterial] = [:]
+    /// External shape material tables are shared by every world (stride zero).
+    let externalMaterialWorldStride: UInt32 = 0
     var externalAdhesiveCount = 0, builtinAdhesiveCount = 0
     let reduceTerrain: MTLComputePipelineState?
     var reduceContacts: MTLComputePipelineState
@@ -363,13 +362,11 @@ public final class SteelMetalSolver {
         var hasBodyWrenches: UInt32 = 0
         var hasWorldGravity: UInt32 = 0
         var posesPublished: UInt32 = 0
-        var hasLiveBodyGravity: UInt32 = 0
         var hasPrescribedMotion: UInt32 = 0
         var usesBodyCorrectionLimits: UInt32 = 0
         var usesPassiveMaterial: UInt32 = 0
         var prescalesJointVelocities: UInt32 = 0
         var clampsDrivenVelocities: UInt32 = 0
-        var rotatedInertia: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -421,7 +418,6 @@ public final class SteelMetalSolver {
     var bWarmStore: MTLBuffer
     var bReductionKeys: MTLBuffer?
     var bReductionGroups: MTLBuffer?
-    var liveReductionMaterials: [[SteelContactReductionMaterial]] = []
     var bStaged: MTLBuffer
     /// Body-local witnesses of the staged built-in contacts, for substeps that
     /// reuse them; allocated on the first run that does.
@@ -570,7 +566,7 @@ public final class SteelMetalSolver {
         let prescribed = model.kinematicArticulations
         let hasKinematicBodies = model.bodyMotionParameters.contains { $0.w != 0 }
         hasPrescribedMotion = hasKinematicBodies
-        supportsPrescription = hasKinematicBodies || options.integrator == .semiImplicitEuler
+        supportsPrescription = hasKinematicBodies
         self.articulatedContactResponse = articulatedContactResponse
         let widestJointCount = (0..<model.articulationCount).map {
             Int(model.articulationJointStart[$0 + 1] - model.articulationJointStart[$0])
@@ -743,14 +739,15 @@ public final class SteelMetalSolver {
         let hasGeneralJoints = model.jointType.contains {
             $0 == SteelJointType.d6.rawValue || $0 == SteelJointType.distance.rawValue
         }
-        let liveDOFs = options.integrator == .semiImplicitEuler && model.dofCount > 0
-        let liveScalarDOFs = liveDOFs && model.jointType.contains { SteelJointType(rawValue: $0)?.hasScalarCoordinates == true }
+        // Live drive gains and effort bounds can activate a velocity-limited drive.
+        let liveScalarDOFs = options.integrator == .semiImplicitEuler
+            && model.jointType.contains { SteelJointType(rawValue: $0)?.hasScalarCoordinates == true }
         usesPassiveMaterial = model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 }
         prescalesJointVelocities = model.velocityLimit.contains { $0 > 0 && $0.isFinite }
         clampsDrivenVelocities = model.hasLimitedDrive
-        hasCompiledVelocityPrescale = liveScalarDOFs || prescalesJointVelocities
+        hasCompiledVelocityPrescale = prescalesJointVelocities
         hasCompiledLimitedDrive = liveScalarDOFs || clampsDrivenVelocities
-        hasCompiledPassiveMaterial = liveDOFs || usesPassiveMaterial
+        hasCompiledPassiveMaterial = usesPassiveMaterial
         let hasVelocityLimits = hasCompiledVelocityPrescale
         var compoundOwners = Set<Int32>()
         hasExternalCompoundShapes = externalPairCapacity > 0
@@ -812,7 +809,7 @@ public final class SteelMetalSolver {
         matchContactsKernel = options.contactMatching == .disabled ? nil : try pipeline("steel_match_contacts")
         reduceTerrain = model.contactTerrainGrids.contains { $0 != nil } ? try pipeline("steel_reduce_terrain") : nil
         reductionLibrary = library
-        reduceContacts = try Self.reductionPipeline(device: dev, library: library, perWorld: false)
+        reduceContacts = try Self.reductionPipeline(device: dev, library: library)
         buildRows = try pipeline("steel_build_rows")
         pairCountK = try pipeline("steel_pair_count")
         pairScanK = try pipeline("steel_pair_scan")
@@ -941,9 +938,7 @@ public final class SteelMetalSolver {
         if hasBodyDepenetration { bModel["bodyMotionParams"] = makeBuf(model.bodyMotionParameters) }
         // Use the existing float4's spare component: no additional binding,
         // allocation or dispatch for per-body gravity.
-        var inertiaRecords = zip(model.bodyInertia, model.bodyGravityScale).map { SIMD4($0.0, $0.1) }
-        inertiaRecords.append(contentsOf: model.bodyInertiaAxes.map(\.vector))
-        bModel["bodyInertia"] = makeBuf(inertiaRecords)
+        bModel["bodyInertia"] = makeBuf(zip(model.bodyInertia, model.bodyGravityScale).map { SIMD4($0.0, $0.1) })
         var packedBodyCom = zip(model.bodyCom, model.bodyMotionParameters).map { SIMD4($0.0, $0.1.w) }
         if hasBodyDamping { packedBodyCom += model.bodyMotionParameters }
         bModel["bodyCom"] = makeBuf(packedBodyCom)
@@ -1538,13 +1533,11 @@ public final class SteelMetalSolver {
         p.gravityY = gravity.y
         p.gravityZ = gravity.z
         p.hasWorldGravity = hasWorldGravity ? 1 : 0
-        p.hasLiveBodyGravity = hasLiveBodyGravity ? 1 : 0
         p.hasPrescribedMotion = hasPrescribedMotion ? 1 : 0
         p.usesBodyCorrectionLimits = usesBodyCorrectionLimits ? 1 : 0
         p.usesPassiveMaterial = usesPassiveMaterial ? 1 : 0
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
-        p.rotatedInertia = model.bodyInertiaAxes.isEmpty ? 0 : 1
         p.beta = options.beta
         p.cfm = options.cfm
         p.omega = options.omega

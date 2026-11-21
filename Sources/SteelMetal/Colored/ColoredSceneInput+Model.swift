@@ -54,11 +54,7 @@ extension ColoredSceneInput {
             }
         }
         bodies = try (0..<model.bodyCount).map { b in
-            var inertia = simd_float3x3(diagonal: model.bodyInertia[b])
-            if !model.bodyInertiaAxes.isEmpty {
-                let axes = simd_float3x3(model.bodyInertiaAxes[b])
-                inertia = axes * inertia * axes.transpose
-            }
+            let inertia = simd_float3x3(diagonal: model.bodyInertia[b])
             var body = Body(
                 mass: Double(model.bodyMass[b]),
                 inertia: (0..<3).flatMap { r in (0..<3).map { c in Double(inertia[c][r]) } },

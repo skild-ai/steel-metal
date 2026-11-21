@@ -70,10 +70,12 @@ def rotate(q, p):
 
 
 def four_bar(mode, worlds, active):
+    # Loop closures are fixed at construction, so only the authored (engaged) closure runs.
+    if not active:
+        raise NotImplementedError("loop closures cannot be released at run time")
     folder = HERE / "golden" / "driven_four_bar"
     with sm.Sim(sm.load(folder), worlds, solve_mode=mode, preset="newton",
                 dt=DT, substeps=SUBSTEPS, iterations=16) as sim:
-        sim.update_loop_closure(0, enabled=active)
         with (folder / "golden.json").open() as source:
             meta = json.load(source)
         layout = next(x for x in meta["trajectory"]["arrays"] if x["name"] == "joint_q")

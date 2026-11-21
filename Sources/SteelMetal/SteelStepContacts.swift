@@ -41,64 +41,9 @@ enum SteelStepContacts {
 }
 
 extension SteelMetalSolver {
-    static func reductionPipeline(device: MTLDevice, library: MTLLibrary, perWorld: Bool) throws -> MTLComputePipelineState {
-        let values = MTLFunctionConstantValues()
-        var enabled = perWorld
-        values.setConstantValue(&enabled, type: .bool, index: 10)
-        let function = try library.makeFunction(name: "steel_reduce_contacts", constantValues: values)
-        return try device.makeLabeledPipeline(function, variant: perWorld ? "per-world materials" : nil)
-    }
-
-    /// Keep shared group IDs until a material edit changes only some replicas. Allocate and
-    /// specialize before modifying the producer so a failed edit leaves both tables consistent.
-    func editReductionMaterials(body: Int, shapes: Set<Int>, worlds: Set<Int>, update: SteelShapeMaterialUpdate,
-                                applyProducer: () throws -> Void) throws {
-        let initial = model.contactReductionMaterials
-        guard body >= 0, options.contactReductionPolicy == .spatialExtremes, !initial.isEmpty,
-              model.contactBodyOfShape.filter({ $0 == body }).count > shapes.count else {
-            return try applyProducer()
-        }
-        try prepareReductionStorage()
-        let current = bReductionGroups!
-        let split = liveReductionMaterials.count <= 1 && worlds.count < model.worldCount
-        let table: MTLBuffer
-        let pipeline: MTLComputePipelineState
-        var materials = liveReductionMaterials.isEmpty ? [initial] : liveReductionMaterials
-        if split {
-            let bytes = current.length
-            guard bytes <= device.maxBufferLength / model.worldCount,
-                  let expanded = device.makeBuffer(length: bytes * model.worldCount, options: .storageModeShared)
-            else { throw SteelMetalRunError.scratchAllocationFailed(name: "per-world material groups", bytes: bytes) }
-            for w in 0..<model.worldCount {
-                (expanded.contents() + w * bytes).copyMemory(from: current.contents(), byteCount: bytes)
-            }
-            pipeline = try Self.reductionPipeline(device: device, library: reductionLibrary, perWorld: true)
-            materials = Array(repeating: materials[0], count: model.worldCount)
-            table = expanded
-        } else {
-            table = current
-            pipeline = reduceContacts
-        }
-        try applyProducer()
-        for w in materials.count == 1 ? [0] : Array(worlds) {
-            for shape in shapes {
-                if let friction = update.friction {
-                    materials[w][shape].friction = friction
-                    materials[w][shape].dynamicFriction = friction
-                }
-                if let restitution = update.restitution { materials[w][shape].restitution = restitution }
-                if let adhesion = update.adhesion { materials[w][shape].adhesion = adhesion }
-                if let gap = update.liveGenerationGap { materials[w][shape].generationGap = Double(gap) }
-                if let radius = update.minTorsionalPatchRadius { materials[w][shape].torsionRadius = radius }
-                materials[w][shape].angular = materials[w][shape].angular.applying(update)
-            }
-            let ids = model.reductionGroups(for: materials[w])
-            let rows = table.contents().assumingMemoryBound(to: UInt32.self) + w * ids.count
-            for i in ids.indices { rows[i] = (rows[i] & 0x80000000) | ids[i] }
-        }
-        liveReductionMaterials = materials
-        bReductionGroups = table
-        reduceContacts = pipeline
+    static func reductionPipeline(device: MTLDevice, library: MTLLibrary) throws -> MTLComputePipelineState {
+        let function = try library.makeFunction(name: "steel_reduce_contacts", constantValues: MTLFunctionConstantValues())
+        return try device.makeLabeledPipeline(function, variant: nil)
     }
 
     func prepareReductionStorage() throws {

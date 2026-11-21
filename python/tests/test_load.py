@@ -148,7 +148,7 @@ ROTATED_INERTIA_URDF = """<robot name="tilted">
 @pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_link_frame_edits_on_a_loaded_model_use_its_description_frames(tmp_path, mode):
     # The arm's inertia is not axis-aligned, so Steel compiles it in a rotated principal frame.
-    # Writing back the authored frames and COM must leave the model unchanged.
+    # Writing back the authored frames must leave the model unchanged.
     path = tmp_path / "tilted.urdf"
     path.write_text(ROTATED_INERTIA_URDF)
     with sm.Sim(sm.load(path, fixed_base=True), 2, solve_mode=mode, preset="newton", dt=1 / 240) as sim:
@@ -156,7 +156,7 @@ def test_link_frame_edits_on_a_loaded_model_use_its_description_frames(tmp_path,
         target = np.full((2, 1), .8, np.float32)
         sim.step(1, target_pos=target)
         sim.update_link_frames(arm.index, parent=sm.Pose((0., 0., 1.), _rpy_quaternion(.2, 0., 0.)),
-                               child=sm.Pose(), com=(.1, .02, -.03), world=1)
+                               child=sm.Pose(), world=1)
         for _ in range(3):
             sim.step(20, target_pos=target)
         q = sim.joint_q.numpy()

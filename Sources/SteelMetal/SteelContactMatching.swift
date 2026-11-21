@@ -213,15 +213,14 @@ class SteelMatchHistory {
     }
 
     func invalidate(_ edit: SteelEditedContactHistory, worlds: Set<Int>, slots: Range<Int>? = nil) {
-        guard edit.retireWitnesses || storesWarmImpulses else { return }
+        guard storesWarmImpulses else { return }
         for frame in frames {
             let p = frame.contents().assumingMemoryBound(to: UInt32.self)
             for i in slots ?? 0..<capacity {
                 let row = p + i * Self.words
                 guard row[0] != 0, worlds.contains(Int(row[0]) - 1),
                       edit.affects(Int(row[1]), Int(row[2])) else { continue }
-                if edit.retireWitnesses { row[0] = 0 }
-                else { memset(row + 28, 0, 3 * MemoryLayout<Float>.stride) } // MatchSample.impulse.xyz
+                memset(row + 28, 0, 3 * MemoryLayout<Float>.stride) // MatchSample.impulse.xyz
             }
         }
     }

@@ -391,7 +391,7 @@ extension SteelResidentProducerTests {
         XCTAssertEqual(p[5].x, 0.31)
     }
 
-    func testExternalPatchSupportFollowsPerWorldShapeEdits() throws {
+    func testExternalPatchSupportFollowsPerWorldFrictionEdits() throws {
         var scene = PhysicsScene(name: "compound patch support")
         let staticBody = scene.addBody(size: F3(2, 2, 0.1), density: 0, friction: 0.5, position: F3(0, 0, -0.05))
         let dynamic = scene.addBody(size: F3(repeating: 0.1), density: 100, friction: 0.8, position: F3(0, 0, 1), collisionEnabled: false)
@@ -437,13 +437,6 @@ extension SteelResidentProducerTests {
         XCTAssertEqual(at(0, box, 1).w, 1)
         XCTAssertEqual(at(0, box, 1).y, 1.2, accuracy: 1e-6)
 
-        try patch.updateShapeGeometry(body: 0, slot: 0, pose: .identity, sourceBody: 0, sourceSlot: 1, world: 1)
-        XCTAssertEqual(at(1, sphere, 0).x, 0)
-        XCTAssertEqual(at(1, sphere, 0).w, 0.3, accuracy: 1e-6)
-        XCTAssertEqual(at(1, sphere, 1).x, 0.3)
-        XCTAssertEqual(at(1, box, 1).y, 0.55, accuracy: 1e-6)
-        XCTAssertEqual(at(0, sphere, 0), SIMD4(1, 0, 0, 0.2))
-        XCTAssertEqual(at(0, box, 1).y, 1.2, accuracy: 1e-6)
         try patch.updateShapeMaterial(body: 0, slot: 1, world: 1, friction: 0.5)
         XCTAssertEqual(at(1, box, 1).x, 0.5)
         XCTAssertEqual(at(0, box, 1).x, 0.4)

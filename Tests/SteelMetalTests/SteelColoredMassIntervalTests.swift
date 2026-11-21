@@ -87,7 +87,7 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         }
     }
 
-    func testMaskedSourceResetRefreshesOnlyItsMassFactor() throws {
+    func testMaskedResetRefreshesTheMassFactorsOfItsPlane() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let arm = SteelArticulation(bodies: [body, body], joints: [
             SteelJoint(type: .revolute, parent: -1, child: 0),
@@ -113,8 +113,9 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         try solver.advance(frames: 1, substeps: 1, dt: dt)
         solver.download(into: &state)
         let newRadius = 1 + radialRate * dt
+        // History is per batch plane, so both local worlds refresh their factor.
         XCTAssertEqual(state.qd[0], 3 * dt / (2 + newRadius * newRadius), accuracy: 1e-6)
-        XCTAssertEqual(state.qd[2], 3 * dt / 3, accuracy: 1e-6)
+        XCTAssertEqual(state.qd[2], 3 * dt / (2 + newRadius * newRadius), accuracy: 1e-6)
     }
 
     func testRefreshCadenceWithChangingLeverAndExternalTorque() throws {

@@ -260,11 +260,10 @@ steel_status steel_model_add_heightfield(steel_model* model, uint32_t rows, uint
                                          const float* heights, uint64_t count, const steel_transform* pose,
                                          float friction, float restitution, float gap);
 
-/* Optional step settings. A null field pointer leaves that setting unchanged. */
+/* Change the position iteration count at the next step boundary. A null pointer leaves it unchanged.
+   Other solver settings are fixed at construction. */
 typedef struct steel_step_settings {
-    const float *baumgarte, *relaxation, *warmstart_decay, *restitution_speed;
-    const float *speculative_scale, *contact_gap, *friction_gap;
-    const int32_t *active_velocity_drives;
+    const uint32_t* iterations;
 } steel_step_settings;
 steel_status steel_sim_update_step_settings(steel_sim* sim, const steel_step_settings* update);
 
@@ -542,67 +541,23 @@ steel_status steel_sim_synchronize(steel_sim* sim);
 /* Runtime gravity in m/s². Supply one xyz vector to broadcast, or one xyz
    vector per local world. Pending steps complete before the update. */
 steel_status steel_sim_set_world_gravity(steel_sim* sim, const float* gravity_xyz, uint32_t vector_count);
-/* Set the local shape pose or select the geometry (kind, dimensions, cooked hull) of
-   another collider in this world. Source link -2 retains geometry, -1 denotes a static
-   collider. Link -1 targets static geometry. World -1 selects all replicas. */
-steel_status steel_sim_update_shape_geometry(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
-                                             const steel_transform* pose, int32_t source_link, uint32_t source_slot);
-/* Optional per-side Newton generation gap and outward physical surface margin, metres. */
-steel_status steel_sim_update_shape_geometry_properties(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
-                                             const steel_transform* pose, int32_t source_link, uint32_t source_slot, const float* gap, const float* margin);
 /* Update one collider. link=-1 selects static colliders. slot selects among that link's
  * collision shapes. world=-1 updates all replicas. A shared static material updates globally. */
 steel_status steel_sim_update_shape_material(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
                                              const float* friction, const float* restitution);
-/* Null fields retain their authored or last set value. Adhesion is in N, angular
- * coefficients are in m, and contact_dimension selects point (3), spin (4) or rolling (6). */
-typedef struct steel_shape_material_update {
-    const float *friction, *restitution, *adhesion, *torsional_friction, *rolling_friction;
-    const int32_t* contact_dimension;
-} steel_shape_material_update;
-steel_status steel_sim_update_shape_properties(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
-                                             const steel_shape_material_update* update);
-/* Adds the articulated contact patch's minimum spin radius (m). A null radius retains it. */
-steel_status steel_sim_update_shape_properties_v2(steel_sim* sim, int32_t world, int32_t link, uint32_t slot,
-                                                 const steel_shape_material_update* update,
-                                                 const float* min_torsional_patch_radius);
-/* Switch an existing link between dynamic and prescribed response between steps. */
-steel_status steel_sim_set_body_kinematic(steel_sim* sim, int32_t world, uint32_t link, uint32_t enabled);
-/* Enable or disable world gravity for one body, independently of other bodies and worlds. */
-/* Change the supplied free-root drag and speed/correction bounds between steps.
- * Each nullable pointer selects one property. Zero or positive infinity removes a speed bound. */
-steel_status steel_sim_update_body_motion(steel_sim* sim, int32_t world, uint32_t link,
-                                         const float* linear_damping, const float* angular_damping,
-                                         const float* max_linear_speed, const float* max_angular_speed,
-                                         const float* max_depenetration_speed);
-steel_status steel_sim_set_body_gravity(steel_sim* sim, int32_t world, uint32_t link, uint32_t enabled);
-/* Change attachment transforms or the local COM (three floats). Null keeps the old value. */
+/* Change a joint's parent or child attachment transform. Null keeps the old value. */
 steel_status steel_sim_update_link_frames(steel_sim* sim, int32_t world, uint32_t link, const steel_transform* parent,
-                                          const steel_transform* child, const float* com_xyz);
-/* Scalar position and speed caps. Null retains the current value. +/-infinity opens a bound. */
-steel_status steel_sim_set_joint_limits(steel_sim* sim, int32_t world, uint32_t dof, const float* lower,
-                                        const float* upper, const float* velocity_limit);
+                                          const steel_transform* child);
 /* Each optional pointer supplies one new value for this joint DOF, in every world (-1)
- * or the selected world. Unspecified parameters retain their values. */
+ * or the selected world. Unspecified parameters retain their values. A nonpositive or
+ * infinite effort removes the drive bound. */
 steel_status steel_sim_update_joint_dof(steel_sim* sim, int32_t world, uint32_t dof, const float* armature,
-                                        const float* stiffness, const float* damping, const float* passive_stiffness,
-                                        const float* passive_damping, const float* spring_reference);
-/* Edit dry and load-dependent joint friction. NULL retains a coefficient, world = -1 edits all replicas. */
-/* Direction of one hinge, slider or D6 coordinate in its joint frame. */
-steel_status steel_sim_set_joint_axis(steel_sim* sim, int32_t world, uint32_t dof, const float axis_xyz[3]);
-/* Atomic position/speed/effort edit. Nonpositive or infinite effort removes the drive bound. */
-steel_status steel_sim_set_joint_limits_and_effort(steel_sim* sim, int32_t world, uint32_t dof,
-                                                   const float* lower, const float* upper, const float* velocity,
-                                                   float effort);
-steel_status steel_sim_set_joint_friction(steel_sim* sim, int32_t world, uint32_t dof,
-                                          const float* friction, const float* load_coefficient);
+                                        const float* stiffness, const float* damping, const float* effort,
+                                        const float* friction);
 /* Replace one link's mass and principal moments about its COM in its compiled principal axes.
  * world = -1 applies the edit to every independent replica. Keeps live state and time. */
 steel_status steel_sim_set_body_inertia(steel_sim* sim, int32_t world, uint32_t link,
                                         float mass, const float principal_inertia[3]);
-/* Positive definite symmetric 3x3 tensor about the COM, row-major in the authored link frame. */
-steel_status steel_sim_set_body_inertia_tensor(steel_sim* sim, int32_t world, uint32_t link,
-                                               float mass, const float inertia_row_major[9]);
 steel_status steel_sim_set_gravity_at_world(steel_sim* sim, uint32_t world, const float gravity_xyz[3]);
 
 /* Restore the masked worlds (mask; NULL = every world) to their reset state
@@ -700,23 +655,6 @@ steel_status steel_sim_get_indexed_contact_forces(steel_sim* sim, const int32_t*
                                                   uint64_t count, float* wrench);
 steel_status steel_sim_get_contact_forces(steel_sim* sim, steel_contact_force* out, uint64_t capacity, uint64_t* count);
 steel_status steel_sim_get_body_parent_forces(steel_sim* sim, float* out, uint64_t float_count);
-steel_status steel_sim_imported_equality_count(steel_sim* sim, uint32_t* count);
-/// The source table is independent of its solver projection. Enabling an unprojected row fails.
-steel_status steel_sim_set_imported_equality_enabled(steel_sim* sim, uint32_t row, uint32_t enabled);
-/* Runtime edits apply to the template constraint in every replica. Null fields retain the current values.
- * Enabled is -1 (retain), 0 or 1. Anchors and unit hinge axes are local to the authored body frame.
- * A world parent uses world coordinates. A weld rest quaternion is xyzw, child frame relative to parent. */
-steel_status steel_sim_constraint_counts(steel_sim* sim, uint32_t* mimic_rows, uint32_t* loop_closures);
-steel_status steel_sim_update_mimic(steel_sim* sim, uint32_t row, const float* offset, const float* scale, int32_t enabled);
-steel_status steel_sim_update_loop_closure(steel_sim* sim, uint32_t index, int32_t enabled,
-    const float* parent_anchor_xyz, const float* child_anchor_xyz,
-    const float* parent_hinge_axis_xyz, const float* child_hinge_axis_xyz, const float* rest_rotation_xyzw);
-/* Pass a local replica index, or -1 to update all replicas. */
-steel_status steel_sim_update_mimic_world(steel_sim* sim, int32_t world, uint32_t row, const float* offset,
-    const float* scale, int32_t enabled);
-steel_status steel_sim_update_loop_closure_world(steel_sim* sim, int32_t world, uint32_t index, int32_t enabled,
-    const float* parent_anchor_xyz, const float* child_anchor_xyz,
-    const float* parent_hinge_axis_xyz, const float* child_hinge_axis_xyz, const float* rest_rotation_xyzw);
 steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t count);
 
 steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);

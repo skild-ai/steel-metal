@@ -341,9 +341,6 @@ public final class SteelCPUSolver {
         }
     }
 
-    var mimicOverrides: [Int: SteelMimicParameters] = [:]
-    var closureOverrides: [Int: SteelClosureParameters] = [:]
-
     var stepCounter = 0
     var massFactorTimeStep: Float?
 
@@ -1051,7 +1048,7 @@ public final class SteelCPUSolver {
                 let a = bodyA[child]
 
                 let comLocal = bodyComWorld[child] - origin
-                let rotation = model.inertiaRotation(body: child, frame: bodyQ[child].rotation)
+                let rotation = bodyQ[child].rotation
                 let m = model.bodyMass[child]
                 let principal = model.bodyInertia[child]
                 // Evaluate physical force and gyroscopic torque at the COM.
@@ -1338,7 +1335,7 @@ public final class SteelCPUSolver {
                 let factor = L[art]
                 let angular = simd_float3x3(columns: (
                     F3(factor[21], factor[27], factor[33]), F3(0, factor[28], factor[34]), F3(0, 0, factor[35])))
-                let frame = model.jointXp[j].rotation.inverse * model.inertiaRotation(body: body, frame: bodyQ[body].rotation)
+                let frame = model.jointXp[j].rotation.inverse * bodyQ[body].rotation
                 let basis = simd_float3x3(frame), mass = basis.transpose * (angular * angular.transpose) * basis
                 let result = frame.act(SteelFreeRotation.gyroscopicVelocity(
                     principal: principal, effective: mass, omega: frame.inverse.act(omega),
@@ -1367,7 +1364,7 @@ public final class SteelCPUSolver {
             for j in (start..<end).reversed() {
                 let child = Int(model.jointChild[j]), parent = Int(model.jointParent[j])
                 let acceleration = frictionAcceleration[child]
-                let com = bodyComWorld[child] - origin, rotation = model.inertiaRotation(body: child, frame: bodyQ[child].rotation)
+                let com = bodyComWorld[child] - origin, rotation = bodyQ[child].rotation
                 let force = model.bodyMass[child] * (acceleration.lin + simd_cross(acceleration.ang, com))
                 let torque = rotation.act(model.bodyInertia[child] * rotation.inverse.act(acceleration.ang))
                 let wrench = bodyBias[child] + bodyFt[child] + SpatialVector(lin: force, ang: torque)

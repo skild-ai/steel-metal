@@ -276,7 +276,6 @@ public enum ColoredScenePacker {
         var loopJoints: [Int] = []
         var freeRoots: [ColoredPackedScene.FreeRoot] = []
         var independentFreeJoints: [Int] = []
-        var d6AngularPairs: [Int: SteelD6AngularPair] = [:]
         var prescribedProperties: [Int: SIMD3<Float>] = [:]
         let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
         let velocityLimitsEnabled = options.jointVelocityLimits
@@ -346,9 +345,7 @@ public enum ColoredScenePacker {
                 }
                 if options.usesNewtonIntegration && type == JointType.d6 && dofCount - joint.linearDofs == 2 {
                     let k = joint.linearDofs, first = dof + k
-                    let authored = SteelD6AngularPair(SIMD3<Float>(joint.dofs[k].axis), SIMD3<Float>(joint.dofs[k + 1].axis))
-                    d6AngularPairs[first] = authored
-                    let basis = authored.basis
+                    let basis = SteelD6AngularPair(SIMD3<Float>(joint.dofs[k].axis), SIMD3<Float>(joint.dofs[k + 1].axis)).basis
                     dofs[first].axis = array(SIMD3<Double>(basis.first))
                     dofs[first + 1].axis = array(SIMD3<Double>(basis.second))
                 }
@@ -1390,7 +1387,6 @@ public enum ColoredScenePacker {
             capacity: capacity)
         packed.unsolvableGlobalArticulations = unsolvableGlobalArticulations.sorted()
         packed.mimicLayout = mimicLayout
-        packed.d6AngularPairs = d6AngularPairs
         var loopLocations: [ColoredSceneInput.AuthoredLoop: ColoredPackedScene.LoopLocation] = [:]
         for (index, joint) in loopJoints.enumerated() { loopLocations[.joint(joint)] = .dense(index) }
         for (slot, index) in closureOrder.enumerated() { loopLocations[bodyClosureSources[index]] = .bodies(slot) }
@@ -1419,7 +1415,6 @@ public enum ColoredScenePacker {
             }
         }
         packed.positionLimitsEnabled = limitsEnabled
-        packed.prescribedDOFProperties = prescribedProperties
         packed.bodyWorlds = input.bodies.map(\.world)
         packed.shapeWorlds = shapes.map(\.world)
         packed.shapeBodies = shapes.map(\.body)
@@ -1429,19 +1424,6 @@ public enum ColoredScenePacker {
             return .init(world: input.bodies[first.body].world, coordinates: first.coordinate..<endCoordinate,
                          rates: a.dofStart..<(a.dofStart + a.dofCount))
         }
-        var retainedWorlds = Set(articulations.filter { $0.dofCount > 0 }.map {
-            max(input.bodies[links[$0.linkStart].body].world, 0)
-        })
-        for j in independentFreeJoints where !isKinematic(joints[j].child) {
-            retainedWorlds.insert(max(input.bodies[joints[j].child].world, 0))
-        }
-        packed.initiallyElidedBodies = Set(independentFreeJoints.map { joints[$0].child }.filter {
-            let world = input.bodies[$0].world
-            return isKinematic($0) && (world < 0 ? !retainedWorlds.isEmpty : retainedWorlds.contains(world))
-        })
-        packed.hullRadii = hullRadii.map(Float.init)
-        packed.supportsFreeAngularMaterials = freeAngular
-        packed.shapeMaterialKeys = materialKeys
         packed.sharedBodyCount = input.sharedBodies ?? bodyCount
         packed.hasInitialBodyWrenches = hasInitialBodyWrenches
         if shapes.contains(where: { $0.sourceShape != nil }) {

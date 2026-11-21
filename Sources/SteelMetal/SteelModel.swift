@@ -999,12 +999,6 @@ public struct SteelModel: Sendable {
     public var bodyMotionParameters: [SIMD4<Float>]
     public var bodySpeedLimits: [SIMD2<Float>]
     public var bodyInertia: [F3]
-    /// Principal axes relative to the compiled body frame, allocated only for a live rotated tensor.
-    var bodyInertiaAxes: [Quat] = []
-
-    func inertiaRotation(body: Int, frame: Quat) -> Quat {
-        bodyInertiaAxes.isEmpty ? frame : frame * bodyInertiaAxes[body]
-    }
 
     public var bodyCom: [F3]
     public var bodyShape: [SteelShape]

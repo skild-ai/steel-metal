@@ -20,14 +20,4 @@ public struct ColoredMaterialKey: Sendable {
     var components: [Double?] {
         [friction, restitution, torsionalFriction, rollingFriction, contactDimension, adhesion, torsionRadius, generationGap] + other
     }
-
-    mutating func apply(_ update: SteelShapeMaterialUpdate) {
-        if let value = update.friction { friction = Double(value) }
-        if let value = update.restitution { restitution = Double(value) }
-        if let value = update.torsionalFriction { torsionalFriction = Double(value) }
-        if let value = update.rollingFriction { rollingFriction = Double(value) }
-        if let value = update.contactDimension { contactDimension = Double(value) }
-        if let value = update.adhesion { adhesion = Double(value) }
-        if let value = update.minTorsionalPatchRadius { torsionRadius = Double(value) }
-    }
 }

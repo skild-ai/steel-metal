@@ -41,8 +41,7 @@ final class SteelDeviceContactPreparation {
             forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
                 let id = base + slot
                 guard edit.affects(Int(keys[id].x), Int(keys[id].y), sources: sources) else { return }
-                if edit.retireWitnesses { live[id] = 0 }
-                solver.invalidateContactHistory(pair: id, edit: edit)
+                solver.invalidateContactHistory(pair: id)
             }
         }
     }

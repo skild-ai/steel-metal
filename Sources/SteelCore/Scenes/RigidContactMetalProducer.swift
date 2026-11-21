@@ -23,44 +23,6 @@ public protocol RigidContactMaterialEditing: AnyObject {
     func setRigidContactMaterial(shapes: Set<Int>, worlds: Set<Int>?, friction: Float?, restitution: Float?) throws
 }
 
-/// One leaf of a live geometry edit. Terrain leaves keep their pose relative
-/// to the donor's terrain frame when the receiver changes its source or pose.
-public struct RigidContactGeometryEdit {
-    public let shape: Int, source: Int?, world: Int?
-    public let gap: Float?, margin: Float?
-    public let pose: Transform?, donorFrame: Transform?
-    public let staticPose: Bool, donorStatic: Bool
-    public init(shape: Int, source: Int?, world: Int?, pose: Transform?, staticPose: Bool,
-                donorFrame: Transform? = nil, donorStatic: Bool = false, gap: Float? = nil, margin: Float? = nil) {
-        self.gap = gap
-        self.margin = margin
-        self.shape = shape
-        self.source = source
-        self.world = world
-        self.pose = pose
-        self.staticPose = staticPose
-        self.donorFrame = donorFrame
-        self.donorStatic = donorStatic
-    }
-}
-public protocol RigidContactGeometryEditing: AnyObject {
-    /// Apply every edit together. A world subset can edit only world-local shapes.
-    func setRigidContactGeometry(_ edits: [RigidContactGeometryEdit], worlds: Set<Int>?) throws
-    /// Return the worlds whose collision geometry changed, or nil when the producer cannot distinguish a no-op.
-    func setRigidContactGeometryReportingChanges(_ edits: [RigidContactGeometryEdit], worlds: Set<Int>?) throws -> Set<Int>?
-}
-public extension RigidContactGeometryEditing {
-    func setRigidContactGeometryReportingChanges(_ edits: [RigidContactGeometryEdit], worlds: Set<Int>?) throws -> Set<Int>? {
-        try setRigidContactGeometry(edits, worlds: worlds)
-        return nil
-    }
-
-    func setRigidContactGeometry(shape: Int, source: Int?, pose: Transform?, staticPose: Bool = false, worlds: Set<Int>? = nil,
-                                 gap: Float? = nil, margin: Float? = nil) throws {
-        try setRigidContactGeometry([.init(shape: shape, source: source, world: nil, pose: pose, staticPose: staticPose, gap: gap, margin: margin)], worlds: worlds)
-    }
-}
-
 public protocol RigidPredictiveContactProducer: AnyObject {
     /// Configure the bounded witness-velocity prediction before the first query.
     func setRigidPredictionGap(_ cap: Float) throws

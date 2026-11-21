@@ -238,24 +238,4 @@ extension SteelMetalSolver {
         }
     }
 
-    func updatePatchLeafGeometry(_ edits: [RigidContactGeometryEdit], worlds: Set<Int>) {
-        guard !worlds.isEmpty, edits.contains(where: { $0.source != nil || $0.pose != nil }) else { return }
-        model.preparePatchLeafDefaults()
-        if worlds.count < model.worldCount || edits.contains(where: { $0.world != nil }) { model.separateContactPatchWorlds() }
-        let old = model.contactPatchLeaves, n = externalPatchLeafStride
-        for w in worlds {
-            let base = old.count == n ? 0 : w * n
-            for edit in edits where edit.world == nil || edit.world == w {
-                let idx = base + edit.shape
-                let donor = old[base + (edit.source ?? edit.shape)]
-                var dst = old[idx]
-                dst.radius = donor.radius
-                if let pose = edit.pose {
-                    dst.center = edit.donorFrame.map { (pose * $0.inverse).point(donor.center) } ?? pose.position
-                }
-                model.contactPatchLeaves[idx] = dst
-            }
-            refreshExternalPatchWorld(w)
-        }
-    }
 }

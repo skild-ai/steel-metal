@@ -153,7 +153,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         XCTAssertEqual(engine.debugSnapshot(world: 0).rowCount, 8) // four normals, two tangent pairs
     }
 
-    func testLiveCompoundEditsPreserveOtherLeavesAndWorlds() throws {
+    func testLiveCompoundFrictionEditPreservesOtherLeavesAndWorlds() throws {
         var scene = PhysicsScene(name: "compound feet")
         let foot = scene.addBody(size: F3(repeating: 0.08), density: 0, friction: 0.6,
             position: F3(0, 0, 0.04), mass: 1, diagonalInertia: F3(repeating: 0.04), collisionEnabled: false)
@@ -200,18 +200,6 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         edited[leaf] = expected
         XCTAssertEqual(histories(1), edited)
         XCTAssertEqual(histories(0), unchanged)
-
-        let lifted = Transform(position: F3(centers[leaf], 0, 0.3), rotation: .init(real: 1, imag: .zero))
-        try engine.updateShapeGeometry(body: 0, slot: leaf, pose: lifted, world: 1)
-        expected[9] = 0 // the affected leaf's frozen witness mask
-        for i in records { expected[i + 24] = 0 }
-        edited[leaf] = expected
-        XCTAssertEqual(histories(1), edited)
-        XCTAssertEqual(histories(0), unchanged)
-        try engine.run(steps: 1, dt: dt)
-        XCTAssertNil(histories(1)[leaf])
-        let retained = try XCTUnwrap(histories(0)[leaf])
-        XCTAssertTrue(records.contains { retained[$0 + 24] != 0 && retained[$0 + 27] != 0 })
     }
 
     func testCompoundAnchorsSurviveCompleteRowRejection() throws {

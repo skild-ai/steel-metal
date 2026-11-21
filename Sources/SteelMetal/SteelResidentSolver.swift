@@ -317,16 +317,13 @@ public final class SteelResidentSolver {
         return (solver.bControls, 3 * model.dofCount * MemoryLayout<Float>.stride)
     }
 
-    /// A local collision shape's live material. Slot zero selects a body's first collider. Body
-    /// -1 selects static colliders (the built-in ground comes first). Unspecified fields persist.
+    /// A local collision shape's live friction and restitution. Slot zero selects a body's first
+    /// collider. Body -1 selects static colliders (the built-in ground comes first). Unspecified
+    /// fields persist.
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil,
                                     friction: Float? = nil, restitution: Float? = nil) throws {
-        try updateShapeMaterial(body: body, slot: slot, world: world, update: .init(friction: friction, restitution: restitution))
-    }
-
-    public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, update: SteelShapeMaterialUpdate) throws {
         try checkUsable("shape material update")
-        try update.validate()
+        try steelValidateContactMaterial(friction: friction, restitution: restitution)
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
         guard body >= -1, body < model.bodyCount / model.worldCount,
               worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
@@ -338,127 +335,13 @@ public final class SteelResidentSolver {
             }
             let collider = try model.editedCollider(body: body, slot: slot)
             let shapes = Set(collider.leaves)
-            try solver.editExternalShapeMaterial(body: body, shapes: shapes, worlds: worlds, update: update) {
-                try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
-                                                   friction: update.friction, restitution: update.restitution)
-            }
-            if let friction = update.friction { solver.updatePatchLeafFriction(friction, shapes: shapes, worlds: worlds) }
+            try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
+                                               friction: friction, restitution: restitution)
+            if let friction { solver.updatePatchLeafFriction(friction, shapes: shapes, worlds: worlds) }
             solver.finishShapeEdit(.material(collider.source), worlds: worlds, body: body)
         } else {
-            try solver.updateShapeMaterial(body: body, slot: slot, world: world, update: update)
+            try solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
         }
-    }
-
-    /// Update one collider's owner-local pose or adopt another collider's live geometry.
-    /// Body -1 selects static shapes, whose pose is given in that world's frame.
-    public func updateShapeGeometry(body: Int, slot: Int = 0, pose: Transform? = nil, sourceBody: Int? = nil,
-                                    sourceSlot: Int = 0, world: Int? = nil, gap: Float? = nil, margin: Float? = nil) throws {
-        try checkUsable("shape geometry update")
-        try SteelEditedCollider.validateGeometry(pose: pose, sourceBody: sourceBody, gap: gap, margin: margin)
-        let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
-        let count = model.bodyCount / model.worldCount
-        guard body >= -1, body < count, sourceBody.map({ $0 >= -1 && $0 < count }) != false,
-              worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
-            throw SteelConfigurationError.unsupported("invalid body or world for shape geometry")
-        }
-        guard let editor = producer as? RigidContactGeometryEditing else {
-            throw SteelConfigurationError.unsupported("this collision producer has no live geometry input")
-        }
-        let collider = try model.editedCollider(body: body, slot: slot)
-        let shapes = collider.leaves
-        let donor = try collider.donorLeaves(sourceBody.map { try model.editedCollider(body: $0, slot: sourceSlot) })
-        let shapeSet = Set(shapes)
-        var changedWorlds = worlds
-        func apply(_ edits: [RigidContactGeometryEdit]) throws {
-            changedWorlds = try editor.setRigidContactGeometryReportingChanges(edits, worlds: world.map { Set([$0]) }) ?? worlds
-            solver.updatePatchLeafGeometry(edits, worlds: changedWorlds)
-        }
-        func publish() throws {
-            if pose == nil && sourceBody == nil {
-                let edits = shapes.map { RigidContactGeometryEdit(shape: $0, source: nil, world: nil, pose: nil,
-                                                                  staticPose: body < 0, gap: gap, margin: margin) }
-                try apply(edits)
-                return
-            }
-            if shapes.count == 1 {
-                try apply([.init(shape: shapes[0], source: sourceBody == nil ? nil : donor[0], world: nil, pose: pose,
-                                 staticPose: body < 0, gap: gap, margin: margin)])
-            } else {
-                guard let table = solver.bModel["terrainGrids"] else {
-                    throw SteelConfigurationError.unsupported("a terrain edit needs its source grid and a pose or donor")
-                }
-                let perWorld = 4 * model.contactTerrainGrids.count, oldStride = Int(solver.terrainGridWorldStride)
-                let separate = world != nil && model.worldCount > 1 || oldStride > 0
-                let newStride = separate ? perWorld : 0
-                var updated = table
-                if separate && oldStride == 0 {
-                    guard let full = device.makeBuffer(length: model.worldCount * perWorld * 16, options: .storageModeShared) else {
-                        throw SteelConfigurationError.unsupported("cannot allocate per-world terrain grids")
-                    }
-                    for w in 0..<model.worldCount {
-                        (full.contents() + w * perWorld * 16).copyMemory(from: table.contents(), byteCount: perWorld * 16)
-                    }
-                    updated = full
-                }
-                let records = table.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-                var edits: [RigidContactGeometryEdit] = []
-                var changes: [(Int, SIMD4<Float>)] = []
-                var gridChanges = Set<Int>()
-                for w in worlds.sorted() {
-                    let base = w * oldStride
-                    func frame(_ shape: Int) -> Transform {
-                        let p = records[base + 4 * shape]
-                        return Transform(position: F3(p.x, p.y, p.z), rotation: Quat(vector: records[base + 4 * shape + 1]))
-                    }
-                    let dstFrame = pose ?? frame(shapes[0]), srcFrame = frame(donor[0])
-                    for (dst, src) in zip(shapes, donor) {
-                        let index = w * newStride + 4 * dst
-                        edits.append(.init(shape: dst, source: sourceBody == nil ? nil : src, world: w, pose: dstFrame,
-                                           staticPose: body < 0, donorFrame: srcFrame, donorStatic: (sourceBody ?? body) < 0, gap: gap, margin: margin))
-                        let old = base + 4 * dst
-                        let values = [SIMD4(dstFrame.position, records[old].w), dstFrame.rotation.vector,
-                                      records[base + 4 * src + 2], records[base + 4 * src + 3]]
-                        for (offset, value) in values.enumerated() where records[old + offset] != value {
-                            if offset == 1 && records[old + offset] == -value { continue }
-                            gridChanges.insert(w)
-                            if separate || w == 0 { changes.append((index + offset, value)) }
-                        }
-                    }
-                }
-                try apply(edits)
-                changedWorlds.formUnion(gridChanges)
-                let out = updated.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-                for (index, value) in changes { out[index] = value }
-                solver.bModel["terrainGrids"] = updated
-                solver.terrainGridWorldStride = UInt32(newStride)
-            }
-        }
-        if let gap {
-            var update = SteelShapeMaterialUpdate()
-            update.liveGenerationGap = gap
-            try solver.editExternalShapeMaterial(body: body, shapes: shapeSet, worlds: worlds, update: update, applyProducer: publish)
-        } else {
-            try publish()
-        }
-        guard !changedWorlds.isEmpty else { return }
-        solver.finishShapeEdit(.geometry(collider.source), worlds: changedWorlds, body: body)
-    }
-
-    public func setBodyPrescribed(_ bodies: [Int], prescribed: Bool) throws {
-        try checkUsable("body prescription update")
-        try solver.setBodyPrescribed(bodies, prescribed: prescribed)
-        contactGuard?.updateResponse(solver.bodyHasResponseDof)
-        preparation?.updateResponse(solver.bodyHasResponseDof)
-    }
-
-    public func updateBodyMotion(_ bodies: [Int], _ update: SteelBodyMotionUpdate) throws {
-        try checkUsable("body motion update")
-        try solver.updateBodyMotion(bodies, update)
-    }
-
-    public func setBodyGravity(_ bodies: [Int], enabled: Bool) throws {
-        try checkUsable("body gravity flag update")
-        try solver.setBodyGravity(bodies, enabled: enabled)
     }
 
     public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
@@ -475,11 +358,6 @@ public final class SteelResidentSolver {
     public func setBodyInertia(_ bodies: [Int], mass: Float, inertia: SIMD3<Float>) throws {
         try checkUsable("body inertia update")
         try solver.setBodyInertia(bodies, mass: mass, inertia: inertia)
-    }
-
-    public func setBodyInertia(_ bodies: [Int], mass: Float, tensor: simd_float3x3) throws {
-        try checkUsable("body inertia update")
-        try solver.setBodyInertia(bodies, mass: mass, tensor: tensor)
     }
 
     /// Change gravity after pending runs have completed, keeping every world's state and controls.
@@ -520,25 +398,6 @@ public final class SteelResidentSolver {
         guard unsyncedRuns else { return }
         unsyncedRuns = false
         try completeRuns()
-    }
-
-    /// Wait for in-flight steps before editing a compiled scalar mimic row.
-    public func updateMimic(
-        _ index: Int, offset: Float? = nil, scale: Float? = nil, enabled: Bool? = nil
-    ) throws {
-        try checkUsable("update mimic")
-        try solver.updateMimic(index, offset: offset, scale: scale, enabled: enabled)
-    }
-
-    /// Wait for in-flight steps before editing a compiled loop closure.
-    public func updateLoopClosure(
-        _ index: Int, enabled: Bool? = nil, parentAnchor: F3? = nil, childAnchor: F3? = nil,
-        parentHingeAxis: F3? = nil, childHingeAxis: F3? = nil, restRotation: Quat? = nil
-    ) throws {
-        try checkUsable("update loop closure")
-        try solver.updateLoopClosure(
-            index, enabled: enabled, parentAnchor: parentAnchor, childAnchor: childAnchor,
-            parentHingeAxis: parentHingeAxis, childHingeAxis: childHingeAxis, restRotation: restRotation)
     }
 
     /// Producer checks and the failure policy for the runs since the

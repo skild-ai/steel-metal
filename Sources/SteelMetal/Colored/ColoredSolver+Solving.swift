@@ -113,13 +113,11 @@ extension ColoredSolver: SteelSolving {
         return true
     }
 
-    /// Change the supported scalar step settings and the iteration count for adjustable scenes.
+    /// Change the iteration count for adjustable scenes.
     public func setOptions(_ options: SteelOptions) -> Bool {
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
-        guard options.iterations == iterations || iterationsAreAdjustable else { return false }
         do {
-            try updateStepSettings(SteelRuntimeSettings(from: options))
-            iterations = options.iterations
+            try updateStepSettings(SteelRuntimeSettings(iterations: options.iterations))
             return true
         } catch { return false }
     }

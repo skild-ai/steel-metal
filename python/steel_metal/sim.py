@@ -10,7 +10,7 @@ import numpy as np
 
 from . import _dlpack, _native as native
 from .errors import InvalidArgumentError, UnsupportedModelError
-from .model import Model, _torsion_radius
+from .model import Model
 from .randomization import WorldParameters, model_dofs
 
 # A world selection: None (every world), a bool mask of length `worlds`, or a
@@ -406,9 +406,6 @@ class Sim:
         finally:
             model._release(model_handle)
         self._handle = handle
-        mimic_rows, loop_closures = ctypes.c_uint32(), ctypes.c_uint32()
-        native.check(native.lib.steel_sim_constraint_counts(self._handle, ctypes.byref(mimic_rows), ctypes.byref(loop_closures)))
-        self.mimic_rows, self.loop_closures = mimic_rows.value, loop_closures.value
         self.solve_mode = solve_mode
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
@@ -512,60 +509,13 @@ class Sim:
         """Joint forces and torques [worlds, dofs_per_world] (input)."""
         return self._buffers["joint_torque"]
 
-    def update_shape_geometry(self, link: int, slot: int = 0, *, pose=None, source=None, gap=None,
-                              margin=None, world: Optional[int] = None) -> None:
-        """Set an owner-local Pose or copy geometry from an authored (link, slot) in the same replica.
-
-        Link -1 selects a static collider. A source supplies its current shape type and dimensions
-        while the destination keeps its material, ownership and filters. A shared serial static
-        collider must be updated in all worlds. Terrain variants require matching leaf counts.
-        A gap admits separated witnesses without shifting the support surface. A margin shifts the
-        support surface outward. Both distances are per collider, in metres.
-        """
-        self._check_open()
-        def valid_index(value, low, high):
-            return isinstance(value, (int, np.integer)) and low <= value < high
-        if not valid_index(link, -1, self.links_per_world) or not valid_index(slot, 0, 2**32):
-            raise InvalidArgumentError("invalid destination collider")
-        if world is not None and not valid_index(world, 0, self.worlds):
-            raise InvalidArgumentError("invalid geometry world")
-        donor, member = -2, 0
-        if source is not None:
-            if (not isinstance(source, (tuple, list)) or len(source) != 2 or
-                    not valid_index(source[0], -1, self.links_per_world) or not valid_index(source[1], 0, 2**32)):
-                raise InvalidArgumentError("source must be a (link, collider slot) pair")
-            donor, member = source
-        frame = None
-        if pose is not None:
-            position, rotation = np.asarray(pose.position), np.asarray(pose.rotation)
-            if (position.shape != (3,) or rotation.shape != (4,) or not np.isfinite(position).all()
-                    or not np.isfinite(rotation).all() or np.linalg.norm(rotation) < 1e-6):
-                raise InvalidArgumentError("shape pose requires a finite position and nonzero rotation")
-            frame = native.Transform()
-            frame.position[:], frame.rotation[:] = position, rotation
-        args = (self._handle, -1 if world is None else int(world), int(link), int(slot),
-                ctypes.byref(frame) if frame is not None else None, int(donor), int(member))
-        if gap is None and margin is None:
-            native.check(native.lib.steel_sim_update_shape_geometry(*args))
-            return
-        distances = []
-        for value in (gap, margin):
-            if value is not None and not np.isfinite(value):
-                raise InvalidArgumentError("shape gap and margin must be finite")
-            distances.append(None if value is None else ctypes.byref(ctypes.c_float(value)))
-        native.check(native.lib.steel_sim_update_shape_geometry_properties(*args, *distances))
-
     def update_shape_material(self, link: int, slot: int = 0, *, friction=None, restitution=None,
-                              adhesion=None, torsional_friction=None, rolling_friction=None,
-                              contact_dimension=None, min_torsional_patch_radius=None, world: Optional[int] = None) -> None:
-        """Change one collider's material before the next step. Omitted fields keep their values.
+                              world: Optional[int] = None) -> None:
+        """Change one collider's friction or restitution before the next step. Omitted values persist.
 
-        Adhesion is the pull-off force in newtons. Torsional and rolling coefficients are in metres.
-        Contact dimensions 3, 4 and 6 select point friction, spin, and spin plus rolling. Positive
-        adhesion and angular rows require their corresponding construction-time support. Articulated
-        patch torsion uses min_torsional_patch_radius (m) and requires a positive radius on a shape at construction.
         Slot zero selects the first collider on a link. Link -1 selects static geometry.
-        A shared built-in static collider has one material for all worlds.
+        A shared built-in static collider has one material for all worlds. Contact history of the
+        edited collider is cleared; other contacts keep theirs.
         """
         self._check_open()
         if (not isinstance(link, (int, np.integer)) or not -1 <= link < self.links_per_world or
@@ -573,73 +523,25 @@ class Sim:
             raise InvalidArgumentError("invalid link or collider slot")
         if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
             raise InvalidArgumentError("invalid world for shape material")
-        target = (self._handle, -1 if world is None else int(world), int(link), int(slot))
-        if all(v is None for v in (adhesion, torsional_friction, rolling_friction, contact_dimension, min_torsional_patch_radius)):
-            params = [ctypes.pointer(ctypes.c_float(v)) if v is not None else None for v in (friction, restitution)]
-            native.check(native.lib.steel_sim_update_shape_material(*target, *params))
-            return
-        if contact_dimension is not None and (not isinstance(contact_dimension, (int, np.integer))
-                                              or contact_dimension not in (3, 4, 6)):
-            raise InvalidArgumentError("contact_dimension must be 3, 4 or 6")
-        values = native.ShapeMaterialUpdate()
-        for field, value in (("friction", friction), ("restitution", restitution), ("adhesion", adhesion),
-                             ("torsional_friction", torsional_friction), ("rolling_friction", rolling_friction)):
-            if value is not None:
-                setattr(values, field, ctypes.pointer(ctypes.c_float(value)))
-        if contact_dimension is not None:
-            values.contact_dimension = ctypes.pointer(ctypes.c_int32(contact_dimension))
-        if min_torsional_patch_radius is not None:
-            radius = _torsion_radius(min_torsional_patch_radius)
-            native.check(native.lib.steel_sim_update_shape_properties_v2(*target, ctypes.byref(values), ctypes.byref(radius)))
-        else:
-            native.check(native.lib.steel_sim_update_shape_properties(*target, ctypes.byref(values)))
+        params = [ctypes.pointer(ctypes.c_float(v)) if v is not None else None for v in (friction, restitution)]
+        native.check(native.lib.steel_sim_update_shape_material(
+            self._handle, -1 if world is None else int(world), int(link), int(slot), *params))
 
-    def update_step_settings(self, **settings) -> None:
-        """Apply Newton scalar options at the next step boundary, preserving state and history.
+    def update_step_settings(self, *, iterations: Optional[int] = None) -> None:
+        """Change the position iteration count at the next step boundary, preserving state and history.
 
-        Accepts baumgarte, relaxation, velocity_drive_mode, contact_warmstart_decay,
-        restitution_velocity_threshold, contact_speculative_scale, contact_gap_gate and
-        contact_friction_gap_max. None removes the contact gap gate. Friction-row layout
-        (all contacts or only contacts within a finite gap) is fixed when the solver is built.
+        Other solver settings are fixed when the solver is built; build a new ``Sim`` to change them.
         """
         self._check_open()
         update = native.StepSettings()
-        names = dict(update._fields_)
-        for key, value in settings.items():
-            if key not in names:
-                raise InvalidArgumentError(f"unknown runtime solver setting {key!r}")
-            if key == "velocity_drive_mode":
-                if value not in ("freeze", "active"):
-                    raise InvalidArgumentError("velocity_drive_mode must be freeze or active")
-                pointer = ctypes.pointer(ctypes.c_int32(value == "active"))
-            else:
-                if value is None and key in ("contact_gap_gate", "contact_friction_gap_max"):
-                    value = float("inf")
-                pointer = ctypes.pointer(ctypes.c_float(value))
-            setattr(update, key, pointer)
+        if iterations is not None:
+            if not isinstance(iterations, (int, np.integer)) or not 1 <= iterations <= 0xffffffff:
+                raise InvalidArgumentError("iterations must be a positive 32-bit integer")
+            update.iterations = ctypes.pointer(ctypes.c_uint32(int(iterations)))
         native.check(native.lib.steel_sim_update_step_settings(self._handle, ctypes.byref(update)))
 
-    def set_body_kinematic(self, link: int, enabled: bool, *, world: Optional[int] = None) -> None:
-        """Switch a retained body's DOFs between prescribed and dynamic response without changing state."""
-        self._set_body_flag("steel_sim_set_body_kinematic", link, enabled, world)
-
-    def set_body_gravity(self, link: int, enabled: bool, *, world: Optional[int] = None) -> None:
-        """Enable or disable world gravity for a body without resetting its state."""
-        self._set_body_flag("steel_sim_set_body_gravity", link, enabled, world)
-
-    def _set_body_flag(self, symbol, link, enabled, world) -> None:
-        self._check_open()
-        if not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
-            raise InvalidArgumentError("invalid link")
-        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
-            raise InvalidArgumentError("invalid world for body flag")
-        if not isinstance(enabled, (bool, np.bool_)):
-            raise InvalidArgumentError("enabled must be a boolean")
-        native.check(getattr(native.lib, symbol)(
-            self._handle, -1 if world is None else int(world), int(link), int(enabled)))
-
-    def update_link_frames(self, link: int, *, parent=None, child=None, com=None, world: Optional[int] = None) -> None:
-        """Change joint attachment poses or body-local COM between steps, preserving joint state."""
+    def update_link_frames(self, link: int, *, parent=None, child=None, world: Optional[int] = None) -> None:
+        """Change a joint's parent or child attachment pose between steps, preserving joint state."""
         self._check_open()
         if not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
             raise InvalidArgumentError("invalid link")
@@ -651,98 +553,40 @@ class Sim:
             value = native.Transform()
             value.position[:], value.rotation[:] = pose.position, pose.rotation
             return ctypes.pointer(value)
-        if com is not None and np.shape(com) != (3,):
-            raise InvalidArgumentError("com requires three local coordinates")
-        centre = (ctypes.c_float * 3)(*com) if com is not None else None
         native.check(native.lib.steel_sim_update_link_frames(
-            self._handle, -1 if world is None else int(world), int(link), frame(parent), frame(child), centre))
+            self._handle, -1 if world is None else int(world), int(link), frame(parent), frame(child)))
 
-    def update_body_motion(self, link: int, *, linear_damping=None, angular_damping=None, max_linear_speed=None,
-                           max_angular_speed=None, max_depenetration_speed=None, world: Optional[int] = None) -> None:
-        """Change free-root drag rates and per-body speed or contact-correction bounds between steps.
-
-        Speeds use world-axis components. Zero or positive infinity removes a speed bound.
-        An omitted property retains its value. A selected world changes only that replica.
-        """
-        self._check_open()
-        if not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
-            raise InvalidArgumentError("invalid body for motion properties")
-        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
-            raise InvalidArgumentError("invalid world for motion properties")
-        fields = (linear_damping, angular_damping, max_linear_speed, max_angular_speed, max_depenetration_speed)
-        values = [ctypes.pointer(ctypes.c_float(v)) if v is not None else None for v in fields]
-        native.check(native.lib.steel_sim_update_body_motion(
-            self._handle, -1 if world is None else int(world), int(link), *values))
-
-    def set_joint_axis(self, dof: int, direction, *, world: Optional[int] = None) -> None:
-        """Change a hinge, slider or individual D6 direction in the joint frame between steps."""
-        self._check_open()
-        axis = np.ascontiguousarray(direction, dtype=np.float32)
-        if axis.shape != (3,) or not isinstance(dof, (int, np.integer)) or not 0 <= dof < self.dofs_per_world:
-            raise InvalidArgumentError("set_joint_axis requires a 3-vector and valid DOF")
-        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
-            raise InvalidArgumentError("invalid world for joint axis")
-        native.check(native.lib.steel_sim_set_joint_axis(
-            self._handle, -1 if world is None else int(world), int(dof),
-            axis.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
-
-    def set_joint_limits(self, dof: int, *, lower=None, upper=None, velocity=None, effort=None, world: Optional[int] = None) -> None:
-        """Change scalar joint position, speed and drive effort bounds. Nonpositive or infinite effort removes its bound."""
-        self._check_open()
-        if not isinstance(dof, (int, np.integer)) or not 0 <= dof < self.dofs_per_world:
-            raise InvalidArgumentError("invalid joint DOF")
-        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
-            raise InvalidArgumentError("invalid world for joint limits")
-        values = [ctypes.pointer(ctypes.c_float(v)) if v is not None else None for v in (lower, upper, velocity)]
-        args = (self._handle, -1 if world is None else int(world), int(dof), *values)
-        if effort is None:
-            native.check(native.lib.steel_sim_set_joint_limits(*args))
-        else:
-            native.check(native.lib.steel_sim_set_joint_limits_and_effort(*args, float(effort)))
-
-    def update_joint_dof(self, dof: int, *, armature=None, stiffness=None, damping=None, passive_stiffness=None,
-                         passive_damping=None, spring_reference=None, world: Optional[int] = None) -> None:
-        """Change a DOF's rotor inertia, drive gains or passive spring properties between steps.
+    def update_joint_dof(self, dof: int, *, armature=None, stiffness=None, damping=None, effort=None,
+                         friction=None, world: Optional[int] = None) -> None:
+        """Change a DOF's rotor inertia, drive gains, drive effort bound or dry friction between steps.
 
         A selected world receives the update independently. Omitted values retain their current
-        settings. A change that requires a different compiled response reports an error.
+        settings. A nonpositive or infinite effort removes the bound. A change that requires a
+        different compiled response reports an error.
         """
         self._check_open()
         if not isinstance(dof, (int, np.integer)) or not 0 <= dof < self.dofs_per_world:
             raise InvalidArgumentError("invalid joint DOF")
         if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
             raise InvalidArgumentError("invalid world for joint update")
-        values = (armature, stiffness, damping, passive_stiffness, passive_damping, spring_reference)
+        values = (armature, stiffness, damping, effort, friction)
         pointers = [ctypes.pointer(ctypes.c_float(v)) if v is not None else None for v in values]
         native.check(native.lib.steel_sim_update_joint_dof(
             self._handle, -1 if world is None else int(world), int(dof), *pointers))
 
-    def set_joint_friction(self, dof: int, *, friction=None, load_coefficient=None, world: Optional[int] = None) -> None:
-        """Edit the dry friction bound and its load-dependent contribution on a joint DOF."""
-        self._check_open()
-        if not isinstance(dof, (int, np.integer)) or not 0 <= dof < self.dofs_per_world:
-            raise InvalidArgumentError("invalid joint DOF")
-        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
-            raise InvalidArgumentError("invalid world for joint friction")
-        pointers = [None if v is None else ctypes.pointer(ctypes.c_float(v)) for v in (friction, load_coefficient)]
-        native.check(native.lib.steel_sim_set_joint_friction(
-            self._handle, -1 if world is None else int(world), int(dof), *pointers))
-
     def set_body_inertia(self, link: int, *, mass: float, inertia, world: Optional[int] = None) -> None:
-        """Set mass [kg] and inertia [kg m²] about the link COM.
+        """Set mass [kg] and the three principal moments [kg m²] about the link COM.
 
-        Pass a (3, 3) symmetric positive definite tensor in the authored link frame or three
-        moments along its compiled principal axes. The change applies to the next step. With no
-        world index every replica receives it. Current state, controls, buffers and time persist.
+        The moments are along the link's compiled principal axes. The change applies to the next
+        step. With no world index every replica receives it. State, controls, buffers and time persist.
         """
         self._check_open()
         moments = np.ascontiguousarray(inertia, dtype=np.float32)
-        if moments.shape not in ((3,), (3, 3)) or not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
-            raise InvalidArgumentError("set_body_inertia requires a valid link and three moments or a 3 by 3 tensor")
+        if moments.shape != (3,) or not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
+            raise InvalidArgumentError("set_body_inertia requires a valid link and three principal moments")
         if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
             raise InvalidArgumentError("invalid world for inertial update")
-        symbol = "steel_sim_set_body_inertia_tensor" if moments.ndim == 2 else "steel_sim_set_body_inertia"
-        native.check(getattr(native.lib, symbol)(
+        native.check(native.lib.steel_sim_set_body_inertia(
             self._handle, -1 if world is None else int(world), int(link), float(mass),
             moments.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
@@ -1003,56 +847,6 @@ class Sim:
         else:
             native.check(native.lib.steel_sim_reset(
                 self._handle, flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), flags.shape[0]))
-
-    @property
-    def imported_equality_count(self) -> int:
-        """Number of original MuJoCo equality rows in the imported model."""
-        count = ctypes.c_uint32()
-        native.check(native.lib.steel_sim_imported_equality_count(self._handle, ctypes.byref(count)))
-        return count.value
-
-    def set_imported_equality_enabled(self, row: int, enabled: bool) -> None:
-        """Validate the source-row flag. Use update_mimic or update_loop_closure to edit its physical constraint."""
-        if not 0 <= row < self.imported_equality_count:
-            raise InvalidArgumentError("imported equality index is out of range")
-        native.check(native.lib.steel_sim_set_imported_equality_enabled(self._handle, row, int(enabled)))
-
-    def update_mimic(self, row: int, *, offset=None, scale=None, enabled=None, world=None) -> None:
-        """Edit one replica's scalar mimic, or every replica's when world is omitted."""
-        self._check_open()
-        if not 0 <= row < self.mimic_rows:
-            raise InvalidArgumentError("mimic row index is out of range")
-        def scalar(value):
-            return None if value is None else ctypes.byref(ctypes.c_float(value))
-        args = (row, scalar(offset), scalar(scale), -1 if enabled is None else int(enabled))
-        self._update_constraint("steel_sim_update_mimic", world, args)
-
-    def _update_constraint(self, symbol, world, args):
-        if world is None:
-            native.check(getattr(native.lib, symbol)(self._handle, *args))
-            return
-        if not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds:
-            raise InvalidArgumentError("world index is out of range")
-        native.check(getattr(native.lib, symbol + "_world")(self._handle, int(world), *args))
-
-    def update_loop_closure(self, index: int, *, enabled=None, parent_anchor=None, child_anchor=None,
-                            parent_hinge_axis=None, child_hinge_axis=None, rest_rotation=None, world=None) -> None:
-        """Edit one or every replica's loop. Endpoint vectors use authored body frames, or world axes for a
-        world parent. A weld's xyzw rest rotation maps its child body frame into its parent body frame."""
-        self._check_open()
-        if not 0 <= index < self.loop_closures:
-            raise InvalidArgumentError("loop closure index is out of range")
-        def vector(value, length):
-            if value is None:
-                return None
-            a = np.asarray(value, dtype=np.float32)
-            if a.shape != (length,):
-                raise InvalidArgumentError(f"expected a vector of length {length}")
-            return (ctypes.c_float * length)(*a)
-        args = (index, -1 if enabled is None else int(enabled), vector(parent_anchor, 3),
-                vector(child_anchor, 3), vector(parent_hinge_axis, 3), vector(child_hinge_axis, 3),
-                vector(rest_rotation, 4))
-        self._update_constraint("steel_sim_update_loop_closure", world, args)
 
     def reset_history(self, mask=None) -> None:
         """Newton's ``SolverSteel.reset(state, world_mask)``: clear the solver
