@@ -365,10 +365,11 @@ extension CompileBuilder {
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
         let lock = joint.kind == .fixed
         let hinge = joint.kind == .revolute
-        let hingeAxis = hinge ? SIMD3<Float>(joint.dofs[0].axis) : .zero
-        if hinge, simd_length_squared(hingeAxis) < 1e-12 {
+        let rawHingeAxis = hinge ? SIMD3<Float>(joint.dofs[0].axis) : .zero
+        if hinge, simd_length_squared(rawHingeAxis) < 1e-12 {
             throw fail(.loopJoint, loc, "the hinge axis is zero")
         }
+        let hingeAxis = hinge ? simd_normalize(rawHingeAxis) : .zero
         if hinge, (armature.first ?? 0) > 0 || (damping.first ?? 0) > 0 {
             try report(.loopJoint, loc, "armature or damping on a revolute loop closure")
         }

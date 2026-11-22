@@ -117,8 +117,8 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
             switch expected {
             case .bool: ok = value.boolValue != nil
             case .number: ok = value.doubleValue != nil || (value.isNull && Self.nullable.contains(key))
-            case .integer: ok = value.intValue != nil
-            case .string: ok = value.stringValue != nil
+            case .integer: ok = value.intValue != nil || (value.isNull && Self.nullable.contains(key))
+            case .string: ok = value.stringValue != nil || (value.isNull && Self.nullable.contains(key))
             }
             if !ok { return (key, expected) }
         }
@@ -127,5 +127,9 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
 
     private static let nullable: Set<String> = [
         "contact_gap_gate", "contact_friction_gap_max", "joint_limit_activation_gap",
+        "free_rigid_torsional_friction", "free_rigid_rolling_friction",
+        "speculative_contact_gap_max", "body_pair_cell_size", "friction_anchor_beta",
+        "articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max",
+        "propagation_color_order",
     ]
 }

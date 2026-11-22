@@ -107,14 +107,14 @@ extension SceneDescription {
                 try check((-1..<worldCount).contains(w), path + ".world", "world \(w) is out of range")
             }
             switch s.geometry {
-            case .sphere(let r): try check(r > 0, path, "sphere radius must be positive")
+            case .sphere(let r): try check(r.isFinite && r > 0, path, "sphere radius must be positive and finite")
             case let .ellipsoid(r): try check(r.min() > 0 && (0..<3).allSatisfy { r[$0].isFinite }, path, "semi-axes must be positive and finite")
             case let .cylinder(r, h, b):
                 try check(r.isFinite && r > 0 && h.isFinite && h >= 0 && b.isFinite && (b == 0 || b >= h),
                           path, "invalid cylinder radius, half-height or barrel radius")
             case let .capsule(r, h), let .cone(r, h):
-                try check(r > 0 && h >= 0, path, "radius must be positive and half length non-negative")
-            case .box(let h): try check(h.min() > 0, path, "box half extents must be positive")
+                try check(r.isFinite && r > 0 && h.isFinite && h >= 0, path, "radius must be positive and half length non-negative")
+            case .box(let h): try check(h.min() > 0 && (0..<3).allSatisfy { h[$0].isFinite }, path, "box half extents must be positive and finite")
             case .convexHull(let hull): try check(hull.vertices.count >= 4, path, "a hull needs at least 4 vertices")
             case .rectangularPlane(let h):
                 try check(h.x.isFinite && h.y.isFinite && h.min() >= 0 && h.max() > 0,

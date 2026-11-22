@@ -46,6 +46,8 @@ inline bool npcPolyEdgeFaceNormals(thread const NPCShape& shape,
     if (localEdge >= hull.edgesLoops.y)
         return false;
     ConvexEdgeGPU edge = edges[hull.edgesLoops.x + localEdge];
+    if (edge.endpointsFaces.z == edge.endpointsFaces.w)
+        return false;
     NPCPolyFace f0 = npcPolyFace(shape, edge.endpointsFaces.z, assetIDs, hulls, faces);
     NPCPolyFace f1 = npcPolyFace(shape, edge.endpointsFaces.w, assetIDs, hulls, faces);
     if (!f0.valid || !f1.valid)

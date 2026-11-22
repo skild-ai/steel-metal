@@ -32,8 +32,27 @@ public enum SceneCompiler {
         _ description: SceneDescription,
         options: SceneCompileOptions = SceneCompileOptions()
     ) throws -> CompiledScene {
-        let input = try options.sourceWorld.map { try description.localWorld($0) } ?? description
+        var source = description
+        var preIssues: [SceneCompileIssue] = []
+        if let world = options.sourceWorld, options.lenient {
+            var localIndex = 0
+            for i in source.importedEqualities.indices {
+                let row = source.importedEqualities[i]
+                let inWorld = row.world == world || row.world < 0
+                if row.enabled && !row.hasProjection {
+                    if inWorld {
+                        preIssues.append(SceneCompileIssue(
+                            .loopJoint, "equalities[\(localIndex)]",
+                            "active equality has no Newton loop joint or mimic (lenient: left disabled)"))
+                    }
+                    source.importedEqualities[i].enabled = false
+                }
+                if inWorld { localIndex += 1 }
+            }
+        }
+        let input = try options.sourceWorld.map { try source.localWorld($0) } ?? source
         var builder = CompileBuilder(description: try input.resolvingPassthroughBodies(), options: options)
+        builder.issues.append(contentsOf: preIssues)
         return try builder.build()
     }
 }
@@ -251,7 +270,9 @@ struct CompileBuilder {
         }
         if d.solver.solveMode == .serial, let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse) {
             try report(.solverOption, "solver", reason)
-            solverOptions.nesterovMomentum = false
+            if solverOptions.nesterovMomentum && d.solver.articulatedContactResponse != .immediate {
+                solverOptions.nesterovMomentum = false
+            }
         }
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions

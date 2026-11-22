@@ -22,7 +22,7 @@ struct MJCFBuilder {
     var worldPose: [Int: ScenePose] = [:]
     var parentOf: [Int: Int] = [:]
     var shapesOfBody: [Int: [Int]] = [:]
-    var equalitySites: [String: (body: Int?, position: SIMD3<Double>)] = [:]
+    var equalitySites: [String: (body: Int?, pose: ScenePose)] = [:]
     var referencedSites = Set<String>()
     var jointOfName: [String: Int] = [:]
     var firstTopLevel = true
@@ -229,10 +229,11 @@ struct MJCFBuilder {
             return
         }
         var position = try a.vector("pos") ?? .zero
+        let rotation = try compiler.orientation(a)
         if let ends = try a.numbers("fromto", count: 6) {
             position = (SIMD3(ends[0], ends[1], ends[2]) + SIMD3(ends[3], ends[4], ends[5])) * 0.5
         }
-        equalitySites[name] = (body, position)
+        equalitySites[name] = (body, ScenePose(position: position, rotation: rotation))
     }
 
     /// The body's mass properties: `<inertial>`, or the sum of its geoms' (MuJoCo's

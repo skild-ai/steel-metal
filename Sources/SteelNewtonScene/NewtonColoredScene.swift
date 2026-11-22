@@ -243,6 +243,9 @@ extension ColoredSceneInput.Options {
         // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
+        if propagation != nil && response != "propagation" {
+            throw ColoredSceneError.unsupported("solver.propagation_constraint_max requires the propagation contact response")
+        }
         if dense != nil || free != nil || propagation != nil {
             guard [dense, free, propagation].compactMap({ $0 }).allSatisfy({ $0 > 0 && $0 <= Int(UInt16.max) }) else {
                 throw ColoredSceneError.unsupported("constraint capacities must be positive packed row counts")
@@ -286,8 +289,17 @@ extension ColoredSceneInput.Options {
         frictionPositionIterations = try number("contact_friction_position_iterations", or: -1)
         frictionGapMax = try number("contact_friction_gap_max", or: .infinity)
         articulatedAngularFriction = isOn("enable_torsional_rolling_friction")
-        pyramidalAngularCone = value("torsional_rolling_friction_cone")?.stringValue == "pyramidal"
+        if let cone = value("torsional_rolling_friction_cone") {
+            switch cone.stringValue {
+            case "elliptic", "elliptical": pyramidalAngularCone = false
+            case "pyramidal": pyramidalAngularCone = true
+            default: throw ColoredSceneError.unsupported("solver.torsional_rolling_friction_cone = \(cone)")
+            }
+        }
         angularFrictionCreepSpeed = try number("torsional_rolling_friction_creep_speed", or: 0)
+        guard angularFrictionCreepSpeed.isFinite && angularFrictionCreepSpeed >= 0 else {
+            throw ColoredSceneError.unsupported("solver.torsional_rolling_friction_creep_speed must be finite and non-negative")
+        }
         freeTorsionalFriction = try number("free_rigid_torsional_friction", or: -1)
         freeRollingFriction = try number("free_rigid_rolling_friction", or: -1)
 
@@ -296,13 +308,22 @@ extension ColoredSceneInput.Options {
         compliance = isOn("contact_compliance")
         regularization = try number("contact_regularization", or: 0)
         warmStart = isOn("contact_warmstart")
+        if frictionPositionIterations >= 0 && warmStart {
+            throw ColoredSceneError.unsupported("solver.contact_friction_position_iterations requires contact_warmstart=false")
+        }
         warmStartDecay = try number("contact_warmstart_decay", or: 1)
         baumgarte = try number("baumgarte", or: 0.2)
         cfm = try number("cfm", or: 1e-6)
         relaxation = try number("relaxation", or: 1)
         speculativeScale = try number("contact_speculative_scale", or: 1)
         gapGate = try number("contact_gap_gate", or: 1e30)
-        if let cap = value("speculative_contact_gap_max")?.doubleValue { speculativeContactGapMax = Float(cap) }
+        if value("speculative_contact_gap_max") != nil {
+            let cap = try number("speculative_contact_gap_max", or: 0)
+            guard cap >= 0 && Float(cap).isFinite else {
+                throw ColoredSceneError.unsupported("solver.speculative_contact_gap_max must be finite and nonnegative")
+            }
+            speculativeContactGapMax = Float(cap)
+        }
         try requireDefault("contact_matching", .string("disabled"))
         try requireDefault("contact_matching_pos_threshold", .number(0.0005))
         try requireDefault("contact_matching_normal_dot_threshold", .number(0.995))
@@ -329,6 +350,37 @@ extension ColoredSceneInput.Options {
         maxBodyPairs = try capacity(keys.units)
         maxArticulationRows = try capacity(keys.articulationRows)
         sequenced = value("wide_solve") == nil ? nil : isOn("wide_solve")
+
+        let handled: Set<String> = [
+            "solve_mode", "articulated_contact_response", "contact_response", "iterations",
+            "propagation_color_order", "enable_bilateral_preelimination",
+            "bilateral_preelimination_include_mimics", "propagation_same_articulation_rows",
+            "deterministic", "update_mass_matrix_interval",
+            "enable_joint_limits", "enable_joint_friction", "enable_joint_velocity_limits",
+            "fuse_joint_velocity_limits", "velocity_limit_activation_fraction", "joint_limit_activation_gap",
+            "drive_mode", "velocity_drive_mode",
+            "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
+            "contact_shared_anchor", "contact_friction_shared_anchor", "contact_friction_scale",
+            "contact_friction_position_iterations", "contact_friction_gap_max",
+            "enable_torsional_rolling_friction", "torsional_rolling_friction_cone",
+            "torsional_rolling_friction_creep_speed", "free_rigid_torsional_friction",
+            "free_rigid_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
+            "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
+            "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
+            "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",
+            "contact_matching_normal_dot_threshold", "contact_matching_body_frame",
+            "body_pair_reduction", "reduce_heightfield_contacts", "body_pair_cell_size",
+            "nesterov_momentum", "row_schedule", "velocity_iterations",
+            "enable_sleeping", "sleep_skip_constraints", "sleep_linear_threshold",
+            "sleep_angular_threshold", "sleep_quiet_time", "contact_torsion_device",
+            "wide_solve", keys.pairs, keys.contacts, keys.units, keys.articulationRows,
+        ]
+        for key in solver.raw.keys.sorted() where !handled.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
+            guard let def = SteelDefaults.values[key] else {
+                throw ColoredSceneError.unsupported("solver.\(key): unknown Steel option")
+            }
+            try requireDefault(key, def)
+        }
     }
 }
 

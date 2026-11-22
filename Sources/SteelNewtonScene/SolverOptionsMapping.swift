@@ -112,6 +112,8 @@ enum SteelDefaults {
         // sim.js spellings of the same switches.
         "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
+        "torsional_rolling_friction_cone": .string("elliptic"),
+        "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
     ]
 
@@ -213,8 +215,13 @@ extension SceneCompiler {
         o.sleepEnabled = bool("enable_sleeping") ?? false
         o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
         o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
-        o.sleepSteps = max(Int(((number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
-        o.sleepQuietTime = Float(number("sleep_quiet_time") ?? 0.5)
+        let sleepQuiet = number("sleep_quiet_time") ?? 0.5
+        if !sleepQuiet.isFinite || sleepQuiet < 0 || !dt.isFinite || dt <= 0 || !(sleepQuiet / dt).isFinite {
+            try reject("sleep_quiet_time", "must be finite and non-negative")
+        } else {
+            o.sleepSteps = max(Int(min((sleepQuiet / dt).rounded(.up), Double(Int32.max))), 1)
+            o.sleepQuietTime = Float(sleepQuiet)
+        }
         // Steel bounds depenetration per body only when authored (default unbounded); Steel caps it
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
@@ -285,17 +292,14 @@ extension SceneCompiler {
         }
         let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
-            guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
-                try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
-                return CompiledSolverSettings(
-                    solveMode: colored ? .colored : .serial, options: o, articulatedContactResponse: response,
-                    jointLimits: false, jointVelocityLimits: false, restitution: true,
-                    driveMode: "augmented")
-            }
-            if coupled && value > 0 {
-                try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
+            if let value = beta.doubleValue, value.isFinite, value >= 0 {
+                if coupled && value > 0 {
+                    try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
+                } else {
+                    o.frictionAnchorBeta = Float(value)
+                }
             } else {
-                o.frictionAnchorBeta = Float(value)
+                try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
             }
         }
         func combine(_ key: String) throws -> SteelMaterialCombine {

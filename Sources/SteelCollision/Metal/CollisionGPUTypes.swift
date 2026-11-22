@@ -76,7 +76,13 @@ struct ConvexHullGPU {
         precondition((0...maximumSourceFaceVertices).contains(largestSourceFace))
         if largestSourceFace <= 16 { return 32 }
         if largestSourceFace <= 32 { return 64 }
-        return max(128, 2 * largestSourceFace)
+        // Quantize to powers of two so distinct face widths reuse compiled Metal pipelines.
+        let required = max(128, 2 * largestSourceFace)
+        var bucket = 128
+        while bucket < required && bucket < 2 * maximumSourceFaceVertices {
+            bucket <<= 1
+        }
+        return bucket
     }
 
     /// vertexStart, vertexCount, faceStart, faceCount

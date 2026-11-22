@@ -104,6 +104,7 @@ extension MJCFBuilder {
                 continue
             }
             let b1: Int?, b2: Int?, anchorPoint: SIMD3<Double>
+            var siteFrames: (first: ScenePose, second: ScenePose)?
             if let name = a.string("body1") {
                 func endpoint(_ name: String?) throws -> Int? {
                     guard let name, name != "world" && name != "worldbody" else { return nil }
@@ -120,7 +121,8 @@ extension MJCFBuilder {
                     throw AssetImportError.structure(file: file, element: path, reason: "equality refers to an unknown site")
                 }
                 (b1, b2) = (first.body, second.body)
-                anchorPoint = e.name == "weld" ? second.position : first.position
+                anchorPoint = .zero
+                siteFrames = (first.pose, second.pose)
             } else {
                 report.ignore(path, nil, "a closure needs a body or two named sites")
                 continue
@@ -138,10 +140,17 @@ extension MJCFBuilder {
                 throw AssetImportError.structure(file: file, element: path, reason: "a closure requires distinct endpoints, including at least one body")
             }
             let parentFrame: ScenePose, childFrame: ScenePose
-            if e.name == "weld", let r = try a.numbers("relpose", count: 7), r[3...].contains(where: { $0 != 0 }) {
+            if let sites = siteFrames {
+                let f1 = e.name == "connect" ? ScenePose(position: sites.first.position) : sites.first
+                let f2 = e.name == "connect" ? ScenePose(position: sites.second.position) : sites.second
+                (parentFrame, childFrame) = b2 == nil ? (f2, f1) : (f1, f2)
+            } else if e.name == "weld", let r = try a.numbers("relpose", count: 7), r[3...].contains(where: { $0 != 0 }) {
                 let relative = ScenePose(position: SIMD3(r[0], r[1], r[2]),
                     rotation: simd_quatd(ix: r[4], iy: r[5], iz: r[6], r: r[3]).normalized)
-                (parentFrame, childFrame) = b2 == nil ? (anchor, relative) : (relative, anchor)
+                // relpose is the target pose of body2 in body1's frame (X_1 * relative == X_2),
+                // and anchor is in body2's frame (or world when body2 is omitted).
+                let frame1 = relative * anchor
+                (parentFrame, childFrame) = b2 == nil ? (anchor, frame1) : (frame1, anchor)
             } else {
                 let worldFrame = (e.name == "weld" ? w2 : w1) * anchor
                 let parentLocal = parent.map { (worldPose[$0] ?? .identity).inverse * worldFrame } ?? worldFrame

@@ -114,7 +114,7 @@ public final class RigidContactCPUProducer {
     /// Estimate the initial contact density once during scene compilation. Reuse the
     /// producer's authored transforms, margins and filters without running the narrow phase.
     package func initialManifoldPointEstimate() -> Int {
-        let margin = max(scene.settings.collisionMargin, 2 * largestAuthoredGap,
+        let margin = max(scene.settings.collisionMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
             scene.settings.speculativeContactGapMax.map { $0 + 2 * largestSurfaceMargin } ?? 0)
         let bounds = proxies.enumerated().map { i, proxy in
             let box = proxy.geometry.worldBounds(owner(proxy.collider.body))
@@ -236,7 +236,8 @@ public final class RigidContactCPUProducer {
         let cap = scene.settings.speculativeContactGapMax
         let horizon = predictionHorizon ?? scene.settings.dt
         if cap != nil && (!horizon.isFinite || horizon < 0) { throw ProducerError.invalidTimeStep(horizon) }
-        let broadMargin = max(contactMargin, 2 * largestAuthoredGap, cap.map { $0 + 2 * largestSurfaceMargin } ?? 0)
+        let broadMargin = max(contactMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
+            cap.map { $0 + 2 * largestSurfaceMargin } ?? 0)
         poseGeneration &+= 1
         if poseGeneration == 0 {
             poseSeenGeneration = Array(repeating: 0, count: scene.bodies.count)

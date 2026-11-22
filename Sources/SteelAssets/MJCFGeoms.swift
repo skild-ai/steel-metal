@@ -158,6 +158,9 @@ extension MJCFBuilder {
         var s = SceneDescription.Shape(name: name, body: body, pose: shape.pose, geometry: shape.geometry)
         if let f = try a.numbers("friction"), let slide = f.first { s.material.friction = slide }
         let condim = try a.number("condim") ?? 3
+        if a.values["condim"] != nil, let dim = Int(exactly: condim), dim == 3 || dim == 4 || dim == 6 {
+            s.material.contactDimension = dim
+        }
         if condim > 3, let f = try a.numbers("friction"), f.count >= 2 {
             s.material.torsionalFriction = f[1]
             s.material.rollingFriction = f.count >= 3 && condim > 4 ? f[2] : 0
