@@ -24,15 +24,7 @@ func steelInternalPairs(
     var a: [Int32] = [], b: [Int32] = []
     var starts = [Int32](repeating: 0, count: model.worldCount + 1)
     guard storage == .compatible else { return (a, b, starts) }
-    var response = initialResponse
-    if model.kineticFlowsDisabled && !model.prescribedDOFProperties.isEmpty {
-        // Reserve witnesses for a retained link that may later change from prescribed to dynamic.
-        var possible = model
-        for b in 0..<model.bodyCount where !model.initiallyElidedBodies.contains(b) {
-            possible.bodyMotionParameters[b].w = 0
-        }
-        response = possible.bodyHasResponseDof
-    }
+    let response = initialResponse
     var worldBodies = [[Int]](repeating: [], count: model.worldCount)
     for body in 0..<model.bodyCount where model.bodyShape[body] != .none {
         worldBodies[Int(model.bodyWorld[body])].append(body)

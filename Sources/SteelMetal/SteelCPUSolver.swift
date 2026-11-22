@@ -537,7 +537,7 @@ public final class SteelCPUSolver {
         bodyFt = Array(repeating: .zero, count: model.bodyCount)
         speedLimitedArticulations = model.speedLimitedArticulations
         frictionLoadArticulations = model.frictionLoadArticulations
-        let reserveLoads = !frictionLoadArticulations.isEmpty || model.prescribedDOFProperties.values.contains { $0.z > 0 }
+        let reserveLoads = !frictionLoadArticulations.isEmpty
         frictionAcceleration = reserveLoads ? bodyFt : []
         jointFrictionLoad = reserveLoads ? Array(repeating: 0, count: model.jointCount) : []
         tau = Array(repeating: 0, count: model.dofCount)
@@ -784,7 +784,7 @@ public final class SteelCPUSolver {
             for d in ds..<linearEnd { pose.position += model.solveAxis(d) * q[qs + d - ds] }
             for d in linearEnd..<de { pose.rotation *= Quat(angle: q[qs + d - ds], axis: model.solveAxis(d)) }
             return pose
-        case .free, .distance:
+        case .free:
             return Transform(
                 position: F3(q[qs], q[qs + 1], q[qs + 2]),
                 rotation: Quat(
@@ -882,16 +882,14 @@ public final class SteelCPUSolver {
                         .twistTranslated(destMinusSource: -anchorLocal)
                     vj = vj + qdWork[ds + a] * jointS[ds + a]
                 }
-            case .d6, .distance:
+            case .d6:
                 let de = Int(model.jointQdStart[j + 1])
                 let cs = Int(model.jointQStart[j])
-                let linearEnd = ds + (type == .distance ? 3 : Int(model.jointD6LinearDofCount[j]))
+                let linearEnd = ds + Int(model.jointD6LinearDofCount[j])
                 let pivot = anchorLocal + rot.act(jointTransform(j, q: state.q).position)
                 var chain = rot
                 for d in ds..<de {
-                    var basis = F3.zero
-                    basis[(d - ds) % 3] = 1
-                    let localAxis = type == .d6 ? model.solveAxis(d) : basis
+                    let localAxis = model.solveAxis(d)
                     if d < linearEnd {
                         let axis = rot.act(localAxis)
                         jointS[d] = SpatialVector(lin: axis, ang: .zero)
@@ -899,10 +897,8 @@ public final class SteelCPUSolver {
                     } else {
                         let axis = chain.act(localAxis)
                         jointS[d] = SpatialVector(lin: simd_cross(axis, -pivot), ang: axis)
-                        if type == .d6 {
-                            angularBias += simd_cross(vj.ang, axis * qdWork[d])
-                            chain *= Quat(angle: state.q[cs + d - ds], axis: localAxis)
-                        }
+                        angularBias += simd_cross(vj.ang, axis * qdWork[d])
+                        chain *= Quat(angle: state.q[cs + d - ds], axis: localAxis)
                     }
                     vj = vj + qdWork[d] * jointS[d]
                 }
@@ -978,7 +974,7 @@ public final class SteelCPUSolver {
         let slide: F3
         if type == .prismatic {
             slide = joint.rotation.act(model.jointAxis[j]) * state.q[Int(model.jointQStart[j])]
-        } else if type == .d6 || type == .distance {
+        } else if type == .d6 {
             slide = joint.rotation.act(jointTransform(j, q: state.q).position)
         } else {
             slide = .zero
@@ -1080,7 +1076,7 @@ public final class SteelCPUSolver {
                 let linear =
                     type == .revolute || type == .ball
                     ? simd_cross(s.ang, childArm)
-                    : (type == .free || type == .d6 || type == .distance) ? s.lin + simd_cross(s.ang, comLocal) : s.lin
+                    : (type == .free || type == .d6) ? s.lin + simd_cross(s.ang, comLocal) : s.lin
                 tau[d] = -(simd_dot(linear, f.lin) + simd_dot(s.ang, f.ang)) + state.appliedTau[d]
             }
             if parent >= 0 {

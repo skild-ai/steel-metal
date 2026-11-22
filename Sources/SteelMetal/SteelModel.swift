@@ -18,7 +18,6 @@ public enum SteelJointType: Int32, Sendable {
     case free = 3
     case ball = 4
     case d6 = 5
-    case distance = 6
 
     var hasScalarCoordinates: Bool { self == .revolute || self == .prismatic || self == .d6 }
 
@@ -27,7 +26,7 @@ public enum SteelJointType: Int32, Sendable {
         switch self {
         case .prismatic, .revolute: return 1
         case .fixed, .d6: return 0
-        case .free, .distance: return 7
+        case .free: return 7
         case .ball: return 4
         }
     }
@@ -36,7 +35,7 @@ public enum SteelJointType: Int32, Sendable {
         switch self {
         case .prismatic, .revolute: return 1
         case .fixed, .d6: return 0
-        case .free, .distance: return 6
+        case .free: return 6
         case .ball: return 3
         }
     }
@@ -838,10 +837,10 @@ public struct SteelModel: Sendable {
     public internal(set) var kineticFlowsDisabled = false
     /// Newton replaces each prescribed DOF's authored armature during the solve.
     static let prescribedArmature: Float = 1e10
-    /// Original rotor and dry/load friction for a prescribed DOF, restored on release.
-    var prescribedDOFProperties: [Int: F3] = [:]
-    var initiallyElidedBodies: Set<Int> = []
 
+    func closureIsInitiallyEnabled(_ index: Int) -> Bool {
+        !closureEnabled.indices.contains(index) || closureEnabled[index]
+    }
 
     func jointIsPrescribed(_ joint: Int) -> Bool { bodyMotionParameters[Int(jointChild[joint])].w != 0 }
 
@@ -865,18 +864,8 @@ public struct SteelModel: Sendable {
             }
         }
         if hasPrescribed {
-            let candidates = kinematicArticulations
-            let retainedWorlds = Set(candidates.indices.compactMap {
-                !candidates[$0] && articulationDofCount[$0] > 0 ? articulationWorld[$0] : nil
-            })
-            for a in candidates.indices where candidates[a] && retainedWorlds.contains(articulationWorld[a]) {
-                copy.initiallyElidedBodies.insert(Int(jointChild[Int(articulationJointStart[a])]))
-            }
             for j in 0..<jointCount where jointIsPrescribed(j) {
                 for d in Int(jointQdStart[j])..<Int(jointQdStart[j + 1]) {
-                    if copy.prescribedDOFProperties[d] == nil {
-                        copy.prescribedDOFProperties[d] = F3(armature[d], jointFriction[d], jointFrictionLoadCoefficient[d])
-                    }
                     copy.armature[d] = Self.prescribedArmature
                     copy.jointFriction[d] = 0
                     copy.jointFrictionLoadCoefficient[d] = 0
@@ -1258,7 +1247,7 @@ public struct SteelModel: Sendable {
                         initialTargetVel.append(joint.targetVelocity)
                         effortLimit.append(joint.effortLimit)
                         clampsExplicitDriveEffort.append(joint.clampsExplicitDriveEffort)
-                        let constrained = nqd == 1 || joint.type == .d6 || (joint.type == .distance && k == 0)
+                        let constrained = nqd == 1 || joint.type == .d6
                         limitLower.append(constrained ? joint.limitLower : -.infinity)
                         limitUpper.append(constrained ? joint.limitUpper : .infinity)
                         velocityLimit.append(constrained ? joint.velocityLimit : .infinity)
@@ -1269,7 +1258,6 @@ public struct SteelModel: Sendable {
                     case .fixed: break
                     case .ball: initialQ.append(contentsOf: [0, 0, 0, 1])
                     case .d6: initialQ.append(contentsOf: Array(repeating: 0, count: nq))
-                    case .distance: initialQ.append(contentsOf: [0, 0, 0, 0, 0, 0, 1])
                     case .free:
                         let t = joint.parentAnchor
                         initialQ.append(contentsOf: [

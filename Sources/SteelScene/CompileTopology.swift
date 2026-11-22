@@ -202,7 +202,7 @@ extension CompileBuilder {
         let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
         let loc = "joints[\(j)] (\(d.joints[j].name))"
         if type == .d6 { return (0, 0) }
-        if type == .free || type == .distance || type == .fixed {
+        if type == .free || type == .fixed {
             if k.contains(where: { $0 != 0 }) {
                 try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint")
             }
@@ -233,7 +233,7 @@ extension CompileBuilder {
             if dof.friction != 0 || dof.frictionLoadCoefficient != 0 {
                 guard dof.friction.isFinite, dof.friction >= 0,
                       dof.frictionLoadCoefficient.isFinite, dof.frictionLoadCoefficient >= 0,
-                      type != .free, type != .distance, type != .fixed else {
+                      type != .free, type != .fixed else {
                     throw fail(
                         .jointFriction, "\(loc).dofs[\(k)].friction",
                         "joint friction \(dof.friction) on a \(type) dof; finite non-negative friction is accepted on prismatic, revolute, ball and D6 dofs"
@@ -249,17 +249,13 @@ extension CompileBuilder {
                 model.passiveStiffness[fd] = Float(dof.passiveStiffness)
                 model.springReference[fd] = Float(dof.springReference)
             }
-            if type == .distance && k == 0 {
-                model.limitLower[fd] = dof.lower >= 0 ? Float(dof.lower) : -.infinity
-                model.limitUpper[fd] = dof.upper >= 0 ? Float(dof.upper) : .infinity
-            }
             if !scalar {
                 if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
                     try report(
                         .multiDofDrive, "\(loc).dofs[\(k)].drive",
                         "drive on a \(type) dof; the solver drives revolute and prismatic dofs only")
                 }
-                if dof.isLimited && type != .fixed && !(type == .distance && k == 0) {
+                if dof.isLimited && type != .fixed {
                     try report(
                         .multiDofLimit, "\(loc).dofs[\(k)]",
                         "finite limit on a \(type) dof; the solver limits single-dof joints only")

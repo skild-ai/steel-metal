@@ -60,7 +60,7 @@ extension SteelState {
         // produce invalid inertia even though every input component is finite.
         for joint in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[joint])!
-            guard type == .ball || type == .free || type == .distance else { continue }
+            guard type == .ball || type == .free else { continue }
             let start = Int(model.jointQStart[joint]) + (type == .ball ? 0 : 3)
             let squared = (start..<(start + 4)).reduce(0.0) {
                 $0 + Double(q[$1]) * Double(q[$1])

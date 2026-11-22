@@ -43,7 +43,7 @@ final class SteelLinkedFlow {
             guard
                 !joints.contains(where: {
                     let type = SteelJointType(rawValue: model.jointType[$0])
-                    return type == .d6 || type == .distance || (type == .free && model.jointParent[$0] >= 0)
+                    return type == .d6 || (type == .free && model.jointParent[$0] >= 0)
                 })
             else { return false }
             return joints.contains {

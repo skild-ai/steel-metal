@@ -354,62 +354,6 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
             occupied[base + j] = 0;
 }
 
-// Selected worlds restart from GPU-owned templates. Mask is consumed only after
-// coordinates, controls and every persistent constraint history are reset.
-kernel void contact_reset_worlds(constant uint* p [[buffer(0)]],
-                                 device uint* mask [[buffer(1)]],
-                                 const device float* initialQ [[buffer(2)]],
-                                 const device float* initialQd [[buffer(3)]],
-                                 const device float* initialControls [[buffer(4)]],
-                                 device float* q [[buffer(5)]],
-                                 device float* qd [[buffer(6)]],
-                                 device float* controls [[buffer(7)]],
-                                 device uint* occupied [[buffer(8)]],
-                                 device float* warm [[buffer(9)]],
-                                 device uint* anchors [[buffer(10)]],
-                                 const device int* closureWorldStart [[buffer(11)]],
-                                 device uint4* closures [[buffer(12)]],
-                                 device float* rowLambda [[buffer(13)]],
-                                 device float* positionLambda [[buffer(14)]],
-                                 device uint* kineticFailed [[buffer(15)]],
-                                 device float* kineticInterval [[buffer(16)]],
-                                 uint world [[thread_position_in_grid]]) {
-    if (mask[world] == 0)
-        return;
-    uint nq = p[0], nd = p[1], totalDofs = p[2], capacity = p[3], rows = p[4];
-    for (uint i = world * nq; i < (world + 1) * nq; ++i)
-        q[i] = initialQ[i];
-    for (uint i = world * nd; i < (world + 1) * nd; ++i) {
-        qd[i] = initialQd[i];
-        for (uint block = 0; block < 3; ++block)
-            controls[block * totalDofs + i] = initialControls[block * totalDofs + i];
-    }
-    for (uint pair = world * capacity; pair < (world + 1) * capacity; ++pair) {
-        occupied[pair] = 0;
-        for (uint i = 0; i < WARM_ROWS; ++i)
-            warm[pair * WARM_ROWS + i] = 0;
-        for (uint i = 0; i < ANCHOR_WORDS; ++i)
-            anchors[pair * ANCHOR_WORDS + i] = 0;
-    }
-    for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
-        uint base = closures[c * CLOSURE_WORDS].w;
-        for (uint i = 0; i < 6; ++i)
-            warm[base + i] = 0;
-        // Word 5 carries the compiled "starts released" flag: a reserved
-        // runtime slot must stay released across a world reset.
-        closures[c * CLOSURE_WORDS + 4].z = closures[c * CLOSURE_WORDS + 5].w;
-    }
-    for (uint i = world * rows; i < (world + 1) * rows; ++i) {
-        rowLambda[i] = 0;
-        positionLambda[i] = 0;
-    }
-    for (uint art = world * p[5]; art < (world + 1) * p[5]; ++art) {
-        kineticFailed[art] = 0;
-        kineticInterval[art] = 0;
-    }
-    mask[world] = 0;
-}
-
 // World count is small relative to contact/row work. A bounded device scan
 // keeps counts off the host and restores the existing compact solver ABI.
 kernel void contact_world_prefix(constant PrepareParams& p [[buffer(0)]],

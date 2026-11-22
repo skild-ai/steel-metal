@@ -268,7 +268,6 @@ public enum ColoredScenePacker {
         var loopJoints: [Int] = []
         var freeRoots: [ColoredPackedScene.FreeRoot] = []
         var independentFreeJoints: [Int] = []
-        var prescribedProperties: [Int: SIMD3<Float>] = [:]
         let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
         let velocityLimitsEnabled = options.jointVelocityLimits
 
@@ -302,10 +301,6 @@ public enum ColoredScenePacker {
                 let dof = dofs.count, coordinate = initialCoordinates.count
                 let scalar = type == JointType.revolute || type == JointType.prismatic || type == JointType.d6
                 for source in joint.dofs {
-                    if isKinematic(body) {
-                        prescribedProperties[dofs.count] = SIMD3(Float(source.armature), jointFrictionEnabled ? Float(source.friction) : 0,
-                            jointFrictionEnabled && (scalar || type == JointType.ball) ? Float(source.frictionLoadCoefficient) : 0)
-                    }
                     dofs.append(
                         Dof(
                             armature: isKinematic(body) ? Double(SteelModel.prescribedArmature) : source.armature,
@@ -1154,7 +1149,7 @@ public enum ColoredScenePacker {
             "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords), "AVCOUNT": Double(anchorRecords),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
             "F_FR_MUR": freeRolling,
-            "JFL": dofs.contains { $0.loadCoefficient > 0 } || prescribedProperties.values.contains { $0.z > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
+            "JFL": dofs.contains { $0.loadCoefficient > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
             "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
             "PYRAMID": options.pyramidalAngularCone ? 1 : 0, "CO": Double(complianceOffset),
             "COMPL": compliance ? 1 : 0,

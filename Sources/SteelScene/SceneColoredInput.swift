@@ -9,7 +9,7 @@ import SteelMetal
 /// hulls, and spheres and capsules as their analytic form next to a hull that bounds them.
 extension SceneCompiler {
     public static func coloredInput(_ source: SceneDescription) throws -> ColoredSceneInput {
-        let description = try source.resolvingPassthroughBodies()
+        let description = source.resolvingPassthroughBodies()
         let builder = CompileBuilder(description: description, options: SceneCompileOptions())
         do { try description.validate() } catch let error as SceneDescriptionError {
             throw builder.fail(.malformed, error.path, error.message)
@@ -140,7 +140,7 @@ extension SceneCompiler {
                       offset: mimic.offset, ratio: mimic.scale, enabled: entry.enabled))
         }
 
-        for (i, source) in description.shapes.enumerated() {
+        for source in description.shapes {
             let body = source.body ?? -1, friction = source.material.friction, frame = pose(source.pose)
             func hullShape(_ geometry: ColoredSceneInput.Geometry, _ hull: ConvexHull) -> ColoredSceneInput.Shape {
                 var shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: geometry, friction: friction)

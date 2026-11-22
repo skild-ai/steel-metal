@@ -90,17 +90,14 @@ def four_bar(mode, worlds, active):
             end_b = p[:, 2, :3] + rotate(r[:, 2], np.array([0, 0, -.1]))
             gaps.append(np.linalg.norm(end_a - end_b, axis=1))
             rocker_angles.append(q[:, 2].copy())
-            if active:
-                reference_errors.append(float(np.max(np.abs(q - reference[(frame + 1) * SUBSTEPS, :3]))))
+            reference_errors.append(float(np.max(np.abs(q - reference[(frame + 1) * SUBSTEPS, :3]))))
         result = step_samples(sim, 180, lambda frame: None, observe)
         gap = float(np.max(gaps))
         rocker = float(np.min(rocker_angles[-1]))
-        result.update(max_anchor_gap_m=gap, final_rocker_rad=rocker)
-        if active:
-            result["max_joint_reference_error_rad"] = max(reference_errors)
+        result.update(max_anchor_gap_m=gap, final_rocker_rad=rocker,
+                      max_joint_reference_error_rad=max(reference_errors))
         # 2 mm closure and 0.3 rad passive travel follow Newton's own functional checks.
-        result["passed"] = bool(np.isfinite(gaps).all() and (gap < .002 and rocker > .3
-                                if active else gap > .03 and abs(rocker) < .01))
+        result["passed"] = bool(np.isfinite(gaps).all() and gap < .002 and rocker > .3)
         return result
 
 

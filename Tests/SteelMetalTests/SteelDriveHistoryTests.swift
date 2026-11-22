@@ -38,7 +38,7 @@ final class SteelDriveHistoryTests: XCTestCase {
                     bytes: source.contents(),
                     length: source.length, options: .storageModeShared))
         }
-        let initialQ = try copy(gpu.bQ), initialQd = try copy(gpu.bQd), controls = try copy(gpu.bControls)
+        let initialQ = try copy(gpu.bQ), initialQd = try copy(gpu.bQd)
         let empty = RigidContactStream(capacity: 1)
         try gpu.run(steps: 1, dt: 0.004, contacts: empty)
         let mask = try XCTUnwrap(gpu.device.makeBuffer(length: 12, options: .storageModeShared))
@@ -47,12 +47,13 @@ final class SteelDriveHistoryTests: XCTestCase {
         values[1] = 1
         values[2] = 0
         let preparation = try SteelDeviceContactPreparation(solver: gpu)
+        let ops = try SteelResidentWorldOps(solver: gpu, preparation: preparation, resetQ: initialQ, resetQd: initialQd)
         let queue = try XCTUnwrap(gpu.device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        preparation.encodeReset(
-            mask: mask, initialQ: initialQ, initialQd: initialQd,
-            initialControls: controls, into: encoder)
+        ops.encodeClear(
+            ops.templates + ops.history, mask: mask, worlds: 3, stamp: gpu.stepCount,
+            consumeMask: true, into: encoder)
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()

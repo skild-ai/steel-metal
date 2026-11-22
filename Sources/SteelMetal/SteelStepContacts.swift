@@ -144,7 +144,7 @@ extension SteelMetalSolver {
             // External resident streams carry the live GPU pair count in buffer(0); pass detectionInterval in config.w.
             // Built-in contacts already scaled buffer(0)'s dt by detectionInterval before dispatch.
             var config = SIMD4<Int32>(records == nil ? 0 : 1, Int32(model.contactBodyOfShape.count),
-                                      Int32(externalMaterialWorldStride), Int32(records == nil ? 1 : detectionInterval))
+                                      0, Int32(records == nil ? 1 : detectionInterval))
             encoder.setBytes(&config, length: MemoryLayout<SIMD4<Int32>>.stride, index: 11)
             dispatchPairs(kernel)
         }
@@ -162,13 +162,13 @@ extension SteelMetalSolver {
             }
             if let adhesion = bModel["shapeAdhesion"] {
                 bind([adhesion], from: 13)
-                var layout = SIMD2(UInt32(model.contactBodyOfShape.count), externalMaterialWorldStride)
+                var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
                 encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 14)
             }
             if !observables.isEmpty { bind([bRowBlockMeta], from: 15) }
             if let angular = bModel["shapeAngularFriction"] {
                 bind([angular], from: 16)
-                var layout = SIMD2(UInt32(model.contactBodyOfShape.count), externalMaterialWorldStride)
+                var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
                 encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 17)
             }
             dispatchPairs(externalContacts)

@@ -21,9 +21,6 @@ extension ColoredSceneInput {
         guard model.worldCount == 1 else {
             throw ColoredSceneError.unsupported("\(model.worldCount) worlds; it runs one")
         }
-        guard !model.jointType.contains(SteelJointType.distance.rawValue) else {
-            throw ColoredSceneError.unsupported("distance joints")
-        }
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
@@ -94,7 +91,6 @@ extension ColoredSceneInput {
             case .free: kind = .free
             case .ball: kind = .ball
             case .d6: kind = .d6
-            case .distance: throw ColoredSceneError.unsupported("distance joints")
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(

@@ -94,10 +94,16 @@ struct SteelCollisionPipeline {
             identities.append(RigidContactShapeIdentity(shape: Int32(shapes.count), world: -1))
             contactBodies.append(-1)
         }
-        let filter = RigidCollisionFilter(
-            excludedShapePairs: (0..<worlds).flatMap { w in
-                builder.filters.map { SIMD2(Int32(w * shapes.count + $0.0), Int32(w * shapes.count + $0.1)) }
-            })
+        let shapeCount = shapes.count
+        var excludedShapePairs: [SIMD2<Int32>] = []
+        excludedShapePairs.reserveCapacity(worlds * builder.filters.count)
+        for w in 0..<worlds {
+            let base = w * shapeCount
+            for pair in builder.filters {
+                excludedShapePairs.append(SIMD2(Int32(base + pair.0), Int32(base + pair.1)))
+            }
+        }
+        let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
         do {
             producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, filter: filter)
             try producer.configureRigidContactExport(

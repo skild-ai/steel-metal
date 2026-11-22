@@ -4,16 +4,6 @@
 #endif
 using namespace metal;
 
-#ifndef STEEL_EXPERIMENT
-#define STEEL_EXPERIMENT 0
-#endif
-
-#if !STEEL_FACTOR_ROWS                                                                                                 \
-    && (STEEL_EXPERIMENT == 60 || STEEL_EXPERIMENT == 61 || STEEL_EXPERIMENT == 68 || STEEL_EXPERIMENT == 69           \
-        || STEEL_EXPERIMENT == 70)
-#error Inline row experiments require STEEL_FACTOR_ROWS
-#endif
-
 #ifndef STEEL_HAS_LINKED_FLOW
 #define STEEL_HAS_LINKED_FLOW 0
 #endif
@@ -74,7 +64,6 @@ constant constexpr int JOINT_FIXED = 2;
 constant constexpr int JOINT_FREE = 3;
 constant constexpr int JOINT_BALL = 4;
 constant constexpr int JOINT_D6 = 5;
-constant constexpr int JOINT_DISTANCE = 6;
 
 inline bool steel_scalar_dofs(int type) {
 #if STEEL_HAS_GENERAL_JOINTS
@@ -350,8 +339,6 @@ inline float4 steel_axis_rotation(float3 axis, float angle) {
 inline float3 steel_general_translation(constant Params& P, const device int* topo,
     const device float4* axes, const device float* q, int j) {
     int cs = T_JQS(j), ds = T_JQD(j);
-    if (T_JT(j) == JOINT_DISTANCE)
-        return float3(q[cs], q[cs + 1], q[cs + 2]);
     float3 translation = 0;
     for (int k = 0; k < int(axes[j].w); ++k)
         translation += axes[P.jointCount + ds + k].xyz * q[cs + k];
@@ -365,22 +352,18 @@ inline void steel_general_motion(constant Params& P, const device int* topo,
     XForm frame, float3 origin, device float* motionSubspace,
     thread float3& linear, thread float3& angular, thread float3& slide, thread float3& angularBias) {
     int ds = T_JQD(j), de = T_JQD(j + 1), cs = T_JQS(j);
-    bool isD6 = T_JT(j) == JOINT_D6;
-    int linearEnd = ds + (isD6 ? int(axes[j].w) : 3);
+    int linearEnd = ds + int(axes[j].w);
     float3 pivot = frame.p.xyz - origin + qrot(frame.q, steel_general_translation(P, topo, axes, q, j));
     float4 rotation = frame.q;
     for (int d = ds; d < de; ++d) {
-        int k = (d - ds) % 3;
-        float3 basis = isD6 ? axes[P.jointCount + d].xyz : float3(k == 0, k == 1, k == 2);
+        float3 basis = axes[P.jointCount + d].xyz;
         float3 axis = qrot(rotation, basis);
         float3 a = 0, v = axis;
         if (d >= linearEnd) {
             a = axis;
             v = cross(a, -pivot);
-            if (isD6) {
-                angularBias += cross(angular, axis * qd[d]);
-                rotation = qmul(rotation, steel_axis_rotation(basis, q[cs + d - ds]));
-            }
+            angularBias += cross(angular, axis * qd[d]);
+            rotation = qmul(rotation, steel_axis_rotation(basis, q[cs + d - ds]));
             angular += a * qd[d];
         } else {
             slide += v * qd[d];
@@ -417,7 +400,7 @@ inline float3 steel_child_com_offset(int j,
         arm += qrot(rotation, axes[j].xyz) * q[T_JQS(j)];
     }
 #if STEEL_HAS_GENERAL_JOINTS
-    else if (type == JOINT_D6 || type == JOINT_DISTANCE) {
+    else if (type == JOINT_D6) {
         float4 rotation = parent >= 0 ? qmul(poses[parent].q, xp[j].q) : xp[j].q;
         arm += qrot(rotation, steel_general_translation(P, topo, axes, q, j));
     }
@@ -460,10 +443,7 @@ inline void steel_forward_poses(constant Params& P,
             xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
         }
 #if STEEL_HAS_GENERAL_JOINTS
-        else if (t == JOINT_DISTANCE) {
-            xj.p = float4(steel_general_translation(P, topo, jointAxis, q, j), 0);
-            xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
-        } else if (t == JOINT_D6) {
+        else if (t == JOINT_D6) {
             int ds = T_JQD(j);
             xj.p = float4(steel_general_translation(P, topo, jointAxis, q, j), 0);
             for (int d = ds + int(jointAxis[j].w); d < T_JQD(j + 1); ++d)
@@ -721,7 +701,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 
 #if STEEL_HAS_GENERAL_JOINTS
         float3 slideVelocity = 0, angularBias = 0;
-        if (t == JOINT_D6 || t == JOINT_DISTANCE) {
+        if (t == JOINT_D6) {
             float3 vl = 0, wl = 0;
             steel_general_motion(P, topo, jointAxis, q, qdWork, j, xwpj, origin, jointS,
                 vl, wl, slideVelocity, angularBias);
@@ -938,7 +918,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                                     : type == JOINT_FREE ? float3(S[0], S[1], S[2]) + cross(angular, comLocal)
                                                          : float3(S[0], S[1], S[2]);
 #if STEEL_HAS_GENERAL_JOINTS
-                    if (type == JOINT_D6 || type == JOINT_DISTANCE)
+                    if (type == JOINT_D6)
                         linear += cross(angular, comLocal);
 #endif
                     tauLocal[d - dofBase] = -(dot(linear, force) + dot(angular, torque)) + S_TAU(d);
@@ -1375,7 +1355,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
             v = cross(w, origin - frame.p.xyz);
         }
 #if STEEL_HAS_GENERAL_JOINTS
-        else if (t == JOINT_D6 || t == JOINT_DISTANCE) {
+        else if (t == JOINT_D6) {
             float3 slide = 0, angularBias = 0;
             steel_general_motion(P, topo, jointAxis, q, qd, j, frame, origin, nullptr,
                 v, w, slide, angularBias);
@@ -1813,8 +1793,7 @@ kernel void steel_update_sleep(
     for (int pair = firstPair; pair < endPair; ++pair) {
         const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
         const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
-        constexpr bool sampleA = false, sampleB = false;
-        if (p.sleepSkipConstraints && !sampleA && !sampleB && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
+        if (p.sleepSkipConstraints && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
             uint witnessMask = 0;
             for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
                 if (staged[pair].contacts[slot].normal.w != 0) witnessMask |= 1u << slot;
@@ -3090,40 +3069,23 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
     // 1. joint position limits
     for (int j = worldJointStart[w]; j < worldJointStart[w + 1]; j++) {
         int t = jointType[j];
-#if STEEL_HAS_GENERAL_JOINTS
-        bool distance = t == JOINT_DISTANCE;
-#else
-        constexpr bool distance = false;
-#endif
-        if (!steel_scalar_dofs(t) && !distance)
+        if (!steel_scalar_dofs(t))
             continue;
         int ds = jointQdStart[j], cs = jointQStart[j];
-        float3 normal = 0;
-        float radius = 0, radialSpeed = 0;
-        if (distance) {
-            float3 separation = float3(q[cs], q[cs + 1], q[cs + 2]);
-            float3 speed = float3(vHat[ds], vHat[ds + 1], vHat[ds + 2]);
-            radius = length(separation);
-            float norm = length(speed);
-            normal = radius > 1e-8f ? separation / radius : norm > 1e-8f ? speed / norm : float3(1, 0, 0);
-            radialSpeed = dot(normal, speed);
-        }
         int art = jointArticulation[j];
         int artBase = artDofStart[art];
         int artWidth = artDofCount[art];
-        bool zeroDistance = distance && dofParams[6 * P.dofCount + ds] == 0.0f;
-        bool radialLimit = distance && !zeroDistance;
-        int de = distance ? ds + (zeroDistance ? 3 : 1) : steel_scalar_end(ds, jointQdStart[j + 1]);
+        int de = steel_scalar_end(ds, jointQdStart[j + 1]);
         for (int d = ds; d < de; ++d) {
-            float qv = radialLimit ? radius : q[cs + d - ds];
-            float lower = zeroDistance ? 0.0f : dofParams[5 * P.dofCount + d];
-            float upper = zeroDistance ? 0.0f : dofParams[6 * P.dofCount + d];
+            float qv = q[cs + d - ds];
+            float lower = dofParams[5 * P.dofCount + d];
+            float upper = dofParams[6 * P.dofCount + d];
             // Newton's speed-aware gate (infinite gap: every finite limit).
-            float speed = radialLimit ? radialSpeed : vHat[d];
+            float speed = vHat[d];
             float reach = P.limitGap + (P.limitSpeedScale > 0 ? P.limitSpeedScale * P.dt * fabs(speed) : 0.0f);
             for (int side = 0; side < 2; side++) {
                 float bound = side == 0 ? lower : upper;
-                if (!isfinite(bound) || (radialLimit && (side == 0 ? bound <= 0 : bound < 0)))
+                if (!isfinite(bound))
                     continue;
                 float phi = side == 0 ? qv - lower : upper - qv;
                 if (isfinite(reach) && phi > reach)
@@ -3135,14 +3097,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                 int gi = w * MAX_ROWS + count;
                 rowBlockMeta[gi * 8 + 0] = artBase;
                 rowBlockMeta[gi * 8 + 1] = artWidth;
-                device float* entries = J + count * ROW_STRIDE + d - artBase;
-                float sign = side == 0 ? 1.0f : -1.0f;
-                if (radialLimit) {
-                    for (int k = 0; k < 3; ++k)
-                        entries[k] = sign * normal[k];
-                } else {
-                    entries[0] = sign;
-                }
+                J[count * ROW_STRIDE + d - artBase] = side == 0 ? 1.0f : -1.0f;
                 rowType[gi] = ROW_JOINT_LIMIT;
                 rowPhi[gi] = phi;
                 count++;
@@ -6862,23 +6817,8 @@ inline void steel_solve_tangents(int first,
     float radius = friction * normal;
     float2 residualToSolve = sliding ? float2(velocity[0], velocity[1]) : solveResidual;
     float2 b = P.omega * residualToSolve - float2(k00 * old[0] + k01 * old[1], k01 * old[0] + k11 * old[1]);
-#if STEEL_EXPERIMENT == 50
-    // measurement: unconstrained 2x2 step scaled onto the disk, no Newton search
-    float2 candidate = 0;
-    {
-        float det = max(k00 * k11 - k01 * k01, 1e-30f);
-        float2 free = float2(-k11 * b.x + k01 * b.y, k01 * b.x - k00 * b.y) / det;
-        float len = length(free);
-        candidate = len > radius ? free * (radius / max(len, 1e-30f)) : free;
-    }
-#else
     float2 candidate = steel_friction_disk(k00, k11, k01, b, radius);
-#endif
-#if STEEL_EXPERIMENT == 51
-    if (false) {
-#else
     if ((as_type<uint>(rowContactFlags[g1]) & CONTACT_STARTED_SLIDING) != 0) {
-#endif
         int base = P.worldCount * MAX_ROWS + normalGlobal;
         float2 start = float2(rowContactFlags[base], rowContactFlags[base + 1]);
         float2 free =
@@ -6891,14 +6831,10 @@ inline void steel_solve_tangents(int first,
     if (lane == 0) {
         rowLambda[g0] = candidate[0];
         rowLambda[g1] = candidate[1];
-#if STEEL_EXPERIMENT == 52
-        if (false) {
-#else
         if (materialAnchor) {
-#endif
             if (recordPointHistory)
                 steel_record_point_sticking(patchAnchors[anchorIndex], warmId, normal, sliding);
-        } else if (sliding && anchorIndex >= 0 && STEEL_EXPERIMENT != 52) {
+        } else if (sliding && anchorIndex >= 0) {
             patchAnchors[anchorIndex].meta.y = 1u;
         }
     }
@@ -7692,60 +7628,6 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 #undef STEEL_UNIT_OUT
 }
 
-#if (STEEL_EXPERIMENT >= 30 && STEEL_EXPERIMENT <= 32) || (STEEL_EXPERIMENT >= 40 && STEEL_EXPERIMENT <= 42)
-// Measurement only: lean unit twins for the additive ladder (Documentation/Modes.md).
-template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RF>
-inline void steel_lean_row(int i, uint w, int dofBase, uint lane, RM meta, RJ rows, RF diag, RF rhs, Lambdas lambda,
-                           Velocity v) {
-    uint gi = w * MAX_ROWS + uint(i);
-#if STEEL_EXPERIMENT == 42
-    float residual = steel_row_dot<Lanes>(int(gi), meta, rows, dofBase, lane, v) + 0.01f;
-    float old = lambda[gi];
-    float neu = max(old - residual * 0.5f, 0.0f);
-#else
-    float residual = steel_row_dot<Lanes>(int(gi), meta, rows, dofBase, lane, v) + rhs[gi];
-    float old = lambda[gi];
-    float neu = max(old - residual / diag[gi], 0.0f);
-#endif
-    if (lane == 0)
-        lambda[gi] = neu;
-    steel_row_add<Lanes>(int(gi), neu - old, meta, rows, dofBase, lane, v);
-    if (Lanes > 1)
-        simdgroup_barrier(STEEL_SOLVE_FENCE);
-}
-template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RF>
-inline void steel_lean_pair(int i, int parent, uint w, int dofBase, uint lane, RM meta, RJ rows, RF diag, RF rhs,
-                            RF mu, Lambdas lambda, Velocity v) {
-    uint g0 = w * MAX_ROWS + uint(i), g1 = g0 + 1;
-#if STEEL_EXPERIMENT == 42
-    float radius = 1.0f;
-    float r0 = steel_row_dot<Lanes>(int(g0), meta, rows, dofBase, lane, v) + 0.01f;
-    float r1 = steel_row_dot<Lanes>(int(g1), meta, rows, dofBase, lane, v) + 0.01f;
-    float2 old = float2(lambda[g0], lambda[g1]);
-    float2 neu = old - float2(r0, r1) * 0.5f;
-#else
-    float radius = max(mu[g0] * lambda[w * MAX_ROWS + uint(parent)], 0.0f);
-    float r0 = steel_row_dot<Lanes>(int(g0), meta, rows, dofBase, lane, v) + rhs[g0];
-    float r1 = steel_row_dot<Lanes>(int(g1), meta, rows, dofBase, lane, v) + rhs[g1];
-    float2 old = float2(lambda[g0], lambda[g1]);
-    float2 neu = old - float2(r0 / diag[g0], r1 / diag[g1]);
-#endif
-    float len = length(neu);
-    if (len > radius)
-        neu *= radius / max(len, 1e-30f);
-    if (lane == 0) {
-        lambda[g0] = neu.x;
-        lambda[g1] = neu.y;
-    }
-    steel_row_add<Lanes>(int(g0), neu.x - old.x, meta, rows, dofBase, lane, v);
-    if (Lanes > 1)
-        simdgroup_barrier(STEEL_SOLVE_FENCE);
-    steel_row_add<Lanes>(int(g1), neu.y - old.y, meta, rows, dofBase, lane, v);
-    if (Lanes > 1)
-        simdgroup_barrier(STEEL_SOLVE_FENCE);
-}
-#endif
-
 #if STEEL_DRIVE_VELOCITY_LIMITS
 // Clamp the driven coordinate through its exact response without changing motor impulse.
 template <int Lanes, typename Velocity, typename RM, typename RJ, typename RY, typename RI>
@@ -7888,117 +7770,6 @@ inline void steel_gs_iterations(int m,
                 if (kind == UNIT_CONTACT_CONE) kind = UNIT_SCALAR;
 #endif
             }
-#endif
-#if STEEL_EXPERIMENT >= 60 && STEEL_EXPERIMENT <= 70
-            // Morph from the inline loop (60) toward the lean helper row, one change a step:
-            // 61 + real rhs and diagonal; 62 + entries through steel_row_open / dot / add handles;
-            // 63 + the plain helpers (entries loaded twice, count read); 64 = 63 with the pair's
-            // second row read after the first's update (as the real pair); 65 = 64 with barriers.
-            for (int r = i; r < i + (kind == UNIT_TANGENTS ? 2 : 1); r++) {
-                uint gr = w * MAX_ROWS + uint(r);
-#if STEEL_EXPERIMENT == 60
-                float2 e[8];
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    e[k] = steel_entry(rowJ, int(gr), k);
-                float dot = 0;
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    dot += e[k].x * v[as_type<uint>(e[k].y)];
-                float old = rowLambda[gr];
-                float neu = max(old - (dot + 0.01f) * 0.5f, 0.0f);
-                rowLambda[gr] = neu;
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    v[as_type<uint>(e[k].y)] += e[k].x * (neu - old);
-#elif STEEL_EXPERIMENT == 61
-                float2 e[8];
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    e[k] = steel_entry(rowJ, int(gr), k);
-                float dot = 0;
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    dot += e[k].x * v[as_type<uint>(e[k].y)];
-                float old = rowLambda[gr];
-                float neu = max(old - (dot + rowRhs[gr]) / rowDiag[gr], 0.0f);
-                rowLambda[gr] = neu;
-#pragma unroll
-                for (int k = 0; k < 8; k++)
-                    v[as_type<uint>(e[k].y)] += e[k].x * (neu - old);
-#elif STEEL_EXPERIMENT == 69 || STEEL_EXPERIMENT == 70
-                float2 e[ROW_BATCH];
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    e[k] = steel_entry(rowJ, int(gr), k);
-                float dot = 0;
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    dot += e[k].x * v[as_type<uint>(e[k].y)];
-#if STEEL_EXPERIMENT == 69
-                int n = rowBlockMeta[gr * 8 + 7];
-                for (int k = ROW_BATCH; k < n; k++) {
-                    float2 x = steel_entry(rowJ, int(gr), k);
-                    dot += x.x * v[as_type<uint>(x.y)];
-                }
-#endif
-                float old = rowLambda[gr];
-                float neu = max(old - (dot + rowRhs[gr]) / rowDiag[gr], 0.0f);
-                rowLambda[gr] = neu;
-#if STEEL_EXPERIMENT == 70
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    e[k] = steel_entry(rowJ, int(gr), k);
-#endif
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    v[as_type<uint>(e[k].y)] += e[k].x * (neu - old);
-#elif STEEL_EXPERIMENT == 68
-                // Inline, one scope, all ROW_BATCH entries (rows are zero-padded to it).
-                float2 e[ROW_BATCH];
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    e[k] = steel_entry(rowJ, int(gr), k);
-                float dot = 0;
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    dot += e[k].x * v[as_type<uint>(e[k].y)];
-                float old = rowLambda[gr];
-                float neu = max(old - (dot + rowRhs[gr]) / rowDiag[gr], 0.0f);
-                rowLambda[gr] = neu;
-#pragma unroll
-                for (int k = 0; k < ROW_BATCH; k++)
-                    v[as_type<uint>(e[k].y)] += e[k].x * (neu - old);
-#else
-                float dot = steel_row_dot<Lanes>(int(gr), rowBlockMeta, rowJ, dofBase, lane, v);
-                float old = rowLambda[gr];
-                float neu = max(old - (dot + rowRhs[gr]) / rowDiag[gr], 0.0f);
-                rowLambda[gr] = neu;
-                steel_row_add<Lanes>(int(gr), neu - old, rowBlockMeta, rowY, dofBase, lane, v);
-#endif
-            }
-            continue;
-#endif
-#if (STEEL_EXPERIMENT >= 30 && STEEL_EXPERIMENT <= 32) || (STEEL_EXPERIMENT >= 40 && STEEL_EXPERIMENT <= 42)
-            if (kind == UNIT_TANGENTS) {
-#if STEEL_EXPERIMENT == 32
-                steel_solve_tangents<Lanes>(i, parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                            rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v,
-                                            lastSweep);
-#else
-                steel_lean_pair<Lanes>(i, parent, w, dofBase, lane, rowBlockMeta, rowJ, rowDiag, rowRhs, rowMu,
-                                       rowLambda, v);
-#endif
-            } else if (kind == UNIT_SCALAR) {
-#if STEEL_EXPERIMENT == 31
-                steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                              rowContactFlags, rowType, rowParent, rowMu, rowLambda, rowStaticMu,
-                                              patchAnchors, v);
-#else
-                steel_lean_row<Lanes>(i, w, dofBase, lane, rowBlockMeta, rowJ, rowDiag, rowRhs, rowLambda, v);
-#endif
-            }
-            continue;
 #endif
             if (kind == UNIT_TANGENTS) {
                 steel_solve_tangents<Lanes>(i, parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
@@ -8827,15 +8598,6 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                 q[cs + d - ds] += positionVelocity[d] * dt;
                 qd[d] = finalVelocity[d];
             }
-        } else if (t == JOINT_DISTANCE) {
-            float3 w = float3(positionVelocity[ds + 3], positionVelocity[ds + 4], positionVelocity[ds + 5]);
-            float4 rotation = steel_rotation_step(P, float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]), w, dt);
-            for (int k = 0; k < 3; ++k)
-                q[cs + k] += positionVelocity[ds + k] * dt;
-            for (int k = 0; k < 4; ++k)
-                q[cs + 3 + k] = rotation[k];
-            for (int k = 0; k < 6; ++k)
-                qd[ds + k] = finalVelocity[ds + k];
 #endif
         } else if (t == JOINT_BALL) {
             float3 w = float3(positionVelocity[ds], positionVelocity[ds + 1], positionVelocity[ds + 2]);

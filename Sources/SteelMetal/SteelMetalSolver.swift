@@ -91,7 +91,6 @@ public final class SteelMetalSolver {
     let hasCompiledVelocityPrescale: Bool
     let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
-    let hasCompiledFrictionLoad: Bool
     var usesPassiveMaterial: Bool
     var prescalesJointVelocities: Bool
     var clampsDrivenVelocities: Bool
@@ -196,8 +195,6 @@ public final class SteelMetalSolver {
     let reduceSupportPolygon: MTLComputePipelineState
     let predictContactsKernel: MTLComputePipelineState?
     let supportsFreeAngularMaterials: Bool
-    /// External shape material tables are shared by every world (stride zero).
-    let externalMaterialWorldStride: UInt32 = 0
     var externalAdhesiveCount = 0, builtinAdhesiveCount = 0
     var reduceContacts: MTLComputePipelineState
     let reductionLibrary: MTLLibrary
@@ -228,9 +225,6 @@ public final class SteelMetalSolver {
     /// Each world's solve units and their count (`steel_solve_plan`).
     let bSolveUnits, bSolveUnitCount: MTLBuffer
     let gsSolve, solvePlan: MTLComputePipelineState
-    /// Measurement only (STEEL_SHADOW=<n>): the solve compiled with STEEL_EXPERIMENT n, run before
-    /// the real one on copies of its inputs, its results discarded.
-    var gsShadow: MTLComputePipelineState?
     /// World-minor copies of the solve's inputs (one world a lane, factor rows): meta, entries,
     /// floats (diag, rhs, mu, static mu), flags, ints (type, parent), impulses.
     var packedRows: [MTLBuffer] = []
@@ -241,7 +235,6 @@ public final class SteelMetalSolver {
     }
     /// steel_gs_solve's indices of the packed rows (meta, entries, floats, flags, ints, impulses).
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
-    var shadowBuffers: [MTLBuffer] = []
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
     let integrate: MTLComputePipelineState
@@ -382,7 +375,6 @@ public final class SteelMetalSolver {
     let updateSleep: MTLComputePipelineState
     private var hadSleepEnabled = false
     var bClosureRowStart, bClosureFactors: MTLBuffer
-    var mimicRecordIndices: [Int] = []
     var bMomentumHistory: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
     var bPairWrench: MTLBuffer
@@ -484,9 +476,6 @@ public final class SteelMetalSolver {
                             constraintFamilies: options.constraintFamilies) : capacity
         if capacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
             throw SteelConfigurationError.unsupported("propagation_constraint_max requires propagation")
-        }
-        if model.jointType.contains(SteelJointType.distance.rawValue) {
-            throw SteelConfigurationError.unsupported("distance joints are not supported")
         }
         let model = model.integrated(by: options.integrator)
         try model.validateContactPatchLeaves()
@@ -693,8 +682,7 @@ public final class SteelMetalSolver {
         let hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
-        let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 } || model.prescribedDOFProperties.values.contains { $0.z > 0 }
-        hasCompiledFrictionLoad = hasJointFrictionLoad
+        let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
         // Reverse Cholesky work grows with ancestor depth. Keep the fused
         // lane for shallow and small trees, and for predictors that also
         // recover transmitted joint loads or correct free-root translation.
@@ -714,9 +702,7 @@ public final class SteelMetalSolver {
             }
         }
         wideMassFactorCount = wideArticulations.count
-        let hasGeneralJoints = model.jointType.contains {
-            $0 == SteelJointType.d6.rawValue || $0 == SteelJointType.distance.rawValue
-        }
+        let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
         // Live drive gains and effort bounds can activate a velocity-limited drive.
         let liveScalarDOFs = options.integrator == .semiImplicitEuler
             && model.jointType.contains { SteelJointType(rawValue: $0)?.hasScalarCoordinates == true }
@@ -732,39 +718,27 @@ public final class SteelMetalSolver {
             && model.contactBodyOfShape.contains { $0 >= 0 && !compoundOwners.insert($0).inserted }
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
-        // The kernels' library, specialized for this model; STEEL_SHADOW builds a variant of it.
-        // Captured by value: the closure must not capture self before every property is set.
-        let makeLibrary = { [
-            adhesive, articulatedContactResponse, capacity, compounds, cooperativeLambdaBytes, dev,
-            dynamicsBlockDofs, dynamicsCentroidal, dynamicsDofs, dynamicsJoints, dynamicsWorldDofs,
-            factorRows, hasBodyDamping, hasBodyDepenetration, hasBreakableClosures, hasClosureRotors,
-            hasCompiledLimitedDrive, hasCompiledPassiveMaterial, hasGeneralJoints, hasJointFrictionLoad,
-            hasVelocityLimits, linkedEligibility, longestFactorRow, model, observables, options,
-            serialWorldDofs, shapeAngular, supportsPrescription, torsion, useContactTrees, worldLanes
-        ] (experiment: Int) throws -> MTLLibrary in
-            try Self.makeLibrary(
-                device: dev, maxRows: capacity.maxRowsPerWorld,
-                blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
-                dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-                hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
-                hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
-                hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
-                hasBreakableClosures: hasBreakableClosures,
-                hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
-                hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
-                hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
-                hasKinematicRotation: !model.kinematicRotations.isEmpty,
-                hasFreeRotationFlow: model.freeRotationFlows.contains(true),
-                hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
-                hasContactTree: useContactTrees,
-                hasPassiveMaterial: hasCompiledPassiveMaterial,
-                hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
-                hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
-                hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
-                coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
-                worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow, experiment: experiment)
-        }
-        let library = try makeLibrary(0)
+        let library = try Self.makeLibrary(
+            device: dev, maxRows: capacity.maxRowsPerWorld,
+            blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
+            dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
+            hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
+            hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
+            hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
+            hasBreakableClosures: hasBreakableClosures,
+            hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
+            hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
+            hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
+            hasKinematicRotation: !model.kinematicRotations.isEmpty,
+            hasFreeRotationFlow: model.freeRotationFlows.contains(true),
+            hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
+            hasContactTree: useContactTrees,
+            hasPassiveMaterial: hasCompiledPassiveMaterial,
+            hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
+            hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
+            hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
+            coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
+            worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -818,15 +792,6 @@ public final class SteelMetalSolver {
         if serialWorldDofs > 0 && factorRows {
             packRows = try pipeline("steel_pack_rows")
             unpackImpulses = try pipeline("steel_unpack_impulses")
-        }
-        if let shadow = ProcessInfo.processInfo.environment["STEEL_SHADOW"].flatMap(Int.init), shadow > 0 {
-            if !factorRows && [60, 61, 68, 69, 70].contains(shadow) {
-                throw SteelConfigurationError.unsupported(
-                    "STEEL_SHADOW=\(shadow) requires factor rows; this model uses dense response rows.")
-            }
-            let shadowLibrary = try makeLibrary(shadow)
-            gsShadow = try dev.makeLabeledPipeline(
-                shadowLibrary.makeFunction(name: "steel_gs_solve")!, variant: "shadow \(shadow)")
         }
         copyDofs = try pipeline("steel_copy_dofs")
         integrate = try pipeline("steel_integrate")
@@ -1085,12 +1050,10 @@ public final class SteelMetalSolver {
         if !model.mimicConstraints.isEmpty {
             let dofJoint = model.dofJoint
             var records = [[SIMD4<Int32>]](repeating: [], count: model.worldCount)
-            var locations: [(world: Int, localOffset: Int)] = []
             for mimic in model.mimicConstraints {
                 let follower = Int(dofJoint[mimic.followerDof]), leader = Int(dofJoint[mimic.leaderDof])
                 let a = model.jointArticulation[follower], b = model.jointArticulation[leader]
                 let world = Int(model.articulationWorld[Int(a)])
-                locations.append((world, records[world].count))
                 records[world].append(SIMD4(
                     Int32(mimic.followerDof), Int32(mimic.leaderDof), a, mimic.enabled ? b : ~b))
                 records[world].append(SIMD4(
@@ -1102,7 +1065,6 @@ public final class SteelMetalSolver {
                 table[world] = SIMD4(Int32(table.count), Int32(rows.count / 2), 0, 0)
                 table.append(contentsOf: rows)
             }
-            mimicRecordIndices = locations.map { Int(table[$0.world].x) + $0.localOffset }
             bModel["mimics"] = makeBuf(table)
         }
 
@@ -1297,12 +1259,6 @@ public final class SteelMetalSolver {
                 makeZeros(count: rowsTotal * 2, stride: 4), makeZeros(count: rowsTotal, stride: 4),
             ]
         }
-        if gsShadow != nil {
-            // Impulses, velocity, anchors: what the solve writes.
-            shadowBuffers = [bRowLambda, bVOut, bPatchFrictionAnchor, bRowLambda].map {
-                dev.makeBuffer(length: $0.length, options: .storageModePrivate)!
-            }
-        }
         bRowType = makeZeros(count: rowsTotal, stride: 4)
         bRowParent = makeZeros(count: rowsTotal, stride: 4)
         // Per-world slices: emitted rows, demanded rows, impacts, contact correction.
@@ -1387,8 +1343,7 @@ public final class SteelMetalSolver {
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
-        longestFactorRow: Int = Int.max,
-        experiment: Int = 0
+        longestFactorRow: Int = Int.max
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -1439,7 +1394,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
             + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
-            + "#define STEEL_EXPERIMENT \(experiment)\n"
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
             + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
@@ -2937,7 +2891,7 @@ public final class SteelMetalSolver {
                               contactStream?.manifolds.records.points ?? bExternalRecords,
                               M("torsionRadii"), M("externalTorsionRadii")]
                 for (index, buffer) in inputs.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
-                var layout = SIMD2(Int32(contactStream == nil ? -1 : model.contactBodyOfShape.count), Int32(externalMaterialWorldStride))
+                var layout = SIMD2(Int32(contactStream == nil ? -1 : model.contactBodyOfShape.count), Int32(0))
                 enc.setBytes(&layout, length: MemoryLayout<SIMD2<Int32>>.stride, index: 8)
                 let rows = [M("bodyAngularFriction"), M("torsionWitnesses"), bRowCount, bRowType, bRowParent,
                             bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest, bRowTargetVel, bRowBodies,
@@ -3061,16 +3015,6 @@ public final class SteelMetalSolver {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 return
             }
-            if gsShadow != nil {
-                enc.setComputePipelineState(copyDofs)
-                for (source, copy) in zip([bRowLambda, bVOut, bPatchFrictionAnchor], shadowBuffers) {
-                    enc.setBuffer(source, offset: 0, index: 0)
-                    enc.setBuffer(copy, offset: 0, index: 1)
-                    var words = UInt32(source.length / 4)
-                    enc.setBytes(&words, length: 4, index: 2)
-                    dispatch(enc, copyDofs, threads: Int(words))
-                }
-            }
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
             // The pass's units, with the pass's own parameters.
             enc.setComputePipelineState(solvePlan)
@@ -3089,18 +3033,6 @@ public final class SteelMetalSolver {
                 enc.setBytes(&regions, length: 4, index: 18)
                 dispatch(enc, packRows, threads: model.worldCount * maxRows)
                 for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
-                if gsShadow != nil {
-                    // The shadow's own copy of the packed impulses.
-                    enc.setComputePipelineState(copyDofs)
-                    enc.setBuffer(packedRows[5], offset: 0, index: 0)
-                    enc.setBuffer(shadowBuffers[3], offset: 0, index: 1)
-                    var words = UInt32(packedRows[5].length / 4)
-                    enc.setBytes(&words, length: 4, index: 2)
-                    dispatch(enc, copyDofs, threads: Int(words))
-                    enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
-                    enc.setBuffer(packedRows[0], offset: 0, index: Self.packedRowIndices[0])
-                    enc.setBuffer(packedRows[1], offset: 0, index: Self.packedRowIndices[1])
-                }
             }
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
             enc.setBuffer(bRowCount, offset: 0, index: 3)
@@ -3127,17 +3059,6 @@ public final class SteelMetalSolver {
             enc.setBuffer(bSolveUnits, offset: 0, index: 25)
             enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
             if let bMomentumHistory { enc.setBuffer(bMomentumHistory, offset: 0, index: packRows == nil ? 17 : 4) }
-            if let gsShadow {
-                enc.setBuffer(shadowBuffers[0], offset: 0, index: 11)
-                enc.setBuffer(shadowBuffers[1], offset: 0, index: 12)
-                enc.setBuffer(shadowBuffers[2], offset: 0, index: 16)
-                if packRows != nil { enc.setBuffer(shadowBuffers[3], offset: 0, index: Self.packedRowIndices[5]) }
-                dispatchSolve(gsShadow)
-                if packRows != nil { enc.setBuffer(packedRows[5], offset: 0, index: Self.packedRowIndices[5]) }
-                enc.setBuffer(bRowLambda, offset: 0, index: 11)
-                enc.setBuffer(bVOut, offset: 0, index: 12)
-                enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
-            }
             dispatchSolve(gsSolve)
             if let unpackImpulses {
                 enc.setComputePipelineState(unpackImpulses)

@@ -301,15 +301,6 @@ extension CompileBuilder {
             let art = Int(model.jointArticulation[j]), world = Int(model.articulationWorld[art])
             let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
             let type = SteelJointType(rawValue: model.jointType[j])
-            if type == .distance {
-                if model.limitUpper[ds] == 0 {
-                    rows[world] += 6
-                } else {
-                    if model.limitLower[ds].isFinite && model.limitLower[ds] > 0 { rows[world] += 1 }
-                    if model.limitUpper[ds].isFinite && model.limitUpper[ds] >= 0 { rows[world] += 1 }
-                }
-                continue
-            }
             if type == .free {
                 let body = Int(model.jointChild[j])
                 if model.articulationJointStart[art + 1] == j + 1 && model.bodyMotionParameters[body].w == 0 {

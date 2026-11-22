@@ -339,7 +339,7 @@ final class SteelResidentWorldOps {
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {
             let type = model.jointType[joint]
-            if type == SteelJointType.free.rawValue || type == SteelJointType.distance.rawValue {
+            if type == SteelJointType.free.rawValue {
                 starts.append(UInt32(model.jointQStart[joint] + 3))
             } else if type == SteelJointType.ball.rawValue {
                 starts.append(UInt32(model.jointQStart[joint]))

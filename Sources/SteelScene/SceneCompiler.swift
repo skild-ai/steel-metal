@@ -51,7 +51,7 @@ public enum SceneCompiler {
             }
         }
         let input = try options.sourceWorld.map { try source.localWorld($0) } ?? source
-        var builder = CompileBuilder(description: try input.resolvingPassthroughBodies(), options: options)
+        var builder = CompileBuilder(description: input.resolvingPassthroughBodies(), options: options)
         builder.issues.append(contentsOf: preIssues)
         return try builder.build()
     }

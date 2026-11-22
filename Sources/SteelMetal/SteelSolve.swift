@@ -1162,8 +1162,7 @@ extension SteelCPUSolver {
         for w in 0..<model.worldCount {
             for i in rowIdentity[w].indices { rowIdentity[w][i] = -1 }
         }
-        for (index, mimic) in model.mimicConstraints.enumerated() {
-            let parameters = mimicParameters(index)
+        for mimic in model.mimicConstraints {
             let follower = mimic.followerDof
             let leader = mimic.leaderDof
             let a = articulationOfDof[follower], b = articulationOfDof[leader]
@@ -1172,46 +1171,32 @@ extension SteelCPUSolver {
             let bSlot = a == b ? 0 : 1
             appendRow(world: world) { r, i in
                 r.type[i] = .mimic
-                guard parameters.enabled else { return }
+                guard mimic.enabled else { return }
                 r.blockStart[i][0] = Int32(aStart)
                 r.blockWidth[i][0] = model.articulationDofCount[a]
                 r.blockStart[i][bSlot] = Int32(bStart)
                 r.blockWidth[i][bSlot] = model.articulationDofCount[b]
                 let base = i * rowStride
                 r.J[base + follower - aStart] = 1
-                r.J[base + bSlot * blockDofs + leader - bStart] = -parameters.scale
-                r.phi[i] = state.q[mimic.followerCoordinate] - parameters.offset - parameters.scale * state.q[mimic.leaderCoordinate]
+                r.J[base + bSlot * blockDofs + leader - bStart] = -mimic.scale
+                r.phi[i] = state.q[mimic.followerCoordinate] - mimic.offset - mimic.scale * state.q[mimic.leaderCoordinate]
             }
         }
         // 1. Joint position limits (slot prefix).
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
-            let distance = type == .distance
-            guard type.hasScalarCoordinates || distance else { continue }
+            guard type.hasScalarCoordinates else { continue }
             let ds = Int(model.jointQdStart[j]), cs = Int(model.jointQStart[j])
             let art = Int(model.jointArticulation[j])
             let w = Int(model.articulationWorld[art])
             let artBase = Int(model.articulationDofStart[art])
             let artWidth = model.articulationDofCount[art]
-            var radial = F3.zero
-            var radius: Float = 0
-            var radialSpeed: Float = 0
-            if distance {
-                let separation = F3(state.q[cs], state.q[cs + 1], state.q[cs + 2])
-                let speed = F3(vHat[ds], vHat[ds + 1], vHat[ds + 2])
-                radius = simd_length(separation)
-                let norm = simd_length(speed)
-                radial = radius > 1e-8 ? separation / radius : norm > 1e-8 ? speed / norm : F3(1, 0, 0)
-                radialSpeed = simd_dot(radial, speed)
-            }
-            let zeroDistance = distance && model.limitUpper[ds] == 0
-            let de = distance ? ds + (zeroDistance ? 3 : 1) : Int(model.jointQdStart[j + 1])
+            let de = Int(model.jointQdStart[j + 1])
             for d in ds..<de {
-                let radialLimit = distance && !zeroDistance
-                let qv = radialLimit ? radius : state.q[cs + d - ds]
-                let lower = zeroDistance ? 0 : model.limitLower[d]
-                let upper = zeroDistance ? 0 : model.limitUpper[d]
-                let speed = radialLimit ? radialSpeed : vHat[d]
+                let qv = state.q[cs + d - ds]
+                let lower = model.limitLower[d]
+                let upper = model.limitUpper[d]
+                let speed = vHat[d]
                 let reach = options.jointLimitActivationGap
                     + (options.jointLimitActivationSpeedScale > 0
                         ? options.jointLimitActivationSpeedScale * dt * abs(speed) : 0)
@@ -1220,18 +1205,13 @@ extension SteelCPUSolver {
                     appendRow(world: w) { r, i in
                         r.blockStart[i] = SIMD2(Int32(artBase), -1)
                         r.blockWidth[i] = SIMD2(artWidth, 0)
-                        let start = i * rowStride + d - artBase
-                        if radialLimit {
-                            for k in 0..<3 { r.J[start + k] = sign * radial[k] }
-                        } else {
-                            r.J[start] = sign
-                        }
+                        r.J[i * rowStride + d - artBase] = sign
                         r.type[i] = .jointLimit
                         r.phi[i] = phi
                     }
                 }
-                if lower.isFinite && (!radialLimit || lower > 0) { limitRow(sign: 1, phi: qv - lower) }
-                if upper.isFinite && (!radialLimit || upper >= 0) { limitRow(sign: -1, phi: upper - qv) }
+                if lower.isFinite { limitRow(sign: 1, phi: qv - lower) }
+                if upper.isFinite { limitRow(sign: -1, phi: upper - qv) }
             }
         }
         // Finite-effort implicit PD drives share the generalized prefix.
@@ -1314,13 +1294,11 @@ extension SteelCPUSolver {
             let cs = Int(model.closureWorldStart[w])
             let ce = Int(model.closureWorldStart[w + 1])
             for c in cs..<ce {
-                guard !closureBroken[c] else { continue }
-                let parameters = model.closureParameters(c)
-                guard parameters.enabled else { continue }
+                guard !closureBroken[c], model.closureIsInitiallyEnabled(c) else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])
                 let locksRotation = model.closureLockRotation[c] != 0
-                let localHingeAxis = parameters.parentHingeAxis
+                let localHingeAxis = model.closureHingeAxisA[c]
                 let isHinge = localHingeAxis != .zero
                 let armature = model.closureArmature[c]
                 let impedance = armature + dt * model.closureDamping[c]
@@ -1331,9 +1309,9 @@ extension SteelCPUSolver {
                 let closureEnd = rows[w].count + closureRows
                 let pA =
                     bodyA >= 0
-                    ? bodyQ[bodyA].point(parameters.parentAnchor)
-                    : parameters.parentAnchor
-                let pB = bodyQ[bodyB].point(parameters.childAnchor)
+                    ? bodyQ[bodyA].point(model.closureRA[c])
+                    : model.closureRA[c]
+                let pB = bodyQ[bodyB].point(model.closureRB[c])
                 let gap = pA - pB
                 // Same-articulation closures (cycles inside one tree) must
                 // merge into one block, or GS double-applies the impulse.
@@ -1373,7 +1351,7 @@ extension SteelCPUSolver {
                         bodyA >= 0
                         ? bodyQ[bodyA].rotation
                         : Quat(real: 1, imag: .zero)
-                    let desiredB = (qA * parameters.restRotation).normalized
+                    let desiredB = (qA * model.closureRestRotation[c]).normalized
                     let qError =
                         (bodyQ[bodyB].rotation
                         * desiredB.conjugate).normalized
@@ -1398,7 +1376,7 @@ extension SteelCPUSolver {
                         angularDirections[0] = qA.act(t1)
                         angularDirections[1] = qA.act(simd_cross(localHingeAxis, t1))
                         let axisA = qA.act(localHingeAxis)
-                        let axisB = bodyQ[bodyB].rotation.act(parameters.childHingeAxis)
+                        let axisB = bodyQ[bodyB].rotation.act(model.closureHingeAxisB[c])
                         let misalignment = simd_cross(axisA, axisB) * (simd_dot(axisA, axisB) < 0 ? -1 : 1)
                         angularError = F3(
                             simd_dot(angularDirections[0], misalignment),
@@ -2361,15 +2339,6 @@ extension SteelCPUSolver {
                     solveSlice(art: art, r.Y, base: rb, width: width)
                     for k in 0..<width {
                         d += r.J[rb + k] * r.Y[rb + k]
-                    }
-                }
-                if r.blockWidth[i][1] > 0, r.blockStart[i][0] == r.blockStart[i][1] {
-                    // Use the combined response rather than adding potentially cancelling cross terms.
-                    let base = i * rowStride
-                    d = options.cfm
-                    for k in 0..<Int(r.blockWidth[i][0]) {
-                        d += (r.J[base + k] + r.J[base + blockDofs + k])
-                            * (r.Y[base + k] + r.Y[base + blockDofs + k])
                     }
                 }
                 if r.type[i] == .bilateral {

@@ -153,7 +153,7 @@ extension SteelModel {
             let fixedBoundary = prescribed[art] || dofs.isEmpty
             let root = model.jointType[Int(model.articulationJointStart[art])]
             let eligible = !fixedBoundary && !driven && !constrained.contains(Int32(art))
-            var support: UInt32 = root != SteelJointType.free.rawValue && root != SteelJointType.distance.rawValue ? 1 : 0
+            var support: UInt32 = root != SteelJointType.free.rawValue ? 1 : 0
             if fixedBoundary { support |= 2 }
             if root == SteelJointType.fixed.rawValue { support |= 4 }
             return SIMD2(eligible ? 1 : 0, support)
@@ -214,9 +214,7 @@ extension SteelModel {
                 throw SteelConfigurationError.unsupported("unknown joint type for DOF update")
             }
             try update.validateCoordinate(scalar: type.hasScalarCoordinates, ball: type == .ball)
-            if jointIsPrescribed(joint) {
-                if let raw = edited.prescribedDOFProperties[d] { edited.prescribedDOFProperties[d] = update.massAndFriction(raw) }
-            } else {
+            if !jointIsPrescribed(joint) {
                 let value = update.massAndFriction(F3(armature[d], jointFriction[d], jointFrictionLoadCoefficient[d]))
                 edited.armature[d] = value.x
                 edited.jointFriction[d] = value.y

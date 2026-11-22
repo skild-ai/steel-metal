@@ -80,14 +80,6 @@ extension SteelCPUSolver {
                 state.qd[ds] = wFinal.x
                 state.qd[ds + 1] = wFinal.y
                 state.qd[ds + 2] = wFinal.z
-            case .distance:
-                let rotation = Quat(
-                    ix: state.q[cs + 3], iy: state.q[cs + 4], iz: state.q[cs + 5], r: state.q[cs + 6])
-                let w = F3(positionVelocity[ds + 3], positionVelocity[ds + 4], positionVelocity[ds + 5])
-                let advanced = steelRotationStep(rotation, w, dt, newton: newtonIntegrator)
-                for axis in 0..<3 { state.q[cs + axis] += positionVelocity[ds + axis] * dt }
-                for axis in 0..<4 { state.q[cs + 3 + axis] = advanced.vector[axis] }
-                for d in ds..<ds + 6 { state.qd[d] = finalVelocity[d] }
             case .free:
                 let isRoot = model.jointParent[j] < 0
                 let child = Int(model.jointChild[j])

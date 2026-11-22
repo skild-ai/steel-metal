@@ -22,16 +22,14 @@ extension SceneDescription {
         public var affectedByGravity = true
         /// A prescribed body contributes contact velocity but has no dynamic response.
         public var kinematic = false
-        /// Angular velocity damping of a free body, 1/s; nil: the solver option's value. The solver
-        /// has one value for all free bodies.
+        /// Angular velocity damping of a free body, 1/s; nil: the solver option's value.
         public var angularDamping: Double?
-        /// Linear velocity damping of a free body, 1/s (not supported: rejected when nonzero).
+        /// Linear velocity damping of a free body, 1/s.
         public var linearDamping = 0.0
-        /// Speed caps, m/s and rad/s (not supported: rejected when finite).
+        /// Optional per-body linear and angular speed caps, m/s and rad/s.
         public var maxLinearSpeed: Double?
         public var maxAngularSpeed: Double?
-        /// Cap on the speed at which contacts push this body out of penetration, m/s; the solver
-        /// has one value for all bodies.
+        /// Cap on the speed at which contacts push this body out of penetration, m/s; nil uses the solver default.
         public var maxDepenetrationSpeed: Double?
 
         public init(name: String, mass: Double, inertia: [Double], centerOfMass: SIMD3<Double> = .zero) {

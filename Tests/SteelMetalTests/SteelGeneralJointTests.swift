@@ -302,21 +302,6 @@ final class SteelGeneralJointTests: XCTestCase {
         }
     }
 
-    func testDistanceJointsAreRejected() throws {
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
-        var model = SteelModel(articulations: [
-            SteelArticulation(bodies: [body], joints: [SteelJoint(type: .distance, parent: -1, child: 0, limitUpper: 1.2)])
-        ], worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        XCTAssertThrowsError(try SteelMetalSolver(model: model)) { error in
-            XCTAssertTrue(String(describing: error).contains("distance"), "\(error)")
-        }
-        XCTAssertThrowsError(try ColoredSceneInput(name: "distance", model: model, state: SteelState(model: model),
-                                                   options: SteelOptions(), frameDuration: 0.01, substeps: 1)) { error in
-            XCTAssertTrue(String(describing: error).contains("distance"), "\(error)")
-        }
-    }
-
     func testResidentRejectsInvalidFreeQuaternionWithoutMutation() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let joint = SteelJoint(type: .free, parent: -1, child: 0)

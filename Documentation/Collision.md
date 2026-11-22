@@ -99,9 +99,9 @@ body and a collision domain go through the broad-phase hierarchy.
 | hull-sphere, hull-capsule | MPR/GJK, sampled manifold | MPR/GJK, recovery ladder with certified smooth witness | yes | |
 | hull-torus | rejected | rejected | - | a torus has no support map (as in avbd-metal). Checked against the filters and export worlds when `configureRigidContactExport` runs (or before the first detection), so batched worlds may hold a hull and a torus that never meet |
 
-Cylinders, cones, triangle meshes, signed distance fields and heightfields have no shape here:
-they did not exist in avbd-metal's rigid pipeline (meshes reached it only as CoACD convex
-decompositions).
+Triangle meshes, signed distance fields and heightfields have no shape here
+(meshes reach the collision pipeline as convex decompositions). Cylinders, cones,
+ellipsoids and bounded rectangular planes are supported through the convex support-map path.
 
 ## 4. The contact ABI
 

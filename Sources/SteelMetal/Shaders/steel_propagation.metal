@@ -131,18 +131,6 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         int2 s = slotBody[gi];
         if (s.x == PROP_DENSE)
             continue;
-        if (s.x >= 0 && s.y >= 0 && rowBlockMeta[gi * 8] == rowBlockMeta[gi * 8 + 2]) {
-            const device float* y = rowY + gi * ROW_STRIDE;
-            device float* split = rowYSplit + gi * ROW_STRIDE;
-            int width = rowBlockMeta[gi * 8 + 1];
-            for (int k = 0; k < width; k++) {
-                float response = y[k] + y[BLOCK_DOFS + k];
-                split[k] = response;
-                split[BLOCK_DOFS + k] = response;
-            }
-            rowDiagSplit[gi] = rowDiag[gi];
-            continue;
-        }
         float diag = rowDiag[gi];
         for (int slot = 0; slot < 2; slot++) {
             int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
