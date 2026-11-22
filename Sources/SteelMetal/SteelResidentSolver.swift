@@ -330,6 +330,7 @@ public final class SteelResidentSolver {
             try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
                                                friction: friction, restitution: restitution)
             if let friction { solver.updatePatchLeafFriction(friction, shapes: shapes, worlds: worlds) }
+            solver.updateReductionMaterial(shapes: shapes, worlds: worlds, friction: friction, restitution: restitution)
             solver.finishShapeEdit(.material(collider.source), worlds: worlds, body: body)
         } else {
             try solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
@@ -339,6 +340,11 @@ public final class SteelResidentSolver {
     public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
         try checkUsable("link frame update")
         try solver.updateLinkFrames(bodies, update)
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
     }
 
     public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {

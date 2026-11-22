@@ -14,9 +14,21 @@ inline void validate_contact_header(const device uint* header, uint capacity, de
 struct PrepareParams {
     uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity;
 };
+inline void contact_clear_newton_history(uint id, device uint* frictionPatches, device float4* warmNormals) {
+#if NEWTON_PATCH_WORDS > 0
+    for (uint r = 0; r < NEWTON_PATCH_WORDS; ++r)
+        frictionPatches[id * NEWTON_PATCH_WORDS + r] = 0;
+#endif
+#if NEWTON_WARM_NORMALS
+    for (uint k = 0; k < 8; ++k)
+        warmNormals[id * 8 + k] = float4(0);
+#endif
+}
+
 inline void contact_assign_feature_slots(uint n, const device int* features, device int* slots,
                                          device uint& occupied, device int* oldFeatures,
-                                         device float* warm, device uint* anchors) {
+                                         device float* warm, device uint* anchors,
+                                         device uint* frictionPatches, device float4* warmNormals) {
     const auto changes = assign_feature_slots(features, oldFeatures, slots, n, occupied);
     for (uint k = 0; k < n; ++k)
         if (changes.added & (1u << slots[k])) oldFeatures[slots[k]] = features[k];
@@ -24,13 +36,21 @@ inline void contact_assign_feature_slots(uint n, const device int* features, dev
     const uint reset = changes.evicted;
     if (reset) {
         for (uint k = 0; k < 8; ++k)
-            if (reset & (1u << k))
+            if (reset & (1u << k)) {
                 for (uint r = 0; r < CONTACT_ROWS; ++r)
                     warm[k * CONTACT_ROWS + r] = 0;
+#if NEWTON_WARM_NORMALS
+                warmNormals[k] = float4(0);
+#endif
+            }
         for (uint r = POINT_ROWS; r < WARM_ROWS; ++r)
             warm[r] = 0;
         for (uint r = 0; r < ANCHOR_WORDS; ++r)
             anchors[r] = 0;
+#if NEWTON_PATCH_WORDS > 0
+        for (uint r = 0; r < NEWTON_PATCH_WORDS; ++r)
+            frictionPatches[r] = 0;
+#endif
     }
 }
 
@@ -254,6 +274,8 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
                                   device atomic_uint* errors [[buffer(20)]],
                                   device uint2* lookup [[buffer(21)]],
                                   device uint2* historyState [[buffer(22)]],
+                                  device uint* frictionPatches [[buffer(23)]],
+                                  device float4* warmNormals [[buffer(24)]],
                                   uint w [[thread_position_in_grid]]) {
     uint base = w * p.capacity, count = min(counts[w], p.capacity);
     // A previous error is sticky throughout an encoded batch. Do not mutate
@@ -320,10 +342,12 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
                 warm[id * WARM_ROWS + r] = 0;
             for (uint r = 0; r < ANCHOR_WORDS; ++r)
                 anchors[id * ANCHOR_WORDS + r] = 0;
+            contact_clear_newton_history(uint(id), frictionPatches, warmNormals);
         }
         contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
                                      occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                     anchors + id * ANCHOR_WORDS);
+                                     anchors + id * ANCHOR_WORDS,
+                                     frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
     }
     for (uint j = 0; j < historyState[w].y; ++j)
         if (!reserved[base + j])
@@ -704,6 +728,8 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
                                    device uint2* historyState [[buffer(10)]],
                                    device int* freeList [[buffer(11)]],
                                    device atomic_uint* errors [[buffer(12)]],
+                                   device uint* frictionPatches [[buffer(13)]],
+                                   device float4* warmNormals [[buffer(14)]],
                                    uint w [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[33], offsets[32];
@@ -756,6 +782,7 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
             warm[id * WARM_ROWS + r] = 0;
         for (uint r = 0; r < ANCHOR_WORDS; ++r)
             anchors[id * ANCHOR_WORDS + r] = 0;
+        contact_clear_newton_history(id, frictionPatches, warmNormals);
         atomic_fetch_max_explicit(&highest, id - base + 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -775,6 +802,8 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
                                 device float* warm [[buffer(9)]],
                                 device uint* anchors [[buffer(10)]],
                                 const device atomic_uint* errors [[buffer(11)]],
+                                device uint* frictionPatches [[buffer(12)]],
+                                device float4* warmNormals [[buffer(13)]],
                                 uint tid [[thread_position_in_grid]]) {
     uint w = tid / p.capacity, i = tid % p.capacity;
     if (w >= p.worlds || i >= min(counts[w], p.capacity))
@@ -787,7 +816,8 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
         return;
     contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
                                  occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                 anchors + id * ANCHOR_WORDS);
+                                 anchors + id * ANCHOR_WORDS,
+                                 frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
 }
 
 kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],

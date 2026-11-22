@@ -1659,6 +1659,7 @@ public final class SteelMetalSolver {
         } else if readsBodyWrenches {
             let offset = 3 * model.dofCount * MemoryLayout<Float>.stride
             memset(bControls.contents() + offset, 0, model.bodyCount * 6 * MemoryLayout<Float>.stride)
+            readsBodyWrenches = false
         }
     }
 
@@ -3084,7 +3085,7 @@ public final class SteelMetalSolver {
                                          bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
                     enc.setBuffer(buffer, offset: 0, index: index + 1)
                 }
-                var regions = UInt32(bRowSolveAux.length / (bRowLambda.length))
+                var regions: UInt32 = 2
                 enc.setBytes(&regions, length: 4, index: 18)
                 dispatch(enc, packRows, threads: model.worldCount * maxRows)
                 for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
@@ -3173,10 +3174,9 @@ public final class SteelMetalSolver {
             let perWorldBytes = Self.alignedFloatBytes(worldDofs)
             let perWorldScratch = perWorldBytes + Self.closureScratchBytes + cooperativeLambdaBytes
             let worldsPerSimd = 32 / worldLanes
-            let worldsPerTg = max(
-                1,
-                min(4, (device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength)
-                        / perWorldScratch / worldsPerSimd)) * worldsPerSimd
+            let availableTG = max(device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength, 0)
+            let simdGroups = max(1, min(4, availableTG / max(perWorldScratch * worldsPerSimd, 1)))
+            let worldsPerTg = min(simdGroups * worldsPerSimd, max(1, availableTG / max(perWorldScratch, 1)))
             enc.setThreadgroupMemoryLength(worldsPerTg * perWorldBytes, index: 0)
             enc.setThreadgroupMemoryLength(
                 worldsPerTg * Self.closureScratchBytes, index: 1)

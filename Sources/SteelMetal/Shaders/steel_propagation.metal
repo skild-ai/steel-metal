@@ -25,25 +25,16 @@ struct SteelPropVelocity {
 };
 
 inline SteelPropVelocity steel_prop_view(
-    uint gi, int dofBase, int width, const device int* rowBlockMeta, const device int2* slotBody, device float* bodyVelocity) {
+    uint gi, int dofBase, const device int* rowBlockMeta, const device int2* slotBody, device float* bodyVelocity) {
     int2 bodies = slotBody[gi];
     SteelPropVelocity view;
     view.startA = rowBlockMeta[gi * 8 + 0] - dofBase;
     view.endA = view.startA + rowBlockMeta[gi * 8 + 1];
     view.a = bodyVelocity + max(bodies.x, 0) * BLOCK_DOFS;
-    view.startB = rowBlockMeta[gi * 8 + 2] - dofBase + width;
+    view.startB = rowBlockMeta[gi * 8 + 2] - dofBase;
     view.b = bodyVelocity + max(bodies.y, 0) * BLOCK_DOFS;
     return view;
 }
-
-// Within a private row view, reserve a separate index range for the second
-// endpoint. This distinguishes the two copies even if they share an articulation.
-struct SteelPropMeta {
-    const device int* data;
-    int normalLink(uint i) const { return data[i]; }
-    int width;
-    int operator[](uint i) const { return data[i] + ((i & 7u) == 2u ? width : 0); }
-};
 
 inline bool steel_prop_first_tangent(int i, int m, uint w, const device int* rowType, const device int* rowParent) {
     uint gi = w * MAX_ROWS + i;
@@ -445,14 +436,13 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 continue;
             }
             int end = steel_unit_end(i, m, w, rowType, rowParent);
-            SteelPropVelocity view = steel_prop_view(gi, dofBase, nD, rowBlockMeta, slotBody, bodyVelocity);
-            SteelPropMeta meta{rowBlockMeta, nD};
+            SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
             while (i < end) {
 #if STEEL_LATE_FRICTION
                 const int type = rowType[base + i];
                 if (delayFriction && (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)) { i++; continue; }
 #endif
-                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, meta, rowJ, rowYSplit, rowDiagSplit,
+                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowYSplit, rowDiagSplit,
                                         rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
                                         rowStaticMu, patchAnchors, view, record);
             }

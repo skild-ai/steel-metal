@@ -2031,7 +2031,7 @@ kernel void steel_predict_contacts(constant Params& p [[buffer(0)]],
         const float separation=dot(c.pointB.xyz-c.pointA.xyz,c.normal.xyz);
         if (separation<=base) continue;
         const float closing=dot(c.normal.xyz,steel_predict_velocity(ba,c.pointA.xyz,motion,com)-steel_predict_velocity(bb,c.pointB.xyz,motion,com));
-        if (separation > min(p.predictiveMax, max(0.0f,closing)*p.dt)) c.normal.w=0;
+        if (separation > min(p.predictiveMax, max(0.0f,closing)*p.dt*float(max(config.w, 1)))) c.normal.w=0;
     }
 }
 #endif

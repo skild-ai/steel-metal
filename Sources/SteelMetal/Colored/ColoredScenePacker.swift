@@ -922,15 +922,15 @@ public enum ColoredScenePacker {
             sceneWords[constrainedWords + bodyArticulation[joint.child]] = 1
             let parentFrame = array(joint.parentFrame), childFrame = array(joint.childFrame)
             let axis = array(joint.loopAxis ?? joint.dofs.first?.axis ?? SIMD3(0, 0, 1))
-            sceneFloats.set(
-                [
-                    Double(parentLink), Double(childLink), Double(bodyArticulation[joint.child]),
-                    joint.kind == .revolute ? 1 : 0,
-                    parentFrame[0], parentFrame[1], parentFrame[2], joint.loopEnabled ? 0 : 1,
-                    childFrame[0], childFrame[1], childFrame[2], 0,
-                ]
-                    + rotated(quaternion(parentFrame), axis) + [0] + rotated(quaternion(childFrame), axis) + [0],
-                at: (loopTable + i * 5) * 4)
+            let header: [Double] = [
+                Double(parentLink), Double(childLink), Double(bodyArticulation[joint.child]),
+                joint.kind == .revolute ? 1 : 0,
+                parentFrame[0], parentFrame[1], parentFrame[2], joint.loopEnabled ? 0 : 1,
+                childFrame[0], childFrame[1], childFrame[2], 0,
+            ]
+            let loopValues: [Double] = header + rotated(quaternion(parentFrame), axis) + [0]
+                + rotated(quaternion(childFrame), axis) + [0]
+            sceneFloats.set(loopValues, at: (loopTable + i * 5) * 4)
         }
         // Closures, by color: (body a, body b, flags, breaking load), each anchor from its body's
         // centre of mass (or in the world), and a weld's rest rotation.

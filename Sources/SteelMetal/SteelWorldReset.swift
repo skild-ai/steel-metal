@@ -37,9 +37,13 @@ extension SteelCPUSolver {
         if options.massMatrixInterval > 1 { invalidateMassMatrix() }
         frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
         let rowsPerPair = SteelWarmLayout.rowsPerPair
+        let contactsPerPair = SteelWarmLayout.contactsPerPair
         func clearPair(_ identity: Int) {
             for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
             patchFrictionAnchors[identity] = PatchFrictionAnchor()
+            if !warmContactNormals.isEmpty {
+                for i in identity * contactsPerPair..<(identity + 1) * contactsPerPair { warmContactNormals[i] = .zero }
+            }
         }
         for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p])) {
             nativeFeatureSlots[p] = SteelContactFeatureSlots()
@@ -53,6 +57,7 @@ extension SteelCPUSolver {
         }
         let closureBase = contactPairWarmCapacity * rowsPerPair
         for w in worlds {
+            constraintOverflow[w] = false
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
                 closureBroken[c] = false
                 for i in 0..<6 { warmLambda[closureBase + c * 6 + i] = 0 }
@@ -62,6 +67,10 @@ extension SteelCPUSolver {
                 positionLambdaSnapshot[w][i] = 0
             }
         }
+        if worldMask.count == model.worldCount + 1 && worldMask[model.worldCount] {
+            constraintOverflow[model.worldCount] = false
+        }
+        if worlds.count == model.worldCount { previousWarmDt = nil }
     }
 }
 
@@ -88,6 +97,12 @@ extension SteelMetalSolver {
             memset(anchor, 0, anchorBytes)
             anchor.advanced(by: 64).assumingMemoryBound(to: UInt32.self).pointee = lastSeen
             clearFrictionPatches(pair: identity)
+            if let normals = bNewtonWarmNormals {
+                let stride = Self.slotsPerPair * 16
+                if (identity + 1) * stride <= normals.length {
+                    memset(normals.contents().advanced(by: identity * stride), 0, stride)
+                }
+            }
         }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
@@ -119,7 +134,18 @@ extension SteelMetalSolver {
         let rowLambda = bRowLambda.contents().assumingMemoryBound(to: Float.self)
         let positionLambda = bPositionLambda.contents().assumingMemoryBound(to: Float.self)
         let rows = capacity.maxRowsPerWorld
+        let flags = constraintAccounting?.contents().assumingMemoryBound(to: UInt32.self)
+        let diag = bRunDiagnostics.contents()
+        let savedCompoundStride = capacity.maxContactPairsPerWorld * CompoundPatches.savedStride
         for w in worlds {
+            if let saved = compoundPatches?.history, (w + 1) * savedCompoundStride <= saved.length {
+                memset(saved.contents().advanced(by: w * savedCompoundStride), 0, savedCompoundStride)
+            }
+            (diag + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
+            if articulatedTorsionK != nil {
+                diag.assumingMemoryBound(to: UInt32.self)[4 * model.worldCount + w] = 0
+            }
+            flags?[w] = 0
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
                 let base = Int(closureMeta[c * Self.closureWords].w)
                 for i in 0..<6 { warm[base + i] = 0 }
@@ -129,6 +155,9 @@ extension SteelMetalSolver {
                 rowLambda[i] = 0
                 positionLambda[i] = 0
             }
+        }
+        if worldMask.count == model.worldCount + 1 && worldMask[model.worldCount] {
+            flags?[model.worldCount] = 0
         }
         let arts = (0..<model.articulationCount).filter { worlds.contains(Int(model.articulationWorld[$0])) }
         if let linkedFlow {

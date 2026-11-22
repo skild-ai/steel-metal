@@ -63,6 +63,45 @@ extension SteelMetalSolver {
         bReductionGroups = table
     }
 
+    func updateReductionMaterial(shapes: Set<Int>, worlds: Set<Int>, friction: Float?, restitution: Float?) {
+        guard friction != nil || restitution != nil, !model.contactReductionMaterials.isEmpty else { return }
+        var materials = model.contactReductionMaterials
+        if worlds.count == model.worldCount {
+            for s in shapes where materials.indices.contains(s) {
+                if let friction {
+                    materials[s].friction = friction
+                    materials[s].dynamicFriction = friction
+                }
+                if let restitution {
+                    materials[s].restitution = restitution
+                }
+            }
+        } else {
+            // A world-local edit can make a collider diverge from siblings in that world;
+            // isolate its leaves into distinct reduction groups so distinct materials never merge.
+            for s in shapes where materials.indices.contains(s) {
+                materials[s] = SteelContactReductionMaterial(
+                    friction: friction ?? materials[s].friction,
+                    dynamicFriction: friction ?? materials[s].dynamicFriction,
+                    restitution: restitution ?? materials[s].restitution,
+                    angular: materials[s].angular,
+                    adhesion: materials[s].adhesion,
+                    torsionRadius: materials[s].torsionRadius,
+                    generationGap: materials[s].generationGap,
+                    other: materials[s].other + [Double(s)])
+            }
+        }
+        model.setContactReductionMaterials(materials)
+        if let table = bReductionGroups {
+            let groups = model.contactReductionGroups
+            groups.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress, bytes.count <= table.length {
+                    table.contents().copyMemory(from: base, byteCount: bytes.count)
+                }
+            }
+        }
+    }
+
     func captureContactWitnesses(
         into encoder: MTLComputeCommandEncoder, stream: SteelStepContacts.Stream?,
         bodyA: MTLBuffer, bodyB: MTLBuffer, local: MTLBuffer,
@@ -100,12 +139,12 @@ extension SteelMetalSolver {
 
         func predict(_ records: MTLBuffer?) {
             guard let kernel = predictContactsKernel else { return }
-            var detection = parameters
-            detection.dt *= Float(detectionInterval)
-            encoder.setBytes(&detection, length: MemoryLayout<Params>.stride, index: 0)
             bind([bodyA, bodyB, bStaged, bBodySpeed, bBodyComWorld, bModel["bodyShapeSize"]!, bModel["staticShapeSize"]!,
                   bExternalSourcePair, records ?? bStaged, bModel["predictShapeGaps"]!])
-            var config = SIMD4<Int32>(records == nil ? 0 : 1, Int32(model.contactBodyOfShape.count), Int32(externalMaterialWorldStride), 0)
+            // External resident streams carry the live GPU pair count in buffer(0); pass detectionInterval in config.w.
+            // Built-in contacts already scaled buffer(0)'s dt by detectionInterval before dispatch.
+            var config = SIMD4<Int32>(records == nil ? 0 : 1, Int32(model.contactBodyOfShape.count),
+                                      Int32(externalMaterialWorldStride), Int32(records == nil ? 1 : detectionInterval))
             encoder.setBytes(&config, length: MemoryLayout<SIMD4<Int32>>.stride, index: 11)
             dispatchPairs(kernel)
         }

@@ -528,7 +528,9 @@ extension SteelCPUSolver {
                 if record.matched {
                     let sign: Float = record.flipped ? -1 : 1
                     let (u, v) = tangentBasis(sign * history.poseA.vector(record.normal))
-                    let impulse = sign * scale * history.poseA.vector(record.tangentImpulse)
+                    let worldImpulse = history.poseA.vector(record.tangentImpulse)
+                    let factor: Float = sign * scale
+                    let impulse = factor * worldImpulse
                     seed = SIMD2(dot(u, impulse), dot(v, impulse))
                 }
                 let radius = max(0, r.mu[first] * frictionNormalLoad(r, first))

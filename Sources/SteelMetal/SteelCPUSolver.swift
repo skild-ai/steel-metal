@@ -644,6 +644,8 @@ public final class SteelCPUSolver {
         invalidateMassMatrix()
         nativeFeatureSlots = Array(repeating: SteelContactFeatureSlots(), count: pairBodyA.count)
         for i in warmLambda.indices { warmLambda[i] = 0 }
+        for i in warmContactNormals.indices { warmContactNormals[i] = .zero }
+        previousWarmDt = nil
         closureBroken = Array(
             repeating: false,
             count: model.closureBodyA.count)
