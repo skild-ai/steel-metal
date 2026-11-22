@@ -1106,16 +1106,21 @@ struct Solve {
             float limit = r2.w * (normal + pull);
             float2 bias = float2(0);
             float role = 1.0f;
+            bool multi_patch = false;
             float pooled = normal + pull;
             if (EXTRA == 1u) {
-                role = rows[o + PO].w;
+                const float4 po0 = rows[o + PO];
+                const float4 po1 = rows[o + PO + 1u];
+                role = po0.w;
+                multi_patch = PATCH == 1u && (as_type<uint>(po1.w) & patch_multi) != 0u;
                 if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
-                    add_patch_load(unit, row, dn);
+                    if (multi_patch) add_patch_load(unit, row, dn);
+                    else add_unit_load(unit, dn);
                 }
-                fra = rows[o + PO].xyz;
-                frb = rows[o + PO + 1u].xyz;
+                fra = po0.xyz;
+                frb = po1.xyz;
                 if (PATCH == 1u && role == 2.0f) {
-                    pooled = patch_load(unit, row);
+                    pooled = multi_patch ? patch_load(unit, row) : unit_load(unit);
                     limit = r2.w * pooled;
                     const float3 e = rows[o + PO + 2u].xyz;
                     bias = velocity_pass ? float2(0) : F_ANCHOR_BETA * float2(dot(t1, e), dot(t2, e)) / params.dt;
@@ -1137,7 +1142,8 @@ struct Solve {
                 solved.x -= pull;
                 const float3 d = solved - lambda.xyz;
                 if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
-                    add_patch_load(unit, row, d.x);
+                    if (multi_patch) add_patch_load(unit, row, d.x);
+                    else add_unit_load(unit, d.x);
                 }
                 apply(ta, tb, s, f, row, response_normal, d.x);
                 apply(ta, tb, s, f, row, response_tangent1, d.y);

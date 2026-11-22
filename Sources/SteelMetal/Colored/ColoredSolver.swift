@@ -1228,21 +1228,24 @@ public final class ColoredSolver {
 
     private func checkTorsionMaterials() throws {
         // Reported once, as the serial run diagnostics are: a later step that no longer meets the
-        // condition runs normally. Every world's status is taken before any is reported. Frames
-        // may still be running, so the word is cleared only once it has something to report: a
-        // clear of an unread zero could drop a bit a running frame sets meanwhile.
-        let statuses = (0..<batchWorlds).map { world in
+        // condition runs normally. Wait for in-flight GPU work before clearing any nonzero status
+        // so host clears never race with device atomic_fetch_or writes.
+        var statuses = (0..<batchWorlds).map { world in
+            worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)[torsionStatus]
+        }
+        guard statuses.contains(where: { $0 != 0 }) else { return }
+        waitUntilIdle()
+        for world in 0..<batchWorlds {
             let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
-            let status = words[torsionStatus]
-            if status != 0 { words[torsionStatus] = 0 }
-            return status
+            statuses[world] |= words[torsionStatus]
+            words[torsionStatus] = 0
         }
         for (world, status) in statuses.enumerated() {
             if status & 1 != 0 {
                 throw ColoredSceneError.unsupported("world \(world): " + SteelContactTorsion.mixedPatch)
             }
             if status & 2 != 0 {
-                throw ColoredSceneError.unsupported("world \(world): touching links of the same articulation requested patch torsion on dense contact rows; enable propagation_same_articulation_rows or use serial Metal")
+                throw ColoredSceneError.unsupported("world \(world): touching links of the same articulation requested patch torsion on dense contact rows; use serial Metal or disable torsion on self-contacts")
             }
         }
     }

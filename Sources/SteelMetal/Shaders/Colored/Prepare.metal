@@ -683,6 +683,7 @@ struct Prepare {
         if (count<8u) return;
         const uint pair=unit_pair(unit), begin=unit_start(unit);
         const int a=int(pair & 0xffffu)-1,b=int(pair >> 16)-1;
+        if (pair_asleep(a, b)) return;
         const uint2 range=previous_patch(pair);
         const float4 qa=a>=0?poses[P_BODY+uint(a)*2u+1u]:float4(0,0,0,1);
         for (uint i=range.x + row-begin; i<range.y; i+=count) {
@@ -711,6 +712,7 @@ struct Prepare {
         const auto ids=ManifoldContactIDs::from_storage(contacts[seed*5u+2u]);
         const Bodies table=bodies();
         const int a=ids.a(),b=ids.b();
+        if (pair_asleep(a, b)) return;
         const bool angular=ANG && (a<0 || table.kind(a)<2u) && (b<0 || table.kind(b)<2u);
         const float r=max(min(table.patch_radius(a),table.patch_radius(b)),friction_anchor::minimum_radius);
         const float2 mu=shape_friction(seed), am=angular?contacts[seed*5u+3u].yz:float2(0);
@@ -890,7 +892,10 @@ struct Prepare {
             build_region(footprint,seed,end,kept,pair,a,b,ca,cb,qa,r,mu_seed,uint2(first_previous,previous.y),n>=8u);
         }
         if (groups>1u) {
-            for (uint i=first_row; i<end; ++i) rows[i*ROWS+PO+3u].x=as_type<float>(as_type<uint>(rows[i*ROWS+PO+3u].x)|patch_multi);
+            for (uint i=first_row; i<end; ++i) {
+                rows[i*ROWS+PO+3u].x=as_type<float>(as_type<uint>(rows[i*ROWS+PO+3u].x)|patch_multi);
+                rows[i*ROWS+PO+1u].w=as_type<float>(as_type<uint>(rows[i*ROWS+PO+1u].w)|patch_multi);
+            }
         }
     }
 
@@ -1924,10 +1929,9 @@ struct Prepare {
     }
 #endif
 #if ORDERED_CONTACT_COLORS
-    // The ordered coloring, in parallel. Its order of priority: by descending block length then
-    // contact order (longest_first), a walk that changes every substep (rotating), or contact
-    // order (the native order under run-to-run determinism or with articulated torsion, whose
-    // shared load budget needs a sweep order that inactive candidates cannot change). Each contact takes the lowest exact color neither of its conflict bodies holds (the
+    // The ordered coloring, in parallel, in contact order (used for Newton contact order, under
+    // run-to-run determinism, or with articulated torsion whose shared load budget needs a sweep
+    // order that inactive candidates cannot change). Each contact takes the lowest exact color neither of its conflict bodies holds (the
     // same conflicts as the greedy coloring in ContactRefresh: a kinematic link whose rows still
     // move its articulation claims its color like any other link), or, when there is none, the
     // batch its index picks.
