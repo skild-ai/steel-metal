@@ -44,8 +44,8 @@ public struct URDFImporter {
         /// collision group (they still collide with the ground and other objects). Parent-child
         /// link pairs never collide.
         public var selfCollisions = false
-        /// Mass given to links without `inertial` (the solver needs positive mass on moving links).
-        public var placeholderMass = 1.0e-3
+        /// Policy for links that omit `<inertial>`.
+        public var missingInertia: MissingInertiaPolicy = .computeFromGeometry()
 
         public init() {}
     }
@@ -160,6 +160,18 @@ struct URDFBuilder {
         guard bodyOfLink[name] == nil else {
             throw AssetImportError.structure(file: file, element: path, reason: "a second link named \(name)")
         }
+        let index = scene.bodies.count
+        var collisionShapes: [SceneDescription.Shape] = []
+        for (k, c) in link.children("collision").enumerated() {
+            let cpath = path + "/collision[\(k)]"
+            guard let g = try geometry(c, path: cpath, forCollision: true) else { continue }
+            var shape = SceneDescription.Shape(
+                name: c.attribute("name") ?? "\(name)/collision\(k)", body: index,
+                pose: try pose(c.child("origin"), path: cpath + "/origin"),
+                geometry: g.collision, material: .init(friction: options.friction))
+            shape.collisionGroup = group
+            collisionShapes.append(shape)
+        }
         var body: SceneDescription.Body
         if let inertial = link.child("inertial") {
             let ipath = path + "/inertial"
@@ -183,21 +195,15 @@ struct URDFBuilder {
                 name: name, mass: mass, inertia: AssetGeometry.rotate(inertia: tensor, by: origin.rotation),
                 centerOfMass: origin.position)
         } else {
-            let m = options.placeholderMass
-            body = SceneDescription.Body(name: name, mass: m, principalInertia: SIMD3(repeating: 1e-3 * m))
-            report.convert(path, nil, "no <inertial>: given \(m) kg so the solver can move it")
+            let parts = collisionShapes.map { (geometry: $0.geometry, pose: $0.pose, mass: Double?.none, density: Double?.none) }
+            let total = try AssetGeometry.resolveMissingInertia(
+                parts: parts, policy: options.missingInertia, file: file, path: path, report: &report)
+            body = SceneDescription.Body(
+                name: name, mass: total.mass, inertia: total.inertia, centerOfMass: total.com)
         }
-        let index = scene.bodies.count
         scene.bodies.append(body)
         bodyOfLink[name] = index
-        for (k, c) in link.children("collision").enumerated() {
-            let cpath = path + "/collision[\(k)]"
-            guard let g = try geometry(c, path: cpath, forCollision: true) else { continue }
-            var shape = SceneDescription.Shape(
-                name: c.attribute("name") ?? "\(name)/collision\(k)", body: index,
-                pose: try pose(c.child("origin"), path: cpath + "/origin"),
-                geometry: g.collision, material: .init(friction: options.friction))
-            shape.collisionGroup = group
+        for shape in collisionShapes {
             shapesOfBody[index, default: []].append(scene.shapes.count)
             scene.shapes.append(shape)
         }

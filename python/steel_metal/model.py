@@ -363,7 +363,7 @@ class Closure:
             handle, native.JOINT[self.joint], self.parent, self.child, ctypes.byref(frames[0]), ctypes.byref(frames[1]), self.enabled))
 
 
-def _default_inertia(shape: Shape, mass: float) -> Vec3:
+def _compute_inertia(shape: Shape, mass: float) -> Vec3:
     if isinstance(shape, Box):
         hx, hy, hz = shape.half_extents
         return (mass * (hy * hy + hz * hz) / 3.0,
@@ -372,7 +372,28 @@ def _default_inertia(shape: Shape, mass: float) -> Vec3:
     if isinstance(shape, Sphere):
         i = 0.4 * mass * shape.radius * shape.radius
         return (i, i, i)
-    return (1.0, 1.0, 1.0)
+    if isinstance(shape, Cylinder):
+        r, h = shape.radius, 2.0 * shape.half_length
+        ixy = mass * (3.0 * r * r + h * h) / 12.0
+        iz = 0.5 * mass * r * r
+        return (ixy, ixy, iz)
+    if isinstance(shape, Ellipsoid):
+        a, b, c = shape.radii
+        return (0.2 * mass * (b * b + c * c),
+                0.2 * mass * (a * a + c * c),
+                0.2 * mass * (a * a + b * b))
+    if isinstance(shape, Capsule):
+        r, h = shape.radius, 2.0 * shape.half_length
+        vc = math.pi * r * r * h
+        vs = (4.0 / 3.0) * math.pi * r * r * r
+        mc = mass * vc / (vc + vs)
+        ms = mass - mc
+        iz = 0.5 * mc * r * r + 0.4 * ms * r * r
+        ixy = mc * (3.0 * r * r + h * h) / 12.0 + ms * (0.4 * r * r + 0.25 * h * h + 0.375 * h * r)
+        return (ixy, ixy, iz)
+    raise ValueError(
+        f"cannot auto-compute inertia for {type(shape).__name__}; pass explicit inertia=(ix, iy, iz)"
+    )
 
 
 class _ModelBuilderMixin:
@@ -381,7 +402,7 @@ class _ModelBuilderMixin:
         shape: Shape,
         *,
         mass: float = 1.0,
-        inertia: Optional[Vec3] = None,
+        inertia: Union[str, Vec3] = "auto",
         position: Vec3 = (0.0, 0.0, 0.0),
         pose: Optional[Pose] = None,
         friction: float = 0.8,
@@ -389,14 +410,24 @@ class _ModelBuilderMixin:
         fixed: bool = False,
         name: str = "",
     ):
-        """Add a single free (or fixed) rigid body to the model."""
+        """Add a single free (or fixed) rigid body to the model.
+
+        Pass ``inertia="auto"`` to compute analytical principal moments for primitive shapes
+        (Box, Sphere, Capsule, Cylinder, Ellipsoid), or pass an explicit ``(ix, iy, iz)`` tuple.
+        """
+        if inertia == "auto":
+            resolved_inertia = _compute_inertia(shape, mass)
+        elif isinstance(inertia, str):
+            raise ValueError(f"inertia must be 'auto' or a 3-tuple, not {inertia!r}")
+        else:
+            resolved_inertia = inertia
         anchor = pose if pose is not None else Pose(position=position)
         link = Link(
             joint="fixed" if fixed else "free",
             parent=-1,
             parent_anchor=anchor,
             mass=mass,
-            inertia=_default_inertia(shape, mass) if inertia is None else inertia,
+            inertia=resolved_inertia,
             shape=shape,
             friction=friction,
             restitution=restitution,

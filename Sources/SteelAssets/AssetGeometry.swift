@@ -2,8 +2,77 @@ import Foundation
 import simd
 import SteelScene
 
+/// How an asset importer handles bodies or links that omit explicit inertial properties.
+public enum MissingInertiaPolicy: Sendable, Equatable {
+    /// Reject any body that omits explicit inertial properties.
+    case error
+    /// Compute mass, center of mass, and inertia tensor from the body's collision geometry
+    /// at the given uniform density (kg/m^3). Throws if the body has no collision volume.
+    case computeFromGeometry(density: Double = 1000)
+    /// Compute from collision geometry when present; otherwise assign an explicit placeholder mass.
+    case computeOrPlaceholder(density: Double = 1000, placeholderMass: Double = 1.0e-3)
+}
+
 /// Geometry helpers shared by the importers: mesh collision hulls, inertia frames, mesh paths.
 enum AssetGeometry {
+    /// Resolve mass, COM, and 3x3 inertia for a body that omitted explicit inertial properties
+    /// according to `policy`.
+    static func resolveMissingInertia(
+        parts: [(geometry: SceneDescription.Geometry, pose: ScenePose, mass: Double?, density: Double?)],
+        policy: MissingInertiaPolicy,
+        file: String,
+        path: String,
+        report: inout AssetImportReport
+    ) throws -> (mass: Double, com: SIMD3<Double>, inertia: [Double]) {
+        switch policy {
+        case .error:
+            throw AssetImportError.structure(
+                file: file, element: path,
+                reason: "missing inertial properties (set missingInertia = .computeFromGeometry() to auto-compute from collision shapes)")
+        case .computeFromGeometry(let density):
+            let computed = computeInertia(parts: parts, defaultDensity: density)
+            guard computed.mass > 0 else {
+                throw AssetImportError.structure(
+                    file: file, element: path,
+                    reason: "missing inertial properties and no collision volume to auto-compute from")
+            }
+            report.convert(
+                path, nil,
+                "auto-computed mass (\(String(format: "%.3g", computed.mass)) kg), COM, and inertia from \(computed.count) collision shape(s) at \(Int(density)) kg/m^3")
+            return (computed.mass, computed.com, computed.inertia)
+        case .computeOrPlaceholder(let density, let placeholderMass):
+            let computed = computeInertia(parts: parts, defaultDensity: density)
+            if computed.mass > 0 {
+                report.convert(
+                    path, nil,
+                    "auto-computed mass (\(String(format: "%.3g", computed.mass)) kg), COM, and inertia from \(computed.count) collision shape(s) at \(Int(density)) kg/m^3")
+                return (computed.mass, computed.com, computed.inertia)
+            }
+            let inertia = [Double](repeating: 0, count: 9).enumerated().map { $0.offset % 4 == 0 ? 1e-3 * placeholderMass : 0 }
+            report.convert(
+                path, nil,
+                "placeholder: no inertial properties and no collision volume; assigned \(placeholderMass) kg and diagonal inertia \(1e-3 * placeholderMass)")
+            return (placeholderMass, .zero, inertia)
+        }
+    }
+
+    private static func computeInertia(
+        parts: [(geometry: SceneDescription.Geometry, pose: ScenePose, mass: Double?, density: Double?)],
+        defaultDensity: Double
+    ) -> (mass: Double, com: SIMD3<Double>, inertia: [Double], count: Int) {
+        let weighted = parts.compactMap {
+            part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
+            guard let props = MassProperties.of(part.geometry), props.volume > 0 else { return nil }
+            let m = part.mass ?? (part.density ?? defaultDensity) * props.volume
+            let s = m / props.volume
+            return (
+                m, part.pose.act(props.centroid),
+                rotate(inertia: props.inertia.map { $0 * s }, by: part.pose.rotation)
+            )
+        }
+        let total = combine(weighted)
+        return (total.mass, total.com, total.inertia, weighted.count)
+    }
     /// The convex hull of a (scaled) mesh for collision, reduced to `maxVertices` from inside when it
     /// has more, with the reduction recorded in `report`.
     static func collisionHull(
