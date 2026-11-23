@@ -170,7 +170,7 @@ final class SteelLinkedFlowTests: XCTestCase {
         let command = try XCTUnwrap(gpu.queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
         ops.encodeClear(
-            ops.templates + ops.history, mask: mask, worlds: 3, stamp: gpu.stepCount,
+            ops.templates + ops.history, mask: mask, worlds: 3, stamp: gpu.stepCounter,
             consumeMask: true, into: encoder)
         encoder.endEncoding()
         command.commit()
