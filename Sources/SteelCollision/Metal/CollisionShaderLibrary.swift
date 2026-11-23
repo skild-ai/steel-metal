@@ -96,6 +96,22 @@ final class CollisionShaderLibrary {
 
     static let bundleName = "steel-metal_SteelCollision.bundle"
 
+    /// Explicit compilation order of the collision shader sources.
+    static let orderedSourceFiles = [
+        "CollisionTypes.metal",
+        "Scan.metal",
+        "BroadPhaseGrid.metal",
+        "BroadPhaseHierarchy.metal",
+        "BoxFeatures.metal",
+        "SupportMapping.metal",
+        "PolyhedralManifold.metal",
+        "PolyhedralSeparation.metal",
+        "RoundShapes.metal",
+        "PairContacts.metal",
+        "NarrowPhase.metal",
+        "ContactExport.metal",
+    ]
+
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
     /// terminates the process when the bundle is not next to the main
     /// executable or at the build path (a relocated libSteelC.dylib), so the
@@ -112,10 +128,9 @@ final class CollisionShaderLibrary {
                 root.appendingPathComponent("Shaders"), root.appendingPathComponent("Contents/Resources/Shaders"),
                 root.appendingPathComponent("Contents/Resources"), root,
             ] {
-                let urls = ((try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-                    .filter { $0.pathExtension == "metal" }
-                if urls.contains(where: { $0.lastPathComponent == "00_collision_types.metal" }) {
-                    return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                let urls = orderedSourceFiles.map { directory.appendingPathComponent($0) }
+                if manager.fileExists(atPath: urls[0].path) {
+                    return urls
                 }
             }
             return nil
@@ -158,7 +173,7 @@ private let collisionImageAnchor: @convention(c) () -> Void = {}
 /// with its packed hull vertex ranges. Stages without curved geometry do not load this source.
 package func convexQueryMetalSource() throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
-        ["00_collision_types.metal", "31_support_mapping.metal"].contains($0.lastPathComponent)
+        ["CollisionTypes.metal", "SupportMapping.metal"].contains($0.lastPathComponent)
     }
     return try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
 }

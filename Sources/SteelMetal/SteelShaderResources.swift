@@ -75,8 +75,18 @@ public enum SteelShaderResources {
 
     /// Complete serial kernel source, also used by tests that append probe kernels.
     static func serialSource(overriding url: URL? = nil) throws -> String {
-        let kernels = try url.map { try String(contentsOf: $0, encoding: .utf8) } ?? source("steel")
-        return try [source("ContactHistory"), source("ContactGeometry"), source("FrictionAnchorHistory"), source("SleepPolicy"), source("ContactReduction"), source("SupportPolygon"), source("ContactCone"), source("GyroscopicVelocity"), kernels].joined(separator: "\n")
+        let kernels = try url.map { try String(contentsOf: $0, encoding: .utf8) } ?? source("Serial/Solver")
+        return try [
+            source("Shared/ContactHistory"),
+            source("Shared/ContactGeometry"),
+            source("Shared/FrictionAnchorHistory"),
+            source("Shared/SleepPolicy"),
+            source("Shared/ContactReduction"),
+            source("Shared/SupportPolygon"),
+            source("Shared/ContactCone"),
+            source("Shared/GyroscopicVelocity"),
+            kernels,
+        ].joined(separator: "\n")
     }
 
     private static let libraryLock = NSLock()
@@ -117,7 +127,7 @@ public enum SteelShaderResources {
             root.appendingPathComponent("Contents/Resources/Shaders"),
         ]
         return candidates.first {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("steel.metal").path)
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("Serial/Solver.metal").path)
         }
     }
 

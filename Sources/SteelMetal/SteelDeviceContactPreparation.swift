@@ -74,8 +74,8 @@ final class SteelDeviceContactPreparation {
             + "#define ANCHOR_WORDS \(SteelMetalSolver.patchFrictionAnchorStride / 4)\n"
             + "#define NEWTON_PATCH_WORDS \(newtonPatchWords)\n"
             + "#define NEWTON_WARM_NORMALS \(solver.bNewtonWarmNormals != nil ? 1 : 0)\n"
-        let source = try [constants, SteelShaderResources.source("ContactHistory"),
-                          SteelShaderResources.source("steel_contact_prepare")].joined(separator: "\n")
+        let source = try [constants, SteelShaderResources.source("Shared/ContactHistory"),
+                          SteelShaderResources.source("Serial/ContactPrepare")].joined(separator: "\n")
         let library = try SteelShaderResources.library(device: device, source: source, options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeLabeledPipeline(library.makeFunction(name: name)!)

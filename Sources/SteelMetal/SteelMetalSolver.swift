@@ -1293,7 +1293,7 @@ public final class SteelMetalSolver {
     }
 
     private static func propagationSource() throws -> String {
-        "\n" + (try SteelShaderResources.source("steel_propagation"))
+        "\n" + (try SteelShaderResources.source("Serial/Propagation"))
     }
 
     static func makeLibrary(
@@ -1377,9 +1377,9 @@ public final class SteelMetalSolver {
             // Measurement (Documentation/Modes.md): count the solve's resident SIMD groups.
             + "#define STEEL_COUNT_RESIDENT \(ProcessInfo.processInfo.environment["STEEL_COUNT_RESIDENT"] == "1" ? 1 : 0)\n"
             + (try SteelShaderResources.serialSource())
-            + (hasCompoundPatches ? try SteelShaderResources.source("CompoundFriction") : "")
+            + (hasCompoundPatches ? try SteelShaderResources.source("Serial/CompoundFriction") : "")
             + (hasPropagation ? try propagationSource() : "")
-            + (hasArticulatedTorsion ? try SteelShaderResources.source("ArticulatedTorsion") : "")
+            + (hasArticulatedTorsion ? try SteelShaderResources.source("Serial/ArticulatedTorsion") : "")
         let options = MTLCompileOptions()
         if #available(macOS 15.0, *) {
             options.mathMode = .fast
