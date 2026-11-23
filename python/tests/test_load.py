@@ -217,3 +217,16 @@ def test_unconverted_active_mjcf_equality_is_left_disabled_when_lenient(tmp_path
         assert np.isfinite(sim.joint_q.numpy()).all()
     with pytest.raises(sm.UnsupportedFeatureError, match="equalities\\[0\\]"):
         sm.Sim(sm.load(path), 1, solve_mode=mode)
+
+
+def test_add_body_helper_composes_prop_with_loaded_asset():
+    model = sm.load(FIXTURES / "two_link_arm.urdf", fixed_base=True)
+    model.add_body(sm.Box((0.05, 0.05, 0.05)), mass=0.5, position=(0.4, 0.0, 0.2), name="cube")
+    assert model.link_names[-1] == "cube"
+    with sm.Sim(model, worlds=4, dt=1 / 240, substeps=4) as sim:
+        sim.set_targets({"shoulder": 0.5})
+        for _ in range(10):
+            sim.step()
+        q = sim.joint_q.numpy()
+        assert q.shape == (4, 9)
+        assert np.all(np.isfinite(q))

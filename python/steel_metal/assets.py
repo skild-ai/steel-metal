@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Optional, Union
 
 from . import _native as native
 from .errors import InvalidArgumentError
-from .model import Box, Capsule, Closure, Link, Mimic, Model, Sphere
+from .model import Box, Capsule, Closure, Link, Mimic, Model, Sphere, _ModelBuilderMixin
 
 Importer = Callable[..., Model]
 _IMPORTERS: dict[str, Importer] = {}
@@ -59,7 +59,7 @@ class ImportReportEntry(NamedTuple):
     reason: str
 
 
-class NativeModel:
+class NativeModel(_ModelBuilderMixin):
     """A model held by libSteelC (from ``steel_model_load``). A ``Sim`` accepts it
     like a ``Model``; its names and layout come from the library."""
 

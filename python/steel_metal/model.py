@@ -363,8 +363,50 @@ class Closure:
             handle, native.JOINT[self.joint], self.parent, self.child, ctypes.byref(frames[0]), ctypes.byref(frames[1]), self.enabled))
 
 
+def _default_inertia(shape: Shape, mass: float) -> Vec3:
+    if isinstance(shape, Box):
+        hx, hy, hz = shape.half_extents
+        return (mass * (hy * hy + hz * hz) / 3.0,
+                mass * (hx * hx + hz * hz) / 3.0,
+                mass * (hx * hx + hy * hy) / 3.0)
+    if isinstance(shape, Sphere):
+        i = 0.4 * mass * shape.radius * shape.radius
+        return (i, i, i)
+    return (1.0, 1.0, 1.0)
+
+
+class _ModelBuilderMixin:
+    def add_body(
+        self,
+        shape: Shape,
+        *,
+        mass: float = 1.0,
+        inertia: Optional[Vec3] = None,
+        position: Vec3 = (0.0, 0.0, 0.0),
+        pose: Optional[Pose] = None,
+        friction: float = 0.8,
+        restitution: float = 0.0,
+        fixed: bool = False,
+        name: str = "",
+    ):
+        """Add a single free (or fixed) rigid body to the model."""
+        anchor = pose if pose is not None else Pose(position=position)
+        link = Link(
+            joint="fixed" if fixed else "free",
+            parent=-1,
+            parent_anchor=anchor,
+            mass=mass,
+            inertia=_default_inertia(shape, mass) if inertia is None else inertia,
+            shape=shape,
+            friction=friction,
+            restitution=restitution,
+            name=name,
+        )
+        return self.add_articulation([link])
+
+
 @dataclass
-class Model:
+class Model(_ModelBuilderMixin):
     """One world's worth of articulations. A Sim replicates it `worlds` times."""
 
     articulations: list[list[Link]] = field(default_factory=list)
