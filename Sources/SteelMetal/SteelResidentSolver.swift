@@ -83,15 +83,10 @@ public struct SteelResidentState {
 /// bitwise untouched and never advance physics.
 public final class SteelResidentSolver {
     public var model: SteelModel { solver.model }
-    public private(set) var options: SteelOptions
+    public internal(set) var options: SteelOptions
 
     public func setIterations(_ count: Int) throws {
-        guard count >= 1 else {
-            throw SteelConfigurationError.unsupported("iterations must be positive")
-        }
-        try synchronize()
-        options.iterations = count
-        solver.options.iterations = count
+        try setRuntimeIterations(count)
     }
 
     public let device: MTLDevice

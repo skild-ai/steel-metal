@@ -99,6 +99,48 @@ func steelValidateContactMaterial(friction: Float?, restitution: Float?) throws 
     }
 }
 
+/// Resolve the target world indices for a live model edit (`nil` selects every world).
+func steelResolveEditWorlds(
+    _ world: Int?,
+    worldCount: Int,
+    errorFactory: (String) -> Error = { SteelConfigurationError.unsupported($0) },
+    message: String = "invalid world index"
+) throws -> [Int] {
+    if let world {
+        guard (0..<worldCount).contains(world) else { throw errorFactory(message) }
+        return [world]
+    }
+    return Array(0..<worldCount)
+}
+
+/// Shared collision visibility query for waking bodies that can see a support collider
+/// (including global shapes and cross-world domains in combined scenes).
+enum SteelCollisionVisibility {
+    static func visibleBodies(
+        owner: Int,
+        leaves: [Int],
+        bodyCount: Int,
+        shapeBodies: [Int],
+        shapeWorlds: [Int],
+        domainOfLeaf: ((Int) -> UInt32)?
+    ) -> [Int] {
+        let visible = Set(leaves.map { shapeWorlds[$0] })
+        if visible.contains(-1) && domainOfLeaf == nil {
+            return Array(0..<bodyCount)
+        }
+        let supportDomain = leaves.first.flatMap { domainOfLeaf?($0) } ?? 0
+        var owners: Set<Int> = owner < 0 ? [] : [owner]
+        for i in shapeBodies.indices where shapeBodies[i] >= 0 {
+            let w = shapeWorlds[i]
+            guard w < 0 || visible.contains(-1) || visible.contains(w) else { continue }
+            let other = domainOfLeaf?(i) ?? 0
+            if min(supportDomain, other) == 1 && max(supportDomain, other) > 2 { continue }
+            owners.insert(shapeBodies[i])
+        }
+        return owners.sorted()
+    }
+}
+
 extension SteelModel {
     /// A local body's collider slot (body -1 selects static colliders), expanded into the
     /// collision producer's leaf identities for compound colliders represented by several convex pieces.

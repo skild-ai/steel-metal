@@ -2002,15 +2002,22 @@ kernel void steel_predict_contacts(constant Params& p [[buffer(0)]],
         ga = bodySize[ba].w;
         gb = bb>=0 ? bodySize[bb].w : bb == -1 ? p.groundContactGap : staticSize[-2-bb].w;
     }
-    const float base = external ? ga + gb : (ga>=0 ? ga : 0.5f*p.contactMargin) + (gb>=0 ? gb : 0.5f*p.contactMargin);
-    const device packed_float3* motion = (const device packed_float3*)(speed+p.bodyCount);
-    for (int k=0; k<SLOTS_PER_PAIR; ++k) {
+    const float base = external
+        ? ga + gb
+        : (ga >= 0 ? ga : 0.5f * p.contactMargin) + (gb >= 0 ? gb : 0.5f * p.contactMargin);
+    const device packed_float3* motion = (const device packed_float3*)(speed + p.bodyCount);
+    for (int k = 0; k < SLOTS_PER_PAIR; ++k) {
         device StagedContact& c = staged[i].contacts[k];
         if (!c.normal.w) continue;
-        const float separation=dot(c.pointB.xyz-c.pointA.xyz,c.normal.xyz);
-        if (separation<=base) continue;
-        const float closing=dot(c.normal.xyz,steel_predict_velocity(ba,c.pointA.xyz,motion,com)-steel_predict_velocity(bb,c.pointB.xyz,motion,com));
-        if (separation > min(p.predictiveMax, max(0.0f,closing)*p.dt*float(max(config.w, 1)))) c.normal.w=0;
+        const float separation = dot(c.pointB.xyz - c.pointA.xyz, c.normal.xyz);
+        if (separation <= base) continue;
+        const float closing = dot(
+            c.normal.xyz,
+            steel_predict_velocity(ba, c.pointA.xyz, motion, com)
+                - steel_predict_velocity(bb, c.pointB.xyz, motion, com));
+        if (separation > min(p.predictiveMax, max(0.0f, closing) * p.dt * float(max(config.w, 1)))) {
+            c.normal.w = 0;
+        }
     }
 }
 #endif

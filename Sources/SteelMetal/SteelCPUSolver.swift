@@ -112,13 +112,15 @@ public final class SteelCPUSolver {
         }
     }
     /// Runtime gravity is backend state, not immutable compiled topology.
-    public var gravity: F3 { didSet { articulationGravities = [] } }
-    private var articulationGravities: [F3] = []
+    public var gravity: F3 {
+        get { gravityState.uniform }
+        set { setRuntimeUniformGravity(newValue) }
+    }
+    var gravityState: SteelGravityState
+    var articulationGravities: [F3] = []
 
     public func setWorldGravity(_ vectors: [F3]) throws {
-        let overrides = try steelGravityOverrides(vectors, worlds: model.worldCount)
-        gravity = vectors[0]
-        articulationGravities = overrides.isEmpty ? [] : model.articulationWorld.map { overrides[Int($0)] }
+        try setRuntimeWorldGravity(vectors)
     }
     public internal(set) var lastStageTimings = SteelStageTimings()
     var timingStepStart: UInt64 = 0
@@ -523,7 +525,9 @@ public final class SteelCPUSolver {
             familyRetained = familyRequested
         }
         constraintOverflow = .init(repeating: false, count: model.worldCount + 1)
-        gravity = model.gravity
+        gravityState = SteelGravityState(
+            uniform: model.gravity,
+            usesAuthored: !model.initialArticulationGravities.isEmpty)
         articulationGravities = model.initialArticulationGravities
         bodyQ = Array(repeating: .identity, count: model.bodyCount)
         bodyComWorld = Array(repeating: .zero, count: model.bodyCount)

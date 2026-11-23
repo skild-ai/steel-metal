@@ -42,7 +42,6 @@ package enum SteelContactTorsion {
         }
     }
 
-    static let mixedPatch = "a persistent friction patch mixes contacts with positive and zero torsional radii; set a radius on every participating pair or select point friction with friction_anchor_beta=0"
     static let needsArticulation = "articulated contact torsion needs an articulated contact partner; use torsional friction for independent free bodies"
 
     static func unsupportedReason(fixedNormal: Bool, adhesive: Bool, compliant: Bool,
@@ -67,7 +66,6 @@ extension SteelOptions {
             fixedNormal: frictionModel == .newtonFixedNormal, adhesive: adhesive,
             compliant: contactCompliance, propagation: response == .propagation,
             iterations: iterations, velocityIterations: Double(velocityIterations)) { return reason }
-        if torsion && contactWarmStart { return "serial articulated contact torsion requires contact_warmstart=false" }
         if adhesive {
             if frictionModel == .steelMetal {
                 return "adhesion requires a Newton friction law. The Steel Metal pressure patch uses compressive loads"

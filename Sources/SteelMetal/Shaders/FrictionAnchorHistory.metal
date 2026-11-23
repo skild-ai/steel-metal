@@ -20,8 +20,10 @@ constant constexpr float support_gap_slack = 1.0e-5f;
 // Region geometry stays relative to the seed during a flood; adjacency is tested
 // against each new leaf pair so a connected chain of convex pieces can share load.
 inline bool region(float3 normal, float3 seedNormal, float3 offset, float2 mu, float2 seedMu,
-                   float2 angular, float2 seedAngular, float r) {
+                   float2 angular, float2 seedAngular, float r,
+                   bool torsion = false, bool seedTorsion = false) {
     return dot(normal, seedNormal) >= normal_cosine && all(mu == seedMu) && all(angular == seedAngular)
+        && torsion == seedTorsion
         && abs(dot(offset, seedNormal)) <= plane_offset * r && length_squared(offset) <= radius_squared * r * r;
 }
 inline bool adjacent(float3 separation, float radiusSum) {
@@ -36,40 +38,49 @@ inline uint flood(thread Data& data, uint seed, uint end, float r) {
     data.claim(seed, seed);
     uint tail = seed;
     uint2 expanded(~0u);
-    const float3 n = data.normal(seed), origin = data.center(seed);
-    const float2 mu = data.mu(seed), angular = data.angular(seed);
+    const float3 n = data.normal(seed);
+    const float3 origin = data.center(seed);
+    const float2 mu = data.mu(seed);
+    const float2 angular = data.angular(seed);
+    const bool seedTorsion = data.has_torsion(seed);
     // Most pairs fit in one word. Reject incompatible witnesses once per seed;
     // grow connectivity with register masks, and visit the same sorted members
     // without dependent reads from the linked list during each footprint pass.
-    if (end-seed <= 32u) {
-        uint candidates=0u;
-        for (uint i=seed+1u; i<end; ++i) {
-            if (data.available(i) && region(data.normal(i),n,data.center(i)-origin,data.mu(i),mu,data.angular(i),angular,r))
-                candidates |= 1u << (i-seed);
+    if (end - seed <= 32u) {
+        uint candidates = 0u;
+        for (uint i = seed + 1u; i < end; ++i) {
+            if (data.available(i) && region(data.normal(i), n, data.center(i) - origin,
+                                            data.mu(i), mu, data.angular(i), angular, r,
+                                            data.has_torsion(i), seedTorsion)) {
+                candidates |= 1u << (i - seed);
+            }
         }
-        uint members=1u, wave=1u;
+        uint members = 1u;
+        uint wave = 1u;
         while (wave && candidates) {
-            const uint q=seed+ctz(wave);
-            wave &= wave-1u;
-            const uint2 shapes=data.shapes(q);
-            if (all(expanded==shapes)) continue;
-            expanded=shapes;
-            uint connected=0u;
-            for (uint bits=candidates; bits; bits&=bits-1u) {
-                const uint k=ctz(bits);
-                if (data.adjacent(shapes,data.shapes(seed+k))) connected |= 1u<<k;
+            const uint q = seed + ctz(wave);
+            wave &= wave - 1u;
+            const uint2 shapes = data.shapes(q);
+            if (all(expanded == shapes)) continue;
+            expanded = shapes;
+            uint connected = 0u;
+            for (uint bits = candidates; bits; bits &= bits - 1u) {
+                const uint k = ctz(bits);
+                if (data.adjacent(shapes, data.shapes(seed + k))) {
+                    connected |= 1u << k;
+                }
             }
             candidates &= ~connected;
             wave |= connected;
             members |= connected;
         }
-        for (uint bits=members & ~1u; bits; bits&=bits-1u) {
-            const uint i=seed+ctz(bits);
-            data.claim(i,seed);
-            data.link(tail,i);
-            tail=i;
+        for (uint bits = members & ~1u; bits; bits &= bits - 1u) {
+            const uint i = seed + ctz(bits);
+            data.claim(i, seed);
+            data.link(tail, i);
+            tail = i;
         }
-        data.link(tail,end);
+        data.link(tail, end);
         return members;
     }
     for (uint q = seed; q < end; q = data.next(q)) {
@@ -77,8 +88,13 @@ inline uint flood(thread Data& data, uint seed, uint end, float r) {
         if (all(expanded == shapes)) continue;
         expanded = shapes;
         for (uint i = seed + 1u; i < end; ++i) {
-            if (!data.available(i) || !region(data.normal(i),n,data.center(i)-origin,data.mu(i),mu,data.angular(i),angular,r)
-                || !data.adjacent(shapes, data.shapes(i))) continue;
+            if (!data.available(i)
+                || !region(data.normal(i), n, data.center(i) - origin,
+                           data.mu(i), mu, data.angular(i), angular, r,
+                           data.has_torsion(i), seedTorsion)
+                || !data.adjacent(shapes, data.shapes(i))) {
+                continue;
+            }
             data.claim(i, seed);
             data.link(tail, i);
             tail = i;
@@ -132,32 +148,40 @@ inline uint next_member(thread Data& data, uint c, uint first, uint end, thread 
 }
 
 template<typename Data>
-inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members=0u) {
-    uint first=end;
-    for (uint bits=members,c=seed;c<end;c=next_member(data,c,seed,end,bits)) {
+inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members = 0u) {
+    uint first = end;
+    for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!data.eligible(c)) continue;
-        if (first==end) first=c;
-        const float3 p=data.center(c), f=data.center(first);
-        if (p.x<f.x || (p.x==f.x && (p.y<f.y || (p.y==f.y && p.z<f.z)))) first=c;
+        if (first == end) first = c;
+        const float3 p = data.center(c);
+        const float3 f = data.center(first);
+        if (p.x < f.x || (p.x == f.x && (p.y < f.y || (p.y == f.y && p.z < f.z)))) first = c;
     }
-    const bool carryOnly=first==end;
-    if (carryOnly) first=seed;
-    uint second=first;
-    float separation=two_anchor_span_squared*radius*radius;
-    for (uint bits=members,c=seed;c<end;c=next_member(data,c,seed,end,bits)) {
+    const bool carryOnly = first == end;
+    if (carryOnly) first = seed;
+    uint second = first;
+    float separation = two_anchor_span_squared * radius * radius;
+    for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!carryOnly && !data.eligible(c)) continue;
-        const float d=length_squared(data.center(c)-data.center(first));
-        if (d>separation) { separation=d; second=c; }
+        const float d = length_squared(data.center(c) - data.center(first));
+        if (d > separation) {
+            separation = d;
+            second = c;
+        }
     }
-    if (second==first || carryOnly) return {first,second,second==first?1u:2u,carryOnly,data.center(first),data.center(second)};
-    float3 location0=data.center(first), location1=data.center(second);
-    const float3 origin=location0, normal=data.normal(seed);
-    float3 t0,t1;
-    contact_patch_basis(normal,t0,t1);
+    if (second == first || carryOnly) {
+        return {first, second, second == first ? 1u : 2u, carryOnly, data.center(first), data.center(second)};
+    }
+    float3 location0 = data.center(first);
+    float3 location1 = data.center(second);
+    const float3 origin = location0;
+    const float3 normal = data.normal(seed);
+    float3 t0, t1;
+    contact_patch_basis(normal, t0, t1);
     float n = 0;
     float2 mean = 0;
     float3 centroid = 0;
-    for (uint bits=members, c=seed; c<end; c=next_member(data,c,seed,end,bits)) {
+    for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!data.eligible(c)) continue;
         float3 offset = data.center(c) - origin;
         mean += float2(dot(offset, t0), dot(offset, t1));
@@ -167,7 +191,7 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
     mean /= n;
     centroid /= n;
     float xx = 0, xy = 0, yy = 0;
-    for (uint bits=members, c=seed; c<end; c=next_member(data,c,seed,end,bits)) {
+    for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!data.eligible(c)) continue;
         float3 offset = data.center(c) - origin;
         float2 p = float2(dot(offset, t0), dot(offset, t1)) - mean;
@@ -182,13 +206,14 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         float3 axis = axis2.x * t0 + axis2.y * t1;
         if (n == 4 && spread < sqrt(FLT_EPSILON) * (xx + yy)) {
             uint corners[4], count = 0;
-            for (uint bits=members, c=seed; c<end; c=next_member(data,c,seed,end,bits))
+            for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
                 if (data.eligible(c)) corners[count++] = c;
+            }
             axis = projected_square_axis(data, corners, normal, axis);
         }
         float low = 1.0e30f, high = -1.0e30f;
-        for (uint bits=members, c=seed; c<end; c=next_member(data,c,seed,end,bits)) {
-                if (!data.eligible(c)) continue;
+        for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
+            if (!data.eligible(c)) continue;
             float projection = dot(data.center(c) - origin, axis);
             if (projection < low) {
                 low = projection;
@@ -206,7 +231,7 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         float3 sum0 = 0, sum1 = 0;
         int count0 = 0, count1 = 0;
         float tolerance = max(friction_anchor::support_edge_minimum * radius, friction_anchor::support_edge_fraction * (high - low));
-        for (uint bits=members, c=seed; c<end; c=next_member(data,c,seed,end,bits)) {
+        for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
             if (!data.eligible(c)) continue;
             float3 point = data.center(c);
             float projection = dot(point - origin, axis);

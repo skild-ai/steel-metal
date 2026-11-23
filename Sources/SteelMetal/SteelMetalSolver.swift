@@ -135,39 +135,16 @@ public final class SteelMetalSolver {
     var rowStride: Int { 2 * rowBlockDofs }
     /// Runtime gravity, kept separate from immutable compiled topology.
     public var gravity: F3 {
-        get { uniformGravity }
-        set { applyGravity(newValue, overrides: []) }
+        get { gravityState.uniform }
+        set { setRuntimeUniformGravity(newValue) }
     }
-    private var uniformGravity: F3
-    private var hasWorldGravity = false
+    var gravityState: SteelGravityState
     var hasPrescribedMotion = false
     let supportsPrescription: Bool
 
     /// Replace gravity between completed runs. A single vector broadcasts to all worlds.
     public func setWorldGravity(_ vectors: [F3]) throws {
-        let overrides = try steelGravityOverrides(vectors, worlds: model.worldCount)
-        applyGravity(vectors[0], overrides: overrides)
-    }
-
-    private func applyGravity(_ uniform: F3, overrides: [F3]) {
-        let table = bModel["worldGravity"]!.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        if options.sleepEnabled {
-            let states = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
-            let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
-            for art in model.articulationWorld.indices {
-                let world = Int(model.articulationWorld[art])
-                let old = hasWorldGravity ? table[art].steelXYZ : uniformGravity
-                guard old != (overrides.isEmpty ? uniform : overrides[world]) else { continue }
-                states[art].x = 0
-                states[art].y = max(states[art].y, 1)
-                asleep[art] = 0
-            }
-        }
-        if !overrides.isEmpty {
-            for (art, world) in model.articulationWorld.enumerated() { table[art] = SIMD4(overrides[Int(world)], 0) }
-        }
-        uniformGravity = uniform
-        hasWorldGravity = !overrides.isEmpty
+        try setRuntimeWorldGravity(vectors)
     }
     /// Contacts rejected by the device-side numeric safety guard in the most
     /// recent zero-copy run. They are skipped, not allowed to poison solver
@@ -636,7 +613,7 @@ public final class SteelMetalSolver {
         self.options = options
         self.capacity = capacity
         bodyHasResponseDof = model.bodyHasResponseDof
-        uniformGravity = model.gravity
+        gravityState = SteelGravityState(uniform: model.gravity)
         externalPairCapacity =
             model.contactBodyOfShape.isEmpty
             ? 0 : capacity.maxContactPairsPerWorld * model.worldCount
@@ -835,8 +812,8 @@ public final class SteelMetalSolver {
         bModel["artDofCount"] = makeBuf(model.articulationDofCount)
         bModel["artWorld"] = makeBuf(model.articulationWorld)
         let gravityByArticulation = model.initialArticulationGravities
-        hasWorldGravity = !gravityByArticulation.isEmpty
-        bModel["worldGravity"] = hasWorldGravity
+        gravityState.usesAuthored = !gravityByArticulation.isEmpty
+        bModel["worldGravity"] = gravityState.usesAuthored
             ? makeBuf(gravityByArticulation.map { SIMD4($0, 0) })
             : makeZeros(count: model.articulationCount, stride: MemoryLayout<SIMD4<Float>>.stride)
         let freeFlow = model.freeRotationFlows
@@ -1153,7 +1130,7 @@ public final class SteelMetalSolver {
             constraintAccounting = makeZeros(count: (torsion ? 4 : 1) * model.worldCount + 1, stride: 4)
         }
         // Torsion appends one sticky material error word per world to the usual diagnostics.
-        bRunDiagnostics = makeZeros(count: model.worldCount * (torsion ? 5 : 4), stride: 4)
+        bRunDiagnostics = makeZeros(count: model.worldCount * 4, stride: 4)
         bArtAsleep = makeZeros(count: max(model.articulationCount, 1), stride: 4)
         bSleepState = makeZeros(count: max(model.articulationCount, 1), stride: 16)
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
@@ -1418,29 +1395,35 @@ public final class SteelMetalSolver {
     ) -> Params {
         var p = Params()
         let budget = options.iterationBudget
+        let common = SteelCommonStepParameters(
+            dt: dt,
+            iterations: budget.positionIterations,
+            regularization: options.sanitizedContactRegularization,
+            gravity: gravity,
+            options: options)
         p.worldCount = UInt32(model.worldCount)
         p.articulationCount = UInt32(model.articulationCount)
         p.bodyCount = UInt32(model.bodyCount)
         p.jointCount = UInt32(model.jointCount)
         p.dofCount = UInt32(model.dofCount)
         p.pairCount = UInt32(pairCountOverride ?? pairCount)
-        p.dt = dt
-        p.gravityX = gravity.x
-        p.gravityY = gravity.y
-        p.gravityZ = gravity.z
-        p.hasWorldGravity = hasWorldGravity ? 1 : 0
+        p.dt = common.dt
+        p.gravityX = common.gravity.x
+        p.gravityY = common.gravity.y
+        p.gravityZ = common.gravity.z
+        p.hasWorldGravity = (gravityState.usesAuthored || !gravityState.worldOverrides.isEmpty) ? 1 : 0
         p.hasPrescribedMotion = hasPrescribedMotion ? 1 : 0
         p.usesBodyCorrectionLimits = usesBodyCorrectionLimits ? 1 : 0
         p.usesPassiveMaterial = usesPassiveMaterial ? 1 : 0
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
-        p.beta = options.beta
+        p.beta = common.baumgarte
         p.cfm = options.cfm
-        p.omega = options.omega
+        p.omega = common.relaxation
         p.angularDamping = max(options.angularDamping, 0)
         p.linearDamping = max(model.authoredLinearDamping, 0)
         p.jointAngularDamping = max(model.authoredAngularDamping, 0)
-        p.restitutionThreshold = options.restitutionVelocityThreshold
+        p.restitutionThreshold = common.restitutionSpeed
         p.velLimitActivationFraction = options.velocityLimitActivationFraction
         p.fuseVelocityLimits = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite ? 1 : 0
         p.closureMaxRecovery = options.closureMaxRecoveryVelocity
@@ -1459,7 +1442,7 @@ public final class SteelMetalSolver {
             options.frictionModel == .steelMetal
             ? 0
             : (options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 && options.frictionEnabled ? 2 : 1)
-        p.contactFrictionGapMax = min(max(options.contactFrictionGapMax, -.greatestFiniteMagnitude), .greatestFiniteMagnitude)
+        p.contactFrictionGapMax = common.frictionGap
         if options.contactFrictionPositionIterations >= 0 {
             p.frictionStart = UInt32(max(0, budget.positionIterations - options.contactFrictionPositionIterations))
         }
@@ -1476,20 +1459,20 @@ public final class SteelMetalSolver {
         p.freeRigidRolling = options.freeRigidRollingFriction ?? -1
         p.contactSharedAnchor = options.contactSharedAnchor ? 1 : 0
         p.contactFrictionSharedAnchor = options.contactFrictionSharedAnchor ? 1 : 0
-        p.contactRegularization = options.sanitizedContactRegularization
+        p.contactRegularization = common.regularization
         p.contactMargin = options.contactMargin
         p.contactGapGate = options.contactGapGate
         p.predictiveMax = options.speculativeContactGapMax ?? -1
         // Sleeping islands skip their contact constraints (Newton's sleep_skip_constraints=true).
         p.sleepSkipConstraints = options.sleepEnabled ? 1 : 0
-        p.contactSpecScale = options.contactSpeculativeScale
-        p.iterations = UInt32(budget.positionIterations)
+        p.contactSpecScale = common.speculativeScale
+        p.iterations = common.iterations
         p.velocityIterations = UInt32(budget.velocityIterations)
         p.frictionEnabled = options.frictionEnabled ? 1 : 0
         p.staticFrictionMaxRecovery = options.staticFrictionMaxRecoveryVelocity
         p.stepIndex = UInt32(truncatingIfNeeded: stepCounter + 1)
         p.velocityPass = velocityPass ? 1 : 0
-        p.maxDepenetrationVelocity = options.maxDepenetrationVelocity
+        p.maxDepenetrationVelocity = common.maxDepenetration
         p.closureCompliance = options.closureCompliance
         p.groundContactGap = model.groundContactGap ?? -1
         p.groundFriction = model.groundFriction
@@ -2376,12 +2359,7 @@ public final class SteelMetalSolver {
     }
 
     func checkTorsionStatus() throws {
-        guard articulatedTorsionK != nil else { return }
-        let material = bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self) + 4 * model.worldCount
-        if let w = (0..<model.worldCount).first(where: { material[$0] != 0 }) {
-            throw SteelConfigurationError.unsupported("world \(w): " + SteelContactTorsion.mixedPatch)
-        }
-        guard let constraintAccounting else { return }
+        guard articulatedTorsionK != nil, let constraintAccounting else { return }
         let flags = constraintAccounting.contents().assumingMemoryBound(to: UInt32.self)
         if let w = (0...model.worldCount).first(where: { flags[$0] != 0 }) {
             throw SteelMetalRunError.torsionCapacityExceeded(world: w)
@@ -2899,7 +2877,6 @@ public final class SteelMetalSolver {
                             M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS]
                 for (index, buffer) in rows.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 9) }
                 if let constraintAccounting { enc.setBuffer(constraintAccounting, offset: 0, index: 29) }
-                enc.setBuffer(bRunDiagnostics, offset: model.worldCount * 16, index: 30)
                 dispatch(enc, articulatedTorsionK, threads: model.worldCount)
             }
         } else {

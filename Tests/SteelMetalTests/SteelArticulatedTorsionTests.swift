@@ -5,7 +5,7 @@ import XCTest
 
 final class SteelArticulatedTorsionTests: XCTestCase {
     /// Two unit masses at a shared COM, with a fixed child: translation mass and spin inertia are both two.
-    private func spin(response: SteelSolverConfiguration, patches: Bool, sliding: Bool, gap: Float = 0, velocityIterations: Int = 0, restitution: Float = 0) throws -> (Float, Int) {
+    private func spin(response: SteelSolverConfiguration, patches: Bool, sliding: Bool, gap: Float = 0, velocityIterations: Int = 0, restitution: Float = 0, warmStart: Bool = false) throws -> (Float, Int) {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         let modelArt = SteelArticulation(bodies: [body, body], joints: [
             .init(type: .free, parent: -1, child: 0, armature: 0),
@@ -19,6 +19,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         settings.angularDamping = 0
         settings.velocityIterations = velocityIterations
         settings.frictionAnchorBeta = patches ? 0.2 : 0
+        settings.contactWarmStart = warmStart
         let solver = try SteelMetalSolver(model: model, options: settings, configuration: response, contactStorage: .externalOnly)
         var state = SteelState(model: model)
         state.qd[0] = sliding ? 5 : 0
@@ -40,13 +41,15 @@ final class SteelArticulatedTorsionTests: XCTestCase {
     func testCoplanarWitnessesShareOneSlidingAndSpinBudget() throws {
         for response in [SteelSolverConfiguration.immediate, .propagation] {
             for patches in [false, true] {
-                let supported = try spin(response: response, patches: patches, sliding: false)
-                XCTAssertEqual(supported.1, 1)
-                // radius * friction * m*g*dt / I = .01 rad/s.
-                XCTAssertEqual(supported.0, 2.99, accuracy: 0.0002)
-                let sliding = try spin(response: response, patches: patches, sliding: true)
-                XCTAssertEqual(sliding.1, 1)
-                XCTAssertEqual(sliding.0, 3, accuracy: 0.0002)
+                for warmStart in [false, true] {
+                    let supported = try spin(response: response, patches: patches, sliding: false, warmStart: warmStart)
+                    XCTAssertEqual(supported.1, 1)
+                    // radius * friction * m*g*dt / I = .01 rad/s.
+                    XCTAssertEqual(supported.0, 2.99, accuracy: 0.0002)
+                    let sliding = try spin(response: response, patches: patches, sliding: true, warmStart: warmStart)
+                    XCTAssertEqual(sliding.1, 1)
+                    XCTAssertEqual(sliding.0, 3, accuracy: 0.0002)
+                }
             }
         }
     }
@@ -128,40 +131,90 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         }
     }
 
-    /// A torsion material error is read like a capacity overflow: `step()` does not wait for its
-    /// frame, and the first `step()` after the frame has run raises it, once.
-    func testColoredTorsionErrorRaisesOnTheStepAfterItsFrame() throws {
+    /// A persistent friction patch that touches both a torsion-enabled shape and a zero-radius
+    /// shape separates them cleanly without raising a material error.
+    func testColoredMixedPatchSupportsTorsionWithoutError() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
-        let art = SteelArticulation(bodies: [body, body], joints: [
-            .init(type: .free, parent: -1, child: 0, armature: 0),
-            .init(type: .fixed, parent: 0, child: 1)])
-        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
-        model.groundEnabled = false
-        var state = SteelState(model: model)
-        state.q[2] = 0.1 - 1e-5
-        var options = SteelOptions.newtonSteel
-        options.frictionAnchorBeta = 0.2
-        var input = try ColoredSceneInput(name: "mixed patch", model: model, state: state, options: options,
-                                          frameDuration: 0.01, substeps: 1)
-        input.shapes.removeAll { $0.body == 0 }
-        // One persistent patch pools a pair with a torsion radius and one without.
-        let marked = try XCTUnwrap(input.shapes.firstIndex { $0.body == 1 })
-        var unmarked = input.shapes[marked]
-        input.shapes[marked].torsionRadius = 0.2
-        unmarked.pose.position.x += 0.02
-        input.shapes.append(unmarked)
-        input.shapes.append(ColoredSceneInput.plane(friction: 0.5))
-        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
-        let first = try solver.step()
-        first.waitUntilCompleted()
-        XCTAssertThrowsError(try solver.step()) { error in
-            XCTAssertTrue("\(error)".contains("patch mixes contacts"), "\(error)")
+        func run(torsionRadius: Double) throws -> Float {
+            let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
+            let art = SteelArticulation(bodies: [body, body], joints: [
+                .init(type: .free, parent: -1, child: 0, armature: 0),
+                .init(type: .fixed, parent: 0, child: 1)])
+            var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
+            model.groundEnabled = false
+            var state = SteelState(model: model)
+            state.q[2] = 0.1 - 1e-5
+            state.qd[5] = 3
+            var options = SteelOptions.newtonSteel
+            options.angularDamping = 0
+            options.frictionAnchorBeta = 0.2
+            var input = try ColoredSceneInput(name: "mixed patch", model: model, state: state, options: options,
+                                              frameDuration: 0.01, substeps: 1)
+            input.shapes.removeAll { $0.body == 0 }
+            let marked = try XCTUnwrap(input.shapes.firstIndex { $0.body == 1 })
+            var unmarkedPos = input.shapes[marked]
+            var unmarkedNeg = input.shapes[marked]
+            input.shapes[marked].torsionRadius = torsionRadius
+            input.shapes[marked].pose.position.z -= 1e-4
+            unmarkedPos.pose.position.x += 0.02
+            unmarkedNeg.pose.position.x -= 0.02
+            input.shapes.append(unmarkedPos)
+            input.shapes.append(unmarkedNeg)
+            input.shapes.append(ColoredSceneInput.plane(friction: 0.5))
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            for _ in 0..<4 {
+                let cmd = try solver.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            try solver.checkCapacity()
+            return try solver.bodyTwists(world: 0)[1].angular.z
         }
-        XCTAssertEqual(solver.frame, 1)
-        // Reported once: the status was cleared when it was raised.
-        solver.waitUntilIdle()
-        XCTAssertNoThrow(try solver.checkCapacity())
+        let plain = try run(torsionRadius: 0)
+        let withTorsion = try run(torsionRadius: 0.2)
+        XCTAssertLessThan(withTorsion, plain - 0.01, "expected torsion to damp spin beyond plain (\(plain)), got \(withTorsion)")
+    }
+
+    /// Dense same-articulation self-contacts support torsion rows without rejecting the scene.
+    func testColoredDenseSelfContactSupportsTorsionWithoutError() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        func run(torsionRadius: Double) throws -> Float {
+            let base = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
+            let top = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0.5)
+            var j0 = SteelJoint(type: .fixed, parent: -1, child: 0)
+            j0.parentAnchor = Transform(position: F3(0, 0, 0.1), rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1))
+            var j1 = SteelJoint(type: .prismatic, parent: 0, child: 1)
+            j1.axis = F3(0, 0, 1)
+            j1.parentAnchor = Transform(position: F3(0, 0, 0.2), rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1))
+            var j2 = SteelJoint(type: .revolute, parent: 1, child: 2)
+            j2.axis = F3(0, 0, 1)
+            let carrier = SteelBody(mass: 0.1, inertia: F3(repeating: 0.1))
+            let art = SteelArticulation(bodies: [base, carrier, top], joints: [j0, j1, j2])
+            var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
+            model.groundEnabled = false
+            var state = SteelState(model: model)
+            state.q[0] = -1e-5
+            state.qd[1] = 3
+            var options = SteelOptions.newtonSteel
+            options.angularDamping = 0
+            options.iterations = 12
+            var input = try ColoredSceneInput(name: "dense self torsion", model: model, state: state, options: options,
+                                              frameDuration: 0.01, substeps: 1)
+            for i in input.shapes.indices where input.shapes[i].body == 2 {
+                input.shapes[i].torsionRadius = torsionRadius
+            }
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            for _ in 0..<4 {
+                let cmd = try solver.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            try solver.checkCapacity()
+            return try solver.bodyTwists(world: 0)[2].angular.z
+        }
+        let plain = try run(torsionRadius: 0)
+        let withTorsion = try run(torsionRadius: 0.2)
+        XCTAssertLessThan(withTorsion, plain - 0.01, "expected dense self-contact torsion to damp spin beyond plain (\(plain)), got \(withTorsion)")
     }
 
     func testOpenPointContactHasNoTorsion() throws {

@@ -172,7 +172,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
-            "TORSION_STATUS", "CHECK_DENSE_TORSION", "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -704,7 +704,6 @@ public enum ColoredScenePacker {
         // Reduction groups: each static shape its own, dynamic shapes by body and exact material.
         let adhesive = shapes.contains { $0.adhesion > 0 }
         let torsion = shapes.contains { $0.torsionRadius != 0 }
-        var checkDenseTorsion = false
         if torsion {
             for (i, shape) in shapes.enumerated() where shape.torsionRadius != 0 {
                 guard SteelContactTorsion.validRadius(shape.torsionRadius) else {
@@ -716,17 +715,6 @@ public enum ColoredScenePacker {
                 fixedNormal: options.frictionMode == .fixedNormal, adhesive: adhesive,
                 compliant: options.compliance, propagation: true,
                 iterations: iterations, velocityIterations: options.velocityIterations) { throw ColoredSceneError.unsupported(reason) }
-
-            // A material edit can move the radius to another shape. Reserve a diagnostic only
-            // if two different movable links of a tree carry collision shapes.
-            do {
-                var firstBody: [Int: Int] = [:]
-                for shape in shapes.prefix(copyShapes) where shape.body >= 0 && bodyKind[shape.body] == BodyKind.link {
-                    let art = bodyArticulation[shape.body]
-                    if let other = firstBody[art], other != shape.body { checkDenseTorsion = true; break }
-                    firstBody[art] = shape.body
-                }
-            }
         }
         let maxAdhesion = Double(Float.greatestFiniteMagnitude) / 2
         guard shapes.allSatisfy({ $0.adhesion >= 0 && $0.adhesion <= maxAdhesion }) else {
@@ -1259,11 +1247,7 @@ public enum ColoredScenePacker {
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0
         let family = options.constraintFamilies
-        let torsionStatus = curvedQueryStatus + (hasCurved ? 1 : 0)
-        let checkTorsion = checkDenseTorsion || (torsion && anchorBeta > 0)
-        constants["TORSION_STATUS"] = checkTorsion ? Double(torsionStatus) : 0
-        constants["CHECK_DENSE_TORSION"] = checkDenseTorsion ? 1 : 0
-        let familyStart = torsionStatus + (checkTorsion ? 1 : 0)
+        let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
         constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
         constants["FAMILY_WORLDS"] = Double(logical)

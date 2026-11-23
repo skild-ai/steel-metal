@@ -53,6 +53,7 @@ struct CompoundWitnesses {
     }
     bool eligible(uint i) const { return (member(i).flags & patchEligible) != 0; }
     bool available(uint i) const { return (member(i).flags & patchWitness) && member(i).owner == ~0u; }
+    bool has_torsion(uint) const { return false; }
     uint owner(uint i) const { return member(i).owner; }
     uint next(uint i) const { return member(i).next; }
     void claim(uint i, uint seed) const { member(i).owner = seed; member(i).next = end; }

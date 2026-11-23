@@ -13,12 +13,75 @@ import Metal
 /// Newton's mask layout: `world_count + 1` entries, the last one for global
 /// (world -1) articulations, which Steel does not have; `world_count` entries
 /// are accepted as well.
-func steelResetWorlds(_ mask: [Bool], worldCount: Int) throws -> Set<Int> {
-    guard mask.count == worldCount || mask.count == worldCount + 1 else {
-        throw SteelConfigurationError.unsupported(
-            "world mask has \(mask.count) entries; expected \(worldCount + 1) (Newton layout) or \(worldCount)")
+struct SteelWorldResetMask {
+    let rawMask: [Bool]
+    let selectedWorlds: Set<Int>
+    let includesGlobal: Bool
+    let worldCount: Int
+
+    var isEmpty: Bool { selectedWorlds.isEmpty && !includesGlobal }
+    var isAllLocalWorlds: Bool { selectedWorlds.count == worldCount }
+
+    init(_ mask: [Bool]?, worldCount: Int, errorFactory: (String) -> Error = { SteelConfigurationError.unsupported($0) }) throws {
+        let selection = mask ?? Array(repeating: true, count: worldCount + 1)
+        guard selection.count == worldCount || selection.count == worldCount + 1 else {
+            throw errorFactory(
+                "world mask has \(selection.count) entries; expected \(worldCount + 1) (Newton layout) or \(worldCount)")
+        }
+        self.rawMask = selection
+        self.worldCount = worldCount
+        self.selectedWorlds = Set((0..<worldCount).filter { selection[$0] })
+        self.includesGlobal = selection.count > worldCount && selection[worldCount]
     }
-    return Set((0..<worldCount).filter { mask[$0] })
+
+    struct SelectedPlane {
+        let plane: Int
+        let worlds: [Bool]
+        let allSelected: Bool
+    }
+
+    /// Resolve which batch planes are touched by this mask in a batched solver (`batchWorlds * logicalWorlds`).
+    func selectedPlanes(batchWorlds: Int, logicalWorlds: Int, hasGlobalBodies: Bool) -> [SelectedPlane] {
+        var result: [SelectedPlane] = []
+        result.reserveCapacity(batchWorlds)
+        for batch in 0..<batchWorlds {
+            let offset = batch * logicalWorlds
+            let worlds = Array(rawMask[offset..<(offset + logicalWorlds)])
+            guard worlds.contains(true) || (includesGlobal && hasGlobalBodies) else { continue }
+            let allSelected = worlds.allSatisfy { $0 } && (includesGlobal || !hasGlobalBodies)
+            result.append(SelectedPlane(plane: batch, worlds: worlds, allSelected: allSelected))
+        }
+        return result
+    }
+}
+
+func steelResetWorlds(_ mask: [Bool], worldCount: Int) throws -> Set<Int> {
+    try SteelWorldResetMask(mask, worldCount: worldCount).selectedWorlds
+}
+
+/// Shared masked history-reset orchestration across solver backends.
+///
+/// Each solver backend provides its world count, synchronization hook, and private buffer clearing;
+/// mask validation and empty-selection handling live here once.
+protocol SteelMaskedResettableSolver: AnyObject {
+    var resetWorldCount: Int { get }
+    func makeResetMaskError(_ message: String) -> Error
+    func prepareForReset() throws
+    func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool)
+}
+
+extension SteelMaskedResettableSolver {
+    func makeResetMaskError(_ message: String) -> Error {
+        SteelConfigurationError.unsupported(message)
+    }
+    func prepareForReset() throws {}
+
+    func performHistoryReset(worldMask: [Bool]?) throws {
+        let parsed = try SteelWorldResetMask(worldMask, worldCount: resetWorldCount, errorFactory: makeResetMaskError)
+        guard worldMask == nil || !parsed.isEmpty else { return }
+        try prepareForReset()
+        applyHistoryReset(parsed, explicitMask: worldMask != nil)
+    }
 }
 
 extension SteelModel {
@@ -28,11 +91,17 @@ extension SteelModel {
     }
 }
 
-extension SteelCPUSolver {
+extension SteelCPUSolver: SteelMaskedResettableSolver {
+    var resetWorldCount: Int { model.worldCount }
+
     /// Clear the solver history of the selected worlds only (Newton
     /// `reset(state, world_mask)`); write their state separately.
     public func resetHistory(worldMask: [Bool]) throws {
-        let worlds = try steelResetWorlds(worldMask, worldCount: model.worldCount)
+        try performHistoryReset(worldMask: worldMask)
+    }
+
+    func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool) {
+        let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
         if options.massMatrixInterval > 1 { invalidateMassMatrix() }
         frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
@@ -67,19 +136,25 @@ extension SteelCPUSolver {
                 positionLambdaSnapshot[w][i] = 0
             }
         }
-        if worldMask.count == model.worldCount + 1 && worldMask[model.worldCount] {
+        if mask.includesGlobal {
             constraintOverflow[model.worldCount] = false
         }
-        if worlds.count == model.worldCount { previousWarmDt = nil }
+        if mask.isAllLocalWorlds { previousWarmDt = nil }
     }
 }
 
-extension SteelMetalSolver {
+extension SteelMetalSolver: SteelMaskedResettableSolver {
+    var resetWorldCount: Int { model.worldCount }
+
     /// Clear the solver history of the selected worlds only (Newton
     /// `reset(state, world_mask)`); write and upload their state separately.
     /// Call between runs: it edits shared buffers on the host.
     public func resetHistory(worldMask: [Bool]) throws {
-        let worlds = try steelResetWorlds(worldMask, worldCount: model.worldCount)
+        try performHistoryReset(worldMask: worldMask)
+    }
+
+    func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool) {
+        let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
         invalidateObservations(worlds: worlds)
         // The factor of every world is refreshed every step at the default
@@ -142,9 +217,6 @@ extension SteelMetalSolver {
                 memset(saved.contents().advanced(by: w * savedCompoundStride), 0, savedCompoundStride)
             }
             (diag + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
-            if articulatedTorsionK != nil {
-                diag.assumingMemoryBound(to: UInt32.self)[4 * model.worldCount + w] = 0
-            }
             flags?[w] = 0
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
                 let base = Int(closureMeta[c * Self.closureWords].w)
@@ -156,7 +228,7 @@ extension SteelMetalSolver {
                 positionLambda[i] = 0
             }
         }
-        if worldMask.count == model.worldCount + 1 && worldMask[model.worldCount] {
+        if mask.includesGlobal {
             flags?[model.worldCount] = 0
         }
         let arts = (0..<model.articulationCount).filter { worlds.contains(Int(model.articulationWorld[$0])) }

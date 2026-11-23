@@ -715,13 +715,14 @@ struct Solve {
     }
 
     float patch_load(uint unit, uint row) const {
-        const uint group=as_type<uint>(rows[row*ROWS+PO+3u].x);
+        const uint group = as_type<uint>(rows[row * ROWS + PO + 3u].x);
         if (!(group & patch_multi)) return unit_load(unit);
         const uint owner = group & ~patch_multi;
         return region_cache_offset ? cached_unit_loads[region_cache_offset + owner] : rows[owner * ROWS + PO + 2u].w;
     }
+
     void add_patch_load(uint unit, uint row, float delta) {
-        const uint group=as_type<uint>(rows[row*ROWS+PO+3u].x);
+        const uint group = as_type<uint>(rows[row * ROWS + PO + 3u].x);
         if (!(group & patch_multi)) {
             add_unit_load(unit, delta);
             return;
@@ -767,17 +768,19 @@ struct Solve {
             const uint size = atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed);
             float sum = 0;
             for (uint m = first; m < first + size; m++) {
-                const uint o=m*ROWS;
-                const uint group=as_type<uint>(rows[o+PO+3u].x);
+                const uint o = m * ROWS;
+                const uint group = as_type<uint>(rows[o + PO + 3u].x);
                 if (group & patch_multi) {
-                    if ((group & ~patch_multi)!=m) continue;
-                    float regional=0;
-                    for (uint j=m; j<first+size; j=as_type<uint>(rows[j*ROWS+PO+3u].y)) {
-                        regional += rows[j*ROWS+6u].x + row_adhesive_pull(rows,j*ROWS);
+                    if ((group & ~patch_multi) != m) continue;
+                    float regional = 0;
+                    for (uint j = m; j < first + size; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
+                        regional += rows[j * ROWS + 6u].x + row_adhesive_pull(rows, j * ROWS);
                     }
                     if (region_cache_offset) cached_unit_loads[region_cache_offset + m] = regional;
-                    else rows[o+PO+2u].w=regional;
-                } else if (rows[o+PO].w != 1.0f) sum += rows[o+6u].x + row_adhesive_pull(rows,o);
+                    else rows[o + PO + 2u].w = regional;
+                } else if (rows[o + PO].w != 1.0f) {
+                    sum += rows[o + 6u].x + row_adhesive_pull(rows, o);
+                }
             }
             store_unit_load(unit, sum);
         }
@@ -1450,8 +1453,33 @@ struct Solve {
             touched = true;
             const uint jo = o + DHDR, yo = o + DHDR + 3u * NDA;
             const float3 lambda = float3(art[o + 9u], art[o + 10u], art[o + 11u]);
+            const bool torsion = art[o + 21u] < -0.5f;
             const bool bilateral = art[o + 21u] > 0.5f;
             if (bilateral == (phase == phase_contacts) && phase != phase_all) {
+                continue;
+            }
+            if (torsion) {
+                if (mode == apply_warm_start || iteration < FSTART) {
+                    continue;
+                }
+                float part = 0.0f;
+                for (uint k = lane; k < info.w; k += 32u) {
+                    part += art[jo + k] * joint_rate[info.z + k];
+                }
+                const float jv = simd_sum(part);
+                const uint parent_o = A_DENSE + uint(art[o + 23u]) * DPS;
+                const float load = max(art[parent_o + 9u], 0.0f);
+                const float sliding = length(float2(art[parent_o + 10u], art[parent_o + 11u]));
+                const float budget = art[o + 3u] * load;
+                const float limit = art[o + 22u] * max(budget - sliding, 0.0f);
+                const float next = clamp(lambda.x - params.relaxation * jv * art[o + 5u], -limit, limit);
+                const float dl = next - lambda.x;
+                for (uint k = lane; k < info.w; k += 32u) {
+                    joint_rate[info.z + k] += art[yo + k] * dl;
+                }
+                if (lane == 0u) {
+                    art[o + 9u] = next;
+                }
                 continue;
             }
             if (bilateral) {
@@ -2083,7 +2111,7 @@ struct Solve {
     }
     bool writes_history(uint i, uint contact_rows) const {
         if (i < contact_rows) return rows[i * ROWS + 1u].w != inert_bias;
-        return links.art[A_DENSE + (i - contact_rows) * DPS + 21u] <= 0.5f;
+        return abs(links.art[A_DENSE + (i - contact_rows) * DPS + 21u]) <= 0.5f;
     }
 
     // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
@@ -2324,7 +2352,7 @@ struct Solve {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         for (uint i = worker; i < dense; i += solve_threads) {
             const uint o = A_DENSE + i * DPS;
-            if (art[o + 21u] > 0.5f || art[o + 22u] >= 1e29f) {
+            if (abs(art[o + 21u]) > 0.5f || art[o + 22u] >= 1e29f) {
                 continue;
             }
             const uint4 info = links.articulation(uint(art[o]));
@@ -2531,11 +2559,11 @@ struct Solve {
             const uint stop = atomic_load_explicit(schedule + S_USTART + unit + 1u, memory_order_relaxed);
             float load = 0.0f;
             if (!skipped) {
-                for (uint j=origin.x & ~patch_multi; j<stop; j=as_type<uint>(rows[j*ROWS+PO+3u].y)) {
-                    const uint jo=j*ROWS;
-                    load+=rows[jo+6u].x+row_adhesive_pull(rows,jo);
+                for (uint j = origin.x & ~patch_multi; j < stop; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
+                    const uint jo = j * ROWS;
+                    load += rows[jo + 6u].x + row_adhesive_pull(rows, jo);
                 }
-                if (load<=0) continue;
+                if (load <= 0) continue;
             }
             const float limit = max(0.0f, rows[o + 2u].w * load);
             const float3 n = rows[o].xyz, t1 = rows[o + 1u].xyz, t2 = rows[o + 2u].xyz;
@@ -2561,13 +2589,17 @@ struct Solve {
             }
             const float3 values[6] = {local, rotate_inverse(qa, carried.xyz), stored_impulse, rotate_inverse(qa, n),
                                       surface_a, surface_b};
-            const uint vo=patch_record(1u-params.parity,i);
-            const uint sa=values_buffer[vo+20u];
-            const uint sb=values_buffer[vo+21u];
-            values_buffer[vo+1u] = patch_present|patch_valid;
-            values_buffer[vo+22u] = as_type<uint>(scene_f[SF_SHAPE+7u*sa].z);
-            values_buffer[vo+23u] = as_type<uint>(scene_f[SF_SHAPE+7u*sb].z);
-            for (uint v=0;v<6u;++v) for (uint k=0;k<3u;++k) values_buffer[vo+2u+v*3u+k] = as_type<uint>(values[v][k]);
+            const uint vo = patch_record(1u - params.parity, i);
+            const uint sa = values_buffer[vo + 20u];
+            const uint sb = values_buffer[vo + 21u];
+            values_buffer[vo + 1u] = patch_present | patch_valid;
+            values_buffer[vo + 22u] = as_type<uint>(scene_f[SF_SHAPE + 7u * sa].z);
+            values_buffer[vo + 23u] = as_type<uint>(scene_f[SF_SHAPE + 7u * sb].z);
+            for (uint v = 0; v < 6u; ++v) {
+                for (uint k = 0; k < 3u; ++k) {
+                    values_buffer[vo + 2u + v * 3u + k] = as_type<uint>(values[v][k]);
+                }
+            }
         }
     }
 
