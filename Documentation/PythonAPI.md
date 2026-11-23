@@ -8,7 +8,7 @@ buffers, which MLX and numpy read and write without copying.
 ```
 your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h (ABI version 6)              Sources/SteelC (Swift, @_cdecl)
+        |  C ABI: steel.h (ABI version 1)              Sources/SteelC (Swift, @_cdecl)
         v
 SteelResidentSolver on Metal                            Sources/SteelMetal
   + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
@@ -334,7 +334,7 @@ apply on top of either preset.
 
 ### Between-step updates
 
-`sim.update_step_settings(iterations=n)` changes the position iteration count for the next
+`sim.set_iterations(n)` changes the position iteration count for the next
 step and preserves the clock, state buffers and contact history. The other solver settings
 (Baumgarte, relaxation, contact and friction gap gates, warm-start decay, restitution speed,
 speculative scale and velocity drive mode) are fixed when the sim is built; build a new `Sim`
@@ -706,7 +706,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` (ABI version 6) is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 1) is the full contract. In short:
 
 ```c
 steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc{..., name, joint_name})
@@ -738,16 +738,10 @@ rows from host floats or from an MTLBuffer read on the GPU. Only
 collision modules, and `Import.swift`/`ImportEditing.swift` the importers and SteelScene's
 compiler; libSteelC does not depend on SteelSceneIO or SteelNewtonScene.
 
-ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `steel_sim_info`
-(`shapes_per_world`, `contact_pipeline`), and added the shape, layout and loading calls,
-`STEEL_ERROR_NOT_AVAILABLE` and `STEEL_WORLD_LAST_CONTACTS`. ABI 4 wired `steel_model_load`
-(URDF, MJCF, USDA), added `steel_load_options.lenient` (version-3 callers' smaller struct is
-still accepted), `STEEL_ERROR_ASSET`, `STEEL_ERROR_UNSUPPORTED_FEATURE`,
-`steel_last_error_element` and `steel_model_get_import_report`; links and shapes added to a
-loaded model join its description. ABI 5 removed `steel_sim_desc.solve_mode` and
-`STEEL_SOLVE_SERIAL`/`STEEL_SOLVE_COLORED`. The additive
-`steel_sim_create_colored` constructor uses the same descriptor and opaque
-`steel_sim` handle without changing the ABI layout.
+All simulation options, solve mode (`STEEL_SOLVE_SERIAL` / `STEEL_SOLVE_COLORED`),
+solver overrides, and constraint family limits live in `steel_sim_desc` and are
+passed to the single `steel_sim_create` constructor. Contact material fields live
+on `steel_link_desc`, `steel_shape_desc`, and `steel_ground_desc`.
 
 ## Distribution: finding the shaders
 

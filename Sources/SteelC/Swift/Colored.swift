@@ -14,6 +14,8 @@ final class SteelColoredSimulation {
     let solver: ColoredSolver
     private var state: SteelState
     private var resetState: SteelState
+    private var defaultResetPacked: ColoredPackedScene
+    private var customResetPacked: [Int: ColoredPackedScene] = [:]
     private(set) var status: [UInt8]
     var time: Double { state.time }
 
@@ -54,9 +56,9 @@ final class SteelColoredSimulation {
         poses = SteelPoseTarget(
             positions: try buffer(4 * model.bodyCount), rotations: try buffer(4 * model.bodyCount),
             posesPerWorld: model.bodyCount)
-        solver = try ColoredSolver(
-            scene: Self.pack(model: model, options: options, colliders: colliders, state: initial, dt: dt),
-            device: device, batchWorlds: worlds)
+        let initialPacked = try Self.pack(model: model, options: options, colliders: colliders, state: initial, dt: dt)
+        defaultResetPacked = initialPacked
+        solver = try ColoredSolver(scene: initialPacked, device: device, batchWorlds: worlds)
         let control = controls.contents().assumingMemoryBound(to: Float.self)
         Self.write(state.targetPos, to: control)
         Self.write(state.targetVel, to: control + state.qd.count)
@@ -175,6 +177,31 @@ final class SteelColoredSimulation {
         return try Self.pack(model: model, options: options, colliders: colliders, state: plane, dt: dt)
     }
 
+    private struct WorldStateKey: Hashable {
+        let q: [Float]
+        let qd: [Float]
+    }
+
+    private func packDistinct(_ source: SteelState, worlds: [Int], dt: Float) throws -> [Int: ColoredPackedScene] {
+        let nq = model.coordCount, nv = model.dofCount
+        var cache: [WorldStateKey: ColoredPackedScene] = [:]
+        var result: [Int: ColoredPackedScene] = [:]
+        result.reserveCapacity(worlds.count)
+        for world in worlds {
+            let qSlice = Array(source.q[world * nq..<(world + 1) * nq])
+            let vSlice = Array(source.qd[world * nv..<(world + 1) * nv])
+            let key = WorldStateKey(q: qSlice, qd: vSlice)
+            if let existing = cache[key] {
+                result[world] = existing
+            } else {
+                let packed = try repack(source, world: world, dt: dt)
+                cache[key] = packed
+                result[world] = packed
+            }
+        }
+        return result
+    }
+
     func contactForces() -> [SteelContactForce] { solver.contactForces() }
     var bodyAwake: [Bool] { status.indices.flatMap { solver.bodyAwake(world: $0) } }
 
@@ -183,12 +210,15 @@ final class SteelColoredSimulation {
         next.q = q
         next.qd = qd
         next.time = 0
+        let packed = try packDistinct(next, worlds: Array(status.indices), dt: dt)
         if status.count == 1 {
-            try solver.reset(initialStateOf: repack(next, world: 0, dt: dt))
+            let single = packed[0]!
+            try solver.reset(initialStateOf: single)
+            defaultResetPacked = single
+            customResetPacked.removeAll(keepingCapacity: true)
         } else {
-            var packed: [Int: ColoredPackedScene] = [:]
-            for world in status.indices { packed[world] = try repack(next, world: world, dt: dt) }
             try solver.reset(worlds: packed)
+            customResetPacked = packed
         }
         solver.time = 0
         state = next
@@ -249,10 +279,10 @@ final class SteelColoredSimulation {
             next.q[world * nq..<(world + 1) * nq] = q[row * nq..<(row + 1) * nq]
             next.qd[world * nv..<(world + 1) * nv] = v[row * nv..<(row + 1) * nv]
         }
-        var packed: [Int: ColoredPackedScene] = [:]
-        for world in worlds { packed[world] = try repack(next, world: world, dt: dt) }
+        let packed = try packDistinct(next, worlds: worlds, dt: dt)
         if slot == .reset {
             resetState = next
+            for (world, scene) in packed { customResetPacked[world] = scene }
         } else {
             try solver.reset(worlds: packed)
             state = next
@@ -270,12 +300,13 @@ final class SteelColoredSimulation {
         }
         guard !selected.isEmpty else { return }
         let source = resetState
-        var packed: [Int: ColoredPackedScene] = [:]
-        for world in selected { packed[world] = try repack(source, world: world, dt: dt) }
         if status.count == 1 {
-            try solver.reset(initialStateOf: packed[0]!)
+            try solver.reset(initialStateOf: customResetPacked[0] ?? defaultResetPacked)
             solver.time = state.time
         } else {
+            var packed: [Int: ColoredPackedScene] = [:]
+            packed.reserveCapacity(selected.count)
+            for world in selected { packed[world] = customResetPacked[world] ?? defaultResetPacked }
             try solver.reset(worlds: packed)
         }
         for world in selected {

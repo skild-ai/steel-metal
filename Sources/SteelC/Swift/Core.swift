@@ -78,6 +78,67 @@ final class SteelNameTable {
     }
 }
 
+/// Validated per-shape or ground contact material fields shared by link, shape and ground descriptors.
+struct SteelShapeMaterialFields {
+    var adhesion: Float
+    var contactGap: Float?
+    var surfaceMargin: Float
+    var torsionRadius: Float
+    var angularFriction: SIMD2<Float>
+    var contactDimension: Int?
+
+    static func validate(
+        gap: Float, surfaceMargin: Float, adhesion: Float,
+        torsionRadius: Float, torsionalFriction: Float, rollingFriction: Float,
+        contactDimension: Int32
+    ) throws -> Self {
+        guard adhesion.isFinite, adhesion >= 0 else {
+            throw SteelCError.invalid("shape adhesion must be finite and nonnegative")
+        }
+        let resolvedGap: Float?
+        if gap.isNaN {
+            resolvedGap = nil
+        } else {
+            guard gap.isFinite, abs(gap) <= .greatestFiniteMagnitude / 4 else {
+                throw SteelCError.invalid("invalid shape gap")
+            }
+            resolvedGap = gap
+        }
+        guard surfaceMargin.isFinite, abs(surfaceMargin) <= .greatestFiniteMagnitude / 4 else {
+            throw SteelCError.invalid("invalid surface margin")
+        }
+        guard SteelContactTorsion.validRadius(Double(torsionRadius)) else {
+            throw SteelCError.invalid(SteelContactTorsion.invalidRadius)
+        }
+        guard torsionalFriction >= 0, rollingFriction >= 0, torsionalFriction.isFinite, rollingFriction.isFinite else {
+            throw SteelCError.invalid("torsional and rolling friction must be finite and nonnegative")
+        }
+        let dim: Int?
+        if contactDimension == 0 {
+            dim = nil
+        } else {
+            guard [3, 4, 6].contains(Int(contactDimension)) else {
+                throw SteelCError.invalid("contact dimension must be 0 (auto), 3, 4 or 6")
+            }
+            dim = Int(contactDimension)
+        }
+        return Self(
+            adhesion: adhesion, contactGap: resolvedGap, surfaceMargin: surfaceMargin,
+            torsionRadius: torsionRadius, angularFriction: SIMD2(torsionalFriction, rollingFriction),
+            contactDimension: dim)
+    }
+
+    func apply(to shape: inout SceneDescription.Shape) {
+        shape.adhesion = Double(adhesion)
+        if let contactGap { shape.gap = Double(contactGap) }
+        shape.surfaceMargin = Double(surfaceMargin)
+        shape.minTorsionalPatchRadius = Double(torsionRadius)
+        shape.material.torsionalFriction = Double(angularFriction.x)
+        shape.material.rollingFriction = Double(angularFriction.y)
+        shape.material.contactDimension = contactDimension
+    }
+}
+
 /// One collision shape, model-wide.
 struct SteelShapeRecord {
     var link: Int
@@ -269,9 +330,13 @@ final class SteelModelBuilder {
                     "link \(index): shape_type \(link.shape_type) is not a centered convex primitive; "
                         + "add tori and hulls with steel_model_add_shape")
             }
+            let mat = try SteelShapeMaterialFields.validate(
+                gap: link.gap, surfaceMargin: link.surface_margin, adhesion: link.adhesion,
+                torsionRadius: link.torsion_radius, torsionalFriction: link.torsional_friction,
+                rollingFriction: link.rolling_friction, contactDimension: link.contact_dimension)
             own = try Self.shape(
                 link: global, type: link.shape_type, size: SIMD3(tuple3(link.shape_size)),
-                pose: .identity, friction: link.friction, restitution: link.restitution, adhesion: link.adhesion,
+                pose: .identity, friction: link.friction, restitution: link.restitution, material: mat,
                 group: 0, vertices: [], what: "link \(index)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""
@@ -300,9 +365,8 @@ final class SteelModelBuilder {
     /// A validated shape record.
     static func shape(
         link: Int, type: steel_shape_type, size: SIMD3<Float>, pose: Transform, friction: Float,
-        restitution: Float, adhesion: Float, group: UInt32, vertices: [F3], what: String
+        restitution: Float, material: SteelShapeMaterialFields, group: UInt32, vertices: [F3], what: String
     ) throws -> SteelShapeRecord {
-        guard adhesion.isFinite, adhesion >= 0 else { throw SteelCError.invalid("shape adhesion must be finite and nonnegative") }
         func positive(_ count: Int) throws {
             guard (0..<count).allSatisfy({ size[$0] > 0 && size[$0].isFinite }) else {
                 throw SteelCError.invalid("\(what): shape size \(size) must be positive and finite")
@@ -356,7 +420,10 @@ final class SteelModelBuilder {
         }
         return SteelShapeRecord(
             link: link, type: type, size: size, pose: pose, friction: friction,
-            restitution: restitution, adhesion: adhesion, group: group, vertices: vertices)
+            restitution: restitution, adhesion: material.adhesion, contactGap: material.contactGap,
+            surfaceMargin: material.surfaceMargin, torsionRadius: material.torsionRadius,
+            angularFriction: material.angularFriction, contactDimension: material.contactDimension,
+            group: group, vertices: vertices)
     }
 
     func addShape(link: Int, _ desc: steel_shape_desc) throws -> Int32 {
@@ -396,11 +463,15 @@ final class SteelModelBuilder {
                 F3(pointer[$0 * 3], pointer[$0 * 3 + 1], pointer[$0 * 3 + 2])
             }
         }
+        let mat = try SteelShapeMaterialFields.validate(
+            gap: desc.gap, surfaceMargin: desc.surface_margin, adhesion: desc.adhesion,
+            torsionRadius: desc.torsion_radius, torsionalFriction: desc.torsional_friction,
+            rollingFriction: desc.rolling_friction, contactDimension: desc.contact_dimension)
         shapes.append(
             try Self.shape(
                 link: link, type: desc.type, size: SIMD3(tuple3(desc.size)),
                 pose: transform(desc.pose), friction: desc.friction,
-                restitution: desc.restitution, adhesion: desc.adhesion, group: desc.collision_group,
+                restitution: desc.restitution, material: mat, group: desc.collision_group,
                 vertices: vertices, what: "link \(link)"))
         return Int32(shapes.count - 1)
     }
@@ -423,66 +494,40 @@ final class SteelModelBuilder {
         }
     }
 
-    func editColliderMaterial(link: Int, slot: Int, native: (inout SteelShapeRecord) -> Void,
-                              ground editGround: () -> Void, importedShape: (inout SceneDescription.Shape) -> Void) throws {
-        guard slot >= 0, link >= -1 else { throw SteelCError.invalid("invalid shape link or collider slot") }
-        if let imported {
-            try imported.edit { scene in
-                if link == -1 {
-                    let planes = scene.shapes.indices.filter { scene.shapes[$0].body == nil && scene.shapes[$0].geometry == .plane }
-                    guard planes.indices.contains(slot) else { throw SteelCError.invalid("unknown static plane") }
-                    importedShape(&scene.shapes[planes[slot]])
-                } else {
-                    guard imported.layout.sceneBodyOfSteelBody.indices.contains(link) else { throw SteelCError.invalid("unknown shape link") }
-                    let body = imported.layout.sceneBodyOfSteelBody[link]
-                    let indices = scene.shapes.indices.filter { scene.shapes[$0].body == body }
-                    guard indices.indices.contains(slot) else { throw SteelCError.invalid("unknown link collider") }
-                    importedShape(&scene.shapes[indices[slot]])
-                }
+    func setGround(_ desc: steel_ground_desc) throws {
+        guard desc.struct_size == UInt32(MemoryLayout<steel_ground_desc>.size) else {
+            throw SteelCError.invalid(
+                "steel_ground_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_ground_desc>.size)")
+        }
+        guard desc.friction.isFinite, desc.friction >= 0 else {
+            throw SteelCError.invalid("ground friction must be finite and nonnegative")
+        }
+        guard desc.restitution.isFinite, desc.restitution >= 0, desc.restitution <= 1 else {
+            throw SteelCError.invalid("ground restitution must be in [0, 1]")
+        }
+        let mat = try SteelShapeMaterialFields.validate(
+            gap: desc.gap, surfaceMargin: desc.surface_margin, adhesion: desc.adhesion,
+            torsionRadius: desc.torsion_radius, torsionalFriction: desc.torsional_friction,
+            rollingFriction: desc.rolling_friction, contactDimension: desc.contact_dimension)
+        let enabled = desc.enabled != 0
+        ground = (enabled, desc.friction, desc.restitution)
+        groundAdhesion = enabled ? mat.adhesion : 0
+        groundContactGap = enabled ? mat.contactGap : nil
+        groundSurfaceMargin = enabled ? mat.surfaceMargin : 0
+        groundTorsionRadius = enabled ? mat.torsionRadius : 0
+        groundAngularFriction = enabled ? mat.angularFriction : .zero
+        groundContactDimension = enabled ? mat.contactDimension : nil
+        // A loaded model's ground is a plane shape of its description (named "ground").
+        try imported?.edit { d in
+            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) {
+                d.removeShape(at: g)
             }
-        } else if link == -1 {
-            guard slot == 0, ground.enabled else { throw SteelCError.invalid("unknown static plane") }
-            editGround()
-        } else {
-            let indices = shapes.indices.filter { shapes[$0].link == link }
-            guard indices.indices.contains(slot) else { throw SteelCError.invalid("unknown link collider") }
-            native(&shapes[indices[slot]])
-        }
-    }
-
-    func setShapeGap(_ gap: Float, link: Int, slot: Int) throws {
-        guard gap.isFinite && abs(gap) <= .greatestFiniteMagnitude / 4 else { throw SteelCError.invalid("invalid shape gap") }
-        try editColliderMaterial(link: link, slot: slot, native: { $0.contactGap = gap },
-                                 ground: { groundContactGap = gap }, importedShape: { $0.gap = Double(gap) })
-    }
-
-    func setSurfaceMargin(_ margin: Float, link: Int, slot: Int) throws {
-        guard margin.isFinite && abs(margin) <= .greatestFiniteMagnitude / 4 else {
-            throw SteelCError.invalid("invalid surface margin")
-        }
-        try editColliderMaterial(link: link, slot: slot, native: { $0.surfaceMargin = margin },
-                                 ground: { groundSurfaceMargin = margin }, importedShape: { $0.surfaceMargin = Double(margin) })
-    }
-
-    func setTorsionRadius(_ radius: Float, link: Int, slot: Int) throws {
-        guard SteelContactTorsion.validRadius(Double(radius)) else { throw SteelCError.invalid(SteelContactTorsion.invalidRadius) }
-        try editColliderMaterial(link: link, slot: slot, native: { $0.torsionRadius = radius },
-                                  ground: { groundTorsionRadius = radius }, importedShape: { $0.minTorsionalPatchRadius = Double(radius) })
-    }
-
-    func setContactDimension(_ dimension: Int, link: Int, slot: Int) throws {
-        guard [3, 4, 6].contains(dimension) else { throw SteelCError.invalid("contact dimension must be 3, 4 or 6") }
-        try editColliderMaterial(link: link, slot: slot, native: { $0.contactDimension = dimension },
-                                 ground: { groundContactDimension = dimension }) { $0.material.contactDimension = dimension }
-    }
-
-    func setAngularFriction(_ angular: SIMD2<Float>, link: Int, slot: Int) throws {
-        guard angular.x >= 0, angular.y >= 0, angular.x.isFinite, angular.y.isFinite else {
-            throw SteelCError.invalid("torsional and rolling friction must be finite and nonnegative")
-        }
-        try editColliderMaterial(link: link, slot: slot, native: { $0.angularFriction = angular }, ground: { groundAngularFriction = angular }) {
-            $0.material.torsionalFriction = Double(angular.x)
-            $0.material.rollingFriction = Double(angular.y)
+            if enabled {
+                var plane = SceneDescription.Shape.ground(friction: Double(desc.friction))
+                plane.material.restitution = Double(desc.restitution)
+                mat.apply(to: &plane)
+                d.shapes.append(plane)
+            }
         }
     }
 
@@ -668,7 +713,8 @@ final class SteelModelBuilder {
         info.dof_start = UInt32(dofStart ?? dof)
         info.dof_count = UInt32(record.desc.velocityWidth)
         info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
-        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.driven = (record.desc.target_ke != 0 || record.desc.target_kd != 0
+            || record.desc.axes.contains { $0.target_ke != 0 || $0.target_kd != 0 }) ? 1 : 0
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit
@@ -739,7 +785,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc, useColored: Bool = false, overrides: steel_solver_overrides? = nil, familyLimits: SteelConstraintFamilyLimits? = nil) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -752,15 +798,15 @@ final class SteelSimulation {
         guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
             throw SteelCError.invalid("row and contact pair capacities must be at least 1")
         }
-        let mode: SteelSolveMode = useColored ? .colored : .serial
+        let mode = try desc.resolvedSolveMode()
+        let useColored = mode == .colored
         let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
-        let familyLimits = familyLimits ?? requestedOptions.constraintFamilies
+        let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
         }
         articulatedResponse = response
         var options = requestedOptions
-        try overrides?.apply(to: &options)
         deterministic = options.deterministic
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
@@ -1199,10 +1245,10 @@ final class SteelSimulation {
         }
     }
 
-    func updateStepSettings(_ update: SteelRuntimeSettings) throws {
+    func setIterations(_ count: Int) throws {
         try synchronize()
-        if let colored { try colored.solver.updateStepSettings(update) }
-        else { try resident.updateStepSettings(update) }
+        if let colored { try colored.solver.setIterations(count) }
+        else { try resident.setIterations(count) }
     }
 
     func updateLinkFrames(_ body: Int, _ update: SteelLinkFrameUpdate, world: Int?) throws {
@@ -1323,7 +1369,8 @@ extension SteelSimulation {
         info.dof_start = UInt32(model.jointQdStart[link])
         info.dof_count = UInt32(model.jointQdStart[link + 1] - model.jointQdStart[link])
         info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
-        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.driven = (record.desc.target_ke != 0 || record.desc.target_kd != 0
+            || record.desc.axes.contains { $0.target_ke != 0 || $0.target_kd != 0 }) ? 1 : 0
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit

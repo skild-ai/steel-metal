@@ -2,106 +2,32 @@ import CSteel
 import SteelMetal
 import SteelScene
 
-extension steel_solver_overrides {
-    func apply(to options: inout SteelOptions) throws {
-        if !speculative_contact_gap_max.isNaN {
-            guard speculative_contact_gap_max.isFinite && speculative_contact_gap_max >= 0 else {
-                throw SteelCError.invalid("speculative_contact_gap_max must be finite and nonnegative")
-            }
-            options.speculativeContactGapMax = speculative_contact_gap_max
-        }
-        // Geometric contact matching is not provided: only Newton's defaults are accepted.
-        try steelRequireDefault("contact_matching", contact_matching == -1 || contact_matching == 0, "disabled (0)")
-        try steelRequireDefault("contact_matching_body_frame", contact_matching_body_frame == -1 || contact_matching_body_frame == 0, "0")
-        try steelRequireDefault("contact_matching_pos_threshold",
-                                contact_matching_pos_threshold.isNaN || contact_matching_pos_threshold == 0.0005, "0.0005")
-        try steelRequireDefault("contact_matching_normal_dot_threshold",
-                                contact_matching_normal_dot_threshold.isNaN || contact_matching_normal_dot_threshold == 0.995, "0.995")
-        if body_pair_reduction != -1 {
-            guard (0...1).contains(body_pair_reduction) else { throw SteelCError.invalid("invalid body_pair_reduction") }
-            options.contactReductionPolicy = body_pair_reduction == 1 ? .spatialExtremes : .allWitnesses
-        }
-        // Heightfields are not supported; their reduction switch accepts only its default.
-        try steelRequireDefault("reduce_heightfield_contacts", reduce_heightfield_contacts == -1 || reduce_heightfield_contacts == 1, "1")
-        if !body_pair_cell_size.isNaN {
-            options.contactReductionCellSize = body_pair_cell_size
-        }
-        if let reason = options.contactPreparationError { throw SteelCError.invalid(reason) }
-        if deterministic != -1 {
-            guard let mode = SteelDeterminism(rawValue: deterministic) else {
-                throw SteelCError.invalid("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
-            }
-            options.deterministic = mode
-        }
-        if update_mass_matrix_interval != -1 {
-            guard update_mass_matrix_interval >= 1 else { throw SteelCError.invalid("update_mass_matrix_interval must be >= 1") }
-            options.massMatrixInterval = Int(update_mass_matrix_interval)
-        }
-        if fuse_joint_velocity_limits != -1 {
-            guard fuse_joint_velocity_limits == 0 || fuse_joint_velocity_limits == 1 else {
-                throw SteelCError.invalid("fuse_joint_velocity_limits must be zero or one")
-            }
-            options.fuseJointVelocityLimits = fuse_joint_velocity_limits != 0
-        }
-        // Newton's other row schedules and color orders are not provided.
-        try steelRequireDefault("row_schedule", row_schedule == -1 || row_schedule == 0, "interleaved (0)")
-        try steelRequireDefault("propagation_color_order", propagation_color_order == -1 || propagation_color_order == 0, "contact (0)")
-        if propagation_color_order == 0 { options.propagationColorOrder = .contact }
-        if !joint_limit_activation_gap.isNaN {
-            guard joint_limit_activation_gap >= 0 else { throw SteelCError.invalid("joint_limit_activation_gap must be nonnegative") }
-            options.jointLimitActivationGap = joint_limit_activation_gap
-            options.jointLimitActivationSpeedScale = 0
-        }
-        if !contact_gap_gate.isNaN {
-            guard contact_gap_gate.isFinite && contact_gap_gate >= 0 else {
-                throw SteelCError.invalid("contact_gap_gate must be finite and nonnegative")
-            }
-            options.contactGapGate = contact_gap_gate
-        }
-        try steelRequireDefault("sleep_skip_constraints", sleep_skip_constraints == -1 || sleep_skip_constraints == 1, "1")
-        if !free_rigid_torsional_friction.isNaN {
-            guard free_rigid_torsional_friction.isFinite && free_rigid_torsional_friction >= 0 else {
-                throw SteelCError.invalid("invalid free_rigid_torsional_friction")
-            }
-            options.freeRigidTorsionalFriction = free_rigid_torsional_friction
-        }
-        if !free_rigid_rolling_friction.isNaN {
-            guard free_rigid_rolling_friction.isFinite && free_rigid_rolling_friction >= 0 else {
-                throw SteelCError.invalid("invalid free_rigid_rolling_friction")
-            }
-            options.freeRigidRollingFriction = free_rigid_rolling_friction
-        }
-        if contact_compliance != -1 {
-            guard contact_compliance == 0 || contact_compliance == 1 else { throw SteelCError.invalid("invalid contact_compliance") }
-            options.contactCompliance = contact_compliance != 0
-        }
-        if contact_warmstart != -1 {
-            guard contact_warmstart == 0 || contact_warmstart == 1 else { throw SteelCError.invalid("invalid contact_warmstart") }
-            options.contactWarmStart = contact_warmstart == 1
-        }
-        if contact_warmstart_decay != -1 {
-            guard contact_warmstart_decay.isFinite, contact_warmstart_decay >= 0 else { throw SteelCError.invalid("invalid contact_warmstart_decay") }
-            options.contactWarmStartDecay = contact_warmstart_decay
-        }
-        if friction_anchor_beta != -1 {
-            guard friction_anchor_beta.isFinite, friction_anchor_beta >= 0 else { throw SteelCError.invalid("invalid friction_anchor_beta") }
-            options.frictionAnchorBeta = friction_anchor_beta
-        }
-        if contact_friction_position_iterations != -2 {
-            guard contact_friction_position_iterations >= -1 else { throw SteelCError.invalid("invalid contact_friction_position_iterations") }
-            options.contactFrictionPositionIterations = Int(contact_friction_position_iterations)
-        }
-        if !contact_friction_gap_max.isNaN { options.contactFrictionGapMax = contact_friction_gap_max }
-        if options.contactCompliance && options.contactFrictionPositionIterations >= 0 {
-            throw SteelCError.invalid("contact_compliance requires contact_friction_position_iterations=-1")
-        }
-        if options.contactWarmStart && options.contactFrictionPositionIterations >= 0 {
-            throw SteelCError.invalid("delayed friction requires contact_warmstart=false")
+extension steel_sim_desc {
+    func resolvedSolveMode() throws -> SteelSolveMode {
+        switch solve_mode {
+        case steel_solve_mode(STEEL_SOLVE_SERIAL): return .serial
+        case steel_solve_mode(STEEL_SOLVE_COLORED): return .colored
+        default: throw SteelCError.invalid("unknown solve_mode \(solve_mode)")
         }
     }
-}
 
-extension steel_sim_desc {
+    func constraintFamilyLimits() throws -> SteelConstraintFamilyLimits? {
+        guard articulation_constraint_max != 0 || free_body_constraint_max != 0 || propagation_constraint_max != 0 else {
+            return nil
+        }
+        let articulation = articulation_constraint_max == 0 ? 32 : Int(articulation_constraint_max)
+        let freeBody = free_body_constraint_max == 0 ? 512 : Int(free_body_constraint_max)
+        let propagation = propagation_constraint_max == 0 ? nil : Int(propagation_constraint_max)
+        let limits = SteelConstraintFamilyLimits(articulation: articulation, freeBody: freeBody, propagation: propagation)
+        guard limits.articulation <= Int(UInt16.max), limits.freeBody <= Int(UInt16.max),
+              (limits.propagation ?? 0) <= Int(UInt16.max),
+              limits.articulation + limits.freeBody + limits.effectivePropagation <= Int(UInt16.max)
+        else {
+            throw SteelCError.invalid("constraint capacities exceed the packed row index range")
+        }
+        return limits
+    }
+
     func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse
         let automatic: SteelArticulatedContactResponse = mode == .colored ? .propagation : .immediate
@@ -126,10 +52,6 @@ extension steel_sim_desc {
         case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
         default: throw SteelCError.invalid("unknown options preset \(options_preset)")
         }
-        // Bit 2 was body_parent_f, which Steel does not provide.
-        guard observables & 2 == 0 else {
-            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "body_parent_f is not supported; only contact_f can be observed")
-        }
         let requested = SteelObservables(rawValue: observables)
         guard requested.isSubset(of: .contactForce) else { throw SteelCError.invalid("unknown observable flag") }
         options.observables = requested
@@ -142,48 +64,101 @@ extension steel_sim_desc {
         case steel_friction_law(STEEL_FRICTION_COULOMB_NEWTON): options.frictionModel = .newtonCoulombNewton
         default: throw SteelCError.invalid("unknown friction law")
         }
-        if contact_regularization != -1 {
-            guard contact_regularization.isFinite, contact_regularization >= 0 else {
-                throw SteelCError.invalid("contact_regularization must be finite and nonnegative")
-            }
-            options.contactRegularization = contact_regularization
-        }
-        func flag(_ value: Int32, preset: Bool) throws -> Bool {
+
+        func flag(_ value: Int32, preset: Bool, name: String) throws -> Bool {
             switch value {
             case -1: return preset
             case 0: return false
             case 1: return true
-            default: throw SteelCError.invalid("solver flags must be -1 (inherit), 0, or 1")
+            default: throw SteelCError.invalid("\(name) must be -1 (inherit), 0, or 1")
             }
         }
-
-        func speed(_ value: Float, preset: Float) throws -> Float {
-            if value == -1 { return preset }
-            guard value.isFinite, value >= 0 else { throw SteelCError.invalid("invalid sleep speed threshold") }
+        func nonNegativeFinite(_ value: Float, name: String) throws -> Float? {
+            if value.isNaN { return nil }
+            guard value.isFinite, value >= 0 else {
+                throw SteelCError.invalid("\(name) must be finite and nonnegative")
+            }
             return value
         }
-        options.sleepEnabled = try flag(sleeping, preset: options.sleepEnabled)
-        if sleep_quiet_time != -1 {
-            guard sleep_quiet_time.isFinite, sleep_quiet_time >= 0, sleep_steps == 0 else {
-                throw SteelCError.invalid("sleep_quiet_time requires nonnegative finite seconds and no sleep_steps override")
-            }
-            options.sleepQuietTime = sleep_quiet_time
-        } else if sleep_steps != 0 { options.sleepSteps = Int(sleep_steps) }
-        options.sleepLinearSpeed = try speed(sleep_linear_speed, preset: options.sleepLinearSpeed)
-        options.sleepAngularSpeed = try speed(sleep_angular_speed, preset: options.sleepAngularSpeed)
-        options.nesterovMomentum = try flag(nesterov, preset: options.nesterovMomentum)
-        // Bilateral pre-elimination and same-articulation propagation rows are not provided.
-        try steelRequireDefault("bilateral_preelimination", try !flag(bilateral_preelimination, preset: false), "0")
-        try steelRequireDefault("bilateral_include_mimics", try flag(bilateral_include_mimics, preset: true), "1")
-        try steelRequireDefault("propagation_same_articulation_rows",
-                                try !flag(propagation_same_articulation_rows, preset: false), "0")
-        return (response, options)
-    }
-}
 
-/// A Newton option Steel does not provide: its default is accepted, any other value is rejected.
-func steelRequireDefault(_ name: String, _ isDefault: Bool, _ value: String) throws {
-    guard isDefault else {
-        throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "\(name) supports only its default value \(value)")
+        if let v = try nonNegativeFinite(contact_regularization, name: "contact_regularization") {
+            options.contactRegularization = v
+        }
+        options.sleepEnabled = try flag(sleeping, preset: options.sleepEnabled, name: "sleeping")
+        if let v = try nonNegativeFinite(sleep_quiet_time, name: "sleep_quiet_time") {
+            guard sleep_steps == 0 else {
+                throw SteelCError.invalid("sleep_quiet_time requires no sleep_steps override")
+            }
+            options.sleepQuietTime = v
+        } else if sleep_steps != 0 {
+            options.sleepSteps = Int(sleep_steps)
+        }
+        if let v = try nonNegativeFinite(sleep_linear_speed, name: "sleep_linear_speed") { options.sleepLinearSpeed = v }
+        if let v = try nonNegativeFinite(sleep_angular_speed, name: "sleep_angular_speed") { options.sleepAngularSpeed = v }
+        options.nesterovMomentum = try flag(nesterov, preset: options.nesterovMomentum, name: "nesterov")
+
+        if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
+            options.speculativeContactGapMax = v
+        }
+        if body_pair_reduction != -1 {
+            options.contactReductionPolicy = try flag(body_pair_reduction, preset: false, name: "body_pair_reduction")
+                ? .spatialExtremes : .allWitnesses
+        }
+        if !body_pair_cell_size.isNaN {
+            options.contactReductionCellSize = body_pair_cell_size
+        }
+        if let reason = options.contactPreparationError { throw SteelCError.invalid(reason) }
+        if deterministic != -1 {
+            guard let det = SteelDeterminism(rawValue: deterministic) else {
+                throw SteelCError.invalid("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
+            }
+            options.deterministic = det
+        }
+        if update_mass_matrix_interval != -1 {
+            guard update_mass_matrix_interval >= 1 else {
+                throw SteelCError.invalid("update_mass_matrix_interval must be >= 1")
+            }
+            options.massMatrixInterval = Int(update_mass_matrix_interval)
+        }
+        options.fuseJointVelocityLimits = try flag(
+            fuse_joint_velocity_limits, preset: options.fuseJointVelocityLimits, name: "fuse_joint_velocity_limits")
+        if !joint_limit_activation_gap.isNaN {
+            guard joint_limit_activation_gap >= 0 else {
+                throw SteelCError.invalid("joint_limit_activation_gap must be nonnegative")
+            }
+            options.jointLimitActivationGap = joint_limit_activation_gap
+            options.jointLimitActivationSpeedScale = 0
+        }
+        if let v = try nonNegativeFinite(contact_gap_gate, name: "contact_gap_gate") {
+            options.contactGapGate = v
+        }
+        if let v = try nonNegativeFinite(free_rigid_torsional_friction, name: "free_rigid_torsional_friction") {
+            options.freeRigidTorsionalFriction = v
+        }
+        if let v = try nonNegativeFinite(free_rigid_rolling_friction, name: "free_rigid_rolling_friction") {
+            options.freeRigidRollingFriction = v
+        }
+        options.contactCompliance = try flag(contact_compliance, preset: options.contactCompliance, name: "contact_compliance")
+        options.contactWarmStart = try flag(contact_warmstart, preset: options.contactWarmStart, name: "contact_warmstart")
+        if let v = try nonNegativeFinite(contact_warmstart_decay, name: "contact_warmstart_decay") {
+            options.contactWarmStartDecay = v
+        }
+        if let v = try nonNegativeFinite(friction_anchor_beta, name: "friction_anchor_beta") {
+            options.frictionAnchorBeta = v
+        }
+        if contact_friction_position_iterations != -2 {
+            guard contact_friction_position_iterations >= -1 else {
+                throw SteelCError.invalid("invalid contact_friction_position_iterations")
+            }
+            options.contactFrictionPositionIterations = Int(contact_friction_position_iterations)
+        }
+        if !contact_friction_gap_max.isNaN { options.contactFrictionGapMax = contact_friction_gap_max }
+        if options.contactCompliance && options.contactFrictionPositionIterations >= 0 {
+            throw SteelCError.invalid("contact_compliance requires contact_friction_position_iterations=-1")
+        }
+        if options.contactWarmStart && options.contactFrictionPositionIterations >= 0 {
+            throw SteelCError.invalid("delayed friction requires contact_warmstart=false")
+        }
+        return (response, options)
     }
 }

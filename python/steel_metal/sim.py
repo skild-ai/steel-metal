@@ -251,8 +251,7 @@ class Sim:
                  propagation_constraint_max: Optional[int] = None,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
                  solve_mode: Optional[str] = None, friction_law: str = "preset", nesterov: Optional[bool] = None,
-                 propagation_same_articulation_rows: Optional[bool] = None, bilateral_preelimination: Optional[bool] = None,
-                 bilateral_include_mimics: Optional[bool] = None, sleeping: Optional[bool] = None, sleep_steps: Optional[int] = None,
+                 sleeping: Optional[bool] = None, sleep_steps: Optional[int] = None,
                  sleep_linear_speed: Optional[float] = None, sleep_angular_speed: Optional[float] = None,
                  sleep_quiet_time: Optional[float] = None,
                  free_rigid_torsional_friction: Optional[float] = None, free_rigid_rolling_friction: Optional[float] = None,
@@ -260,13 +259,12 @@ class Sim:
                  contact_warmstart: Optional[bool] = None, contact_warmstart_decay: Optional[float] = None,
                  friction_anchor_beta: Optional[float] = None, contact_friction_position_iterations: Optional[int] = None,
                  contact_friction_gap_max: Optional[float] = None, contact_gap_gate: Optional[float] = None,
-                 sleep_skip_constraints: Optional[bool] = None, joint_limit_activation_gap: Optional[float] = None,
-                 fuse_joint_velocity_limits: Optional[bool] = None, row_schedule: Optional[str] = None, propagation_color_order: Optional[str] = None,
+                 joint_limit_activation_gap: Optional[float] = None,
+                 fuse_joint_velocity_limits: Optional[bool] = None,
                  speculative_contact_gap_max: Optional[float] = None,
-                 contact_matching: Optional[str] = None, contact_matching_pos_threshold: Optional[float] = None,
-                 contact_matching_normal_dot_threshold: Optional[float] = None, contact_matching_body_frame: Optional[bool] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
-                 reduce_heightfield_contacts: Optional[bool] = None, deterministic: Optional[str] = None, update_mass_matrix_interval: Optional[int] = None, contact_regularization: Optional[float] = None, observables=()):
+                 deterministic: Optional[str] = None, update_mass_matrix_interval: Optional[int] = None,
+                 contact_regularization: Optional[float] = None, observables=()):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
@@ -277,40 +275,29 @@ class Sim:
                 raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
         if solve_mode is None:
             solve_mode = getattr(model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
-        if solve_mode not in ("serial", "colored"):
+        if solve_mode not in native.SOLVE_MODE:
             raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
-        create = native.lib.steel_sim_create
-        if solve_mode == "colored":
-            create = native.lib.steel_sim_create_colored
-            if not 1 <= substeps <= 32:
-                raise InvalidArgumentError("colored solver requires 1–32 substeps")
-        if int(substeps) < 1:
+        if solve_mode == "colored" and not 1 <= substeps <= 32:
+            raise InvalidArgumentError("colored solver requires 1–32 substeps")
+        if isinstance(substeps, bool) or int(substeps) < 1:
             raise InvalidArgumentError("substeps must be at least 1")
-        if worlds < 1:
+        if isinstance(worlds, bool) or worlds < 1:
             raise InvalidArgumentError("worlds must be at least 1")
         self._handle = None
         desc = native.SimDesc()
         native.lib.steel_sim_desc_init(ctypes.byref(desc))
         desc.worlds = int(worlds)
-        if sleep_steps is not None and not 1 <= sleep_steps <= 0xffffffff:
-            raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
-        if sleep_quiet_time is not None:
-            desc.sleep_quiet_time = sleep_quiet_time
-        if contact_regularization is not None:
-            desc.contact_regularization = contact_regularization
+        desc.solve_mode = native.SOLVE_MODE[solve_mode]
+        if sleep_steps is not None:
+            if isinstance(sleep_steps, bool) or not isinstance(sleep_steps, (int, np.integer)) or not 1 <= sleep_steps <= 0xffffffff:
+                raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
+            desc.sleep_steps = int(sleep_steps)
         names = {observables} if isinstance(observables, str) else set(observables)
-        unknown = names - {"contact_f", "body_parent_f", "body_awake"}
+        unknown = names - {"contact_f", "body_awake"}
         if unknown:
             raise InvalidArgumentError(f"unknown observables: {sorted(unknown)}")
-        desc.observables = int("contact_f" in names) | (int("body_parent_f" in names) << 1)
+        desc.observables = int("contact_f" in names)
         desc.friction_law = native.FRICTION_LAW[friction_law]
-        for name, value in (("nesterov", nesterov), ("propagation_same_articulation_rows", propagation_same_articulation_rows),
-                            ("bilateral_preelimination", bilateral_preelimination), ("bilateral_include_mimics", bilateral_include_mimics),
-                            ("sleeping", sleeping), ("sleep_linear_speed", sleep_linear_speed), ("sleep_angular_speed", sleep_angular_speed)):
-            if value is not None:
-                setattr(desc, name, value)
-        if sleep_steps is not None:
-            desc.sleep_steps = sleep_steps
         desc.dt = float(dt)
         desc.contact_response = native.CONTACT_RESPONSE[contact_response]
         desc.options_preset = native.PRESET[preset]
@@ -333,72 +320,65 @@ class Sim:
                     raise InvalidArgumentError(f"{name} has shape {array.shape}, expected ({int(worlds)}, {width})")
                 keep.append(array)
                 setattr(desc, name, array.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-        schedules = {"interleaved": 0, "contact_then_internal": 1, "phased": 2}
-        color_orders = {"contact": 0, "longest_first": 1, "rotating": 2}
-        if row_schedule is not None and row_schedule not in schedules:
-            raise InvalidArgumentError(f"unknown row_schedule: {row_schedule}")
-        if propagation_color_order is not None and propagation_color_order not in color_orders:
-            raise InvalidArgumentError(f"unknown propagation_color_order: {propagation_color_order}")
-        if update_mass_matrix_interval is not None and not (isinstance(update_mass_matrix_interval, int) and 1 <= update_mass_matrix_interval < 2**31):
+        if update_mass_matrix_interval is not None and (
+                isinstance(update_mass_matrix_interval, bool)
+                or not isinstance(update_mass_matrix_interval, (int, np.integer))
+                or not 1 <= update_mass_matrix_interval < 2**31):
             raise InvalidArgumentError("update_mass_matrix_interval requires a positive 32-bit integer")
         modes = {"not_guaranteed": 0, "run_to_run": 1}
         if deterministic is not None and deterministic not in modes:
             raise InvalidArgumentError("deterministic must be 'not_guaranteed' or 'run_to_run'")
-        matching_modes = {"disabled": 0, "latest": 1, "sticky": 2}
-        if contact_matching is not None and contact_matching not in matching_modes:
-            raise InvalidArgumentError("contact_matching must be 'disabled', 'latest' or 'sticky'")
-        override_values = {
-            "body_pair_reduction": body_pair_reduction, "body_pair_cell_size": body_pair_cell_size,
-            "reduce_heightfield_contacts": reduce_heightfield_contacts, "speculative_contact_gap_max": speculative_contact_gap_max,
-            "contact_matching": matching_modes.get(contact_matching), "contact_matching_body_frame": contact_matching_body_frame,
-            "contact_matching_pos_threshold": contact_matching_pos_threshold, "contact_matching_normal_dot_threshold": contact_matching_normal_dot_threshold,
-            "deterministic": modes.get(deterministic),
-            "update_mass_matrix_interval": update_mass_matrix_interval,
-            "row_schedule": schedules.get(row_schedule), "propagation_color_order": color_orders.get(propagation_color_order),
-            "joint_limit_activation_gap": joint_limit_activation_gap, "fuse_joint_velocity_limits": fuse_joint_velocity_limits,
-            "contact_gap_gate": contact_gap_gate, "sleep_skip_constraints": sleep_skip_constraints,
+        if contact_friction_position_iterations is not None and (
+                isinstance(contact_friction_position_iterations, bool)
+                or not isinstance(contact_friction_position_iterations, (int, np.integer))
+                or not -1 <= contact_friction_position_iterations <= 2147483647):
+            raise InvalidArgumentError("contact_friction_position_iterations must be -1 or a nonnegative 32-bit integer")
+        float_overrides = {
+            "sleep_linear_speed": sleep_linear_speed,
+            "sleep_angular_speed": sleep_angular_speed,
+            "sleep_quiet_time": sleep_quiet_time,
+            "contact_regularization": contact_regularization,
+            "contact_warmstart_decay": contact_warmstart_decay,
+            "friction_anchor_beta": friction_anchor_beta,
+            "contact_friction_gap_max": contact_friction_gap_max,
+            "contact_gap_gate": contact_gap_gate,
+            "joint_limit_activation_gap": joint_limit_activation_gap,
             "free_rigid_torsional_friction": free_rigid_torsional_friction,
             "free_rigid_rolling_friction": free_rigid_rolling_friction,
-            "contact_compliance": contact_compliance,
-            "contact_warmstart": contact_warmstart, "contact_warmstart_decay": contact_warmstart_decay,
-            "friction_anchor_beta": friction_anchor_beta, "contact_friction_position_iterations": contact_friction_position_iterations,
-            "contact_friction_gap_max": contact_friction_gap_max,
+            "body_pair_cell_size": body_pair_cell_size,
+            "speculative_contact_gap_max": speculative_contact_gap_max,
         }
-        overrides = None
-        if any(value is not None for value in override_values.values()):
-            overrides = native.SolverOverrides()
-            native.lib.steel_solver_overrides_init(ctypes.byref(overrides))
-            floats = {name for name, kind in overrides._fields_ if kind is ctypes.c_float}
-            for name, value in override_values.items():
-                if value is not None:
-                    # NaN means "inherit" to the C layer, so a NaN argument cannot pass through.
-                    if name in floats and np.isnan(value):
-                        raise InvalidArgumentError(f"{name} must not be NaN")
-                    if name == "contact_friction_position_iterations" and (int(value) != value or not -1 <= value <= 2147483647):
-                        raise InvalidArgumentError(f"{name} must be -1 or a nonnegative 32-bit integer")
-                    setattr(overrides, name, value)
-        limits = None
+        for name, value in float_overrides.items():
+            if value is not None:
+                if np.isnan(value):
+                    raise InvalidArgumentError(f"{name} must not be NaN")
+                setattr(desc, name, float(value))
+        int_overrides = {
+            "nesterov": nesterov,
+            "sleeping": sleeping,
+            "contact_warmstart": contact_warmstart,
+            "contact_friction_position_iterations": contact_friction_position_iterations,
+            "contact_compliance": contact_compliance,
+            "fuse_joint_velocity_limits": fuse_joint_velocity_limits,
+            "update_mass_matrix_interval": update_mass_matrix_interval,
+            "deterministic": modes.get(deterministic),
+            "body_pair_reduction": body_pair_reduction,
+        }
+        for name, value in int_overrides.items():
+            if value is not None:
+                setattr(desc, name, int(value))
         capacities = (articulation_constraint_max, free_body_constraint_max, propagation_constraint_max)
         if any(value is not None for value in capacities):
             for value in capacities:
-                if value is not None and (not isinstance(value, (int, np.integer)) or not 1 <= value <= 65535):
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 1 <= value <= 65535):
                     raise InvalidArgumentError("constraint row budgets must be positive integers in the packed row range")
-            limits = native.ConstraintLimits(ctypes.sizeof(native.ConstraintLimits),
-                32 if articulation_constraint_max is None else articulation_constraint_max,
-                512 if free_body_constraint_max is None else free_body_constraint_max,
-                0 if propagation_constraint_max is None else propagation_constraint_max)
+            desc.articulation_constraint_max = 32 if articulation_constraint_max is None else int(articulation_constraint_max)
+            desc.free_body_constraint_max = 512 if free_body_constraint_max is None else int(free_body_constraint_max)
+            desc.propagation_constraint_max = 0 if propagation_constraint_max is None else int(propagation_constraint_max)
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            if limits is not None:
-                native.check(native.lib.steel_sim_create_with_constraint_limits(model_handle, ctypes.byref(desc),
-                    int(solve_mode == "colored"), None if overrides is None else ctypes.byref(overrides),
-                    ctypes.byref(limits), ctypes.byref(handle)))
-            elif overrides is None:
-                native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
-            else:
-                native.check(native.lib.steel_sim_create_with_options(model_handle, ctypes.byref(desc), int(solve_mode == "colored"),
-                                                                      ctypes.byref(overrides), ctypes.byref(handle)))
+            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
@@ -518,18 +498,15 @@ class Sim:
         native.check(native.lib.steel_sim_update_shape_material(
             self._handle, -1 if world is None else int(world), int(link), int(slot), *params))
 
-    def update_step_settings(self, *, iterations: Optional[int] = None) -> None:
+    def set_iterations(self, iterations: int) -> None:
         """Change the position iteration count at the next step boundary, preserving state and history.
 
         Other solver settings are fixed when the solver is built; build a new ``Sim`` to change them.
         """
         self._check_open()
-        update = native.StepSettings()
-        if iterations is not None:
-            if not isinstance(iterations, (int, np.integer)) or not 1 <= iterations <= 0xffffffff:
-                raise InvalidArgumentError("iterations must be a positive 32-bit integer")
-            update.iterations = ctypes.pointer(ctypes.c_uint32(int(iterations)))
-        native.check(native.lib.steel_sim_update_step_settings(self._handle, ctypes.byref(update)))
+        if isinstance(iterations, bool) or not isinstance(iterations, (int, np.integer)) or not 1 <= iterations <= 0xffffffff:
+            raise InvalidArgumentError("iterations must be a positive 32-bit integer")
+        native.check(native.lib.steel_sim_set_iterations(self._handle, int(iterations)))
 
     def update_link_frames(self, link: int, *, parent=None, child=None, world: Optional[int] = None) -> None:
         """Change a joint's parent or child attachment pose between steps, preserving joint state."""

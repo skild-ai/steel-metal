@@ -98,7 +98,6 @@ class NativeModel:
                                                               ctypes.byref(out)))
                 del keep
             link._set_free_armature(handle, first + index.value)
-            link._set_shape_materials(handle, first + index.value)
         self._refresh()
         return self
 

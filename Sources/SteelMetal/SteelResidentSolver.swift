@@ -85,12 +85,13 @@ public final class SteelResidentSolver {
     public var model: SteelModel { solver.model }
     public private(set) var options: SteelOptions
 
-    public func updateStepSettings(_ update: SteelRuntimeSettings) throws {
-        var changed = options
-        try update.apply(to: &changed)
+    public func setIterations(_ count: Int) throws {
+        guard count >= 1 else {
+            throw SteelConfigurationError.unsupported("iterations must be positive")
+        }
         try synchronize()
-        options = changed
-        solver.options = changed
+        options.iterations = count
+        solver.options.iterations = count
     }
 
     public let device: MTLDevice

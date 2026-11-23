@@ -73,9 +73,8 @@
 extern "C" {
 #endif
 
-/* Version 6 adds joint, material and solver descriptors, force observations,
-   live constraint edits, and the resolved contact response in steel_sim_info. */
-#define STEEL_ABI_VERSION 6u
+/* Version 1: unified C ABI for Steel Metal. */
+#define STEEL_ABI_VERSION 1u
 
 typedef int32_t steel_status;
 enum {
@@ -121,7 +120,7 @@ enum {
     STEEL_JOINT_REVOLUTE = 1,
     STEEL_JOINT_FIXED = 2,
     STEEL_JOINT_FREE = 3, /* articulation roots only */
-    STEEL_JOINT_BALL = 4, STEEL_JOINT_D6 = 5, STEEL_JOINT_DISTANCE = 6
+    STEEL_JOINT_BALL = 4, STEEL_JOINT_D6 = 5
 };
 
 /* Collision shape types. Sizes are in the shape's own frame. */
@@ -184,6 +183,11 @@ typedef struct steel_link_desc {
     uint32_t d6_linear, d6_angular; /* 0..3 each */
     steel_dof_desc d6_axes[6];
     float adhesion; /* tensile force, N */
+    float gap;      /* NaN = solver default; finite search gap [m] */
+    float surface_margin; /* outward physical surface offset [m] */
+    float torsion_radius; /* Newton steel:min_torsional_patch_radius [m] */
+    float torsional_friction, rolling_friction; /* [m] */
+    int32_t contact_dimension; /* 0 = automatic, else 3, 4 or 6 */
     float angular_damping, linear_damping, max_linear_speed, max_angular_speed, max_depenetration_speed;
     float spring_reference, joint_friction, joint_friction_load_coefficient;
     int32_t clamp_explicit_drive_effort;
@@ -209,33 +213,40 @@ typedef struct steel_shape_desc {
     const float* vertices; /* CONVEX_HULL: vertex_count * 3 floats, copied */
     uint32_t vertex_count;
     float adhesion; /* tensile force, N */
+    float gap;      /* NaN = solver default; finite search gap [m] */
+    float surface_margin; /* outward physical surface offset [m] */
+    float torsion_radius; /* Newton steel:min_torsional_patch_radius [m] */
+    float torsional_friction, rolling_friction; /* [m] */
+    int32_t contact_dimension; /* 0 = automatic, else 3, 4 or 6 */
 } steel_shape_desc;
 
 /* Defaults: sphere of radius 0.05 at the identity pose, friction 0.8,
-   restitution 0, group 0, no vertices. */
+   restitution 0, group 0, no vertices, default contact material. */
 void steel_shape_desc_init(steel_shape_desc* desc);
+
+/* Analytic ground plane z = 0 of every world. */
+typedef struct steel_ground_desc {
+    uint32_t struct_size;
+    int32_t enabled;
+    float friction;
+    float restitution;
+    float adhesion;
+    float gap;            /* NaN = solver default; finite search gap [m] */
+    float surface_margin; /* outward physical surface offset [m] */
+    float torsion_radius; /* Newton steel:min_torsional_patch_radius [m] */
+    float torsional_friction, rolling_friction; /* [m] */
+    int32_t contact_dimension; /* 0 = automatic, else 3, 4 or 6 */
+} steel_ground_desc;
+void steel_ground_desc_init(steel_ground_desc* desc);
 
 steel_status steel_model_create(steel_model** out);
 void steel_model_destroy(steel_model* model);
 steel_status steel_model_set_gravity(steel_model* model, const float gravity[3]);
-/* The collider slot is local to the model-wide link. Link -1 addresses a static ground plane. */
-/* Per-collider search gap and outward physical surface margin, in metres. */
-steel_status steel_model_set_shape_gap(steel_model* model, int32_t link, int32_t slot, float gap);
-steel_status steel_model_set_shape_surface_margin(steel_model* model, int32_t link, uint32_t slot, float margin);
-/* Newton steel:min_torsional_patch_radius [m]. */
-steel_status steel_model_set_shape_torsion_radius(steel_model* model, int32_t link, int32_t slot, float radius);
 /* Standalone or articulated FREE root. First three diagonals are translational, last three angular,
    in the joint parent-anchor axes. Replaces the link descriptor's scalar armature for this joint. */
 steel_status steel_model_set_free_armature(steel_model* model, int32_t link, const float diagonal[6]);
-
-/* Set Newton contact dimension independently of the initially authored angular coefficients. */
-steel_status steel_model_set_shape_contact_dimension(steel_model* model, int32_t link, int32_t slot, int32_t dimension);
-/* Free-rigid spin and rolling material coefficients [m]. */
-steel_status steel_model_set_shape_angular_friction(steel_model* model, int32_t link, int32_t slot, float spin, float roll);
-/* Tensile force in newtons per retained ground contact. */
-steel_status steel_model_set_ground_adhesion(steel_model* model, float force);
-/* The analytic ground plane z = 0 of every world. Off by default. */
-steel_status steel_model_set_ground(steel_model* model, int32_t enabled, float friction, float restitution);
+/* Configure the analytic ground plane z = 0 of every world. Off by default. */
+steel_status steel_model_set_ground(steel_model* model, const steel_ground_desc* desc);
 /* Starts a new articulation (a joint tree). Links are added to the last one. */
 steel_status steel_model_begin_articulation(steel_model* model);
 /* Model-wide body indices. A parent of -1 anchors a closure to the world.
@@ -255,12 +266,9 @@ steel_status steel_model_add_link(steel_model* model, const steel_link_desc* des
    shape-pair filters needs the collision pipeline (steel_sim_desc.contacts). */
 steel_status steel_model_add_shape(steel_model* model, int32_t link, const steel_shape_desc* desc, int32_t* out_shape);
 
-/* Change the position iteration count at the next step boundary. A null pointer leaves it unchanged.
+/* Change the position iteration count at the next step boundary.
    Other solver settings are fixed at construction. */
-typedef struct steel_step_settings {
-    const uint32_t* iterations;
-} steel_step_settings;
-steel_status steel_sim_update_step_settings(steel_sim* sim, const steel_step_settings* update);
+steel_status steel_sim_set_iterations(steel_sim* sim, uint32_t iterations);
 
 /* Shapes `a` and `b` (model-wide shape indices) never collide. */
 steel_status steel_model_filter_shape_pair(steel_model* model, int32_t a, int32_t b);
@@ -343,6 +351,9 @@ typedef int32_t steel_friction_law;
 enum { STEEL_FRICTION_PRESET = 0, STEEL_FRICTION_MATERIAL = 1, STEEL_FRICTION_FIXED_NORMAL = 2,
        STEEL_FRICTION_BISECTION = 3, STEEL_FRICTION_BISECTION_DE_SAXCE = 4, STEEL_FRICTION_COULOMB_NEWTON = 5 };
 
+typedef int32_t steel_solve_mode;
+enum { STEEL_SOLVE_SERIAL = 0, STEEL_SOLVE_COLORED = 1 };
+
 typedef struct steel_sim_desc {
     uint32_t struct_size;
     uint32_t worlds;     /* independent replicas of the model */
@@ -351,6 +362,12 @@ typedef struct steel_sim_desc {
     uint32_t velocity_iterations;
     uint32_t max_rows_per_world;          /* constraint row capacity */
     uint32_t max_contact_pairs_per_world; /* collision pipeline only */
+    /* Per-world constraint family budgets. All zero disables family caps; when any is nonzero,
+       zero articulation/free_body default to 32/512 and zero propagation inherits their sum. */
+    uint32_t articulation_constraint_max;
+    uint32_t free_body_constraint_max;
+    uint32_t propagation_constraint_max;
+    steel_solve_mode solve_mode;
     steel_contact_response contact_response;
     steel_options_preset options_preset;
     steel_failure_policy failure_policy;
@@ -361,69 +378,43 @@ typedef struct steel_sim_desc {
     const float* link_friction;    /* [worlds * links_per_world], >= 0: replaces the link's friction */
     const float* drive_gain_scale; /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
     steel_friction_law friction_law;
-    /* Booleans accept -1 to inherit the preset, 0 or 1 to override it. Same-articulation propagation
-       rows and bilateral pre-elimination are not provided: only -1 or their defaults (0, 0, 1) are accepted. */
-    int32_t nesterov, propagation_same_articulation_rows, bilateral_preelimination, bilateral_include_mimics;
+    /* Booleans accept -1 to inherit the preset, 0 or 1 to override it.
+       Float overrides use NaN to inherit the preset. */
+    int32_t nesterov;
     int32_t sleeping;
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
     float sleep_linear_speed, sleep_angular_speed;
-    float sleep_quiet_time; /* seconds, -1 inherits. Mutually exclusive with a positive sleep_steps. */
-    float contact_regularization; /* -1: use preset; otherwise finite, >= 0 */
-    uint32_t observables; /* STEEL_OBSERVE_* mask, default zero */
+    float sleep_quiet_time;       /* seconds, NaN inherits. Mutually exclusive with positive sleep_steps. */
+    float contact_regularization; /* NaN inherits; otherwise finite, >= 0 */
+    int32_t contact_warmstart;
+    float contact_warmstart_decay, friction_anchor_beta; /* NaN inherits */
+    int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */
+    float contact_friction_gap_max; /* NaN inherits; positive infinity disables the gate */
+    int32_t contact_compliance;
+    float contact_gap_gate, joint_limit_activation_gap; /* NaN inherits */
+    int32_t fuse_joint_velocity_limits;                 /* -1 inherits */
+    float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
+    int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
+    int32_t deterministic;               /* -1 inherits, 0 = not guaranteed, 1 = run to run */
+    int32_t body_pair_reduction;         /* -1 inherits, 0 disables, 1 enables */
+    float body_pair_cell_size;           /* NaN inherits; positive cell width in metres */
+    float speculative_contact_gap_max;   /* NaN inherits; nonnegative prediction distance in metres */
+    uint32_t observables;                /* STEEL_OBSERVE_* mask, default zero */
 } steel_sim_desc;
 
-/* Defaults: 1 world, dt 1/240, immediate contact response, default options, 12
-   iterations, 0 velocity iterations, 64 rows, 16 contact pairs per world,
-   strict failures, automatic contacts, no per-world parameters. */
+/* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,
+   12 iterations, 0 velocity iterations, 64 rows, 16 contact pairs per world, strict failures,
+   automatic contacts, no per-world parameters, all solver overrides inherited from preset. */
 void steel_sim_desc_init(steel_sim_desc* desc);
 
 /* Copies the model; the model handle may be destroyed afterwards. Compiles
    Metal shaders (cached per process), so the first sim takes a moment.
    Contacts come from the pipeline desc->contacts selects (the ground plane
    and the link shapes). link_friction replaces the friction of every shape
-   of a link. */
+   of a link. When desc->solve_mode is STEEL_SOLVE_COLORED, use automatic
+   contacts, default serial capacities, automatic or propagation response,
+   and strict failures. */
 steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
-
-/* Creates a colored simulation for an imported or programmatic model. Independent
-   replicas share dispatches on compatible layouts. Use automatic contacts,
-   default serial capacities, automatic or propagation response and strict failures. Device-bound
-   controls, async steps, branching and snapshots are unsupported. The same buffer layout,
-   synchronous step and full set_state/reset entry points apply. */
-steel_status steel_sim_create_colored(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
-/* Optional solver overrides, shared by serial (colored=0) and colored (colored=1).
-   Initialize before use. Negative enum/flag values inherit the preset. */
-typedef struct steel_solver_overrides {
-    uint32_t struct_size;
-    int32_t contact_warmstart;
-    float contact_warmstart_decay, friction_anchor_beta; /* -1 inherits */
-    int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */
-    float contact_friction_gap_max; /* NaN inherits; positive infinity disables the gate */
-    /* row_schedule, propagation_color_order and sleep_skip_constraints accept only -1 or Newton's
-       defaults: interleaved (0), contact (0) and 1. */
-    int32_t contact_compliance, row_schedule, propagation_color_order, sleep_skip_constraints;
-    float contact_gap_gate, joint_limit_activation_gap; /* NaN inherits */
-    int32_t fuse_joint_velocity_limits; /* -1 inherits */
-    float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
-    int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
-    int32_t deterministic; /* -1 inherits, 0 = not guaranteed, 1 = run to run */
-    int32_t body_pair_reduction; /* -1 inherits, 0 disables, 1 enables */
-    int32_t reduce_heightfield_contacts; /* heightfields are not supported: -1 or 1 only */
-    float body_pair_cell_size; /* NaN inherits; positive cell width in metres */
-    /* Newton's geometric contact matching is not provided: -1/NaN or the default (0, 0, 0.0005, 0.995)
-       are accepted, any other value fails with STEEL_ERROR_UNSUPPORTED. */
-    int32_t contact_matching, contact_matching_body_frame;
-    float contact_matching_pos_threshold, contact_matching_normal_dot_threshold;
-    float speculative_contact_gap_max; /* NaN inherits, otherwise a nonnegative prediction distance in metres */
-} steel_solver_overrides;
-void steel_solver_overrides_init(steel_solver_overrides* options);
-steel_status steel_sim_create_with_options(const steel_model* model, const steel_sim_desc* desc,
-                                           uint32_t colored, const steel_solver_overrides* options, steel_sim** out);
-/* Per-world row budgets. A zero propagation limit inherits articulation + free_body. */
-typedef struct steel_constraint_limits {
-    uint32_t struct_size, articulation, free_body, propagation;
-} steel_constraint_limits;
-steel_status steel_sim_create_with_constraint_limits(const steel_model* model, const steel_sim_desc* desc,
-    uint32_t colored, const steel_solver_overrides* options, const steel_constraint_limits* limits, steel_sim** out);
 /* Fails with STEEL_ERROR_CAPACITY if any world or the global entry has lost contacts or rows since
    it was last reset. Call after the steps have completed (it synchronizes). */
 steel_status steel_sim_check_constraint_capacity(steel_sim* sim);

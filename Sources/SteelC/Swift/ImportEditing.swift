@@ -29,8 +29,6 @@ extension SteelImportedModel {
         case steel_joint_type(STEEL_JOINT_FREE): kind = .free
         case steel_joint_type(STEEL_JOINT_BALL): kind = .ball
         case steel_joint_type(STEEL_JOINT_D6): kind = .d6(linear: Int(link.d6_linear), angular: Int(link.d6_angular))
-        case steel_joint_type(STEEL_JOINT_DISTANCE):
-            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "link \(index): distance joints are not supported")
         default: throw SteelCError.invalid("link \(index): unknown joint type \(link.joint_type)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""
@@ -101,9 +99,13 @@ extension SteelImportedModel {
             if link.shape_type != steel_shape_type(STEEL_SHAPE_NONE) {
                 let geometry = try Self.geometry(
                     link.shape_type, size: link.shape_size, vertices: [], what: "link \(index)")
+                let mat = try SteelShapeMaterialFields.validate(
+                    gap: link.gap, surfaceMargin: link.surface_margin, adhesion: link.adhesion,
+                    torsionRadius: link.torsion_radius, torsionalFriction: link.torsional_friction,
+                    rollingFriction: link.rolling_friction, contactDimension: link.contact_dimension)
                 Self.appendShape(
                     to: &d, body: body, parent: parent, geometry: geometry, pose: .identity,
-                    friction: link.friction, restitution: link.restitution, adhesion: link.adhesion)
+                    friction: link.friction, restitution: link.restitution, material: mat)
             }
         }
         addedArticulation.append(body)
@@ -121,13 +123,17 @@ extension SteelImportedModel {
                 "link \(link): collision groups are not supported on a loaded model (its shapes use their file's groups)"
             )
         }
+        let mat = try SteelShapeMaterialFields.validate(
+            gap: desc.gap, surfaceMargin: desc.surface_margin, adhesion: desc.adhesion,
+            torsionRadius: desc.torsion_radius, torsionalFriction: desc.torsional_friction,
+            rollingFriction: desc.rolling_friction, contactDimension: desc.contact_dimension)
         let body = layout.sceneBodyOfSteelBody[link]
         let parent = description.joints.first { !$0.isLoopClosure && $0.child == body }?.parent
         try edit { d in
             let geometry = try Self.geometry(desc.type, size: desc.size, vertices: vertices, what: "link \(link)")
             Self.appendShape(
                 to: &d, body: body, parent: parent, geometry: geometry, pose: Self.pose(desc.pose),
-                friction: desc.friction, restitution: desc.restitution, adhesion: desc.adhesion)
+                friction: desc.friction, restitution: desc.restitution, material: mat)
         }
         return Int32(shapeLinks.count - 1)
     }
@@ -135,14 +141,14 @@ extension SteelImportedModel {
     /// Appends a shape; a link never collides with its parent link (the C API's rule).
     static func appendShape(
         to d: inout SceneDescription, body: Int, parent: Int?, geometry: SceneDescription.Geometry,
-        pose: ScenePose, friction: Float, restitution: Float, adhesion: Float
+        pose: ScenePose, friction: Float, restitution: Float, material: SteelShapeMaterialFields
     ) {
         let index = d.shapes.count
-        d.shapes.append(
-            .init(
-                name: "\(d.bodies[body].name)/shape\(index)", body: body, pose: pose, geometry: geometry,
-                material: .init(friction: Double(friction), restitution: Double(restitution))))
-        d.shapes[index].adhesion = Double(adhesion)
+        var shape = SceneDescription.Shape(
+            name: "\(d.bodies[body].name)/shape\(index)", body: body, pose: pose, geometry: geometry,
+            material: .init(friction: Double(friction), restitution: Double(restitution)))
+        material.apply(to: &shape)
+        d.shapes.append(shape)
         if let parent {
             for (other, shape) in d.shapes.enumerated() where shape.body == parent {
                 d.excludedShapePairs.append(.init(index, other))

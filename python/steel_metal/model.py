@@ -15,29 +15,29 @@ Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]  # x, y, z, w
 
 
-def _set_contact_dimension(handle, link: int, slot: int, dimension: int) -> None:
-    if not isinstance(dimension, Integral) or dimension not in (3, 4, 6):
-        raise ValueError("contact_dimension must be 3, 4 or 6")
-    native.check(native.lib.steel_model_set_shape_contact_dimension(handle, link, slot, dimension))
-
-
-def _set_angular_friction(handle, link: int, slot: int, spin: float, roll: float) -> None:
-    native.check(native.lib.steel_model_set_shape_angular_friction(handle, link, slot, spin, roll))
-
-
-def _set_shape_gap(handle, link: int, slot: int, gap: float) -> None:
-    native.check(native.lib.steel_model_set_shape_gap(handle, link, slot, gap))
-
-
-def _torsion_radius(radius: float) -> ctypes.c_float:
+def _torsion_radius(radius: float) -> float:
     value = ctypes.c_float(radius)
     if radius != 0 and not (math.isfinite(value.value) and value.value >= 2.0**-126):
         raise InvalidArgumentError("torsional patch radius must be zero or a positive normal float32 [m]")
-    return value
+    return value.value
 
 
-def _set_torsion_radius(handle, link: int, slot: int, radius: float) -> None:
-    native.check(native.lib.steel_model_set_shape_torsion_radius(handle, link, slot, _torsion_radius(radius)))
+def _write_material(desc, *, gap: Optional[float], margin: float, adhesion: float,
+                    torsion_radius: float, torsional_friction: float, rolling_friction: float,
+                    contact_dimension: Optional[int]) -> None:
+    desc.adhesion = adhesion
+    if gap is not None:
+        if math.isnan(gap):
+            raise InvalidArgumentError("shape gap must not be NaN")
+        desc.gap = gap
+    desc.surface_margin = margin
+    desc.torsion_radius = _torsion_radius(torsion_radius)
+    desc.torsional_friction = torsional_friction
+    desc.rolling_friction = rolling_friction
+    if contact_dimension is not None:
+        if isinstance(contact_dimension, bool) or not isinstance(contact_dimension, Integral) or contact_dimension not in (3, 4, 6):
+            raise ValueError("contact_dimension must be 3, 4 or 6")
+        desc.contact_dimension = int(contact_dimension)
 
 
 @dataclass(frozen=True)
@@ -208,7 +208,7 @@ class Link:
     (never with the parent link), with the given friction and restitution.
     """
 
-    joint: str = "revolute"  # revolute, prismatic, ball, fixed, free (root), d6, distance
+    joint: str = "revolute"  # revolute, prismatic, ball, fixed, free (root), d6
     parent: int = -1
     parent_anchor: Pose = Pose()
     child_anchor: Pose = Pose()
@@ -264,25 +264,6 @@ class Link:
         diagonal = (ctypes.c_float * 6)(*values)
         native.check(native.lib.steel_model_set_free_armature(handle, index, diagonal))
 
-    def _set_shape_materials(self, handle, link_index: int) -> None:
-        for slot, collider in enumerate(self.all_colliders()):
-            radius = self.min_torsional_patch_radius if collider.min_torsional_patch_radius is None else collider.min_torsional_patch_radius
-            spin = self.torsional_friction if collider.torsional_friction is None else collider.torsional_friction
-            margin = self.margin if collider.margin is None else collider.margin
-            if margin:
-                native.check(native.lib.steel_model_set_shape_surface_margin(handle, link_index, slot, margin))
-            gap = self.gap if collider.gap is None else collider.gap
-            if gap is not None:
-                _set_shape_gap(handle, link_index, slot, gap)
-            roll = self.rolling_friction if collider.rolling_friction is None else collider.rolling_friction
-            dimension = self.contact_dimension if collider.contact_dimension is None else collider.contact_dimension
-            if dimension is not None:
-                _set_contact_dimension(handle, link_index, slot, dimension)
-            if spin != 0 or roll != 0:
-                _set_angular_friction(handle, link_index, slot, spin, roll)
-            if radius != 0:
-                _set_torsion_radius(handle, link_index, slot, radius)
-
     def all_colliders(self) -> list[Collider]:
         """This link's collision shapes: ``shape`` (centred) first, then ``colliders``."""
         own = [] if self.shape is None else [Collider(self.shape)]
@@ -300,7 +281,11 @@ class Link:
         d.d6_linear, d.d6_angular = len(self.linear_axes), len(self.angular_axes)
         for i, axis in enumerate(axes):
             axis._write(d.d6_axes[i])
-        d.adhesion = self.adhesion
+        _write_material(
+            d, gap=self.gap, margin=self.margin, adhesion=self.adhesion,
+            torsion_radius=self.min_torsional_patch_radius,
+            torsional_friction=self.torsional_friction, rolling_friction=self.rolling_friction,
+            contact_dimension=self.contact_dimension)
         d.kinematic = self.kinematic
         d.angular_damping = -1 if self.angular_damping is None else self.angular_damping
         for name in ("linear_damping", "max_linear_speed", "max_angular_speed", "max_depenetration_speed",
@@ -411,7 +396,7 @@ class Model:
     @property
     def dof_count(self) -> int:
         """DOFs per world (free 6, ball 3, revolute and prismatic 1, fixed 0)."""
-        per_joint = {"free": 6, "distance": 6, "ball": 3, "revolute": 1, "prismatic": 1, "fixed": 0}
+        per_joint = {"free": 6, "ball": 3, "revolute": 1, "prismatic": 1, "fixed": 0}
         return sum(len(link.linear_axes) + len(link.angular_axes) if link.joint == "d6"
                    else per_joint[link.joint] for link in self.links)
 
@@ -432,7 +417,16 @@ class Model:
     def _shape_desc(self, link: Link, collider: Collider) -> tuple[native.ShapeDesc, list]:
         d = native.ShapeDesc()
         native.lib.steel_shape_desc_init(ctypes.byref(d))
-        d.adhesion = link.adhesion if collider.adhesion is None else collider.adhesion
+        _write_material(
+            d,
+            gap=link.gap if collider.gap is None else collider.gap,
+            margin=link.margin if collider.margin is None else collider.margin,
+            adhesion=link.adhesion if collider.adhesion is None else collider.adhesion,
+            torsion_radius=link.min_torsional_patch_radius if collider.min_torsional_patch_radius is None else collider.min_torsional_patch_radius,
+            torsional_friction=link.torsional_friction if collider.torsional_friction is None else collider.torsional_friction,
+            rolling_friction=link.rolling_friction if collider.rolling_friction is None else collider.rolling_friction,
+            contact_dimension=link.contact_dimension if collider.contact_dimension is None else collider.contact_dimension,
+        )
         shape, keep = collider.shape, []
         if isinstance(shape, Plane):
             d.type, d.size[:] = native.SHAPE["plane"], [shape.half_width, shape.half_length, 0.]
@@ -473,10 +467,18 @@ class Model:
         try:
             native.check(native.lib.steel_model_set_gravity(handle, (ctypes.c_float * 3)(*self.gravity)))
             if self.ground is not None:
-                native.check(native.lib.steel_model_set_ground(handle, 1, self.ground.friction,
-                                                               self.ground.restitution))
-            if self.ground is not None and self.ground.adhesion != 0:
-                native.check(native.lib.steel_model_set_ground_adhesion(handle, self.ground.adhesion))
+                gd = native.GroundDesc()
+                native.lib.steel_ground_desc_init(ctypes.byref(gd))
+                gd.enabled = 1
+                gd.friction = self.ground.friction
+                gd.restitution = self.ground.restitution
+                _write_material(
+                    gd, gap=self.ground.gap, margin=self.ground.margin, adhesion=self.ground.adhesion,
+                    torsion_radius=self.ground.min_torsional_patch_radius,
+                    torsional_friction=self.ground.torsional_friction,
+                    rolling_friction=self.ground.rolling_friction,
+                    contact_dimension=self.ground.contact_dimension)
+                native.check(native.lib.steel_model_set_ground(handle, ctypes.byref(gd)))
             for links in self.articulations:
                 native.check(native.lib.steel_model_begin_articulation(handle))
                 for link in links:
@@ -501,17 +503,6 @@ class Model:
                     shape_of[(index, k)] = out.value
                     del keep
                 link._set_free_armature(handle, index)
-                link._set_shape_materials(handle, index)
-            if self.ground is not None and (self.ground.torsional_friction != 0 or self.ground.rolling_friction != 0):
-                _set_angular_friction(handle, -1, 0, self.ground.torsional_friction, self.ground.rolling_friction)
-            if self.ground is not None and self.ground.contact_dimension is not None:
-                _set_contact_dimension(handle, -1, 0, self.ground.contact_dimension)
-            if self.ground is not None and self.ground.margin:
-                native.check(native.lib.steel_model_set_shape_surface_margin(handle, -1, 0, self.ground.margin))
-            if self.ground is not None and self.ground.gap is not None:
-                _set_shape_gap(handle, -1, 0, self.ground.gap)
-            if self.ground is not None and self.ground.min_torsional_patch_radius != 0:
-                _set_torsion_radius(handle, -1, 0, self.ground.min_torsional_patch_radius)
             for constraint in self.constraints:
                 constraint._add(handle)
             for a, b in self.filters:

@@ -78,9 +78,12 @@ public final class ColoredSolver {
     private let runtimeOptions: SteelOptions
 
     /// Change the iteration count of a scene whose kernels do not compile it.
-    public func updateStepSettings(_ update: SteelRuntimeSettings) throws {
-        guard let count = update.iterations, count != iterations else { return }
-        guard count >= 1, iterationsAreAdjustable else {
+    public func setIterations(_ count: Int) throws {
+        guard count >= 1 else {
+            throw SteelConfigurationError.unsupported("iterations must be positive")
+        }
+        guard count != iterations else { return }
+        guard iterationsAreAdjustable else {
             throw ColoredSolverError.scene("this scene compiles its iteration count into its kernels")
         }
         waitUntilIdle()

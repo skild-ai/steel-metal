@@ -101,57 +101,6 @@ public func steelSimCreate(
     }
 }
 
-@_cdecl("steel_sim_create_colored")
-public func steelSimCreateColored(
-    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
-    _ out: UnsafeMutablePointer<OpaquePointer?>?
-) -> steel_status {
-    steelCall {
-        let builder = try unbox(model, SteelModelBuilder.self)
-        guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
-        out.pointee = nil
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, useColored: true))
-    }
-}
-
-@_cdecl("steel_sim_create_with_options")
-public func steelSimCreateWithOptions(
-    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?, _ colored: UInt32,
-    _ overrides: UnsafePointer<steel_solver_overrides>?, _ out: UnsafeMutablePointer<OpaquePointer?>?
-) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("out is null") }
-        out.pointee = nil
-        guard let desc, let overrides, overrides.pointee.struct_size == MemoryLayout<steel_solver_overrides>.size,
-              colored <= 1 else { throw SteelCError.invalid("invalid solver overrides, solve mode or descriptor") }
-        let builder = try unbox(model, SteelModelBuilder.self)
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, useColored: colored == 1, overrides: overrides.pointee))
-    }
-}
-
-@_cdecl("steel_sim_create_with_constraint_limits")
-public func steelSimWithLimits(_ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?, _ colored: UInt32,
-    _ overrides: UnsafePointer<steel_solver_overrides>?, _ limits: UnsafePointer<steel_constraint_limits>?,
-    _ out: UnsafeMutablePointer<OpaquePointer?>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing simulation output") }
-        out.pointee = nil
-        guard let desc, let l = limits?.pointee, l.struct_size == MemoryLayout<steel_constraint_limits>.size,
-              colored <= 1,
-              l.articulation > 0, l.free_body > 0,
-              overrides == nil || overrides!.pointee.struct_size == MemoryLayout<steel_solver_overrides>.size else {
-            throw SteelCError.invalid("invalid constraint limits, solver overrides or solve mode")
-        }
-        let limits = SteelConstraintFamilyLimits(articulation: Int(l.articulation), freeBody: Int(l.free_body),
-            propagation: l.propagation == 0 ? nil : Int(l.propagation))
-        guard limits.articulation + limits.freeBody + limits.effectivePropagation <= Int(UInt16.max) else {
-            throw SteelCError.invalid("constraint capacities exceed the packed row index range")
-        }
-        out.pointee = box(try SteelSimulation(builder: unbox(model, SteelModelBuilder.self), desc: desc.pointee,
-            useColored: colored == 1, overrides: overrides?.pointee, familyLimits: limits))
-    }
-}
-
 @_cdecl("steel_sim_destroy")
 public func steelSimDestroy(_ sim: OpaquePointer?) {
     release(sim, SteelSimulation.self)
@@ -409,74 +358,11 @@ public func steelModelSetFreeArmature(_ model: OpaquePointer?, _ link: Int32, _ 
     }
 }
 
-@_cdecl("steel_model_set_shape_contact_dimension")
-public func steelModelSetShapeContactDimension(_ model: OpaquePointer?, _ link: Int32, _ slot: Int32, _ dimension: Int32) -> steel_status {
-    steelCall { try unbox(model, SteelModelBuilder.self).setContactDimension(Int(dimension), link: Int(link), slot: Int(slot)) }
-}
-
-@_cdecl("steel_model_set_shape_angular_friction")
-public func steelModelSetShapeAngularFriction(_ model: OpaquePointer?, _ link: Int32, _ slot: Int32, _ spin: Float, _ roll: Float) -> steel_status {
-    steelCall { try unbox(model, SteelModelBuilder.self).setAngularFriction(SIMD2(spin, roll), link: Int(link), slot: Int(slot)) }
-}
-
-@_cdecl("steel_model_set_shape_surface_margin")
-public func steelModelSetShapeSurfaceMargin(_ handle: OpaquePointer?, _ body: Int32, _ slot: UInt32, _ margin: Float) -> steel_status {
-    steelCall { try unbox(handle, SteelModelBuilder.self).setSurfaceMargin(margin, link: Int(body), slot: Int(slot)) }
-}
-
-@_cdecl("steel_model_set_shape_gap")
-public func steelModelSetShapeGap(_ model: OpaquePointer?, _ link: Int32, _ slot: Int32, _ gap: Float) -> steel_status {
-    steelCall { try unbox(model, SteelModelBuilder.self).setShapeGap(gap, link: Int(link), slot: Int(slot)) }
-}
-
-@_cdecl("steel_model_set_shape_torsion_radius")
-public func steelModelSetShapeTorsionRadius(_ model: OpaquePointer?, _ link: Int32, _ slot: Int32, _ radius: Float) -> steel_status {
-    steelCall { try unbox(model, SteelModelBuilder.self).setTorsionRadius(radius, link: Int(link), slot: Int(slot)) }
-}
-
-@_cdecl("steel_model_set_ground_adhesion")
-public func steelModelSetGroundAdhesion(_ model: OpaquePointer?, _ force: Float) -> steel_status {
-    steelCall {
-        let builder = try unbox(model, SteelModelBuilder.self)
-        guard force.isFinite, force >= 0, builder.ground.enabled else {
-            throw SteelCError.invalid("ground adhesion requires an enabled ground and a finite nonnegative force")
-        }
-        try builder.imported?.edit { scene in
-            guard let index = scene.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) else {
-                throw SteelCError.invalid("ground plane is missing")
-            }
-            scene.shapes[index].adhesion = Double(force)
-        }
-        builder.groundAdhesion = force
-    }
-}
-
 @_cdecl("steel_model_set_ground")
-public func steelModelSetGround(
-    _ model: OpaquePointer?, _ enabled: Int32, _ friction: Float,
-    _ restitution: Float
-) -> steel_status {
+public func steelModelSetGround(_ model: OpaquePointer?, _ desc: UnsafePointer<steel_ground_desc>?) -> steel_status {
     steelCall {
-        let builder = try unbox(model, SteelModelBuilder.self)
-        guard friction.isFinite, friction >= 0 else {
-            throw SteelCError.invalid("ground friction must be finite and nonnegative")
-        }
-        guard restitution.isFinite, restitution >= 0, restitution <= 1 else {
-            throw SteelCError.invalid("ground restitution must be in [0, 1]")
-        }
-        builder.ground = (enabled != 0, friction, restitution)
-        builder.groundAdhesion = 0
-        // A loaded model's ground is a plane shape of its description (named "ground").
-        try builder.imported?.edit { d in
-            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) {
-                d.removeShape(at: g)
-            }
-            if enabled != 0 {
-                var ground = SceneDescription.Shape.ground(friction: Double(friction))
-                ground.material.restitution = Double(restitution)
-                d.shapes.append(ground)
-            }
-        }
+        guard let desc else { throw SteelCError.invalid("ground descriptor is null") }
+        try unbox(model, SteelModelBuilder.self).setGround(desc.pointee)
     }
 }
 
@@ -593,13 +479,10 @@ public func steelModelAddShape(
     }
 }
 
-@_cdecl("steel_sim_update_step_settings")
-public func steelSimUpdateStepSettings(_ sim: OpaquePointer?, _ input: UnsafePointer<steel_step_settings>?) -> steel_status {
+@_cdecl("steel_sim_set_iterations")
+public func steelSimSetIterations(_ sim: OpaquePointer?, _ iterations: UInt32) -> steel_status {
     steelCall {
-        guard let p = input?.pointee else { throw SteelCError.invalid("missing step settings") }
-        var update = SteelRuntimeSettings()
-        update.iterations = p.iterations.map { Int($0.pointee) }
-        do { try unbox(sim, SteelSimulation.self).updateStepSettings(update) }
+        do { try unbox(sim, SteelSimulation.self).setIterations(Int(iterations)) }
         catch let error as SteelConfigurationError { throw SteelCError.invalid("\(error)") }
     }
 }
@@ -672,16 +555,14 @@ private func loadModel(
         out.pointee = nil
         var fixedBase = false, scale: Float = 1, lenient = false
         if let options {
-            // Version 3 callers pass the struct without `lenient`.
             let size = Int(options.pointee.struct_size)
             let full = MemoryLayout<steel_load_options>.size
-            let v3 = MemoryLayout<steel_load_options>.offset(of: \steel_load_options.lenient) ?? full
-            guard size == full || size == v3 else {
+            guard size == full else {
                 throw SteelCError.invalid("steel_load_options.struct_size is \(size), expected \(full)")
             }
             fixedBase = options.pointee.fixed_base != 0
             scale = options.pointee.scale
-            lenient = size == full && options.pointee.lenient != 0
+            lenient = options.pointee.lenient != 0
         }
         let model = try SteelImportedModel.load(
             path: String(cString: path), fixedBase: fixedBase, scale: scale,

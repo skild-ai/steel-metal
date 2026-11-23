@@ -313,19 +313,6 @@ def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate
         sm.Sim(model, 1, solve_mode="colored", contact_response="immediate")
 
 
-@pytest.mark.parametrize("option, value", [
-    ("propagation_same_articulation_rows", True), ("bilateral_preelimination", True),
-    ("bilateral_include_mimics", False), ("row_schedule", "phased"), ("row_schedule", "contact_then_internal"),
-    ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
-    ("sleep_skip_constraints", False), ("reduce_heightfield_contacts", False),
-])
-def test_unprovided_newton_options_accept_only_their_default(option, value):
-    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with pytest.raises(sm.UnsupportedModelError, match=option):
-        sm.Sim(model, 1, contact_response="propagation", **{option: value})
-
-
-
 @pytest.mark.parametrize("mode,source", [("serial","built-in"), ("serial","pipeline"), ("colored","auto")])
 def test_speculative_gate_matches_newton_closing_speed_and_gap(mode, source):
     # Cases mirror Newton's tests/test_speculative_contacts.py. A static inflated gap
@@ -371,21 +358,6 @@ def test_contact_preparation_rejects_an_inactive_cell_size():
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-@pytest.mark.parametrize("settings, message", [
-    ({"contact_matching": "latest"}, "contact_matching"),
-    ({"contact_matching": "sticky"}, "contact_matching"),
-    ({"contact_matching_body_frame": True}, "contact_matching_body_frame"),
-    ({"contact_matching_pos_threshold": .01}, "contact_matching_pos_threshold"),
-])
-def test_contact_matching_accepts_only_its_default(mode, settings, message):
-    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
-    with pytest.raises(sm.UnsupportedModelError, match=message):
-        sm.Sim(model, 1, solve_mode=mode, **settings)
-    sm.Sim(model, 1, solve_mode=mode, contact_matching="disabled", contact_matching_body_frame=False,
-           contact_matching_pos_threshold=.0005, contact_matching_normal_dot_threshold=.995).close()
-
-
-@pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_compound_body_reduction_keeps_material_boundaries(mode):
     positions = [(-.2,-.2), (.2,-.2), (.2,.2), (-.2,.2), (0.,0.)]
     def count(grouped, middle):
@@ -407,15 +379,15 @@ def test_runtime_iterations_change_the_next_step_without_reset(mode):
         sim.step()
         before = sim.joint_q.numpy().copy()
         clock = sim.time
-        sim.update_step_settings(iterations=2)
+        sim.set_iterations(2)
         np.testing.assert_array_equal(sim.joint_q.numpy(), before)
         assert sim.time == clock
         sim.step()
         assert np.isfinite(sim.joint_q.numpy()).all()
         with pytest.raises(sm.InvalidArgumentError):
-            sim.update_step_settings(iterations=0)
-        with pytest.raises(TypeError):
-            sim.update_step_settings(baumgarte=.3)
+            sim.set_iterations(0)
+        with pytest.raises(sm.InvalidArgumentError):
+            sim.set_iterations(True)
 
 
 def test_sleep_transition_step_matches_modes():
@@ -834,15 +806,26 @@ def test_live_joint_friction(mode):
             sim.update_joint_dof(0, friction=-1., world=1)
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_body_parent_f_is_rejected(mode):
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="revolute", mass=1.)])
-    with pytest.raises(sm.UnsupportedModelError, match="body_parent_f"):
-        sm.Sim(model, 1, solve_mode=mode, observables=["body_parent_f"])
+@pytest.mark.parametrize("option", [
+    "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay", "friction_anchor_beta",
+])
+def test_negative_one_float_override_is_rejected(option):
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
+    with pytest.raises(sm.InvalidArgumentError):
+        sm.Sim(model, 1, **{option: -1.0})
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_distance_joints_are_rejected(mode):
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="distance", mass=1.)])
-    with pytest.raises(sm.UnsupportedModelError, match="distance"):
-        sm.Sim(model, 1, solve_mode=mode)
+def test_bool_rejected_for_integer_solver_options():
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
+    with pytest.raises(sm.InvalidArgumentError):
+        sm.Sim(model, 1, update_mass_matrix_interval=True)
+    with pytest.raises(sm.InvalidArgumentError):
+        sm.Sim(model, 1, sleep_steps=True)
+
+
+def test_d6_link_info_reports_driven_axis():
+    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
+        sm.Link(joint="d6", name="slider", linear_axes=[sm.JointAxis((1, 0, 0), stiffness=100.0)])
+    ])
+    with sm.Sim(model, 1) as sim:
+        assert sim.links[0].driven is True

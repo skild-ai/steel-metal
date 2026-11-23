@@ -117,7 +117,7 @@ extension ColoredSolver: SteelSolving {
     public func setOptions(_ options: SteelOptions) -> Bool {
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
         do {
-            try updateStepSettings(SteelRuntimeSettings(iterations: options.iterations))
+            try setIterations(options.iterations)
             return true
         } catch { return false }
     }
