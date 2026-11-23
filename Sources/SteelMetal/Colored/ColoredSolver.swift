@@ -89,6 +89,19 @@ public final class ColoredSolver {
         waitUntilIdle()
         iterations = count
     }
+
+    /// Change the contact regularization of a scene whose kernels allow nonzero regularization.
+    public func setRegularization(_ value: Float) throws {
+        guard value.isFinite, value >= 0 else {
+            throw SteelConfigurationError.unsupported("contact regularization must be finite and nonnegative")
+        }
+        guard value != regularization else { return }
+        guard value == 0 || regularizationIsAdjustable else {
+            throw ColoredSolverError.scene("contact regularization requires compliance, adhesion, and coupled friction to be off")
+        }
+        waitUntilIdle()
+        regularization = value
+    }
     private let globalContactWorlds: Int
     public let device: MTLDevice
     public private(set) var frame = 0
@@ -104,6 +117,8 @@ public final class ColoredSolver {
     }
     /// Solver iterations per substep. Starts at the scene's.
     var iterations: Int
+    /// Contact regularization. Starts at the scene's.
+    var regularization: Float
     /// Gravity. Starts at the scene's.
     var gravity: SIMD3<Float> {
         get { uniformGravity }
@@ -163,6 +178,12 @@ public final class ColoredSolver {
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
+    /// Whether nonzero contact regularization is compatible with this scene's compiled kernels.
+    var regularizationIsAdjustable: Bool {
+        (scene.constants["COMPL"] ?? 0) == 0
+            && (scene.constants["ADHESION"] ?? 0) == 0
+            && (scene.constants["FMODE"] ?? 0) == 0
+    }
 
     private struct Dispatch {
         let stage: ColoredStage
@@ -266,6 +287,7 @@ public final class ColoredSolver {
         substeps = scene.substeps
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
+        regularization = scene.settings.regularization
         uniformGravity = scene.gravity
         usesAuthoredGravity = scene.constants["HAS_LOCAL_GRAVITY"] == 1
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
@@ -1708,7 +1730,7 @@ public final class ColoredSolver {
         block.targetFrames = scene.settings.targetFrames
         block.drivenDofs = scene.settings.drivenDofs
         block.integralCount = scene.settings.integralCount
-        block.regularization = scene.settings.regularization
+        block.regularization = regularization
         block.detectionSlack = (globalContactWorlds > 0 || detectsContactsEverySubstep) ? -1 : max(detectionSlack ?? 0, 0)
         block.narrowGroups = UInt32(narrowGroups)
         let destination = parameters.contents() + slot * parameterStride

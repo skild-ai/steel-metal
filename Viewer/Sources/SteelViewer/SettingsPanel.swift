@@ -94,6 +94,25 @@ struct SettingsPanel: View {
                 Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(
                     width: 44, alignment: .trailing)
             }
+            let maxReg = max(Double(SimulationSettings.regularizationRange.upperBound),
+                             Double(model.content.options.contactRegularization))
+            HStack {
+                Text("Regularization")
+                Slider(
+                    value: Binding(
+                        get: {
+                            let clamped = min(max(Double(model.settings.contactRegularization), 0), maxReg)
+                            return (clamped / maxReg).squareRoot()
+                        },
+                        set: { t in
+                            let raw = t * t * maxReg
+                            let quantized = (raw * 1000).rounded() / 1000
+                            model.change { $0.contactRegularization = Float(quantized) }
+                        }),
+                    in: 0...1)
+                Text(String(format: "%.3f", model.settings.contactRegularization)).monospacedDigit().frame(
+                    width: 44, alignment: .trailing)
+            }
             if let error = model.settingsError {
                 Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)
             }
