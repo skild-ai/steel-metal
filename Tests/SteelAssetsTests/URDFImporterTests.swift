@@ -129,12 +129,14 @@ final class URDFImporterTests: XCTestCase {
     }
 
     func testUnknownJointTypeNamesTheJoint() {
+        var opts = URDFImporter.Options()
+        opts.missingInertia = .computeOrPlaceholder()
         let xml = Data(
             """
             <robot name="x"><link name="a"/><link name="b"/>
             <joint name="spin" type="screw"><parent link="a"/><child link="b"/></joint></robot>
             """.utf8)
-        XCTAssertThrowsError(try URDFImporter().load(xml: xml, file: "x.urdf", base: fixtures)) {
+        XCTAssertThrowsError(try URDFImporter(options: opts).load(xml: xml, file: "x.urdf", base: fixtures)) {
             XCTAssertEqual(
                 $0 as? AssetImportError,
                 .unknownJointType(file: "x.urdf", element: "robot/joint[@name='spin']", type: "screw"))
@@ -157,9 +159,42 @@ final class URDFImporterTests: XCTestCase {
     }
 
     func testTwoRootsAreAStructureError() {
+        var opts = URDFImporter.Options()
+        opts.missingInertia = .computeOrPlaceholder()
         let xml = Data("<robot name=\"x\"><link name=\"a\"/><link name=\"b\"/></robot>".utf8)
-        XCTAssertThrowsError(try URDFImporter().load(xml: xml, file: "x.urdf", base: fixtures)) {
+        XCTAssertThrowsError(try URDFImporter(options: opts).load(xml: xml, file: "x.urdf", base: fixtures)) {
             guard case .structure = $0 as? AssetImportError else { return XCTFail("\($0)") }
         }
+    }
+
+    func testMissingInertiaPolicyComputesOrRejectsExplicitly() throws {
+        let withBox = Data(
+            """
+            <robot name="x"><link name="a">
+              <collision><origin xyz="0.1 0 0"/><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+            </link></robot>
+            """.utf8)
+        let computed = try URDFImporter().load(xml: withBox, file: "x.urdf", base: fixtures)
+        XCTAssertEqual(computed.scene.bodies[0].mass, 8.0, accuracy: 1e-6)
+        XCTAssertEqual(computed.scene.bodies[0].centerOfMass.x, 0.1, accuracy: 1e-6)
+        XCTAssertEqual(computed.scene.bodies[0].inertia[0], 8.0 * (0.04 + 0.04) / 12.0, accuracy: 1e-6)
+        XCTAssertTrue(computed.report.conversions.contains { $0.reason.contains("auto-computed") })
+
+        var strict = URDFImporter.Options()
+        strict.missingInertia = .error
+        XCTAssertThrowsError(try URDFImporter(options: strict).load(xml: withBox, file: "x.urdf", base: fixtures)) {
+            guard case .structure = $0 as? AssetImportError else { return XCTFail("\($0)") }
+        }
+
+        let emptyLink = Data("<robot name=\"x\"><link name=\"a\"/></robot>".utf8)
+        XCTAssertThrowsError(try URDFImporter().load(xml: emptyLink, file: "x.urdf", base: fixtures)) {
+            guard case .structure = $0 as? AssetImportError else { return XCTFail("\($0)") }
+        }
+
+        var withPlaceholder = URDFImporter.Options()
+        withPlaceholder.missingInertia = .computeOrPlaceholder(placeholderMass: 0.05)
+        let fallback = try URDFImporter(options: withPlaceholder).load(xml: emptyLink, file: "x.urdf", base: fixtures)
+        XCTAssertEqual(fallback.scene.bodies[0].mass, 0.05, accuracy: 1e-9)
+        XCTAssertTrue(fallback.report.conversions.contains { $0.reason.contains("placeholder:") })
     }
 }

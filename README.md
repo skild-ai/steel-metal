@@ -14,8 +14,13 @@ pip install -e python
 ```python
 import steel_metal as sm
 
-sim = sm.Sim(sm.pendulum_chain(3), worlds=1024, dt=1 / 240, substeps=4)
-q = sim.joint_q.numpy()  # zero-copy view, shape (1024, 3); use .mlx() for MLX
+# Load a robot asset (URDF, MJCF, or USDA) and add a prop next to it
+model = sm.load("Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf", fixed_base=True)
+model.add_body(sm.Box((0.05, 0.05, 0.05)), mass=0.5, position=(0.4, 0.0, 0.2))
+
+sim = sm.Sim(model, worlds=1024, dt=1 / 60)
+sim.set_targets({"shoulder": 0.5})
+q = sim.joint_q.numpy()  # zero-copy view; use .mlx() for MLX
 
 for _ in range(100):
     sim.step()

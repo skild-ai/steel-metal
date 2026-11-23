@@ -260,10 +260,22 @@ struct MJCFBuilder {
             tensor = AssetGeometry.rotate(inertia: tensor, by: frame.rotation)
             return SceneDescription.Body(name: name, mass: mass, inertia: tensor, centerOfMass: frame.position)
         }
+        if compiler.inertiaFromGeoms != true, case .error = options.missingInertia {
+            throw AssetImportError.structure(
+                file: file, element: path,
+                reason: "missing <inertial> (set missingInertia = .computeFromGeometry() to auto-compute from geoms)")
+        }
         let total = AssetGeometry.combine(geoms)
         if total.mass <= 0 {
+            if case .computeOrPlaceholder(_, let placeholderMass) = options.missingInertia {
+                let inertia = [Double](repeating: 0, count: 9).enumerated().map { $0.offset % 4 == 0 ? 1e-3 * placeholderMass : 0 }
+                report.convert(
+                    path, nil,
+                    "placeholder: no <inertial> and no massive geoms; assigned \(placeholderMass) kg and diagonal inertia \(1e-3 * placeholderMass)")
+                return SceneDescription.Body(name: name, mass: placeholderMass, inertia: inertia, centerOfMass: .zero)
+            }
             report.convert(
-                path, nil, "no <inertial> and no massive geoms: massless (a moving body needs mass from its children)")
+                path, nil, "no <inertial> and no massive geoms: left massless (a moving body needs mass from its children)")
         }
         return SceneDescription.Body(name: name, mass: total.mass, inertia: total.inertia, centerOfMass: total.com)
     }

@@ -36,6 +36,8 @@ public struct MJCFImporter {
         public var maxHullVertices = SceneCompiler.defaultMaxHullVertices
         /// Add a ground plane at z = 0 when the model has no plane.
         public var groundIfMissing = true
+        /// Policy for bodies that omit `<inertial>`.
+        public var missingInertia: MissingInertiaPolicy = .computeFromGeometry()
         public init() {}
     }
 

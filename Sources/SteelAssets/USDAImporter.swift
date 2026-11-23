@@ -41,6 +41,8 @@ public struct USDAImporter {
         public var maxHullVertices = SceneCompiler.defaultMaxHullVertices
         /// Add a ground plane at z = 0 when the stage has no plane.
         public var groundIfMissing = true
+        /// Policy for rigid bodies that omit explicit mass/inertia properties.
+        public var missingInertia: MissingInertiaPolicy = .computeFromGeometry()
         public init() {}
     }
 
@@ -302,8 +304,9 @@ struct USDABuilder {
                     inertia: [d[0] * s, 0, 0, 0, d[1] * s, 0, 0, 0, d[2] * s], by: axes)
             }
             if total.mass <= 0 {
-                report.convert(path, "physics:mass", "no mass and no collision volume: 1 kg, unit inertia 1e-3")
-                total = (1, total.com, [1e-3, 0, 0, 0, 1e-3, 0, 0, 0, 1e-3])
+                let resolved = try AssetGeometry.resolveMissingInertia(
+                    parts: [], policy: options.missingInertia, file: file, path: path, report: &report)
+                total = (resolved.mass, total.com, resolved.inertia)
             }
             scene.bodies[b].mass = total.mass
             scene.bodies[b].inertia = total.inertia
