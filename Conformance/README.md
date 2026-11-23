@@ -5,7 +5,7 @@ Golden trajectories of small scenes, stepped by the reference implementation of 
 
 | | |
 | --- | --- |
-| Newton | `skild-ai/newton` main, commit `a7a32688f162d7fc6b2933b9beccca0d9321d5ab` (package version `1.9.0.dev0`) |
+| Newton | `skild-ai/newton`. The driven four-bar, both floating-base landings and the four-world drop use `8e248b653e8f5ca92eb6c2109cb8614181c9757f`. The other fixtures retain `a7a32688f162d7fc6b2933b9beccca0d9321d5ab`. |
 | Warp | `warp-lang 1.19.0`, CPU device (`"cpu"`, arm64). Warp has no Metal backend, so Newton runs on CPU here |
 | Python | CPython 3.12.14, numpy 2.5.4, scipy 1.18.1 (scipy only for the convex hulls in `scene.json`) |
 | Machine | Apple M5, macOS (Darwin 25.6.0) |
@@ -19,6 +19,7 @@ Every `golden.json` records these versions (`versions`) as well.
 | `golden_scenes.py` | The scenes: builders, initial states, per-scene solver options, events |
 | `export_golden.py` | Steps every scene and writes `golden/<scene>/` |
 | `scene_export.py` | Writes the steel-webgpu scene folder (adapted from steel-webgpu `tools/newton_export.py`, see its header) |
+| `functional_workloads.py` | Runs public-API feature pairs for a pushing arm, four-bar, spring-damper and applied load, with physical checks and per-frame timing |
 | `check_golden.py` | Checks the structure of every golden and that a rerun reproduces it |
 | `tolerance_study.py` | Perturbation study; writes `tolerance_study.json` (raw numbers) and `tolerances.json` |
 | `tolerances.json` | Per-scene tolerances for a float32 implementation (machine readable) |
@@ -54,6 +55,7 @@ All scenes: Z up, gravity (0, 0, -9.81) m/s^2, `dt = 1/240` s (the browser's 60 
 | `incline_slip` | Same with mu 0.2: slides at 1.51 m/s^2 (1.51 m/s after 1 s) | 1 / 1 | 4 | 107 KiB |
 | `chain` | 4 revolute links (0.2 m, axis y) on a fixed base at 1 m, released from q = (0.5, -0.3, 0.2, 0.1); no contacts, no limits | 4 / 1 | 0 | 85 KiB |
 | `chain_limits_drive` | Same chain with limits (-0.2, 0.6), (+-0.35) x 3 and implicit PD drives (ke 20, kd 0.5, targets +-0.3), starting outside two limits with joint velocities | 4 / 1 | 0 | 85 KiB |
+| `driven_four_bar` | Powered crank, 40 cm coupler and passive rocker joined by a ball closure. 720 steps (3 s), 0.6 rad crank target | 3 / 1 | 0 | 212 KiB |
 | `floating_base` | Box torso on a free joint with two limited revolute capsule legs, thrown (0.3 m/s, 1.5 rad/s) onto the ground; default `articulated_contact_response="immediate"` | 3 / 1 | 4 | 141 KiB |
 | `floating_base_propagation` | Same with `articulated_contact_response="propagation"`, `solve_mode="colored"` | 3 / 1 | 4 | 141 KiB |
 | `multi_world` | 4 worlds of {free box dropped on the shared ground plane, 2-link chain}, all at the same place, different initial state per world | 12 / 4 | 16 | 518 KiB |
@@ -304,15 +306,46 @@ From `solvers/steel/cpu_fallback.py:32-56` (`reject_cpu_unsupported_features`) a
 Also not covered: **the CUDA colored sweep**. On CPU `solve_mode="colored"` runs the serial propagation
 sweep (Newton warns: "its row order and results differ from CUDA"). `floating_base_propagation`
 therefore pins down the propagation response in serial order, not the colored order of a GPU.
-steel-metal does not run `solve_mode="colored"` and rejects this golden's scene
-(Documentation/Conformance.md).
+The native colored Metal replay compares this landing through step 120. Its scene, solver options
+and input state are unchanged. Its reference trajectory comes from Newton commit
+`8e248b653e8f5ca92eb6c2109cb8614181c9757f`. To reproduce it, install that Newton revision
+in the reference environment and run `python export_golden.py floating_base_propagation`.
+The serial `floating_base` and `multi_world` trajectories also come from this revision.
+Regenerate them with `python export_golden.py floating_base multi_world`. Newton added
+a nearest-to-touching condition to friction anchors after the original `a7a32688`
+export. Over the tested horizons the two reference revisions differ by 2.50 mm
+and 16.99 mm in maximum body position, respectively. The existing per-channel
+tolerances and horizons apply to the refreshed fixtures. The serial CPU and Metal
+solvers retain a touching corner's anchor when a separated corner belongs to another
+patch. They resolve the projected long axis of a nearly horizontal square from its
+face normal to keep roundoff from switching two support edges to diagonal corners.
+
+The driven four-bar uses the same Newton revision. Its full three-second trajectory records the motion of the powered crank, coupler and passive rocker. Native replay checks a 2 mm maximum body-position difference, 0.015 rad attitude/joint error and separate velocity bounds. The public-API test measures the distance between the closure anchors. Each fixture records its producer in its own manifest.
+
+### Public-API workload pairs
+
+With the Python package and release library configured, run from the repository root:
+
+```sh
+Tools/gpu_lock.sh python Conformance/functional_workloads.py four-bar --mode colored --worlds 2 --feature on
+```
+
+Repeat with `--feature off` and with `--mode serial`. Both runs use the same geometry, timestep, iteration count and number of simulated frames. The JSON includes median and 95th-percentile synchronous frame time after 15 warm-up frames. Every frame contributes to the physical checks. Timing ends before reading back observations. These small scenes measure latency on the public interface. The asset benchmarks exercise larger contact sets.
+
+| Case | Off | On | Physical measurements |
+| --- | --- | --- | --- |
+| `arm-push` | Park the paddle | Sweep the paddle through the box | Box displacement and support height after 4 s |
+| `four-bar` | Release the closure | Engage the closure | Anchor separation, rocker travel and deviation from Newton over 3 s |
+| `slider-decay` | Spring by itself | Same spring with damping | Position, velocity and retained energy over 5 s against discrete reference dynamics |
+| `constant-load` | Generalized root effort | Same net force through a body wrench | Velocity in every direction against the constant-acceleration solution |
 
 ### Supported on CPU but not in these goldens
 
 Contact warm start (needs `contact_matching` in the pipeline), `restitution_combine` other than
 "average", `drive_mode="rows"`, joint velocity limits, passive springs and joint damping, BALL /
-PRISMATIC / D6 / DISTANCE joints, mimic joints and loop closures, bilateral pre-elimination,
+PRISMATIC / D6 / DISTANCE joints, mimic joints, weld and hinge closures, bilateral pre-elimination,
 kinematic bodies, sleeping, contact regularization, velocity iterations, adhesion, shared anchors,
 `update_mass_matrix_interval > 1`, a time-varying control,
 spheres, cylinders and meshes, and global (world -1) articulations. Add a scene to `golden_scenes.py`
-to cover one.
+to cover one. Steel rejects DISTANCE joints, bilateral pre-elimination and nondefault `contact_matching`,
+so a golden for one of those would only check the rejection.

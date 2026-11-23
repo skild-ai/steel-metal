@@ -8,6 +8,93 @@ import SteelScene
 import XCTest
 
 final class MJCFImporterTests: XCTestCase {
+    func testImportedEqualitiesKeepInactiveRowsFramesAndScaledMimic() throws {
+        let xml = """
+        <mujoco><worldbody><site name="mount" pos="2 3 4"/><body name="arm"><site name="onArm" pos=".1 .2 .3"/><joint name="hinge" type="hinge"/><geom type="sphere" size=".1"/>
+        <body name="tip" pos="1 0 0"><joint name="slider" type="slide"/><geom type="sphere" size=".1"/></body>
+        </body></worldbody><equality>
+        <joint joint1="slider" joint2="hinge" polycoef=".1 -.5" active="false"/>
+        <weld body1="arm" body2="tip" anchor=".1 .2 .3" relpose=".4 .5 .6 0 0 0 1" active="false"/>
+        <weld name="mountJoint" site1="mount" site2="onArm" torquescale="0"/>
+        </equality></mujoco>
+        """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let row = try XCTUnwrap(scene.mimicConstraints.first)
+        XCTAssertFalse(row.enabled)
+        XCTAssertEqual(scene.joints[row.follower].name, "slider")
+        XCTAssertEqual(scene.joints[row.relationship.leader].name, "hinge")
+        let weld = try XCTUnwrap(scene.joints.first(where: \.isLoopClosure))
+        XCTAssertFalse(weld.loopEnabled)
+        XCTAssertEqual(weld.parentFrame.position.x, 0.3, accuracy: 1e-12)
+        XCTAssertEqual(weld.parentFrame.position.y, 0.3, accuracy: 1e-12)
+        XCTAssertEqual(weld.parentFrame.position.z, 0.9, accuracy: 1e-12)
+        XCTAssertEqual(weld.parentFrame.rotation.vector, SIMD4(0, 0, 1, 0))
+        XCTAssertEqual(weld.childFrame.position, SIMD3(0.1, 0.2, 0.3))
+        let mount = try XCTUnwrap(scene.joints.first { $0.name == "mountJoint" })
+        XCTAssertEqual(mount.kind, .ball)
+        XCTAssertNil(mount.parent)
+        XCTAssertEqual(mount.parentFrame.position, SIMD3(2, 3, 4))
+        XCTAssertEqual(mount.childFrame.position, SIMD3(0.1, 0.2, 0.3))
+        let scaled = scene.scaled(by: 2)
+        XCTAssertEqual(scaled.mimicConstraints[0].relationship.offset, 0.2)
+        XCTAssertEqual(scaled.mimicConstraints[0].relationship.scale, -1)
+        let compiled = try SceneCompiler.compile(scene)
+        XCTAssertFalse(try XCTUnwrap(compiled.model.mimicConstraints.first).enabled)
+        XCTAssertFalse(try XCTUnwrap(compiled.model.closureEnabled.first))
+    }
+
+    func testUnconvertedActiveEqualityIsLeftDisabledLenientlyAndRejectedStrictly() throws {
+        let xml = """
+        <mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/><geom type="sphere" size=".1"/>
+        <body name="tip" pos="1 0 0"><joint name="slider" type="slide"/><geom type="sphere" size=".1"/></body>
+        </body></worldbody><equality>
+        <tendon tendon1="cable"/>
+        <joint joint1="slider" joint2="hinge"/>
+        </equality></mujoco>
+        """
+        let imported = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures)
+        XCTAssertTrue(imported.report.ignored.contains { $0.element.contains("tendon") })
+        let lenient = try SceneCompiler.compile(imported.scene, options: SceneCompileOptions(lenient: true))
+        XCTAssertEqual(lenient.issues.map(\.location), ["equalities[0]"])
+        XCTAssertTrue(try XCTUnwrap(lenient.model.mimicConstraints.first).enabled)
+        XCTAssertThrowsError(try SceneCompiler.compile(imported.scene)) { error in
+            guard case SceneCompileError.unsupported(let issue) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(issue.location, "equalities[0]")
+            XCTAssertEqual(issue.feature, .loopJoint)
+        }
+    }
+
+    func testGeomGapAndMarginMapIndependently() throws {
+        let xml = """
+            <mujoco><worldbody>
+                <geom name="both" type="box" size=".1 .1 .01" gap=".003" margin=".02"/>
+                <geom name="margin" type="box" size=".1 .1 .01" margin="-.004"/>
+                <geom name="gap" type="box" size=".1 .1 .01" gap=".005"/>
+            </worldbody></mujoco>
+            """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let geoms = ["both", "margin", "gap"].map { name in scene.shapes.first { $0.name == name }! }
+        XCTAssertEqual(geoms.map(\.gap), [0.003, 0.001, 0.005])
+        XCTAssertEqual(geoms.map(\.surfaceMargin), [0.02, -0.004, 0])
+    }
+
+    func testImportsAdhesiveGeomDefaults() throws {
+        let xml = """
+            <mujoco>
+                <default><default class="magnet"><geom adhesion="1.5" gap=".003"/></default></default>
+                <worldbody>
+                    <geom name="frame" class="magnet" type="box" size=".1 .1 .01"/>
+                    <geom name="plain" type="box" size=".1 .1 .01"/>
+                    <geom name="strip" class="magnet" type="box" size=".1 .1 .01" adhesion="2"/>
+                </worldbody>
+            </mujoco>
+            """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        let geoms = scene.shapes.filter { ["frame", "plain", "strip"].contains($0.name) }
+        XCTAssertEqual(geoms.map(\.adhesion), [1.5, 0, 2])
+        XCTAssertEqual(geoms.map(\.gap), [0.003, 0.001, 0.003])
+    }
+
     /// A pendulum swinging from 10 degrees keeps the small-angle period 2 pi sqrt(L / g) within 1 %,
     /// and the imported model equals the hand-built one.
     func testPendulumPeriodAndHandBuiltEquivalent() throws {

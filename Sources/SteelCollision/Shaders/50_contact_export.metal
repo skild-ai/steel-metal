@@ -121,9 +121,9 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
         record.metadata = int4(a.x, b.x, world, as_type<int>(manifold.anchorA[contact].w));
         pairFeatures[index] = record.metadata.w;
         record.pointAThickness =
-            float4(rigid_contact_witness(manifold.anchorA[contact].xyz, bodyA, roundA, posLin, posAng), 0.0f);
+            float4(rigid_contact_witness(manifold.anchorA[contact].xyz, bodyA, roundA, posLin, posAng), manifold.material.y);
         record.pointBThickness =
-            float4(rigid_contact_witness(manifold.anchorB[contact].xyz, bodyB, roundB, posLin, posAng), 0.0f);
+            float4(rigid_contact_witness(manifold.anchorB[contact].xyz, bodyB, roundB, posLin, posAng), manifold.material.z);
         if (posLin[bodyA].w == 0.0f)
             record.pointAThickness.xyz -= origin;
         if (posLin[bodyB].w == 0.0f)

@@ -20,12 +20,14 @@ struct ConvexGPUUpload {
     var edges: [ConvexEdgeGPU] = []
     var records: [ConvexUploadRecord] = []
 
+    var needsWideEdgeIndices: Bool { hulls.contains { $0.edgesLoops.y > UInt16.max } }
     var largestFaceVertexCount: Int { faces.map { Int($0.loop.y) }.max() ?? 0 }
 }
 
 struct ConvexUploadRecord {
     var sourceAssetID: Int?
     var legacyVertices: [F3]?
+    var sourceFaces: ConvexFaceLoops?
     var gpuID: UInt32
     var range: SIMD2<UInt32>
     var centeredVertices: [F3]
@@ -33,6 +35,24 @@ struct ConvexUploadRecord {
     var edges: [SIMD2<UInt32>]
     var sourceCenter: F3
     var radius: Float
+}
+
+/// Visit each distinct support hull once in the same centered frame and with the same polygons
+/// as the Metal contact producer. Return its shape mapping and corrected local positions.
+extension PhysicsScene {
+    package func collisionHulls(_ visit: ([F3], [SIMD4<Float>], [UInt32], [UInt32]) -> Void) throws
+        -> (indices: [UInt32], localPositions: [F3]) {
+        let layout = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: self)
+        for (index, header) in layout.hulls.enumerated() {
+            let h = header.verticesFaces
+            let faces = layout.faces[Int(h.z)..<Int(h.z + h.w)]
+            let start = header.edgesLoops.z, count = header.edgesLoops.w
+            let faceStarts = faces.map { $0.loop.x - start } + [count]
+            visit(layout.records[index].centeredVertices, faces.map(\.plane), faceStarts,
+                  Array(layout.faceVertexIndices[Int(start)..<Int(start + count)]))
+        }
+        return (layout.colliderAssetIDs, layout.colliderLocalPositions)
+    }
 }
 
 enum ConvexGPUUploadBuilder {
@@ -291,6 +311,50 @@ enum ConvexGPUUploadBuilder {
         return (faces, edges)
     }
 
+    /// Exporters can split a shared boundary differently on its two faces. The support
+    /// vertices and face polygons still describe the hull. Retain unique boundary segments;
+    /// edge enrichment reads their endpoints, including segments with one incident face.
+    static func sourceTopology(_ loops: ConvexFaceLoops, vertices: [F3], center: F3, id: String) throws
+        -> (faces: [ConvexPolygonFace], edges: [ConvexPolygonEdge], triangles: [SIMD3<UInt32>]) {
+        func invalid(_ reason: String) -> CollisionSceneError {
+            .invalidAssetGeometry(asset: id, reason: reason)
+        }
+        guard loops.planes.count >= 4, loops.starts.count == loops.planes.count + 1,
+              loops.starts.first == 0, loops.starts.last == UInt32(exactly: loops.indices.count) else {
+            throw invalid("inconsistent indexed convex face arrays")
+        }
+        var faces: [ConvexPolygonFace] = [], triangles: [SIMD3<UInt32>] = []
+        var edges: [ConvexPolygonEdge] = []
+        var edgeIndices: [ConvexEdgeKey: Int] = [:]
+        for (i, plane) in loops.planes.enumerated() {
+            let a = Int(loops.starts[i]), b = Int(loops.starts[i + 1])
+            guard b <= loops.indices.count, b - a >= 3, b - a <= ConvexHullGPU.maximumSourceFaceVertices else {
+                throw invalid("invalid polygon range for convex face \(i)")
+            }
+            let loop = Array(loops.indices[a..<b]), n = F3(plane.x, plane.y, plane.z)
+            let length = simd_length(n)
+            guard length > 0, length.isFinite, plane.w.isFinite,
+                  loop.allSatisfy({ Int($0) < vertices.count }) else {
+                throw invalid("invalid plane or vertex index for convex face \(i)")
+            }
+            let unit = n / length
+            faces.append(.init(normal: unit, distance: plane.w / length - simd_dot(unit, center), vertices: loop))
+            let f = UInt32(i)
+            for j in loop.indices {
+                let key = ConvexEdgeKey(loop[j], loop[(j + 1) % loop.count])
+                if key.a != key.b {
+                    if let e = edgeIndices[key] { edges[e].faces.y = f }
+                    else {
+                        edgeIndices[key] = edges.count
+                        edges.append(.init(endpoints: SIMD2(key.a, key.b), faces: SIMD2(repeating: f)))
+                    }
+                }
+                if j > 1 { triangles.append(SIMD3(loop[0], loop[j - 1], loop[j])) }
+            }
+        }
+        return (faces, edges, triangles)
+    }
+
     static func sameLegacyVertices(_ a: [F3], _ b: [F3]) -> Bool {
         guard a.count == b.count else { return false }
         for (x, y) in zip(a, b) {
@@ -365,7 +429,7 @@ enum ConvexGPUUploadBuilder {
         func appendRecord(
             sourceAssetID: Int?, legacyVertices: [F3]?, vertices: [F3],
             triangles: [SIMD3<UInt32>], boundsMin: F3, boundsMax: F3,
-            volume: Float, stableID: String
+            volume: Float, stableID: String, sourceFaces: ConvexFaceLoops? = nil
         ) throws -> ConvexUploadRecord {
             // MPR's portal origin must be strictly inside each convex shape.
             // A hull AABB midpoint is not generally inside an asymmetric
@@ -387,16 +451,31 @@ enum ConvexGPUUploadBuilder {
                 throw CollisionSceneError.invalidAssetGeometry(
                     asset: stableID, reason: "has zero or non-finite radius")
             }
+            guard vertices.count <= Int(UInt32.max) - upload.vertices.count else {
+                throw CollisionSceneError.invalidAssetGeometry(asset: stableID, reason: "vertex buffer exceeds 32-bit addressing")
+            }
             let vertexStart = UInt32(upload.vertices.count)
             upload.vertices.append(contentsOf: centered.map { SIMD4($0, 0) })
             let faceStart = UInt32(upload.faces.count)
             let loopStart = UInt32(upload.faceVertexIndices.count)
             let edgeStart = UInt32(upload.edges.count)
-            let topology = try makeConvexPolygonTopology(
-                // Derive connectivity from the validated source vertices.
-                // A second Float recenter must not regroup coplanar faces.
-                vertices: vertices, triangles: triangles, stableID: stableID, origin: center)
+            let topology: (faces: [ConvexPolygonFace], edges: [ConvexPolygonEdge])
+            var boundaryTriangles = triangles
+            if let sourceFaces {
+                let boundary = try sourceTopology(sourceFaces, vertices: vertices, center: center, id: stableID)
+                topology = (boundary.faces, boundary.edges)
+                boundaryTriangles = boundary.triangles
+            } else {
+                topology = try makeConvexPolygonTopology(
+                    vertices: vertices, triangles: triangles, stableID: stableID, origin: center)
+            }
 
+            let loopCount = topology.faces.reduce(0) { $0 + $1.vertices.count }
+            guard topology.faces.count <= Int(UInt32.max) - upload.faces.count,
+                  topology.edges.count <= Int(UInt32.max) - upload.edges.count,
+                  loopCount <= Int(UInt32.max) - upload.faceVertexIndices.count else {
+                throw CollisionSceneError.invalidAssetGeometry(asset: stableID, reason: "topology buffers exceed 32-bit addressing")
+            }
             for (faceIndex, polygon) in topology.faces.enumerated() {
                 var face = ConvexFaceGPU()
                 face.plane = SIMD4(polygon.normal, polygon.distance)
@@ -428,11 +507,11 @@ enum ConvexGPUUploadBuilder {
             upload.hulls.append(header)
             let record = ConvexUploadRecord(
                 sourceAssetID: sourceAssetID,
-                legacyVertices: legacyVertices,
+                legacyVertices: legacyVertices, sourceFaces: sourceFaces,
                 gpuID: gpuID,
                 range: SIMD2(vertexStart, UInt32(centered.count)),
                 centeredVertices: centered,
-                triangles: triangles,
+                triangles: boundaryTriangles,
                 edges: topology.edges.map(\.endpoints),
                 sourceCenter: center,
                 radius: radius)
@@ -474,7 +553,7 @@ enum ConvexGPUUploadBuilder {
                     guard let legacy = upload.records[$0].legacyVertices else {
                         return false
                     }
-                    return sameLegacyVertices(legacy, vertices)
+                    return upload.records[$0].sourceFaces == collider.convexFaceLoops && sameLegacyVertices(legacy, vertices)
                 }
                 if let recordIndex {
                     record = upload.records[recordIndex]
@@ -483,8 +562,7 @@ enum ConvexGPUUploadBuilder {
                         vertices, asset: "legacy collider \(colliderIndex)")
                     let triangles: [SIMD3<UInt32>]
                     do {
-                        triangles = try ConvexHullTopologyBuilder.triangulate(
-                            vertices: vertices)
+                        triangles = collider.convexFaceLoops == nil ? try ConvexHullTopologyBuilder.triangulate(vertices: vertices) : []
                     } catch let failure as ConvexHullTopologyBuilder.Failure {
                         throw CollisionSceneError.invalidAssetGeometry(
                             asset: "legacy collider \(colliderIndex)",
@@ -494,7 +572,7 @@ enum ConvexGPUUploadBuilder {
                         sourceAssetID: nil, legacyVertices: vertices,
                         vertices: vertices, triangles: triangles,
                         boundsMin: checked.0, boundsMax: checked.1,
-                        volume: 0, stableID: "legacy collider \(colliderIndex)")
+                        volume: 0, stableID: "legacy collider \(colliderIndex)", sourceFaces: collider.convexFaceLoops)
                     legacyRecordBuckets[vertexHash, default: []].append(
                         upload.records.count - 1)
                     let delta = record.sourceCenter

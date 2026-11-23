@@ -1,6 +1,14 @@
+#ifndef RUN_TO_RUN
+#define RUN_TO_RUN 0
+#endif
+
 #ifndef CONTACT_REDUCTION
 #define CONTACT_REDUCTION 2
 #endif
+
+// Torsion shares a load budget across contact rows. The native sweep colors sorted
+// active rows in prepare, so inactive candidates cannot change the order of a grasp.
+#define NATIVE_TORSION_ORDER (TORS && COLOR_ORDER == 0)
 
 // Shared by every kernel of the colored step: the per-substep parameters, quaternion helpers and
 // the body table.
@@ -25,7 +33,23 @@ inline const device T* batch_const_plane(const device T* base, ulong byte_stride
     return reinterpret_cast<const device T*>(reinterpret_cast<const device uchar*>(base) + byte_stride * ulong(world));
 }
 
+#if FAMILY_STATUS
+enum : uint { family_dofs = FAMILY_STATUS + MAXC, family_loops = family_dofs + ND,
+              family_mimics = family_loops + NLOOP, family_pins = family_mimics + NMIMIC,
+              family_drive = 4u, family_friction = 8u };
+
+// Lost entries in an upstream contact or reduction buffer have no world identity.
+inline void flag_global_contact_loss(device atomic_uint* counters) {
+    for (uint w = 0; w <= FAMILY_WORLDS; ++w)
+        atomic_fetch_or_explicit(counters + FAMILY_FLAGS + w, 8u, memory_order_relaxed);
+}
+#endif
+
 // One block per substep. The host writes it; kernels only read it.
+#ifndef NEWTON_INTEGRATION
+#define NEWTON_INTEGRATION 0
+#endif
+
 struct StepParams {
     float dt;
     uint substep;
@@ -46,7 +70,19 @@ struct StepParams {
     uint narrow_groups;    // threadgroups the narrow phase is dispatched with
     float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index
     float4 pick_target;    // world target, w = 1 while dragging
+    uint color_step;       // absolute substep within this episode
+    float relaxation, restitution_speed, speculative_scale, contact_gap, friction_gap;
+    uint active_velocity_drives;
+    uint free_speed_limits;
 };
+
+static inline float3 world_gravity(constant StepParams& params, const device float4* poses,
+                                   const device float4* scene, int body) {
+#if HAS_LOCAL_GRAVITY
+    if (params.gravity.w < 0) { return body >= 0 ? scene[SF_LOCAL_GRAVITY + uint(body)].xyz : params.gravity.xyz; }
+#endif
+    return params.gravity.w > 0 ? poses[P_WORLD_GRAVITY].xyz : params.gravity.xyz;
+}
 
 static inline uint load(device atomic_uint* word) {
     return atomic_load_explicit(word, memory_order_relaxed);
@@ -87,19 +123,16 @@ static inline uint hash(uint x) {
     return x;
 }
 
-// The friction-anchor table follows the contact warm-start table in `warm`: keys at AK (two
-// generations of AH slots), then AVN words per slot at AV holding the pair key, the anchor index,
-// and the anchor, its displacement, its tangent impulse and the normal, all in body a's frame.
+// Two generations of per-body-pair directories. A nonzero entry is the first
+// contact record + 1. One owner prepares all contacts in a body pair. Records in
+// that range are contiguous, including contacts that were frozen or denied rows.
 constant uint AK = 10u * WH;
-constant uint AV = 10u * WH + 2u * AH;
-constant uint AVN = 14u;
-
+constant uint AV = AK + 2u * AH;
+inline uint patch_record(uint generation, uint row) { return AV + (generation * AVCOUNT + row) * AVN; }
+enum : uint { patch_valid = 1u, patch_used = 2u, patch_present = 4u, patch_flags = 7u, patch_row_shift = 3u, patch_multi = 1u << 31 };
+inline uint patch_owner(float4 metadata) { return as_type<uint>(metadata.x) & ~patch_multi; }
 inline ContactHistoryTable contact_history(device atomic_uint* warm) {
-    return ContactHistoryTable{warm, warm + AV + 2u * AH * AVN, WH, MAXC + MAXDENSE};
-}
-
-static inline uint anchor_hash(uint pair, uint k) {
-    return max(hash(pair * 2u + k), 1u);
+    return ContactHistoryTable{warm, warm + AV + 2u * AVCOUNT * AVN, WH, MAXC + MAXDENSE};
 }
 
 // The body table: eight float4 per body.
@@ -139,10 +172,10 @@ struct PrepareStep {
     uint part;   // one of the prepare_*, reduce_* or refresh_* parts, or a reduction pass
     uint groups; // the threadgroups dispatched
 };
-// A closure between two bodies (a pin, or a weld) is a row of PINR records in the solver's `pins`
+// A closure between two independently solved bodies (pin, hinge or weld) is a row of PINR records in the solver's `pins`
 // buffer, built each substep by Prepare.metal (build_closure) and solved by Solve.metal:
 //   0, 1     each body's arm, from its centre of mass to the held point, in the world; in 1.w
-//            the row's directions (3 for a pin, 6 for a weld)
+//            the row's directions (3 for a pin, 5 for a hinge, 6 for a weld)
 //   2, 3     the bias that closes the linear and the angular error; 3.w is nonzero when the
 //            angular rows resist relative rotation, which they do in the velocity pass as well
 //   4..12    the inverse of the row's 6 x 6 response, row by row
@@ -163,7 +196,16 @@ enum ClosureRecord : uint {
     pin_impulse = 39,
     pin_state = 41,
 };
-enum ClosureFlag : uint { pin_weld = 1, pin_breaks_by_force = 2, pin_resists_rotation = 4 };
+enum ClosureFlag : uint { pin_weld = 1, pin_breaks_by_force = 2, pin_resists_rotation = 4, pin_hinge = 8, pin_disabled = 16 };
+
+#if PIN_HINGES
+// Columns 0 and 1 oppose angular motion across the hinge; column 2 is free.
+static inline float3x3 pin_hinge_basis(float3 axis, float4 rotation) {
+    const float3 helper = fabs(axis.z) > 0.9f ? float3(1, 0, 0) : float3(0, 0, 1);
+    const float3 t1 = normalize(cross(axis, helper));
+    return float3x3(rotate(rotation, t1), rotate(rotation, cross(axis, t1)), rotate(rotation, axis));
+}
+#endif
 
 static inline uint sweep_mode(uint sweep) {
     return (sweep & sweep_rows) != 0u ? 1u : 0u;
@@ -195,6 +237,17 @@ constant uint row_angular = 7u;
 
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 
+// Displacement of world point x under a body's pose change this substep: the SE(3) logarithm
+// evaluated at x (zero at a fixed pivot, and no chord error when rolling).
+static inline float3 anchor_motion(const device float4* poses, int body, float3 x) {
+    if (body < 0) {
+        return float3(0);
+    }
+    const float3 p0 = poses[P_PREV + uint(body) * 2u].xyz, p1 = poses[P_BODY + uint(body) * 2u].xyz;
+    const float4 q0 = poses[P_PREV + uint(body) * 2u + 1u], q1 = poses[P_BODY + uint(body) * 2u + 1u];
+    return friction_anchor::motion(p0, q0, p1, q1, x);
+}
+
 struct Bodies {
     const device float4* scene_f;
 
@@ -206,11 +259,21 @@ struct Bodies {
     float3 centre_local(int body) const { return scene_f[record(body) + 1].xyz; }
     float mass(int body) const { return scene_f[record(body) + 1].w; }
     float radius(int body) const { return body < 0 ? 1e30f : scene_f[record(body) + 2].w; }
+    float patch_radius(int body) const {
+        return body < 0 ? 1e30f : scene_f[SF_PATCH_RADIUS + (NS + uint(body)) / 4u][(NS + uint(body)) % 4u];
+    }
     uint flags(int body) const { return body < 0 ? 0u : uint(scene_f[record(body) + 7].w); }
     // Angular damping, linear speed cap, angular speed cap, depenetration speed cap (< 0: none).
     float4 limits(int body) const {
         const uint o = record(body);
         return float4(scene_f[o + 3].w, scene_f[o + 4].w, scene_f[o + 5].w, scene_f[o + 6].w);
+    }
+    float linear_damping(uint body) const {
+#if BODY_LINEAR_DAMPING
+        return scene_f[SF_LINEAR_DAMPING + body / 4u][body % 4u];
+#else
+        return 0.0f;
+#endif
     }
     float depenetration_cap(int a, int b) const {
         float cap = 1e20f;
@@ -239,6 +302,28 @@ struct Bodies {
     bool same_articulation(int a, int b) const {
         return a >= 0 && b >= 0 && kind(a) == body_link && kind(b) == body_link && articulation(a) == articulation(b);
     }
+    bool dense_contact(int a, int b) const { return same_articulation(a, b); }
     // No contact can move it: world geometry, an immovable link or a kinematic body.
     bool is_fixed(int body) const { return body < 0 || kind(body) == body_immovable || (flags(body) & 1u) != 0u; }
+    int contact_conflict_body(int body) const {
+        return body;
+    }
 };
+
+// Net impulse is stored in the row and force history. The shifted cone uses
+// net normal plus the pull budget as its non-negative Coulomb load.
+inline float row_adhesive_pull(const device float4* rows, uint offset) {
+#if ADHESION
+    return rows[offset + ADHO].x;
+#else
+    return 0.0f;
+#endif
+}
+
+inline float dense_adhesive_pull(const device float* art, uint offset) {
+#if ADHESION
+    return art[offset + DADH];
+#else
+    return 0.0f;
+#endif
+}

@@ -72,7 +72,7 @@ private func getFaceAxes(_ box: OBB, _ axisIndex: Int) -> (u: F3, v: F3, eu: Flo
 private func testAxis(
     _ boxA: OBB, _ boxB: OBB, _ delta: F3, _ axis: F3,
     _ type: AxisType, _ indexA: Int, _ indexB: Int,
-    _ best: inout SatAxis
+    _ margin: Float, _ best: inout SatAxis
 ) -> Bool {
     let lenSq = length_squared(axis)
     if lenSq < SAT_AXIS_EPSILON { return true }
@@ -91,7 +91,7 @@ private func testAxis(
         + boxB.half.z * abs(dot(n, boxB.axis.2))
 
     let separation = distance - (rA + rB)
-    if separation > 0 { return false }
+    if separation > margin { return false }
 
     if !best.valid || separation > best.separation {
         best.valid = true
@@ -213,7 +213,7 @@ private func buildFaceManifold(
     _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
     _ boxA: OBB, _ boxB: OBB,
     _ referenceIsA: Bool, _ referenceAxis: Int,
-    _ normalAB: F3, _ contacts: inout [CPUContactPoint]
+    _ margin: Float, _ normalAB: F3, _ contacts: inout [CPUContactPoint]
 ) {
     let referenceBox = referenceIsA ? boxA : boxB
     let incidentBox = referenceIsA ? boxB : boxA
@@ -264,7 +264,7 @@ private func buildFaceManifold(
 
     for (i, pIncident) in poly.enumerated() where contacts.count < MAX_CONTACTS {
         let distance = dot(pIncident - refCenter, refNormal)
-        if distance > PLANE_EPSILON { continue }
+        if distance > max(margin, PLANE_EPSILON) { continue }
 
         let pReference = pIncident - refNormal * distance
         let xA = referenceIsA ? pReference : pIncident
@@ -317,7 +317,70 @@ extension CPUNarrowPhase {
         let hullA = colliderHullVertices(assets: assets, collider: colliderA)
         let hullB = colliderHullVertices(assets: assets, collider: colliderB)
 
-        if hullA != nil || hullB != nil {
+        if colliderA.isInfinitePlane || colliderB.isInfinitePlane {
+            guard colliderA.isInfinitePlane != colliderB.isInfinitePlane else { return .success(0) }
+            let planeA = colliderA.isInfinitePlane
+            let plane = planeA ? colliderA.worldPose(bodyA) : colliderB.worldPose(bodyB)
+            let shape = planeA ? colliderB : colliderA
+            let pose = shape.worldPose(planeA ? bodyB : bodyA)
+            let normal = plane.orientation.act(F3(0, 0, 1))
+            let n = pose.orientation.inverse.act(normal), size = shape.size
+            let hull = planeA ? hullB : hullA
+            var witnesses: [(gap: Float, key: Int, point: F3)] = []
+            func consider(_ local: F3, _ key: Int) {
+                let point = pose.position + pose.orientation.act(local)
+                let gap = dot(point - plane.position, normal)
+                if gap <= margin { witnesses.append((gap, key, point)) }
+            }
+            if let hull {
+                for (key, vertex) in hull.enumerated() { consider(vertex, key) }
+            } else {
+                switch shape.shape {
+                case .sphere: consider(-n * (0.5 * size.x), 0)
+                case .capsule:
+                    for k in 0..<2 { consider(F3(0, 0, (Float(k) - 0.5) * size.x) - size.y * n, k) }
+                case .torus:
+                    let radial = F3(n.x, n.y, 0), r = length(radial)
+                    if r > 1e-6 { consider(-size.x / r * radial - size.y * n, 0) }
+                    else {
+                        for (k, axis) in [F3(1, 0, 0), F3(0, 1, 0), F3(-1, 0, 0), F3(0, -1, 0)].enumerated() {
+                            consider(axis * size.x - n * size.y, k)
+                        }
+                    }
+                case .cylinder, .cone, .ellipsoid:
+                    let support = shape.shape.curvedSupport(direction: -n, size: size)
+                    let radial = length(F3(n.x, n.y, 0))
+                    if radial <= 1e-6, shape.shape == .cylinder || (shape.shape == .cone && n.z > 0) {
+                        for (k, axis) in [F3(1, 0, 0), F3(0, 1, 0), F3(-1, 0, 0), F3(0, -1, 0)].enumerated() {
+                            consider(axis * size.x + F3(0, 0, support.z), k)
+                        }
+                    } else if shape.shape == .cylinder && size.z == 0 && abs(n.z) <= 1e-6 {
+                        consider(F3(support.x, support.y, -size.y), 0)
+                        consider(F3(support.x, support.y, size.y), 1)
+                    } else { consider(support, 0) }
+                case .box:
+                    for k in 0..<8 {
+                        consider(0.5 * size * F3(k & 1 == 0 ? -1 : 1, k & 2 == 0 ? -1 : 1, k & 4 == 0 ? -1 : 1), k)
+                    }
+                }
+            }
+            basisOut = orthonormalBasis(planeA ? -normal : normal)
+            contacts.removeAll(keepingCapacity: true)
+            if witnesses.count > 8 {
+                witnesses.sort { ($0.gap, $0.key) < ($1.gap, $1.key) }
+                witnesses.removeLast(witnesses.count - 8)
+                witnesses.sort { $0.key < $1.key }
+            }
+            for w in witnesses {
+                let surface = w.point - normal * w.gap
+                contacts.append(CPUContactPoint(featureKey: Int32(w.key),
+                    rA: ownerAnchor(worldPoint: planeA ? surface : w.point, body: bodyA, collider: colliderA),
+                    rB: ownerAnchor(worldPoint: planeA ? w.point : surface, body: bodyB, collider: colliderB)))
+            }
+            return .success(contacts.count)
+        }
+
+        if hullA != nil || hullB != nil || colliderA.shape.isCurvedConvex || colliderB.shape.isCurvedConvex {
             let poseA = colliderA.worldPose(bodyA)
             let poseB = colliderB.worldPose(bodyB)
             let shapeA = convexShape(colliderA, hullVertices: hullA)
@@ -398,6 +461,9 @@ extension CPUNarrowPhase {
         if let hullVertices { return .convexHull(vertices: hullVertices) }
         switch collider.shape {
         case .box:
+            if collider.size.z == 0 {
+                return .rectangularPlane(halfExtents: SIMD2(collider.size.x, collider.size.y) * 0.5)
+            }
             return .box(halfExtents: collider.size * 0.5)
         case .sphere:
             return .sphere(radius: collider.size.x * 0.5)
@@ -405,6 +471,9 @@ extension CPUNarrowPhase {
             return .capsule(
                 radius: collider.size.y,
                 halfHeight: collider.size.x * 0.5)
+        case .cylinder: return .cylinder(radius: collider.size.x, halfHeight: collider.size.y, barrelRadius: collider.size.z)
+        case .cone: return .cone(radius: collider.size.x, halfHeight: collider.size.y)
+        case .ellipsoid: return .ellipsoid(radii: collider.size)
         case .torus:
             return .torus(
                 majorRadius: collider.size.x,
@@ -459,7 +528,7 @@ extension CPUNarrowPhase {
                 bodyB, bodyA, sphereIsA: false, margin: margin,
                 &contacts, &basisOut)
         case (.box, .box):
-            return collideBoxBox(bodyA, bodyB, &contacts, &basisOut)
+            return collideBoxBox(bodyA, bodyB, margin: margin, &contacts, &basisOut)
         case (.torus, .sphere):
             return collideTorusSphere(
                 bodyA, bodyB, torusIsA: true, margin: margin,
@@ -506,6 +575,8 @@ extension CPUNarrowPhase {
             return collideTorusCapsule(
                 bodyB, bodyA, torusIsA: false, margin: margin,
                 &contacts, &basisOut)
+        default:
+            preconditionFailure("curved convex shapes must use collideColliders")
         }
     }
 
@@ -595,7 +666,7 @@ extension CPUNarrowPhase {
 
     /// SAT OBB-OBB collision. Returns contact count; fills basis (rows n, t1, t2).
     static func collideBoxBox(
-        _ bodyA: CollisionProxy, _ bodyB: CollisionProxy,
+        _ bodyA: CollisionProxy, _ bodyB: CollisionProxy, margin: Float,
         _ contacts: inout [CPUContactPoint],
         _ basisOut: inout (F3, F3, F3)
     ) -> Int {
@@ -607,15 +678,15 @@ extension CPUNarrowPhase {
         var bestEdge = SatAxis()
 
         for i in 0..<3 {
-            if !testAxis(boxA, boxB, delta, boxA.ax(i), .faceA, i, -1, &bestFace) { return 0 }
+            if !testAxis(boxA, boxB, delta, boxA.ax(i), .faceA, i, -1, margin, &bestFace) { return 0 }
         }
         for i in 0..<3 {
-            if !testAxis(boxA, boxB, delta, boxB.ax(i), .faceB, -1, i, &bestFace) { return 0 }
+            if !testAxis(boxA, boxB, delta, boxB.ax(i), .faceB, -1, i, margin, &bestFace) { return 0 }
         }
         for i in 0..<3 {
             for j in 0..<3 {
                 let axis = cross(boxA.ax(i), boxB.ax(j))
-                if !testAxis(boxA, boxB, delta, axis, .edge, i, j, &bestEdge) { return 0 }
+                if !testAxis(boxA, boxB, delta, axis, .edge, i, j, margin, &bestEdge) { return 0 }
             }
         }
 
@@ -643,9 +714,9 @@ extension CPUNarrowPhase {
         if best.type == .edge {
             buildEdgeContact(bodyA, bodyB, boxA, boxB, best.indexA, best.indexB, best.normalAB, &contacts)
         } else if best.type == .faceA {
-            buildFaceManifold(bodyA, bodyB, boxA, boxB, true, best.indexA, best.normalAB, &contacts)
+            buildFaceManifold(bodyA, bodyB, boxA, boxB, true, best.indexA, margin, best.normalAB, &contacts)
         } else {
-            buildFaceManifold(bodyA, bodyB, boxA, boxB, false, best.indexB, best.normalAB, &contacts)
+            buildFaceManifold(bodyA, bodyB, boxA, boxB, false, best.indexB, margin, best.normalAB, &contacts)
         }
         return contacts.count
     }

@@ -54,14 +54,14 @@ inline ReductionKey contact_reduction_key(ManifoldWitness witness, float3 origin
     const float2 position = float2(dot(x, u), dot(x, v));
     const uint cx = uint(int(clamp(floor(position.x / cellSize + 0.5f), -31.0f, 31.0f)) + 31);
     const uint cy = uint(int(clamp(floor(position.y / cellSize + 0.5f), -31.0f, 31.0f)) + 31);
-    const uint qx = uint(int(clamp(floor(position.x * 2000.0f), -32768.0f, 32767.0f)) + 32768);
-    const uint qy = uint(int(clamp(floor(position.y * 2000.0f), -8192.0f, 8191.0f)) + 8192);
+    const float2 local = position / cellSize - float2(int(cx) - 31, int(cy) - 31);
+    const uint2 quantized = uint2(clamp(floor(local * 32768.0f), -16384.0f, 16383.0f) + 16384.0f);
     // The candidates that are not within their gaps yet are reduced apart from
     // those that are: they would take the extreme slots from the contacts that carry the
     // bodies now, and a body resting on a rounded hull would rock between detections.
     const uint approaching = point.w > activationGap ? 1u << 17 : 0u;
     return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, point.w,
-                        (qx << 15) | (qy << 1) | 1u};
+                        (quantized.x << 16) | (quantized.y << 1) | 1u};
 }
 // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
 // directions 60 degrees apart, 6 the deepest, 7-12 the extremes over touching contacts

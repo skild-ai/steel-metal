@@ -91,9 +91,9 @@ enum ConvexHullTopologyBuilder {
         guard vertices.count >= 4 else {
             throw Failure(reason: "requires at least four vertices")
         }
-        guard vertices.count <= ConvexAssetLimits.maximumVerticesPerHull else {
+        guard vertices.count <= SceneCollider.maximumRawHullVertices else {
             throw Failure(
-                reason: "has \(vertices.count) vertices; maximum is \(ConvexAssetLimits.maximumVerticesPerHull)")
+                reason: "has \(vertices.count) vertices; indices must fit UInt32")
         }
         guard
             vertices.allSatisfy({
@@ -340,11 +340,11 @@ enum ConvexHullTopologyBuilder {
         }
 
         guard faces.count >= 4,
-            faces.count <= ConvexAssetLimits.maximumTrianglesPerHull
+            faces.count <= 2 * points.count - 4
         else {
             throw Failure(
                 reason:
-                    "generated hull has \(faces.count) triangles; runtime supports 4...\(ConvexAssetLimits.maximumTrianglesPerHull)"
+                    "generated hull has \(faces.count) triangles; outside the triangulated convex polyhedron bound for \(points.count) vertices"
             )
         }
 

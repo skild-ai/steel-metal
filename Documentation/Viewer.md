@@ -22,14 +22,11 @@ steel-viewer demo <name> [options]      # a demo from SteelDemos, with its defau
 steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
 steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
 steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
-steel-viewer scene <folder> [options]   # a Newton scene folder (scene.json + scene.bin), optional interop
-steel-viewer gallery <directory>        # the scene folders a directory's index.json lists, as cards
+steel-viewer scene <folder> [options]   # a Newton scene folder (scene.json + scene.bin)
+steel-viewer gallery <directory>        # scenes listed in the supplied index.json
 ```
 
-File commands come from a loader registry (`ContentLoaders`): `urdf`, `mjcf` and `usd` are built
-into `SteelViewer`; `scene` lives in the `SteelViewerNewton` target, which the executable registers
-at start-up, so `SteelViewer` itself does not depend on the Newton interop
-(Documentation/Assets.md, "Newton scene folders").
+`SteelViewer` provides the URDF, MJCF, USDA and Newton scene-folder loaders. [Scene import](Assets.md)
 
 | Option | Meaning |
 | --- | --- |
@@ -95,21 +92,16 @@ quality (GTAO and contact shadows on), so its images are unchanged.
 steel-viewer gallery ../steel-webgpu/assets/scenes
 ```
 
-The WebGPU viewer's gallery in the Metal viewer: the scenes of `<directory>/index.json` (the file
-the WebGPU gallery and scene picker read, written by steel-webgpu's `tools/scenes.py` with curated
-titles, categories and short descriptions) as cards, grouped by category in index order, with the
-same colours, spacing and monospaced type (`galleryStyles.ts`). A card shows the scene's initial
-state, its title, and its short description (the full one on hover). Folders the index does not list
-are not shown; the gallery takes no options.
+The gallery reads the supplied directory’s `index.json`. Each card opens its scene folder in index order, grouped by category. A card can specify `mode` as `serial` or `colored` (default).
 
-Clicking a card opens the scene on the colored step in the same window, with its own settings
+Clicking a card opens the scene in the same window, with its own settings
 and baked targets; the folder is read, packed and compiled off the main thread while "Loading
 scene..." shows. Menu (first in the control bar) brings the cards back with the scene paused and its
 card outlined; Close, Escape or the scene's own card return to it, playing again if it was. Picking
 another card stops the open scene.
 
 Thumbnails are rendered, not shipped (the WebGPU gallery renders its previews live too): each is
-`steel-viewer scene <folder> --mode colored --headless --frames 0 --size 720x450`, run as a
+`steel-viewer scene <folder> --mode <card mode> --headless --frames 0 --size 720x450`, run as a
 child process one scene at a time, cards that came into view first, and paused while a scene is
 open. They are cached in `~/Library/Caches/steel-viewer/thumbnails/<directory>-<hash>/` and used
 while newer than the scene's `scene.json` and `scene.bin`; delete that folder to render them again
@@ -144,8 +136,6 @@ Viewer/
                       assets), ContentLoaders, the mapping of PhysicsScene and SceneDescription to
                       VisualScene, SessionPlayer, ViewerArguments, the scene gallery (SceneIndex,
                       SceneGallery, SceneGalleryView, GalleryThumbnails); re-exports SteelViewerRender
-  SteelViewerNewton   `steel-viewer scene`: Newton scene folders through SteelNewtonScene
-  Examples/ArmPushBox `arm-push-box`: a URDF arm scripted by joint name pushing a box
   steel-viewer        the command line (thin)
   SteelViewerC        libSteelViewerC.dylib, the C ABI of the Python hook (steel_viewer.h)
 ```
@@ -328,8 +318,9 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 
 ## Tests
 
-`swift test --package-path Viewer` (headless; needs a Metal device; the scene-folder tests are in
-`SteelViewerNewtonTests`): sessions step, reset, run
+`swift test --package-path Viewer` runs the headless viewer tests on a Mac with Metal.
+Set `STEEL_MECHANISM_SCENES` to an external catalog of the exported Skild mechanism scenes to include the five trajectory checks.
+Sessions step, reset, run
 controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
 shapes, anchors and grid; picking (meshes and tori exactly, unpullable bodies skipped), the pull
 (drag plane facing the camera, wheel depth) and the mouse spring (holds against gravity and lets go

@@ -1,5 +1,7 @@
 # Scene folder format
 
+The optional `equalities` array retains the original MuJoCo rows alongside their Newton loop joints and mimics. An enabled connect or weld must reference a loop of the matching type and bodies. A zero-torque weld references a ball closure. A scalar joint equality must reference the mimic with the same follower and leader. Disabled unprojected rows can be loaded; they cannot be enabled after construction.
+
 A scene is a folder holding `scene.json` and `scene.bin`, written by Newton's exporter for the
 WebGPU port of Steel. One exported folder runs in the browser (steel-webgpu) and is read here by
 `SteelSceneIO`. This document describes the format as verified against:
@@ -130,7 +132,7 @@ Joint `j` owns coordinates `q_start[j] ..< q_start[j+1]` and dofs `qd_start[j] .
 | 2 | BALL | 4 (`qx qy qz qw`) | 3 (angular velocity) | yes |
 | 3 | FIXED | 0 | 0 | yes |
 | 4 | FREE | 7 (`px py pz qx qy qz qw`) | 6 | yes |
-| 5 | DISTANCE | 7 | 6 | stepped as FREE; its distance limits are not enforced |
+| 5 | DISTANCE | 7 | 6 | stepped as FREE; its distance limits are not enforced. Steel's scene compiler and colored packer reject it. |
 | 6 | D6 | one per dof | `dof_dim[0] + dof_dim[1]` (up to 6) | yes |
 | 7 | CABLE | from `dof_dim` | from `dof_dim` | no (throws) |
 
@@ -203,7 +205,8 @@ index differ in general; `filters` uses the array index.
 | `xf` | transform | yes | Shape frame in the body frame (world for body -1). |
 | `type` | int | yes | Newton `GeoType` of the source shape (below). |
 | `plane` | bool | for planes | `true` marks an infinite plane: the XY plane of `xf`, normal +Z of `xf`. Planes have no hull. |
-| `hull` | hull ref | for non-planes | The collision geometry (below). |
+| `hull` | hull ref | for polygonal geometry | The collision geometry (below). |
+| `heightfield` | object | not supported | Sampled terrain (`rows`, `columns`, half extents `hx`, `hy`, binary `heights`). Steel's scene loader and importers reject a shape that carries it; model terrain as convex pieces instead. |
 | `prim` | `{kind, r, h}` | no | Analytic form kept for spheres (`kind` 1, radius `r`, `h` 0) and capsules (`kind` 2, radius `r`, cylinder half height `h` along local Z, caps excluded). |
 | `visible` | bool | no | Newton VISIBLE flag (viewer only). |
 | `color` | vec3 | yes (exporter) | RGB in [0, 1] (viewer only). |
@@ -220,6 +223,10 @@ index differ in general; `filters` uses the array index.
 Some material keys (`restitution` through `world`) are missing from older exports; d6's plane has no
 `group`, so it collides as group -1.
 
+An optional `worlds.gravity` array stores a separate acceleration vector in m/s² for each
+local world. The top-level `gravity` supplies the uniform default and the global gravity vector.
+A global articulation interacts with world zero using its own acceleration.
+
 ### Geometry type codes (Newton `GeoType`)
 
 0 NONE, 1 PLANE, 2 HFIELD, 3 SPHERE, 4 CAPSULE, 5 ELLIPSOID, 6 CYLINDER, 7 BOX, 8 MESH, 9 CONE,
@@ -234,7 +241,9 @@ convex mesh's vertices (scaled). Exported scenes contain types 1, 3, 4, 6, 7, 8 
 - A box's half extents are not stored; sim.js recovers them from the hull's bounding box (and a
   cylinder's radius and half height likewise). The hull is centred on the shape frame.
 - Spheres and capsules also carry `prim`, and sim.js collides them analytically.
-- Ellipsoid, cone, height field and Gaussian types make the exporter raise.
+- The original WebGPU exporter rejects ellipsoid, cone, heightfield and Gaussian shapes. Steel's
+  conformance exporter preserves analytic scale for cylinder, cone and ellipsoid. Heightfields are
+  not supported: Steel's scene loader and importers reject them.
 
 ### Hulls
 
@@ -323,9 +332,15 @@ sim.js also reads, with these defaults: `body_pair_cell_size` 0.06, `cfm` 1e-6, 
 true, `sleep_linear_threshold` 0.05, `sleep_angular_threshold` 0.15, `sleep_quiet_time` 0.5,
 `torsional_rolling_friction_cone`, `torsional_rolling_friction_creep_speed` 0,
 `free_rigid_torsional_friction` / `free_rigid_rolling_friction` -1 (off),
-`propagation_color_order` "contact" or "longest_first". It refuses
-`enable_bilateral_preelimination` true, `propagation_same_articulation_rows` true and
-`update_mass_matrix_interval` other than 1. `SteelSceneIO` checks the JSON type of each of these
+`propagation_color_order` "contact", `deterministic` (0 for the default, 1 for same-GPU run-to-run repeatability), and `update_mass_matrix_interval`
+(a positive integer, default 1). With interval greater than one, current forces and contact Jacobians
+use the last mass factor until the next scheduled refresh, reset, inertial edit or time-step change.
+Both Steel importers accept `row_schedule` only as "interleaved", `propagation_color_order` only as
+"contact", `velocity_drive_mode` only as "freeze", `sleep_skip_constraints` only as true,
+`enable_bilateral_preelimination` only as false, `bilateral_preelimination_include_mimics` only as
+true, `propagation_same_articulation_rows` only as false, `reduce_heightfield_contacts` only as true
+and `contact_matching` only as "disabled" (with its thresholds at 0.0005 and 0.995 and
+`contact_matching_body_frame` false); other values are rejected. `SteelSceneIO` checks the JSON type of each of these
 names and keeps any other key readable through `SceneSolverOptions.raw`.
 
 ## `visuals` (rendering only)
@@ -372,8 +387,8 @@ Between the exporter, the loader and Newton:
    level; they always agree in the exported scenes.
 3. **`target_mode` and `damping` are written but ignored.** sim.js drives every dof with `ke > 0` or
    `kd > 0`, whatever its mode; a Newton dof with mode NONE but nonzero gains would be driven.
-4. **DISTANCE joints** are exported and stepped as FREE joints; their distance constraint is lost.
-   CABLE joints are exported but rejected by sim.js.
+4. **DISTANCE joints** are exported and stepped by sim.js as FREE joints; their distance constraint
+   is lost. Steel rejects them. CABLE joints are exported but rejected by sim.js.
 5. **Joint limits default.** sim.js turns limits off when `enable_joint_limits` is absent (Steel's
    default); the exporter always writes `true`, so files are consistent, but builder.js-made scenes
    depend on its own default.
@@ -390,6 +405,4 @@ Between the exporter, the loader and Newton:
 11. **`sceneTypes.ts`** types only the subset the viewer reads; it omits most physics keys and does
     not mark which are optional. This document and `SceneDocument` follow the exporter instead.
 
-Not verified here: the exporter was read, not run (no Newton installation was used); behaviour for
-CABLE joints, multi-world models (`world` >= 0) and non-identity free-joint frames is described from
-the code, not from an exported example.
+The current exporter runs against pinned Newton. Multiple worlds and rotated free-joint parent and child frames have round-trip coverage. A CABLE trajectory comparison remains open. [Source and trajectory results](NewtonFeatureParity.md)

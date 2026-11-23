@@ -1,4 +1,5 @@
 import Foundation
+import SteelMetal
 import SteelViewerRender
 
 /// A directory of scene folders and its `index.json`: the list the WebGPU viewer's gallery and
@@ -11,6 +12,9 @@ public struct SceneIndex {
         public var title: String
         public var about: String
         public var category: String?
+        /// Native solver for this card. External WebGPU catalogs default to colored.
+        public var mode: SteelSolveMode?
+        public var solveMode: SteelSolveMode { mode ?? .colored }
         /// A one-line description for the card; the card shows `about` when there is none.
         public var short: String?
 
@@ -44,7 +48,9 @@ public struct SceneIndex {
         if entries.isEmpty { throw ViewerError.load("\(file.path) lists no scenes") }
     }
 
-    public func folder(of entry: Entry) -> URL { directory.appendingPathComponent(entry.name, isDirectory: true) }
+    public func folder(of entry: Entry) -> URL {
+        directory.appendingPathComponent(entry.name, isDirectory: true)
+    }
 
     /// The entries grouped by category, categories in order of first appearance and entries in
     /// index order; entries without a category go under "Scenes", as in the WebGPU viewer.

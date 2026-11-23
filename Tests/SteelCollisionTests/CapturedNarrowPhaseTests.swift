@@ -102,6 +102,91 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         }
     }
 
+    private func lavaPrismVertices() -> [F3] {
+        let polygon: [SIMD2<Float>] = [
+            [-0.0585, -0.0135], [-0.051, -0.057], [0.018, -0.0645], [0.054, -0.0315],
+            [0.0495, 0.015], [0.018, 0.0795], [-0.039, 0.0315],
+        ]
+        let center = polygon.reduce(.zero, +) / Float(polygon.count)
+        return polygon.flatMap { p in [-0.033, 0.033].map { F3(p - center, $0) } }
+    }
+
+    func testPenetratingLavaPrismEscapesThroughCylinderCap() throws {
+        try CollisionTestSupport.requireMetal()
+        let position = F3(0.21318957, -0.07253383, 0.04061713)
+        let rotation = Quat(vector: SIMD4<Float>(0.011173797, -0.018540813, 0.14922634, 0.9885661))
+        let vertices = lavaPrismVertices()
+        // Both axial extrema lie well inside the disk. Top escape needs
+        // 45.188 mm, bottom escape 75.961 mm, and the rim is farther away.
+        for reversed in [false, true] {
+            var scene = PhysicsScene(name: "captured overlapping cap and prism")
+            func addCap() {
+                _ = scene.addBody(size: F3(0.455, 0.025, 0), density: 0, friction: 0,
+                                  position: F3(0.1, 0, 0.025), shape: .cylinder)
+            }
+            if !reversed { addCap() }
+            let body = scene.addBody(size: F3(repeating: 0.1), density: 1, friction: 0,
+                                     position: position, rotation: rotation, collisionEnabled: false)
+            scene.addConvexCollider(body: body, vertices: vertices)
+            if reversed { addCap() }
+            let stream = try RigidContactGPUProducer(scene: scene).detectRigidContacts(capacity: 8)
+            XCTAssertEqual(stream.count, 1)
+            guard stream.count == 1 else { continue }
+            let record = stream.records[0]
+            let cap = reversed ? record.pointB : record.pointA
+            let onPrism = reversed ? record.pointA : record.pointB
+            let prism = position + rotation.act(onPrism)
+            XCTAssertEqual(record.normal.z, reversed ? -1 : 1, accuracy: 1e-6)
+            XCTAssertEqual(cap.z, 0.05, accuracy: 1e-6)
+            XCTAssertLessThan(length(F3(cap.x - prism.x, cap.y - prism.y, 0)), 1e-6)
+            XCTAssertEqual(cap.z - prism.z, 0.045188174, accuracy: 1e-6)
+            XCTAssertLessThan(vertices.map { distance($0, onPrism) }.min()!, 1e-6)
+        }
+    }
+
+    /// The wheel lies 112.37 µm above a box. The lowest of the seven-sided
+    /// prism's vertices lies 216.23 µm above the circular cap. In both
+    /// captures the closest point projects into the interior of the flat face.
+    func testTrainWheelAndLavaHullAtTheirContactBands() throws {
+        try CollisionTestSupport.requireMetal()
+        let wheelRotation = Quat(vector: SIMD4(0.016124744, 0.7072703, 0.01612698, 0.7065753))
+        let hullRotation = Quat(vector: SIMD4(0.255583, -0.7094975, -0.6466068, 0.11484913))
+        let vertices = lavaPrismVertices()
+        for wheel in [true, false] {
+            let distance: Float = wheel ? 0.00011237 : 0.00021623
+            for reverse in [false, true] {
+                for delta: Float in [-0.00001, 0.00001] {
+                    var scene = PhysicsScene(name: wheel ? "train wheel and floor" : "lava hull and cap")
+                    scene.settings.collisionMargin = distance + delta
+                    func addBase() {
+                        _ = scene.addBody(
+                            size: wheel ? F3(2.3, 2.3, 0.13) : F3(0.455, 0.025, 0), density: 0,
+                            friction: 0, position: wheel ? F3(0, 0, -0.065) : F3(0.1, 0, 0.025),
+                            shape: wheel ? .box : .cylinder)
+                    }
+                    if !reverse { addBase() }
+                    if wheel {
+                        _ = scene.addBody(size: F3(0.03, 0.009525, 0), density: 1, friction: 0,
+                                          position: F3(0.1495042, -0.22050402, 0.030121718),
+                                          rotation: wheelRotation, shape: .cylinder)
+                    } else {
+                        let body = scene.addBody(size: F3(repeating: 0.1), density: 1, friction: 0,
+                                                 position: F3(0.12165145, -0.2596017, 0.115301594),
+                                                 rotation: hullRotation, collisionEnabled: false)
+                        scene.addConvexCollider(body: body, vertices: vertices)
+                    }
+                    if reverse { addBase() }
+                    let stream = try RigidContactGPUProducer(scene: scene).detectRigidContacts(capacity: 8)
+                    let context = "\(scene.name), reversed \(reverse), band \(distance + delta)"
+                    XCTAssertEqual(stream.count, delta < 0 ? 0 : 1, context)
+                    if stream.count > 0 {
+                        XCTAssertGreaterThan(abs(stream.records[0].normal.z), 0.9999, context)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Captured floor pairs (captured-floor-pairs.json)
 
     private func floorScene(_ pair: [[String: Any]], shifted: Bool, reversed: Bool) -> PhysicsScene {
@@ -129,15 +214,45 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         return scene
     }
 
+    // Double-precision separating-axis search over all captured face normals
+    // and crossed edges. For the separated edge, constrained nearest points
+    // on the hull and solid box independently give the same gap and normal.
+    private let floorWitnesses: [(normal: F3, gap: Float)] = [
+        (F3(0, 0, 1), -0.04934253),
+        (F3(0, -0.55723244, 0.83035655), 0.00505513),
+        (F3(0, 0, 1), -0.02701163),
+    ]
+
+    func testCPUFloorFaceAndEdgeWitnesses() throws {
+        let fixtures = try json("captured-floor-pairs") as! [[[String: Any]]]
+        for (index, expected) in floorWitnesses.enumerated() {
+            for shifted in [false, true] {
+                for reversed in [false, true] {
+                    let scene = floorScene(fixtures[index], shifted: shifted, reversed: reversed)
+                    func operand(_ index: Int) -> (ConvexNarrowPhase.Shape, ConvexNarrowPhase.Pose) {
+                        let collider = scene.colliders[index], body = scene.bodies[collider.body]
+                        let shape: ConvexNarrowPhase.Shape = collider.convexHullVertices.isEmpty
+                            ? .box(halfExtents: collider.size * 0.5) : .convexHull(vertices: collider.convexHullVertices)
+                        let pose = Transform(position: body.position, rotation: body.rotation)
+                            * Transform(position: collider.localPosition, rotation: collider.localRotation)
+                        return (shape, .init(position: pose.position, orientation: pose.rotation))
+                    }
+                    let (a, poseA) = operand(0), (b, poseB) = operand(1)
+                    let result = try ConvexNarrowPhase.query(shapeA: a, poseA: poseA, shapeB: b, poseB: poseB).get()
+                    let normal = reversed ? result.normalAtoB : -result.normalAtoB
+                    XCTAssertLessThan(distance(normal, expected.normal), 2e-4, "captured floor pair \(index)")
+                    XCTAssertEqual(result.signedDistance, expected.gap, accuracy: 1e-5)
+                }
+            }
+        }
+    }
+
     func testCapturedFloorPairsKeepCertifiedContacts() throws {
         try CollisionTestSupport.requireMetal()
         let fixtures = try json("captured-floor-pairs") as! [[[String: Any]]]
         XCTAssertEqual(fixtures.count, 6, "keep every captured failure")
         var searched = 0, pruned = 0, tested = 0, checked = 0
         for (index, pair) in fixtures.enumerated() {
-            let vertexCounts = pair.map { ($0["vertices"] as! [[NSNumber]]).count }
-            // Like avbd-metal, pairs above the runtime hull limit are skipped.
-            if vertexCounts.contains(where: { $0 > ConvexAssetLimits.maximumVerticesPerHull }) { continue }
             for shifted in [false, true] {
                 for reversed in [false, true] {
                     let scene = floorScene(pair, shifted: shifted, reversed: reversed)
@@ -151,7 +266,9 @@ final class CapturedNarrowPhaseTests: XCTestCase {
                     guard contacts.count > 0 else { continue }
                     // Normal from the floor to the hull (floor is shape A when reversed).
                     let n = contacts.records[0].normal * (reversed ? 1 : -1)
-                    if index < 3 { XCTAssertGreaterThan(n.z, 0.6, "the floor pushes the hull upward") }
+                    if index < floorWitnesses.count {
+                        XCTAssertLessThan(distance(n, floorWitnesses[index].normal), 2e-4, "captured floor pair \(index)")
+                    }
                     XCTAssertEqual(length(n), 1, accuracy: 1e-4)
                     let stats = producer.lastConvexQueryStatistics
                     XCTAssertEqual(stats.failures, 0, "captured pair \(index)")
@@ -246,20 +363,20 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         XCTAssertTrue(wrong.isEmpty, "\n" + wrong.prefix(12).joined(separator: "\n"))
     }
 
-    /// The face-size limit applies to merged faces: a 64-gon prism top
-    /// uploads, a 65-gon top is refused.
-    func testMergedFaceLimitIsEvaluatedOnMergedFaces() throws {
-        for (sides, shouldUpload) in [(60, true), (64, true), (65, false), (70, false)] {
+    func testRawHullClipWorkspaceFitsTheMergedFace() throws {
+        for sides in [60, 64, 65, 70] {
             var scene = PhysicsScene(name: "prism-\(sides)")
             let body = scene.addBody(
                 size: F3(repeating: 1), density: 1, friction: 0.5,
                 position: .zero, collisionEnabled: false)
-            _ = scene.addConvexCollider(
-                body: body,
-                vertices: CollisionTestSupport.prismHull(
-                    sides: sides, radius: 1, halfHeight: 0.1))
-            let uploaded = (try? ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)) != nil
-            XCTAssertEqual(uploaded, shouldUpload, "\(sides)-gon prism")
+            scene.addConvexCollider(body: body,
+                vertices: CollisionTestSupport.prismHull(sides: sides, radius: 1, halfHeight: 0.1))
+            let upload = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
+            let widths = upload.faces.map { Int($0.loop.y) }
+            XCTAssertEqual(widths.filter { $0 == sides }.count, 2, "\(sides)-gon end faces")
+            XCTAssertEqual(widths.filter { $0 == 4 }.count, sides, "\(sides)-gon side faces")
+            XCTAssertGreaterThanOrEqual(ConvexHullGPU.clipWorkspaceVertices(
+                largestSourceFace: upload.largestFaceVertexCount), 2 * sides)
         }
     }
 }

@@ -50,16 +50,26 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     poses[P_SHAPE + shape * 2u + 1u] = rotation;
 
     if (scene_f[record + 3].x == shape_plane) { // unbounded
-        poses[P_AABB + shape * 2u] = float4(float3(-1e6f), 0);
-        poses[P_AABB + shape * 2u + 1u] = float4(float3(1e6f), 0);
+        poses[P_AABB + shape * 2u] = float4(float3(-FLT_MAX), 0);
+        poses[P_AABB + shape * 2u + 1u] = float4(float3(FLT_MAX), 0);
         return;
     }
     const float3 hull_centre = scene_f[SF_HAABB + hull * 2u].xyz;
-    const float3 hull_half = scene_f[SF_HAABB + hull * 2u + 1u].xyz;
+    float3 hull_half = scene_f[SF_HAABB + hull * 2u + 1u].xyz;
+#if HAS_CURVED
+    const float4 g = scene_f[record + 6];
+    if (g.x == 5.0f) hull_half = g.yzw; // ellipsoid semi-axes
+    if (g.x == 6.0f || g.x == 9.0f) {
+        float r = g.y;
+        if (g.x == 6.0f && g.w > 0)
+            r += g.z * g.z / (g.w + sqrt(max(0.0f, (g.w - g.z) * (g.w + g.z))));
+        hull_half = float3(r, r, g.z);
+    }
+#endif
     const float3x3 axes = rotation_matrix(rotation);
     const float3 centre = position + axes * hull_centre;
     const float3 extent = abs(axes[0]) * hull_half.x + abs(axes[1]) * hull_half.y + abs(axes[2]) * hull_half.z
-                          + float3(scene_f[record].w + swing);
+                          + float3(max(0.0f, scene_f[record].w + scene_f[record + 1].w) + swing);
     poses[P_AABB + shape * 2u] = float4(centre - extent, 0);
     poses[P_AABB + shape * 2u + 1u] = float4(centre + extent, 0);
 }

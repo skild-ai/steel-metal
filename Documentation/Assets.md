@@ -19,40 +19,6 @@ attribute it did not carry (`ignored`) and every lossy conversion (`conversions`
 (`AssetImportError`) and name the file and the element (`robot/joint[@name='elbow']`,
 `worldbody/body[@name='torso']/geom[@name='foot']`, a USD prim path) or line.
 
-## Scripting an arm doing X
-
-The test of this layer is that a few lines make a robot do something. The worked example
-(`Viewer/Examples/ArmPushBox`, `swift run -c release --package-path Viewer arm-push-box`) imports a
-hand-written three-joint arm, adds a box to the scene and sweeps the box aside with keyframes
-addressed by joint name:
-
-```swift
-var asset = try URDFImporter().load(urdf)                         // welded base, position drives
-let box = asset.scene.bodies.count
-asset.scene.bodies.append(.box(name: "box", mass: 0.5, halfExtents: SIMD3(repeating: 0.07)))
-asset.scene.joints.append(.free("box", child: box, pose: .translation(0.45, -0.3, 0.07)))
-asset.scene.shapes.append(.init(name: "box", body: box, geometry: .box(halfExtents: SIMD3(repeating: 0.07))))
-
-let content = try SimulationContent.asset(asset, name: "arm-push-box") { compiled in
-    try KeyframeController(dofs: ["yaw", "shoulder", "elbow"].compactMap { compiled.dof(ofJoint: $0) },
-                           keyframes: [JointKeyframe(time: 0, positions: [0, 0, 0]),
-                                       JointKeyframe(time: 1, positions: [0.3, 0.6, 1.2]),
-                                       JointKeyframe(time: 2, positions: [0.3, 1.0, 1.5]),
-                                       JointKeyframe(time: 4, positions: [-1.0, 1.0, 1.5])])
-}
-let stage = try ViewerStage.session(content, backend: .metal, playing: true)
-ViewerWindow.run(stage: stage, title: "arm-push-box")
-```
-
-What makes it short: names survive import (`Body.name`, `Joint.name`, `Shape.name`;
-`SceneDescription.joint(named:)`), the compiled scene resolves a joint name to the per-world dof a
-controller writes (`CompiledScene.dof(ofJoint:)`, `dofs(ofJoint:)`, `body(named:)`), the source
-model's actuators are listed (`SceneDescription.actuators`: name, joint, dof, position / velocity
-/ force, gear, control range), and any `SteelControl` controller (set-points, keyframes, a
-closure) runs unchanged. `ImportedContentTests.testScriptedArmPushesTheBox` runs the same script
-and checks the box moved. `CompiledSceneRunner` (`SteelDemos`) steps any compiled scene headless,
-with producer contacts, for scripts and tests that do not want the viewer.
-
 ## The scene description
 
 `SceneDescription` (SI units, +Z up, `simd_quatd`; Documentation in the source):
@@ -62,7 +28,7 @@ with producer contacts, for scripts and tests that do not want the viewer.
 | `bodies` | name, mass, inertia (3x3 about the COM in the body frame, need not be diagonal), centre of mass, world, gravity on/off, kinematic, free-body angular/linear damping, speed and depenetration caps |
 | `joints` | name, kind (`revolute`, `prismatic`, `ball`, `fixed`, `free`, `distance`, `d6(linear:angular:)`, `cable`), parent (nil: world), child, `parentFrame`, `childFrame`, `dofs`, initial `position` / `velocity`, `isLoopClosure`, `mimic` |
 | `Dof` | axis (joint frame), armature, `drive` (stiffness, damping, target position and velocity, `maxForce`), lower/upper limits, velocity limit, passive stiffness / spring reference / damping, Coulomb friction |
-| `shapes` | name, body (nil: static), pose, geometry (`sphere`, `capsule`, `box`, `cylinder`, `cone`, `convexHull`, `plane`), material (friction, restitution, torsional/rolling), gap, collision group, world (statics), display color and visibility |
+| `shapes` | name, body (nil: static), pose, geometry (`sphere`, `capsule`, `box`, `cylinder`, `cone`, `ellipsoid`, `convexHull`, `plane`), material (friction, restitution, torsional/rolling), gap, collision group, world (statics), display color and visibility |
 | `excludedShapePairs` | shape pairs that never collide |
 | `visuals` | drawn-only meshes (`TriangleMesh`) or shapes on a body or the world, with a color |
 | `actuators` | the source model's actuators (informational) |
@@ -102,19 +68,22 @@ On the producer path:
 | --- | --- | --- |
 | sphere, capsule, box | analytic collider at the shape's pose in the body's (principal) frame | exact |
 | several shapes per body, offset and rotated shapes | one collider each (compound bodies) | exact |
-| cylinder | convex prism of 24 sides (`SceneCompiler.cylinderSides`) | inscribed: radial error up to 1 - cos(7.5 deg) = 0.86 % of the radius between sampled azimuths |
-| cone | 24-sided pyramid | inscribed, same error on the base |
-| convex hull, mesh | hull vertices (the producer rebuilds the topology) | exact up to `maxHullVertices` (default 64, the CPU oracle's limit; Metal takes 256); larger hulls are reduced from inside to that many support points and reported as `hullSize` with the deviation |
-| plane (static, any pose) | a 200 x 200 x 2 m static box whose top face is the plane | exact within 100 m of the plane's origin |
+| cylinder (including barrel), cone, ellipsoid | analytic local support map | exact curved surfaces |
+| convex hull, mesh | raw support vertices and indexed face polygons | CPU and Metal retain the full source hull by default. An explicit `maxHullVertices` rejects a larger hull in strict mode or reduces it from inside and reports the deviation in lenient mode |
+| sampled heightfield | not supported | rejected; model terrain as convex pieces |
+| unbounded plane | analytic plane in the collider frame, with local +Z outward | exact for static and body-attached planes |
+| bounded plane | zero-thickness rectangle in the local XY frame | Newton’s two authored half extents define its edges |
 | friction, restitution per shape | per collider | exact |
-| gap per shape | one scene margin, twice the largest gap | mixed gaps are reported (`contactGap`); the contact ABI carries no per-shape margin (Collision.md §11 item 3) |
+| gap per shape | sum of the two authored distances at each pair’s physical witnesses | each collider sets its own generation distance |
 | collision group | Newton's group rule per collider (`RigidCollisionFilter.newton`) | exact |
 | world | export identity per collider; worlds replicate world 0 | exact for replicated topologies |
 | excluded shape pairs | `excludedShapePairs` per collider, replicated per world | exact (Newton's parent/child filters arrive as exclusions) |
 | torsional / rolling friction | per solver body (`SteelModel.bodyAngularFriction`); the static side of a contact counts as the ground's (Documentation/Friction.md) | exact for one value per body |
 | friction / restitution combine | the solver options' `frictionCombine` / `restitutionCombine` (average, min, multiply, max) | exact |
 
-### Rejected features
+### Historical importer limitations
+
+The tables below record the original asset survey. For current coverage of joints, contacts and solver options, see the [Newton feature comparison](NewtonFeatureParity.md).
 
 Strict mode throws `SceneCompileError.unsupported` naming a `SceneFeature` and the element; lenient
 mode applies the approximation in brackets and lists it in `CompiledScene.issues`; features marked
@@ -122,8 +91,8 @@ mode applies the approximation in brackets and lists it in `CompiledScene.issues
 
 | `SceneFeature` | Rejected |
 | --- | --- |
-| `jointType` | D6 with more than one dof (always), cable (always), distance (lenient: free) |
-| `freeJoint` | a free joint below a tree's root, a free root with a non-identity parent frame (always) |
+| `jointType` | D6 with more than one dof (always), cable (always), distance (always) |
+| `freeJoint` | a free joint below its tree root |
 | `articulationTopology` | a body that is the child of two tree joints or of none, joints forming a cycle (always) |
 | `loopJoint` | closures other than ball/fixed (always); drives, limits, anisotropic armature/damping on closures |
 | `multiDofDrive`, `multiDofLimit` | drives or finite limits on ball/free dofs |
@@ -188,9 +157,10 @@ cylinders and boxes between two points; `autolimits` (default true) turns a rang
 | inertia from geoms when `<inertial>` is absent | density (default 1000) or `mass`; closed meshes by their volume, open ones by their hull |
 | `<joint>` hinge, slide, ball, free; `<freejoint>` | revolute, prismatic, ball, free; range, limited, damping, armature, stiffness, springref, ref, frictionloss (Coulomb joint friction) |
 | several joints in one body | a chain through massless frames (reported) |
-| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid (hull of 62 surface points), mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide, and torsional/rolling with condim > 3), margin -> gap, rgba / material color; contype = conaffinity = 0 -> drawn only |
+| `<geom>` plane, sphere, capsule, cylinder, box, ellipsoid, mesh (OBJ, STL; collision as hull, drawn as the mesh) | shapes; friction (slide, and torsional/rolling with condim > 3), gap -> gap, margin -> surface margin, rgba / material color; contype = conaffinity = 0 -> drawn only |
 | `<actuator>` `position` (kp, kv, forcerange), `velocity` (kv), `motor` (gear, ctrlrange) on joints | position or velocity drives on the dof; motors are listed as force actuators |
-| `<equality>` `connect`, `weld` between bodies | ball / fixed loop closures at the reference configuration |
+| `<equality>` `connect` and `weld` | body or named site endpoints, explicit weld reference position/orientation and initial enabled state. A zero torque scale leaves rotation free. |
+| `<equality><joint>` between scalar joints | toggleable mimic with constant and linear polynomial terms, including slide scaling |
 | `<contact><exclude>` | shape-pair exclusions; parent and child bodies never collide (MuJoCo's default) |
 | base option | as authored, `fixed` (the first top-level body's free joint removed) or `floating` (one added) |
 
@@ -253,26 +223,21 @@ adapter that depends on the main targets, never the reverse:
 | --- | --- |
 | `Sources/SteelSceneIO/` | the folder reader (now also decoding the conformance exporter's `worlds`, `joints.qd`, `shapes[].box`, `bodies.linear_damping`) |
 | `Sources/SteelNewtonScene/` | `NewtonSceneConversion` (type codes, sentinels, solver-option names via `SolverOptionsMapping.swift`, visuals), `SceneCompiler.compile(SteelScene)` and the `newtonJointQ`-style names, `BakedTargetPlayback` |
-| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, golden replays, Newton compiler tests, baked targets, the 42-scene coverage |
+| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, golden replays, Newton compiler tests, baked targets, the external scene corpus |
 | `Conformance/` | goldens, tolerances, exporter scripts |
-| `Viewer/Sources/SteelViewerNewton/`, `Viewer/Tests/SteelViewerNewtonTests/` | `steel-viewer scene`, registered by one line in `Viewer/Sources/steel-viewer/main.swift` |
-| `Package.swift` lines | the `SteelSceneIO`, `SteelNewtonScene` products and targets and their test targets; in `Viewer/Package.swift` the `SteelViewerNewton` target, its test target and the executable's dependency on it |
-
-Moving them out leaves every other target building: nothing in SteelScene, SteelAssets,
-SteelDemos, SteelControl, SteelC or the viewer's `SteelViewer` imports `SteelSceneIO`.
+| `Viewer/Sources/SteelViewer/NewtonSceneFolderLoader.swift` | Loads scene folders for the viewer and gallery. |
 
 The conversion keeps indices (body, joint and shape `i` stay `i`) and Newton's coordinate and dof
-layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. Newton-only
-features are reported by the adapter with the compiler's features: Steel options without an
-Steel counterpart (`solverOption`), `condim >= 4` and `torsion_radius` (`contactMaterial`), an
-augmented drive with a finite effort below 1e5 (`driveEffortLimit`: Steel clamps only the
-explicit part of the drive, which the solver cannot do), `enable_joint_friction`
-(`jointFriction`). Limits are applied only when `enable_joint_limits`, velocity limits only with
-`enable_joint_velocity_limits`, restitution only with `enable_restitution`; Newton's free-body
-angular damping default (0.05) is written explicitly. Several world-rooted trees inside one Newton
+layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. The adapter maps finite-effort drives, joint friction, contact dimensions and torsional
+patch radii. Joint limits, velocity limits and restitution follow their individual solver switches.
+The adapter records options that a selected runtime cannot represent. The feature table lists
+the available routes and their restrictions. [Newton feature comparison](NewtonFeatureParity.md)
+Several world-rooted trees inside one Newton
 articulation (linkages) compile as separate trees.
 
-### Coverage of the 42 exported scenes
+### Historical coverage of 42 exported scenes
+
+The [current qualification](NewtonFeatureParity.md#accuracy-and-workload-qualification) covers the expanded scene set, strict import and both native stepping paths. The table below records the November 13 baseline.
 
 `SteelNewtonSceneTests/SceneCorpusCoverageTests` (opt-in): `STEEL_WEBGPU_SCENES=<steel-webgpu>/assets/scenes
 swift test -c release -Xswiftc -enable-testing --filter SceneCorpusCoverageTests`
@@ -386,10 +351,9 @@ swift run -c release steel-viewer urdf ../Tests/SteelAssetsTests/Fixtures/two_li
 swift run -c release steel-viewer mjcf ../Tests/SteelAssetsTests/Fixtures/hopper.xml --fixed
 swift run -c release steel-viewer usd ../Tests/SteelAssetsTests/Fixtures/pendulum_and_cube.usda
 swift run -c release steel-viewer scene <steel-webgpu>/assets/scenes/box_turn --worlds 2 --headless --frames 120 --output box_turn.png
-swift run -c release arm-push-box
 ```
 
-## Requests to other components
+## Historical component requests from the November 13 survey
 
 - **Solver (SteelMetal)**, ranked by the scenes they block (coverage above): Steel's augmented drive
   with a finite effort limit (clamp only the explicit part; 21 scenes); the Steel algorithm switches

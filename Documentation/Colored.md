@@ -188,6 +188,10 @@ rows is colored exactly. Contacts are colored once, at detection, in parallel ro
 uncolored contact bids a priority on its two bodies, and the one that holds the highest bid on both
 takes the lowest color neither body holds. Touching contacts bid highest, so they get the low
 colors. There is no serial tail, and the colors do not depend on thread scheduling.
+The ordered colorings (every order under run-to-run determinism, and
+the native order with articulated torsion) color each substep in prepare with the same rounds, the priority being a contact's place in the
+order: the result is the one-contact-at-a-time greedy coloring in that order. A pile of 256 boxes
+takes up to 166 rounds; after 256 the contacts still waiting take batches.
 
 A step repeats exactly: the same scene stepped twice gives the same poses bit for bit. That takes
 every loop that reads what another thread wrote to wait for it. Missing waits show only sometimes,
@@ -230,15 +234,19 @@ block's spectrum, which prepare stores with the row.
   Nothing is dropped: a frame that needs more than a capacity stops the process with the count,
   the capacity and the key to set. `steel-bench --mode colored --profile N` prints each peak next to its
   capacity.
-- **Fixed limits.** 32 substeps per frame and 256 articulations. The packer refuses a scene past
-  one and says which. The one-threadgroup solve holds at most about 7800 joint dofs (it keeps the
-  joint rates in threadgroup memory); a scene with more is sequenced whatever its body count.
+- **Size limits.** A frame holds up to 32 substeps. A packed scene holds up to 65,534 bodies
+  because contact pair keys use 16-bit body indices. Workers stride across independent
+  articulations. The one-threadgroup solve holds about 7,800 joint DOFs in threadgroup memory.
+  The packer sequences larger solves across threadgroups.
 - **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
   one world. The colored demo path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
   free roots only, and no cable joints.
-- **Color order.** Contacts are colored in contact order. The `longest_first` order needs the rows,
-  which change every substep, and the packer refuses it.
-- **Settings while running.** Substeps, iterations and gravity can change. The velocity iteration
+- **Color order.** Newton input is colored in contact order: `propagation_color_order` is accepted
+  only at `contact`, and `longest_first` and `rotating` are refused. Input that is not from Newton
+  keeps Steel's native colored order.
+- **Settings while running.** Substeps, iterations and gravity can change. Live model edits
+  (shape friction and restitution, joint DOF gains, link frames, body mass and principal moments)
+  persist through resets; a reset with different model tables of the same layout replaces them. The velocity iteration
   count, and the iteration at which friction starts when the scene sets one, are compiled into the
   kernels; changing them is refused with the reason.
 
@@ -256,12 +264,29 @@ threadgroup between frames while simulating, and parks a quarter of a second aft
 
 ## Packing
 
-`ColoredScenePacker` builds the static tables, the initial state and the kernel constants from a
-scene folder. It is checked against the reference packer of the WebGPU implementation it descends
-from: with `STEEL_COLORED_SCENES` and `STEEL_COLORED_REFERENCE` set, `ColoredScenePackerTests`
-compares constants and initial buffers for every scene. The tables this backend adds (batches, the
-slot table's third record, the friction block's spectrum) are listed in
-`ColoredScenePacker.additions`.
+The independent packing test loads all 46 scenes from the public WebGPU implementation at
+`066488d6752472e4efab89bbd7416d9d69a192f5`. Its JavaScript solver builds the initial state on the CPU.
+The recorder saves the GPU buffer sizes, initial writes, kernel constants and first uniform from
+that solver. It requires Node.js 18 or later. [WebGPU reference revision](https://github.com/skild-ai/steel-webgpu/tree/066488d6752472e4efab89bbd7416d9d69a192f5)
+
+From the Steel Metal repository, set `WEBGPU` to a clean checkout of that revision and run
+
+```sh
+packing=$(mktemp -d)
+node Tools/reference/capture_colored_packing.mjs "$WEBGPU" "$packing"
+STEEL_COLORED_SCENES="$WEBGPU/assets/scenes" STEEL_COLORED_REFERENCE="$packing" \
+    swift test --filter ColoredScenePackerTests
+```
+
+The test compares the initial poses and twists, body and shape properties, hull topology and
+collision filters, articulation coordinates, velocities, drives, baked targets, closures,
+and shared solver options at each packer's table offsets. It also checks timestep and gravity,
+row and warm-start capacity, alignment and empty scratch. Tangible representation differences
+include the native scalar-DOF effort clamp in a WebGPU padding lane and a one-binary32-ULP
+radius difference on some cylinders reconstructed from hulls. The row-drive limit gate follows
+the pinned Newton rule. [Packing tests](../Tests/SteelNewtonSceneTests/ColoredScenePackerTests.swift)
+
+Native warm-start storage and optional body damping change the table offsets. The packing tests compare each field at its format’s offset across all 46 reference scenes.
 
 ## Copies of a scene (batches)
 
@@ -273,4 +298,8 @@ and capacities set in the scene's `solver` block scale with the copies. A scene 
 controller is refused. A copy matches the single scene bit for bit until contact order starts to
 matter (in `cup_unpacking`, until the pieces land), and statistically after. Throughput against
 the serial solver: Documentation/Modes.md, Batch throughput.
+
+Solver history is kept per batch plane. A masked reset or history reset that selects any local
+world of a combined plane clears the history of that whole plane: warm starts, friction anchors,
+sleep, closure impulses and mass factors.
 

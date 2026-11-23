@@ -60,6 +60,8 @@ public final class RigidContactCPUProducer {
         let material: RigidContactMaterial
     }
 
+    private let largestAuthoredGap: Float
+    private let largestSurfaceMargin: Float
     private let scene: PhysicsScene
     private var bodyPoses: [Transform]
     private var bodyVelocities: [(linear: F3, angular: F3)]
@@ -81,7 +83,10 @@ public final class RigidContactCPUProducer {
 
     public init(scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
         try scene.validateCollisionGeometry()
+        if let cap = scene.settings.speculativeContactGapMax, !cap.isFinite || cap < 0 { throw ProducerError.invalidMargin(cap) }
         self.scene = scene
+        largestSurfaceMargin = max(0, scene.colliders.map(\.surfaceMargin).max() ?? 0)
+        largestAuthoredGap = scene.colliders.map { ($0.contactGap ?? scene.settings.collisionMargin / 2) + $0.surfaceMargin }.max() ?? 0
         policy = try CollisionPairPolicy(scene: scene, filter: filter)
         layout = .identity(colliderCount: scene.colliders.count)
         bodyPoses = scene.bodies.map {
@@ -101,6 +106,39 @@ public final class RigidContactCPUProducer {
                     shapeIndex: shapeIndex, collider: collider,
                     geometry: CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)))
         }
+    }
+
+    /// A clipped face starts with four corner witnesses. The final count depends on motion.
+    package static let faceManifoldPoints = 4
+
+    /// Estimate the initial contact density once during scene compilation. Reuse the
+    /// producer's authored transforms, margins and filters without running the narrow phase.
+    package func initialManifoldPointEstimate() -> Int {
+        let margin = max(scene.settings.collisionMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
+            scene.settings.speculativeContactGapMax.map { $0 + 2 * largestSurfaceMargin } ?? 0)
+        let bounds = proxies.enumerated().map { i, proxy in
+            let box = proxy.geometry.worldBounds(owner(proxy.collider.body))
+            return Endpoint(proxy: i, minimum: box.min, maximum: box.max)
+        }.sorted { $0.minimum.x < $1.minimum.x }
+
+        var points = 0
+        for left in bounds.indices {
+            let a = bounds[left], first = proxies[a.proxy]
+            for right in (left + 1)..<bounds.count {
+                let b = bounds[right]
+                if b.minimum.x > a.maximum.x + margin { break }
+                if a.minimum.y > b.maximum.y + margin || b.minimum.y > a.maximum.y + margin
+                    || a.minimum.z > b.maximum.z + margin || b.minimum.z > a.maximum.z + margin { continue }
+                let second = proxies[b.proxy], ownerA = first.collider.body, ownerB = second.collider.body
+                guard ownerA != ownerB, scene.bodies[ownerA].isDynamic || scene.bodies[ownerB].isDynamic,
+                    policy.pairAllowed(colliderA: first.shapeIndex, colliderB: second.shapeIndex, bodyA: ownerA, bodyB: ownerB)
+                else { continue }
+                let round = (first.geometry.shape == .sphere && !first.geometry.hasConvexHull)
+                    || (second.geometry.shape == .sphere && !second.geometry.hasConvexHull)
+                points += round ? 1 : Self.faceManifoldPoints
+            }
+        }
+        return points
     }
 
     /// Map producer colliders to the solver's replica-local shapes and worlds,
@@ -129,7 +167,7 @@ public final class RigidContactCPUProducer {
         guard maximumTimeStep.isFinite, maximumTimeStep > 0 else {
             throw ProducerError.invalidTimeStep(maximumTimeStep)
         }
-        let stream = try detect(poses: poses, capacity: capacity, margin: margin)
+        let stream = try detect(poses: poses, capacity: capacity, margin: margin, predictionHorizon: maximumTimeStep)
         let contactMargin = margin ?? scene.settings.collisionMargin
         guard contactMargin > 0 else { return (stream, maximumTimeStep) }
         var linear = [F3](repeating: .zero, count: scene.bodies.count)
@@ -183,7 +221,7 @@ public final class RigidContactCPUProducer {
     /// normals are evaluated in world space for this exact pose.
     public func detect(
         poses: BodyPoseStream, capacity: Int,
-        margin: Float? = nil
+        margin: Float? = nil, predictionHorizon: Float? = nil
     ) throws -> RigidContactStream {
         guard capacity >= 0 else { throw ProducerError.invalidCapacity(capacity) }
         if !torusHullPairsChecked {
@@ -195,6 +233,11 @@ public final class RigidContactCPUProducer {
             throw ProducerError.invalidMargin(contactMargin)
         }
 
+        let cap = scene.settings.speculativeContactGapMax
+        let horizon = predictionHorizon ?? scene.settings.dt
+        if cap != nil && (!horizon.isFinite || horizon < 0) { throw ProducerError.invalidTimeStep(horizon) }
+        let broadMargin = max(contactMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
+            cap.map { $0 + 2 * largestSurfaceMargin } ?? 0)
         poseGeneration &+= 1
         if poseGeneration == 0 {
             poseSeenGeneration = Array(repeating: 0, count: scene.bodies.count)
@@ -242,11 +285,11 @@ public final class RigidContactCPUProducer {
             let endpointA = endpoints[left]
             for right in endpoints.index(after: left)..<endpoints.endIndex {
                 let endpointB = endpoints[right]
-                if endpointB.minimum.x > endpointA.maximum.x + contactMargin { break }
-                guard endpointA.minimum.y <= endpointB.maximum.y + contactMargin,
-                    endpointB.minimum.y <= endpointA.maximum.y + contactMargin,
-                    endpointA.minimum.z <= endpointB.maximum.z + contactMargin,
-                    endpointB.minimum.z <= endpointA.maximum.z + contactMargin
+                if endpointB.minimum.x > endpointA.maximum.x + broadMargin { break }
+                guard endpointA.minimum.y <= endpointB.maximum.y + broadMargin,
+                    endpointB.minimum.y <= endpointA.maximum.y + broadMargin,
+                    endpointA.minimum.z <= endpointB.maximum.z + broadMargin,
+                    endpointB.minimum.z <= endpointA.maximum.z + broadMargin
                 else { continue }
                 let rawA = proxies[endpointA.proxy]
                 let rawB = proxies[endpointB.proxy]
@@ -267,12 +310,14 @@ public final class RigidContactCPUProducer {
                 let ownerA = a.collider.body
                 let ownerB = b.collider.body
                 contacts.removeAll(keepingCapacity: true)
+                let baseGap = (a.collider.contactGap ?? contactMargin / 2) + (b.collider.contactGap ?? contactMargin / 2)
                 let count: Int
                 switch CPUNarrowPhase.collideColliders(
                     assets: scene.convexAssets,
                     bodyA: owner(ownerA), colliderA: a.geometry,
                     bodyB: owner(ownerB), colliderB: b.geometry,
-                    margin: contactMargin, &contacts, &basis)
+                    margin: max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin),
+                    &contacts, &basis)
                 {
                 case .success(let value):
                     count = value
@@ -298,18 +343,28 @@ public final class RigidContactCPUProducer {
                     a.collider.friction, b.collider.friction)
                 let restitution = scene.settings.restitutionCombineMode.combine(
                     a.collider.restitution, b.collider.restitution)
+                let radiusA = a.geometry.contactCoreRadius, radiusB = b.geometry.contactCoreRadius
                 for contact in contacts.prefix(count) {
-                    let worldA = witnessWorld(contact.rA, proxy: a)
-                    let worldB = witnessWorld(contact.rB, proxy: b)
+                    let surfaceA = witnessWorld(contact.rA, proxy: a), surfaceB = witnessWorld(contact.rB, proxy: b)
+                    let worldA = surfaceA + normal * a.collider.surfaceMargin
+                    let worldB = surfaceB - normal * b.collider.surfaceMargin
+                    if cap == nil && simd_dot(normal, worldB - worldA) > baseGap && baseGap + a.collider.surfaceMargin + b.collider.surfaceMargin < 0 { continue }
+                    if let cap {
+                        let va = bodyVelocities[ownerA], vb = bodyVelocities[ownerB]
+                        let velocityA = va.linear + simd_cross(va.angular, worldA-bodyPoses[ownerA].position)
+                        let velocityB = vb.linear + simd_cross(vb.angular, worldB-bodyPoses[ownerB].position)
+                        let predicted = min(cap, max(0,simd_dot(normal,velocityA-velocityB))*horizon)
+                        if simd_dot(normal,worldB-worldA) > max(baseGap,predicted) { continue }
+                    }
                     exported.append(
                         ExportedContact(
                             record: RigidContactRecord(
                                 shapeA: identity.shapeA, shapeB: identity.shapeB,
                                 worldIndex: identity.world, feature: contact.featureKey,
-                                pointA: witnessStorage(worldA, owner: ownerA, origin: identity.origin),
-                                thicknessA: 0,
-                                pointB: witnessStorage(worldB, owner: ownerB, origin: identity.origin),
-                                thicknessB: 0,
+                                pointA: witnessStorage(surfaceA - normal * radiusA, owner: ownerA, origin: identity.origin),
+                                thicknessA: radiusA + a.collider.surfaceMargin,
+                                pointB: witnessStorage(surfaceB + normal * radiusB, owner: ownerB, origin: identity.origin),
+                                thicknessB: radiusB + b.collider.surfaceMargin,
                                 normal: normal, friction: friction),
                             material: RigidContactMaterial(
                                 restitution: restitution,

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import SteelNewtonScene
 import simd
 import SteelNewtonScene
@@ -131,6 +132,55 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
+    func testIgnoredWarningKeyPreservesDefaultCapacityAndExplicitFamilySettings() throws {
+        for limited in [false, true] {
+            let source = try scene("box_drop") { json in
+                Self.edit(&json, "solver") { solver in
+                    for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max", "row_watermark"] {
+                        solver.removeValue(forKey: key)
+                    }
+                    // warn_constraint_overflow and row_watermark are accepted and ignored.
+                    solver["warn_constraint_overflow"] = false
+                    solver["row_watermark"] = true
+                    if limited { solver["free_body_constraint_max"] = 5 }
+                }
+            }
+            let direct = try ColoredSceneInput(newtonScene: source)
+            let description = try NewtonSceneConversion.description(of: source).description
+            let bridge = try SceneCompiler.coloredInput(description)
+            let compiled = try SceneCompiler.compile(source)
+            let expected = limited ? SteelConstraintFamilyLimits(articulation: 32, freeBody: 5) : nil
+            XCTAssertEqual(compiled.options.constraintFamilies, expected)
+            let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
+            XCTAssertEqual(cpu.capacity.constraintFamilies, expected)
+            for input in [direct, bridge] {
+                XCTAssertEqual(input.options.constraintFamilies, expected)
+            }
+        }
+    }
+
+    func testDirectColoredValidatesAuthoredSolverSelectors() throws {
+        for (key, value) in [("iterations", 876 as Any), ("velocity_drive_mode", "typo" as Any),
+                             ("solve_mode", "typo" as Any), ("articulated_contact_response", "typo" as Any)] {
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = value } }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: source)) { error in
+                XCTAssertTrue(String(describing: error).contains(key))
+            }
+        }
+    }
+
+    func testNewtonPrereleaseSolveModeAliasesUseTheirSupportedResponse() throws {
+        for (key, spelling, mode, response) in [("solve_mode", "matrix_free", SteelSolveMode.serial, SteelArticulatedContactResponse.immediate),
+                                               ("solve_mode", "split", .serial, .immediate),
+                                               ("articulated_contact_response", "propagation_colored", .colored, .propagation)] {
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = spelling } }
+            let d = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
+            XCTAssertEqual(d.solver.solveMode, mode)
+            XCTAssertEqual(d.solver.articulatedContactResponse, response)
+            XCTAssertNoThrow(try ColoredSceneInput(newtonScene: source))
+        }
+    }
+
     func testMappedSolverOptions() throws {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in
@@ -139,6 +189,9 @@ final class SceneCompilerTests: XCTestCase {
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
                 s["sleep_quiet_time"] = 0.25
+                s["joint_limit_activation_gap"] = 0.125
+                s["contact_gap_gate"] = 0.002
+                s["fuse_joint_velocity_limits"] = false
                 s["update_mass_matrix_interval"] = 4
             }
         }
@@ -147,6 +200,10 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
         XCTAssertEqual(c.options.sleepSteps, 60)
+        XCTAssertFalse(c.options.fuseJointVelocityLimits)
+        XCTAssertEqual(c.options.jointLimitActivationGap, 0.125)
+        XCTAssertEqual(c.options.jointLimitActivationSpeedScale, 0)
+        XCTAssertEqual(c.options.contactGapGate, 0.002)
         XCTAssertEqual(c.options.massMatrixInterval, 4)
     }
 
@@ -159,7 +216,8 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.model.targetKe, [20, 20, 20, 20])
         XCTAssertEqual(c.model.targetKd, [0.5, 0.5, 0.5, 0.5])
         XCTAssertEqual(c.model.initialTargetPos, [0.3, -0.3, 0.3, -0.3])
-        XCTAssertEqual(c.model.effortLimit, [Float](repeating: .infinity, count: 4))
+        XCTAssertEqual(c.model.effortLimit, [Float](repeating: 1e6, count: 4))
+        XCTAssertTrue(c.model.clampsExplicitDriveEffort.allSatisfy { $0 })
         XCTAssertTrue(c.model.velocityLimit.allSatisfy { $0 == .infinity })
 
         let off = try compile("chain_limits_drive") { json in
@@ -352,7 +410,7 @@ final class SceneCompilerTests: XCTestCase {
         }
         XCTAssertEqual(c.model.jointType[1], SteelJointType.revolute.rawValue)
         XCTAssertEqual(c.model.jointType[2], SteelJointType.prismatic.rawValue)
-        try assertRejects("chain", .jointType) { json in
+        let general = try compile("chain") { json in
             // Joint 1 becomes a D6 with one linear and one angular dof.
             Self.edit(&json, "joints") { j in
                 let qs = j["q_start"] as! [Int], ds = j["qd_start"] as! [Int]
@@ -379,13 +437,53 @@ final class SceneCompilerTests: XCTestCase {
                 j["dof_dim"] = dd
             }
         }
+        XCTAssertEqual(general.model.jointType[1], SteelJointType.d6.rawValue)
+        XCTAssertEqual(general.model.jointD6LinearDofCount[1], 1)
+        XCTAssertEqual(general.model.jointQdStart[2] - general.model.jointQdStart[1], 2)
     }
 
-    func testDistanceAndCableJoints() throws {
-        try assertRejects("box_drop", .jointType) { json in Self.setArray(&json, "joints", "type", 0, 5) }
-        let lenient = try compile("box_drop", lenient: true) { json in Self.setArray(&json, "joints", "type", 0, 5) }
-        XCTAssertEqual(lenient.model.jointType, [SteelJointType.free.rawValue])
-        XCTAssertEqual(lenient.issues.map(\.feature), [.jointType])
+    func testDistanceJointsAreRejected() throws {
+        try assertRejects("box_drop", .jointType) { Self.setArray(&$0, "joints", "type", 0, 5) }
+        let source = try scene("box_drop") { Self.setArray(&$0, "joints", "type", 0, 5) }
+        XCTAssertThrowsError(try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: source)))
+    }
+
+    func testStandaloneKinematicBodyCompilesAsPrescribed() throws {
+        let compiled = try compile("box_drop") { json in
+            Self.edit(&json, "bodies") { $0["kinematic"] = [true] }
+        }
+        XCTAssertEqual(compiled.model.bodyMotionParameters.map(\.w), [1])
+    }
+
+    func testIndividualBodyLimitsAndDampingAreRetained() throws {
+        let box = try compile("box_drop") { json in
+            Self.edit(&json, "bodies") {
+                $0["max_linear_velocity"] = [3.0]
+                $0["linear_damping"] = [0.1]
+            }
+        }
+        XCTAssertEqual(box.model.bodySpeedLimits[0].x, 3)
+        XCTAssertEqual(box.model.bodyMotionParameters[0].y, 0.1, accuracy: 1e-6)
+        let worlds = try compile("multi_world") { json in
+            Self.setArray(&json, "bodies", "angular_damping", 3, 0.2)
+        }
+        XCTAssertTrue(worlds.model.bodyMotionParameters.contains { abs($0.x - 0.2) < 1e-6 })
+    }
+
+    func testAugmentedEffortLimitAndNonzeroSpringReference() throws {
+        let drive = try compile("chain_limits_drive") { json in
+            Self.setArray(&json, "joints", "effort", 0, 5.0)
+        }
+        XCTAssertEqual(drive.model.effortLimit[0], 5)
+        XCTAssertTrue(drive.model.clampsExplicitDriveEffort[0])
+        let spring = try compile("chain") { json in
+            Self.edit(&json, "joints") {
+                $0["spring_stiffness"] = [1.0, 0.0, 0.0, 0.0]
+                $0["spring_ref"] = [0.2, 0.0, 0.0, 0.0]
+            }
+        }
+        XCTAssertEqual(spring.model.springReference[0], 0.2, accuracy: 1e-6)
+        XCTAssertEqual(spring.model.passiveStiffness[0], 1)
     }
 
     /// Newton allows several world-rooted trees in one articulation (linkages); the compiler derives
@@ -395,35 +493,237 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.model.articulationCount, 2)
     }
 
-    func testFreeJointRules() throws {
-        try assertRejects("floating_base", .freeJoint) { json in
-            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0])
+    func testFreeRootKeepsExportedAttachmentAndRotatesLegacyWorldTwistIntoJointAxes() throws {
+        let s = sqrt(0.5)
+        let c = try compile("floating_base") { json in
+            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, s, s])
+            var joints = json["joints"] as! JSON
+            joints.removeValue(forKey: "qd")
+            json["joints"] = joints
+            Self.setArray(&json, "bodies", "twist", 0, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         }
+        XCTAssertEqual(c.model.jointXp[0].position.z, 0.1, accuracy: 1e-6)
+        let forward = c.model.jointXp[0].rotation.act(SIMD3<Float>(1, 0, 0))
+        XCTAssertEqual(forward.y, 1, accuracy: 1e-6)
+        for (actual, expected) in zip(c.initialState.qd.prefix(6), [Float(0), -1, 0, 1, 0, 0]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-5)
+        }
+    }
+
+    func testColoredFreeRootUsesExportedGeneralizedRatesInParentAxes() throws {
+        let s = sqrt(0.5)
+        let input = try ColoredSceneInput(newtonScene: scene("floating_base") { json in
+            Self.setArray(&json, "joints", "X_p", 0, [0.0, 0.0, 0.1, 0.0, 0.0, s, s])
+            Self.setArray(&json, "joints", "qd", 0, 1.0)
+            Self.setArray(&json, "bodies", "twist", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        })
+        let twist = try XCTUnwrap(input.bodies[0].twist)
+        XCTAssertEqual(twist.linear.x, 0, accuracy: 1e-6)
+        XCTAssertEqual(twist.linear.y, 1, accuracy: 1e-6)
+        XCTAssertEqual(twist.angular.z, 1.5, accuracy: 1e-6)
+    }
+
+    func testLinkagesCompilesMimicsAndRevoluteClosure() throws {
+        let scene = try SteelScene.load(from: ColoredFixtures.scene("linkages"))
+        let compiled = try SceneCompiler.compile(scene)
+        XCTAssertEqual(compiled.model.mimicConstraints.map(\.scale), [-1, 0.5])
+        XCTAssertEqual(compiled.model.closureBodyA, [-1])
+        XCTAssertEqual(compiled.model.closureHingeAxisA.count, 1)
+        XCTAssertGreaterThan(simd_length(compiled.model.closureHingeAxisA[0]), 0.9)
+        XCTAssertEqual(compiled.model.dofCount, 6)
+    }
+
+    func testNewtonInitiallyDisabledLoopIsRetainedForRuntimeEditing() throws {
+        let url = ColoredFixtures.scene("linkages")
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON
+        Self.edit(&json, "joints") { $0["enabled"] = [true, true, true, true, true, true, false] }
+        let scene = try SteelScene.load(
+            json: JSONSerialization.data(withJSONObject: json),
+            bin: Data(contentsOf: url.appendingPathComponent("scene.bin")), folder: url)
+        XCTAssertEqual(try SceneCompiler.compile(scene).model.closureEnabled, [false])
+        XCTAssertEqual(try ColoredSceneInput(newtonScene: scene).joints.filter { $0.articulation < 0 }.map(\.loopEnabled), [false])
+
+        var replicas = try NewtonSceneConversion.description(of: scene).description.replicated(worlds: 2)
+        let secondLoop = try XCTUnwrap(replicas.joints.lastIndex(where: { $0.isLoopClosure }))
+        replicas.joints[secondLoop].loopEnabled = true
+        replicas.joints[secondLoop].dofs[0].axis = SIMD3(1, 0, 0)
+        let model = try SceneCompiler.compile(replicas).model
+        XCTAssertEqual(model.closureEnabled, [false, true])
+        XCTAssertEqual(simd_dot(model.closureHingeAxisA[0], model.closureHingeAxisA[1]), 0, accuracy: 1e-6)
+    }
+
+    func testColoredSceneFolderPreservesSaturatedDriveModes() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let dt: Float = 0.02
+        for mode in [nil, "augmented", "rows"] as [String?] {
+            let source = try scene("chain_limits_drive") { json in
+                json["gravity"] = [0.0, 0.0, 0.0]
+                json["fps"] = 50
+                json["substeps"] = 1
+                Self.edit(&json, "solver") {
+                    $0["substeps"] = 1
+                    $0["enable_joint_limits"] = false
+                    $0["drive_mode"] = mode
+                }
+                Self.edit(&json, "bodies") { bodies in
+                    for (key, value) in bodies {
+                        if let array = value as? [Any], array.count == 4 { bodies[key] = [array[0]] }
+                    }
+                    bodies["count"] = 1
+                    bodies["mass"] = [0.01]
+                    bodies["q"] = [[0.0, 0, 0, 0, 0, 0, 1]]
+                    bodies["twist"] = [[0.5, 0, 0, 0, 0, 0]]
+                }
+                Self.edit(&json, "joints") { joints in
+                    for (key, value) in joints {
+                        if let array = value as? [Any], array.count == 4 { joints[key] = [array[0]] }
+                    }
+                    joints["count"] = 1
+                    joints["type"] = [0]
+                    joints["dof_dim"] = [[1, 0]]
+                    joints["X_p"] = [[0.0, 0, 0, 0, 0, 0, 1]]
+                    joints["X_c"] = [[0.0, 0, 0, 0, 0, 0, 1]]
+                    joints["axis"] = [[1.0, 0, 0]]
+                    joints["q_start"] = [0, 1]
+                    joints["qd_start"] = [0, 1]
+                    joints["articulation_start"] = [0, 1]
+                    joints["q"] = [0.0]
+                    joints["qd"] = [0.5]
+                    joints["ke"] = [1_000.0]
+                    joints["kd"] = [4.0]
+                    joints["damping"] = [4.0]
+                    joints["effort"] = [2.0]
+                    joints["target_q"] = [1.0]
+                    joints["target_qd"] = [0.4]
+                }
+                Self.edit(&json, "worlds") {
+                    $0["body"] = [-1]
+                    $0["joint"] = [-1]
+                }
+            }
+            let input = try ColoredSceneInput(newtonScene: source)
+            XCTAssertEqual(input.joints[0].dofs[0].clampsExplicitDriveEffort, mode != "rows")
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            let command = try solver.step()
+            command.waitUntilCompleted()
+            if let error = command.error { throw error }
+            try solver.checkCapacity()
+            var q: [Float] = [0], qd: [Float] = [0]
+            solver.readJointState(coordinates: &q, rates: &qd)
+            let denominator: Float = mode == "rows" ? 0.01 : 0.01 + 1_000 * dt * dt + 4 * dt
+            XCTAssertEqual(qd[0], 0.5 + 2 * dt / denominator, accuracy: 1e-5, mode ?? "default")
+        }
+    }
+
+    func testImplicitColorOrderFollowsTheAuthoredSolveMode() throws {
+        let cases: [(JSON, SteelPropagationColorOrder)] = [
+            ([:], .native), (["solve_mode": "serial"], .native), (["solve_mode": "colored"], .contact),
+            (["contact_response": "propagation_colored"], .contact), (["propagation_color_order": "contact"], .contact),
+        ]
+        for (settings, expected) in cases {
+            let source = try scene("box_drop") { $0["solver"] = settings }
+            let direct = try ColoredSceneInput(newtonScene: source)
+            XCTAssertEqual(direct.options.propagationColorOrder, expected)
+            let description = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
+            XCTAssertEqual(try SceneCompiler.coloredInput(description).options.propagationColorOrder, expected)
+        }
+    }
+
+    func testContactMatchingAndReductionRejectIneffectiveSettingsOnBothImporters() throws {
+        // Geometric contact matching is not provided: its defaults load, other values do not.
+        let defaults: JSON = ["contact_matching": "disabled", "contact_matching_body_frame": false,
+                              "contact_matching_pos_threshold": 0.0005, "contact_matching_normal_dot_threshold": 0.995]
+        let accepted = try scene("box_drop") { $0["solver"] = defaults }
+        XCTAssertNoThrow(try NewtonSceneConversion.description(of: accepted))
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: accepted))
+        let cases: [(JSON, String)] = [
+            (["contact_matching": "latest"], "contact_matching"),
+            (["contact_matching": "sticky"], "contact_matching"),
+            (["contact_matching_body_frame": true], "contact_matching_body_frame"),
+            (["contact_matching_pos_threshold": 0.01], "contact_matching_pos_threshold"),
+            (["contact_matching_normal_dot_threshold": 0.9], "contact_matching_normal_dot_threshold"),
+            (["body_pair_reduction": false, "body_pair_cell_size": 0.5], "body_pair_cell_size"),
+        ]
+        for (settings, key) in cases {
+            let input = try scene("box_drop") { $0["solver"] = settings }
+            for lenient in [false] {
+                XCTAssertThrowsError(try NewtonSceneConversion.description(of: input, lenient: lenient)) {
+                    XCTAssertTrue(String(describing: $0).contains(key), "\($0)")
+                }
+            }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: input)) {
+                XCTAssertTrue(String(describing: $0).contains(key), "\($0)")
+            }
+        }
+    }
+
+    func testTorsionDeviceSelectionFailsClosedOnBothNewtonImporters() throws {
+        for mode in ["colored", "serial"] {
+            for enabled: Bool? in [false, nil, true] {
+                let input = try scene("floating_base") { json in
+                    Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 }
+                    Self.edit(&json, "solver") {
+                        $0["solve_mode"] = mode
+                        $0["articulated_contact_response"] = "propagation"
+                        $0["contact_torsion_device"] = enabled
+                    }
+                }
+                if enabled == true {
+                    XCTAssertNoThrow(try NewtonSceneConversion.description(of: input, acceptsColoredSolveMode: true))
+                    XCTAssertNoThrow(try ColoredSceneInput(newtonScene: input))
+                } else {
+                    for lenient in [true, false] {
+                        XCTAssertThrowsError(try NewtonSceneConversion.description(of: input, lenient: lenient, acceptsColoredSolveMode: true)) {
+                            XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"))
+                        }
+                    }
+                    XCTAssertThrowsError(try ColoredSceneInput(newtonScene: input)) {
+                        XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"))
+                    }
+                }
+            }
+        }
+    }
+
+    func testNewtonLegacyMimicsReplaceJointOwnedRows() throws {
+        let compiled = try compile("chain") { json in
+            Self.edit(&json, "joints") {
+                $0["mimic_joint"] = [-1, 0, 0, -1]
+                $0["mimic_coeffs"] = [[0.0, 1.0], [0.5, 1.0], [0.5, 1.0], [0.0, 1.0]]
+            }
+            json["mimics"] = [
+                ["follower": 1, "leader": 0, "c0": 0.25, "c1": -0.5, "enabled": true],
+                ["follower": 1, "leader": 3, "c0": 0.1, "c1": 2.0, "enabled": true],
+                ["follower": 2, "leader": 0, "c0": 0.25, "c1": -0.5, "enabled": false],
+            ]
+        }
+        XCTAssertEqual(compiled.model.mimicConstraints.map(\.followerDof), [1, 1, 2])
+        XCTAssertEqual(compiled.model.mimicConstraints.map(\.leaderDof), [0, 3, 0])
+        XCTAssertEqual(compiled.model.mimicConstraints.map(\.scale), [-0.5, 2, -0.5])
+        XCTAssertEqual(compiled.model.mimicConstraints.map(\.enabled), [true, true, false])
     }
 
     // MARK: Rejections
 
     func testRejectsUnsupportedFeatures() throws {
-        try assertRejects("box_drop", .kinematicBody) { json in Self.edit(&json, "bodies") { $0["kinematic"] = [true] }
+        let mixed = try compile("floating_base") { json in
+            Self.edit(&json, "bodies") { bodies in
+                let n = (bodies["mass"] as! [Double]).count
+                bodies["kinematic"] = [true] + [Bool](repeating: false, count: n - 1)
+            }
         }
-        try assertRejects("box_drop", .speedCap) { json in
-            Self.edit(&json, "bodies") { $0["max_linear_velocity"] = [3.0] }
-        }
-        try assertRejects("box_drop", .linearDamping) { json in
-            Self.edit(&json, "bodies") { $0["linear_damping"] = [0.1] }
-        }
-        try assertRejects("multi_world", .angularDamping) { json in
-            Self.setArray(&json, "bodies", "angular_damping", 3, 0.2)
-        }
+        XCTAssertEqual(mixed.model.bodyMotionParameters.filter { $0.w != 0 }.count, 1)
         try assertRejects("box_drop", .shapeType) { json in Self.editShape(&json, 1) { $0["type"] = 6 } }
-        try assertRejects("box_drop", .contactGap) { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
+        let gaps = try compile("box_drop") { json in Self.editShape(&json, 1) { $0["gap"] = 0.005 } }
+        XCTAssertTrue(gaps.model.bodyContactGaps.contains(0.005))
         try assertRejects("box_drop", .plane) { json in
             Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] }
         }
         try assertRejects("box_drop", .contactMaterial) { json in Self.editShape(&json, 1) { $0["condim"] = 5 } }
-        try assertRejects("box_drop", .contactMaterial) { json in
+        let patchRadius = try compile("box_drop") { json in
             Self.editShape(&json, 1) { $0["torsion_radius"] = 0.01 }
         }
+        XCTAssertEqual(patchRadius.model.bodyTorsionRadius, [0.01])
         try assertRejects("box_drop", .collisionFilter) { json in json["filters"] = [[0, 1]] }
         try assertRejects("box_drop", .shapeOffset) { json in
             Self.editShape(&json, 1) { $0["xf"] = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
@@ -436,15 +736,6 @@ final class SceneCompilerTests: XCTestCase {
             shapes.append(extra)
             json["shapes"] = shapes
         }
-        try assertRejects("chain_limits_drive", .driveEffortLimit) { json in
-            Self.setArray(&json, "joints", "effort", 0, 5.0)
-        }
-        try assertRejects("chain", .passiveSpring) { json in
-            Self.edit(&json, "joints") {
-                $0["spring_stiffness"] = [1.0, 0.0, 0.0, 0.0]
-                $0["spring_ref"] = [0.2, 0.0, 0.0, 0.0]
-            }
-        }
         try assertRejects("floating_base", .multiDofDrive) { json in Self.setArray(&json, "joints", "ke", 3, 10.0) }
         try assertRejects("floating_base", .multiDofLimit) { json in Self.setArray(&json, "joints", "upper", 3, 1.0) }
         try assertRejects("floating_base", .passiveDamping) { json in
@@ -452,17 +743,13 @@ final class SceneCompilerTests: XCTestCase {
         }
         try assertRejects("chain", .mimic) { json in
             Self.edit(&json, "joints") {
-                $0["mimic_joint"] = [-1, 0, -1, -1]
+                $0["mimic_joint"] = [-1, 1, -1, -1]
                 $0["mimic_coeffs"] = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
             }
         }
         try assertRejects("chain", .articulationTopology) { json in
             // Body 3 becomes the child of two tree joints.
             Self.setArray(&json, "joints", "child", 2, 3)
-        }
-        try assertRejects("chain", .loopJoint) { json in
-            // A revolute joint outside every articulation: a loop closure Steel cannot hold.
-            Self.setArray(&json, "joints", "articulation", 3, -1)
         }
         try assertRejects("multi_world", .worlds) { json in
             Self.edit(&json, "worlds") { w in
@@ -483,20 +770,97 @@ final class SceneCompilerTests: XCTestCase {
             try assertRejects("box_drop", feature, line: line) { json in Self.edit(&json, "solver") { $0[key] = value }
             }
         }
-        try rejects("friction_mode", "bisection")
-        try rejects("contact_warmstart", true)
-        try rejects("nesterov_momentum", true)
+        try rejects("friction_mode", "invalid_cone")
+        // Options Steel does not provide accept only Newton's default.
+        for (key, value) in [("row_schedule", "phased" as Any), ("row_schedule", "contact_then_internal"),
+                             ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
+                             ("sleep_skip_constraints", false), ("velocity_drive_mode", "active"),
+                             ("enable_bilateral_preelimination", true), ("bilateral_preelimination_include_mimics", false),
+                             ("propagation_same_articulation_rows", true)] {
+            try rejects(key, value)
+            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = value } }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: source)) { error in
+                XCTAssertTrue(String(describing: error).contains(key), "\(error)")
+            }
+        }
+        let defaults = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["row_schedule"] = "interleaved"
+                $0["propagation_color_order"] = "contact"
+                $0["sleep_skip_constraints"] = true
+                $0["velocity_drive_mode"] = "freeze"
+                $0["enable_bilateral_preelimination"] = false
+                $0["propagation_same_articulation_rows"] = false
+            }
+        }
+        XCTAssertEqual(defaults.options.propagationColorOrder, .contact)
+        try rejects("contact_gap_gate", -0.1)
+        try rejects("joint_limit_activation_gap", -0.1)
+        try rejects("contact_warmstart_decay", -0.5)
+        try rejects("contact_friction_position_iterations", -2)
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["contact_warmstart"] = true
+                $0["contact_friction_position_iterations"] = 0
+            }
+        }
+        let warm = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["contact_warmstart"] = true
+                $0["contact_warmstart_decay"] = 0.25
+                $0["contact_friction_gap_max"] = -0.002
+            }
+        }
+        XCTAssertTrue(warm.options.contactWarmStart)
+        XCTAssertEqual(warm.options.contactWarmStartDecay, 0.25)
+        XCTAssertEqual(warm.options.contactFrictionGapMax, -0.002)
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["articulated_contact_response"] = "propagation"
+                $0["nesterov_momentum"] = true
+            }
+        }
+        let momentum = try compile("box_drop") { json in
+            Self.edit(&json, "solver") { $0["nesterov_momentum"] = true }
+        }
+        XCTAssertTrue(momentum.options.nesterovMomentum)
         try rejects("friction_combine", "harmonic")
         try rejects("friction_anchor_beta", -1.0)
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "bisection"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }
         try rejects("contact_friction_scale", -0.5)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
-        _ = try compile("box_drop") { json in
+        let ignored = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_mode"] = "fixed_normal"
                 $0["deterministic"] = 1
                 $0["row_watermark"] = true
             }
+        }
+        // row_watermark is accepted and ignored: it never switches to Newton's family budgets.
+        XCTAssertNil(ignored.options.constraintFamilies)
+    }
+
+    func testImportsCoupledModesAndAdhesiveShapeMaterials() throws {
+        let modes: [(String, SteelFrictionModel)] = [
+            ("bisection", .newtonBisection), ("bisection_desaxce", .newtonBisectionDeSaxce),
+            ("coulomb_newton", .newtonCoulombNewton),
+        ]
+        for (name, mode) in modes {
+            let compiled = try compile("box_drop") { json in
+                Self.edit(&json, "solver") { $0["friction_mode"] = name }
+                Self.editShape(&json, 0) { $0["adhesion"] = 12.5 }
+                Self.editShape(&json, 1) { $0["adhesion"] = 3.0 }
+            }
+            XCTAssertEqual(compiled.options.frictionModel, mode)
+            XCTAssertEqual(compiled.options.frictionAnchorBeta, 0)
+            XCTAssertEqual(compiled.model.groundAdhesion, 12.5)
+            XCTAssertEqual(compiled.model.bodyAdhesion, [3])
         }
     }
 
@@ -520,7 +884,7 @@ final class SceneCompilerTests: XCTestCase {
         // box_drop's shapes have mu 0.5; the scale halves both.
         XCTAssertEqual(c.model.bodyFriction[0], 0.25, accuracy: 1e-7)
         XCTAssertEqual(c.model.groundFriction, 0.25, accuracy: 1e-7)
-        // enable_joint_friction compiles each dof's friction; free roots and load-dependent friction reject.
+        // enable_joint_friction compiles each dof's dry friction and its load-dependent coefficient.
         let chain = try compile("chain") { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
             Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
@@ -530,13 +894,14 @@ final class SceneCompilerTests: XCTestCase {
             Self.edit(&json, "joints") { $0["friction"] = [0.5, 0.25, 0.0, 1.0] }
         }
         XCTAssertEqual(ignored.model.jointFriction, [0, 0, 0, 0], "friction needs enable_joint_friction")
-        try assertRejects("chain", .jointFriction) { json in
+        let loaded = try compile("chain") { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
             Self.edit(&json, "joints") {
                 $0["friction"] = [0.5, 0.25, 0.0, 1.0]
                 $0["friction_load_coefficient"] = [0.1, 0.0, 0.0, 0.0]
             }
         }
+        XCTAssertEqual(loaded.model.jointFrictionLoadCoefficient, [0.1, 0, 0, 0])
         try assertRejects("chain", .jointFriction) { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
             Self.edit(&json, "joints") { $0["friction"] = [-0.5, 0.25, 0.0, 1.0] }
@@ -568,7 +933,7 @@ final class SceneCompilerTests: XCTestCase {
     func testLenientModeListsEveryApproximation() throws {
         let c = try compile("box_drop", lenient: true) { json in
             Self.editShape(&json, 0) { $0["xf"] = [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 1.0] }
-            Self.edit(&json, "solver") { $0["friction_mode"] = "bisection" }
+            Self.edit(&json, "solver") { $0["friction_mode"] = "invalid_cone" }
         }
         XCTAssertEqual(Set(c.issues.map(\.feature)), [.plane, .solverOption])
         XCTAssertFalse(c.model.groundEnabled)

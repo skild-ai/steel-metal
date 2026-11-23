@@ -36,6 +36,7 @@ let usage = """
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
       --response <r>     serial: how contacts answer inside articulations, immediate (default) or
                          propagation
+      --max-hull-vertices <n>  serial scene folder hull vertex budget (at least 8; default retains all vertices)
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
       --no-sleep         turn free-body sleeping off
       --frames <n>       timed frames per repeat (default 120)
@@ -91,6 +92,7 @@ var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
 var contactSource = SceneContactSource.automatic
+var hullVertexBudget = SceneCompiler.defaultMaxHullVertices
 var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var perSubstep = false, profile = false, json = false, noSleep = false
@@ -147,6 +149,12 @@ while !arguments.isEmpty {
         case "propagation": response = .propagation
         default: fail("--response: immediate or propagation")
         }
+    case "--max-hull-vertices":
+        let count = int()
+        guard (8...SceneCompiler.defaultMaxHullVertices).contains(count) else {
+            fail("--max-hull-vertices must be in 8...\(SceneCompiler.defaultMaxHullVertices)")
+        }
+        hullVertexBudget = count
     case "--contacts":
         switch value() {
         case "automatic": contactSource = .automatic
@@ -209,7 +217,7 @@ func load() throws -> Workload {
         let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
         let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
         let compiled = try SceneCompiler.compile(
-            replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource))
+            replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource, maxHullVertices: hullVertexBudget))
         var workload = Workload(
             name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
             options: compiled.options, capacity: compiled.capacity,

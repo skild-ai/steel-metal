@@ -9,7 +9,7 @@ final class SteelDeviceContactPreparation {
     private struct Parameters {
         var worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity: UInt32
     }
-    private let clear, scatter, validate, prepare, resetWorlds, prefix, compact: MTLComputePipelineState
+    private let clear, scatter, validate, prepare, prefix, compact: MTLComputePipelineState
     private let pairsRank, pairsBegin, pairsInsertOld, pairsIdentify, pairsAllocate, pairsSlots, pairsRelease,
         pairsCompact: MTLComputePipelineState
     private let lookup, lookupNew, freeList: MTLBuffer
@@ -28,6 +28,20 @@ final class SteelDeviceContactPreparation {
     private var parameters: Parameters
     /// The header of the batch last prepared: [pairs kept, pairs demanded, failure bits, 0].
     private var producerHeader: MTLBuffer?
+
+    func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        let keys = keys.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
+        let live = occupied.contents().assumingMemoryBound(to: UInt32.self)
+        let stride = Int(parameters.capacity), sources = solver.model.contactShapeSources
+        for w in worlds {
+            let base = w * stride
+            forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
+                let id = base + slot
+                guard edit.affects(Int(keys[id].x), Int(keys[id].y), sources: sources) else { return }
+                solver.invalidateContactHistory(pair: id)
+            }
+        }
+    }
 
     /// What the producer's header says about a failed preparation (error bit 1: the header itself).
     var producerFailure: String {
@@ -50,12 +64,16 @@ final class SteelDeviceContactPreparation {
         }
         self.solver = solver
         let device = solver.device
+        let newtonPatchWords = solver.options.frictionModel != .steelMetal
+            ? SteelMetalSolver.frictionPatchPairStride / 4 : 0
         let constants =
-            "#define WARM_ROWS \(SteelWarmLayout.rowsPerPair)\n"
+            "#define PREP_FATAL_MASK \(solver.capacity.constraintFamilies == nil || solver.articulatedTorsionK != nil ? "0xffffffffu" : "0xffffffefu")\n"
+            + "#define WARM_ROWS \(SteelWarmLayout.rowsPerPair)\n"
             + "#define POINT_ROWS \(SteelWarmLayout.pointRowsPerPair)\n"
             + "#define CONTACT_ROWS \(SteelWarmLayout.rowsPerContact)\n"
             + "#define ANCHOR_WORDS \(SteelMetalSolver.patchFrictionAnchorStride / 4)\n"
-            + "#define CLOSURE_WORDS \(SteelMetalSolver.closureWords)\n"
+            + "#define NEWTON_PATCH_WORDS \(newtonPatchWords)\n"
+            + "#define NEWTON_WARM_NORMALS \(solver.bNewtonWarmNormals != nil ? 1 : 0)\n"
         let source = try [constants, SteelShaderResources.source("ContactHistory"),
                           SteelShaderResources.source("steel_contact_prepare")].joined(separator: "\n")
         let library = try SteelShaderResources.library(device: device, source: source, options: nil)
@@ -64,7 +82,6 @@ final class SteelDeviceContactPreparation {
         }
         prefix = try pipeline("contact_world_prefix")
         compact = try pipeline("contact_world_compact")
-        resetWorlds = try pipeline("contact_reset_worlds")
         clear = try pipeline("contact_world_clear")
         scatter = try pipeline("contact_world_scatter")
         validate = try pipeline("contact_world_validate")
@@ -134,32 +151,6 @@ final class SteelDeviceContactPreparation {
             hashCapacity: UInt32(hashCapacity))
     }
 
-    func encodeReset(
-        mask: MTLBuffer, initialQ: MTLBuffer, initialQd: MTLBuffer,
-        initialControls: MTLBuffer, into encoder: MTLComputeCommandEncoder
-    ) {
-        var sizes = SIMD8<UInt32>(
-            UInt32(solver.model.coordCount / solver.model.worldCount),
-            UInt32(solver.model.dofCount / solver.model.worldCount), UInt32(solver.model.dofCount),
-            UInt32(solver.capacity.maxContactPairsPerWorld), UInt32(solver.capacity.maxRowsPerWorld),
-            solver.linkedFlow == nil ? 0 : UInt32(solver.model.articulationCount / solver.model.worldCount), 0, 0)
-        encoder.setBytes(&sizes, length: MemoryLayout<SIMD8<UInt32>>.stride, index: 0)
-        for (index, buffer) in [
-            mask, initialQ, initialQd, initialControls, solver.bQ, solver.bQd, solver.bControls,
-            occupied, solver.bWarmStore, solver.bPatchFrictionAnchor, solver.bModel["closureWorldStart"]!,
-            solver.bModel["closures"]!, solver.bRowLambda, solver.bPositionLambda,
-        ].enumerated() {
-            encoder.setBuffer(buffer, offset: 0, index: index + 1)
-        }
-        encoder.setBuffer(solver.linkedFlow?.failed ?? solver.bRunDiagnostics, offset: 0, index: 15)
-        encoder.setBuffer(solver.linkedFlow?.suggested ?? solver.bRunDiagnostics, offset: 0, index: 16)
-        encoder.setComputePipelineState(resetWorlds)
-        encoder.dispatchThreads(
-            MTLSize(width: solver.model.worldCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(
-                width: min(64, resetWorlds.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-    }
-
     private func stagedInput(from batch: RigidContactMetalBatch) -> SteelStepContacts {
         let storage = batch.storage
         return .stream(.init(
@@ -226,14 +217,17 @@ final class SteelDeviceContactPreparation {
                 identities, slots, keys, reserved, lookup, lookupNew, historyState, errors,
             ])
             dispatch(pairsIdentify, worldCount * capacity)
+            let warmNormals = solver.bNewtonWarmNormals ?? solver.bWarmStore
             bind([
                 counts, sourcePairs, storage.pairShapes, identities, reserved, occupied, keys,
                 solver.bWarmStore, solver.bPatchFrictionAnchor, historyState, freeList, errors,
+                solver.bFrictionPatches, warmNormals,
             ])
             dispatchWorldGroups(pairsAllocate)
             bind([
                 counts, sourcePairs, storage.pairContactCounts, storage.pairFeatures, identities,
                 slots, occupied, features, solver.bWarmStore, solver.bPatchFrictionAnchor, errors,
+                solver.bFrictionPatches, warmNormals,
             ])
             dispatch(pairsSlots, worldCount * capacity)
             bind([historyState, reserved, occupied, errors])
@@ -267,6 +261,8 @@ final class SteelDeviceContactPreparation {
             }
             encoder.setBuffer(lookup, offset: 0, index: 21)
             encoder.setBuffer(historyState, offset: 0, index: 22)
+            encoder.setBuffer(solver.bFrictionPatches, offset: 0, index: 23)
+            encoder.setBuffer(solver.bNewtonWarmNormals ?? solver.bWarmStore, offset: 0, index: 24)
             dispatch(validate, solver.model.worldCount)
             dispatch(prepare, solver.model.worldCount)
         }

@@ -24,7 +24,7 @@ All commands run from the repository root.
 swift build -c release --product SteelC
 
 # 2. Create the virtual environment (python/.venv is git-ignored) and install the package in
-#    editable mode with mlx, numpy and pytest: examples and scripts then run from any directory
+#    editable mode with mlx, numpy and pytest: scripts then run from any directory
 #    without PYTHONPATH (the package finds this checkout's .build/release/libSteelC.dylib)
 uv venv python/.venv
 uv pip install --python python/.venv/bin/python -e python mlx numpy pytest
@@ -34,10 +34,6 @@ cd python && .venv/bin/python -m pytest -q
 
 # Optional: the viewer hook (steel_metal.viewer), built from the Viewer package
 swift build -c release --package-path Viewer --product SteelViewerC
-
-# Examples
-python/.venv/bin/python python/examples/push_box_urdf.py     # a URDF arm pushing a box, by joint name
-python/.venv/bin/python python/examples/push_box.py
 
 # 4. Run the coupling benchmark
 .venv/bin/python bench.py
@@ -90,14 +86,7 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
   colliders, per-world contact pair capacity, branch and snapshot replay, per-world friction).
 - `tests/test_names.py`: joint and link names, layout, named views and targets, `load` (a typed
   `NotAvailableError` until the native importer is wired) and Python importers.
-- `tests/test_controllers.py`: `examples/push_box.py` (an arm pushes a box by keyframes) and the
-  scripted, numpy and MLX controllers of `examples/controllers.py` on the quadruped.
-
-## Examples
-
-- `examples/push_box.py [--view]`: a keyframed arm sweeps a box, addressed by joint name.
-- `examples/controllers.py [scripted|numpy|mlx] [--view]`: three external controllers on the
-  same `Sim` API.
+- `tests/test_controllers.py` covers keyframed arm motion and scripted, NumPy and MLX quadruped control.
 
 ## Benchmark
 

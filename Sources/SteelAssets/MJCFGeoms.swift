@@ -6,7 +6,7 @@ extension MJCFBuilder {
     static let geomAttributes: Set<String> = [
         "name", "class", "type", "size", "pos", "quat", "axisangle", "euler", "xyaxes", "zaxis", "fromto", "mesh",
         "rgba", "material", "friction", "contype", "conaffinity", "condim", "density", "mass", "group", "margin",
-        "gap", "solref", "solimp", "priority", "solmix",
+        "gap", "adhesion", "solref", "solimp", "priority", "solmix",
     ]
 
     struct GeomShape {
@@ -60,9 +60,7 @@ extension MJCFBuilder {
             return GeomShape(geometry: .box(halfExtents: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "ellipsoid":
             let s = try size(3)
-            report.convert(a.path, "type", "ellipsoid collides as the hull of 62 surface points")
-            return GeomShape(
-                geometry: .convexHull(try Self.ellipsoidHull(SIMD3(s[0], s[1], s[2]))), pose: pose, mesh: nil)
+            return GeomShape(geometry: .ellipsoid(radii: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "mesh":
             guard let name = a.string("mesh") else {
                 throw AssetImportError.missingAttribute(file: file, element: a.path, attribute: "mesh")
@@ -160,6 +158,9 @@ extension MJCFBuilder {
         var s = SceneDescription.Shape(name: name, body: body, pose: shape.pose, geometry: shape.geometry)
         if let f = try a.numbers("friction"), let slide = f.first { s.material.friction = slide }
         let condim = try a.number("condim") ?? 3
+        if a.values["condim"] != nil, let dim = Int(exactly: condim), dim == 3 || dim == 4 || dim == 6 {
+            s.material.contactDimension = dim
+        }
         if condim > 3, let f = try a.numbers("friction"), f.count >= 2 {
             s.material.torsionalFriction = f[1]
             s.material.rollingFriction = f.count >= 3 && condim > 4 ? f[2] : 0
@@ -167,7 +168,15 @@ extension MJCFBuilder {
             report.convert(path, "condim", "frictionless contact (condim 1) collides with friction 0")
             s.material.friction = 0
         }
-        if let margin = try a.number("margin") { s.gap = max(margin, 0) }
+        // As Newton's import_mjcf: gap is the detection distance, margin the surface offset.
+        if let gap = try a.number("gap") { s.gap = max(gap, 0) }
+        if let margin = try a.number("margin") { s.surfaceMargin = margin }
+        if let force = try a.number("adhesion") {
+            guard force >= 0 && force <= Double(Float.greatestFiniteMagnitude) / 2 else {
+                throw a.invalid("adhesion", "must be finite and non-negative [N]")
+            }
+            s.adhesion = force
+        }
         s.color = color
         if let mesh = shape.mesh {
             s.visible = false
@@ -177,17 +186,4 @@ extension MJCFBuilder {
         scene.shapes.append(s)
     }
 
-    /// The hull of 62 points on an ellipsoid (6 latitudes x 10 longitudes and the poles).
-    static func ellipsoidHull(_ r: SIMD3<Double>) throws -> ConvexHull {
-        var points: [SIMD3<Float>] = [SIMD3(0, 0, Float(r.z)), SIMD3(0, 0, Float(-r.z))]
-        for i in 1...6 {
-            let theta = Double.pi * Double(i) / 7
-            for k in 0..<10 {
-                let phi = 2 * Double.pi * Double(k) / 10
-                points.append(
-                    SIMD3<Float>(SIMD3(r.x * sin(theta) * cos(phi), r.y * sin(theta) * sin(phi), r.z * cos(theta))))
-            }
-        }
-        return try ConvexHullBuilder.hull(of: points)
-    }
 }

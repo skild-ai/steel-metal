@@ -16,7 +16,7 @@ public enum SteelContactStorage: Sendable {
 /// Bucket bodies once: scanning all replicas separately for each world made
 /// even one-body environment construction quadratic in environment count.
 func steelInternalPairs(
-    model: SteelModel, response: [Bool],
+    model: SteelModel, response initialResponse: [Bool],
     storage: SteelContactStorage
 )
     -> (a: [Int32], b: [Int32], worldStart: [Int32])
@@ -24,6 +24,7 @@ func steelInternalPairs(
     var a: [Int32] = [], b: [Int32] = []
     var starts = [Int32](repeating: 0, count: model.worldCount + 1)
     guard storage == .compatible else { return (a, b, starts) }
+    let response = initialResponse
     var worldBodies = [[Int]](repeating: [], count: model.worldCount)
     for body in 0..<model.bodyCount where model.bodyShape[body] != .none {
         worldBodies[Int(model.bodyWorld[body])].append(body)

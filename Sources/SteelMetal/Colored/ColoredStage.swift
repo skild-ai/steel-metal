@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import SteelCollision
 
 /// A stage of the colored (single-world latency) step, in dispatch order.
 ///
@@ -132,6 +133,8 @@ enum ColoredStepCode {
     /// refresh stage's one threadgroup and of the grid's prefix sum.
     static let solveThreads = 256
     static let wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
+    /// Contact-order runs one refresh worker can keep in registers.
+    static let refreshRunsPerThread = 2
     /// Passes of the body-pair reduction.
     static let reducePasses = 8
 
@@ -162,7 +165,7 @@ enum ColoredStepCode {
 
     static let macros: [String: UInt32] = [
         "solve_threads": UInt32(solveThreads), "wide_threads": UInt32(wideThreads),
-        "refresh_threads": UInt32(refreshThreads),
+        "refresh_threads": UInt32(refreshThreads), "refresh_runs_per_thread": UInt32(refreshRunsPerThread),
         "offset_threads": UInt32(gridOffsetThreads), "reduce_passes": UInt32(reducePasses),
         "part_open": SolvePart.open.rawValue, "part_joints": SolvePart.joints.rawValue,
         "part_close": SolvePart.close.rawValue,
@@ -215,20 +218,29 @@ public struct ColoredShaders {
 
     /// The source of a stage: the shared header followed by the stage's files.
     public func source(of stage: ColoredStage) throws -> String {
-        var headers = ["ContactHistory", "ContactGeometry"]
+        var headers = ["ContactHistory", "ContactGeometry", "FrictionAnchorHistory"]
         if stage.sourceFiles.contains("Prepare.metal") {
             headers += ["SleepPolicy", "ContactReduction", "SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("ContactReduction") }
+        if stage.sourceFiles.contains("Solve.metal") { headers += ["ContactCone", "GyroscopicVelocity"] }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
             files.append("ReductionKey.metal")
         }
-        let source = try headers.map(SteelShaderResources.source) + (files + stage.sourceFiles).map(Self.read)
+        var source = try headers.map(SteelShaderResources.source)
+        if constants["HAS_CURVED"] == 1, stage.sourceFiles.contains("NarrowPhase.metal") {
+            source.append(try convexQueryMetalSource())
+        }
+        source += try (files + stage.sourceFiles).map(Self.read)
         return source.joined(separator: "\n")
     }
 
     public func function(_ stage: ColoredStage, device: MTLDevice) throws -> MTLFunction {
+        try function(stage, kernel: stage.kernel, device: device)
+    }
+
+    func function(_ stage: ColoredStage, kernel: String, device: MTLDevice) throws -> MTLFunction {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         // Fast math is always on for this backend.
@@ -244,7 +256,7 @@ public struct ColoredShaders {
         } catch {
             throw ColoredShaderError.compile(stage: stage, message: "\(error)")
         }
-        guard let function = library.makeFunction(name: stage.kernel) else {
+        guard let function = library.makeFunction(name: kernel) else {
             throw ColoredShaderError.missingKernel(stage)
         }
         return function

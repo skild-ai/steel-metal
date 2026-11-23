@@ -14,8 +14,19 @@ static inline ReductionKey colored_reduction_key(const device float4* contacts,
         const float4 q = poses[P_BODY + uint(reference) * 2u + 1u];
         origin = poses[P_BODY + uint(reference) * 2u].xyz - rotate(q, Bodies{scene_f}.centre_local(reference));
     }
-    return contact_reduction_key(ManifoldWitness{c0, c1.xyz}, origin, ga, gb, contacts[MAXC * 5u + contact].z,
-                                 F_BP_CELL);
+    ReductionKey key = contact_reduction_key(
+        ManifoldWitness{c0, c1.xyz}, origin, ga, gb, contacts[MAXC * 5u + contact].z, F_BP_CELL);
+#if TORS
+    // The torsion budget uses the normal and sliding impulses across the patch.
+    // Keep a footprint for each contributing collider pair, including adjacent
+    // leaves that share a body and material but support the grasp in different places.
+    if (contacts[contact * 5u + 3u].w > 0.0f) {
+        constexpr uint colliderGroup = 1u << 31;
+        key.group.x = colliderGroup | min(ids.words.y, ids.words.z);
+        key.group.y = colliderGroup | max(ids.words.y, ids.words.z);
+    }
+#endif
+    return key;
 }
 
 // Raw contacts are dead after sorting. Their buffer holds one key and a survivor flag per row.

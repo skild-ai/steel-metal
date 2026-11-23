@@ -71,7 +71,7 @@ def test_invalid_step_inputs(sim):
     with pytest.raises(sm.InvalidArgumentError):
         sim.step(substeps=0)
     with pytest.raises(sm.InvalidArgumentError, match="reset mask"):
-        sim.reset(np.ones(WORLDS + 1, bool))
+        sim.reset(np.ones(WORLDS + 2, bool))
     with pytest.raises(sm.InvalidArgumentError, match="must be finite"):
         sim.set_state(np.full((WORLDS, LINKS), np.nan, np.float32))
     with pytest.raises(sm.InvalidArgumentError, match="q has"):
@@ -87,6 +87,17 @@ def test_closed_sim_rejects_calls():
         sim.joint_q.numpy()
 
 
-def test_model_beyond_metal_limits():
-    with pytest.raises(sm.UnsupportedModelError, match="joint count 33"):
-        sm.Sim(sm.pendulum_chain(33), worlds=1)
+def test_model_above_former_256_dof_limit():
+    count = 257
+    links = [sm.Link(parent=i - 1, joint="prismatic", axis=(1, 0, 0), mass=1,
+                     inertia=(1, 1, 1), armature=1) for i in range(count)]
+    model = sm.Model(gravity=(0, 0, 0)).add_articulation(links)
+    with sm.Sim(model, worlds=1, dt=0.01, preset="newton") as sim:
+        # Each joint carries its subtree mass under a common unit acceleration.
+        effort = sim.joint_torque.numpy()[0]
+        effort[:] = np.arange(count, 0, -1)
+        effort[0] += 1  # root rotor
+        sim.step(2)
+        rate = sim.joint_qd.numpy()[0]
+        np.testing.assert_allclose(rate[0], 0.02, atol=2e-4)
+        np.testing.assert_allclose(rate[1:], 0, atol=2e-4)

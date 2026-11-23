@@ -6,6 +6,17 @@ import SteelCore
 import Darwin
 
 final class SteelSerialPackingTests: XCTestCase {
+    func testFactorRowStorageCountsOnlyEndpointsInOneWorld() throws {
+        let body = SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: .zero)
+        for (articulations, entries, width) in [([body], 6, 8), ([body, body], 12, 16)] {
+            let model = SteelModel(articulations: articulations, worlds: 2)
+            let solver = try SteelMetalSolver(model: model, options: .newtonSteel)
+            XCTAssertTrue(solver.factorRows)
+            XCTAssertEqual(solver.longestFactorRow, entries)
+            XCTAssertEqual(solver.rowBlockDofs, width)
+        }
+    }
+
     func testLargeNewtonFactorWorldsSelectLaneLayout() throws {
         var model = SteelModel(
             articulations: [SteelChainTests.chain(links: 25)], worlds: 1024, gravity: .zero)

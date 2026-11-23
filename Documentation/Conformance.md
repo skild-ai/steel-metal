@@ -1,7 +1,7 @@
 # Conformance: replaying Newton's goldens
 
 The `SteelScene` target compiles a scene folder (read by `SteelSceneIO`) into the Steel solver model,
-and `Tests/SteelSceneTests` replays every golden of `Conformance/golden` (Conformance/README.md)
+and `Tests/SteelNewtonSceneTests` replays every golden of `Conformance/golden` (Conformance/README.md)
 through it on the CPU oracle and on Metal. Newton is the spec: a replay that leaves the tolerances of
 `Conformance/tolerances.json` is a difference to explain, never a tolerance to widen.
 
@@ -9,7 +9,7 @@ through it on the CPU oracle and on Metal. Newton is the spec: a replay that lea
 
 ```bash
 swift build --build-tests
-swift test --filter SteelSceneTests          # about 20 s on an M-series Mac
+Tools/gpu_lock.sh swift test --filter SteelNewtonSceneTests
 ```
 
 The goldens are read in place (`Conformance/golden/<scene>`, located from the test file's
@@ -21,7 +21,7 @@ GOLDEN box_drop [Metal serial] rows 0...240: FAIL; first out of tolerance: body_
 
 | Test class | What it does |
 | --- | --- |
-| `GoldenReplayTests` | Free-running replay of every golden on `SteelCPUSolver` and on `SteelMetalSolver` (`.serial`): start from row 0, step with the golden's `dt` (1/240 s) and `iterations` (12), apply the golden's events, compare joint_q, joint_qd, body_q, body_qd with `trajectory.bin` at every row up to the scene's `horizon` against its `accumulated` tolerances. Metrics are those of `check_golden.diff_series` (body_q is Newton's body frame, body_qd the COM velocity; quaternion coordinates in joint_q are compared up to sign). |
+| `GoldenReplayTests` | Free-running replay of every golden on `SteelCPUSolver` and on `SteelMetalSolver` (`.serial`): start from row 0, step with the golden's recorded timestep and iteration budget, apply the golden's events, compare joint_q, joint_qd, body_q, body_qd with `trajectory.bin` at every row up to the scene's `horizon` against its `accumulated` tolerances. Metrics are those of `check_golden.diff_series` (body_q is Newton's body frame, body_qd the COM velocity; quaternion coordinates in joint_q are compared up to sign). |
 | `GoldenOneStepTests` | Teacher-forced replay of the contact-free goldens (`chain`, `chain_limits_drive`): golden row k, one step, compared with row k + 1 against the `one_step` tolerances. Localizes a difference to one step. |
 | `ResetReplayTests` | Reset correctness by bitwise replay on Metal (RESET.md): `reset_worlds` stepped with and without restoring worlds 1 and 3 after step 120. |
 | `SceneCompilerTests` | The compiler's mapping and every rejection, on the goldens and on edited copies of their `scene.json` (edited in memory). Includes a bitwise check that world 0 of the 4-world `multi_world` batch equals the same world compiled alone (Metal serial). |
@@ -31,19 +31,20 @@ A replay that fails because of a diagnosed solver difference is recorded with
 test log, and the test fails loudly as soon as the solver matches Newton (the expectation is then
 unmet). The reasons are the `Known` strings in `GoldenReplayTests.swift`, keyed D1 to D6 below.
 
-Reset events: Steel has no per-world history reset (see "Reset"), so the golden replays restore the
-reset worlds by writing their initial joint state only. Newton measured the history leak of that
-shortcut at 9.9e-7 m / 3.8e-4 m/s (RESET.md), below the `reset_worlds` tolerances; the bitwise
-reset tests are where the missing history reset shows.
+Both oracle and Metal replays restore the selected worlds’ coordinates and clear those worlds’
+solver history at each recorded reset. `ResetReplayTests` also compares the selected worlds
+with a fresh run and the other worlds with an uninterrupted run, bit for bit.
 
-## Status
+## Current replay status
+
+See the [qualification summary](NewtonFeatureParity.md#accuracy-and-workload-qualification) for mechanism accuracy, workload coverage and known limits.
 
 **Update (ws/friction):** the preset now also selects Newton's `fixed_normal` friction with persistent
 friction patches (D6 closed), Steel's rebound target for restitution, and Newton's free-root
 integration (explicit angular damping after the pose update and the first-order rotation update, D5
 closed); the built-in box-plane collision emits corners in Newton's order. Result on CPU and Metal
-serial: every free-running golden passes; `floating_base_propagation` is an unsupported-configuration
-check (below); the one-step replays of
+serial: every free-running serial golden passes. The colored backend replays
+`floating_base_propagation` and `driven_four_bar` directly from their exported folders. The one-step replays of
 `chain` / `chain_limits_drive` keep their expected failures. Documentation/Friction.md has the friction
 inventory and the new friction goldens (`box_slide`, `box_slide_point`, `box_slide_shared`,
 `box_spin`, `incline_combine`, `bounce`).
@@ -51,9 +52,9 @@ inventory and the new friction goldens (`box_slide`, `box_slide_point`, `box_sli
 | Golden | CPU | Metal serial | Max over horizon (CPU) |
 | --- | --- | --- | --- |
 | `box_drop` | pass | pass | body_pos 9.5e-8 m (was 3.2e-6 > 2e-6 at step 49) |
-| `multi_world` | pass | pass | body_pos 2.4e-6 m (was 2.6e-4 at step 41) |
-| `floating_base` | pass | pass | body_pos 1.7e-6 m (was 5.1e-5 > 5e-5 at step 33) |
-| `floating_base_propagation` | unsupported | unsupported | asks for `solve_mode="colored"`, which steel-metal does not run: the compiler rejects it (below) |
+| `multi_world` | pass | pass | body_pos 1.08e-5 m at step 49 on Newton `8e248b6` |
+| `floating_base` | pass | pass | body_pos 1.13e-5 m at step 120 on Newton `8e248b6` |
+| `floating_base_propagation` | reference | colored configuration | Native Metal colored passes the 120-step CPU reference (below). |
 | others (`chain`, `chain_limits_drive`, `incline_*`, `reset_worlds`, friction goldens) | pass | pass | |
 
 How the remaining causes were isolated (experiments, not kept as tests): `box_drop` replayed against a
@@ -67,65 +68,6 @@ of the free-root damping `d dt w`; moving the damping after integration (D5) clo
 error started at the first leg contact (5.8e-5 m > 5e-5 at step 52, identical on CPU and Metal, also
 with point friction), while the same contacts under the immediate response matched: the difference is
 in the propagation sweep and was not isolated.
-
-**Update (ws/parity):** the compiler now starts from `SteelOptions.newtonSteel` (semi-implicit Euler,
-no diagonal load, Steel's bias without impact targets, speed-aware limit gate, no warm start) and
-maps `articulated_contact_response="propagation"`. With it `chain`, `chain_limits_drive`,
-`incline_stick`, `incline_slip` and `reset_worlds` pass on CPU and Metal; `box_drop`, `floating_base`,
-`multi_world` and `floating_base_propagation` remain expected failures with updated reasons, and the
-masked reset `resetHistory(worldMask:)` passes the bitwise test. See Documentation/Modes.md. The
-table below is the state before that change.
-
-
-Steel goldens of Newton `a7a32688` (Conformance/README.md); Steel of this branch. "First" is the first
-step and metric that leaves tolerance, with the error and the tolerance. CPU and Metal agree to the
-digits shown unless both are given.
-
-| Golden | Horizon | CPU | Metal serial | First out of tolerance | Max over horizon | Cause |
-| --- | --- | --- | --- | --- | --- | --- |
-| `box_drop` | 240 | fail (expected) | fail (expected) | body_lin_vel, step 48: 1.89 m/s > 5e-4 | body_pos 3.6e-6 m; body_lin_vel 1.89 m/s at step 48 only | D1 |
-| `incline_stick` | 240 | fail (expected) | fail (expected) | body_lin_vel, step 4: 9.8e-3 > 5e-3 | body_pos 1.6e-6 m; lin vel 9.8e-3 at step 4 only | D1 |
-| `incline_slip` | 240 | **pass** | **pass** | none | body_pos 1.7e-5 m (tol 1e-4); lin vel 1.0e-2 (tol 2e-2) at step 4 | (D1 within tolerance) |
-| `chain` | 240 | fail (expected) | fail (expected) | joint_qd, step 2: 1.5e-3 > 1e-3 | body_pos 1.3e-2 m, joint_qd 1.05 rad/s at step 240 | D2, D4 |
-| `chain_limits_drive` | 240 | fail (expected) | fail (expected) | CPU: body_pos, step 2: 4.2e-3 m > 1e-5. Metal: body_pos, step 1: 2.8e-4 m | CPU joint_qd 15.2 rad/s at step 2; Metal 22 rad/s at step 1, body_pos 5.1e-2 m | D1 (limits), D3 (Metal) |
-| `floating_base` | 120 | fail (expected) | fail (expected) | body_pos, step 1: 8.5e-5 m > 5e-5 | CPU body_pos 1.4e-2 m, Metal 1.7e-2 m (step 86) | D2 (centroidal), then D1 |
-| `floating_base_propagation` | 120 | not compiled (expected) | not compiled (expected) | compiler rejects `articulated_contact_response="propagation"` | | missing option |
-| `multi_world` | 240 | fail (expected) | fail (expected) | joint_q, step 10: 2.6e-4 > 2e-4 | body_pos 3.1e-2 m, body_rot 0.74 rad (step 133) | D2 (chains), D1 (boxes) |
-| `reset_worlds` | 240 | fail (expected) | fail (expected) | joint_qd, step 8: 1.3e-2 > 1e-2 | body_pos 1.0e-2 m (step 240) | D2, D4 (chains); boxes pass |
-
-One-step (teacher-forced) replays:
-
-| Golden | CPU | Metal | First out of tolerance | Max | Cause |
-| --- | --- | --- | --- | --- | --- |
-| `chain` | fail (expected) | fail (expected) | body_lin_vel, step 1: 1.4e-5 (Metal 1.6e-5) > 1e-5 | joint_qd 8.1e-2 rad/s in one step (step 89) | D2, D4 |
-| `chain_limits_drive` | fail (expected) | fail (expected) | CPU body_lin_vel step 1: 6.3e-5 > 5e-5; Metal body_pos step 1: 2.8e-4 > 5e-6 | joint_qd 15.2 (CPU) / 22 (Metal) rad/s | D1, D3 |
-
-No compiler mapping error remains. The first steps prove the mapping where nothing else interferes:
-free fall of `box_drop` matches to 2e-6 m for 47 steps, the first step of `chain_limits_drive`
-(two violated limits, implicit drives, initial joint velocities) matches Newton on the CPU to
-8.5e-4 rad/s out of 15 (6e-5 relative, consistent with D4; joint 0's Baumgarte recovery of -9.6 rad/s
-needs Steel's 0.2, Steel's default 0.1 would give -4.8), `incline_slip` passes over the whole
-second, and with D2 switched off (experiment below) the chains of `multi_world` and `reset_worlds`
-stay inside tolerance. The compiled initial state reproduces Newton's `bodies.q`, twists, joint_q
-and joint_qd of every golden (`testGoldensCompileAndReproduceInitialBodies`).
-
-How the causes were isolated (experiments run on modified copies of the compiled model; not kept as tests):
-
-- Disabling Steel's kinetic drift (by giving the passive dofs an unreachable finite velocity limit,
-  which takes them out of `scalarKineticArticulations`) brings `chain` from 1.05 to 0.046 rad/s and
-  from step 2 to step 16, the `multi_world` chains inside tolerance, and `reset_worlds` from step 8 to
-  step 99 (joint_q 1.02e-4 against 1e-4).
-- The remaining one-step error of `chain` from rest, (-2.2, 2.6, 3.0, -5.7)e-5 rad/s, equals the
-  difference between solving `H` and `H + 1e-5 diag(H)` in float64 to two digits; Newton's step is
-  within 4e-7 of the float64 solution of `H` (computed with numpy from scene.json).
-- `box_drop` at the landing step: positions agree to 5e-8 m, Newton's velocity is -1.893 m/s, Steel's
-  -1.2e-7 m/s. One step later both rest.
-- `floating_base`, step 1 in free flight: rotation and joint coordinates agree to 1e-7, the torso
-  height differs by 8.5e-5 m = g dt^2 / 2.
-- Steel's `patchWrenchContacts` on or off changes no golden result by more than 1e-6 (the goldens
-  do not discriminate D6).
-- CPU vs Metal on the first step of `chain_limits_drive` with limits removed and only `ke`: 8.2 vs
-  10.7 rad/s; with neither drives nor limits the two agree to 4e-4.
 
 ## Diagnosed differences
 
@@ -216,36 +158,66 @@ Steel paths to `Sources/SteelMetal/`.
   1e-6; the incline boxes match to 1.6e-6 m). A golden with a box tipping on an edge or a sliding
   patch under torque would be needed to tell them apart.
 
-### Unsupported configuration: `floating_base_propagation`
+### The two remaining one-step chain comparisons
 
-`floating_base_propagation` uses `articulated_contact_response="propagation"` with
-`solve_mode="colored"` (which Newton's CPU path runs as the serial propagation sweep). steel-metal
-runs the serial sweep on a compiled model; the colored step runs scene folders directly
-(Documentation/Colored.md). The scene compiler therefore rejects the scene with
-`SceneCompileError.unsupported` (`SceneFeature.solverOption` at `solver.solve_mode`) instead of
-replaying it on the serial sweep: `GoldenReplayTests.testFloatingBasePropagationIsUnsupported` checks
-that, and the CPU and Metal replays of this golden were removed. Serial + propagation has no Newton
-golden as a result; a golden recorded with `solve_mode="serial"` would replace this check.
+The CPU and Metal tests for `chain` and `chain_limits_drive` are strict expected failures at a
+joint-rate tolerance of 1e-5 rad/s. Each starts a single substep from Newton's saved coordinates
+and rates. Across all 240 single-step comparisons on the final release build, the largest
+passive-chain joint-rate errors were 2.03e-5 rad/s on CPU and 3.15e-5 rad/s on serial Metal.
+For the driven chain they were 5.91e-5 and 5.25e-5 rad/s, respectively. The first failing
+metric on the passive Metal run was body angular velocity at step 93 (1.19e-5 rad/s).
+Separate assertions keep the angular-rate residual bounded and preserve the original tolerances
+for every other measured quantity. Both free-running trajectories pass their accumulated bounds.
+
+A controlled CPU comparison against Newton revision `8e248b6` isolated the leading residual.
+Both calculations used the same initial rates, Newton generalized force and double-precision
+linear solve. For the driven step both imposed the first joint's identical binding upper-limit
+velocity. Changing only the Float32 mass matrix gave these maximum joint-rate errors relative
+to Newton's saved result.
+
+| Case | Newton matrix | Steel CPU matrix | Actual Steel CPU step |
+| --- | ---: | ---: | ---: |
+| Passive chain, step 87 | 6.69e-7 rad/s | 1.24e-5 rad/s | 1.43e-5 rad/s |
+| Limited driven chain, step 1 | 5.85e-6 rad/s | 6.14e-5 rad/s | 5.91e-5 rad/s |
+
+The largest matrix-entry difference was 2.98e-8 in each case. Steel's CPU solver accumulates
+inertia around subtree centres of mass. Newton's CPU reference accumulates spatial inertia
+about the articulation origin. The passive matrix had condition number 954, the driven matrix
+130. The Metal residuals are measured by their own tests. The matrix substitution above isolates
+the CPU path only.
+
+A CPU prototype matched Newton’s quaternion operations in forward kinematics, projected
+origin-frame inertia in Newton’s six-term order, and used its unscaled Cholesky factorization.
+Across all 240 one-step comparisons per fixture, the maximum joint-rate error fell to
+2.86e-6 rad/s for the passive chain and 2.68e-6 rad/s for the driven chain. Every original
+one-step and free-running tolerance passed. The prototype selected the existing COM-based,
+equilibrated solve for a 50 km translation, nearly coincident hinge modes, their combination
+and a long lever with low rotational inertia. Each control reproduced the existing solver’s
+joint velocities bit for bit over 32 steps. In 24 paired ABBA timing rounds, the complete
+Newton CPU step was slower by a median 6.48% on the passive chain (middle half 4.57–10.51%)
+and 3.97% on the driven chain (1.84–6.87%). The production CPU solver retains its COM-based
+mass assembly and equilibrated factorization.
+
+### Floating-base colored propagation
+
+`GoldenReplayTests.testFloatingBaseColoredPropagation` runs the colored Metal backend with
+detection every substep. It compares joint coordinates, rates, GPU body poses and COM twists
+published by the solver against the pinned Newton CPU trajectory. The test uses the
+existing 120-step tolerances. The CPU reference implements serial-order propagation for this
+configuration. CUDA color-order agreement requires a separate reference. The serial-only
+compiler continues to report an explicitly colored scene at `solver.solve_mode`.
 
 ## Reset
 
-`ResetReplayTests` steps `reset_worlds` on Metal (serial) twice: run A without reset, run B
-restoring worlds 1 and 3 to their initial joint state after step 120. Required (RESET.md): B's reset
-worlds at rows 120 + i equal A's rows i bitwise, and B's other worlds equal A bitwise. Two runs
-without reset are bitwise equal (checked first). `SteelMetalSolver` has no per-world history reset,
-so each available operation fails one of the two requirements:
+The Metal masked-reset test restores worlds 1 and 3 after step 120. It compares their next
+120 steps bitwise with a fresh episode and compares worlds 0 and 2 bitwise with uninterrupted
+execution. Two partial reset operations serve as negative controls for this fixture.
 
-| Restore | Reset worlds replay their first 120 steps | Untouched worlds equal the run without reset |
+| Operation after restoring selected coordinates | Selected worlds replay | Other worlds continue |
 | --- | --- | --- |
-| state write + `upload` (history kept) | **no**: first differing row 121, max 2.9e-5 (expected failure) | yes, bitwise |
-| state write + `upload(resetSolverHistory: true)` | yes, bitwise | **no**: first differing row 121, max 2.9e-5 (expected failure) |
-
-The leak is the friction-patch anchor and warm-start history of the box/slab contacts
-(`bPatchFrictionAnchor`, `bWarmStore`, `bRowLambda`, `bPositionLambda`). Needed: a masked history
-reset (`resetHistory(worldMask:)` on `SteelMetalSolver` and `SteelCPUSolver`, Newton's
-`world_count + 1` mask layout, RESET.md section 3). A device kernel for it exists only inside the
-resident external-contact domain (`SteelDeviceContactPreparation.encodeReset`, used by
-`SteelResidentSolver`), which needs a contact producer this repository does not have.
+| Upload coordinates and preserve solver history | Different | Bitwise equal |
+| Upload coordinates and clear every world's history | Bitwise equal | Different |
+| Upload coordinates and call `resetHistory(worldMask:)` for the selected worlds | Bitwise equal | Bitwise equal |
 
 ## The compiler
 
@@ -259,42 +231,19 @@ Newton's coordinate layout, so the replays read `newtonJointQ`, `newtonJointQd`,
 `newtonBodyStates` and `write(newtonJointQ:jointQd:into:)` unchanged. The golden replays, their
 tests and this folder are part of the separable Newton interop set listed in Assets.md.
 
-| Scene | Steel | Notes |
-| --- | --- | --- |
-| joint types | PRISMATIC 0 -> 0, REVOLUTE 1 -> 1, BALL 2 -> 4, FIXED 3 -> 2, FREE 4 -> 3 (root only); D6 with one dof -> revolute/prismatic, with none -> fixed | |
-| articulations | trees derived from the joints (articulation -1 marks a loop closure); several world-rooted trees in one Newton articulation compile as separate trees | |
-| loop joints (articulation -1) | BALL -> ball closure, FIXED -> weld closure (`restRotation = X_p.q X_c.q^-1`) | |
-| `joints.q`, `joints.qd` | `initialQ`, `initialQd` per world | without `joints.qd`: free-root twists |
-| inertia | principal moments; a tensor with off-diagonal terms rotates the body frame onto its principal axes and re-expresses `X_p`, `X_c`, `com` and shape frames; `CompiledScene.principalRotation` maps body poses back | diagonal tensors keep the frame exactly |
-| limits | `enable_joint_limits` gates; `|bound| >= 1e10` (Newton `MAXVAL`) is unlimited, anything smaller a real limit | 1-dof joints |
-| velocity limits | `enable_joint_velocity_limits` gates; `<= 0` or `>= 1e6` (`JOINT_VELOCITY_LIMIT_UNSET`) unlimited | 1-dof joints |
-| drives | `ke`, `kd`, `target_q` (coordinate layout), `target_qd`; augmented: effort `<= 0` or `>= 1e5` -> unbounded implicit drive; `drive_mode="rows"`: finite effort -> bounded drive row | Steel ignores `target_mode` |
-| passive spring / damping | `passiveStiffness` (rest 0 only), `passiveDamping` | |
-| shapes | built-in contacts when exact (sphere, capsule, box at the body origin, static shapes, the identity plane as the analytic ground); otherwise SteelCollision's producer: every shape a collider (hulls for cylinders, meshes and convex meshes, planes as static boxes), Newton groups, worlds and filters passed through (Assets.md, "Compiling") | group-0 shapes ignored |
-| contact gap | `contactMargin = 2 * gap` (Newton sums the two shapes' gaps) | |
-| worlds | `worlds.count` replicas of world 0's topology; every per-joint, per-dof and per-body value written per world; identical world-specific static shapes shared | |
-| damping | free-root `angular_damping` -> `SteelOptions.angularDamping`; `authoredAngularDamping = 0` | |
-| solver options | `iterations`, `velocity_iterations`, `baumgarte` (0.2), `contact_regularization` (0), `cfm`, `relaxation`, `restitution_velocity_threshold`, `contact_speculative_scale` (1), `velocity_limit_activation_fraction` (0), `update_mass_matrix_interval`, sleeping (0.05 m/s, 0.15 rad/s, `ceil(0.5 s / dt)` steps), depenetration cap unbounded (1e6 m/s) | each Steel default that differs from Steel's is written explicitly |
+The export retains Newton’s coordinate, velocity, body and shape indexing. Serial import can
+rotate off-diagonal body inertias into principal axes and convert the resulting body poses back
+to the source frame. Both import routes carry joint frames, rest coordinates and per-world
+attributes. Strict import reports unsupported combinations with their source field. The feature
+comparison lists supported joints, material and contact generation routes, world layouts,
+live edits and construction restrictions. [Newton feature comparison](NewtonFeatureParity.md)
 
-### Rejected scene features
+## Limits of the recorded trajectories
 
-The table of `SceneFeature`s, with what lenient mode does for each, is in Documentation/Assets.md
-("Rejected features"). On top of the compiler's, the adapter reports Newton-only features:
-non-default Steel options without an Steel counterpart and unknown options (`solverOption`),
-`condim >= 4` and `torsion_radius` (`contactMaterial`), an augmented drive with a finite effort
-below 1e5 (`driveEffortLimit`), `enable_joint_friction` (`jointFriction`), a global (world -1)
-body or joint in a multi-world scene (`worlds`). `SceneCompilerTests` pins the built-in mapping
-(it compiles with `contacts: .builtIn`); the producer path is covered by
-`SteelSceneTests/SceneDescriptionCompileTests` and the 42-scene coverage.
+The CPU goldens cover the listed scenes, settings and horizons. The pinned four-bar uses a ball
+closure. Further configurations, such as the upstream breakable weld, need independent
+trajectories. A direct Newton CUDA replay is still outstanding. The colored tests compare the
+Metal solver with pinned Newton CPU output, which uses serial-order propagation.
 
-## Not verified
-
-- Compiler features no golden exercises are covered by unit tests of the mapping only, not by a
-  Newton trajectory: ball joints, loop closures, prismatic and D6 joints, spheres, static spheres and
-  capsules, restitution, velocity limits, `drive_mode="rows"`, passive springs, sleeping, principal
-  axis rebasing (checked for frame consistency, not against Newton dynamics), lenient approximations.
-- The Newton contact arrays in `trajectory.bin` are not replayed through Steel's external contact
-  stream; collision and solve differences are separated by the experiments above, not by a
-  contact-for-contact replay.
-- D5 and D6 are argued from the sources, not isolated by a measurement.
-- Newton's colored mode is not replayed: steel-metal does not run it.
+The replay regenerates contact witnesses from each scene. It measures combined collision and
+solver behavior. External-contact tests exercise prescribed witnesses independently.

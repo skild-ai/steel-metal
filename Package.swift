@@ -26,7 +26,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "SteelCore"),
-        .target(name: "SteelMetal", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
+        .target(name: "SteelMetal", dependencies: ["SteelCore", "SteelCollision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
@@ -74,7 +74,7 @@ let package = Package(
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
         .target(
             name: "SteelC",
-            dependencies: ["CSteel", "SteelCore", "SteelMetal", "SteelCollision", "SteelScene", "SteelAssets"],
+            dependencies: ["CSteel", "SteelCore", "SteelMetal", "SteelCollision", "SteelScene", "SteelAssets", "SteelSceneIO", "SteelNewtonScene"],
             path: "Sources/SteelC/Swift"),
         // Compiler tests on native descriptions.
         .testTarget(

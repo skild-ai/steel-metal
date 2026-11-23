@@ -18,6 +18,35 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
         return scene
     }
 
+    func testOnlyTheCyclicComponentUsesTheCompactTreeBudget() throws {
+        var scene = PhysicsScene(name: "open chain and closed linkage")
+        let chainCount = 144, ringCount = 48
+        for i in 0..<(chainCount + ringCount) {
+            scene.addBody(size: F3(repeating: 0.1), density: 500, friction: 0,
+                          position: .zero, shape: .sphere)
+            if i == 0 || i == chainCount { continue }
+            var joint = SceneJoint(bodyA: i - 1, bodyB: i, rA: .zero, rB: .zero)
+            if i < chainCount {
+                joint.hingeAxis = F3(0, 0, 1)
+                joint.stiffnessAng = .infinity
+            }
+            scene.joints.append(joint)
+        }
+        scene.joints.append(SceneJoint(bodyA: chainCount + ringCount - 1, bodyB: chainCount,
+                                       rA: .zero, rB: .zero))
+        let compiled = try SteelSceneCompiler.compile(from: scene)
+        let model = compiled.model
+        let chainTip = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[chainCount - 1])
+        let chainArt = Int(model.jointArticulation[chainTip])
+        XCTAssertEqual(model.articulationJointStart[chainArt + 1] - model.articulationJointStart[chainArt],
+                       Int32(chainCount))
+        for i in chainCount..<(chainCount + ringCount) {
+            let link = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[i])
+            let art = Int(model.jointArticulation[link])
+            XCTAssertLessThanOrEqual(model.articulationDofCount[art], 64)
+        }
+    }
+
     func testBudgetCutPreservesRelativeRotorInertiaAndTorqueResponse() throws {
         var scene = chain()
         scene.joints[1].armature = 0.02

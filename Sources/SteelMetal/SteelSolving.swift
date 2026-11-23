@@ -51,7 +51,7 @@ public protocol SteelSolving: AnyObject {
     /// Copies the joint coordinates, the joint rates and the time into `state`; its controls are
     /// left alone.
     func download(into state: inout SteelState)
-    /// Replaces the drive targets and the applied joint forces, keeping everything else.
+    /// Replaces drive targets, applied joint forces, and body wrenches.
     func uploadControls(_ state: SteelState) throws
     /// Replaces the whole state and clears the solver's history (warm starts, friction anchors,
     /// broken closures), for a reset.

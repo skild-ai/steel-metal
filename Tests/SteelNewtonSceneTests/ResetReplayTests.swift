@@ -1,5 +1,4 @@
 import Foundation
-import SteelNewtonScene
 import SteelCore
 import SteelNewtonScene
 import SteelMetal
@@ -29,7 +28,6 @@ final class ResetReplayTests: XCTestCase {
     /// How the replay restores the selected worlds on the plain Metal solver.
     enum Restore {
         /// Write q/qd of the selected worlds and upload, keeping every world's solver history.
-        /// This is the only per-world operation `SteelMetalSolver` offers.
         case stateOnly
         /// Write q/qd and upload with `resetSolverHistory: true`, which clears every world's history.
         case stateAndAllHistory
@@ -99,64 +97,32 @@ final class ResetReplayTests: XCTestCase {
         return result
     }
 
-    func check(_ restore: Restore, replayExpectation: String?, isolationExpectation: String?) throws {
-        let golden = try Golden("reset_worlds")
-        let compiled = try SceneCompiler.compile(golden.scene())
+    func testMaskedResetReplaysSelectedWorldsAndPreservesOtherWorlds() throws {
+        let compiled = try SceneCompiler.compile(Golden("reset_worlds").scene())
         XCTAssertEqual(compiled.worldCount, 4)
-        let a = try run(compiled, restore: nil)
-        let b = try run(compiled, restore: restore)
-        let others = Set(0..<compiled.worldCount).subtracting(resetWorlds)
+        let baseline = try run(compiled, restore: nil)
+        let repeated = try run(compiled, restore: nil)
+        let allRows = Array(0...steps), allWorlds = Set(0..<compiled.worldCount)
+        XCTAssertNil(mismatch(baseline, allRows, repeated, allRows, worlds: allWorlds, compiled: compiled),
+                     "Two uninterrupted runs must be bitwise identical")
 
-        // Sanity: the run is deterministic (two runs without reset are bitwise equal).
-        let a2 = try run(compiled, restore: nil)
-        XCTAssertNil(
-            mismatch(a, Array(0...steps), a2, Array(0...steps), worlds: Set(0..<4), compiled: compiled),
-            "Metal serial replay is not deterministic; the bitwise reset checks are meaningless")
-
-        let replay = mismatch(
-            b, Array(resetStep...steps), a, Array(0...(steps - resetStep)),
-            worlds: resetWorlds, compiled: compiled)
-        print("RESET \(restore) replay of reset worlds: " + (replay.map { "\($0)" } ?? "bitwise equal"))
-        do {
-            if let replayExpectation { XCTExpectFailure(replayExpectation, strict: true) }
-            XCTAssertNil(
-                replay,
-                "reset worlds do not replay their first \(steps - resetStep) steps bitwise: \(String(describing: replay))"
-            )
+        for restore in [Restore.stateOnly, .stateAndAllHistory, .stateAndMaskedHistory] {
+            let result = try run(compiled, restore: restore)
+            let replay = mismatch(result, Array(resetStep...steps), baseline, Array(0...(steps - resetStep)),
+                                  worlds: resetWorlds, compiled: compiled)
+            let isolation = mismatch(result, allRows, baseline, allRows,
+                                     worlds: allWorlds.subtracting(resetWorlds), compiled: compiled)
+            switch restore {
+            case .stateOnly:
+                XCTAssertNotNil(replay, "This control must detect the retained history in the selected worlds")
+                XCTAssertNil(isolation)
+            case .stateAndAllHistory:
+                XCTAssertNil(replay)
+                XCTAssertNotNil(isolation, "This control must detect the cleared history in the unselected worlds")
+            case .stateAndMaskedHistory:
+                XCTAssertNil(replay, "Selected worlds must match a fresh episode bitwise")
+                XCTAssertNil(isolation, "Unselected worlds must match uninterrupted execution bitwise")
+            }
         }
-        let isolation = mismatch(b, Array(0...steps), a, Array(0...steps), worlds: others, compiled: compiled)
-        print("RESET \(restore) untouched worlds: " + (isolation.map { "\($0)" } ?? "bitwise equal"))
-        do {
-            if let isolationExpectation { XCTExpectFailure(isolationExpectation, strict: true) }
-            XCTAssertNil(
-                isolation, "worlds without reset differ from the run without reset: \(String(describing: isolation))")
-        }
-    }
-
-    /// State write only (the per-world operation SteelMetalSolver has). Isolation holds; the replay
-    /// fails because the reset worlds keep their solver history.
-    func testMaskedResetByStateWrite() throws {
-        try check(
-            .stateOnly,
-            replayExpectation:
-                "SteelMetalSolver has no per-world history reset: the friction-patch anchors and warm-start impulses (bPatchFrictionAnchor, bWarmStore) of worlds 1 and 3 at step 120 carry into their replay (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3.",
-            isolationExpectation: nil)
-    }
-
-    /// State write plus the masked history reset: Newton's `reset(state, world_mask)`. Both the
-    /// replay and the isolation hold bitwise.
-    func testMaskedResetWithMaskedHistoryReset() throws {
-        try check(.stateAndMaskedHistory, replayExpectation: nil, isolationExpectation: nil)
-    }
-
-    /// State write plus the solver-wide history reset. The replay holds; isolation fails because
-    /// the untouched worlds lose their history too.
-    func testMaskedResetWithFullHistoryReset() throws {
-        try check(
-            .stateAndAllHistory,
-            replayExpectation: nil,
-            isolationExpectation:
-                "SteelMetalSolver.resetHistory() clears every world: worlds 0 and 2 lose their friction-patch anchors at step 120 (measured: first differing row 121, max |diff| 2.9e-5). Needs resetHistory(worldMask:) as in Conformance/RESET.md section 3."
-        )
     }
 }

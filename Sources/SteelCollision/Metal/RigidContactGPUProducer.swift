@@ -16,7 +16,7 @@ import SteelCore
 /// published poses and velocities.
 ///
 /// Ported from the collision-only path of avbd-metal's `GPUSolver`.
-public final class RigidContactGPUProducer: RigidContactMetalProducer {
+public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidContactMaterialEditing, RigidPredictiveContactProducer {
     public enum ProducerError: Error, CustomStringConvertible, Equatable {
         case noDevice
         case allocationFailed(String)
@@ -69,12 +69,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
 
     public let device: MTLDevice
     let queue: MTLCommandQueue
-    private let library: CollisionShaderLibrary
-    private let scene: PhysicsScene
+    private var library: CollisionShaderLibrary
+    private var scene: PhysicsScene
     private var policy: CollisionPairPolicy
     private var layout: ContactExportLayout
-    private let convex: ConvexGPUUpload
-    private let hierarchy: RigidBroadphaseHierarchy?
+    private var convex: ConvexGPUUpload
+    private var hierarchy: RigidBroadphaseHierarchy?
 
     public let bodyCount: Int
     public let colliderCount: Int
@@ -84,7 +84,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     public let contactPairCapacity: Int
     /// Whether any pair with a cooked hull can collide; otherwise the convex
     /// narrow-phase kernel is never dispatched.
-    public let hasPotentialHullPair: Bool
+    public private(set) var hasPotentialHullPair: Bool
     /// Speculative look-ahead of the query, seconds: contacts are kept when
     /// the gap closes within this time at the published velocities (capped).
     public var timeStep: Float
@@ -113,20 +113,23 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     public var precomputedPairCount: Int? {
         fixedPairHeader.map { Int($0.contents().load(as: UInt32.self)) }
     }
-    private let items: MTLBuffer
-    private let itemCount: Int
+    private var items: MTLBuffer
+    private var itemCount: Int
     private var hashedIdx, globalIdx: MTLBuffer
     /// The globals again, the shared ones and then each world's, and where each list is.
-    private let worldGlobals, globalRanges: MTLBuffer
+    private var worldGlobals, globalRanges: MTLBuffer
     private var numHashed = 0, numGlobals = 0
     private var cellSize: Float = 1
     private let gridHashSize: Int
-    private let cellCount, cellStart, cellItems, cellItemsSorted, itemCellSlot, itemCellCoordinate: MTLBuffer
-    private let pairScanCount, pairScanStart, pairs: MTLBuffer
+    private let cellCount, cellStart: MTLBuffer
+    private var cellItems, cellItemsSorted, itemCellSlot, itemCellCoordinate: MTLBuffer
+    private var pairScanCount, pairScanStart: MTLBuffer
+    private let pairs: MTLBuffer
     private let bodyExclusions, shapeExclusions: MTLBuffer
-    private let proxyPairs, bvhNodes, proxyLeaves: MTLBuffer
-    private let proxyPairCapacity: Int
-    private let scanBlockSums, scanTotal, scanMetadata: MTLBuffer
+    private var proxyPairs, bvhNodes, proxyLeaves: MTLBuffer
+    private var proxyPairCapacity: Int
+    private var scanBlockSums: MTLBuffer
+    private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
     private let counters, dispatchArgs, manifolds, manifoldOfPair, poison: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
@@ -174,7 +177,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         library = try CollisionShaderLibrary.shared(
             device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
-                largestSourceFace: convex.largestFaceVertexCount))
+                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices, predictive: scene.settings.speculativeContactGapMax != nil)
         bodyCount = scene.bodies.count
         colliderCount = scene.colliders.count
         timeStep = scene.settings.dt
@@ -182,14 +185,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         let enabled = scene.colliders.indices.filter {
             scene.colliders[$0].collisionEnabled && policy.participates($0)
         }
-        let hulls = enabled.filter { convex.colliderAssetIDs[$0] != UInt32.max }
-        hasPotentialHullPair = hulls.contains { hull in
-            enabled.contains { other in
-                let a = scene.colliders[hull].body, b = scene.colliders[other].body
-                return a != b && (scene.bodies[a].isDynamic || scene.bodies[b].isDynamic)
-                    && policy.pairAllowed(colliderA: hull, colliderB: other, bodyA: a, bodyB: b)
-            }
-        }
+        hasPotentialHullPair = Self.potentialHullPair(in: scene, convex: convex, enabled: enabled, policy: policy)
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
         pairCapacity = max(4096, enabled.count * maxPairsPerBody)
@@ -235,29 +231,19 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         colliderOwner = try array(scene.colliders.map { UInt32($0.body) }, "colliderOwner")
         shapeType = try array(
             scene.colliders.indices.map { index -> UInt32 in
-                let collider = scene.colliders[index]
-                var kind: UInt32
-                if convex.colliderAssetIDs[index] != UInt32.max {
-                    kind = ColliderKindGPU.hull
-                } else {
-                    switch collider.shape {
-                    case .box: kind = ColliderKindGPU.box
-                    case .sphere: kind = ColliderKindGPU.sphere
-                    case .torus: kind = ColliderKindGPU.torus
-                    case .capsule: kind = ColliderKindGPU.capsule
-                    }
-                }
-                return kind | (collider.usesWorldSpaceRoundAnchor ? ColliderKindGPU.worldRoundAnchor : 0)
+                Self.colliderKind(scene.colliders[index], hull: convex.colliderAssetIDs[index] != UInt32.max)
             }, "colliderShapeType")
         shapeBuffer = try array(
             scene.colliders.indices.map { SIMD4(scene.colliders[$0].size, radii[$0]) },
             "colliderShape")
-        colliderLocalPosition = try array(convex.colliderLocalPositions.map { SIMD4($0, 0) }, "colliderLocalPosition")
+        colliderLocalPosition = try array(zip(convex.colliderLocalPositions, scene.colliders).map {
+            SIMD4($0.0, $0.1.contactGap ?? scene.settings.collisionMargin / 2)
+        }, "colliderLocalPosition")
         colliderLocalRotation = try array(
             scene.colliders.map {
                 SIMD4($0.localRotation.imag, $0.localRotation.real)
             }, "colliderLocalRotation")
-        colliderFriction = try array(scene.colliders.map { SIMD2($0.friction, $0.dynamicFriction) }, "colliderFriction")
+        colliderFriction = try array(scene.colliders.map { SIMD4($0.friction, $0.dynamicFriction, $0.surfaceMargin, $0.contactGap == nil ? 0 : 1) }, "colliderFriction")
         colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
         hullRange = try array(convex.colliderRanges, "colliderHullRange")
         hullVertices = try array(convex.vertices, "convexHullVertices")
@@ -317,10 +303,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         worldPairDemand = try buffer(layout.worldOrigins.count * 4, "worldPairDemand")
         worldFailures = try buffer(layout.worldOrigins.count * 4, "worldFailures")
 
-        params.collisionMargin = scene.settings.collisionMargin
-        // Consumers need geometric support through small positive gaps; the
-        // resting band equals the scene margin.
-        params.queryMargin = scene.settings.collisionMargin
+        if let cap = scene.settings.speculativeContactGapMax {
+            guard cap.isFinite && cap >= 0 else { throw ProducerError.invalidEncoding("invalid speculative contact gap") }
+            params.predictiveMax = cap
+        }
+        params.defaultShapeGap = scene.settings.collisionMargin / 2
         params.gridHashSize = UInt32(gridHashSize)
         params.maxPairs = UInt32(pairCapacity)
         params.frictionCombineMode = scene.settings.frictionCombineMode.rawValue
@@ -328,7 +315,40 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         params.newtonGroups = policy.newtonGroups ? 1 : 0
         params.numExcludedBodyPairs = UInt32(policy.excludedBodyPairs.count)
         params.numExcludedShapePairs = UInt32(policy.excludedShapePairs.count)
-        try uploadBroadphase()
+        uploadBroadphase()
+    }
+
+    private static func potentialHullPair(in scene: PhysicsScene, convex: ConvexGPUUpload, enabled: [Int],
+                                          policy: CollisionPairPolicy) -> Bool {
+        let hulls = enabled.filter { convex.colliderAssetIDs[$0] != UInt32.max || scene.colliders[$0].shape.isCurvedConvex }
+        return hulls.contains { hull in
+            enabled.contains { other in
+                let a = scene.colliders[hull].body, b = scene.colliders[other].body
+                return a != b && (scene.bodies[a].isDynamic || scene.bodies[b].isDynamic)
+                    && policy.pairAllowed(colliderA: hull, colliderB: other, bodyA: a, bodyB: b)
+            }
+        }
+    }
+
+    private static func colliderKind(_ collider: SceneCollider, hull: Bool) -> UInt32 {
+        var kind: UInt32
+        if collider.isInfinitePlane { kind = ColliderKindGPU.plane }
+        else if hull {
+            kind = ColliderKindGPU.hull
+        } else {
+            switch collider.shape {
+            case .box: kind = ColliderKindGPU.box
+            case .sphere: kind = ColliderKindGPU.sphere
+            case .cylinder: kind = ColliderKindGPU.cylinder
+            case .cone: kind = ColliderKindGPU.cone
+            case .ellipsoid: kind = ColliderKindGPU.ellipsoid
+            case .torus: kind = ColliderKindGPU.torus
+            case .capsule: kind = ColliderKindGPU.capsule
+            }
+        }
+        let centeredRound = collider.usesWorldSpaceRoundAnchor && collider.localPosition == .zero
+            && (kind == ColliderKindGPU.sphere || kind == ColliderKindGPU.torus)
+        return kind | (centeredRound ? ColliderKindGPU.worldRoundAnchor : 0)
     }
 
     // MARK: - Configuration
@@ -368,7 +388,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         worldFailures = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldFailures")
         self.layout = layout
         policy.worlds = layout.identities.map(\.world)
-        try uploadBroadphase()
+        uploadBroadphase()
         fixedPairHeader = nil
         if broadPhase == .precomputed || (broadPhase == .automatic && origins.count >= 1024),
             let schedule = precomputedPairs(limitDensity: broadPhase == .automatic)
@@ -417,13 +437,25 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
 
     /// Item records, the hashed/global partition and the grid cell size.
     /// Depends on worlds, so it reruns on export configuration.
-    private func uploadBroadphase() throws {
-        let margin = scene.settings.collisionMargin
+    private func uploadBroadphase() {
+        // Broad phase also admits a pair predicted to reach the *offset* surfaces.
+        // Narrow phase applies each pair's individual gap and closing-speed cap.
+        let reach = scene.colliders.reduce(scene.settings.collisionMargin) { bound, collider in
+            let gap = collider.contactGap ?? params.defaultShapeGap
+            let predictive = params.predictiveMax >= 0 ? params.predictiveMax + 2 * collider.surfaceMargin : 0
+            return max(bound, 2 * (gap + collider.surfaceMargin), predictive)
+        }
+        params.collisionMargin = reach
+        params.queryMargin = reach
+        let margin = reach
         func cellRadius(_ radius: Float, hull: Bool) -> Float {
+            if params.predictiveMax >= 0 { return radius + max(margin, params.predictiveMax) }
             guard hull else { return radius + margin }
             return radius + margin + Self.speculativeCap(radius: radius, margin: margin)
         }
-        let worldCount = Set(policy.worlds.filter { $0 >= 0 }).count
+        let localWorlds = Set(policy.worlds.filter { $0 >= 0 })
+        let worldCount = localWorlds.count
+        let singleWorld = worldCount == 1 ? localWorlds.first : nil
         var records: [BroadphaseItemGPU] = []
         var active: [Bool] = []
         var dynamicRadii: [Float] = []
@@ -445,7 +477,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             // Newton's rule (negative groups meet every group), and the
             // world (shared items become globals).
             let groupKey = policy.newtonGroups ? 0 : UInt32(bitPattern: group)
-            item.cellKey = groupKey &+ UInt32(bitPattern: world &+ 1) &* Self.worldKeyMultiplier
+            // In a single local world, small shared colliders stay in the spatial hash.
+            // They must hash with its dynamic bodies. Multiple local worlds put shared
+            // colliders in the global list below and hash each isolated world separately.
+            let hashWorld = singleWorld ?? world
+            item.cellKey = groupKey &+ UInt32(bitPattern: hashWorld &+ 1) &* Self.worldKeyMultiplier
             return item
         }
         if let hierarchy {
@@ -463,7 +499,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             }
         } else {
             for (index, collider) in scene.colliders.enumerated() {
-                let hull = convex.colliderAssetIDs[index] != UInt32.max
+                let hull = convex.colliderAssetIDs[index] != UInt32.max || scene.colliders[index].shape.isCurvedConvex
                 let radius = Self.radius(collider, index: index, convex: convex)
                 records.append(
                     record(
@@ -485,6 +521,16 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         let sorted = dynamicRadii.sorted()
         let medianRadius = sorted.isEmpty ? Self.defaultMedianRadius : sorted[sorted.count / 2]
         let threshold = medianRadius * Self.globalRadiusFactor
+        for index in records.indices {
+            let leaf = hierarchy.map { Int($0.leaves[index * RigidBroadphaseHierarchy.maxLeavesPerProxy]) } ?? index
+            let collider = scene.colliders[leaf]
+            if collider.isInfinitePlane {
+                let normal = collider.localRotation.act(F3(0, 0, 1))
+                records[index].flags |= BroadphaseItemGPU.infinitePlane
+                records[index].reserved = SIMD2(normal.x.bitPattern, normal.y.bitPattern)
+                records[index].localCenterRadius.w = normal.z
+            }
+        }
         let isolatedGroups =
             !policy.newtonGroups
             && records.indices.contains { active[$0] && records[$0].group != 0 }
@@ -492,7 +538,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         var maxHashedRadius = Self.minimumCellRadius
         for (index, item) in records.enumerated() where active[index] {
             let radius = cellRadius(item.localCenterRadius.w, hull: item.flags & BroadphaseItemGPU.supportMapped != 0)
-            if radius > threshold || (isolatedGroups && item.group == 0) || (worldCount > 1 && item.world < 0) {
+            if item.flags & BroadphaseItemGPU.infinitePlane != 0 || radius > threshold || (isolatedGroups && item.group == 0) || (worldCount > 1 && item.world < 0) {
                 globals.append(UInt32(index))
             } else {
                 hashed.append(UInt32(index))
@@ -585,6 +631,27 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
             records: records, materials: materials, pairContactCounts: pairContactCounts,
             pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
             pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: contactPairCapacity)
+    }
+
+    /// Updates material tables used by the next collision export, preserving the producer's
+    /// geometry, body state and layout. A shared collider has a single material in every world.
+    public func setRigidContactMaterial(shapes: Set<Int>, worlds: Set<Int>?, friction: Float?, restitution: Float?) throws {
+        guard friction.map({ $0.isFinite && $0 >= 0 }) ?? true,
+              restitution.map({ $0.isFinite && (0...1).contains($0) }) ?? true else {
+            throw ProducerError.invalidEncoding("contact material is outside its range")
+        }
+        let all = layout.identities.indices.filter { shapes.contains(Int(layout.identities[$0].shape)) }
+        guard !all.isEmpty, worlds == nil || layout.worldOrigins.count == 1
+            || !all.contains(where: { layout.identities[$0].world < 0 }) else {
+            throw ProducerError.invalidEncoding("a shared collider material must be changed for every world")
+        }
+        try synchronize()
+        let mu = colliderFriction.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let bounce = colliderRestitution.contents().assumingMemoryBound(to: Float.self)
+        for i in all where layout.identities[i].world < 0 || worlds?.contains(Int(layout.identities[i].world)) != false {
+            if let friction { mu[i].x = friction; mu[i].y = friction }
+            if let restitution { bounce[i] = restitution }
+        }
     }
 
     /// Detect and copy the contacts to the host, sorted by (world, shapeA,
@@ -735,6 +802,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
     }
 
     /// The speculative look-ahead follows the consumer's substep.
+    public func setRigidPredictionGap(_ cap: Float) throws {
+        guard cap.isFinite && cap >= 0 else { throw ProducerError.invalidEncoding("invalid speculative contact gap") }
+        guard params.predictiveMax != cap else { return }
+        try synchronize()
+        library = try CollisionShaderLibrary.shared(device: device,
+            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: convex.largestFaceVertexCount),
+            wideEdgeIndices: convex.needsWideEdgeIndices, predictive: true)
+        params.predictiveMax = cap
+        uploadBroadphase()
+    }
+
     public func setRigidContactTimeStep(_ dt: Float) {
         timeStep = dt
     }
@@ -1071,6 +1149,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer {
         if convex.colliderAssetIDs[index] != UInt32.max { return convex.colliderRadii[index] }
         switch collider.shape {
         case .sphere: return collider.size.x / 2
+        case .cylinder, .cone, .ellipsoid: return collider.shape.curvedBoundingRadius(size: collider.size)
         case .torus: return collider.size.x + collider.size.y
         case .capsule: return collider.size.x / 2 + collider.size.y
         case .box: return length(collider.size * 0.5)

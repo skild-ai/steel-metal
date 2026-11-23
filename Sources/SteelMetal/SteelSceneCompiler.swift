@@ -1,5 +1,6 @@
 import simd
 import SteelCore
+import SteelCollision
 
 public struct SteelSupportIssue: Sendable, Equatable {
     public enum Code: Sendable, Equatable {
@@ -261,25 +262,30 @@ public enum SteelSceneCompiler {
         return (-1, parent.rotation.act(joint.rA) + parent.position)
     }
 
-    /// Featherstone tree budgets. Metal allows 58 joint DOFs plus a 6-DOF
-    /// free root; row storage and scratch specialize to each model's width.
-    /// The JOINT budget exists only for the Metal kernel's 32-joint
-    /// per-articulation cap: welds are 0-DOF, so a CPU-targeted model can
-    /// keep whole welded assemblies (buildings, furniture) as single rigid
-    /// trees instead of splitting them into closures — a closure is a
-    /// PGS row and loses fights against demolition-scale contact impulses
-    /// that a tree joint wins by construction.
+    /// Tree formation budgets. Reserve six DOFs and a joint for a possible free root.
+    /// Keeping welds and joints in the tree enforces them directly during impact.
     public struct TreeBudget: Sendable {
         public var jointDofs: Int
         public var joints: Int
-        /// Fits the Metal per-articulation kernel caps.
-        public static let metal = TreeBudget(jointDofs: 58, joints: 28)
-        /// CPU solver: only the 128-wide CPU row block limits the tree
-        /// (120 joint DOFs + a 6-DOF free root ≤ 126). A whole 21-link
-        /// pendulum (63 DOFs) or bridge cable span (~96 DOFs) stays ONE
-        /// tree; a split closure carries the full downstream dynamic load
-        /// and visibly stretches at interactive iteration counts.
-        public static let cpu = TreeBudget(jointDofs: 120, joints: 256)
+        fileprivate var compactCycles = false
+
+        public init(jointDofs: Int, joints: Int) {
+            self.jointDofs = jointDofs
+            self.joints = joints
+        }
+
+        /// The static budget follows the topology's Int32 indices. At construction
+        /// Metal also checks the selected device's factor and threadgroup storage.
+        public static let maximumMetal = TreeBudget(
+            jointDofs: Int(Int32.max) - 6, joints: Int(Int32.max) - 1)
+        /// Synthesize compact trees inside closed mechanisms. An open chain keeps its full depth.
+        public static let metal: TreeBudget = {
+            var budget = maximumMetal
+            budget.compactCycles = true
+            return budget
+        }()
+        fileprivate static let compactMetal = TreeBudget(jointDofs: 64 - 6, joints: 32 - 1)
+        public static let cpu = maximumMetal
     }
     /// Two distinct hard point coincidences between the same bodies leave
     /// exactly rotation about their common line. Use that minimal coordinate
@@ -331,6 +337,47 @@ public enum SteelSceneCompiler {
         return result
     }
 
+    /// Find connected mechanisms with a redundant edge before selecting a spanning tree.
+    /// All static attachments of a component meet the same fixed world. A pair of point
+    /// constraints that already represents a single hinge contributes just one edge.
+    private static func cyclicBodies(
+        _ scene: PhysicsScene, absorbed: Set<Int>
+    ) -> Set<Int> {
+        var neighbours = [[Int]](repeating: [], count: scene.bodies.count)
+        var anchors = [Int](repeating: 0, count: scene.bodies.count)
+        for (index, joint) in scene.joints.enumerated() where !absorbed.contains(index) && isConstraining(joint) {
+            let child = joint.bodyB
+            guard scene.bodies[child].isDynamic else { continue }
+            let parent = normalizedParent(scene, joint).bodyA
+            if parent < 0 {
+                anchors[child] += 1
+            } else {
+                neighbours[parent].append(child)
+                neighbours[child].append(parent)
+            }
+        }
+        var visited = [Bool](repeating: false, count: scene.bodies.count)
+        var cyclic = Set<Int>()
+        for start in neighbours.indices where !visited[start] {
+            var component = [start], cursor = 0, degree = 0, fixed = 0
+            visited[start] = true
+            while cursor < component.count {
+                let body = component[cursor]
+                cursor += 1
+                degree += neighbours[body].count
+                fixed += anchors[body]
+                for next in neighbours[body] where !visited[next] {
+                    visited[next] = true
+                    component.append(next)
+                }
+            }
+            if degree / 2 + max(0, fixed - 1) >= component.count {
+                cyclic.formUnion(component)
+            }
+        }
+        return cyclic
+    }
+
     /// Split the scene's constraining joints into a spanning forest (tree
     /// joints, one inbound per body, acyclic, size-capped) and the
     /// remaining loop closures. Reserve tree slots for features that a
@@ -348,6 +395,7 @@ public enum SteelSceneCompiler {
         var parentOf = [Int: Int]()  // body → tree parent body
         var treeDofs = [Int: Int]()  // root body → Σ joint dofs
         var treeJoints = [Int: Int]()  // root body → joint count
+        var usedCompactCut = false
 
         func rootOf(_ body: Int) -> Int {
             var cur = body
@@ -375,6 +423,8 @@ public enum SteelSceneCompiler {
             return priorityA == priorityB ? a < b : priorityA > priorityB
         }
         let pairedHinges = pairedBallHinges(scene, order: order)
+        let cyclic = budget.compactCycles
+            ? cyclicBodies(scene, absorbed: Set(pairedHinges.values.map(\.other))) : []
         for j in order {
             if absorbed.contains(j) { continue }
             let joint = pairedHinges[j]?.joint ?? scene.joints[j]
@@ -408,7 +458,13 @@ public enum SteelSceneCompiler {
             let mergedJoints = root == child ? 0 : treeJoints[child, default: 0]
             let newDofs = treeDofs[root, default: 0] + jd + mergedDofs
             let newJoints = treeJoints[root, default: 0] + 1 + mergedJoints
-            if newDofs > budget.jointDofs || newJoints > budget.joints {
+            // Prefer the compact factors only where a loop already needs a bilateral solve.
+            // A tree-only joint retains access to the hardware capacity.
+            let compact = cyclic.contains(child) && closureLimitation(joint) == nil
+            let tooLargeForCompact = compact && (newDofs > TreeBudget.compactMetal.jointDofs
+                || newJoints > TreeBudget.compactMetal.joints)
+            if tooLargeForCompact || newDofs > budget.jointDofs || newJoints > budget.joints {
+                usedCompactCut = usedCompactCut || tooLargeForCompact
                 closures.append(j)  // tree budget exhausted
                 continue
             }
@@ -424,6 +480,13 @@ public enum SteelSceneCompiler {
                 absorbed.insert(pair.other)
             }
             tree.append(j)
+        }
+        // A lane owns an active articulation in the colored solve. Prefer larger trees
+        // when compact cuts would make one lane revisit several coupled components.
+        if usedCompactCut && treeJoints.count > ColoredStepCode.solveThreads {
+            var expanded = budget
+            expanded.compactCycles = false
+            return spanningForest(scene, budget: expanded)
         }
         return (tree, closures, selectedJoints)
     }
@@ -595,6 +658,9 @@ public enum SteelSceneCompiler {
                     mc * (h * h / 12 + r * r / 4)
                     + ms * (0.4 * r * r + h * h / 4 + 3 / 8 * r * h)
                 return (m, F3(ix, ix, iz))
+            case .cylinder, .cone, .ellipsoid:
+                let moments = body.shape.curvedMassProperties(size: SIMD3<Double>(body.size))
+                return (Float(moments.volume) * body.density, F3(moments.inertia) * body.density)
             case .torus:
                 let major = body.size.x
                 let minor = body.size.y
@@ -630,7 +696,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus: return .none
+            case .torus, .cylinder, .cone, .ellipsoid: return .none
             }
         }
         func steelBody(_ i: Int) -> SteelBody {
@@ -845,8 +911,21 @@ public enum SteelSceneCompiler {
         let closureRows = compiled.closures.reduce(0) {
             $0 + ($1.lockRotation || $1.armature > 0 || $1.passiveDamping > 0 ? 6 : 3)
         }
-        let recommendedRowsPerWorld = max(
-            64, bodiesPerWorld * 60 + closureRows)
+        // Keep the existing allowance for collisions that develop later. A packed starting
+        // configuration can already have more face contacts than the per-body estimate.
+        // Three rows encode a normal and its two tangent directions. Small scenes whose
+        // entire pair graph fits in the allowance need no initial broad phase.
+        let baseline = bodiesPerWorld * 60
+        let colliders = scene.colliders.count
+        var contactRows = baseline
+        let rowsPerPoint = 3
+        let rowsPerFacePair = rowsPerPoint * RigidContactCPUProducer.faceManifoldPoints
+        if colliders * max(0, colliders - 1) / 2 * rowsPerFacePair > baseline,
+            let producer = try? RigidContactCPUProducer(scene: scene)
+        {
+            contactRows = max(baseline, rowsPerPoint * producer.initialManifoldPointEstimate())
+        }
+        let recommendedRowsPerWorld = max(64, contactRows + closureRows)
         let state = SteelState(model: model)
         return SteelCompiledScene(
             model: model, initialState: state,
@@ -879,7 +958,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus: return .none
+            case .torus, .cylinder, .cone, .ellipsoid: return .none
             }
         }
 
@@ -976,11 +1055,22 @@ public enum SteelSceneCompiler {
             }
             return localOfScene[collider.body] ?? -1
         }
-        model.contactReductionGroups = SteelContactReduction.groups(
-            for: scene.colliders, body: { Int(localOfScene[$0.body] ?? -1) },
-            material: { c in
-                [Double(c.friction), Double(c.dynamicFriction), Double(c.restitution), Double(c.torsionalFriction)]
-            })
+        model.setContactPatchLeaves(from: scene)
+        var disabledRadii: [Int32: Float] = [:]
+        for collider in scene.colliders where !collider.collisionEnabled {
+            guard let body = localOfScene[collider.body] else { continue }
+            let leaf = SteelContactPatchLeaf(collider, in: scene, owner: body)
+            disabledRadii[body] = max(disabledRadii[body, default: 0], simd_length(leaf.center) + leaf.radius)
+        }
+        if !disabledRadii.isEmpty {
+            model.nonCollidingPatchRadii = (0..<worlds).flatMap { _ in
+                compiled.sceneBodyOf.indices.map { disabledRadii[Int32($0), default: 0] }
+            }
+        }
+        model.setContactReductionMaterials(scene.colliders.map { c in
+            SteelContactReductionMaterial(friction: c.friction, dynamicFriction: c.dynamicFriction,
+                                          restitution: c.restitution, angular: .init(SIMD2(c.torsionalFriction, 0)))
+        })
         model.kinematicRotations = scene.spinners.map { spinner in
             let body = scene.bodies[spinner.body]
             return SteelKinematicRotation(

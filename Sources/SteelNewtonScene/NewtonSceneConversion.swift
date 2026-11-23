@@ -23,7 +23,8 @@ public enum NewtonSceneConversion {
     public static let unlimitedPositionBound = 1.0e10
     /// Steel's velocity-limit sentinel (`JOINT_VELOCITY_LIMIT_UNSET`): >= this or <= 0 is unlimited.
     public static let unlimitedVelocityBound = 1.0e6
-    /// Effort limits at or above this are unbounded for augmented drives (Newton's default is 1e6).
+    /// Historic threshold used by older importers. Newton honors finite positive effort caps.
+    @available(*, deprecated, message: "Newton honors all positive finite effort limits.")
     public static let unboundedEffort = 1.0e5
     /// Newton's default per-body angular damping of free bodies (`steel:rigid_body_angular_damping`).
     public static let defaultAngularDamping = 0.05
@@ -31,11 +32,11 @@ public enum NewtonSceneConversion {
     /// The description of `scene` and the Newton-level approximations made (lenient), or the first
     /// one as a `SceneCompileError` (strict).
     public static func description(
-        of scene: SteelScene, lenient: Bool = false
+        of scene: SteelScene, lenient: Bool = false, acceptsColoredSolveMode: Bool = false
     ) throws
         -> (description: SceneDescription, issues: [SceneCompileIssue])
     {
-        var converter = NewtonSceneConverter(scene: scene, lenient: lenient)
+        var converter = NewtonSceneConverter(scene: scene, lenient: lenient, acceptsColoredSolveMode: acceptsColoredSolveMode)
         let description = try converter.convert()
         return (description, converter.issues)
     }
@@ -74,13 +75,15 @@ extension CompiledScene {
 struct NewtonSceneConverter {
     let scene: SteelScene
     let lenient: Bool
+    let acceptsColoredSolveMode: Bool
     var issues: [SceneCompileIssue] = []
 
     var doc: SceneDocument { scene.document }
     var joints: SceneJoints { scene.joints }
     var bodies: SceneBodies { scene.bodies }
 
-    init(scene: SteelScene, lenient: Bool) {
+    init(scene: SteelScene, lenient: Bool, acceptsColoredSolveMode: Bool = false) {
+        self.acceptsColoredSolveMode = acceptsColoredSolveMode
         self.scene = scene
         self.lenient = lenient
     }
@@ -98,42 +101,56 @@ struct NewtonSceneConverter {
     mutating func convert() throws -> SceneDescription {
         var d = SceneDescription(name: doc.demo)
         d.gravity = doc.gravity.simd
+        d.worldGravities = doc.worlds?.gravity?.map(\.simd) ?? []
         d.timing = .init(frameDuration: 1 / doc.fps, substeps: doc.substeps)
-        let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration) { issue in
+        let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration, acceptsColoredSolveMode: acceptsColoredSolveMode) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
         d.solver = .init(
             options: settings.options,
-            articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate
+            articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate,
+            solveMode: settings.solveMode
         )
         d.worldCount = try worldCount()
+        d.importedEqualities = (doc.equalities ?? []).map {
+            .init(hasProjection: $0.hasProjection(in: doc), enabled: $0.enabled, world: $0.world ?? 0)
+        }
         d.bodies = convertBodies()
         d.joints = try (0..<joints.count).map { try convertJoint($0, settings: settings) }
-        for m in doc.mimics ?? [] where m.enabled {
-            d.joints[m.follower].mimic = .init(leader: m.leader, offset: m.c0, scale: m.c1)
+        // Newton's legacy equality entries replace all joint-owned mimics on the
+        // same follower, even if the legacy entry is disabled.
+        for (i, m) in (doc.mimics ?? []).enumerated() {
+            d.joints[m.follower].mimic = nil
+            let follower = d.joints[m.follower].kind, leader = d.joints[m.leader].kind
+            guard (follower == .revolute || follower == .prismatic),
+                (leader == .revolute || leader == .prismatic)
+            else {
+                try report(.mimic, "mimics[\(i)]", "Newton equality mimics require revolute or prismatic joints")
+                continue
+            }
+            d.mimicConstraints.append(
+                .init(follower: m.follower, leader: m.leader, offset: m.c0, scale: m.c1, enabled: m.enabled))
         }
         d.shapes = try (0..<scene.shapes.count).map { try convertShape($0, settings: settings) }
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
-        return d
+        return d.resolvingPassthroughBodies()
     }
 
     func worldCount() throws -> Int {
         guard let w = doc.worlds, w.count > 1 else { return 1 }
-        if let b = w.body.firstIndex(where: { $0 < 0 }) {
-            throw fail(
-                .worlds, "worlds.body[\(b)]",
-                "a global (world -1) dynamic body in a \(w.count)-world scene: Steel replicates every body per world")
-        }
-        if let j = w.joint.firstIndex(where: { $0 < 0 }) {
-            throw fail(.worlds, "worlds.joint[\(j)]", "a global (world -1) joint in a \(w.count)-world scene")
+        for j in 0..<joints.count {
+            guard w.joint[j] == w.body[joints.child[j]] else {
+                throw fail(.worlds, "worlds.joint[\(j)]", "joint and child body belong to different worlds")
+            }
         }
         return w.count
     }
 
     func convertBodies() -> [SceneDescription.Body] {
         let worlds = (doc.worlds?.count ?? 1) > 1 ? doc.worlds?.body : nil
+        let attached = Set((0..<joints.count).filter { joints.articulation[$0] >= 0 }.map { joints.child[$0] })
         var freeRoot = Set<Int>()
         for j in 0..<joints.count where joints.kind(j) == .free || joints.kind(j) == .distance {
             freeRoot.insert(joints.child[j])
@@ -144,12 +161,15 @@ struct NewtonSceneConverter {
                 mass: bodies.mass[b], inertia: bodies.inertia[b].m,
                 centerOfMass: bodies.com[b].simd)
             body.world = worlds?[b] ?? 0
+            if doc.worlds?.body[b] == -1 && doc.worlds?.gravity != nil { body.sourceGravity = doc.gravity.simd }
+            if !attached.contains(b) {
+                let twist = bodies.initialTwist(b)
+                body.passthrough = (pose(bodies.q[b]), .init(linear: SIMD3<Float>(twist.linear), angular: SIMD3<Float>(twist.angular)))
+            }
             body.affectedByGravity = bodies.hasGravity(b)
             body.kinematic = bodies.isKinematic(b)
             if freeRoot.contains(b) {
-                body.angularDamping =
-                    (element(bodies.angularDamping, b) ?? nil)
-                    ?? NewtonSceneConversion.defaultAngularDamping
+                body.angularDamping = element(bodies.angularDamping, b) ?? nil
                 // Newton damps free roots only; on other bodies the value has no effect.
                 body.linearDamping = element(bodies.linearDamping, b) ?? 0
             }
@@ -161,7 +181,6 @@ struct NewtonSceneConverter {
     }
 
     mutating func convertJoint(_ j: Int, settings: CompiledSolverSettings) throws -> SceneDescription.Joint {
-        let loc = "joints[\(j)]"
         let kind: SceneDescription.Joint.Kind
         switch joints.kind(j) {
         case .prismatic: kind = .prismatic
@@ -183,27 +202,25 @@ struct NewtonSceneConverter {
             parent: joints.parent[j] >= 0 ? joints.parent[j] : nil, child: joints.child[j],
             parentFrame: pose(joints.xP[j]), childFrame: pose(joints.xC[j]))
         joint.isLoopClosure = joints.articulation[j] < 0
+        joint.loopEnabled = element(joints.enabled, j) ?? true
+        if !joint.isLoopClosure && !joint.loopEnabled {
+            throw fail(.jointType, "joints.enabled[\(j)]", "Steel supports disabling only loop-closing joints")
+        }
+        if !joint.isLoopClosure { joint.sourceArticulation = joints.articulation[j] }
         joint.position = Array(joints.q[joints.coordRange(j)])
         joint.velocity = initialVelocity(j)
         if let (leader, c) = joints.mimic(of: j) { joint.mimic = .init(leader: leader, offset: c.c0, scale: c.c1) }
         let scalar =
             kind == .revolute || kind == .prismatic || kind == .d6(linear: 1, angular: 0)
             || kind == .d6(linear: 0, angular: 1)
-        joint.dofs = try joints.dofRange(j).enumerated().map { k, sd in
+        joint.dofs = joints.dofRange(j).enumerated().map { k, sd in
             var dof = SceneDescription.Dof(axis: joints.axis[sd].simd)
             dof.armature = joints.armature[sd]
             dof.passiveStiffness = joints.springStiffness(dof: sd)
             dof.springReference = joints.springRef(dof: sd)
             dof.passiveDamping = joints.passiveDamping(dof: sd)
-            // Dry joint friction only with enable_joint_friction; the load-dependent term is not
-            // implemented.
             dof.friction = settings.jointFriction ? joints.friction[sd] : 0
-            if settings.jointFriction && joints.frictionLoadCoefficient(dof: sd) > 0 {
-                try report(
-                    .jointFriction, "\(loc).friction_load_coefficient",
-                    "Steel's load-dependent joint friction (steel:joint_friction_load_coefficient) is not implemented (lenient: constant friction)"
-                )
-            }
+            dof.frictionLoadCoefficient = settings.jointFriction ? joints.frictionLoadCoefficient(dof: sd) : 0
             let ke = joints.ke[sd], kd = joints.kd[sd]
             let driven = ke > 0 || kd > 0
             if scalar || driven {
@@ -211,14 +228,25 @@ struct NewtonSceneConverter {
                     stiffness: ke, damping: kd,
                     targetPosition: joints.targetQ?[joints.qStart[j] + k] ?? joints.q[joints.qStart[j] + k],
                     targetVelocity: joints.targetQd(dof: sd))
-                drive.maxForce = try driveBound(
-                    effort: joints.effort[sd], driven: driven, settings: settings, location: loc)
+                let effort = joints.effort[sd], maximum = Double(Float.greatestFiniteMagnitude)
+                let finiteBound = effort > 0 && effort.isFinite ? min(effort, maximum) : nil
+                if settings.driveMode == "rows" {
+                    drive.maxForce = finiteBound ?? maximum
+                } else {
+                    drive.maxForce = finiteBound
+                    drive.clampsExplicitEffort = true
+                }
                 dof.drive = drive
             }
-            if settings.jointLimits {
+            if settings.jointLimits || (kind == .distance && k == 0) {
                 let lower = joints.lower[sd], upper = joints.upper[sd]
-                if abs(lower) < NewtonSceneConversion.unlimitedPositionBound { dof.lower = lower }
-                if abs(upper) < NewtonSceneConversion.unlimitedPositionBound { dof.upper = upper }
+                let radial = kind == .distance && k == 0
+                if abs(lower) < NewtonSceneConversion.unlimitedPositionBound && (!radial || lower >= 0) {
+                    dof.lower = lower
+                }
+                if abs(upper) < NewtonSceneConversion.unlimitedPositionBound && (!radial || upper >= 0) {
+                    dof.upper = upper
+                }
             }
             let v = joints.velLimit[sd]
             if settings.jointVelocityLimits && v > 0 && v < NewtonSceneConversion.unlimitedVelocityBound {
@@ -229,35 +257,15 @@ struct NewtonSceneConverter {
         return joint
     }
 
-    /// Newton's effort limit as the description's drive bound. `drive_mode="rows"` bounds the drive
-    /// row exactly; the augmented drive clamps only its explicit part, which the solver cannot do.
-    mutating func driveBound(
-        effort: Double, driven: Bool, settings: CompiledSolverSettings, location: String
-    ) throws -> Double? {
-        if settings.driveMode == "rows" {
-            if driven && !(effort > 0) {
-                try report(
-                    .driveEffortLimit, "\(location).effort", "drive_mode=\"rows\" with a non-positive effort limit")
-            }
-            return effort > 0 ? effort : nil
-        }
-        if driven && effort > 0 && effort < NewtonSceneConversion.unboundedEffort {
-            try report(
-                .driveEffortLimit, "\(location).effort",
-                "augmented drive with effort limit \(effort): Steel clamps only the explicit drive force, Steel would solve a bounded drive row (lenient: unbounded)"
-            )
-        }
-        return nil
-    }
-
-    /// `joints.qd` when exported; otherwise free roots take their body's twist (COM linear,
-    /// angular, world), which is Newton's free-joint qd for an identity parent frame.
+    /// An older export may supply only the body's world COM twist. Newton stores free
+    /// generalized velocities in the parent attachment's axes.
     func initialVelocity(_ j: Int) -> [Double] {
         let range = joints.dofRange(j)
         if let qd = joints.qd, qd.count == joints.dofCount { return Array(qd[range]) }
         if joints.kind(j) == .free && joints.parent[j] < 0 {
-            let t = bodies.initialTwist(joints.child[j])
-            return [t.linear.x, t.linear.y, t.linear.z, t.angular.x, t.angular.y, t.angular.z]
+            let twist = bodies.initialTwist(joints.child[j]), axes = pose(joints.xP[j]).rotation.inverse
+            let linear = axes.act(twist.linear), angular = axes.act(twist.angular)
+            return [linear.x, linear.y, linear.z, angular.x, angular.y, angular.z]
         }
         return [Double](repeating: 0, count: range.count)
     }
@@ -270,11 +278,6 @@ struct NewtonSceneConverter {
         let condim = s.resolvedCondim
         if ![3, 4, 6].contains(condim) {
             try report(.contactMaterial, "\(loc).condim", "steel:condim must be 3, 4 or 6, got \(condim)")
-        }
-        if let r = s.torsionRadius, r > 0 {
-            try report(
-                .contactMaterial, "\(loc).torsion_radius",
-                "Steel's contact torsion patch radius is not in the contact ABI")
         }
         if let worlds = doc.worlds, worlds.count > 1, s.body >= 0, s.resolvedWorld != worlds.body[s.body] {
             throw fail(
@@ -289,9 +292,13 @@ struct NewtonSceneConverter {
             name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
             geometry: try geometry(i),
             material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
-        shape.material.torsionalFriction = condim >= 4 ? s.muTorsional ?? 0 : 0
-        shape.material.rollingFriction = condim >= 6 ? s.muRolling ?? 0 : 0
+        shape.material.contactDimension = condim
+        shape.material.torsionalFriction = s.muTorsional ?? 0
+        shape.material.rollingFriction = s.muRolling ?? 0
         shape.gap = s.resolvedGap
+        shape.surfaceMargin = s.margin ?? 0
+        shape.adhesion = s.adhesion ?? 0
+        shape.minTorsionalPatchRadius = s.torsionRadius ?? 0
         shape.collisionGroup = s.resolvedGroup
         shape.world = s.body < 0 && s.resolvedWorld >= 0 ? s.resolvedWorld : nil
         // Newton marks the shapes it draws (VISIBLE). Exports without the flag leave a body's shapes
@@ -311,14 +318,20 @@ struct NewtonSceneConverter {
     func geometry(_ i: Int) throws -> SceneDescription.Geometry {
         let s = scene.shapes[i]
         let loc = "shapes[\(i)]"
+        if let h = s.planeHalfExtents { return .rectangularPlane(halfExtents: h) }
         if s.isPlane { return .plane }
         guard let geo = s.geoType else { throw fail(.malformed, "\(loc).type", "unknown geometry type \(s.type)") }
         let hull = scene.hull(ofShape: i)
         switch geo {
+        case .heightField: throw fail(.shapeType, loc, "heightfields are not supported")
         case .sphere:
             if let r = s.prim?.r { return .sphere(radius: r) }
             if let hull, let r = hull.vertices.map({ simd_length($0) }).max() { return .sphere(radius: Double(r)) }
             throw fail(.malformed, loc, "sphere without radius")
+        case .cylinder, .cone, .ellipsoid:
+            guard let v = scene.curvedScale(ofShape: i) else { throw fail(.malformed, loc, "missing curved shape dimensions") }
+            if geo == .ellipsoid { return .ellipsoid(radii: v) }
+            return geo == .cone ? .cone(radius: v.x, halfLength: v.y) : .cylinder(radius: v.x, halfLength: v.y, barrelRadius: v.z)
         case .capsule:
             guard let p = s.prim, p.kind == 2 else {
                 throw fail(.malformed, "\(loc).prim", "capsule without its analytic form")

@@ -9,7 +9,6 @@ import steel_metal as sm
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "Tests" / "SteelAssetsTests" / "Fixtures"
-ARM = REPO / "Viewer" / "Examples" / "ArmPushBox" / "arm.urdf"
 
 
 def test_urdf_names_layout_and_report():
@@ -97,6 +96,9 @@ def test_unsupported_features_are_typed_and_lenient_reports_them(tmp_path):
       <joint name='j1' type='continuous'><parent link='a'/><child link='b'/></joint>
       <joint name='j2' type='continuous'><parent link='b'/><child link='c'/><mimic joint='j1'/></joint>
     </robot>""")
+    assert not any(e.attribute == "mimic" for e in sm.load(path).import_report)
+    # The follower must refer to a different joint with a scalar coordinate.
+    path.write_text(path.read_text().replace("<mimic joint='j1'/>", "<mimic joint='j2'/>"))
     with pytest.raises(sm.UnsupportedFeatureError) as error:
         sm.load(path)
     assert error.value.element == "joints[2] (j2).mimic"
@@ -106,7 +108,7 @@ def test_unsupported_features_are_typed_and_lenient_reports_them(tmp_path):
 
 
 def test_links_added_to_a_loaded_model_join_its_description():
-    model = sm.load(ARM, fixed_base=True)
+    model = sm.load(FIXTURES / "two_link_arm.urdf", fixed_base=True)
     before = model.link_count
     model.add_articulation([sm.Link(joint="free", name="box", joint_name="box", mass=0.5,
                                     inertia=(1.6e-3,) * 3, shape=sm.Box((0.07, 0.07, 0.07)),
@@ -117,3 +119,101 @@ def test_links_added_to_a_loaded_model_join_its_description():
     for _ in range(120):
         sim.step()
     assert sim.joint("box").q[0, 2] == pytest.approx(0.07, abs=0.01)   # resting on the ground
+
+
+def test_free_armature_on_a_link_added_to_a_loaded_model():
+    model = sm.load(FIXTURES / "two_link_arm.urdf", fixed_base=True)
+    model.add_articulation([sm.Link(joint="free", name="box", mass=1., inertia=(.01, .01, .01),
+                                    armature=(0., 0., 0., 0., 0., .09), shape=sm.Box((.05, .05, .05)),
+                                    parent_anchor=sm.Pose((2., 2., 1.)))])
+    with sm.Sim(model, 1, dt=1 / 240) as sim:
+        box = next(l for l in sim.links if l.name == "box")
+        torque = np.zeros((1, sim.dofs_per_world), np.float32)
+        torque[0, box.dofs.stop - 1] = 1.
+        sim.step(1, joint_torque=torque)
+        # One newton metre about z against the body's 0.01 plus the 0.09 armature.
+        assert sim.joint_qd.numpy()[0, box.dofs.stop - 1] == pytest.approx(10. / 240, rel=.05)
+
+
+ROTATED_INERTIA_URDF = """<robot name="tilted">
+  <link name="base"><inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="1" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="arm"><inertial><origin xyz="0.1 0.02 -0.03"/><mass value="1.5"/>
+    <inertia ixx="0.02" iyy="0.03" izz="0.04" ixy="0.006" ixz="-0.004" iyz="0.003"/></inertial></link>
+  <joint name="hinge" type="revolute"><parent link="base"/><child link="arm"/>
+    <origin xyz="0 0 1" rpy="0.2 0 0"/><axis xyz="0 1 0"/><limit lower="-3" upper="3" effort="100" velocity="100"/></joint>
+</robot>
+"""
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_link_frame_edits_on_a_loaded_model_use_its_description_frames(tmp_path, mode):
+    # The arm's inertia is not axis-aligned, so Steel compiles it in a rotated principal frame.
+    # Writing back the authored frames must leave the model unchanged.
+    path = tmp_path / "tilted.urdf"
+    path.write_text(ROTATED_INERTIA_URDF)
+    with sm.Sim(sm.load(path, fixed_base=True), 2, solve_mode=mode, preset="newton", dt=1 / 240) as sim:
+        arm = next(l for l in sim.links if l.name == "arm")
+        target = np.full((2, 1), .8, np.float32)
+        sim.step(1, target_pos=target)
+        sim.update_link_frames(arm.index, parent=sm.Pose((0., 0., 1.), _rpy_quaternion(.2, 0., 0.)),
+                               child=sm.Pose(), world=1)
+        for _ in range(3):
+            sim.step(20, target_pos=target)
+        q = sim.joint_q.numpy()
+        assert abs(q[0, arm.coords.start]) > .2
+        np.testing.assert_allclose(q[1], q[0], atol=1e-5)
+        np.testing.assert_allclose(sim.body_position.numpy()[1], sim.body_position.numpy()[0], atol=1e-5)
+        np.testing.assert_allclose(sim.body_rotation.numpy()[1], sim.body_rotation.numpy()[0], atol=1e-5)
+
+
+def _rpy_quaternion(roll, pitch, yaw):
+    cr, sr, cp, sp, cy, sy = (np.cos(roll / 2), np.sin(roll / 2), np.cos(pitch / 2), np.sin(pitch / 2),
+                              np.cos(yaw / 2), np.sin(yaw / 2))
+    return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy)
+
+
+MULTI_WORLD = REPO / "Conformance" / "golden" / "multi_world"
+
+
+def test_multi_world_scene_folder_loads_one_world_to_replicate():
+    with pytest.raises(sm.InvalidArgumentError, match="world="):
+        sm.load(MULTI_WORLD)
+    with pytest.raises(sm.InvalidArgumentError, match="local world"):
+        sm.load(MULTI_WORLD, world=4)
+    import json
+    scene = json.loads((MULTI_WORLD / "scene.json").read_text())
+    owner = np.asarray(scene["worlds"]["body"])
+    authored = np.asarray(scene["bodies"]["q"], dtype=np.float32).reshape(len(owner), 7)[owner == 1]
+    with sm.Sim(sm.load(MULTI_WORLD, world=1), 3) as sim:
+        assert sim.worlds == 3
+        assert sim.links_per_world == len(authored)
+        def check():
+            for w in range(3):
+                np.testing.assert_allclose(sim.body_position.numpy()[w, :, :3], authored[:, :3], atol=1e-6)
+                np.testing.assert_allclose(sim.body_rotation.numpy()[w], authored[:, 3:], atol=1e-6)
+        check()
+        sim.step(5)
+        assert not np.allclose(sim.body_position.numpy()[0, :, :3], authored[:, :3])
+        sim.reset()
+        check()
+
+
+UNCONVERTED_EQUALITY_MJCF = """<mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/>
+<geom type="sphere" size=".1"/><body name="tip" pos="1 0 0"><joint name="slider" type="slide"/>
+<geom type="sphere" size=".1"/></body></body></worldbody>
+<equality><tendon tendon1="cable"/><joint joint1="slider" joint2="hinge"/></equality></mujoco>
+"""
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_unconverted_active_mjcf_equality_is_left_disabled_when_lenient(tmp_path, mode):
+    path = tmp_path / "equality.xml"
+    path.write_text(UNCONVERTED_EQUALITY_MJCF)
+    model = sm.load(path, lenient=True)
+    assert any(e.element == "equalities[0]" for e in model.import_report)
+    with sm.Sim(model, 1, solve_mode=mode) as sim:
+        sim.step(1)
+        assert np.isfinite(sim.joint_q.numpy()).all()
+    with pytest.raises(sm.UnsupportedFeatureError, match="equalities\\[0\\]"):
+        sm.Sim(sm.load(path), 1, solve_mode=mode)

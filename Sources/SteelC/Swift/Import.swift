@@ -4,6 +4,8 @@ import CSteel
 import Foundation
 import Metal
 import SteelAssets
+import SteelSceneIO
+import SteelNewtonScene
 import SteelCollision
 import SteelCore
 import SteelMetal
@@ -14,6 +16,7 @@ import SteelScene
 final class SteelImportedModel {
     /// The description; links and shapes added through the C API are appended to it.
     private(set) var description: SceneDescription
+    var prefersColored: Bool { description.solver.solveMode == .colored }
     let lenient: Bool
     private(set) var layout: CompiledScene
     /// Import report and compile approximations, one entry per line:
@@ -61,10 +64,12 @@ final class SteelImportedModel {
     /// Compiles the description for `worlds` worlds; compile rejections become typed C errors.
     static func compile(
         _ description: SceneDescription, worlds: Int, contacts: SceneContactSource,
-        lenient: Bool, options: SteelOptions? = nil
+        lenient: Bool, options: SteelOptions? = nil, response: SteelArticulatedContactResponse? = nil, mode: SteelSolveMode? = nil
     ) throws -> CompiledScene {
         var d = try worlds > 1 ? description.replicated(worlds: worlds) : description
         if let options { d.solver.options = options }
+        if let response { d.solver.articulatedContactResponse = response }
+        if let mode { d.solver.solveMode = mode }
         do {
             return try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: lenient, contacts: contacts))
         } catch let error as SceneCompileError {
@@ -76,12 +81,36 @@ final class SteelImportedModel {
     }
 
     /// Reads `path` with the importer for its extension: `.urdf`, `.xml`/`.mjcf` (MJCF), `.usda`.
-    static func load(path: String, fixedBase: Bool, scale: Float, lenient: Bool) throws -> SteelImportedModel {
+    static func load(path: String, fixedBase: Bool, scale: Float, lenient: Bool, sourceWorld: Int? = nil) throws -> SteelImportedModel {
         let url = URL(fileURLWithPath: path)
         guard scale.isFinite, scale > 0 else {
             throw SteelCError.invalid("scale must be finite and positive (got \(scale))")
         }
         var notes: [(String, String, String, String)] = []
+        if url.lastPathComponent == "scene.json" || FileManager.default.fileExists(atPath: url.appendingPathComponent("scene.json").path) {
+            guard !fixedBase else { throw SteelCError.invalid("scene folders specify their own root joints") }
+            do {
+                let scene = try SteelScene.load(from: url)
+                let converted = try NewtonSceneConversion.description(of: scene, lenient: lenient, acceptsColoredSolveMode: true)
+                let worlds = converted.description.worldCount
+                guard sourceWorld != nil || worlds <= 1 else {
+                    throw SteelCError.invalid(
+                        "this scene folder has \(worlds) worlds; load one with world=k (0..<\(worlds)) and replicate it with Sim(worlds=...)")
+                }
+                let local = try sourceWorld.map { try converted.description.localWorld($0) } ?? converted.description
+                return try SteelImportedModel(
+                    description: local.scaled(by: Double(scale)),
+                    report: converted.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) },
+                    lenient: lenient)
+            } catch let error as SceneCompileError {
+                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED_FEATURE), error.issue.detail, element: error.issue.location)
+            } catch let error as SceneDescriptionError {
+                throw SteelCError.invalid(error.description)
+            } catch let error as SteelSceneError {
+                throw SteelCError(Int32(STEEL_ERROR_ASSET), String(describing: error), element: path)
+            }
+        }
+        if let sourceWorld, sourceWorld != 0 { throw SteelCError.invalid("robot asset has only world zero") }
         let asset: ImportedAsset
         do {
             switch url.pathExtension.lowercased() {
@@ -135,6 +164,10 @@ final class SteelImportedModel {
             steel_link_desc_init(&desc)
             desc.joint_type = m.jointType[j]
             let ds = Int(m.jointQdStart[j]), nd = Int(m.jointQdStart[j + 1]) - ds
+            if desc.joint_type == STEEL_JOINT_D6 {
+                desc.d6_linear = UInt32(m.jointD6LinearDofCount[j])
+                desc.d6_angular = UInt32(nd) - desc.d6_linear
+            }
             if nd > 0 {
                 desc.target_ke = m.targetKe[ds]
                 desc.target_kd = m.targetKd[ds]
@@ -175,7 +208,8 @@ extension SteelCollisionPipeline {
                 try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }
             self.init(
-                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape)
+                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
+                patchLeaves: model.contactPatchLeaves)
         } catch let error as CollisionSceneError {
             throw SteelCError.invalid("collision shapes: \(error)")
         } catch let error as CollisionConfigurationError {

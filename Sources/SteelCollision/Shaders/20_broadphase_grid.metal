@@ -13,6 +13,7 @@ using namespace metal;
 // identical pair lists without any scheduling-dependent atomic append.
 // ============================================================================
 
+#define ITEM_PLANE 4u
 #define ITEM_SUPPORT_MAPPED 1u  // contains a cooked hull: speculative padding
 #define ITEM_SHARED_GEOMETRY 2u // SteelCore rule: may meet group-0 geometry
 
@@ -82,6 +83,9 @@ inline float bpPairRadius(thread const BroadphaseItem& a, thread const Broadphas
     float radiusA = a.localCenterRadius.w;
     float radiusB = b.localCenterRadius.w;
     float radius = radiusA + radiusB;
+#if NPC_PREDICT
+    return radius + max(P.collisionMargin, P.predictiveMax);
+#endif
     if (((a.flags | b.flags) & ITEM_SUPPORT_MAPPED) != 0u) {
         radius += P.collisionMargin + bpSpeculativeCap(radiusA, radiusB, P);
     } else {
@@ -210,8 +214,14 @@ inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
         return 0u;
     float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
     float r = bpPairRadius(itemA, itemB, P);
-    if (dot(dp, dp) > r * r)
-        return 0u;
+    if ((itemA.flags | itemB.flags) & ITEM_PLANE) {
+        if ((itemA.flags & itemB.flags) & ITEM_PLANE) return 0u;
+        const bool first = (itemA.flags & ITEM_PLANE) != 0u;
+        const BroadphaseItem plane = first ? itemA : itemB;
+        const BroadphaseItem shape = first ? itemB : itemA;
+        float3 n = q_rotate(posAng[plane.owner], float3(as_type<float2>(plane.reserved), plane.localCenterRadius.w));
+        if (dot(first ? -dp : dp, n) > shape.localCenterRadius.w + P.collisionMargin) return 0u;
+    } else if (dot(dp, dp) > r * r) return 0u;
     if (emit && slot < P.maxPairs)
         pairs[slot] = uint2(min(a, b), max(a, b));
     return 1u;

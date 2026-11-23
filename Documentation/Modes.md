@@ -1,14 +1,14 @@
 # Solve modes: parity with Newton
 
 Newton's `SolverSteel` has two orthogonal switches, `solve_mode` and `articulated_contact_response`.
-steel-metal runs one solve mode, Newton's default `"serial"`: one SIMD group per world walks that
+The serial Metal solver implements Newton's default solve mode. One SIMD group per world walks that
 world's rows in order, and one dispatch covers the whole batch and every sweep of a pass. It is
 the batch-throughput path, for large batches of small worlds. The contact response is selectable:
 
 | Newton | steel-metal |
 | --- | --- |
 | `solve_mode="serial"` (default) | the only solve mode of `SteelMetalSolver` and `SteelCPUSolver` |
-| `solve_mode="colored"` | `ColoredSolver`, the colored step, for scene folders (Documentation/Colored.md); the scene compiler for the model-based solvers refuses it with `SceneCompileError.unsupported` at `solver.solve_mode` |
+| `solve_mode="colored"` | `ColoredSolver` packs a scene folder, scene description or Swift model. Python and the C API also expose this mode. |
 | `articulated_contact_response`: `"immediate"` (default) or `"propagation"` | `SteelArticulatedContactResponse`: `.immediate`, `.propagation`, carried by `SteelSolverConfiguration` |
 
 ```swift
@@ -17,13 +17,9 @@ let bodySpace = try SteelMetalSolver(model: model, configuration: .propagation)
 let oracle   = try SteelCPUSolver(model: model, configuration: .propagation)
 ```
 
-**The colored mode** (`SteelSolveMode.colored`, Newton's `solve_mode="colored"`: contacts that
-share no responding body solved at the same time, for one world with many contacts) is
-`ColoredSolver` (Documentation/Colored.md), in the same library. It runs a scene packed from a
-scene description or a Newton scene folder: `steel-viewer <command> <path> --mode colored` and
-`steel-bench --mode colored <folder>`. It is a second solver, not an option of `SteelMetalSolver`:
-the demos, the C ABI and Python build solver models and stay serial, a scene compiled to a model
-that asks for colored is refused, and nothing falls back to serial in its place.
+The colored solver groups contacts that can be solved in parallel. Select it in Python with
+`solve_mode="colored"`, in the Viewer with `--mode colored`, or in `steel-bench` with
+`--mode colored`. [Colored solver](Colored.md)
 
 References below are `file:line` at the commits of this change. Newton sources are `skild-ai/newton`
 commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):
@@ -49,6 +45,10 @@ colored step from its own source (a scene folder, a scene description), which ma
 
 ## Parity matrix
 
+Feature coverage against Newton, with the evidence for each row, is in
+[Newton Steel feature parity](NewtonFeatureParity.md). The tables below map Newton options to
+steel-metal.
+
 Status: **same** (same algorithm), **equivalent** (same algorithm structure, differences listed),
 **missing**.
 
@@ -57,22 +57,29 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
 | `articulated_contact_response` (`ss:387-401`), default `immediate` (`ss:2060`) | `SteelSolverConfiguration` (`SteelSolverConfiguration.swift:41`), `.newtonDefault`; `SteelMetalSolver.init(configuration:)` (`SteelMetalSolver.swift:324`), `SteelCPUSolver.init(configuration:)` | same |
-| `solve_mode`, default `serial` (`ss:2012`) | serial only; `solve_mode="colored"` and sim.js's `contact_response="propagation_colored"` are rejected by the scene compiler (`SolverOptionsMapping.swift`) | `colored` is `ColoredSolver`, for scene folders (Documentation/Colored.md) |
+| `solve_mode`, default `serial` | `SteelMetalSolver` runs serial sweeps. `ColoredSolver` takes a packed scene from a scene folder, Swift model, or the C/Python model interface. | The scene-to-model compiler reports colored mode because it returns a serial model. |
 | Deprecated spellings `matrix_free`, `split`, `propagation_colored` (`ss:311-384`) | not accepted | missing (not needed) |
 | `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:5025`) over `steel_gs_iterations` (`steel.metal:4959`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
 | `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve` (`steel_propagation.metal:292`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
 
-### Propagation options
+## Authored constraints
+
+Mimic coefficients, enable flags, closure anchors, hinge axes and a weld's rest rotation are
+fixed at construction; there are no between-step edits for them. Author the values on the model.
+A closure's physical fracture is independent of its authored enable flag. The colored solver uses
+the input's closure order even when it packs several constraint kinds separately.
+
+## Propagation options
 
 | Newton option | steel-metal | Status |
 | --- | --- | --- |
-| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | `SteelConfigurationError.unsupported` from both solvers (`SteelSolverConfiguration.swift`, `propagationUnsupportedReason`) | same |
+| Loop-closing joints rejected with propagation (`ss:3046-3050`, `NotImplementedError`) | Serial propagation rejects loop-closing joints, including initially released joints. The native colored route retains its loop support. | same for serial propagation |
 | `propagation_same_articulation_rows=False` (default): same-articulation contacts stay dense (`k:5018-5023`) | same rule (`SteelPropagation.swift:45`, `steel_propagation.metal:107`) | same |
-| `propagation_same_articulation_rows=True` (exact cross response of two links) | not implemented, no option | missing |
+| `propagation_same_articulation_rows=True` (exact cross response of two links) | not provided: the option is accepted only at `False` and rejected otherwise; same-articulation contacts use dense articulation rows | missing (rejected) |
 | `propagation_cached_response` / `_body_max` (cached `R`/`B` blocks instead of the tree walk; "equals the tree walk up to float reassociation") | not applicable: the response is formed once per step in generalized coordinates (see below), there is no per-iteration tree walk to cache | equivalent (performance option only) |
-| `propagation_color_order` (colored mode only) | the colored step colors in contact order; `longest_first` is refused by its packer | `longest_first` missing |
+| `propagation_color_order` (colored mode only) | Newton input is accepted only with `contact`, and the colored step colors in contact order; `longest_first` and `rotating` are rejected. Steel's native colored order remains the default for non-Newton colored input. | `longest_first` and `rotating` missing (rejected) |
 | `propagation_constraint_max` (default `free_body_constraint_max + articulation_constraint_max`; overflow drops rows and flags the world, `ss:2909-2920`, `k:5076-5080`) | one row family per world, `SteelCapacity.maxRowsPerWorld` (default 64); overflow throws `SteelMetalRunError.rowCapacityExceeded` | equivalent, different capacity model |
-| Sleeping, contact torsion, compliance, non-`fixed_normal` friction modes with propagation (`ss:2927-2961`) | steel-metal has none of these Newton features in either response (sleeping exists for free bodies only and is orthogonal); friction patches, joint friction and free-rigid angular friction work with propagation (Documentation/Friction.md) | n/a |
+| Sleeping and coupled friction with serial propagation | Construction rejects these combinations. Sleeping uses immediate-response contact islands. Coupled laws use the immediate contact response. | Explicit validation |
 
 ## Serial + immediate
 
@@ -96,10 +103,13 @@ conformance work (golden replay) can close them one by one. None of them is chan
 | Friction | `friction_mode="fixed_normal"` with persistent friction patches (two anchors per region, `friction_anchor_beta=0.2`); point friction only with `friction_anchor_beta=0` | per-contact coupled 2x2 tangent block with Coulomb disk, static/kinetic band, slip events (`tangentBlock` `SteelSolve.swift:2180`, `steel_solve_tangents` `steel.metal:4338`); optional patch-wrench rows (normal, tipping, torsion; `patchWrenchContacts=true` by default) and direct contact-tree solves (`steel_contact_trees` `steel.metal:5696`) |
 | Warm start | off (`contact_warmstart=False`) | on, by persistent contact identity, with an acceptance test against the zero start (`SteelSolve.swift:2774`, `steel_warm_seed` `steel.metal:5140`) |
 | Joint limits | only with `enable_joint_limits=True` (default off), speed-aware activation gap | always on for finite limits, one unilateral row per side |
-| Drives | `drive_mode="augmented"`: implicit PD in `H`, explicit force clamped to effort | implicit PD in `H` for unbounded effort; a finite effort becomes a bounded drive row (comparable to `drive_mode="rows"` but a different law) |
+| Drives | `drive_mode="augmented"`: implicit PD stays in `H` when the explicit force saturates | Serial and colored Newton imports retain the implicit diagonal and clamp the explicit force. Native finite-effort drive rows bound the solved impulse. |
 | Velocity pass | `velocity_iterations` (default 0) | `velocityIterations` (default 0) plus an automatic terminal pass for impacts and joint stops (`SteelSolve.swift:2821`) |
 | Integration | symplectic Euler from the solved velocity (`ss:7895`) | CPU: its own integrator; Metal: adaptive kinetic integration (Heun/SSPRK3) with up to two contact curvature corrections (`SteelLinkedFlow.swift`, Documentation/Solver.md) |
-| Loop closures | bilateral rows, optional pre-elimination | bilateral rows with relative compliance, solved as 3x3/6x6 blocks after the contacts |
+| Loop closures | bilateral rows, optional pre-elimination (not provided in Steel) | Ball, revolute and fixed closures use 3-, 5- and 6-row blocks after contacts. Revolute closures pin the anchors and align the hinge line, leaving axial spin free. |
+| Mimics | bilateral equality rows between scalar coordinates | Joint-owned rows and enabled legacy constraints compile to `q_follower = offset + scale * q_leader`; Swift serial can also couple trees within one world. |
+| Bilateral pre-elimination | regularized Schur complement per articulation | Not provided. `enable_bilateral_preelimination` is accepted only at `false` and `bilateral_preelimination_include_mimics` only at `true`; other values are rejected by both scene importers, C and Python. Bilateral rows use the iterative solve. |
+| Nesterov momentum | serial immediate interleaved sweep with gradient restart | `SteelOptions.nesterovMomentum` uses the same extrapolation coefficient and gradient restart for each position and velocity pass. |
 | Capacity | `articulation_constraint_max=32`, `free_body_constraint_max=512`; overflow drops rows and sets `constraint_overflow` | `maxRowsPerWorld=64`; overflow throws |
 
 ## Newton-compatible options: `SteelOptions.newtonSteel`
@@ -171,7 +181,7 @@ steel-metal implements the same iteration in generalized coordinates (`SteelProp
   Newton forms the diagonal from the split response as well (`k:8896-8928`).
 - The tree propagation is `v += Y (λ_end - λ_start)` over the sweep's propagation rows, the exact
   response of the same impulses.
-- Phase order per iteration is Newton's: dense rows (limits, drives, same-articulation contacts),
+- Phase order per iteration is Newton's: dense rows (limits, drives, and same-articulation contacts),
   then the propagation rows, then the propagation, then velocity limits (`ss:12796-12879`).
 - All contacts, free bodies included, use propagation rows, as in Newton.
 
@@ -204,8 +214,7 @@ above.
 
 ## Not done
 
-- `solve_mode="colored"` on a compiled model (the colored step runs scene folders only), `propagation_same_articulation_rows=True`,
-  Newton's deprecated spellings.
+- The serial scene-to-model compiler reports a request for `solve_mode="colored"`. The colored packer runs same-articulation contacts in the dense sweep.
 - The serial + immediate equations listed in the first table remain steel-metal's own; matching
   Newton trajectories needs those closed (golden replay is workstream E).
 - No Newton-produced reference was replayed for the propagation modes here; the parity evidence is
@@ -570,9 +579,9 @@ lean loop and the calibration, is the next thing to read in the shader profiler 
   1.16 times at 256 worlds: with 9 dofs the body-space response is cheap and the contact rows are
   most of the work.
 - Limits met: serial fails to allocate at 1,024 worlds of `plate_rack` (`rigidContactRecords`) and
-  slows 12 times from 1,024 to 4,096 worlds of `hand_stairs`; colored holds 256 articulations and
-  65,534 bodies in all, so 128 copies of `plate_rack`, 256 of `hand_stairs`, 228 of
-  `cup_unpacking`.
+  slows 12 times from 1,024 to 4,096 worlds of `hand_stairs`. The measured colored build had a
+  256-articulation ceiling and a 65,534-body index limit, admitting 128 copies of `plate_rack`,
+  256 of `hand_stairs`, and 228 of `cup_unpacking`. Current colored workers stride across trees.
 - Colored at 64 copies of `cup_unpacking` (33 ms summed over stages): solve 34%, prepare 26%,
   narrow phase 16%, broad phase 7%, contact reduction 6%. Serial at 64 worlds: the row solve
   (`steel_gs_solve`) is 69%.

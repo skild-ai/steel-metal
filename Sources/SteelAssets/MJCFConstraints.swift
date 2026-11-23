@@ -72,48 +72,100 @@ extension MJCFBuilder {
         for e in section.children {
             let path = "equality/\(e.label)"
             let a = try attributes(e, childclass: nil, path: path)
-            guard e.name == "connect" || e.name == "weld" else {
-                report.ignore(path, nil, "<\(e.name)> equality constraints have no counterpart (joint, tendon, flex)")
-                continue
-            }
-            if try a.bool("active") == false {
-                report.ignore(path, "active", "inactive equality constraint skipped")
-                continue
-            }
-            guard let name1 = a.string("body1") else {
-                report.ignore(path, nil, "only body1/body2 equality constraints are read (site-based ones are not)")
-                continue
-            }
-            guard let b1 = bodyOfName[name1] else {
-                throw AssetImportError.structure(file: file, element: path, reason: "body \(name1) does not exist")
-            }
-            var b2: Int?
-            if let name2 = a.string("body2"), name2 != "world" {
-                guard let index = bodyOfName[name2] else {
-                    throw AssetImportError.structure(file: file, element: path, reason: "body \(name2) does not exist")
+            let enabled = try a.bool("active") ?? true
+            let row = scene.importedEqualities.count
+            scene.importedEqualities.append(.init(hasProjection: false, enabled: enabled))
+            if e.name == "joint" {
+                guard let first = a.string("joint1"), let second = a.string("joint2") else {
+                    report.ignore(path, nil, "a Newton mimic requires two scalar joint endpoints")
+                    continue
                 }
-                b2 = index
+                guard let follower = jointOfName[first], let leader = jointOfName[second], follower != leader else {
+                    throw AssetImportError.structure(file: file, element: path, reason: "joint equality requires two distinct existing joints")
+                }
+                guard [follower, leader].allSatisfy({ scene.joints[$0].kind.dofCount == 1 }) else {
+                    report.ignore(path, nil, "Newton cannot convert this multi-DOF joint equality to a scalar mimic")
+                    continue
+                }
+                var coef = [0.0, 1.0, 0.0, 0.0, 0.0]
+                for (k, value) in (try a.numbers("polycoef") ?? []).prefix(5).enumerated() { coef[k] = value }
+                if coef.dropFirst(2).contains(where: { $0 != 0 }) {
+                    report.convert(path, "polycoef", "Newton's mimic retains the constant and linear terms")
+                }
+                scene.importedEqualities[row] = .init(hasProjection: true, enabled: enabled)
+                scene.mimicConstraints.append(.init(follower: follower, leader: leader, offset: coef[0], scale: coef[1], enabled: enabled))
+                for key in a.unknown(["name", "class", "joint1", "joint2", "polycoef", "active", "solref", "solimp"]) {
+                    report.ignore(path, key, "equality attribute not read")
+                }
+                continue
+            }
+            guard e.name == "connect" || e.name == "weld" else {
+                report.ignore(path, nil, "<\(e.name)> equality rows cannot be converted by Newton Steel")
+                continue
+            }
+            let b1: Int?, b2: Int?, anchorPoint: SIMD3<Double>
+            var siteFrames: (first: ScenePose, second: ScenePose)?
+            if let name = a.string("body1") {
+                func endpoint(_ name: String?) throws -> Int? {
+                    guard let name, name != "world" && name != "worldbody" else { return nil }
+                    guard let index = bodyOfName[name] else {
+                        throw AssetImportError.structure(file: file, element: path, reason: "body \(name) does not exist")
+                    }
+                    return index
+                }
+                b1 = try endpoint(name)
+                b2 = try endpoint(a.string("body2"))
+                anchorPoint = try a.vector("anchor") ?? .zero
+            } else if let s1 = a.string("site1"), let s2 = a.string("site2") {
+                guard let first = equalitySites[s1], let second = equalitySites[s2] else {
+                    throw AssetImportError.structure(file: file, element: path, reason: "equality refers to an unknown site")
+                }
+                (b1, b2) = (first.body, second.body)
+                anchorPoint = .zero
+                siteFrames = (first.pose, second.pose)
+            } else {
+                report.ignore(path, nil, "a closure needs a body or two named sites")
+                continue
             }
             for key in a.unknown([
-                "name", "class", "body1", "body2", "anchor", "relpose", "active", "solref", "solimp", "torquescale",
+                "name", "class", "body1", "body2", "site1", "site2", "anchor", "relpose", "active", "solref", "solimp", "torquescale",
             ]) {
                 report.ignore(path, key, "equality attribute not read")
             }
-            if a.values["relpose"] != nil {
-                report.convert(path, "relpose", "welded at the reference configuration, relpose not applied")
+            // MuJoCo places CONNECT anchors in body1 and WELD anchors in body2 (or the world).
+            let anchor = ScenePose(position: anchorPoint)
+            let w1 = b1.flatMap { worldPose[$0] } ?? .identity, w2 = b2.flatMap { worldPose[$0] } ?? .identity
+            let parent = b2 == nil ? nil : b1
+            guard let child = b2 ?? b1, parent != child else {
+                throw AssetImportError.structure(file: file, element: path, reason: "a closure requires distinct endpoints, including at least one body")
             }
-            // The closure's child must be a body; with the world as body2 the roles swap.
-            let anchor = try a.vector("anchor") ?? .zero
-            let w1 = worldPose[b1] ?? .identity
-            let anchorWorld = w1 * ScenePose(position: anchor)
-            let (parent, child): (Int?, Int) = b2.map { (b1, $0) } ?? (nil, b1)
-            let parentFrame = parent.map { (worldPose[$0] ?? .identity).inverse * anchorWorld } ?? anchorWorld
-            let childFrame = (worldPose[child] ?? .identity).inverse * anchorWorld
+            let parentFrame: ScenePose, childFrame: ScenePose
+            if let sites = siteFrames {
+                let f1 = e.name == "connect" ? ScenePose(position: sites.first.position) : sites.first
+                let f2 = e.name == "connect" ? ScenePose(position: sites.second.position) : sites.second
+                (parentFrame, childFrame) = b2 == nil ? (f2, f1) : (f1, f2)
+            } else if e.name == "weld", let r = try a.numbers("relpose", count: 7), r[3...].contains(where: { $0 != 0 }) {
+                let relative = ScenePose(position: SIMD3(r[0], r[1], r[2]),
+                    rotation: simd_quatd(ix: r[4], iy: r[5], iz: r[6], r: r[3]).normalized)
+                // relpose is the target pose of body2 in body1's frame (X_1 * relative == X_2),
+                // and anchor is in body2's frame (or world when body2 is omitted).
+                let frame1 = relative * anchor
+                (parentFrame, childFrame) = b2 == nil ? (anchor, frame1) : (frame1, anchor)
+            } else {
+                let worldFrame = (e.name == "weld" ? w2 : w1) * anchor
+                let parentLocal = parent.map { (worldPose[$0] ?? .identity).inverse * worldFrame } ?? worldFrame
+                let childLocal = (worldPose[child] ?? .identity).inverse * worldFrame
+                parentFrame = e.name == "connect" ? ScenePose(position: parentLocal.position) : parentLocal
+                childFrame = e.name == "connect" ? ScenePose(position: childLocal.position) : childLocal
+            }
+            let pointWeld = try a.number("torquescale") == 0
             var joint = SceneDescription.Joint(
-                name: a.string("name") ?? "\(e.name)_\(name1)",
-                kind: e.name == "connect" ? .ball : .fixed,
+                name: a.string("name") ?? "\(e.name)_\(scene.bodies[child].name)",
+                kind: e.name == "connect" || pointWeld ? .ball : .fixed,
                 parent: parent, child: child, parentFrame: parentFrame, childFrame: childFrame)
             joint.isLoopClosure = true
+            joint.loopEnabled = enabled
+            scene.importedEqualities[row] = .init(hasProjection: true, enabled: enabled)
             scene.joints.append(joint)
         }
     }

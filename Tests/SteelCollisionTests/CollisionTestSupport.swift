@@ -57,7 +57,8 @@ enum CollisionTestSupport {
             }
             return WorldContact(
                 shapeA: r.shapeA, shapeB: r.shapeB, world: r.worldIndex, feature: r.feature,
-                pointA: point(r.pointA, shape: r.shapeA), pointB: point(r.pointB, shape: r.shapeB),
+                pointA: point(r.pointA, shape: r.shapeA) + r.normal * r.thicknessA,
+                pointB: point(r.pointB, shape: r.shapeB) - r.normal * r.thicknessB,
                 normal: r.normal, friction: r.friction, staticFriction: m.staticFriction,
                 restitution: m.restitution)
         }

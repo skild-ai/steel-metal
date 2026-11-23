@@ -2,7 +2,6 @@ import Foundation
 import SteelDemos
 import SteelMetal
 import SteelViewer
-import SteelViewerNewton
 
 // steel-viewer: run steel-metal demos and scene folders with rendering. See Documentation/Viewer.md.
 
@@ -36,12 +35,7 @@ func run(_ arguments: ViewerArguments) throws {
             throw ViewerError.rendering(
                 "cannot find the steel-viewer executable, which renders the gallery's thumbnails")
         }
-        let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer) { folder in
-            guard let scenes = ContentLoaders.entry("scene") else {
-                throw ViewerError.invalidArgument("no loader for scene folders")
-            }
-            return try scenes.content(ContentLoadRequest(url: folder), mode: .colored)
-        }
+        let gallery = try SceneGallery(index: SceneIndex(directory: directory), viewer: viewer)
         ViewerWindow.run(title: "Scenes — steel-viewer") { window in
             gallery.onTitleChange = { [weak window] title in window?.title = "\(title) — steel-viewer" }
             return SceneGalleryView(gallery: gallery)
@@ -106,9 +100,6 @@ func run(_ arguments: ViewerArguments) throws {
         if let trace = arguments.window.gpuTrace { print("wrote \(trace.path)") }
     }
 }
-
-// Optional front ends register their loaders here (remove a line to drop one).
-NewtonSceneFolderLoader.register()
 
 do {
     let arguments = try ViewerArguments.parse(Array(CommandLine.arguments.dropFirst()))

@@ -96,6 +96,20 @@ final class SteelNewtonFrictionTests: XCTestCase {
         XCTAssertEqual(simd_distance(locations[1], F3(0.2, 0, 0)), 0, accuracy: 1e-6)
     }
 
+    func testGapFilterRetainsRegionSupportWhileSelectingEligibleWitnesses() {
+        let centers = [F3(-0.01, 0, 0), .zero, F3(0.01, 0, 0)]
+        let normals = [F3](repeating: F3(0, 0, 1), count: 3), mu = [Float](repeating: 0.5, count: 3)
+        let partial = steelFrictionRegions(centers: centers, normals: normals, mu: mu,
+                                           radius: 0.2, eligible: [false, true, false])
+        XCTAssertEqual(partial.map(\.members), [[0, 1, 2]])
+        XCTAssertEqual(partial[0].anchors.map(\.contact), [1])
+        XCTAssertFalse(partial[0].carryOnly)
+        let filtered = steelFrictionRegions(centers: centers, normals: normals, mu: mu,
+                                            radius: 0.2, eligible: [false, false, false])
+        XCTAssertEqual(filtered[0].members, [0, 1, 2])
+        XCTAssertTrue(filtered[0].carryOnly)
+    }
+
     func testIncompatibleContactsFormSeparateRegions() {
         // Different planes (offset beyond 0.02 r along the normal), different coefficients and
         // tilted normals each start a region of their own.

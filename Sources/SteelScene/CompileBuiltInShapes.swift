@@ -54,7 +54,10 @@ extension CompileBuilder {
                 "torsional/rolling friction must be finite and non-negative (lenient: 0)")
             return .zero
         }
-        return SIMD2(Float(m.torsionalFriction), Float(m.rollingFriction))
+        guard [3, 4, 6].contains(m.angular.resolvedDimension) else {
+            throw fail(.contactMaterial, "shapes[\(i)].material.contactDimension", "expected 3, 4, or 6")
+        }
+        return m.angular.effective
     }
 
     mutating func planShapes(frames: [BodyFrame]) throws -> ShapePlan {
@@ -63,6 +66,9 @@ extension CompileBuilder {
         for (i, s) in d.shapes.enumerated() {
             let loc = "shapes[\(i)] (\(s.name))"
             if s.collisionGroup == 0 { continue }  // collides with nothing
+            if s.surfaceMargin != 0 || s.gap < 0 {
+                try report(.shapeOffset, loc, "physical surface margins and negative generation gaps require the external producer")
+            }
             let angular = try angularFriction(i)
             let friction = Float(s.material.friction)
             let restitution = Float(s.material.restitution)
@@ -81,13 +87,11 @@ extension CompileBuilder {
                 } else {
                     try report(
                         .plane, loc,
-                        "plane not at z = 0 with +Z normal; the built-in ground is the z = 0 plane (lenient: a 200 m x 200 m x 2 m static box under it)"
-                    )
+                        "a transformed plane requires the analytic producer (lenient forced built-in mode uses a 200 m wide box)")
                     let below = Transform(position: F3(0, 0, -1), rotation: Quat(real: 1, imag: .zero))
                     plan.statics.append(
-                        .init(
-                            world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
-                            friction: friction, restitution: restitution, sceneShape: i))
+                        .init(world: w, shape: .box(F3(100, 100, 1)), pose: s.pose.transform * below,
+                              friction: friction, restitution: restitution, sceneShape: i))
                 }
                 gaps.insert(s.gap)
                 plan.active.insert(i)
@@ -95,7 +99,7 @@ extension CompileBuilder {
             case .sphere(let r): shape = .sphere(radius: Float(r))
             case let .capsule(r, h): shape = .capsule(radius: Float(r), halfLength: Float(h))
             case .box(let h): shape = .box(SIMD3<Float>(h))
-            case .cylinder, .cone, .convexHull:
+            case .rectangularPlane, .cylinder, .cone, .ellipsoid, .convexHull:
                 try report(
                     .shapeType, "\(loc).geometry",
                     "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only"
@@ -131,12 +135,6 @@ extension CompileBuilder {
             plan.bodyShape[body] = .init(shape: aligned, friction: friction, restitution: restitution, sceneShape: i)
             plan.angularFriction[body] = angular
             plan.active.insert(i)
-        }
-        if gaps.count > 1 {
-            try report(
-                .contactGap, "shapes[].gap",
-                "shapes use different contact gaps \(gaps.sorted()); the solver has one margin (lenient: twice the largest)"
-            )
         }
         // A pair's gap is the sum of the two shapes' gaps.
         if let g = gaps.max() { plan.margin = Float(2 * g) }
@@ -241,9 +239,16 @@ extension CompileBuilder {
                 )
             }
             model.groundEnabled = true
+            model.groundContactShape = Int32(g.sceneShape)
             model.groundFriction = g.friction
             model.groundRestitution = g.restitution
+            model.groundContactGap = Float(d.shapes[g.sceneShape].gap)
+            model.groundAdhesion = Float(d.shapes[g.sceneShape].adhesion)
+            model.groundTorsionRadius = Float(d.shapes[g.sceneShape].minTorsionalPatchRadius)
             model.groundAngularFriction = plan.staticAngularFriction[g.sceneShape] ?? .zero
+            if d.shapes[g.sceneShape].material.contactDimension != nil {
+                model.builtinAngularMaterial[-1] = d.shapes[g.sceneShape].material.angular
+            }
         } else {
             model.groundEnabled = false
         }
@@ -264,10 +269,17 @@ extension CompileBuilder {
             }
         }
         for s in plan.statics where worldCount == 1 || s.world <= 0 {
+            model.contactShapeOfStatic.append(Int32(s.sceneShape))
+            if d.shapes[s.sceneShape].material.contactDimension != nil {
+                model.builtinAngularMaterial[-2 - model.staticShapes.count] = d.shapes[s.sceneShape].material.angular
+            }
             model.staticShapes.append(s.shape)
             model.staticPoses.append(s.pose)
             model.staticFriction.append(s.friction)
             model.staticRestitution.append(s.restitution)
+            model.staticTorsionRadius.append(Float(d.shapes[s.sceneShape].minTorsionalPatchRadius))
+            model.staticContactGaps.append(Float(d.shapes[s.sceneShape].gap))
+            model.staticAdhesion.append(Float(d.shapes[s.sceneShape].adhesion))
             model.staticAngularFriction.append(plan.staticAngularFriction[s.sceneShape] ?? .zero)
         }
     }
@@ -277,7 +289,37 @@ extension CompileBuilder {
         let shaped = (0..<perWorld).filter { model.bodyShape[$0] != .none }.count
         let partners = model.staticShapes.count + (model.groundEnabled ? 1 : 0) + max(shaped - 1, 0)
         let pairs = max(shaped * partners, 1)
-        let rows = pairs * SteelWarmLayoutRows.perPair + 2 * model.maxWorldDofs + 6 * closuresPerWorld
+        let dofs = max(2 * model.maxWorldDofs, potentialJointRows(model))
+        let rows = pairs * SteelWarmLayoutRows.perPair + dofs + 6 * closuresPerWorld
         return SteelCapacity(maxRowsPerWorld: max(64, rows), maxContactPairsPerWorld: max(pairs, 1))
     }
+
+    /// A D6 can simultaneously carry bounds, a motor, friction and speed rows.
+    private static func potentialJointRows(_ model: SteelModel) -> Int {
+        var rows = [Int](repeating: 0, count: model.worldCount)
+        for j in 0..<model.jointCount {
+            let art = Int(model.jointArticulation[j]), world = Int(model.articulationWorld[art])
+            let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
+            let type = SteelJointType(rawValue: model.jointType[j])
+            if type == .free {
+                let body = Int(model.jointChild[j])
+                if model.articulationJointStart[art + 1] == j + 1 && model.bodyMotionParameters[body].w == 0 {
+                    let caps = model.bodySpeedLimits[body]
+                    if caps.x > 0 && caps.x.isFinite { rows[world] += 6 }
+                    if caps.y > 0 && caps.y.isFinite { rows[world] += 6 }
+                }
+                continue
+            }
+            for d in ds..<de {
+                if model.limitLower[d].isFinite { rows[world] += 1 }
+                if model.limitUpper[d].isFinite { rows[world] += 1 }
+                if model.velocityLimit[d].isFinite { rows[world] += 2 }
+                if model.jointFriction[d] > 0 || model.jointFrictionLoadCoefficient[d] > 0 { rows[world] += 1 }
+                if model.effortLimit[d].isFinite && !model.clampsExplicitDriveEffort[d]
+                    && (model.targetKe[d] > 0 || model.targetKd[d] > 0) { rows[world] += 1 }
+            }
+        }
+        return rows.max() ?? 0
+    }
+
 }

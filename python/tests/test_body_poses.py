@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 
 from conftest import LINKS, WORLDS
 
@@ -61,7 +62,7 @@ def test_reset_restores_masked_poses(sim):
 
 
 def test_poses_export_to_mlx_without_copy(sim):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
 
     poses = sim.body_position.mlx()
     sim.step()

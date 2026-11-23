@@ -143,7 +143,7 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
         }
         guard vertices.count <= ConvexAssetLimits.maximumVerticesPerHull else {
             throw ConvexAssetValidationError(
-                "convex hull exceeds the \(ConvexAssetLimits.maximumVerticesPerHull)-vertex runtime limit")
+                "convex hull exceeds the \(ConvexAssetLimits.maximumVerticesPerHull)-vertex encoded asset limit")
         }
         guard triangles.count >= 4 else {
             throw ConvexAssetValidationError("convex hull requires at least four triangles")

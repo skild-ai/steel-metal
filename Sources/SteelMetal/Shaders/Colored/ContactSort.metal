@@ -19,7 +19,7 @@ static inline uint4 sort_key(const device float4* raw, uint contact) {
                       ^ as_type<uint>(point.w);
     return uint4(ids.words.x, ids.words.w, bits, contact);
 }
-static inline bool key_greater(uint4 a, uint4 b) {
+static inline bool key_greater(uint4 a, uint4 b, const device float4* raw) {
     if (a.x != b.x) {
         return a.x > b.x;
     }
@@ -29,6 +29,18 @@ static inline bool key_greater(uint4 a, uint4 b) {
     if (a.z != b.z) {
         return a.z > b.z;
     }
+#if RUN_TO_RUN
+    // Narrow-phase threads append in arrival order. Resolve tied feature/point
+    // hashes using every payload word before using the slot to order exact copies.
+    if (a.w != b.w && a.w != 0xffffffffu && b.w != 0xffffffffu) {
+        for (uint block = 0; block < 6u; block++) {
+            const uint4 x = as_type<uint4>(raw[block == 5u ? MAXC * 5u + a.w : a.w * 5u + block]);
+            const uint4 y = as_type<uint4>(raw[block == 5u ? MAXC * 5u + b.w : b.w * 5u + block]);
+            for (uint i = 0; i < 4u; i++)
+                if (x[i] != y[i]) return x[i] > y[i];
+        }
+    }
+#endif
     return a.w > b.w;
 }
 static inline void place(device float4* contacts, const device float4* raw, uint slot, uint contact) {
@@ -74,7 +86,7 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
             const uint4 key = keys[q];
             uint rank = 0;
             for (uint j = 0; j < count; j++) {
-                if (key_greater(key, keys[j])) {
+                if (key_greater(key, keys[j], raw)) {
                     rank++;
                 }
             }
@@ -87,7 +99,7 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
             for (uint q = t; q < padded / 2u; q += stride) {
                 const uint i = 2u * j * (q / j) + q % j, l = i + j;
                 const uint4 a = keys[i], b = keys[l];
-                if (key_greater(a, b) == ((i & k) == 0u)) {
+                if (key_greater(a, b, raw) == ((i & k) == 0u)) {
                     keys[i] = b;
                     keys[l] = a;
                 }
@@ -107,11 +119,11 @@ kernel void contact_sort_blocks(device atomic_uint* counters [[buffer(4)]],
 }
 
 // Number of keys below `key` in the sorted block of `n` keys at `base`.
-static inline uint keys_below(const device uint4* sorted_keys, uint base, uint n, uint4 key) {
+static inline uint keys_below(const device uint4* sorted_keys, uint base, uint n, uint4 key, const device float4* raw) {
     uint lo = 0, hi = n;
     for (uint r = 0; r < 16u && lo < hi; r++) {
         const uint mid = (lo + hi) / 2u;
-        if (key_greater(key, sorted_keys[base + mid])) {
+        if (key_greater(key, sorted_keys[base + mid], raw)) {
             lo = mid + 1u;
         } else {
             hi = mid;
@@ -142,7 +154,7 @@ kernel void contact_sort_merge(device atomic_uint* counters [[buffer(4)]],
         uint slot = i - own * CSB;
         for (uint b = 0; b * CSB < count; b++) {
             if (b != own) {
-                slot += keys_below(sorted_keys, b * CSB, min(uint(CSB), count - b * CSB), key);
+                slot += keys_below(sorted_keys, b * CSB, min(uint(CSB), count - b * CSB), key, raw);
             }
         }
         place(contacts, raw, slot, key.w);

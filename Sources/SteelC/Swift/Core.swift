@@ -18,7 +18,7 @@ func steelClassify(_ error: Error) -> steel_status {
         return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
-        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded, .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
@@ -78,6 +78,67 @@ final class SteelNameTable {
     }
 }
 
+/// Validated per-shape or ground contact material fields shared by link, shape and ground descriptors.
+struct SteelShapeMaterialFields {
+    var adhesion: Float
+    var contactGap: Float?
+    var surfaceMargin: Float
+    var torsionRadius: Float
+    var angularFriction: SIMD2<Float>
+    var contactDimension: Int?
+
+    static func validate(
+        gap: Float, surfaceMargin: Float, adhesion: Float,
+        torsionRadius: Float, torsionalFriction: Float, rollingFriction: Float,
+        contactDimension: Int32
+    ) throws -> Self {
+        guard adhesion.isFinite, adhesion >= 0 else {
+            throw SteelCError.invalid("shape adhesion must be finite and nonnegative")
+        }
+        let resolvedGap: Float?
+        if gap.isNaN {
+            resolvedGap = nil
+        } else {
+            guard gap.isFinite, abs(gap) <= .greatestFiniteMagnitude / 4 else {
+                throw SteelCError.invalid("invalid shape gap")
+            }
+            resolvedGap = gap
+        }
+        guard surfaceMargin.isFinite, abs(surfaceMargin) <= .greatestFiniteMagnitude / 4 else {
+            throw SteelCError.invalid("invalid surface margin")
+        }
+        guard SteelContactTorsion.validRadius(Double(torsionRadius)) else {
+            throw SteelCError.invalid(SteelContactTorsion.invalidRadius)
+        }
+        guard torsionalFriction >= 0, rollingFriction >= 0, torsionalFriction.isFinite, rollingFriction.isFinite else {
+            throw SteelCError.invalid("torsional and rolling friction must be finite and nonnegative")
+        }
+        let dim: Int?
+        if contactDimension == 0 {
+            dim = nil
+        } else {
+            guard [3, 4, 6].contains(Int(contactDimension)) else {
+                throw SteelCError.invalid("contact dimension must be 0 (auto), 3, 4 or 6")
+            }
+            dim = Int(contactDimension)
+        }
+        return Self(
+            adhesion: adhesion, contactGap: resolvedGap, surfaceMargin: surfaceMargin,
+            torsionRadius: torsionRadius, angularFriction: SIMD2(torsionalFriction, rollingFriction),
+            contactDimension: dim)
+    }
+
+    func apply(to shape: inout SceneDescription.Shape) {
+        shape.adhesion = Double(adhesion)
+        if let contactGap { shape.gap = Double(contactGap) }
+        shape.surfaceMargin = Double(surfaceMargin)
+        shape.minTorsionalPatchRadius = Double(torsionRadius)
+        shape.material.torsionalFriction = Double(angularFriction.x)
+        shape.material.rollingFriction = Double(angularFriction.y)
+        shape.material.contactDimension = contactDimension
+    }
+}
+
 /// One collision shape, model-wide.
 struct SteelShapeRecord {
     var link: Int
@@ -86,6 +147,12 @@ struct SteelShapeRecord {
     var pose: Transform
     var friction: Float
     var restitution: Float
+    var adhesion: Float
+    var contactGap: Float?
+    var surfaceMargin: Float = 0
+    var torsionRadius: Float = 0
+    var angularFriction: SIMD2<Float> = .zero
+    var contactDimension: Int?
     var group: UInt32
     var vertices: [F3]
 
@@ -120,11 +187,20 @@ final class SteelModelBuilder {
     private(set) var links: [SteelLinkRecord] = []
     private(set) var shapes: [SteelShapeRecord] = []
     private(set) var filters: [(Int, Int)] = []
+    private var freeArmatures: [Int: [Float]] = [:]
     let names = SteelNameTable()
     private var linkNames: [String: Int] = [:]
     var gravity = SIMD3<Float>(0, 0, -9.81)
+    var groundAngularFriction: SIMD2<Float> = .zero
+    var groundContactDimension: Int?
+    var groundContactGap: Float?
+    var groundSurfaceMargin: Float = 0
+    var groundTorsionRadius: Float = 0
+    var groundAdhesion: Float = 0
     var ground: (enabled: Bool, friction: Float, restitution: Float) = (false, 0.8, 0)
     /// A model read from a file (steel_model_load): complete, compiled by SceneCompiler per sim.
+    var closures: [SteelLoopClosure] = []
+    var mimics: [(follower: Int, leader: Int, offset: Float, scale: Float, enabled: Bool)] = []
     private(set) var imported: SteelImportedModel?
 
     init() {}
@@ -181,6 +257,7 @@ final class SteelModelBuilder {
             throw SteelCError.invalid(
                 "steel_link_desc.struct_size is \(link.struct_size), expected \(MemoryLayout<steel_link_desc>.size)")
         }
+        try link.validateAxes()
         if articulations.isEmpty { beginArticulation() }
         let index = Int32(articulations[articulations.count - 1].count)
         guard let type = SteelJointType(rawValue: link.joint_type) else {
@@ -191,9 +268,9 @@ final class SteelModelBuilder {
                 throw SteelCError.invalid("the first link of an articulation must have parent -1")
             }
         } else {
-            guard link.parent >= 0 && link.parent < index else {
+            guard link.parent >= -1 && link.parent < index else {
                 throw SteelCError.invalid(
-                    "link \(index): parent \(link.parent) must be an earlier link of the same articulation")
+                    "link \(index): parent \(link.parent) must be the world or an earlier link of the same articulation")
             }
             guard type != .free else {
                 throw SteelCError.invalid("link \(index): free joints are only supported at articulation roots")
@@ -216,7 +293,7 @@ final class SteelModelBuilder {
         try finite(
             "passive_stiffness/passive_damping", [link.passive_stiffness, link.passive_damping], nonnegative: true)
         if (link.passive_stiffness != 0 || link.passive_damping != 0)
-            && !(type == .ball || type == .revolute || type == .prismatic)
+            && !(type == .ball || type == .revolute || type == .prismatic || type == .d6)
         {
             throw SteelCError.invalid(
                 "link \(index): passive stiffness/damping need a revolute, prismatic or ball joint")
@@ -246,16 +323,20 @@ final class SteelModelBuilder {
         var own: SteelShapeRecord?
         if link.shape_type != steel_shape_type(STEEL_SHAPE_NONE) {
             guard
-                [STEEL_SHAPE_SPHERE, STEEL_SHAPE_BOX, STEEL_SHAPE_CAPSULE].map(steel_shape_type.init).contains(
+                [STEEL_SHAPE_SPHERE, STEEL_SHAPE_BOX, STEEL_SHAPE_CAPSULE, STEEL_SHAPE_CYLINDER, STEEL_SHAPE_CONE, STEEL_SHAPE_ELLIPSOID].map(steel_shape_type.init).contains(
                     link.shape_type)
             else {
                 throw SteelCError.invalid(
-                    "link \(index): shape_type \(link.shape_type) is not a sphere, box or capsule; "
+                    "link \(index): shape_type \(link.shape_type) is not a centered convex primitive; "
                         + "add tori and hulls with steel_model_add_shape")
             }
+            let mat = try SteelShapeMaterialFields.validate(
+                gap: link.gap, surfaceMargin: link.surface_margin, adhesion: link.adhesion,
+                torsionRadius: link.torsion_radius, torsionalFriction: link.torsional_friction,
+                rollingFriction: link.rolling_friction, contactDimension: link.contact_dimension)
             own = try Self.shape(
                 link: global, type: link.shape_type, size: SIMD3(tuple3(link.shape_size)),
-                pose: .identity, friction: link.friction, restitution: link.restitution,
+                pose: .identity, friction: link.friction, restitution: link.restitution, material: mat,
                 group: 0, vertices: [], what: "link \(index)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""
@@ -284,7 +365,7 @@ final class SteelModelBuilder {
     /// A validated shape record.
     static func shape(
         link: Int, type: steel_shape_type, size: SIMD3<Float>, pose: Transform, friction: Float,
-        restitution: Float, group: UInt32, vertices: [F3], what: String
+        restitution: Float, material: SteelShapeMaterialFields, group: UInt32, vertices: [F3], what: String
     ) throws -> SteelShapeRecord {
         func positive(_ count: Int) throws {
             guard (0..<count).allSatisfy({ size[$0] > 0 && size[$0].isFinite }) else {
@@ -292,8 +373,18 @@ final class SteelModelBuilder {
             }
         }
         switch type {
+        case steel_shape_type(STEEL_SHAPE_PLANE):
+            guard size.x.isFinite && size.y.isFinite && size.x >= 0 && size.y >= 0 else {
+                throw SteelCError.invalid("\(what): plane half extents must be finite and nonnegative")
+            }
         case steel_shape_type(STEEL_SHAPE_SPHERE): try positive(1)
-        case steel_shape_type(STEEL_SHAPE_BOX): try positive(3)
+        case steel_shape_type(STEEL_SHAPE_BOX), steel_shape_type(STEEL_SHAPE_ELLIPSOID): try positive(3)
+        case steel_shape_type(STEEL_SHAPE_CYLINDER), steel_shape_type(STEEL_SHAPE_CONE):
+            try positive(1)
+            guard size.y.isFinite && size.y >= 0 else { throw SteelCError.invalid("\(what): invalid half-height") }
+            if type == steel_shape_type(STEEL_SHAPE_CYLINDER), !(size.z.isFinite && (size.z == 0 || size.z >= size.y)) {
+                throw SteelCError.invalid("\(what): barrel radius must be zero or at least the half-height")
+            }
         case steel_shape_type(STEEL_SHAPE_CAPSULE):
             try positive(1)
             guard size.y >= 0, size.y.isFinite else {
@@ -305,8 +396,8 @@ final class SteelModelBuilder {
                 throw SteelCError.invalid("\(what): torus minor radius must be below the major radius")
             }
         case steel_shape_type(STEEL_SHAPE_CONVEX_HULL):
-            guard (4...256).contains(vertices.count) else {
-                throw SteelCError.invalid("\(what): a convex hull needs 4 to 256 vertices (got \(vertices.count))")
+            guard (4...SceneCollider.maximumRawHullVertices).contains(vertices.count) else {
+                throw SteelCError.invalid("\(what): a convex hull needs at least four 32-bit-indexed vertices (got \(vertices.count))")
             }
             guard vertices.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
                 throw SteelCError.invalid("\(what): convex hull vertices must be finite")
@@ -329,7 +420,10 @@ final class SteelModelBuilder {
         }
         return SteelShapeRecord(
             link: link, type: type, size: size, pose: pose, friction: friction,
-            restitution: restitution, group: group, vertices: vertices)
+            restitution: restitution, adhesion: material.adhesion, contactGap: material.contactGap,
+            surfaceMargin: material.surfaceMargin, torsionRadius: material.torsionRadius,
+            angularFriction: material.angularFriction, contactDimension: material.contactDimension,
+            group: group, vertices: vertices)
     }
 
     func addShape(link: Int, _ desc: steel_shape_desc) throws -> Int32 {
@@ -369,13 +463,72 @@ final class SteelModelBuilder {
                 F3(pointer[$0 * 3], pointer[$0 * 3 + 1], pointer[$0 * 3 + 2])
             }
         }
+        let mat = try SteelShapeMaterialFields.validate(
+            gap: desc.gap, surfaceMargin: desc.surface_margin, adhesion: desc.adhesion,
+            torsionRadius: desc.torsion_radius, torsionalFriction: desc.torsional_friction,
+            rollingFriction: desc.rolling_friction, contactDimension: desc.contact_dimension)
         shapes.append(
             try Self.shape(
                 link: link, type: desc.type, size: SIMD3(tuple3(desc.size)),
                 pose: transform(desc.pose), friction: desc.friction,
-                restitution: desc.restitution, group: desc.collision_group,
+                restitution: desc.restitution, material: mat, group: desc.collision_group,
                 vertices: vertices, what: "link \(link)"))
         return Int32(shapes.count - 1)
+    }
+
+    func setFreeArmature(_ diagonal: [Float], link: Int) throws {
+        guard links.indices.contains(link), links[link].desc.joint_type == STEEL_JOINT_FREE,
+              diagonal.count == 6, diagonal.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+            throw SteelCError.invalid("expected a free root and six finite nonnegative armatures")
+        }
+        if let imported {
+            let body = imported.layout.sceneBodyOfSteelBody[link]
+            try imported.edit { scene in
+                guard let j = scene.joints.firstIndex(where: { $0.child == body && $0.kind == .free }) else {
+                    throw SteelCError.invalid("no free root for requested link")
+                }
+                for k in 0..<6 { scene.joints[j].dofs[k].armature = Double(diagonal[k]) }
+            }
+        } else {
+            freeArmatures[link] = diagonal
+        }
+    }
+
+    func setGround(_ desc: steel_ground_desc) throws {
+        guard desc.struct_size == UInt32(MemoryLayout<steel_ground_desc>.size) else {
+            throw SteelCError.invalid(
+                "steel_ground_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_ground_desc>.size)")
+        }
+        guard desc.friction.isFinite, desc.friction >= 0 else {
+            throw SteelCError.invalid("ground friction must be finite and nonnegative")
+        }
+        guard desc.restitution.isFinite, desc.restitution >= 0, desc.restitution <= 1 else {
+            throw SteelCError.invalid("ground restitution must be in [0, 1]")
+        }
+        let mat = try SteelShapeMaterialFields.validate(
+            gap: desc.gap, surfaceMargin: desc.surface_margin, adhesion: desc.adhesion,
+            torsionRadius: desc.torsion_radius, torsionalFriction: desc.torsional_friction,
+            rollingFriction: desc.rolling_friction, contactDimension: desc.contact_dimension)
+        let enabled = desc.enabled != 0
+        ground = (enabled, desc.friction, desc.restitution)
+        groundAdhesion = enabled ? mat.adhesion : 0
+        groundContactGap = enabled ? mat.contactGap : nil
+        groundSurfaceMargin = enabled ? mat.surfaceMargin : 0
+        groundTorsionRadius = enabled ? mat.torsionRadius : 0
+        groundAngularFriction = enabled ? mat.angularFriction : .zero
+        groundContactDimension = enabled ? mat.contactDimension : nil
+        // A loaded model's ground is a plane shape of its description (named "ground").
+        try imported?.edit { d in
+            while let g = d.shapes.lastIndex(where: { $0.name == "ground" && $0.geometry == .plane }) {
+                d.removeShape(at: g)
+            }
+            if enabled {
+                var plane = SceneDescription.Shape.ground(friction: Double(desc.friction))
+                plane.material.restitution = Double(desc.restitution)
+                mat.apply(to: &plane)
+                d.shapes.append(plane)
+            }
+        }
     }
 
     func filterShapePair(_ a: Int, _ b: Int) throws {
@@ -389,13 +542,17 @@ final class SteelModelBuilder {
 
     /// Shapes the built-in narrow phase cannot represent, or nil when it can.
     var builtInObstacle: String? {
+        if groundSurfaceMargin != 0 || (groundContactGap ?? 0) < 0 || shapes.contains(where: { $0.surfaceMargin != 0 || ($0.contactGap ?? 0) < 0 }) {
+            return "physical surface margins and negative generation gaps require the collision pipeline"
+        }
         if let filter = filters.first { return "shape-pair filter (\(filter.0), \(filter.1))" }
         var count = [Int](repeating: 0, count: links.count)
         for (index, shape) in shapes.enumerated() {
             count[shape.link] += 1
             if count[shape.link] > 1 { return "link \(shape.link) has several shapes" }
             if shape.builtIn == nil {
-                let kind = ["none", "sphere", "box", "capsule", "torus", "convex hull"][Int(shape.type)]
+                let kind = ["none", "sphere", "box", "capsule", "torus", "convex hull",
+                            "cylinder", "cone", "ellipsoid", "plane"][Int(shape.type)]
                 if shape.group != 0 { return "shape \(index) has collision group \(shape.group)" }
                 if shape.pose != .identity { return "shape \(index) (\(kind)) is not centred on its link" }
                 return "shape \(index) is a \(kind)"
@@ -425,20 +582,33 @@ final class SteelModelBuilder {
         let built = nonEmpty.map { links -> SteelArticulation in
             defer { bodyBase += links.count }
             let bodies = links.enumerated().map { index, link in
-                SteelBody(
+                var body = SteelBody(
                     mass: link.mass, inertia: F3(tuple3(link.inertia)), com: F3(tuple3(link.com)),
                     shape: shapeOf[bodyBase + index], friction: frictionOf[bodyBase + index],
                     restitution: restitutionOf[bodyBase + index], gravityScale: link.gravity_scale)
+                body.kinematic = link.kinematic != 0
+                body.angularDamping = link.angular_damping
+                body.linearDamping = link.linear_damping
+                body.maxLinearSpeed = link.max_linear_speed
+                body.maxAngularSpeed = link.max_angular_speed
+                body.maxDepenetrationSpeed = link.max_depenetration_speed
+                return body
             }
             let joints = links.enumerated().map { index, link in
-                SteelJoint(
+                var joint = SteelJoint(
                     type: SteelJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
                     parentAnchor: transform(link.parent_anchor), childAnchor: transform(link.child_anchor),
                     axis: F3(tuple3(link.axis)), armature: link.armature,
                     targetKe: link.target_ke, targetKd: link.target_kd,
                     passiveStiffness: link.passive_stiffness, passiveDamping: link.passive_damping,
                     effortLimit: link.effort_limit, limitLower: link.limit_lower,
-                    limitUpper: link.limit_upper, velocityLimit: link.velocity_limit)
+                    limitUpper: link.limit_upper, velocityLimit: link.velocity_limit,
+                    d6Axes: link.axes.map { simd_normalize($0.direction) }, d6LinearDofCount: Int(link.d6_linear))
+                joint.springReference = link.spring_reference
+                joint.friction = link.joint_friction
+                joint.frictionLoadCoefficient = link.joint_friction_load_coefficient
+                joint.clampsExplicitDriveEffort = link.clamp_explicit_drive_effort != 0
+                return joint
             }
             for (index, link) in links.enumerated() where link.parent >= 0 {
                 let a = UInt64(bodyBase + Int(link.parent)), b = UInt64(bodyBase + index)
@@ -446,9 +616,69 @@ final class SteelModelBuilder {
             }
             return SteelArticulation(bodies: bodies, joints: joints)
         }
-        var model = SteelModel(articulations: built, worlds: worlds, gravity: F3(gravity))
+        let hasWorldRootForest = nonEmpty.contains { $0.dropFirst().contains { $0.parent == -1 } }
+        var model = SteelModel(articulations: built, worlds: worlds, gravity: F3(gravity), closures: closures,
+                               allowWorldRootForest: hasWorldRootForest)
+        for w in 0..<worlds {
+            for (link, diagonal) in freeArmatures {
+                let first = Int(model.jointQdStart[w * links.count + link])
+                model.armature.replaceSubrange(first..<first + 6, with: diagonal)
+            }
+            for mimic in mimics {
+                let follower = w * links.count + mimic.follower, leader = w * links.count + mimic.leader
+                for axis in 0..<links[mimic.follower].desc.velocityWidth {
+                    model.mimicConstraints.append(SteelMimicConstraint(
+                        followerDof: Int(model.jointQdStart[follower]) + axis,
+                        leaderDof: Int(model.jointQdStart[leader]) + axis,
+                        followerCoordinate: Int(model.jointQStart[follower]) + axis,
+                        leaderCoordinate: Int(model.jointQStart[leader]) + axis, offset: mimic.offset, scale: mimic.scale, enabled: mimic.enabled))
+                }
+            }
+        }
+        if builtInShapes && shapes.contains(where: { $0.adhesion > 0 }) {
+            model.bodyAdhesion = Array(repeating: 0, count: model.bodyCount)
+            for w in 0..<worlds {
+                for shape in shapes { model.bodyAdhesion[w * links.count + shape.link] = shape.adhesion }
+            }
+        }
+        for w in 0..<worlds {
+            for (link, record) in links.enumerated() where record.desc.joint_type == STEEL_JOINT_D6 {
+                let first = Int(model.jointQdStart[w * links.count + link])
+                for (k, axis) in record.desc.axes.enumerated() { axis.apply(to: &model, dof: first + k) }
+            }
+        }
         model.collisionExcluded = excluded
+        if builtInShapes && shapes.contains(where: { $0.contactGap != nil }) {
+            model.bodyContactGaps = Array(repeating: nil, count: model.bodyCount)
+            for w in 0..<worlds {
+                for shape in shapes { model.bodyContactGaps[w * links.count + shape.link] = shape.contactGap }
+            }
+        }
+        model.groundContactGap = groundContactGap
         model.groundEnabled = builtInShapes && ground.enabled
+        let groundAngular = SteelShapeAngularMaterial(groundAngularFriction, dimension: groundContactDimension)
+        model.groundAngularFriction = ground.enabled ? groundAngular.effective : .zero
+        if ground.enabled, groundContactDimension != nil { model.builtinAngularMaterial[-1] = groundAngular }
+        if builtInShapes {
+            model.contactShapeOfBody = Array(repeating: -1, count: links.count)
+            for (i, shape) in shapes.enumerated() { model.contactShapeOfBody[shape.link] = Int32(i) }
+            if ground.enabled { model.groundContactShape = Int32(shapes.count) }
+            for shape in shapes where shape.angularFriction != .zero || shape.contactDimension != nil {
+                let raw = SteelShapeAngularMaterial(shape.angularFriction, dimension: shape.contactDimension)
+                for w in 0..<worlds {
+                    let body = w * links.count + shape.link
+                    model.bodyAngularFriction[body] = raw.effective
+                    if shape.contactDimension != nil { model.builtinAngularMaterial[body] = raw }
+                }
+            }
+        }
+        model.groundTorsionRadius = ground.enabled ? groundTorsionRadius : 0
+        if builtInShapes && shapes.contains(where: { $0.torsionRadius != 0 }) {
+            for w in 0..<worlds {
+                for shape in shapes { model.bodyTorsionRadius[w * links.count + shape.link] = shape.torsionRadius }
+            }
+        }
+        model.groundAdhesion = ground.enabled ? groundAdhesion : 0
         model.groundFriction = ground.friction
         model.groundRestitution = ground.restitution
         return model
@@ -467,12 +697,10 @@ final class SteelModelBuilder {
         }
         var coord = 0, dof = 0
         for record in links[..<link] {
-            let type = SteelJointType(rawValue: record.desc.joint_type)!
-            coord += type.coordCount
-            dof += type.dofCount
+            coord += record.desc.coordinateWidth
+            dof += record.desc.velocityWidth
         }
         let record = links[link]
-        let type = SteelJointType(rawValue: record.desc.joint_type)!
         var info = steel_link_info()
         info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
         info.name = record.name
@@ -481,11 +709,12 @@ final class SteelModelBuilder {
         info.parent = Int32(record.parent)
         info.articulation = UInt32(record.articulation)
         info.coord_start = UInt32(coordStart ?? coord)
-        info.coord_count = UInt32(type.coordCount)
+        info.coord_count = UInt32(record.desc.coordinateWidth)
         info.dof_start = UInt32(dofStart ?? dof)
-        info.dof_count = UInt32(type.dofCount)
+        info.dof_count = UInt32(record.desc.velocityWidth)
         info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
-        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.driven = (record.desc.target_ke != 0 || record.desc.target_kd != 0
+            || record.desc.axes.contains { $0.target_ke != 0 || $0.target_kd != 0 }) ? 1 : 0
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit
@@ -510,6 +739,7 @@ func transform(_ t: steel_transform) -> Transform {
 final class SteelSimulation {
     static let inputIDs: [Int] = [
         Int(STEEL_BUFFER_TARGET_POS), Int(STEEL_BUFFER_TARGET_VEL), Int(STEEL_BUFFER_JOINT_TORQUE),
+        Int(STEEL_BUFFER_BODY_WRENCH),
     ]
 
     let device: MTLDevice
@@ -520,8 +750,11 @@ final class SteelSimulation {
         case colored(SteelColoredSimulation)
     }
     private let backend: Backend
+    let deterministic: SteelDeterminism
+    let articulatedResponse: SteelArticulatedContactResponse
+    private let observables: SteelObservables
 
-    private var colored: SteelColoredSimulation? {
+    var colored: SteelColoredSimulation? {
         if case .colored(let solver) = backend { return solver }
         return nil
     }
@@ -542,6 +775,7 @@ final class SteelSimulation {
     private static func unsupportedColored(_ feature: String) -> SteelCError {
         SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "\(feature) is unavailable with the colored solver")
     }
+    private var principalRotation: [Quat] = []
     private let model: SteelModel
     /// Link records, names and shapes as the model was when the sim was created.
     let links: [SteelLinkRecord]
@@ -551,7 +785,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc, useColored: Bool = false) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -564,18 +798,24 @@ final class SteelSimulation {
         guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
             throw SteelCError.invalid("row and contact pair capacities must be at least 1")
         }
-        let response: SteelArticulatedContactResponse
-        switch desc.contact_response {
-        case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
-        case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
-        default: throw SteelCError.invalid("unknown contact response \(desc.contact_response)")
+        let mode = try desc.resolvedSolveMode()
+        let useColored = mode == .colored
+        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
+        let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
+        if familyLimits?.propagation != nil && response != .propagation {
+            throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
         }
-        var options: SteelOptions
-        switch desc.options_preset {
-        case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
-        case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
-        default: throw SteelCError.invalid("unknown options preset \(desc.options_preset)")
+        articulatedResponse = response
+        var options = requestedOptions
+        deterministic = options.deterministic
+        options.iterations = Int(desc.iterations)
+        options.velocityIterations = Int(desc.velocity_iterations)
+        func compileImported(_ imported: SteelImportedModel, worlds: Int, contacts: SceneContactSource) throws -> CompiledScene {
+            let compiled = try SteelImportedModel.compile(imported.description, worlds: worlds, contacts: contacts,
+                                                         lenient: imported.lenient, options: options, response: response, mode: mode)
+            return compiled
         }
+        observables = options.observables
         let policy: SteelResidentFailurePolicy
         switch desc.failure_policy {
         case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
@@ -590,11 +830,11 @@ final class SteelSimulation {
         let worlds = Int(desc.worlds)
         let capacity = SteelCapacity(
             maxRowsPerWorld: Int(desc.max_rows_per_world),
-            maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world))
+            maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world), constraintFamilies: familyLimits)
         if useColored {
-            guard worlds == 1, builder.imported == nil, desc.contacts == STEEL_CONTACTS_AUTO,
-                desc.failure_policy == STEEL_FAILURE_STRICT, desc.contact_response == STEEL_RESPONSE_IMMEDIATE,
-                desc.options_preset == STEEL_PRESET_DEFAULT,
+            guard desc.contacts == STEEL_CONTACTS_AUTO,
+                desc.failure_policy == STEEL_FAILURE_STRICT,
+                desc.friction_law != STEEL_FRICTION_MATERIAL,
                 desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil
             else { throw Self.unsupportedColored("the requested simulation configuration") }
             var defaults = steel_sim_desc()
@@ -602,18 +842,25 @@ final class SteelSimulation {
             guard desc.max_rows_per_world == defaults.max_rows_per_world,
                 desc.max_contact_pairs_per_world == defaults.max_contact_pairs_per_world
             else { throw Self.unsupportedColored("serial contact and row capacities") }
-            let model = try builder.makeModel(worlds: 1, builtInShapes: false)
-            options.iterations = Int(desc.iterations)
-            options.velocityIterations = Int(desc.velocity_iterations)
+            let model: SteelModel
+            if let imported = builder.imported {
+                let compiled = try compileImported(imported, worlds: 1, contacts: .automatic)
+                model = compiled.model
+                principalRotation = compiled.principalRotation
+                options = compiled.options
+            } else {
+                model = try builder.makeModel(worlds: 1, builtInShapes: false)
+            }
             backend = .colored(
                 try SteelColoredSimulation(
-                    builder: builder, model: model, options: options, dt: desc.dt, device: device))
+                    builder: builder, model: model, options: options, worlds: worlds, dt: desc.dt, device: device,
+                    familyLimits: familyLimits, response: response))
             links = builder.links
             shapeLinks = builder.shapeLinks
             names = builder.names
             self.device = device
             self.model = model
-            self.worlds = 1
+            self.worlds = worlds
             coordsPerWorld = model.coordCount
             dofsPerWorld = model.dofCount
             linksPerWorld = model.bodyCount
@@ -628,17 +875,17 @@ final class SteelSimulation {
             case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
             default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
             }
-            // The preset replaces the file's solver options; the compiler then writes the contact
-            // margin and free-body damping, and the desc its iterations.
-            let compiled = try SteelImportedModel.compile(
-                imported.description, worlds: worlds, contacts: contacts,
-                lenient: imported.lenient, options: options)
+            // Loading selects one world of a multi-world folder, so the sim's worlds are replicas.
+            guard imported.description.worldCount == 1 else {
+                throw SteelCError.invalid("a loaded model must hold one world; load a scene folder with world=k")
+            }
+            let compiled = try compileImported(imported, worlds: worlds, contacts: contacts)
             var model = compiled.model
+            principalRotation = compiled.principalRotation
             let linkFriction = try Self.applyWorldParameters(desc, to: &model)
             options = compiled.options
-            options.iterations = Int(desc.iterations)
-            options.velocityIterations = Int(desc.velocity_iterations)
             if let binding = compiled.contacts {
+                model.setContactPatchLinkFriction(linkFriction)
                 let pipeline = try SteelCollisionPipeline(
                     binding: binding, model: model, linkFriction: linkFriction, device: device)
                 backend = .serial(
@@ -683,13 +930,44 @@ final class SteelSimulation {
         }
         var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
-        options.iterations = Int(desc.iterations)
-        options.velocityIterations = Int(desc.velocity_iterations)
         if usePipeline {
             let pipeline = try SteelCollisionPipeline(
-                builder: builder, worlds: worlds, dt: desc.dt,
+                builder: builder, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
                 linkFriction: linkFriction, device: device)
             model.contactBodyOfShape = pipeline.contactBodyOfShape
+            model.contactPatchLeaves = pipeline.patchLeaves
+            model.setContactPatchLinkFriction(linkFriction)
+            if options.speculativeContactGapMax != nil || builder.groundContactGap != nil || builder.shapes.contains(where: { $0.contactGap != nil }) {
+                let fallback = options.contactMargin / 2
+                model.contactShapeGaps = builder.shapes.map { $0.contactGap ?? fallback }
+                if builder.ground.enabled { model.contactShapeGaps.append(builder.groundContactGap ?? fallback) }
+            }
+            model.setContactReductionMaterials(pipeline.contactBodyOfShape.indices.map { i in
+                guard builder.shapes.indices.contains(i) else { return SteelContactReductionMaterial() }
+                let s = builder.shapes[i]
+                return SteelContactReductionMaterial(friction: s.friction, restitution: s.restitution,
+                    angular: .init(s.angularFriction, dimension: s.contactDimension), adhesion: s.adhesion,
+                    torsionRadius: s.torsionRadius, generationGap: Double(s.contactGap ?? options.contactMargin / 2))
+            })
+            let groundAngular = SteelShapeAngularMaterial(builder.groundAngularFriction, dimension: builder.groundContactDimension)
+            for (i, s) in builder.shapes.enumerated() where s.contactDimension != nil {
+                model.externalAngularMaterial[i] = .init(s.angularFriction, dimension: s.contactDimension)
+            }
+            if builder.ground.enabled, builder.groundContactDimension != nil {
+                model.externalAngularMaterial[builder.shapes.count] = groundAngular
+            }
+            if builder.shapes.contains(where: { $0.angularFriction != .zero }) || builder.groundAngularFriction != .zero {
+                model.contactShapeAngularFriction = builder.shapes.map { SteelShapeAngularMaterial($0.angularFriction, dimension: $0.contactDimension).effective }
+                if builder.ground.enabled { model.contactShapeAngularFriction.append(groundAngular.effective) }
+            }
+            if builder.shapes.contains(where: { $0.torsionRadius != 0 }) || builder.groundTorsionRadius != 0 {
+                model.contactShapeTorsionRadius = builder.shapes.map(\.torsionRadius)
+                if builder.ground.enabled { model.contactShapeTorsionRadius.append(builder.groundTorsionRadius) }
+            }
+            if (builder.ground.enabled && builder.groundAdhesion > 0) || builder.shapes.contains(where: { $0.adhesion != 0 }) {
+                model.contactShapeAdhesion = builder.shapes.map { SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2) }
+                if builder.ground.enabled { model.contactShapeAdhesion.append(SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2)) }
+            }
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model),
@@ -764,6 +1042,14 @@ final class SteelSimulation {
             buffers = (state.coordinates, state.velocities, state.controls, state.bodyPositions, state.bodyRotations)
         }
         let dofBlock = worlds * dofsPerWorld * 4
+        if id == STEEL_BUFFER_BODY_WRENCH {
+            if let colored {
+                colored.readsBodyWrenches = true
+            } else {
+                _ = try resident.bodyWrenchControl()
+            }
+            return (buffers.inputs, 3 * dofBlock, [worlds, linksPerWorld, 6], true)
+        }
         switch id {
         case STEEL_BUFFER_JOINT_Q: return (buffers.q, 0, [worlds, coordsPerWorld], false)
         case STEEL_BUFFER_JOINT_QD: return (buffers.qd, 0, [worlds, dofsPerWorld], false)
@@ -782,7 +1068,7 @@ final class SteelSimulation {
         guard buffer.device.registryID == device.registryID else {
             throw SteelCError.invalid("bound MTLBuffer belongs to a different Metal device")
         }
-        let expected = worlds * dofsPerWorld * 4
+        let expected = try view(id).shape.reduce(4, *)
         guard length == expected else {
             throw SteelCError.invalid("bound input has \(length) bytes, expected \(expected)")
         }
@@ -812,13 +1098,13 @@ final class SteelSimulation {
                     substepCount += UInt64(substeps)
                 }
             }
-            return try colored.step(substeps: substeps, dt: dt)
+            try colored.step(substeps: substeps, dt: dt)
+            return
         }
         let bound = bindings
         bindings = [:]
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
         let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
-        let bytes = worlds * dofsPerWorld * 4
         var submitted = false
         defer {
             if submitted {
@@ -829,11 +1115,13 @@ final class SteelSimulation {
         try resident.run(
             steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
             beforeStep: { command, _, index in
-                guard index == 0, !views.isEmpty, bytes > 0 else { return }
+                guard index == 0, !views.isEmpty else { return }
                 guard let blit = command.makeBlitCommandEncoder() else {
                     throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
                 }
                 for (target, source) in views {
+                    let bytes = target.shape.reduce(4, *)
+                    guard bytes > 0 else { continue }
                     blit.copy(
                         from: source.buffer, sourceOffset: source.offset, to: target.buffer,
                         destinationOffset: target.offset, size: bytes)
@@ -845,7 +1133,7 @@ final class SteelSimulation {
 
     /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.
     func mask(_ pointer: UnsafePointer<UInt8>?, _ count: UInt64) throws -> [Bool] {
-        guard let pointer else { return Array(repeating: true, count: worlds) }
+        guard let pointer else { return Array(repeating: true, count: worlds + 1) }
         guard count == UInt64(worlds) || count == UInt64(worlds + 1) else {
             throw SteelCError.invalid("mask has \(count) entries, expected \(worlds) or \(worlds + 1)")
         }
@@ -883,34 +1171,37 @@ final class SteelSimulation {
         default: throw SteelCError.invalid("unknown state slot \(slot)")
         }
         let selected = try indices(worlds, count, default: Array(0..<self.worlds))
-        try resident.writeState(
-            target, worlds: selected, coordinates: try source(q),
-            velocities: try qd.map { try source($0) })
+        let coordinates = try source(q), velocities = try qd.map { try source($0) }
+        if let colored {
+            try colored.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities, dt: dt)
+        } else {
+            try resident.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities)
+        }
     }
 
     func setState(q: [Float], qd: [Float]) throws {
-        guard q.count == model.coordCount else {
-            throw SteelCError.invalid("q has \(q.count) values, expected \(model.coordCount)")
+        guard q.count == worlds * coordsPerWorld else {
+            throw SteelCError.invalid("q has \(q.count) values, expected \(worlds * coordsPerWorld)")
         }
-        guard qd.count == model.dofCount else {
-            throw SteelCError.invalid("qd has \(qd.count) values, expected \(model.dofCount)")
+        guard qd.count == worlds * dofsPerWorld else {
+            throw SteelCError.invalid("qd has \(qd.count) values, expected \(worlds * dofsPerWorld)")
         }
-        var state = SteelState(model: model)
-        state.q = q
-        state.qd = qd
         if let colored {
-            try colored.setState(state, dt: dt)
+            try colored.setState(q: q, qd: qd, dt: dt)
             time = 0
             substepCount = 0
             return
         }
+        var state = SteelState(model: model)
+        state.q = q
+        state.qd = qd
         // Controls are caller-owned inputs: upload validates the zero
         // controls of `state`, then the caller's bytes are put back as they were.
         let controls = try resident.state.controls
         let saved = Array(
             UnsafeBufferPointer(
                 start: controls.contents().assumingMemoryBound(to: Float.self),
-                count: 3 * model.dofCount))
+                count: 3 * model.dofCount + 6 * model.bodyCount))
         state.targetPos = Array(repeating: 0, count: model.dofCount)
         state.targetVel = Array(repeating: 0, count: model.dofCount)
         state.appliedTau = Array(repeating: 0, count: model.dofCount)
@@ -924,22 +1215,127 @@ final class SteelSimulation {
         substepCount = 0
     }
 
-    func synchronize() throws {
-        if case .serial(let serial, _) = backend { try serial.synchronize() }
+    func contactForces() throws -> [SteelContactForce] {
+        guard observables.contains(.contactForce) else { throw SteelCError.invalid("contact_f was not requested at construction") }
+        switch backend {
+        case .serial(let serial, _): return try serial.contactForces()
+        case .colored(let colored): return colored.contactForces()
+        }
     }
 
-    func reset(mask: [Bool], historyOnly: Bool) throws {
+    func updateShapeMaterial(body: Int, slot: Int, world: Int?, friction: Float?, restitution: Float?) throws {
+        guard body >= -1, body < linksPerWorld, slot >= 0, world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("invalid body, slot or world for contact material")
+        }
         if let colored {
-            if mask[0] { try colored.reset(dt: dt, historyOnly: historyOnly) }
+            try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+        } else {
+            try resident.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+        }
+    }
+
+    func updateJointDOF(_ dof: Int, _ update: SteelJointDOFUpdate, world: Int?) throws {
+        guard (0..<dofsPerWorld).contains(dof), world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("DOF or world is out of range")
+        }
+        if let colored { try colored.solver.updateJointDOF(dof, update, world: world) }
+        else {
+            let selected = world.map { [$0] } ?? Array(0..<worlds)
+            try resident.updateJointDOFs(selected.map { $0 * dofsPerWorld + dof }, update)
+        }
+    }
+
+    func setIterations(_ count: Int) throws {
+        try synchronize()
+        if let colored { try colored.solver.setIterations(count) }
+        else { try resident.setIterations(count) }
+    }
+
+    func updateLinkFrames(_ body: Int, _ update: SteelLinkFrameUpdate, world: Int?) throws {
+        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("body or world is out of range")
+        }
+        if let colored {
+            try colored.solver.updateLinkFrames(body, principalFrames(update, body: body), world: world)
+        } else {
+            let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
+            // Authored worlds may differ in their principal frames; replicas share one edit.
+            let frames = bodies.map { principalFrames(update, body: $0) }
+            if frames.allSatisfy({ $0 == frames[0] }) {
+                try resident.updateLinkFrames(bodies, frames[0])
+            } else {
+                for (b, frame) in zip(bodies, frames) { try resident.updateLinkFrames([b], frame) }
+            }
+        }
+    }
+
+    /// An imported model's joint frames and COM are compiled in each body's principal frame;
+    /// edits arrive in the description frames, as shape poses and closure anchors do.
+    private func principalFrames(_ update: SteelLinkFrameUpdate, body: Int) -> SteelLinkFrameUpdate {
+        guard !principalRotation.isEmpty, let j = model.jointChild.firstIndex(of: Int32(body)) else { return update }
+        let parentBody = Int(model.jointParent[j])
+        let parent = parentBody >= 0 ? principalRotation[parentBody].inverse : Quat(ix: 0, iy: 0, iz: 0, r: 1)
+        let child = principalRotation[body].inverse
+        func frame(_ q: Quat, _ x: Transform) -> Transform {
+            Transform(position: q.act(x.position), rotation: (q * x.rotation).normalized)
+        }
+        return SteelLinkFrameUpdate(parent: update.parent.map { frame(parent, $0) },
+                                    child: update.child.map { frame(child, $0) })
+    }
+
+    func setBodyInertia(_ body: Int, mass: Float, inertia: SIMD3<Float>, world: Int?) throws {
+        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("body or world is out of range")
+        }
+        if let colored {
+            try colored.solver.setBodyInertia(body, mass: mass, inertia: inertia, world: world)
+        } else {
+            let selected = world.map { [$0] } ?? Array(0..<worlds)
+            try resident.setBodyInertia(selected.map { $0 * linksPerWorld + body }, mass: mass, inertia: inertia)
+        }
+    }
+
+    private var currentGravity: [SIMD3<Float>] = []
+
+    func setWorldGravity(_ vectors: [SIMD3<Float>], world: Int? = nil) throws {
+        var field = vectors
+        if let world {
+            guard (0..<worlds).contains(world), vectors.count == 1 else { throw SteelCError.invalid("invalid gravity world") }
+            field = currentGravity.count == worlds ? currentGravity : Array(repeating: currentGravity.first ?? model.gravity, count: worlds)
+            field[world] = vectors[0]
+        }
+        if let colored { try colored.solver.setWorldGravity(field) }
+        else { try resident.setWorldGravity(field) }
+        currentGravity = field
+    }
+
+    func bodyAwake() throws -> [Bool] {
+        switch backend {
+        case .serial(let serial, _): return try serial.bodyAwake()
+        case .colored(let colored): return colored.bodyAwake
+        }
+    }
+
+    func synchronize() throws {
+        switch backend {
+        case .serial(let serial, _): try serial.synchronize()
+        case .colored(let colored): colored.solver.waitUntilIdle()
+        }
+    }
+
+    func reset(mask: [Bool], historyOnly: Bool, allWorlds: Bool = false) throws {
+        if let colored {
+            try colored.reset(mask: mask, dt: dt, historyOnly: historyOnly, allWorlds: allWorlds)
         } else if historyOnly {
             try resident.resetHistory(worldMask: mask)
         } else {
             try resident.reset(worldMask: mask)
         }
+        if let colored, !historyOnly { colored.solver.resetConstraintFlags(mask: mask) }
     }
 
     func worldStatus() throws -> [UInt8] {
-        if let colored { return [colored.status] }
+        if let colored { return colored.status }
         let resident = try resident
         try resident.synchronize()
         var status = [UInt8](repeating: 0, count: worlds)
@@ -960,7 +1356,6 @@ extension SteelSimulation {
             throw SteelCError.invalid("link \(link) is outside 0..<\(links.count)")
         }
         let record = links[link]
-        let type = SteelJointType(rawValue: record.desc.joint_type)!
         var info = steel_link_info()
         info.struct_size = UInt32(MemoryLayout<steel_link_info>.size)
         info.name = record.name
@@ -970,11 +1365,12 @@ extension SteelSimulation {
         info.articulation = UInt32(record.articulation)
         // Steel joint j of world 0 is model-wide link j.
         info.coord_start = UInt32(model.jointQStart[link])
-        info.coord_count = UInt32(type.coordCount)
+        info.coord_count = UInt32(model.jointQStart[link + 1] - model.jointQStart[link])
         info.dof_start = UInt32(model.jointQdStart[link])
-        info.dof_count = UInt32(type.dofCount)
+        info.dof_count = UInt32(model.jointQdStart[link + 1] - model.jointQdStart[link])
         info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
-        info.driven = record.desc.target_ke != 0 || record.desc.target_kd != 0 ? 1 : 0
+        info.driven = (record.desc.target_ke != 0 || record.desc.target_kd != 0
+            || record.desc.axes.contains { $0.target_ke != 0 || $0.target_kd != 0 }) ? 1 : 0
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit

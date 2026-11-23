@@ -417,41 +417,45 @@ final class ConvexAssetTests: XCTestCase {
             ))
     }
 
-    func testSeventeenGonPrismFaceLoopExceedsPerInputClipCap() {
-        let sides = ConvexAssetLimits.maximumFaceVertices + 1
-        var vertices: [F3] = []
-        for z: Float in [-0.5, 0.5] {
-            for index in 0..<sides {
-                let angle = Float(index) * 2 * .pi / Float(sides)
-                vertices.append(F3(cos(angle), sin(angle), z))
+    func testCookedHullFaceLimitAppliesAfterMergingTriangles() throws {
+        func validatePrism(sides: Int) throws {
+            var vertices: [F3] = []
+            for z: Float in [-0.5, 0.5] {
+                for index in 0..<sides {
+                    let angle = Float(index) * 2 * .pi / Float(sides)
+                    vertices.append(F3(cos(angle), sin(angle), z))
+                }
             }
-        }
-        var triangles: [SIMD3<UInt32>] = []
-        for index in 1..<(sides - 1) {
-            triangles.append(SIMD3(0, UInt32(index + 1), UInt32(index)))
-            triangles.append(
-                SIMD3(
-                    UInt32(sides), UInt32(sides + index), UInt32(sides + index + 1)
-                ))
-        }
-        for index in 0..<sides {
-            let next = (index + 1) % sides
-            triangles.append(
-                SIMD3(
-                    UInt32(index), UInt32(next), UInt32(sides + next)
-                ))
-            triangles.append(
-                SIMD3(
-                    UInt32(index), UInt32(sides + next), UInt32(sides + index)
-                ))
+            var triangles: [SIMD3<UInt32>] = []
+            for index in 1..<(sides - 1) {
+                triangles.append(SIMD3(0, UInt32(index + 1), UInt32(index)))
+                triangles.append(
+                    SIMD3(
+                        UInt32(sides), UInt32(sides + index), UInt32(sides + index + 1)
+                    ))
+            }
+            for index in 0..<sides {
+                let next = (index + 1) % sides
+                triangles.append(
+                    SIMD3(
+                        UInt32(index), UInt32(next), UInt32(sides + next)
+                    ))
+                triangles.append(
+                    SIMD3(
+                        UInt32(index), UInt32(sides + next), UInt32(sides + index)
+                    ))
+            }
+
+            try ConvexHullAsset.validateMergedFaceLoops(vertices: vertices, triangles: triangles)
         }
 
-        XCTAssertThrowsError(
-            try ConvexHullAsset.validateMergedFaceLoops(
-                vertices: vertices, triangles: triangles
-            )
-        ) { error in
-            XCTAssertTrue(String(describing: error).contains("\(sides) vertices"))
+        let limit = ConvexAssetLimits.maximumFaceVertices
+        try validatePrism(sides: limit)
+        for sides in [limit + 1, limit + 6] {
+            XCTAssertThrowsError(try validatePrism(sides: sides)) { error in
+                XCTAssertTrue(error is ConvexAssetValidationError)
+                XCTAssertTrue(String(describing: error).contains("\(sides) vertices"))
+            }
         }
     }
 

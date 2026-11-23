@@ -46,6 +46,12 @@ struct SceneValidator {
     private func validateWorlds() throws {
         guard let w = document.worlds else { return }
         guard w.count >= 1 else { throw fail("worlds.count", "must be at least 1, found \(w.count)") }
+        if let field = w.gravity {
+            try length(field, w.count, "worlds.gravity", "one vector per local world")
+            guard field.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+                throw fail("worlds.gravity", "acceleration must be finite")
+            }
+        }
         try length(w.body, document.bodies.count, "worlds.body", "one per body")
         try length(w.joint, document.joints.count, "worlds.joint", "one per joint")
         for (name, array) in [("body", w.body), ("joint", w.joint), ("articulation", w.articulation ?? [])] {
@@ -104,6 +110,7 @@ struct SceneValidator {
         try length(j.xP, n, "joints.X_p", "one per joint")
         try length(j.xC, n, "joints.X_c", "one per joint")
         try optionalLength(j.dofDim, n, "joints.dof_dim", "one per joint")
+        try optionalLength(j.enabled, n, "joints.enabled", "one per joint")
         try optionalLength(j.label, n, "joints.label", "one per joint")
         try optionalLength(j.mimicJoint, n, "joints.mimic_joint", "one per joint")
         try optionalLength(j.mimicCoeffs, n, "joints.mimic_coeffs", "one per joint")
@@ -177,7 +184,7 @@ struct SceneValidator {
         if let modes = j.targetMode,
             let (i, bad) = modes.enumerated().first(where: { SceneTargetMode(rawValue: $0.element) == nil })
         {
-            throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad) (0-3)")
+            throw fail("joints.target_mode[\(i)]", "unknown JointTargetMode \(bad)")
         }
         if let starts = j.articulationStart, !starts.isEmpty {
             guard starts.first == 0, starts.last == n, zip(starts, starts.dropFirst()).allSatisfy({ $0 <= $1 }) else {
@@ -195,6 +202,9 @@ struct SceneValidator {
             }
             guard SceneGeoType(rawValue: s.type) != nil else {
                 throw fail(field + ".type", "unknown geometry type code \(s.type) (Newton codes 0-11)")
+            }
+            if s.geoType == .heightField {
+                throw fail(field + ".type", "heightfields (HFIELD) are not supported; model terrain as convex pieces")
             }
             guard s.isPlane || s.hull != nil else {
                 throw fail(field, "a non-plane shape needs a \"hull\"")
@@ -215,6 +225,18 @@ struct SceneValidator {
                 }
             }
             guard s.mu >= 0 else { throw fail(field + ".mu", "must not be negative, found \(s.mu)") }
+            if let v = s.scale {
+                let valid: Bool
+                switch s.geoType {
+                case .ellipsoid: valid = v.x > 0 && v.y > 0 && v.z > 0
+                case .cylinder: valid = v.x > 0 && v.y >= 0 && (v.z == 0 || v.z >= v.y)
+                case .cone: valid = v.x > 0 && v.y >= 0
+                default: valid = true
+                }
+                if !valid || !(v.x.isFinite && v.y.isFinite && v.z.isFinite) {
+                    throw fail(field + ".scale", "invalid primitive dimensions")
+                }
+            }
             if let box = s.box, !(box.x > 0 && box.y > 0 && box.z > 0) {
                 throw fail(field + ".box", "half extents must be positive, found (\(box.x), \(box.y), \(box.z))")
             }
@@ -233,6 +255,11 @@ struct SceneValidator {
         for (i, m) in (d.mimics ?? []).enumerated() {
             guard m.follower >= 0, m.follower < nj, m.leader >= 0, m.leader < nj else {
                 throw fail("mimics[\(i)]", "follower \(m.follower) or leader \(m.leader) is out of range (0..<\(nj))")
+            }
+        }
+        for (i, equality) in (d.equalities ?? []).enumerated() where equality.enabled {
+            guard equality.hasProjection(in: d) else {
+                throw fail("equalities[\(i)]", "enabled MuJoCo equality has no matching Newton loop joint or mimic")
             }
         }
         guard d.driven >= 0, d.targetFrames >= 0 else {

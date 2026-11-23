@@ -14,7 +14,7 @@ import SteelScene
 /// Mapped: links (mass, inertia), joints `revolute`, `continuous`, `prismatic`, `fixed`,
 /// `floating` (a free joint, root only) and `planar` (a two-linear one-angular D6, which the
 /// compiler rejects), `limit` (lower/upper, velocity, effort as the drive bound and actuator
-/// range), `dynamics/@damping` and `@friction` (Coulomb joint friction), `mimic` (carried; the compiler rejects it), collision and visual
+/// range), `dynamics/@damping` and `@friction` (Coulomb joint friction), `mimic` between scalar joints, collision and visual
 /// `box`, `sphere`, `cylinder`, `capsule` (a common extension) and `mesh` (OBJ, STL; collision as
 /// the convex hull), material colors. URDF has no actuator gains: `Options.drive` gives the movable
 /// joints a position drive. Everything else is listed in the report.

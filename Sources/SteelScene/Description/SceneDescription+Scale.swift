@@ -20,9 +20,11 @@ extension SceneDescription {
             case .sphere(let r): return .sphere(radius: r * s)
             case let .capsule(r, h): return .capsule(radius: r * s, halfLength: h * s)
             case .box(let h): return .box(halfExtents: h * s)
-            case let .cylinder(r, h): return .cylinder(radius: r * s, halfLength: h * s)
+            case let .cylinder(r, h, b): return .cylinder(radius: r * s, halfLength: h * s, barrelRadius: b * s)
+            case let .ellipsoid(r): return .ellipsoid(radii: r * s)
             case let .cone(r, h): return .cone(radius: r * s, halfLength: h * s)
             case .convexHull(let h): return .convexHull(hull(h))
+            case .rectangularPlane(let h): return .rectangularPlane(halfExtents: h * s)
             case .plane: return .plane
             }
         }
@@ -30,11 +32,27 @@ extension SceneDescription {
         out.bodies = bodies.map { b in
             var c = b
             c.centerOfMass *= s
+            if let state = c.passthrough {
+                c.passthrough = (pose(state.pose), .init(linear: state.twist.linear * Float(s), angular: state.twist.angular))
+            }
             c.inertia = b.inertia.map { $0 * s * s }
             return c
         }
+        func scaledMimic(_ mimic: Joint.Mimic, follower: Joint.Kind) -> Joint.Mimic {
+            guard joints.indices.contains(mimic.leader) else { return mimic }
+            let followerScale = follower == .prismatic ? s : 1
+            let leaderScale = joints[mimic.leader].kind == .prismatic ? s : 1
+            return .init(leader: mimic.leader, offset: mimic.offset * followerScale,
+                         scale: mimic.scale * followerScale / leaderScale)
+        }
+        out.mimicConstraints = mimicConstraints.map { row in
+            var result = row
+            if joints.indices.contains(row.follower) { result.relationship = scaledMimic(row.relationship, follower: joints[row.follower].kind) }
+            return result
+        }
         out.joints = joints.map { j in
             var c = j
+            c.mimic = j.mimic.map { scaledMimic($0, follower: j.kind) }
             c.parentFrame = pose(j.parentFrame)
             c.childFrame = pose(j.childFrame)
             let linear: Range<Int>
@@ -68,6 +86,8 @@ extension SceneDescription {
             c.pose = pose(sh.pose)
             c.geometry = geometry(sh.geometry)
             c.gap *= s
+            c.surfaceMargin *= s
+            c.minTorsionalPatchRadius *= s
             return c
         }
         out.visuals = visuals.map { v in

@@ -177,6 +177,7 @@ final class SteelResidentWorldOps {
     /// identity history (keys, features, occupancy, reservations and the
     /// high-water mark); the producer itself is stateless across queries.
     let carried: [SteelResidentSegment]
+
     /// Local start of every quaternion in a world's coordinates.
     let quaternionStarts: [UInt32]
 
@@ -271,7 +272,23 @@ final class SteelResidentWorldOps {
             S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
             S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
         ]
-        var clearList = [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
+        var newtonHistory: [S] = []
+        if solver.options.frictionModel != .steelMetal && solver.options.frictionAnchorBeta > 0 {
+            let record = SteelMetalSolver.frictionPatchPairStride / 4
+            newtonHistory.append(S(name: "Newton friction patches", buffer: solver.bFrictionPatches, base: 0,
+                                   stride: pairs * record, width: pairs * record, kind: .anchor, record: record, field: 16))
+        }
+        if let saved = solver.compoundPatches?.history {
+            let record = SteelMetalSolver.CompoundPatches.savedStride / 4
+            let width = solver.capacity.maxContactPairsPerWorld * record
+            newtonHistory.append(S(name: "compound friction patches", buffer: saved, base: 0,
+                                   stride: width, width: width, kind: .anchor, record: record, field: 28))
+        }
+        if let normals = solver.bNewtonWarmNormals {
+            let width = pairs * SteelMetalSolver.slotsPerPair * 4
+            newtonHistory.append(S(name: "Newton warm contact normals", buffer: normals, base: 0, stride: width, width: width))
+        }
+        var clearList = newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
         if let preparation {
             clearList.append(
                 S(
@@ -279,6 +296,9 @@ final class SteelResidentWorldOps {
                     stride: pairs, width: pairs))
         } else {
             clearList.append(staged)
+        }
+        if let clock = solver.bObservationTime {
+            clearList.append(S(name: "force observations", buffer: clock, base: 0, stride: 1, width: 1))
         }
         history = clearList.filter { $0.width > 0 }
 
@@ -313,14 +333,17 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2),
             ]
         }
-        carried = ([warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
+        carried = (newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
             .filter { $0.width > 0 }
 
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {
             let type = model.jointType[joint]
-            if type == SteelJointType.free.rawValue { starts.append(UInt32(model.jointQStart[joint] + 3)) }
-            if type == SteelJointType.ball.rawValue { starts.append(UInt32(model.jointQStart[joint])) }
+            if type == SteelJointType.free.rawValue {
+                starts.append(UInt32(model.jointQStart[joint] + 3))
+            } else if type == SteelJointType.ball.rawValue {
+                starts.append(UInt32(model.jointQStart[joint]))
+            }
         }
         quaternionStarts = starts
     }

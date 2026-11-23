@@ -19,6 +19,6 @@ def chain_sim():
 @pytest.fixture
 def sim(chain_sim):
     for name in chain_sim.INPUTS:
-        chain_sim._buffers[name].numpy()[:] = 0.0
+        getattr(chain_sim, name).numpy()[:] = 0.0
     chain_sim.set_state(np.zeros((WORLDS, LINKS), np.float32))
     return chain_sim

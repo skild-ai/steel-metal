@@ -11,8 +11,8 @@ public struct ViewerArguments {
         case demo(String)
         /// A file or folder opened by the loader registered for the command (`ContentLoaders`).
         case load(String, URL)
-        /// The scene folders listed in a directory's `index.json`, as cards that open on the
-        /// colored step in the same window (`SceneGallery`).
+        /// The scene folders listed in a directory's `index.json`, as cards that open in the
+        /// same window (`SceneGallery`).
         case gallery(URL)
     }
 
@@ -58,7 +58,7 @@ public struct ViewerArguments {
               steel-viewer list
               steel-viewer demo <name> [options]
             \(loaders)
-              steel-viewer gallery <directory>            the scenes listed in <directory>/index.json, as cards
+              steel-viewer gallery <directory>            the scenes listed in <directory>/index.json
 
             options:
               --mode <m>          serial (default): the solver for batches of worlds; colored: one world
@@ -110,11 +110,8 @@ public struct ViewerArguments {
             guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("demo needs a demo name") }
             parsed = ViewerArguments(command: .demo(target))
         case "gallery":
-            guard let target = rest.popFirst(), !target.hasPrefix("-") else {
-                throw fail("gallery needs a scenes directory")
-            }
-            guard rest.isEmpty else {
-                throw fail("gallery takes no options; its scenes run on the colored step with their own settings")
+            guard let target = rest.popFirst(), !target.hasPrefix("-"), rest.isEmpty else {
+                throw fail("gallery requires one scene catalog directory")
             }
             return ViewerArguments(command: .gallery(URL(fileURLWithPath: target)))
         default:

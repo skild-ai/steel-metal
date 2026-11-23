@@ -18,13 +18,14 @@ import simd
 //   points.
 // - `normal` is in world frame and points FROM shape A TOWARD shape B.
 //   Consumers that want the B→A convention (Steel row builder) negate.
-// - `thicknessA`/`thicknessB` are surface offsets (collision margins/shell
-//   radii) applied along the normal when reconstructing surface points:
-//   pA_surface = X_A * pointA - thicknessA * n_BtoA, and symmetrically.
-// - The gap is NOT stored; consumers derive
-//   phi = dot(n, pA_surface - pB_surface) after transforming the local
-//   points, so a stream captured at build time stays valid while poses
-//   are integrated inside a solver's own substep loop.
+// - The native producers use the center of a sphere or a point on a capsule's
+//   axis as its support witness. Its thickness is the radius plus the signed
+//   surface margin. Other shapes use a surface witness and their signed margin.
+//   External producers may also supply surface witnesses with zero thickness.
+// - For n = normal (A toward B), the two world surface points are
+//   pA = X_A * pointA + thicknessA * n and pB = X_B * pointB - thicknessB * n.
+//   Their signed separation is dot(n, pB - pA). During substeps, transform
+//   the support points with the bodies and reapply the offsets along n.
 // - Entries are sorted by (worldIndex, shapeA, shapeB, feature) with a
 //   deterministic tie-break so replays and cross-backend runs are
 //   bit-stable. `count` is written on device; entries past it are garbage.

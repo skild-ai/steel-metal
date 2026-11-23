@@ -15,171 +15,6 @@
 // state is then all in device memory. The rows solved and their order within a sweep are the
 // same either way.
 
-static inline float3x3 inverse(float3x3 m) {
-    const float3 a = m[0], b = m[1], c = m[2];
-    const float3 r0 = cross(b, c), r1 = cross(c, a), r2 = cross(a, b);
-    return transpose(float3x3(r0, r1, r2)) * (1.0f / dot(a, r0));
-}
-
-// Steel's gyroscopic update of a free body: energy-preserving Cayley microsteps
-// (A - S) w = (A + S) u in the body frame, where u carries the external torque.
-static inline float3 gyroscopic_velocity(float3x3 inertia, float3 u0, float dt) {
-    const float3x3 a = inertia * (1.0f / max(inertia[0][0], max(inertia[1][1], inertia[2][2])));
-    const float3x3 inv = inverse(a);
-    const float speed = sqrt(max(dot(u0, a * u0) * (inv[0][0] + inv[1][1] + inv[2][2]), 0.0f));
-    const uint steps = uint(clamp(ceil(2.0f * abs(dt) * speed), 1.0f, 32.0f));
-    const float h = dt / float(steps);
-    float3 w = u0;
-    for (uint m = 0; m < steps; m++) {
-        const float3 u = w;
-        const float energy = dot(u, a * u);
-        for (uint it = 0; it < 8u; it++) {
-            const float3x3 S = (0.5f * h) * skew(a * (0.5f * (u + w)));
-            const float3 c = inverse(a - S) * ((a + S) * u);
-            const float3 d = c - w;
-            w = c;
-            if (dot(d, a * d) <= 1e-12f * energy) {
-                break;
-            }
-        }
-    }
-    return w;
-}
-
-static inline float2 friction_pair_solve(
-    float a0, float c0, float d0, float r0, float r1, float old0, float old1, float radius, float omega);
-
-// The coupled contact solves of Steel's other friction modes. u holds the live (normal, t1, t2)
-// velocities and G the 3 x 3 Delassus block, as g0 = (nn, nt1, nt2) and g1 = (t1t1, t1t2, t2t2).
-static inline float2 tangent_step(float2 ut, float4 g1) {
-    const float det = g1.x * g1.z - g1.y * g1.y;
-    if (abs(det) <= 1e-20f) {
-        return float2(0);
-    }
-    return float2(-ut.x * g1.z + ut.y * g1.y, ut.x * g1.y - ut.y * g1.x) / det;
-}
-static inline float2 clip_to_cone(float2 t, float limit) {
-    const float m = length(t);
-    if (m > limit && m > 1e-20f) {
-        return t * (limit / m);
-    }
-    return t;
-}
-// A singular block (a link with fewer than two tangential mobilities) keeps the normal impulse and
-// solves the tangent pair on its disk. Rounding leaves a locked tangent a tiny response, so the
-// singularity test is relative to the tangent trace.
-static inline float3 fixed_normal_pair(float2 ut0, float4 g1, float mu, float3 lambda) {
-    return float3(lambda.x, friction_pair_solve(g1.x, g1.y, g1.z, ut0.x, ut0.y, lambda.y, lambda.z,
-                                                max(mu * lambda.x, 0.0f), 1.0f));
-}
-static inline float3
-contact_block(uint mode, float un, float2 ut0, float4 g0, float4 g1, float target0, float mu, float3 lambda) {
-    const float gnn = g0.x;
-    const float2 gnt = g0.yz;
-    const float trace = g1.x + g1.z;
-    if (g1.x * g1.z - g1.y * g1.y <= 1e-6f * trace * trace) {
-        return fixed_normal_pair(ut0, g1, mu, lambda);
-    }
-    if (gnn < 1e-20f) {
-        return lambda;
-    }
-    const float2 lt = lambda.yz;
-    float target = target0;
-    if (mode == 2u) {
-        target += mu * length(ut0);
-    }
-    if (mode == 3u) {
-        // Coulomb by Newton's method on the cone multiplier.
-        const float un_free = un - (gnn * lambda.x + dot(gnt, lt));
-        const float2 ut_free =
-            ut0 - float2(gnt.x * lambda.x + g1.x * lt.x + g1.y * lt.y, gnt.y * lambda.x + g1.y * lt.x + g1.z * lt.y);
-        if (un_free >= target) {
-            return float3(0);
-        }
-        const float bN = un_free - target;
-        const float A00 = g1.x - gnt.x * gnt.x / gnn, A01 = g1.y - gnt.x * gnt.y / gnn,
-                    A11 = g1.z - gnt.y * gnt.y / gnn;
-        if (A00 * A11 - A01 * A01 <= 1e-6f * trace * trace) {
-            return fixed_normal_pair(ut0, g1, mu, lambda);
-        }
-        const float2 c = ut_free - (bN / gnn) * gnt;
-        const float id0 = 1.0f / (A00 * A11 - A01 * A01);
-        float2 s = float2(A11 * c.x - A01 * c.y, A00 * c.y - A01 * c.x) * id0;
-        const float phi0 = length(s) - mu * (dot(gnt, s) - bN) / gnn;
-        if (phi0 > 0) {
-            float hi = 1.0f;
-            for (uint e = 0; e < 30u; e++) {
-                const float a = A00 + hi, d = A11 + hi, idt = 1.0f / (a * d - A01 * A01);
-                const float2 sh = float2(d * c.x - A01 * c.y, a * c.y - A01 * c.x) * idt;
-                if (length(sh) - mu * (dot(gnt, sh) - bN) / gnn < 0) {
-                    break;
-                }
-                hi *= 2.0f;
-            }
-            float lo = 0, x = 0.5f * hi;
-            const float tolerance = 1e-6f + 1e-6f * phi0;
-            for (uint k = 0; k < 50u; k++) {
-                const float a = A00 + x, d = A11 + x, idt = 1.0f / (a * d - A01 * A01);
-                const float2 sx = float2(d * c.x - A01 * c.y, a * c.y - A01 * c.x) * idt;
-                const float2 tx = float2(d * sx.x - A01 * sx.y, a * sx.y - A01 * sx.x) * idt;
-                const float ns = length(sx);
-                const float fx = ns - mu * (dot(gnt, sx) - bN) / gnn;
-                const float dfx = -dot(sx, tx) / ns + mu * dot(gnt, tx) / gnn;
-                s = sx;
-                if (abs(fx) < tolerance || abs(hi - lo) < 1e-6f * (1.0f + hi)) {
-                    break;
-                }
-                if (fx > 0) {
-                    lo = x;
-                } else {
-                    hi = x;
-                }
-                float next = 0.5f * (lo + hi);
-                if (dfx != 0) {
-                    const float newton = x - fx / dfx;
-                    if (newton > lo && newton < hi) {
-                        next = newton;
-                    }
-                }
-                x = next;
-            }
-        }
-        const float2 rt = -s;
-        // The finite search can end just below zero load; the exact root is non-negative.
-        const float ln = max(-(dot(gnt, rt) + bN) / gnn, 0.0f);
-        // The search stops within a tolerance and leaves a residual tangent at mu = 0.
-        const float limit = max(mu * ln, 0.0f);
-        const float m = length(rt);
-        return float3(ln, m > limit ? rt * (limit / m) : rt);
-    }
-    // Bisection on the normal impulse, with the tangent pair re-solved and clipped at each trial.
-    const float u0 = un - gnn * lambda.x - dot(gnt, lt);
-    if (u0 >= target) {
-        return float3(0);
-    }
-    float lo = 0;
-    float hi = max(max(2.0f * lambda.x, (target - un) / gnn + lambda.x), 1.0f);
-    float flo = u0 - target, fhi = -1.0f;
-    for (uint k = 0; k < 20u; k++) {
-        const float mid = 0.5f * (lo + hi);
-        const float dn = mid - lambda.x;
-        const float2 tr = clip_to_cone(lt + tangent_step(ut0 + gnt * dn, g1), mu * mid);
-        const float u = un + gnn * dn + dot(gnt, tr - lt);
-        if (u < target) {
-            lo = mid;
-            flo = u - target;
-        } else {
-            hi = mid;
-            fhi = u - target;
-        }
-    }
-    float ln = 0.5f * (lo + hi);
-    if (fhi >= 0) {
-        ln = lo - flo * (hi - lo) / (fhi - flo);
-    }
-    const float2 tf = clip_to_cone(lt + tangent_step(ut0 + gnt * (ln - lambda.x), g1), mu * ln);
-    return float3(ln, tf);
-}
 
 // Steel's torsional and rolling friction cone for articulated contacts. The five rows (t1, t2,
 // spin, roll 1, roll 2) minimize their quadratic over the cone in coefficient-normalized impulses
@@ -648,7 +483,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
                                           const thread Vector5& mu_in,
                                           const thread Vector5& lambda,
                                           float load_in,
-                                          thread float& multiplier) {
+                                          float relaxation, thread float& multiplier) {
     const float load = max(load_in, 0.0f);
     // Without load the cone is a point: every impulse of the block is zero.
     if (!(load > 0)) {
@@ -736,9 +571,9 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
     // Relax by omega, then line-search from the current impulses moved into the cone.
     Vector5 step = {}, shift = {};
     for (uint k = 0; k < 5u; k++) {
-        step.v[k] = lambda.v[k] + F_OMEGA * (mu.v[k] * y.v[k] - lambda.v[k]);
+        step.v[k] = lambda.v[k] + relaxation * (mu.v[k] * y.v[k] - lambda.v[k]);
     }
-    if (F_OMEGA != 1.0f) {
+    if (relaxation != 1.0f) {
         for (uint k = 0; k < 5u; k++) {
             y.v[k] = active.v[k] ? step.v[k] / mu_in.v[k] : 0.0f;
         }
@@ -772,99 +607,6 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
         out.v[k] = lambda.v[k] + shift.v[k] + (t > 0 ? t * step.v[k] : 0.0f);
     }
     return out;
-}
-
-// Steel's update of a friction pair on its 2 x 2 block [a c; c d], with residuals r and the disk
-// radius mu N: the sticking step, else the minimizer constrained to the disk (a trust region in
-// the scaled eigenbasis, not a radial clip, so an anisotropic pair keeps maximum dissipation),
-// relaxed by omega and projected back onto the disk.
-static inline float2 friction_pair_solve(
-    float a0, float c0, float d0, float r0, float r1, float old0, float old1, float radius, float omega) {
-    if (radius <= 0) {
-        return float2(0);
-    }
-    const float scale = max(max(a0, d0), 1e-20f);
-    const float a = a0 / scale, c = c0 / scale, d = d0 / scale;
-    const float largest = 0.5f * (a + d + sqrt((a - d) * (a - d) + 4.0f * c * c));
-    const float smallest = largest > 0 ? max((a * d - c * c) / largest, 0.0f) : 0.0f;
-    float vx = c, vy = largest - a;
-    if (a >= d) {
-        vx = largest - d;
-        vy = c;
-    }
-    const float vn = sqrt(vx * vx + vy * vy);
-    if (vn > 0) {
-        vx /= vn;
-        vy /= vn;
-    } else {
-        vx = 1.0f;
-        vy = 0;
-    }
-    const float r0r = (vx * r0 + vy * r1) / scale;
-    const float r1r = (-vy * r0 + vx * r1) / scale;
-    float2 result = float2(old0, old1);
-    bool sticking = false;
-    if (largest > 0 && (smallest > 0 || r1r == 0)) {
-        const float dx = r0r / largest;
-        const float dy = smallest > 0 ? r1r / smallest : 0.0f;
-        result = float2(old0 - (vx * dx - vy * dy), old1 - (vy * dx + vx * dy));
-        sticking = length(result) <= radius;
-    }
-    if (!sticking) {
-        const float old_norm = length(float2(old0, old1)), residual_norm = length(float2(r0, r1));
-        if (old_norm > 0 && old_norm <= radius && radius - old_norm <= 2e-7f * radius && r0 * old0 + r1 * old1 <= 0
-            && abs(r0 * old1 - r1 * old0) <= 2e-7f * old_norm * residual_norm) {
-            return float2(old0, old1);
-        }
-        const float ox = vx * old0 + vy * old1, oy = -vy * old0 + vx * old1;
-        const float b0 = largest * ox - r0r, b1 = smallest * oy - r1r;
-        float x = 0, y = 0;
-        float hi = sqrt(b0 * b0 + b1 * b1) / radius;
-        if (hi > 0) {
-            float lo = max(max(hi - largest, abs(b1) / radius - smallest), 0.0f);
-            float alpha = lo;
-            bool done = false;
-            for (uint it = 0; it < 8u; it++) {
-                const float i0 = 1.0f / (largest + alpha);
-                const float i1 = smallest + alpha > 0 ? 1.0f / (smallest + alpha) : 0.0f;
-                const float tx = ox - (r0r + alpha * ox) * i0, ty = oy - (r1r + alpha * oy) * i1;
-                const float norm = sqrt(tx * tx + ty * ty);
-                if (abs(norm - radius) <= 2e-7f * radius || (alpha == 0 && norm <= radius)) {
-                    x = tx;
-                    y = ty;
-                    done = true;
-                    break;
-                }
-                if (norm > radius) {
-                    lo = alpha;
-                } else {
-                    hi = alpha;
-                }
-                const float slope = tx * tx * i0 + ty * ty * i1;
-                float candidate = alpha;
-                if (slope > 0) {
-                    candidate = alpha + (norm / radius - 1.0f) * norm * norm / slope;
-                }
-                alpha = (candidate > lo && candidate < hi) ? candidate : 0.5f * (lo + hi);
-            }
-            if (!done) {
-                for (uint it = 0; it < 24u; it++) {
-                    alpha = 0.5f * (lo + hi);
-                    if (length(float2(b0 / (largest + alpha), b1 / (smallest + alpha))) > radius) {
-                        lo = alpha;
-                    } else {
-                        hi = alpha;
-                    }
-                }
-                x = b0 / (largest + hi);
-                y = b1 / (smallest + hi);
-            }
-        }
-        result = float2(old0 + vx * (x - ox) - vy * (y - oy), old1 + vy * (x - ox) + vx * (y - oy));
-    }
-    const float2 relaxed = float2(old0, old1) + omega * (result - float2(old0, old1));
-    const float m = length(relaxed);
-    return m > radius ? relaxed * (radius / m) : relaxed;
 }
 
 // The fixed-point unit of the shared bodies' accumulators: 2^-22 m/s (or rad/s).
@@ -912,8 +654,9 @@ struct Solve {
     // Kernels with threadgroup storage cache per-world unit loads here.
     // Other kernels read the loads directly from device memory.
     threadgroup float* cached_unit_loads = nullptr;
-    threadgroup uint* torsion_colors = nullptr;
+    threadgroup uint* device_colors = nullptr;
     bool unit_cache_active = false;
+    uint region_cache_offset = 0;
 
     Bodies bodies() const { return Bodies{scene_f}; }
 
@@ -971,27 +714,50 @@ struct Solve {
         else links.art[A_ULOAD + unit] = value;
     }
 
+    float patch_load(uint unit, uint row) const {
+        const uint group = as_type<uint>(rows[row * ROWS + PO + 3u].x);
+        if (!(group & patch_multi)) return unit_load(unit);
+        const uint owner = group & ~patch_multi;
+        return region_cache_offset ? cached_unit_loads[region_cache_offset + owner] : rows[owner * ROWS + PO + 2u].w;
+    }
+
+    void add_patch_load(uint unit, uint row, float delta) {
+        const uint group = as_type<uint>(rows[row * ROWS + PO + 3u].x);
+        if (!(group & patch_multi)) {
+            add_unit_load(unit, delta);
+            return;
+        }
+        const uint owner = group & ~patch_multi;
+        if (region_cache_offset) cached_unit_loads[region_cache_offset + owner] += delta;
+        else rows[owner * ROWS + PO + 2u].w += delta;
+    }
     // Called after begin(): the schedule and immutable slot table are now visible.
     // The runtime decision is uniform across this world's threadgroup. Unit indices
     // are compact [0, shared_pair.x); exceeding the bound keeps the original path.
     void begin_unit_cache(uint worker) {
         unit_cache_active = cached_unit_loads != nullptr && shared_pair.x <= 2048u;
         if (!unit_cache_active) return;
+        // Disjoint colors share these sums between sweeps. A compact scene stores region
+        // loads after its unit loads in the existing 8 KiB cache, avoiding a device
+        // fence after every exact color of an ordinary compound contact.
+        if (PATCH == 1u && load(schedule + S_USTART + shared_pair.x) <= 2048u - shared_pair.x)
+            region_cache_offset = shared_pair.x;
         for (uint unit = worker; unit < shared_pair.x; unit += solve_threads) {
             cached_unit_loads[unit] = links.art[A_ULOAD + unit];
         }
         for (uint color = worker; color < NCOL; color += solve_threads) {
             uint needs_device = 0u;
-            if (TORS == 1u && color < shared_pair.y) {
+            if ((TORS == 1u || (PATCH == 1u && !region_cache_offset)) && color < shared_pair.y) {
                 for (uint slot = color_start[color]; slot < color_start[color + 1u]; slot++) {
                     const Slot row = slot_at(slot);
-                    if (rows[row.first * ROWS + TO].w > 0) {
+                    if ((TORS == 1u && uint(rows[row.first * ROWS + TO + 5u].w) < row.end)
+                        || (PATCH == 1u && !region_cache_offset && (as_type<uint>(rows[row.first * ROWS + PO + 3u].x) & patch_multi))) {
                         needs_device = 1u;
                         break;
                     }
                 }
             }
-            torsion_colors[color] = needs_device;
+            device_colors[color] = needs_device;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1002,8 +768,18 @@ struct Solve {
             const uint size = atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed);
             float sum = 0;
             for (uint m = first; m < first + size; m++) {
-                if (rows[m * ROWS + PO].w != 1.0f) {
-                    sum += rows[m * ROWS + 6u].x;
+                const uint o = m * ROWS;
+                const uint group = as_type<uint>(rows[o + PO + 3u].x);
+                if (group & patch_multi) {
+                    if ((group & ~patch_multi) != m) continue;
+                    float regional = 0;
+                    for (uint j = m; j < first + size; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
+                        regional += rows[j * ROWS + 6u].x + row_adhesive_pull(rows, j * ROWS);
+                    }
+                    if (region_cache_offset) cached_unit_loads[region_cache_offset + m] = regional;
+                    else rows[o + PO + 2u].w = regional;
+                } else if (rows[o + PO].w != 1.0f) {
+                    sum += rows[o + 6u].x + row_adhesive_pull(rows, o);
                 }
             }
             store_unit_load(unit, sum);
@@ -1018,6 +794,9 @@ struct Solve {
         uint kind;
         float inverse_mass, scale;
         float3 x, y, z;
+#if HAS_FREE_ARMATURE
+        int body;
+#endif
     };
     struct Sides {
         Side a, b;
@@ -1037,12 +816,16 @@ struct Solve {
             return Side{side_stored, 0.0f, 0.0f, float3(0), float3(0), float3(0)};
         }
         const float4 x = body_response[uint(body) * 3u];
-        return Side{side_free,
+        Side side = Side{side_free,
                     x.w,
                     share == not_shared ? 1.0f : 1.0f / inverse_share,
                     x.xyz,
                     body_response[uint(body) * 3u + 1u].xyz,
                     body_response[uint(body) * 3u + 2u].xyz};
+#if HAS_FREE_ARMATURE
+        side.body = body;
+#endif
+        return side;
     }
     RowFrame frame(uint row) const {
         const uint o = row * ROWS;
@@ -1056,7 +839,14 @@ struct Solve {
     }
     Twist answer(const thread Side& s, uint stored, float3 force, float3 torque) const {
         if (s.kind == side_free) {
-            return Twist{force * (s.inverse_mass * s.scale),
+#if HAS_FREE_ARMATURE
+            const uint ix = (NB + uint(s.body)) * 3u;
+            const float3 linear = float3(dot(body_response[ix].xyz, force), dot(body_response[ix + 1u].xyz, force),
+                                         dot(body_response[ix + 2u].xyz, force)) * s.scale;
+#else
+            const float3 linear = force * (s.inverse_mass * s.scale);
+#endif
+            return Twist{linear,
                          float3(dot(s.x, torque), dot(s.y, torque), dot(s.z, torque)) * s.scale};
         }
         if (s.kind == side_stored) {
@@ -1220,7 +1010,7 @@ struct Solve {
     // Hands a row's twists back to its bodies. A shared body takes the row's change divided by
     // the rows it has in this color, through its accumulator, and moves at the end of the color.
     void finish_row(const thread Slot& slot, Twist ta, Twist tb, Twist start_a, Twist start_b) {
-        if (slot.a >= 0) {
+        if (bodies().contact_conflict_body(slot.a) >= 0) {
             if (slot.share_a == not_shared) {
                 body_twist[uint(slot.a) * 2u] = float4(ta.linear, 0);
                 body_twist[uint(slot.a) * 2u + 1u] = float4(ta.angular, 0);
@@ -1229,7 +1019,7 @@ struct Solve {
                 accumulate(slot.share_a, 3u, (ta.angular - start_a.angular) * slot.inverse_share_a, velocity_quantum);
             }
         }
-        if (slot.b >= 0) {
+        if (bodies().contact_conflict_body(slot.b) >= 0) {
             if (slot.share_b == not_shared) {
                 body_twist[uint(slot.b) * 2u] = float4(tb.linear, 0);
                 body_twist[uint(slot.b) * 2u + 1u] = float4(tb.angular, 0);
@@ -1303,8 +1093,9 @@ struct Solve {
             if (COMPL == 1u) {
                 residual += rows[o + CO].x * lambda.x;
             }
+            const float pull = row_adhesive_pull(rows, o);
             const float normal =
-                max(lambda.x + F_OMEGA * (-residual * r0.w * weight - (1.0f - weight) * lambda.x), 0.0f);
+                max(lambda.x + params.relaxation * (-residual * r0.w * weight - (1.0f - weight) * (lambda.x + pull)), -pull);
             const float dn = normal - lambda.x;
             lambda.x = normal;
             // The normal change is applied before friction.
@@ -1315,23 +1106,27 @@ struct Solve {
             // Friction acts at the contact, or at a patch anchor with the region's pooled load and
             // its displacement bias. Region members without an anchor carry none.
             float3 fra = ra, frb = rb;
-            float limit = r2.w * normal;
+            float limit = r2.w * (normal + pull);
             float2 bias = float2(0);
             float role = 1.0f;
-            float pooled = normal;
+            bool multi_patch = false;
+            float pooled = normal + pull;
             if (EXTRA == 1u) {
-                role = rows[o + PO].w;
+                const float4 po0 = rows[o + PO];
+                const float4 po1 = rows[o + PO + 1u];
+                role = po0.w;
+                multi_patch = PATCH == 1u && (as_type<uint>(po1.w) & patch_multi) != 0u;
                 if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
-                    add_unit_load(unit, dn);
+                    if (multi_patch) add_patch_load(unit, row, dn);
+                    else add_unit_load(unit, dn);
                 }
-                fra = rows[o + PO].xyz;
-                frb = rows[o + PO + 1u].xyz;
+                fra = po0.xyz;
+                frb = po1.xyz;
                 if (PATCH == 1u && role == 2.0f) {
-                    pooled = unit_load(unit);
+                    pooled = multi_patch ? patch_load(unit, row) : unit_load(unit);
                     limit = r2.w * pooled;
                     const float3 e = rows[o + PO + 2u].xyz;
                     bias = velocity_pass ? float2(0) : F_ANCHOR_BETA * float2(dot(t1, e), dot(t2, e)) / params.dt;
-                    rows[o + PO + 2u].w = limit;
                 }
             }
             // Friction starts at iteration FSTART.
@@ -1345,11 +1140,13 @@ struct Solve {
             if (FMODE > 0u && friction_on) {
                 // Coupled (normal, t1, t2) re-solve, which overwrites all three impulses.
                 const float3 vn = point_velocity(ta, ra, tb, rb), vt = point_velocity(ta, fra, tb, frb);
-                const float3 solved = contact_block(FMODE, dot(n, vn), float2(dot(t1, vt), dot(t2, vt)), rows[o + FMO],
-                                                    rows[o + FMO + 1u], -r1.w, r2.w, lambda.xyz);
+                float3 solved = contact_block(FMODE, dot(n, vn), float2(dot(t1, vt), dot(t2, vt)), rows[o + FMO],
+                                              rows[o + FMO + 1u], -r1.w, r2.w, float3(lambda.x + pull, lambda.yz));
+                solved.x -= pull;
                 const float3 d = solved - lambda.xyz;
                 if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
-                    add_unit_load(unit, d.x);
+                    if (multi_patch) add_patch_load(unit, row, d.x);
+                    else add_unit_load(unit, d.x);
                 }
                 apply(ta, tb, s, f, row, response_normal, d.x);
                 apply(ta, tb, s, f, row, response_tangent1, d.y);
@@ -1364,7 +1161,7 @@ struct Solve {
                 const float v1 = dot(t1, slip) + bias.x, v2 = dot(t2, slip) + bias.y;
                 const float kd = ki.x * ki.z - ki.y * ki.y;
                 const float2 lt =
-                    friction_pair_solve(ki.z / kd, -ki.y / kd, ki.x / kd, v1, v2, lambda.y, lambda.z, limit, F_OMEGA);
+                    friction_pair_solve(ki.z / kd, -ki.y / kd, ki.x / kd, v1, v2, lambda.y, lambda.z, limit, params.relaxation);
                 const float d1 = lt.x - lambda.y, d2 = lt.y - lambda.z;
                 lambda.y = lt.x;
                 lambda.z = lt.y;
@@ -1416,7 +1213,7 @@ struct Solve {
                         spectrum.vectors[k] = packed[5u + k];
                     }
                 }
-                const Vector5 solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, multiplier);
+                const Vector5 solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, params.relaxation, multiplier);
                 float d[5] = {};
                 for (uint k = 0; k < 5u; k++) {
                     d[k] = solved.v[k] - old.v[k];
@@ -1439,8 +1236,10 @@ struct Solve {
                 // Spin within mu_t N and rolling within a disk of mu_r N. Under friction patches
                 // only the region's first anchor carries them, with the pooled load.
                 const float4 g = rows[o + row_angular];
-                const bool angular_on =
-                    !elliptic && (PATCH == 0u || role == 1.0f || (role == 2.0f && rows[o + PO + 1u].w == 0));
+                // Delayed friction holds spin and rolling back with the tangents, as the serial
+                // and CPU solves do; articulated torsion is not delayed.
+                const bool angular_on = friction_on &&
+                    !elliptic && (PATCH == 0u || role == 1.0f || (role == 2.0f && (as_type<uint>(rows[o + PO + 1u].w) & 1u) == 0u));
                 if (angular_on && (g.x > 0 || g.y > 0)) {
                     const float4 la = rows[o + row_angular + 2u];
                     const float spin = clamp(la.x - dot(n, tb.angular - ta.angular) * g.z, -g.x * pooled, g.x * pooled);
@@ -1466,9 +1265,10 @@ struct Solve {
         }
 
         if (TORS == 1u && mode == solve_rows
-            && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed)
-            && rows[slot.first * ROWS + TO].w > 0) {
-            solve_torsion(ta, tb, s, link_a, link_b, share_a, share_b, slot.first, slot.end, iteration);
+            && row == atomic_load_explicit(&schedule[S_UTP + unit], memory_order_relaxed)) {
+            for (uint g = uint(rows[slot.first * ROWS + TO + 5u].w); g < slot.end; g = uint(rows[g * ROWS + TO + 5u].x)) {
+                solve_torsion(ta, tb, s, link_a, link_b, share_a, share_b, g, slot.end, iteration);
+            }
         }
         finish_row(slot, ta, tb, start_a, start_b);
     }
@@ -1487,11 +1287,8 @@ struct Solve {
         const uint L = first * ROWS;
         const float mu = rows[L + TO].w;
         float load = 0, slide = 0;
-        for (uint m = first; m < end; m++) {
+        for (uint m = first; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
             const uint om = m * ROWS;
-            if (rows[om + TO + 4u].w < 0.5f) {
-                continue;
-            }
             const float4 lm = rows[om + 6u];
             load += max(lm.x, 0.0f);
             if (EXTRA == 0u || rows[om + PO].w != 0) {
@@ -1502,9 +1299,9 @@ struct Solve {
         if (slide > budget && slide > 0) {
             // Later normals lowered the load: project the members' tangent pairs onto it.
             const float scale = budget / slide;
-            for (uint m = first; m < end; m++) {
+            for (uint m = first; m < end; m = uint(rows[m * ROWS + TO + 5u].y)) {
                 const uint om = m * ROWS;
-                if (rows[om + TO + 4u].w < 0.5f || (EXTRA == 1u && rows[om + PO].w == 0)) {
+                if (EXTRA == 1u && rows[om + PO].w == 0) {
                     continue;
                 }
                 const float4 lm = rows[om + 6u];
@@ -1519,14 +1316,11 @@ struct Solve {
             }
             slide = budget;
         }
-        float bound = rows[L + TO + 3u].w * max(budget - slide, 0.0f);
-        if (iteration < FSTART) {
-            bound = 0;
-        }
+        const float bound = rows[L + TO + 3u].w * max(budget - slide, 0.0f);
         const float3 axis = rows[L + TO + 4u].xyz;
         const float old = rows[L + TO + 2u].w;
         const float spin =
-            clamp(old - F_OMEGA * dot(axis, tb.angular - ta.angular) * rows[L + TO + 1u].w, -bound, bound);
+            clamp(old - params.relaxation * dot(axis, tb.angular - ta.angular) * rows[L + TO + 1u].w, -bound, bound);
         const float ds = spin - old;
         if (ds != 0) {
             ta.linear += rows[L + TO].xyz * ds;
@@ -1567,6 +1361,27 @@ struct Solve {
     void apply_tree_impulses(uint a) {
         device float* art = links.art;
         const uint4 info = links.articulation(a);
+#if MASS_INTERVAL > 1
+        float tau[NDA], dq[NDA];
+        for (uint k = info.y; k > 0; k--) {
+            const uint link = info.x + k - 1u, L = links.block(link);
+            const Spatial p = links.load_spatial(L + link_force_scratch);
+            for (uint r = 0; r < links.link_dof_count(link); r++) {
+                tau[links.link_dof(link) + r - info.z] = art[L + link_test_impulse + r] - dot(links.motion_column(link, r), p);
+                art[L + link_test_impulse + r] = 0;
+            }
+            const int parent = links.link_parent(link);
+            if (parent >= 0) {
+                const uint out = links.block(uint(parent)) + link_force_scratch;
+                links.store_spatial(out, links.load_spatial(out) + shift_force(p, links.arm_from_parent(link)));
+            }
+            links.store_spatial(L + link_force_scratch, spatial_zero());
+        }
+        links.solve_generalized(a, tau, dq);
+        for (uint d = 0; d < info.w; d++)
+            joint_rate[info.z + d] += dq[d];
+        update_link_twists(a);
+#else
         for (uint kk = 0; kk < info.y; kk++) {
             const uint link = info.x + info.y - 1u - kk, L = links.block(link);
             const uint n = links.link_dof_count(link);
@@ -1619,6 +1434,7 @@ struct Solve {
                 art[L + link_test_impulse + r] = 0;
             }
         }
+#endif
     }
 
     // Dense rows of one articulation: exact Gauss-Seidel on its joint rates, by one SIMD group.
@@ -1637,8 +1453,33 @@ struct Solve {
             touched = true;
             const uint jo = o + DHDR, yo = o + DHDR + 3u * NDA;
             const float3 lambda = float3(art[o + 9u], art[o + 10u], art[o + 11u]);
+            const bool torsion = art[o + 21u] < -0.5f;
             const bool bilateral = art[o + 21u] > 0.5f;
             if (bilateral == (phase == phase_contacts) && phase != phase_all) {
+                continue;
+            }
+            if (torsion) {
+                if (mode == apply_warm_start || iteration < FSTART) {
+                    continue;
+                }
+                float part = 0.0f;
+                for (uint k = lane; k < info.w; k += 32u) {
+                    part += art[jo + k] * joint_rate[info.z + k];
+                }
+                const float jv = simd_sum(part);
+                const uint parent_o = A_DENSE + uint(art[o + 23u]) * DPS;
+                const float load = max(art[parent_o + 9u], 0.0f);
+                const float sliding = length(float2(art[parent_o + 10u], art[parent_o + 11u]));
+                const float budget = art[o + 3u] * load;
+                const float limit = art[o + 22u] * max(budget - sliding, 0.0f);
+                const float next = clamp(lambda.x - params.relaxation * jv * art[o + 5u], -limit, limit);
+                const float dl = next - lambda.x;
+                for (uint k = lane; k < info.w; k += 32u) {
+                    joint_rate[info.z + k] += art[yo + k] * dl;
+                }
+                if (lane == 0u) {
+                    art[o + 9u] = next;
+                }
                 continue;
             }
             if (bilateral) {
@@ -1655,7 +1496,7 @@ struct Solve {
                     const float jv = simd_sum(part);
                     const float bias =
                         velocity_pass ? 0.0f : (r == 0u ? art[o + 4u] : (r == 1u ? art[o + 22u] : art[o + 23u]));
-                    const float dl = -F_OMEGA * (jv + bias) * art[o + 5u + r];
+                    const float dl = -params.relaxation * (jv + bias) * art[o + 5u + r];
                     solved[r] += dl;
                     for (uint k = lane; k < info.w; k += 32u) {
                         joint_rate[info.z + k] += art[yo + r * NDA + k] * dl;
@@ -1681,8 +1522,10 @@ struct Solve {
             }
             const float jv = simd_sum(part);
             const float weight = velocity_pass ? 1.0f : art[o + 24u];
+            const float pull = dense_adhesive_pull(art, o);
             const float normal = max(
-                lambda.x + F_OMEGA * (-(jv + art[o + 4u]) * art[o + 5u] * weight - (1.0f - weight) * lambda.x), 0.0f);
+                lambda.x + params.relaxation * (-(jv + art[o + 4u]) * art[o + 5u] * weight - (1.0f - weight) * (lambda.x + pull)),
+                -pull);
             const float dn = normal - lambda.x;
             float p1 = 0, p2 = 0;
             for (uint k = lane; k < info.w; k += 32u) {
@@ -1691,16 +1534,37 @@ struct Solve {
                 p2 += art[jo + 2u * NDA + k] * joint_rate[info.z + k];
             }
             const float v1 = simd_sum(p1), v2 = simd_sum(p2);
-            const float limit = iteration < FSTART ? 0.0f : art[o + 3u] * normal;
+            float solved_normal = normal;
+            float2 lt;
+#if DENSE_CONE
+            if (iteration >= FSTART) {
+                // Dense articulated contacts use ordinary bisection for both bisection modes.
+                const float4 g0 = float4(links.load3(o + DCONE), 0.0f);
+                const float4 g1 = float4(links.load3(o + DCONE + 3u), 0.0f);
+                const float3 solved = contact_block(
+                    contact_cone_dense_bisection, jv + g0.x * dn, float2(v1, v2), g0, g1,
+                    -art[o + 4u], art[o + 3u],
+                    float3(normal + pull, lambda.yz));
+                solved_normal = solved.x - pull;
+                lt = solved.yz;
+            } else {
+                lt = float2(0.0f);
+            }
+#else
+            const float limit = iteration < FSTART ? 0.0f : art[o + 3u] * (normal + pull);
             const float kd = art[o + 6u] * art[o + 8u] - art[o + 7u] * art[o + 7u];
-            const float2 lt = friction_pair_solve(art[o + 8u] / kd, -art[o + 7u] / kd, art[o + 6u] / kd, v1, v2,
-                                                  lambda.y, lambda.z, limit, F_OMEGA);
+            lt = friction_pair_solve(art[o + 8u] / kd, -art[o + 7u] / kd, art[o + 6u] / kd, v1, v2,
+                                     lambda.y, lambda.z, limit, params.relaxation);
+#endif
             const float d1 = lt.x - lambda.y, d2 = lt.y - lambda.z;
             for (uint k = lane; k < info.w; k += 32u) {
+#if DENSE_CONE
+                joint_rate[info.z + k] += art[yo + k] * (solved_normal - normal);
+#endif
                 joint_rate[info.z + k] += art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
             }
             if (lane == 0u) {
-                art[o + 9u] = normal;
+                art[o + 9u] = solved_normal;
                 art[o + 10u] = lt.x;
                 art[o + 11u] = lt.y;
             }
@@ -1795,16 +1659,24 @@ struct Solve {
             update_link_twists(a);
         }
     }
+
     // Returns whether any row changed the joint rates.
     bool solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
         bool changed = false;
         device float* art = links.art;
         const float dt = params.dt;
+        const float4 limit = links.dof_limit(d);
         const float inverse_inertia = max(art[A_HINV + d], 1e-12f);
+        // Newton loads the effective mass of non-drive rows. Force drives use the raw response.
+        const float diagonal = inverse_inertia + F_CFM;
         const float4 passive = links.dof_passive(d), drive = links.dof_drive(d);
-        const bool driven = joint_rows && DRIVE_ROWS == 1u && (drive.y > 0 || drive.z > 0);
+        const bool driven = joint_rows
+#if FAMILY_STATUS
+            && (load(counters + family_dofs + d) & family_drive)
+#endif
+            && links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0);
         // Drives as rows: Steel's drive row, cold-started each step, with no relaxation.
-        if (driven && !(velocity_pass && VEL_DRIVE_ACTIVE == 0u)) {
+        if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
             const float q = art[A_Q + links.link_coordinate(link) + r];
             const float advanced = velocity_pass ? dt * art[A_SNAP + NB * 8u + d] : 0.0f;
             const float ca = dt * (dt * drive.y + drive.z);
@@ -1824,19 +1696,27 @@ struct Solve {
         if (JFL == 1u) {
             friction += art[A_JFL + d];
         }
-        if (joint_rows && friction > 0) {
+        if (joint_rows && friction > 0 && diagonal > 0
+#if FAMILY_STATUS
+            && (load(counters + family_dofs + d) & family_friction)
+#endif
+        ) {
             const float old = art[A_FRIC + d];
-            const float impulse = clamp(old - F_OMEGA * joint_rate[d] / inverse_inertia, -friction * dt, friction * dt);
+            const float impulse = clamp(old - params.relaxation * joint_rate[d] / diagonal, -friction * dt, friction * dt);
             if (impulse != old) {
                 art[A_FRIC + d] = impulse;
                 apply_dof_impulse(a, d, impulse - old);
                 changed = true;
             }
         }
-        const float4 limit = links.dof_limit(d);
-        if (joint_rows && art[A_LG + d] > 0.5f) {
+        if (joint_rows && art[A_LG + d] > 0.5f && diagonal > 0) {
             const float q = art[A_Q + links.link_coordinate(link) + r];
             for (uint side = 0; side < 2u; side++) {
+#if FAMILY_STATUS
+                if (!(load(counters + family_dofs + d) & (1u << side))) continue;
+#endif
+                if ((side == 0u && limit.x <= -1e10f) || (side == 1u && limit.y >= 1e10f))
+                    continue;
                 const float sign = side == 0u ? 1.0f : -1.0f; // +1 lower bound, -1 upper bound
                 const float gap = side == 0u ? q - limit.x : limit.y - q;
                 const float old = art[A_LIM + 2u * d + side];
@@ -1844,7 +1724,7 @@ struct Solve {
                 if (gap < 0) {
                     bias = velocity_pass ? 0.0f : max(params.beta * gap / dt, -params.max_depenetration);
                 }
-                const float impulse = max(old - F_OMEGA * (sign * joint_rate[d] + bias) / inverse_inertia, 0.0f);
+                const float impulse = max(old - params.relaxation * (sign * joint_rate[d] + bias) / diagonal, 0.0f);
                 if (impulse == old) {
                     continue;
                 }
@@ -1857,38 +1737,13 @@ struct Solve {
         // with the fused clamp gets the same push without dedicated rows.
         if (velocity_limits && passive.z >= 0 && art[A_VLG + d] > 0.5f) {
             const float over = joint_rate[d] - clamp(joint_rate[d], -passive.z, passive.z);
-            if (over != 0) {
-                apply_dof_impulse(a, d, -over / inverse_inertia);
+            const float response = links.dof_is_fused(d) ? inverse_inertia : diagonal;
+            if (over != 0 && response > 0) {
+                apply_dof_impulse(a, d, -over / response);
                 changed = true;
             }
         }
         return changed;
-    }
-
-    // Displacement of world point x under a body's pose change this substep: the SE(3) logarithm
-    // evaluated at x (zero at a fixed pivot, and no chord error when rolling).
-    float3 motion_at(int body, float3 x) const {
-        if (body < 0) {
-            return float3(0);
-        }
-        const float3 p0 = poses[P_PREV + uint(body) * 2u].xyz, p1 = poses[P_BODY + uint(body) * 2u].xyz;
-        const float4 q0 = poses[P_PREV + uint(body) * 2u + 1u], q1 = poses[P_BODY + uint(body) * 2u + 1u];
-        float4 r = multiply(q1, conjugate(q0));
-        if (r.w < 0) {
-            r = -r;
-        }
-        const float sn = length(r.xyz);
-        float3 angle = 2.0f * r.xyz;
-        const float3 translation = p1 - p0;
-        float3 linear = translation;
-        if (sn > 1e-6f) {
-            const float half_angle = atan2(sn, r.w);
-            const float3 axis = r.xyz / sn;
-            angle = 2.0f * half_angle * axis;
-            const float sc = half_angle * r.w / sn;
-            linear = sc * translation + (1.0f - sc) * dot(axis, translation) * axis;
-        }
-        return linear + cross(angle, x - 0.5f * (p0 + p1));
     }
 
     uint row_in_order(uint slot) const { return atomic_load_explicit(&schedule[S_PORD + slot], memory_order_relaxed); }
@@ -1975,9 +1830,9 @@ struct Solve {
                 fold_shared(worker);
             }
         }
-        if (worker < NA) {
-            propagate_contact_impulses(worker);
-            solve_joint_rows(worker, true, false);
+        for (uint a = worker; a < NA; a += solve_threads) {
+            propagate_contact_impulses(a);
+            solve_joint_rows(a, true, false);
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1986,8 +1841,10 @@ struct Solve {
     // One sweep in Steel's interleaved order: joint rows, dense rows, the contact colors one after
     // another with a barrier between them, then propagation and velocity limits.
     void start_sweep(uint worker, uint mode, uint iteration, uint phase) {
-        if (worker < NA && phase != phase_contacts) {
-            solve_joint_rows(worker, false, true);
+        // Newton warm-start replays saved impulses only. Joint rows start at the first requested sweep.
+        const bool solve_joints = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
+        for (uint a = worker; solve_joints && a < NA; a += solve_threads) {
+            solve_joint_rows(a, false, true);
         }
         // The loads a sweep's contact rows read. A solve the host sequences sums them in a
         // dispatch of their own (solve_wide).
@@ -2000,7 +1857,7 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        dense_phase(worker, solve_rows, iteration, phase);
+        if (!NEWTON_INTEGRATION || mode == solve_rows) dense_phase(worker, solve_rows, iteration, phase);
         if (NPIN != 0u && phase != phase_joints) {
             solve_closures(worker, mode);
         }
@@ -2018,8 +1875,8 @@ struct Solve {
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (worker < NA) {
-                propagate_contact_impulses(worker);
+            for (uint a = worker; a < NA; a += solve_threads) {
+                propagate_contact_impulses(a);
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2028,13 +1885,26 @@ struct Solve {
     // One closure: the impulse that takes the relative velocity of its two bodies to what closes
     // its error, on top of what it has accumulated (Common.metal, ClosureRecord).
     void solve_closure(uint i, uint mode) {
+#if FAMILY_STATUS
+        if (!load(counters + family_pins + i)) return;
+#endif
         device float4* row = pins + i * PINR;
         if (row[pin_state].x != 0.0f) {
             return;
         }
         const float4 head = scene_f[SF_PIN + i * 4u];
+        if ((uint(head.z) & pin_disabled) != 0u)
+            return;
         const int a = int(head.x), b = int(head.y);
         const uint directions = uint(row[1].w);
+#if PIN_HINGES
+        const bool hinge = (uint(head.z) & pin_hinge) != 0u;
+        float3x3 hingeBasis;
+        if (hinge) {
+            const float4 qa = a < 0 ? float4(0, 0, 0, 1) : poses[P_BODY + uint(a) * 2u + 1u];
+            hingeBasis = pin_hinge_basis(scene_f[SF_PIN_AXIS + i * 2u].xyz, qa);
+        }
+#endif
         const float3 arm_a = row[0].xyz, arm_b = row[1].xyz;
         float3 held = row[pin_impulse].xyz, twisted = row[pin_impulse + 1u].xyz;
         float3 push = float3(0), twist_by = float3(0);
@@ -2045,7 +1915,12 @@ struct Solve {
             twist_by = twisted;
         } else {
             const Twist ta = twist(a), tb = twist(b);
-            const float3 dv = point_velocity(ta, arm_a, tb, arm_b), dw = tb.angular - ta.angular;
+            const float3 dv = point_velocity(ta, arm_a, tb, arm_b);
+            float3 dw = tb.angular - ta.angular;
+#if PIN_HINGES
+            if (hinge)
+                dw = float3(dot(hingeBasis[0], dw), dot(hingeBasis[1], dw), 0);
+#endif
             const float3 bias_v = velocity_pass ? float3(0) : row[pin_bias].xyz;
             const float3 bias_w = velocity_pass && row[pin_bias + 1u].w == 0.0f ? float3(0) : row[pin_bias + 1u].xyz;
             const float4 soft_low = row[pin_soft], soft_high = row[pin_soft + 1u];
@@ -2085,6 +1960,10 @@ struct Solve {
         }
         body_twist[uint(b) * 2u] += float4(linear_b, 0);
         body_twist[uint(b) * 2u + 1u] += float4(angular_b, 0);
+#if PIN_HINGES
+        if (hinge)
+            twist_by = hingeBasis * twist_by;
+#endif
         // A link's articulation takes the impulse through its propagation, as a contact's.
         add_link_impulse(link_or_none(a), not_shared, -push, -cross(arm_a, push) - twist_by);
         add_link_impulse(link_or_none(b), not_shared, push, cross(arm_b, push) + twist_by);
@@ -2100,9 +1979,11 @@ struct Solve {
                 continue;
             }
             const uint flags = uint(head.z);
+            if ((flags & pin_disabled) != 0u)
+                continue;
             const float3 held = row[pin_impulse].xyz, twisted = row[pin_impulse + 1u].xyz;
             const float load = ((flags & pin_breaks_by_force) != 0u ? dot(held, held) : 0.0f)
-                               + ((flags & (pin_weld | pin_resists_rotation)) != 0u ? dot(twisted, twisted) : 0.0f);
+                               + ((flags & (pin_weld | pin_resists_rotation | pin_hinge)) != 0u ? dot(twisted, twisted) : 0.0f);
             if (load > head.w * head.w * params.dt * params.dt) {
                 row[pin_state] = float4(1, 0, 0, 0);
                 row[pin_impulse] = float4(0);
@@ -2114,8 +1995,12 @@ struct Solve {
     void sweep_colors(uint worker, uint mode, uint first, uint color_count, uint iteration, uint phase) {
         const uint colors = phase == phase_joints ? 0u : color_count;
         const uint first_batch = exact_colors;
-        for (uint color = first; color < NCOL && color < colors; color++) {
-            for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
+        const uint limit = colors;
+        for (uint color = first; color < NCOL && color < limit; color++) {
+            const uint begin = color_start[color], end = color_start[color + 1u];
+            if (BIG == 0u && WIDE == 0u && TORS == 0u
+                && color > first && color < first_batch && begin == end) continue;
+            for (uint slot = begin + worker; slot < end; slot += solve_threads) {
                 solve_row(slot_at(slot), mode, iteration);
             }
             // Exact colors exchange twists/link impulses and cached unit loads through
@@ -2124,8 +2009,8 @@ struct Solve {
             // retain the device fence for their atomic accumulators and fold_shared.
             bool needs_device = true;
             if (unit_cache_active && color < first_batch) {
-                needs_device = torsion_colors[color] != 0u
-                    || (color + 1u < min(colors, uint(NCOL)) && torsion_colors[color + 1u] != 0u);
+                needs_device = device_colors[color] != 0u
+                    || (color + 1u < min(colors, uint(NCOL)) && device_colors[color + 1u] != 0u);
             }
             if (needs_device) threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2134,29 +2019,30 @@ struct Solve {
             }
         }
     }
-    void finish_sweep(uint worker, uint phase) {
-        if (worker < NA) {
-            propagate_contact_impulses(worker);
-            if (phase != phase_contacts) {
-                solve_joint_rows(worker, true, false);
+    void finish_sweep(uint worker, uint mode, uint phase) {
+        const bool solve_limits = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
+        for (uint a = worker; a < NA; a += solve_threads) {
+            propagate_contact_impulses(a);
+            if (solve_limits) {
+                solve_joint_rows(a, true, false);
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        limit_free_body_velocities(worker);
+        if (!NEWTON_INTEGRATION || solve_limits) limit_free_body_velocities(worker);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     void sweep(uint worker, uint mode, uint color_count, uint iteration, uint phase) {
         start_sweep(worker, mode, iteration, phase);
         sweep_colors(worker, mode, 0u, color_count, iteration, phase);
-        finish_sweep(worker, phase);
+        finish_sweep(worker, mode, phase);
     }
 
     // Free-body velocity limits: a per-axis box on the linear and angular velocity, pushed back
     // through the body's response, with no state.
     void limit_free_body_velocities(uint worker) {
-        if (VLIM_FREE == 0u) {
+        if (!(VLIM_FREE || NEWTON_INTEGRATION) || !params.free_speed_limits) {
             return;
         }
         const Bodies table = bodies();
@@ -2170,7 +2056,14 @@ struct Solve {
                 float3 v = body_twist[b * 2u].xyz;
                 for (uint k = 0; k < 3u; k++) {
                     if (links.art[gate + k] > 0.5f) {
-                        v[k] = clamp(v[k], -limit.y, limit.y);
+#if HAS_FREE_ARMATURE
+                        const float3 column = body_response[(NB + b) * 3u + k].xyz;
+                        if (column[k] > 0 && column[k] + F_CFM > 0) v -= column * ((v[k] - clamp(v[k], -limit.y, limit.y)) / (column[k] + F_CFM));
+#else
+                        const float response = table.inverse_mass(int(b));
+                        const float over = v[k] - clamp(v[k], -limit.y, limit.y);
+                        if (response > 0 && response + F_CFM > 0) v[k] -= over * (response / (response + F_CFM));
+#endif
                     }
                 }
                 body_twist[b * 2u] = float4(v, 0);
@@ -2185,8 +2078,12 @@ struct Solve {
                     float3 e = float3(0);
                     e[k] = 1.0f;
                     const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+#if HAS_FREE_ARMATURE
+                    const float3 response = body_response[b * 3u + k].xyz;
+#else
                     const float3 response = R * (table.inverse_inertia(int(b)) * (transpose(R) * e));
-                    w -= response * (over / response[k]);
+#endif
+                    if (response[k] > 0 && response[k] + F_CFM > 0) w -= response * (over / (response[k] + F_CFM));
                 }
                 body_twist[b * 2u + 1u] = float4(w, 0);
             }
@@ -2208,11 +2105,13 @@ struct Solve {
     // Order among rows sharing a key: by the bits of the normal impulse (non-negative floats order
     // as unsigned integers), plus one.
     uint warm_rank(uint i, uint contact_rows) const {
-        return min(as_type<uint>(max(warm_value(i, contact_rows).x, 0.0f)), 0xfffffffeu) + 1u;
+        const float pull = i < contact_rows ? row_adhesive_pull(rows, i * ROWS)
+                                           : dense_adhesive_pull(links.art, A_DENSE + (i - contact_rows) * DPS);
+        return min(as_type<uint>(max(warm_value(i, contact_rows).x + pull, 0.0f)), 0xfffffffeu) + 1u;
     }
     bool writes_history(uint i, uint contact_rows) const {
         if (i < contact_rows) return rows[i * ROWS + 1u].w != inert_bias;
-        return links.art[A_DENSE + (i - contact_rows) * DPS + 21u] <= 0.5f;
+        return abs(links.art[A_DENSE + (i - contact_rows) * DPS + 21u]) <= 0.5f;
     }
 
     // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
@@ -2223,8 +2122,15 @@ struct Solve {
         const float3 c = poses[P_BODY + body * 2u].xyz;
         const float4 q = poses[P_BODY + body * 2u + 1u];
         const float3x3 R = rotation_matrix(q);
-        const float3x3 inverse_inertia = R * table.inverse_inertia(int(body)) * transpose(R);
-        const float im = table.inverse_mass(int(body));
+        float3x3 inverse_inertia = R * table.inverse_inertia(int(body)) * transpose(R);
+        float3x3 inverse_mass = float3x3(table.inverse_mass(int(body)));
+#if HAS_FREE_ARMATURE
+        const FreeRotor rotor = free_rotor(table, int(body));
+        if (rotor.active) {
+            inverse_mass = rotor_inverse_mass(table, int(body), rotor);
+            inverse_inertia = rotor_inverse_inertia(table, int(body), R, rotor);
+        }
+#endif
         const float3 r = rotate(q, params.pick_local.xyz);
         const float wn = 2.0f * 3.14159265f * 5.0f;
         float3 dv = (wn * wn * (params.pick_target.xyz - (c + r)) - 2.0f * wn * (v + cross(w, r))) * params.dt;
@@ -2233,9 +2139,9 @@ struct Solve {
             dv *= limit / length(dv);
         }
         const float3x3 S = skew(r);
-        const float3x3 K = float3x3(float3(im, 0, 0), float3(0, im, 0), float3(0, 0, im)) - S * inverse_inertia * S;
+        const float3x3 K = inverse_mass - S * inverse_inertia * S;
         const float3 j = inverse(K) * dv;
-        return Twist{v + j * im, w + inverse_inertia * cross(r, j)};
+        return Twist{v + inverse_mass * j, w + inverse_inertia * cross(r, j)};
     }
 
     // What prepare decided, for the threadgroup: units and colors, the shared bodies, the first
@@ -2246,8 +2152,8 @@ struct Solve {
                                 min(atomic_load_explicit(&schedule[S_META + 1u], memory_order_relaxed), uint(NCOL)));
             shared_bodies = atomic_load_explicit(&schedule[S_META + 6u], memory_order_relaxed);
             // Without shared bodies no color is a batch.
-            exact_colors =
-                shared_bodies == 0u ? uint(NCOL) : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
+            exact_colors = shared_bodies == 0u
+                ? uint(NCOL) : atomic_load_explicit(&schedule[S_META + 7u], memory_order_relaxed);
         }
         for (uint i = worker; i < NCOL + 2u; i += solve_threads) {
             color_start[i] = atomic_load_explicit(&schedule[S_CSTART + i], memory_order_relaxed);
@@ -2269,7 +2175,17 @@ struct Solve {
             {
                 // The world inverse inertia is symmetric: its columns are its rows.
                 const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
-                const float3x3 response = R * table.inverse_inertia(int(b)) * transpose(R);
+                float3x3 response = R * table.inverse_inertia(int(b)) * transpose(R);
+#if HAS_FREE_ARMATURE
+                const FreeRotor rotor = free_rotor(table, int(b));
+                float3x3 linear = float3x3(table.inverse_mass(int(b)));
+                if (rotor.active) {
+                    response = rotor_inverse_inertia(table, int(b), R, rotor);
+                    linear = rotor_inverse_mass(table, int(b), rotor);
+                }
+                const uint ix = (NB + b) * 3u;
+                for (uint k = 0; k < 3; k++) body_response[ix + k] = float4(linear[k], 0);
+#endif
                 body_response[b * 3u] = float4(response[0], table.inverse_mass(int(b)));
                 body_response[b * 3u + 1u] = float4(response[1], 0);
                 body_response[b * 3u + 2u] = float4(response[2], 0);
@@ -2277,11 +2193,29 @@ struct Solve {
             // Kinematic bodies keep their prescribed twist; gravity skips them, bodies with gravity
             // disabled and sleeping bodies.
             const uint flags = table.flags(int(b));
+#if HAS_FREE_ARMATURE
+            const FreeRotor rotor = free_rotor(table, int(b));
+#endif
             float3 v = twists[b * 2u].xyz
-                       + ((links.node_asleep(int(b)) || flags != 0u) ? float3(0) : params.gravity.xyz * params.dt);
+                       + ((links.node_solve_asleep(int(b)) || flags != 0u) ? float3(0) : world_gravity(params, poses, scene_f, int(b)) * params.dt);
             float3 w = twists[b * 2u + 1u].xyz;
             // Applied wrench: force and torque at the centre of mass, world frame.
             const uint wrench = A_BF + b * 8u;
+#if HAS_FREE_ARMATURE
+            if (rotor.active) {
+                const uint li = (NB + b) * 3u, ai = b * 3u;
+                const float3x3 L(body_response[li].xyz, body_response[li + 1u].xyz, body_response[li + 2u].xyz);
+                const float3x3 A(body_response[ai].xyz, body_response[ai + 1u].xyz, body_response[ai + 2u].xyz);
+                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+                const float3 oldV = twists[b * 2u].xyz;
+                const float3 grav = flags == 0u && !links.node_solve_asleep(int(b)) ? world_gravity(params, poses, scene_f, int(b)) : float3(0);
+                const float3 transport = cross(w, oldV);
+                const float3 F = links.load3(wrench) + table.mass(int(b)) * (grav - transport);
+                const float3 torque = links.load3(wrench + 4u);
+                v = oldV + params.dt * (L * F + transport);
+                w += params.dt * (A * torque);
+            } else
+#endif
             if ((flags & 1u) == 0u
                 && (any(links.load3(wrench) != float3(0)) || any(links.load3(wrench + 4u) != float3(0)))) {
                 const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
@@ -2293,7 +2227,12 @@ struct Solve {
                 I[0][0] == I[1][1] && I[1][1] == I[2][2] && I[0][1] == 0 && I[0][2] == 0 && I[1][2] == 0;
             if ((flags & 1u) == 0u && !isotropic && any(w != float3(0))) {
                 const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
-                w = R * gyroscopic_velocity(I, transpose(R) * w, params.dt);
+                float3x3 effective = I;
+#if HAS_FREE_ARMATURE
+                if (rotor.active)
+                    effective += rotated_diagonal(transpose(R) * rotor.axes, rotor.angular);
+#endif
+                w = R * steel_gyroscopic_velocity(I, effective, transpose(R) * w, params.dt);
             }
             if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
                 const Twist pulled = pull(b, v, w);
@@ -2338,7 +2277,7 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint a = worker; a < NA; a += solve_threads) {
-                if (!links.node_asleep(int(NB + a))) {
+                if (!links.node_solve_asleep(int(NB + a))) {
                     continue;
                 }
                 const uint4 info = links.articulation(a);
@@ -2374,8 +2313,8 @@ struct Solve {
         }
     }
     void begin_links(uint worker) {
-        if (worker < NA) {
-            update_link_twists(worker);
+        for (uint a = worker; a < NA; a += solve_threads) {
+            update_link_twists(a);
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2413,7 +2352,7 @@ struct Solve {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         for (uint i = worker; i < dense; i += solve_threads) {
             const uint o = A_DENSE + i * DPS;
-            if (art[o + 21u] > 0.5f || art[o + 22u] >= 1e29f) {
+            if (abs(art[o + 21u]) > 0.5f || art[o + 22u] >= 1e29f) {
                 continue;
             }
             const uint4 info = links.articulation(uint(art[o]));
@@ -2433,6 +2372,12 @@ struct Solve {
     // impulses. Duplicate identities keep the largest normal impulse. The
     // earliest canonical row breaks a tie and writes all four impulse words.
     void claim_warm_slots(uint first, uint stride, uint contact_rows) {
+#if RUN_TO_RUN
+        // Open-addressed tables reserve from the canonical row stream, including
+        // collisions between different keys and duplicate anchor identities.
+        if (first != 0u) return;
+        stride = 1u;
+#endif
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         for (uint i = first; i < contact_rows + dense; i += stride) {
             atomic_store_explicit(&schedule[S_WSLOT + i], 0xffffffffu, memory_order_relaxed);
@@ -2476,7 +2421,7 @@ struct Solve {
         return normalize(q + 0.5f * dt * multiply(float4(w, 0), q));
     }
 
-    // The friction anchors need the poses the substep started from.
+    // Anchors and sleeping islands compare against the poses the substep started from.
     void keep_start_poses(uint first, uint stride) {
         for (uint i = first; i < NB * 2u; i += stride) {
             poses[P_PREV + i] = poses[P_BODY + i];
@@ -2491,8 +2436,12 @@ struct Solve {
                 continue;
             }
             float3 v = body_twist[b * 2u].xyz, w = body_twist[b * 2u + 1u].xyz;
-            const float damping = (table.flags(int(b)) & 1u) != 0u ? 1.0f : 1.0f - table.limits(int(b)).x * dt;
-            twists[b * 2u] = float4(v, 0);
+            const uint flags = table.flags(int(b));
+            const bool kinematic = (flags & 1u) != 0u;
+            if (kinematic && (flags & 4u) == 0u) continue;
+            const float damping = kinematic ? 1.0f : max(1.0f - table.limits(int(b)).x * dt, 0.0f);
+            const float linear_damping = kinematic ? 1.0f : max(1.0f - table.linear_damping(b) * dt, 0.0f);
+            twists[b * 2u] = float4(v * linear_damping, 0);
             twists[b * 2u + 1u] = float4(w * damping, 0);
             if (VELITERS > 0u) {
                 const Twist s = start_twist(int(b));
@@ -2514,6 +2463,9 @@ struct Solve {
         const Bodies table = bodies();
         const float dt = params.dt;
         for (uint i = worker; i < ND; i += solve_threads) {
+#if PRESCRIBED_JOINTS
+            if ((table.flags(links.link_body(uint(links.dof_limit(i).w))) & 1u) != 0u) continue;
+#endif
             art[A_QD + i] = joint_rate[i];
             if (VELITERS > 0u) {
                 joint_rate[i] = art[A_SNAP + NB * 8u + i];
@@ -2527,19 +2479,29 @@ struct Solve {
             if (links.link_type(link) != JT_FREE || links.link_parent(link) >= 0) {
                 continue;
             }
-            const float k = 1.0f - table.limits(links.link_body(link)).x * dt;
+            const int body = links.link_body(link);
+#if PRESCRIBED_JOINTS
+            if ((table.flags(body) & 1u) != 0u) continue;
+#endif
+            const float k = max(1.0f - table.limits(body).x * dt, 0.0f);
+            const float linear_damping = max(1.0f - table.linear_damping(uint(body)) * dt, 0.0f);
             const uint d = links.link_dof(link);
+            for (uint axis = 0; axis < 3u; axis++)
+                art[A_QD + d + axis] *= linear_damping;
             art[A_QD + d + 3u] *= k;
             art[A_QD + d + 4u] *= k;
             art[A_QD + d + 5u] *= k;
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (worker < NA) {
-            const uint4 info = links.articulation(worker);
+        for (uint a = worker; a < NA; a += solve_threads) {
+            const uint4 info = links.articulation(a);
             for (uint k = 0; k < info.y; k++) {
                 const uint link = info.x + k;
                 const uint qs = A_Q + links.link_coordinate(link), d = links.link_dof(link);
+#if PRESCRIBED_JOINTS
+                if ((table.flags(links.link_body(link)) & 1u) != 0u) continue;
+#endif
                 const uint type = links.link_type(link);
                 if (type == JT_REVOLUTE || type == JT_PRISMATIC || type == JT_D6) {
                     for (uint r = 0; r < links.link_dof_count(link); r++) {
@@ -2555,7 +2517,7 @@ struct Solve {
                     art[qs + 2u] = q.z;
                     art[qs + 3u] = q.w;
                 }
-                if (type == JT_FREE) {
+                if (type == JT_FREE || type == JT_DISTANCE) {
                     for (uint c = 0; c < 3u; c++) {
                         art[qs + c] += joint_rate[d + c] * dt;
                     }
@@ -2568,7 +2530,7 @@ struct Solve {
                     art[qs + 6u] = q.w;
                 }
             }
-            links.forward_kinematics(worker);
+            links.forward_kinematics(a);
             for (uint k = 0; k < info.y; k++) {
                 const uint link = info.x + k;
                 const uint body = uint(links.link_body(link));
@@ -2578,72 +2540,65 @@ struct Solve {
         }
     }
 
-    // Friction anchors: advance each displacement by the pair's relative pose motion at the anchor
-    // (the screw form, which also sees integration drift) and keep it for the next step, unless
-    // the region lost its load or the anchor is sliding at the friction limit.
+    // Retain each loaded sticking anchor in the starting frame. The next prepare step
+    // evaluates this substep's rigid displacement at its newly selected contact location.
     void advance_anchors(uint first, uint stride, uint contact_rows) {
         const Bodies table = bodies();
-        const uint table_base = AK + (1u - params.parity) * AH;
+        device uint* values_buffer = reinterpret_cast<device uint*>(warm);
         for (uint i = first; i < contact_rows; i += stride) {
             const uint o = i * ROWS;
-            if (rows[o + PO].w != 2.0f) {
-                continue;
-            }
-            const uint pair = as_type<uint>(rows[o + PO + 3u].w);
+            const float role = rows[o + PO].w;
+            const bool carry_only = role == 4.0f, skipped = role == 5.0f;
+            if (role != 2.0f && !carry_only && !skipped) continue;
+            const uint4 origin = as_type<uint4>(rows[o + PO + 3u]);
+            const uint pair = origin.w;
             const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
             const float3 fra = rows[o + PO].xyz, frb = rows[o + PO + 1u].xyz;
-            const uint anchor = uint(rows[o + PO + 1u].w);
             const float4 carried = rows[o + PO + 2u];
-            const float limit = carried.w;
-            if (limit <= 0) {
-                continue;
+            const uint unit = unit_of_row(i);
+            const uint stop = atomic_load_explicit(schedule + S_USTART + unit + 1u, memory_order_relaxed);
+            float load = 0.0f;
+            if (!skipped) {
+                for (uint j = origin.x & ~patch_multi; j < stop; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
+                    const uint jo = j * ROWS;
+                    load += rows[jo + 6u].x + row_adhesive_pull(rows, jo);
+                }
+                if (load <= 0) continue;
             }
+            const float limit = max(0.0f, rows[o + 2u].w * load);
             const float3 n = rows[o].xyz, t1 = rows[o + 1u].xyz, t2 = rows[o + 2u].xyz;
-            Twist ta = twist(a), tb = twist(b);
-            if (VELITERS > 0u) {
-                ta = start_twist(a);
-                tb = start_twist(b);
-            }
-            const float3 slip = point_velocity(ta, fra, tb, frb);
+            const float3 slip = point_velocity(twist(a), fra, twist(b), frb);
             const float4 lambda = rows[o + 6u];
             const float3 friction = t1 * lambda.y + t2 * lambda.z;
-            const float r = max(min(table.radius(a), table.radius(b)), 1e-4f);
-            if (length(friction) >= (1.0f - 1e-5f) * limit && dot(slip, friction) < -limit * 1e-5f * r / params.dt) {
-                continue;
+            const float r = max(min(table.patch_radius(a), table.patch_radius(b)), friction_anchor::minimum_radius);
+            if (!skipped && !carry_only && friction_anchor::slips(friction, slip, limit, r, params.dt)) continue;
+            const float4 identity = float4(0, 0, 0, 1);
+            const float4 qa = a >= 0 ? poses[P_PREV + uint(a) * 2u + 1u] : identity;
+            const float4 qb = b >= 0 ? poses[P_PREV + uint(b) * 2u + 1u] : identity;
+            const float3 local = rotate_inverse(qa, fra);
+            const float half_gap = SHARED == 1u ? 0.5f * lambda.w : 0.0f;
+            const float3 surface_a = rotate_inverse(qa, rows[o + 3u].xyz - half_gap * n);
+            const float3 surface_b = rotate_inverse(qb, rows[o + 4u].xyz + half_gap * n);
+            float3 stored_impulse = rotate_inverse(qa, friction);
+            if ((carry_only || skipped) && origin.z != MAXC) {
+                const uint previous = patch_record(params.parity, origin.z);
+                stored_impulse = as_type<float3>(uint3(
+                    values_buffer[previous + 8u],
+                    values_buffer[previous + 9u],
+                    values_buffer[previous + 10u]));
             }
-            float4 qa = float4(0, 0, 0, 1);
-            float3 ca = float3(0);
-            if (a >= 0) {
-                qa = poses[P_BODY + uint(a) * 2u + 1u];
-                ca = poses[P_BODY + uint(a) * 2u].xyz;
-            }
-            const float3 local = rows[o + PO + 3u].xyz;
-            const float3 x = ca + rotate(qa, local);
-            float3 e = carried.xyz + motion_at(b, x) - motion_at(a, x);
-            e -= n * dot(n, e);
-            const float3 values[4] = {local, rotate_inverse(qa, e), rotate_inverse(qa, friction),
-                                      rotate_inverse(qa, n)};
-            const uint key = anchor_hash(pair, anchor);
-            uint h = key % AH;
-            for (uint probe = 0; probe < AH; probe++) {
-                uint expected = 0u;
-                if (atomic_compare_exchange_weak_explicit(&warm[table_base + h], &expected, key, memory_order_relaxed,
-                                                          memory_order_relaxed)) {
-                    const uint vo = AV + ((1u - params.parity) * AH + h) * AVN;
-                    atomic_store_explicit(&warm[vo], pair, memory_order_relaxed);
-                    atomic_store_explicit(&warm[vo + 1u], anchor, memory_order_relaxed);
-                    for (uint v = 0; v < 4u; v++) {
-                        for (uint k = 0; k < 3u; k++) {
-                            atomic_store_explicit(&warm[vo + 2u + v * 3u + k], as_type<uint>(values[v][k]),
-                                                  memory_order_relaxed);
-                        }
-                    }
-                    break;
+            const float3 values[6] = {local, rotate_inverse(qa, carried.xyz), stored_impulse, rotate_inverse(qa, n),
+                                      surface_a, surface_b};
+            const uint vo = patch_record(1u - params.parity, i);
+            const uint sa = values_buffer[vo + 20u];
+            const uint sb = values_buffer[vo + 21u];
+            values_buffer[vo + 1u] = patch_present | patch_valid;
+            values_buffer[vo + 22u] = as_type<uint>(scene_f[SF_SHAPE + 7u * sa].z);
+            values_buffer[vo + 23u] = as_type<uint>(scene_f[SF_SHAPE + 7u * sb].z);
+            for (uint v = 0; v < 6u; ++v) {
+                for (uint k = 0; k < 3u; ++k) {
+                    values_buffer[vo + 2u + v * 3u + k] = as_type<uint>(values[v][k]);
                 }
-                if (expected == 0u) {
-                    continue;
-                }
-                h = (h + 1u) % AH;
             }
         }
     }
@@ -2704,6 +2659,9 @@ struct Solve {
         atomic_fetch_max_explicit(&stats[2], shared_pair.y, memory_order_relaxed);
         const uint pairs = load(&counters[0]);
         atomic_fetch_max_explicit(&stats[4], pairs, memory_order_relaxed);
+#if FAMILY_STATUS
+        if (pairs > MAXP || load(&schedule[S_META + 3u]) > MAXDENSE) flag_global_contact_loss(counters);
+#endif
         // The pairs of the last detection: the host sizes the narrow phase's dispatch by it.
         if (pairs != 0u) {
             atomic_store_explicit(&stats[11], pairs, memory_order_relaxed);
@@ -2758,6 +2716,7 @@ struct Solve {
         finish(worker, units);
     }
 
+
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
     void finish(uint worker, uint units) {
@@ -2773,7 +2732,7 @@ struct Solve {
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         store_warm_values(worker, solve_threads, contact_rows);
-        if (PATCH == 1u) {
+        if (PATCH == 1u || SLEEP == 1u) {
             keep_start_poses(worker, solve_threads);
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2829,7 +2788,7 @@ struct Solve {
             velocity_pass = was_velocity;
             sweep_colors(worker, sweep_mode(step.previous), min(step.dispatched, exact_colors), colors,
                          step.previous >> sweep_iteration_shift, sweep_phase(step.previous));
-            finish_sweep(worker, sweep_phase(step.previous));
+            finish_sweep(worker, sweep_mode(step.previous), sweep_phase(step.previous));
         }
         if (step.next == 0u) {
             return;
@@ -2868,11 +2827,18 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                   device float* joint_rate [[buffer(13)]],
                   device float4* body_scratch [[buffer(14)]],
                   device float4* pin_rows [[buffer(19)]],
+#if WIDE_BATCHED
+                  constant StepParams* parameterPlanes [[buffer(15)]],
+#else
                   constant StepParams& params [[buffer(15)]],
+#endif
                   constant SolveStep& step [[buffer(16)]],
                   uint worker [[thread_index_in_threadgroup]],
                   uint3 batchGroup [[threadgroup_position_in_grid]],
                   constant ulong* planeStrides [[buffer(20)]]) {
+#if WIDE_BATCHED
+    constant StepParams& params = parameterPlanes[min(batchGroup.z, 1u)];
+#endif
     // Select this world before any reads, writes, or stage-object construction.
     scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
     scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
@@ -2948,11 +2914,18 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
                        const device float4* responses [[buffer(18)]],
                        device float* joint_rate [[buffer(13)]],
                        device float4* body_scratch [[buffer(14)]],
+#if WIDE_BATCHED
+                       constant StepParams* parameterPlanes [[buffer(15)]],
+#else
                        constant StepParams& params [[buffer(15)]],
+#endif
                        constant SolveStep& step [[buffer(16)]],
                        uint3 group [[threadgroup_position_in_grid]],
                        uint worker [[thread_index_in_threadgroup]],
                        constant ulong* planeStrides [[buffer(20)]]) {
+#if WIDE_BATCHED
+    constant StepParams& params = parameterPlanes[min(group.z, 1u)];
+#endif
     // Select this world before any reads, writes, or stage-object construction.
     scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
     scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
@@ -3125,7 +3098,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup float unit_load_cache[2048];
     threadgroup uint torsion_color_mask[NCOL];
     stage.cached_unit_loads = unit_load_cache;
-    stage.torsion_colors = torsion_color_mask;
+    stage.device_colors = torsion_color_mask;
 #endif
     stage.run(worker);
 }

@@ -133,7 +133,7 @@ final class ColoredIndependentBatchTests: XCTestCase {
         XCTAssertEqual(result.scene.bodyCount, 3 * input.bodies.count)
     }
 
-    func testCup() throws {
+    func testCupWithAuthoredContacts() throws {
         guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
             throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for cup validation")
         }

@@ -78,8 +78,7 @@ final class SteelResidentContactGuard {
             producerFailures: producerFailures == nil ? 0 : 1, pad0: 0, pad1: 0)
     }
 
-    /// Clear the per-substep counters (at the start of every run: an
-    /// abandoned command may have left them partially written).
+    /// An abandoned command may have left the substep counters partially written.
     func encodeClearCounts(into blit: MTLBlitCommandEncoder) {
         blit.fill(buffer: counts, range: 0..<counts.length, value: 0)
     }

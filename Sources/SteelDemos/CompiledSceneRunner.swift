@@ -33,7 +33,7 @@ public struct CompiledSceneRunner {
         func makeSolver() throws -> any SteelSolving {
             try DemoSolver.make(
                 model: compiled.model, state: state, options: compiled.options, capacity: capacity,
-                backend: backend, contacts: contacts)
+                backend: backend, contacts: contacts, articulatedContactResponse: compiled.articulatedContactResponse)
         }
         var solver = try makeSolver()
         for frame in 0..<frames {

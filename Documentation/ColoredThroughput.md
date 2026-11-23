@@ -1,8 +1,9 @@
 # Colored Metal throughput
 
-For replicas of a common scene, `ColoredScenePacker.packReplicas` chooses independent buffer planes when the base scene fits the non-wide solve and has no built-in controller. Each world owns its contacts, poses and joint state. Worlds share topology, time, gravity and the step schedule. Use the returned scene and batch count to initialize `ColoredSolver`, and its world-indexed methods to read state and set drive targets. The shared solver interface publishes poses and joint state in world-major order. Mouse pulls select world zero.
+For replicas of a common scene, `ColoredScenePacker.packReplicas` chooses independent buffer planes when the base scene has no built-in controller. Each world owns its contacts, poses and joint state. Worlds share topology, time, gravity and the step schedule. Use the returned scene and batch count to initialize `ColoredSolver`, and its world-indexed methods to read state and set drive targets. The shared solver interface publishes poses and joint state in world-major order. Mouse pulls select world zero.
+Both single-workgroup and sequenced solves dispatch across the independent planes. The sequenced solver shares dispatch sizes across worlds and selects the largest recent contact and color counts.
 
-The benchmark uses this selection for `--worlds`. Pose export and tracking preserve the chosen layout. Independent planes export world-local positions in world-major body order. Request explicit spacing for a shared spatial coordinate system. Per-world finite-state checks, capacity checks and the lift and placement gates cover the complete baked task.
+`steel-bench --mode colored --worlds N` (Tools/steel-bench/ColoredBench.swift) times batched worlds. The benchmark uses this selection for `--worlds`. Pose export and tracking preserve the chosen layout. Independent planes export world-local positions in world-major body order. Request explicit spacing for a shared spatial coordinate system. Per-world finite-state checks, capacity checks and the lift and placement gates cover the complete baked task.
 
 ```sh
 Tools/gpu_lock.sh .build/release/steel-bench --mode colored ../steel-webgpu/assets/scenes/cup_unpacking \

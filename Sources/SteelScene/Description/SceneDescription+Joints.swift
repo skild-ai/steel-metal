@@ -1,17 +1,29 @@
 import simd
 
 extension SceneDescription {
+    public struct MimicConstraint: Sendable {
+        public var follower: Int
+        public var relationship: Joint.Mimic
+        public var enabled: Bool
+
+        public init(follower: Int, leader: Int, offset: Double = 0, scale: Double = 1, enabled: Bool = true) {
+            self.follower = follower
+            self.enabled = enabled
+            relationship = Joint.Mimic(leader: leader, offset: offset, scale: scale)
+        }
+    }
+
     /// A joint between a parent body (nil: the world) and a child body.
     ///
     /// Joints that are not loop closures form trees: every body is the child of exactly one tree
     /// joint, and each tree hangs from one joint whose parent is the world (a free joint for a
     /// floating base). The compiler derives the articulations from that structure; joint order
     /// does not matter. A loop closure (`isLoopClosure`) connects two bodies already placed by
-    /// trees: ball and fixed closures are supported.
+    /// trees: ball, revolute and fixed closures are supported.
     public struct Joint: Sendable {
         public enum Kind: Sendable, Equatable {
             case revolute, prismatic, ball, fixed, free
-            /// A free joint whose distance limits the solver does not enforce (rejected; lenient: free).
+            /// Constrains the distance between anchors, with lower/upper bounds on dofs[0].
             case distance
             /// Generic joint: `linear` translations then `angular` rotations about the dof axes.
             case d6(linear: Int, angular: Int)
@@ -63,7 +75,7 @@ extension SceneDescription {
             }
         }
 
-        /// `q_follower = offset + scale * q_leader`, per coordinate (not supported: rejected).
+        /// `q_follower = offset + scale * q_leader`, per corresponding scalar coordinate.
         public struct Mimic: Sendable, Equatable {
             public var leader: Int
             public var offset: Double
@@ -89,10 +101,14 @@ extension SceneDescription {
         /// Initial coordinates (`kind.coordinateCount`); nil: `kind.neutralCoordinates`. A free
         /// joint's coordinates are the child origin's world pose (with identity frames).
         public var position: [Double]?
-        /// Initial velocities, one per dof; nil: zero. A free joint's are the COM linear velocity
-        /// and the angular velocity, world frame.
+        /// Initial velocities, one per DOF. Free joints use COM linear velocity and angular
+        /// velocity in world axes. Distance joints use relative anchor linear and angular velocity.
         public var velocity: [Double]?
         public var isLoopClosure = false
+        /// Whether a loop closure emits rows initially. Only meaningful for loop joints.
+        public var loopEnabled = true
+        /// The source articulation ID, when an input format groups several world-rooted trees.
+        public var sourceArticulation: Int?
         public var mimic: Mimic?
 
         public init(
@@ -117,7 +133,8 @@ extension SceneDescription {
             case .fixed: return []
             case .free, .distance: return [x, y, z, x, y, z].map { Dof(axis: $0) }
             case let .d6(l, a), let .cable(l, a):
-                return (0..<(l + a)).map { Dof(axis: [x, y, z][$0 % 3]) }
+                return (0..<l).map { Dof(axis: [x, y, z][$0 % 3]) }
+                    + (0..<a).map { Dof(axis: [x, y, z][$0 % 3]) }
             }
         }
 
@@ -157,18 +174,20 @@ extension SceneDescription {
         /// Rotor inertia added to the mass matrix, kg m^2 or kg.
         public var armature = 0.0
         public var drive: Drive?
-        /// Position limits (rad or m); infinite bounds are no limit. Scalar dofs only.
+        /// Position limits (rad or m). A distance joint stores radial limits on its first DOF.
         public var lower = -Double.infinity
         public var upper = Double.infinity
         /// Speed limit (rad/s or m/s); nil: none. Scalar dofs only.
         public var velocityLimit: Double?
-        /// Passive spring towards `springReference` (rest at 0 only), N m/rad or N/m.
+        /// Passive spring towards `springReference`, N m/rad or N/m.
         public var passiveStiffness = 0.0
         public var springReference = 0.0
         /// Passive viscous damping, N m s/rad or N s/m.
         public var passiveDamping = 0.0
-        /// Coulomb joint friction (not supported: rejected when nonzero).
+        /// Coulomb joint friction, N or N m.
         public var friction = 0.0
+        /// Adds a multiple of the magnitude of the unconstrained transmitted wrench to dry friction.
+        public var frictionLoadCoefficient = 0.0
 
         public init(axis: SIMD3<Double>) { self.axis = axis }
 
@@ -176,7 +195,7 @@ extension SceneDescription {
     }
 
     /// A PD drive on one dof: force `stiffness (target - q) + damping (targetVelocity - qd)`,
-    /// solved implicitly; with `maxForce` it is a bounded constraint row instead.
+    /// solved implicitly. A finite effort cap defaults to a bounded constraint row.
     public struct Drive: Sendable, Equatable {
         public var stiffness: Double
         public var damping: Double
@@ -184,6 +203,8 @@ extension SceneDescription {
         public var targetVelocity = 0.0
         /// Force or torque bound, N or N m; nil: unbounded.
         public var maxForce: Double?
+        /// Match Newton's augmented drive by bounding the explicit effort while retaining the implicit tangent.
+        public var clampsExplicitEffort = false
 
         public init(
             stiffness: Double, damping: Double, targetPosition: Double = 0, targetVelocity: Double = 0,

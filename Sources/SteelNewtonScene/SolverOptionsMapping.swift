@@ -3,9 +3,53 @@ import SteelMetal
 import SteelScene
 import SteelSceneIO
 
-/// Newton `SolverSteel` constructor defaults, by option name, as `solver_options_effective` reports
-/// them (Newton a7a32688, `solvers/steel/solver_steel.py` `SolverSteel.__init__`). A scene option that
-/// the compiler does not map must equal its default here, else the compiler rejects it.
+extension SceneSolverOptions {
+    // Newton accepts the prerelease aliases. Scene folders also use sim.js's contact_response.
+    var newtonSelectors: (mode: String, response: String) {
+        let response = string("articulated_contact_response")
+        if response == "propagation_colored" { return ("colored", "propagation") }
+        var mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
+        if mode == "matrix_free" || mode == "split" { mode = "serial" }
+        return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
+    }
+}
+
+extension SteelScene {
+    func validateTorsionDevice(propagation: Bool) throws {
+        let key = "contact_torsion_device"
+        if let value = solver.raw[key], value.boolValue == nil {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key, "expected a boolean"))
+        }
+        var active = false
+        for (i, shape) in shapes.enumerated() where (shape.torsionRadius ?? 0) != 0 {
+            guard SteelContactTorsion.validRadius(shape.torsionRadius!) else {
+                throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius", SteelContactTorsion.invalidRadius))
+            }
+            guard shape.isPlane || shapeHull[i] != nil else {
+                throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius",
+                    "torsional patch radius requires supported collision geometry"))
+            }
+            active = true
+        }
+        guard active else { return }
+        if solver.bool(key) == false {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "contact_torsion_device=false requests host torsion grouping; Metal implements device grouping only"))
+        }
+        guard propagation else { return }
+        // Native scene folders without Newton solver selectors use Metal device grouping intrinsically.
+        let newtonSelector = solver.raw["articulated_contact_response"] != nil || solver.raw["solve_mode"] != nil
+        if newtonSelector && solver.bool(key) != true {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "articulated propagation torsion requires contact_torsion_device=true"))
+        }
+    }
+}
+
+
+
+/// Defaults for Newton solver options without a native mapping. Strict import accepts
+/// their default values and reports an unsupported nondefault value.
 enum SteelDefaults {
     enum Value: Equatable {
         case bool(Bool), number(Double), string(String), null
@@ -58,25 +102,43 @@ enum SteelDefaults {
         "free_rigid_torsional_friction": .null,
         "free_rigid_rolling_friction": .null,
         "nesterov_momentum": .bool(false),
+        // Geometric contact matching is not provided; history uses the producer's contact identities.
+        "contact_matching": .string("disabled"),
+        "contact_matching_pos_threshold": .number(0.0005),
+        "contact_matching_normal_dot_threshold": .number(0.995),
+        "contact_matching_body_frame": .bool(false),
+        // Heightfields are not supported, so their contact reduction cannot be switched off.
+        "reduce_heightfield_contacts": .bool(true),
         // sim.js spellings of the same switches.
         "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
+        "torsional_rolling_friction_cone": .string("elliptic"),
+        "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
     ]
+
+    static func matches(_ value: JSONValue, _ def: Value) -> Bool {
+        switch def {
+        case .bool(let b): return value.boolValue == b
+        case .number(let x): return value.doubleValue.map { abs($0 - x) <= 1e-12 * max(1, abs(x)) } ?? false
+        case .string(let s): return value.stringValue == s
+        case .null: return value.isNull
+        }
+    }
 
     /// Options that only change capacity, scheduling of host work, diagnostics or memory reuse, not
     /// the trajectory. They are accepted with any value.
     static let nonPhysical: Set<String> = [
         "substeps", "articulation_constraint_max", "free_body_constraint_max",
         "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
-        "reuse_kinematics", "use_parallel_streams", "double_buffer", "deterministic",
-        "contact_torsion_device", "propagation_cached_response", "propagation_cached_response_body_max",
-        "body_pair_cell_size",
+        "reuse_kinematics", "use_parallel_streams", "double_buffer",
+        "propagation_cached_response", "propagation_cached_response_body_max",
     ]
 }
 
 /// What the compiler decided about the solver options of a scene.
 public struct CompiledSolverSettings: Sendable {
+    public var solveMode: SteelSolveMode = .serial
     /// Solver options with every Newton-vs-Steel default difference set explicitly.
     public var options: SteelOptions
     /// Newton's `articulated_contact_response` ("immediate" or "propagation").
@@ -99,7 +161,7 @@ extension SceneCompiler {
     /// Maps the scene's `solver` object (and top-level `iterations`) onto Steel options. `dt` is the
     /// substep length; `report` throws in strict mode.
     static func solverSettings(
-        _ scene: SteelScene, dt: Double,
+        _ scene: SteelScene, dt: Double, acceptsColoredSolveMode: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         let raw = scene.solver.raw
@@ -113,6 +175,15 @@ extension SceneCompiler {
             try report(SceneCompileIssue(.solverOption, "solver.\(key)", why))
         }
 
+        if let cap = number("speculative_contact_gap_max") {
+            if cap >= 0 && Float(cap).isFinite { o.speculativeContactGapMax = Float(cap) }
+            else { try reject("speculative_contact_gap_max", "must be finite and nonnegative") }
+        }
+        if let grouped = bool("body_pair_reduction") { o.contactReductionPolicy = grouped ? .spatialExtremes : .allWitnesses }
+        if let cell = number("body_pair_cell_size") { o.contactReductionCellSize = Float(cell) }
+        if let reason = o.contactPreparationError {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver", reason))
+        }
         o.iterations = scene.document.iterations
         if let sub = scene.solver.integer("iterations"), sub != scene.document.iterations {
             try reject(
@@ -120,6 +191,7 @@ extension SceneCompiler {
                 "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use"
             )
         }
+        o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
         o.velocityIterations = scene.solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
         o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
@@ -129,45 +201,106 @@ extension SceneCompiler {
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
         o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
-        o.massMatrixInterval = max(scene.solver.integer("update_mass_matrix_interval") ?? 1, 1)
+        if let value = scene.solver.integer("deterministic"), let rawMode = Int32(exactly: value),
+           let mode = SteelDeterminism(rawValue: rawMode) {
+            o.deterministic = mode
+        } else if raw["deterministic"] != nil {
+            try reject("deterministic", "expected NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
+        }
+        if let interval = scene.solver.integer("update_mass_matrix_interval"), interval >= 1 {
+            o.massMatrixInterval = interval
+        } else if raw["update_mass_matrix_interval"] != nil {
+            try reject("update_mass_matrix_interval", "requires a positive integer")
+        }
         o.sleepEnabled = bool("enable_sleeping") ?? false
         o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
         o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
-        o.sleepSteps = max(Int(((number("sleep_quiet_time") ?? 0.5) / dt).rounded(.up)), 1)
+        let sleepQuiet = number("sleep_quiet_time") ?? 0.5
+        if !sleepQuiet.isFinite || sleepQuiet < 0 || !dt.isFinite || dt <= 0 || !(sleepQuiet / dt).isFinite {
+            try reject("sleep_quiet_time", "must be finite and non-negative")
+        } else {
+            o.sleepSteps = max(Int(min((sleepQuiet / dt).rounded(.up), Double(Int32.max))), 1)
+            o.sleepQuietTime = Float(sleepQuiet)
+        }
         // Steel bounds depenetration per body only when authored (default unbounded); Steel caps it
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
-        switch string("solve_mode") ?? "serial" {
+        let legacyColored = string("contact_response") == "propagation_colored"
+        let solveMode = scene.solver.newtonSelectors.mode
+        switch solveMode {
         case "serial": break
+        case "colored" where acceptsColoredSolveMode: break
         case "colored": try reject("solve_mode", SceneCompiler.coloredUnsupported)
         case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
-        if string("contact_response") == "propagation_colored" {
-            // sim.js spelling of Newton's colored propagation sweep.
+        let colored = solveMode == "colored" && acceptsColoredSolveMode
+        if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
         }
-        let response = string("articulated_contact_response") ?? "immediate"
-        try applyArticulatedContactResponse(response, to: &o, report: report)
-
-        // Contact friction (Documentation/Friction.md): Steel's fixed_normal law with persistent
-        // friction patches (`friction_anchor_beta`, None selects 0.2, 0 point friction) and the
-        // material combine modes.
-        if let mode = string("friction_mode"), mode != "fixed_normal" {
-            try reject(
-                "friction_mode",
-                "friction_mode \"\(mode)\" is a CUDA-only Steel mode (bisection, bisection_desaxce, coulomb_newton); Steel implements \"fixed_normal\""
-            )
+        var response = scene.solver.newtonSelectors.response
+        if colored && response != "propagation" {
+            try reject("articulated_contact_response", "colored solve mode requires propagation")
+            response = "propagation"
         }
-        if let beta = raw["friction_anchor_beta"], !beta.isNull {
-            guard let value = beta.doubleValue, value.isFinite, value >= 0 else {
-                try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
-                return CompiledSolverSettings(
-                    options: o, articulatedContactResponse: "immediate",
-                    jointLimits: false, jointVelocityLimits: false, restitution: true,
-                    driveMode: "augmented")
+        try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
+        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
+        let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
+        if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) {
+            func limit(_ index: Int, fallback: Int?) throws -> Int? {
+                let key = capacityKeys[index]
+                guard let value = raw[key], !value.isNull else { return fallback }
+                guard let n = scene.solver.integer(key), n > 0, n <= Int(UInt16.max) else {
+                    try reject(key, "requires a positive packed row capacity")
+                    return fallback
+                }
+                return n
             }
-            o.frictionAnchorBeta = Float(value)
+            var propagation = try limit(2, fallback: nil)
+            if propagation != nil && response != "propagation" {
+                try reject(capacityKeys[2], "requires the propagation contact response")
+                propagation = nil
+            }
+            o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
+                freeBody: limit(1, fallback: 512)!, propagation: propagation)
+        }
+        try applyArticulatedContactResponse(response, to: &o, report: report)
+        if !colored && response == "propagation" && o.sleepEnabled {
+            try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
+            o.sleepEnabled = false
+        }
+        // This setting is used only if a caller runs the scene with the colored engine.
+        o.propagationColorOrder = colored || raw["propagation_color_order"].map({ !$0.isNull }) == true ? .contact : .native
+        o.nesterovMomentum = bool("nesterov_momentum") ?? false
+        if o.nesterovMomentum && !colored && response != "immediate" {
+            try reject("nesterov_momentum", "requires immediate response")
+            o.nesterovMomentum = false
+        }
+
+        if let mode = string("friction_mode") {
+            switch mode {
+            case "fixed_normal": o.frictionModel = .newtonFixedNormal
+            case "bisection": o.frictionModel = .newtonBisection
+            case "bisection_desaxce": o.frictionModel = .newtonBisectionDeSaxce
+            case "coulomb_newton": o.frictionModel = .newtonCoulombNewton
+            default: try reject("friction_mode", "unknown friction mode \(mode)")
+            }
+        }
+        o.contactCompliance = bool("contact_compliance") ?? false
+        if o.contactCompliance && !colored {
+            try reject("contact_compliance", "serial rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
+        }
+        let coupled = o.frictionModel != .newtonFixedNormal
+        if let beta = raw["friction_anchor_beta"], !beta.isNull {
+            if let value = beta.doubleValue, value.isFinite, value >= 0 {
+                if coupled && value > 0 {
+                    try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
+                } else {
+                    o.frictionAnchorBeta = Float(value)
+                }
+            } else {
+                try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
+            }
         }
         func combine(_ key: String) throws -> SteelMaterialCombine {
             switch string(key) ?? "average" {
@@ -196,6 +329,19 @@ extension SceneCompiler {
                 try reject(key, "\(key) must be finite and non-negative [m], or null")
             }
         }
+        if let value = number("contact_friction_position_iterations") {
+            if let n = Int32(exactly: value), n >= -1 { o.contactFrictionPositionIterations = Int(n) }
+            else { try reject("contact_friction_position_iterations", "expected -1 or a nonnegative 32-bit integer") }
+        }
+        o.contactFrictionGapMax = Float(number("contact_friction_gap_max") ?? .infinity)
+        o.contactWarmStart = bool("contact_warmstart") ?? false
+        o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
+        if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
+            try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
+        }
+        if o.contactFrictionPositionIterations >= 0 && o.contactWarmStart {
+            try reject("contact_friction_position_iterations", "requires contact_warmstart=false")
+        }
         o.contactSharedAnchor = bool("contact_shared_anchor") ?? false
         o.contactFrictionSharedAnchor = bool("contact_friction_shared_anchor") ?? false
         let frictionScale = number("contact_friction_scale") ?? 1
@@ -215,17 +361,31 @@ extension SceneCompiler {
             o.jointLimitActivationSpeedScale = 0
         }
 
+        if let value = number("joint_limit_activation_gap") {
+            if value >= 0 {
+                o.jointLimitActivationGap = Float(value)
+                o.jointLimitActivationSpeedScale = 0
+            } else { try reject("joint_limit_activation_gap", "expected a nonnegative distance") }
+        }
+        if let value = number("contact_gap_gate") {
+            if Float(value).isFinite && value >= 0 { o.contactGapGate = Float(value) }
+            else { try reject("contact_gap_gate", "expected a finite nonnegative distance") }
+        }
         let mapped: Set<String> = [
+            "speculative_contact_gap_max",
+            "body_pair_reduction", "body_pair_cell_size",
+            "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
-            "velocity_limit_activation_fraction", "update_mass_matrix_interval", "enable_sleeping",
+            "velocity_limit_activation_fraction", "deterministic", "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
+            "contact_friction_position_iterations", "contact_friction_gap_max", "contact_warmstart", "contact_warmstart_decay",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
-            "contact_shared_anchor", "contact_friction_shared_anchor",
-            "enable_joint_friction",
+            "contact_shared_anchor", "contact_friction_shared_anchor", "contact_torsion_device",
+            "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {
@@ -233,19 +393,12 @@ extension SceneCompiler {
                 continue
             }
             let value = raw[key]!
-            let matches: Bool
-            switch def {
-            case .bool(let b): matches = value.boolValue == b
-            case .number(let x): matches = value.doubleValue.map { abs($0 - x) <= 1e-12 * max(1, abs(x)) } ?? false
-            case .string(let s): matches = value.stringValue == s
-            case .null: matches = value.isNull
-            }
-            if !matches {
+            if !SteelDefaults.matches(value, def) {
                 try reject(key, "non-default value \(value) has no Steel counterpart (Steel default \(def))")
             }
         }
         return CompiledSolverSettings(
-            options: o, articulatedContactResponse: response,
+            solveMode: colored ? .colored : .serial, options: o, articulatedContactResponse: response,
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,

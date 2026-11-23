@@ -241,4 +241,5 @@ public enum SceneTargetMode: Int, Codable, Sendable {
     case position = 1
     case velocity = 2
     case positionVelocity = 3
+    case effort = 4
 }

@@ -18,6 +18,16 @@ public struct RigidBodyMetalMotionTarget {
     }
 }
 
+/// Producers implementing live friction and restitution updates in exported shape identity space.
+public protocol RigidContactMaterialEditing: AnyObject {
+    func setRigidContactMaterial(shapes: Set<Int>, worlds: Set<Int>?, friction: Float?, restitution: Float?) throws
+}
+
+public protocol RigidPredictiveContactProducer: AnyObject {
+    /// Configure the bounded witness-velocity prediction before the first query.
+    func setRigidPredictionGap(_ cap: Float) throws
+}
+
 /// A collision producer for an externally integrated rigid scene. A reservation
 /// covers all motion publications and queries in the supplied command. Clients
 /// consume each contact batch before issuing the next query. Host access must

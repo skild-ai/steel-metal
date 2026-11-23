@@ -2,8 +2,8 @@ import Foundation
 import SteelViewerRender
 import SwiftUI
 
-/// `steel-viewer gallery <directory>`: the scenes of a directory's `index.json` as cards, grouped
-/// by category, as in the WebGPU viewer's gallery. A card opens its scene on the colored step in
+/// The native gallery shows the scenes in a supplied index as cards, grouped
+/// by category, as in the WebGPU viewer's gallery. A card opens its scene with its selected solver in
 /// the same window; the scene's Menu button comes back here, with the scene paused, and Close (or
 /// Escape, or the scene's own card) returns to it.
 @MainActor
@@ -25,15 +25,29 @@ public final class SceneGallery: ObservableObject {
     /// Called with the window title for what is shown.
     public var onTitleChange: (String) -> Void = { _ in }
 
-    private let load: (URL) throws -> SimulationContent
+    private let load: (SceneIndex.Entry) throws -> SimulationContent
     /// Whether the scene was playing when the gallery covered it.
     private var resumesPlaying = false
 
     /// `viewer` is the `steel-viewer` executable (it renders the thumbnails); `load` reads a scene
-    /// folder for the colored step.
-    public init(index: SceneIndex, viewer: URL, load: @escaping (URL) throws -> SimulationContent) throws {
+    /// folder into simulation content.
+    public convenience init(index: SceneIndex, viewer: URL, load: @escaping (URL) throws -> SimulationContent) throws {
+        try self.init(index: index, viewer: viewer, loadEntry: { try load(index.folder(of: $0)) })
+    }
+
+    /// Uses the registered Newton scene loader and the solver each gallery card requests.
+    public convenience init(index: SceneIndex, viewer: URL) throws {
+        guard let loader = ContentLoaders.entry("scene") else {
+            throw ViewerError.invalidArgument("no loader for scene folders")
+        }
+        try self.init(index: index, viewer: viewer, loadEntry: { entry in
+            try loader.content(ContentLoadRequest(url: index.folder(of: entry)), mode: entry.solveMode)
+        })
+    }
+
+    private init(index: SceneIndex, viewer: URL, loadEntry: @escaping (SceneIndex.Entry) throws -> SimulationContent) throws {
         self.index = index
-        self.load = load
+        self.load = loadEntry
         thumbnails = try GalleryThumbnails(index: index, viewer: viewer)
         thumbnails.resume()
     }
@@ -52,12 +66,11 @@ public final class SceneGallery: ObservableObject {
         loading = entry
         failure = nil
         thumbnails.pause()
-        let folder = index.folder(of: entry)
         let load = self.load
         Task {
             do {
                 let (content, session) = try await Task.detached {
-                    let content = try load(folder)
+                    let content = try load(entry)
                     return (content, try SimulationSession(content: content, backend: .metal))
                 }.value
                 let stage = try ViewerStage.session(session, of: content, playing: true, concurrent: true)

@@ -10,9 +10,13 @@ extension SteelModel {
             let j = Int(articulationJointStart[art])
             let d = Int(jointQdStart[j])
             return articulationJointStart[art + 1] > j + 1
+                && bodyMotionParameters[Int(jointChild[j])].y == 0
                 && jointType[j] == SteelJointType.free.rawValue && jointParent[j] < 0
                 && (d..<d + 3).allSatisfy { armature[$0] == 0 }
                 && (j..<Int(articulationJointStart[art + 1])).contains { bodyMass[Int(jointChild[$0])] > 0 }
+                && (j..<Int(articulationJointStart[art + 1])).allSatisfy {
+                    !jointIsPrescribed($0) && jointType[$0] != SteelJointType.d6.rawValue
+                }
         }
     }
 

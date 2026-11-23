@@ -28,6 +28,8 @@ public struct SceneDocument: Codable, Sendable {
     public var filters: [SceneShapePair]
     /// Equality-constraint mimics (Newton `constraint_mimic_*`). Absent in older exports (default []).
     public var mimics: [SceneMimic]?
+    /// Original MuJoCo rows and their Newton projection links, when the exporter provides them.
+    public var equalities: [SceneEquality]?
     /// Baked drive targets, float32 in `scene.bin`: `target_frames` rows of `driven` values.
     public var targets: BinRange
     public var targetFrames: Int
@@ -56,7 +58,7 @@ public struct SceneDocument: Codable, Sendable {
     public var worlds: SceneWorlds?
 
     enum CodingKeys: String, CodingKey {
-        case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, targets, worlds
+        case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, equalities, targets, worlds
         case targetFrames = "target_frames"
         case driven
         case targetsHeld = "targets_held"
@@ -72,6 +74,8 @@ public struct SceneDocument: Codable, Sendable {
 public struct SceneWorlds: Codable, Equatable, Sendable {
     /// Number of Newton worlds.
     public var count: Int
+    /// Optional acceleration vector for each local world. Globals use the top-level gravity.
+    public var gravity: [SceneVec3]?
     /// World of every body.
     public var body: [Int]
     /// World of every joint.
@@ -164,6 +168,8 @@ public struct SceneJoints: Codable, Sendable {
     public var qdStart: [Int]
     /// Articulation of each joint; -1 marks a joint outside every articulation (a loop closure).
     public var articulation: [Int]
+    /// Initial `Model.joint_enabled` values. Absent or empty: all enabled.
+    public var enabled: [Bool]?
     /// Initial coordinates: 1 per prismatic/revolute dof (m or rad), ball (qx qy qz qw), free
     /// (px py pz qx qy qz qw: the child body origin's world pose), one per D6 dof, none for fixed.
     public var q: [Double]
@@ -214,7 +220,7 @@ public struct SceneJoints: Codable, Sendable {
         case mimicCoeffs = "mimic_coeffs"
         case qStart = "q_start"
         case qdStart = "qd_start"
-        case articulation, q, armature, ke, kd, effort, lower, upper
+        case articulation, enabled, q, armature, ke, kd, effort, lower, upper
         case velLimit = "vel_limit"
         case friction
         case frictionLoadCoefficient = "friction_load_coefficient"
@@ -332,6 +338,10 @@ public struct SceneShape: Codable, Sendable {
     public var mu: Double
     /// Contact gap (speculative margin), m. Absent: 0.001.
     public var gap: Double?
+    /// Outward offset of the physical contact surface, in metres.
+    public var margin: Double?
+    /// Steel per-shape adhesion [N]. Absent: 0.
+    public var adhesion: Double?
     /// Absent: 0.
     public var restitution: Double?
     public var muTorsional: Double?
@@ -351,9 +361,11 @@ public struct SceneShape: Codable, Sendable {
     public var torsionRadius: Double?
     /// Box half extents, m (conformance exporter only). Absent: recovered from the hull bounds.
     public var box: SceneVec3?
+    /// Newton shape_scale for analytic cylinders, cones, ellipsoids and finite planes.
+    public var scale: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, prim, mu, gap, restitution, box
+        case sid, body, xf, type, plane, hull, prim, mu, gap, margin, adhesion, restitution, box, scale
         case muTorsional = "mu_torsional"
         case muRolling = "mu_rolling"
         case group, world, condim, ke, kd
@@ -361,6 +373,10 @@ public struct SceneShape: Codable, Sendable {
     }
 
     public var isPlane: Bool { plane == true }
+    public var planeHalfExtents: SIMD2<Double>? {
+        guard isPlane, let scale, scale.x != 0 || scale.y != 0 else { return nil }
+        return SIMD2(scale.x, scale.y)
+    }
     public var geoType: SceneGeoType? { isPlane ? .plane : SceneGeoType(rawValue: type) }
     /// Defaults as in sim.js.
     public var resolvedGap: Double { gap ?? 0.001 }
@@ -376,6 +392,37 @@ public struct SceneShape: Codable, Sendable {
 
     /// Newton's world rule: shapes meet when they share a world or either one is global (-1).
     public static func worldsMeet(_ a: Int, _ b: Int) -> Bool { a < 0 || b < 0 || a == b }
+}
+
+/// MuJoCo type/target codes and source endpoints from Newton's equality table.
+public struct SceneEquality: Codable, Sendable {
+    public var type, target, targetKind, body1, body2, joint1, joint2: Int
+    public var world: Int?
+    public var torquescale: Double
+    public var enabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case type, target, targetKind = "target_kind", body1, body2, joint1, joint2, world, torquescale, enabled
+    }
+
+    public func hasProjection(in document: SceneDocument) -> Bool {
+        switch targetKind {
+        case 1: // Newton loop joint
+            let j = document.joints
+            guard j.articulation.indices.contains(target), j.parent.indices.contains(target),
+                  j.child.indices.contains(target), j.type.indices.contains(target), j.articulation[target] < 0,
+                  j.child[target] >= 0, type == 0 || type == 1 else { return false }
+            let expected: SceneJointType = type == 0 || torquescale == 0 ? .ball : .fixed
+            return j.type[target] == expected.rawValue &&
+                ((body1 == j.parent[target] && body2 == j.child[target])
+                || (body2 == j.parent[target] && body1 == j.child[target]))
+        case 2: // Newton scalar mimic
+            guard type == 2, let rows = document.mimics, rows.indices.contains(target) else { return false }
+            return rows[target].follower == joint1 && rows[target].leader == joint2
+        default:
+            return false
+        }
+    }
 }
 
 /// An equality mimic: `q_follower = c0 + c1 * q_leader` for each coordinate of the follower joint.

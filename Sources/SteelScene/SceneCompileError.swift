@@ -3,7 +3,7 @@
 public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     /// D6 joints other than a single dof, DISTANCE and CABLE joints.
     case jointType
-    /// A FREE joint below the root of its articulation, or a free root whose `X_p` is not identity.
+    /// A FREE joint below the root of its articulation.
     case freeJoint
     /// Articulation structure Steel cannot hold: several roots in one articulation, a joint whose
     /// parent is in another articulation, a body that is the child of no joint or of several.
@@ -59,7 +59,7 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     /// A Steel solver option without an Steel counterpart (or with a non-default value).
     case solverOption
     /// A convex hull with more vertices than SteelCollision's producers accept
-    /// (`ConvexAssetLimits.maximumVerticesPerHull`, 256); lenient: reduced from inside to that many
+    /// when explicitly budgeted; lenient: reduced from inside to that many
     /// support points, with the deviation reported.
     case hullSize
     /// A malformed scene (inconsistent arrays); the reader validates most of this already.

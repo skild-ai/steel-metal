@@ -4,6 +4,28 @@ import SteelCore
 @testable import SteelCollision
 
 final class ConvexNarrowPhaseTests: XCTestCase {
+    func testSmoothPrimitivesHaveExactOffAzimuthWitnesses() throws {
+        let radial = F3(cos(.pi / 24), sin(.pi / 24), 0)
+        let coneNormal = simd_normalize(radial + F3(0, 0, 1))
+        let axes = F3(1.1, 0.65, 0.4), ellipsoidNormal = simd_normalize(radial + F3(0, 0, 0.3))
+        let barrelRadius: Float = 1.4
+        let barrelMid = 1 + 0.25 / (barrelRadius + sqrt(barrelRadius * barrelRadius - 0.25))
+        let cases: [(ConvexNarrowPhase.Shape, F3, F3)] = [
+            (.cylinder(radius: 1, halfHeight: 0.5), radial, radial),
+            (.cylinder(radius: 1, halfHeight: 0.5, barrelRadius: barrelRadius), radial * barrelMid, radial),
+            (.cone(radius: 1, halfHeight: 0.5), radial * 0.5, coneNormal),
+            (.ellipsoid(radii: axes), axes * simd_normalize(axes * ellipsoidNormal), ellipsoidNormal),
+        ]
+        for (shape, surface, normal) in cases {
+            for gap: Float in [-0.003, 0.003] {
+                let m = try value(ConvexNarrowPhase.query(shapeA: shape, shapeB: .sphere(radius: 0.1),
+                    poseB: .init(position: surface + normal * (0.1 + gap))))
+                XCTAssertEqual(m.signedDistance, gap, accuracy: 0.00035, "\(shape.kind)")
+                XCTAssertGreaterThan(simd_dot(m.normalAtoB, normal), 0.99, "\(shape.kind)")
+            }
+        }
+    }
+
     func testSeparatedSpheresUseGJKAndReturnExactWitnessDistance() throws {
         let manifold = try value(
             ConvexNarrowPhase.query(
@@ -211,6 +233,22 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(first.contacts.count, 4)
         XCTAssertEqual(first.contacts.map(\.sortKey), Array(0..<UInt8(first.contacts.count)))
         assertFinite(first)
+    }
+
+    func testRawHullLargerThanTheCookedAssetBudgetKeepsTheSupportVertex() throws {
+        let count = 1025
+        // Sample a sphere with exact poles and a different azimuth on each latitude.
+        let vertices = (0..<count).map { i -> F3 in
+            let x = 2 * Float(i) / Float(count - 1) - 1
+            let r = sqrt(max(0, 1 - x * x))
+            let phi = 2.3999632 * Float(i)
+            return F3(x, r * cos(phi), r * sin(phi))
+        }
+        let contact = try value(ConvexNarrowPhase.query(
+            shapeA: .convexHull(vertices: vertices), shapeB: .sphere(radius: 0.5),
+            poseB: .init(position: F3(2, 0, 0))))
+        XCTAssertEqual(contact.signedDistance, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(contact.normalAtoB.x, 1, accuracy: 1e-5)
     }
 
     func testTorusIsExplicitlyUnsupported() {

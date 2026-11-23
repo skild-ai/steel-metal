@@ -8,7 +8,7 @@ buffers, which MLX and numpy read and write without copying.
 ```
 your experiment (Python, mlx.core, numpy, a planner, a viewer)
         |  steel_metal: Model, Sim, Buffer, Snapshot   python/steel_metal (pure Python, ctypes)
-        |  C ABI: steel.h (ABI version 5)              Sources/SteelC (Swift, @_cdecl)
+        |  C ABI: steel.h (ABI version 1)              Sources/SteelC (Swift, @_cdecl)
         v
 SteelResidentSolver on Metal                            Sources/SteelMetal
   + RigidContactGPUProducer (collision pipeline)       Sources/SteelCollision
@@ -16,6 +16,14 @@ SteelResidentSolver on Metal                            Sources/SteelMetal
 
 The package is pure Python. DLPack capsules are built with ctypes, so no compiled extension is
 needed. Build and test commands are in [python/README.md](../python/README.md).
+
+## Contact identity and reduction
+
+Set `speculative_contact_gap_max` to a nonnegative distance in metres to enable Newton's predictive contact test. A pair within its authored shape gaps remains present. A more distant witness must close within the detection interval at the current linear and angular velocities, with its distance bounded by the cap. Zero retains contacts within the authored gaps. Omitting the option preserves the native detection policy.
+
+Steel does not perform geometric contact matching. `contact_matching`, `contact_matching_pos_threshold`, `contact_matching_normal_dot_threshold` and `contact_matching_body_frame` are accepted only at Newton's defaults (`"disabled"`, 0.0005, 0.995 and `False`) and rejected otherwise. Friction-anchor history and warm starts follow the producer's contact identities.
+
+`body_pair_reduction=True` reduces ordinary compound contacts with equal materials, using the spatial cell width in `body_pair_cell_size`. Heightfields are not supported; model terrain as convex pieces, for example a convex decomposition of a triangle mesh. `reduce_heightfield_contacts` is accepted only at its default `True`.
 
 ## Status
 
@@ -58,7 +66,7 @@ for t in range(1000):
 | `Pose(position=(x,y,z), rotation=(x,y,z,w))` | A rigid transform. |
 | `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit, shape=None, friction=0.8, restitution=0.0)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. `shape` is its collision shape. |
 | `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes; a capsule runs along local z and `half_length` excludes the caps. As `Link.shape` they are centred on the body frame. A link never collides with its parent. |
-| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of 4 to 256 points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
+| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of four or more points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
 | `Collider(shape, pose=Pose(), friction=None, restitution=None, group=0)` | A shape placed by `pose` in the link's body frame. Material defaults to the link's. `group` 0 collides with everything; nonzero groups collide only with the same group. |
 | `Link(..., name="", joint_name="", colliders=())` | Names of the body and of its joint (unique when set), and more collision shapes. A link's shapes are `shape` (if any) then `colliders`, in that order. |
 | `Model.filter((link, k), (link, k))` | Two shapes never collide; `link` is a name or model-wide index, `k` indexes that link's shapes. `Model.links`, `link_index(name)`, `link_count`, `dof_count`. |
@@ -160,39 +168,6 @@ file); a lookup accepts either name, or an index.
 The layout comes from the library (`steel_sim_get_link_info`), so it is right for loaded models
 too. An unknown name raises `KeyError` listing the known ones.
 
-#### An arm pushing a box
-
-`python/examples/push_box.py` (tested by `tests/test_controllers.py`): a two-joint arm follows
-keyframes and sweeps a box across the ground. The whole controller is the keyframe table and two
-named targets per step:
-
-```python
-import numpy as np
-import steel_metal as sm
-
-KEYFRAMES = np.array([[0.0, 1.3, 0.0],    # time, shoulder, elbow
-                      [0.5, 1.3, 0.0],
-                      [2.5, -0.4, 0.2],
-                      [3.0, -0.4, 0.2]])
-
-sim = sm.Sim(sm.pushing_arm(), worlds=1, dt=1 / 240, substeps=4)   # posed colliders: collision pipeline
-q = sim.joint_q.numpy().copy()
-q[:, sim.coord_slice("shoulder")] = 1.3                            # start clear of the box
-sim.set_state(q)
-
-def control():
-    t = sim.time
-    sim.set_targets({"shoulder": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 1]),
-                     "elbow": np.interp(t, KEYFRAMES[:, 0], KEYFRAMES[:, 2])})
-    sim.step()
-    return t < 3.0
-
-while control():
-    pass
-print(sim.joint("box").q[0, :3])   # the box moved from y = 0.25 to about y = -0.33
-# from steel_metal import viewer; viewer.show(sim, control)   # the same loop, watched
-```
-
 ### Reset and state control
 
 These follow Newton's reset contract (Conformance/RESET.md). None of them advances physics; all
@@ -205,6 +180,11 @@ of them leave the other worlds bitwise untouched and refresh the body poses.
 | `sim.set_state(joint_q, joint_qd=None, *, worlds=...)` | Write the state of chosen worlds: rows are `[len(worlds), n]` or broadcast to it; `joint_qd=None` means zero velocity. numpy values come from the host; MLX arrays are copied on the GPU. Rows are validated (finite, unit quaternions) before anything is written, and the written worlds' history and failures are cleared: Newton's write of joint_q/joint_qd, `eval_fk` and `reset(world_mask)` in one call. |
 | `sim.set_state(joint_q, joint_qd=None)` | Without `worlds`: a full re-initialization. Every world gets the state, which also becomes every world's reset template; all history, failures, time and substep_count are cleared. |
 | `sim.set_reset_state(joint_q, joint_qd=None, *, worlds=None)` | Set the reset templates of chosen worlds (per-world initial conditions, for example randomized). The live state is not touched. |
+
+On a colored sim, solver history is kept per batch plane. A call that clears the history of
+selected worlds (`reset`, `reset_history`, `set_state(..., worlds=...)`) clears it for the whole
+plane of any selected local world of a combined plane: warm starts, anchors, sleep, closure
+impulses and mass factors. Serial sims clear history per world.
 
 `worlds` is a sequence or array of indices, or a bool mask of length `worlds`. Indices must be in
 range and appear once. A rejected call raises `InvalidArgumentError` and changes nothing.
@@ -287,24 +267,63 @@ incomplete.
 
 ### Solve configuration
 
-`solve_mode="serial"` is the default. `solve_mode="colored"` selects the colored
-Metal step for a single world. Both modes expose the same joint state, body poses,
-and controls in the same layout. A call to `step(n)` holds the supplied controls
-for all `n` substeps. A feedback controller can call `step(1)`, read
-`joint_q.numpy()` and `joint_qd.numpy()`, then issue the next step with fresh
-forces. The solvers can produce different trajectories with the same inputs.
+`solve_mode="serial"` sweeps each world's rows in order. `solve_mode="colored"`
+uses the colored contact schedule. Independent copies share GPU dispatches across world planes, including wide scenes.
+The colored schedule uses propagation. Serial defaults to immediate response and also accepts propagation.
+`sim.contact_response` reports the resolved response. Both modes use world-major joint state, body poses and controls. `step(n)`
+holds the input for all `n` substeps.
 
-Colored mode supports programmatic models built from links with sphere, capsule,
-box and convex hull colliders, the model's ground plane, and collision filters.
-It uses its own contact generator and scene-sized capacities.
-`sim.contact_pipeline` reports `"colored"`. Synchronous stepping, full
-`set_state`, `reset` and `reset_history` use the same methods. Async steps,
-device-bound inputs, file imports, world parameters, selective state writes,
-branching and history snapshots are currently serial-only. Use the default
-contact, failure, preset, response and serial capacity arguments in colored
-mode. Both modes accept position and velocity iteration counts. Colored supports
-position and velocity drives on hinges and sliders and generalized forces
-on the model’s DOFs.
+A Python model can combine `Link(joint="d6", linear_axes=[...], angular_axes=[...])`
+with `JointAxis` drive and limit settings. `Link(joint="distance")` is rejected: Steel does not
+provide distance joints. `Model.add_constraint(Mimic(follower, leader, offset, scale))`
+couples joint coordinates. `Closure("revolute", parent, child, parent_frame, child_frame)`
+constrains both anchors and aligns the frames' Z axes. `"ball"` holds their
+positions and `"fixed"` also locks their relative orientation. Indices are
+model-wide. `-1` identifies the world on a closure's parent side. Mimics and
+closures are fixed when the sim is built; there are no between-step edits for them.
+
+Row budgets (`articulation_constraint_max`, `free_body_constraint_max`, `propagation_constraint_max`)
+drop rows past the budget and set `sim.constraint_overflow` (one flag per world plus a global
+entry, kept until that world is reset). `sim.check_constraint_capacity()` raises `CapacityError`
+when any flag is set. A scene folder's Newton `row_watermark` option is accepted with any value and
+ignored: Steel keeps no row high-water marks. So is `warn_constraint_overflow`: overflow is
+reported by `sim.constraint_overflow` and `sim.check_constraint_capacity()`, never printed.
+
+`load(path)` accepts a scene folder containing `scene.json` and `scene.bin`,
+as well as URDF, MJCF and USDA files. For a folder, `preset="scene"` takes
+the file's solver options, solve mode and contact response. An explicit `solve_mode` takes precedence. `Sim` still sets the timestep
+and iteration counts from its own arguments. `friction_law` accepts
+`fixed_normal`, `bisection`, `bisection_desaxce` and `coulomb_newton`.
+The spelling `bisection_de_saxce` also selects the De Saxcé law.
+A contact shape's `adhesion` is tensile force in newtons per retained point.
+Adhesive material settings require a compatible contact law. For example,
+`preset="newton", friction_law="fixed_normal", contact_regularization=0`
+selects point/patch friction with the reference regularization setting.
+
+`nesterov` selects Nesterov momentum. `propagation_same_articulation_rows`,
+`bilateral_preelimination` and `bilateral_include_mimics` are accepted only at Newton's
+defaults (`False`, `False`, `True`) and rejected otherwise: self-contacts always use dense
+articulation rows, and Steel has no bilateral pre-elimination. The same holds for
+`row_schedule` (`"interleaved"` only), `propagation_color_order` (`"contact"` only) and
+`sleep_skip_constraints` (`True` only).
+
+`sleeping=True` enables island sleeping. Closure and mimic owners remain awake,
+and touching dynamic bodies inherit their island's wake state. Independent
+passive islands can sleep. The Newton preset requires physical support even in
+zero gravity and uses a 0.5 s quiet time by default. `sleep_quiet_time` sets
+the threshold in seconds. An explicit `sleep_steps`
+sets a substep-count threshold. `sim.body_awake` is a synchronized Boolean array of
+shape `(worlds, links)`. Use `observables=("contact_f",)` to
+capture contact forces. `sim.contact_forces` includes contact IDs, the witness midpoint,
+the A-to-B normal and the force on A. Requesting `"body_parent_f"` raises an
+unsupported error: Steel does not report joint parent reactions. A world reset
+clears that world's force observations until another step.
+
+Colored mode uses its own contact generator and capacities. It accepts
+programmatic and imported models, synchronous controls, state writes and
+masked resets. Device-bound step inputs, asynchronous steps, world parameter
+randomization, branching and history snapshots use the serial backend. An
+incompatible explicit solve request raises an error.
 
 For serial mode, `contact_response` is Newton's `articulated_contact_response`:
 `"immediate"` (dense rows over the articulation's coordinates) or `"propagation"` (body-space rows
@@ -312,6 +331,39 @@ propagated through the trees). `preset="newton"` selects
 `SteelOptions.newtonSteel`, Newton's equations for the golden-replay differences
 (semi-implicit Euler, Steel bias, no warm start, ...); `iterations` and `velocity_iterations`
 apply on top of either preset.
+
+### Between-step updates
+
+`sim.set_iterations(n)` changes the position iteration count for the next
+step and preserves the clock, state buffers and contact history. The other solver settings
+(Baumgarte, relaxation, contact and friction gap gates, warm-start decay, restitution speed,
+speculative scale and velocity drive mode) are fixed when the sim is built; build a new `Sim`
+to change them. Restitution cannot be toggled at runtime because the coefficients are compiled;
+set restitution per shape with `update_shape_material`.
+
+The other between-step edits work on serial and colored sims. Each accepts `world=i` to edit one
+replica; omitting `world` edits every replica. Keyword values omitted from an `update_*` call keep
+their current settings.
+
+- `sim.update_shape_material(link, slot, friction=..., restitution=..., world=...)` changes one
+  collider's friction and restitution and clears that collider's contact history.
+- `sim.update_joint_dof(dof, armature=..., stiffness=..., damping=..., effort=..., friction=..., world=...)`
+  changes rotor inertia, drive gains, the drive effort bound and dry friction. A positive finite
+  effort limits the applied force in augmented mode and the step impulse in row mode. A
+  nonpositive or infinite effort removes the bound.
+- `sim.update_link_frames(link, parent=..., child=..., world=...)` changes a joint's parent and
+  child attachment frames. It does not move the center of mass. On colored sims it applies to
+  retained articulation joints, not to free roots.
+- `sim.set_body_inertia(link, mass=..., inertia=(ixx, iyy, izz), world=...)` sets the mass and
+  the three principal moments about the center of mass, along the link's compiled principal axes.
+- `sim.set_gravity(...)` sets gravity for all worlds or one world, and the `body_wrench` input
+  applies body forces.
+
+Everything else is fixed when the sim is built: collider geometry, pose, gap and margin;
+prescribed (kinematic) bodies; body drag and speed caps; per-body gravity flags; mimic and closure
+parameters; joint axes; load-dependent joint friction; the center of mass and off-diagonal inertia;
+and adhesion, torsional and rolling coefficients, contact dimension and torsion patch radius.
+Author these on the model. Edits persist through resets.
 
 ### Per-world model parameters
 
@@ -330,7 +382,7 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 | Exception | When | State afterwards |
 | --- | --- | --- |
 | `InvalidArgumentError` (also a `ValueError`) | Bad model, shape, dtype, mask, world index, non-finite or non-unit-quaternion state, unknown configuration value, closed sim | Unchanged |
-| `UnsupportedModelError` | A valid model or request beyond what this build supports (more than 32 joints or 64 DOFs in one articulation; a free root counts 6) | No sim is created |
+| `UnsupportedModelError` | A valid model or request beyond what this build supports (for example, a serial immediate world whose DOF rates exceed the Metal device’s threadgroup memory) | No sim is created |
 | `CapacityError` | Constraint rows exceeded `max_rows_per_world`, or contact pairs exceeded `max_contact_pairs_per_world` (strict policy). The message names the worlds and the demand. | Those worlds are failed |
 | `NonFiniteStateError` (also a `FloatingPointError`) | The step produced NaN or infinite state (strict policy). The message names the worlds. | Those worlds are failed |
 | `SimFailedError` | You stepped with failed worlds under the strict policy | Restore them |
@@ -341,15 +393,21 @@ Every error is a `steel_metal.SteelError`. Each maps one C status code:
 
 ### Determinism and seeds
 
+Set `Sim(..., deterministic="run_to_run")` to request bitwise repeatability for identical
+inputs, including contact-buffer order, on the same GPU model, driver and build. Read
+`sim.deterministic` for the active mode. The default is `"not_guaranteed"`. Ordered runs
+reserve joint rows in articulation order and retain the earliest complete contact blocks
+when a row-family capacity is exhausted. Colored orders contact ties and warm-start table
+claims, and processes the contact color walk reproducibly.
+
 The simulator has no random number generator and takes no seed. Randomness belongs to the
 experiment: draw initial states, actions and model parameters with `mx.random` or numpy under
 your own seed, and pass them in with `set_state`, `set_reset_state`, the inputs and
-`world_parameters`. The same inputs on the same machine and build give bitwise-identical
-trajectories, also after `reset`, `branch` and `restore`. Each world
+`world_parameters`. The reset, branch and restore tests compare repeated trajectories bitwise.
+Each independent world
 depends only on its own inputs, so changing one world's actions leaves every other world bitwise
 unchanged. Pipelined steps give the same results as blocking ones. The tests check all of this.
 
-What is not guaranteed: bitwise equality across GPU families or OS and driver versions.
 `step(substeps=4)` and four `step(substeps=1)` calls agree to within float rounding (the test
 uses 1e-6).
 
@@ -521,6 +579,13 @@ class SteelVectorEnv:
 
 ## Collision
 
+`sm.Plane()` represents the unbounded local XY plane with +Z as its outward normal.
+Use `sm.Plane(half_width, half_length)` for a bounded rectangular sheet.
+Place either on a link with `sm.Collider(shape, pose=...)`. Set `gap` on `Link`,
+`Collider`, or `Ground` to define that shape’s contribution to contact generation distance.
+
+Heightfields are not supported. Model terrain as convex pieces, for example a convex decomposition of a triangle mesh.
+
 Two contact sources, chosen per sim (`contacts=`), both inside the resident loop every substep:
 
 - **Built-in**: the solver's analytic narrow phase, the generator `SteelMetalSolver.run(steps:dt:)`
@@ -528,7 +593,7 @@ Two contact sources, chosen per sim (`contacts=`), both inside the resident loop
   world except a link and its parent, with friction and restitution averaged.
 - **Collision pipeline**: SteelCollision's `RigidContactGPUProducer` (Documentation/Collision.md)
   built from the model: one collision scene holds every world (shape ids are the model-wide shape
-  indices, the world is the export identity), the ground is a static 400 m box whose top is
+  indices, the world is the export identity), the ground is an unbounded XY plane at
   z = 0, shared by all worlds; links never collide with their parent; `Model.filters` become
   shape-pair filters; groups follow SteelCore's rule; friction and restitution are averaged like
   the built-in path, and `WorldParameters.link_friction` replaces the friction of every shape of
@@ -542,8 +607,9 @@ bitwise: the producer keeps no state between queries (tested), and the contact i
 world. A world that needs more contact pairs than `max_contact_pairs_per_world` in a substep fails
 alone (`CapacityError` under `"raise"`); the other worlds are bitwise unaffected (tested).
 
-What the pipeline does not do: cylinders, cones, meshes other than convex hulls (decompose them),
-heightfields, per-shape contact gaps, torsional or rolling friction, a hull touching a torus.
+Cylinders, cones, ellipsoids and per-shape contact gaps are supported.
+For arbitrary solids use convex hulls or compound convex shapes. The serial producer rejects
+a torus paired with a convex hull.
 
 ## Loading robot descriptions
 
@@ -579,48 +645,19 @@ as authored); USD joints say how bodies attach. `scale` multiplies every length 
 Errors are typed and carry `.element`: `AssetError` (unreadable or malformed file, missing mesh,
 unknown joint type; the element is the file element, for example `robot/joint[@name='elbow']`),
 `UnsupportedFeatureError` (a subclass of `UnsupportedModelError`: a feature the solver cannot
-represent, such as a mimic joint; the element is the description path, for example
+represent, such as a self-referential mimic joint; the element is the description path, for example
 `joints[2] (j2).mimic`; `lenient=True` approximates instead and lists it in `import_report` with
 kind `"approximated"`), `NotAvailableError` (no importer for the suffix). Supported features per
 format and what each ignores: Documentation/Assets.md.
 
-Newton scene folders (`scene.json` + `scene.bin`) are not loaded by this package; their reader
-and adapter belong to the interop tooling.
+Newton scene folders load through the native scene reader. Pass the directory or its `scene.json` file.
+A folder with several worlds requires `world=k`, which loads that world (with the shared scenery) as a
+one-world model; `Sim(model, worlds=N)` replicates it. Loading such a folder without `world=` raises
+`InvalidArgumentError`.
 
 ## Controllers
 
-A controller is any callable run once per control step before `sim.step()`: it reads state
-(zero-copy numpy or MLX views) and writes inputs. `python/examples/controllers.py` has three on
-the quadruped, which touches the ground every step, tested in `tests/test_controllers.py`:
-
-```python
-def run(sim, controller, steps):
-    for _ in range(steps):
-        controller(sim)
-        sim.step()
-
-class ScriptedPD:                       # keyframes / set-points by joint name
-    def __call__(self, sim):
-        phase = 2 * np.pi * sim.time / 0.6
-        sim.set_targets({"front_left_hip": 0.35 * np.sin(phase), ...})
-
-class NumpyPolicy:                      # observation -> action in numpy
-    def __call__(self, sim):
-        obs = np.concatenate([sim.joint_q.numpy(), sim.joint_qd.numpy()], axis=1)
-        sim.set_inputs(target_pos=self.mlp(obs))
-
-class MLXPolicy:                        # the same in MLX, no host copy either way
-    def __init__(self, sim):
-        self.q, self.qd = sim.joint_q.mlx(), sim.joint_qd.mlx()
-    def __call__(self, sim):
-        obs = mx.concatenate([self.q, self.qd], axis=1)
-        sim.set_inputs(target_pos=self.mlp(obs))   # bound to the next step, copied on the GPU
-```
-
-The policies are stubs with fixed random weights: the point is the plumbing. The viewer is
-optional: `viewer.show(sim, lambda: (controller(sim), sim.step()))` runs the same loop in a
-window, and draws the links' collision shapes (a torus as a ring of spheres, a hull as its
-bounding box).
+Call the controller before each `sim.step()`. It can read joint state through NumPy or MLX views and write named targets with `sim.set_targets` or batched actions with `sim.set_inputs`. [Controller tests](../python/tests/test_controllers.py)
 
 ## Design: a GPU-resident task hook (not built)
 
@@ -661,19 +698,15 @@ workstream: the per-articulation `J^T` walk is the open piece.
 
 ## Deliberately left out
 
-- **Contact forces, body velocities (maximal state).** Body poses are exposed; body velocities
-  and contact forces are not yet.
 - **Simulator-side observation, reward and termination.** Those belong to the experiment, in
   MLX; see the task hook design above for the GPU-resident form.
 - **Selecting a subset of worlds to step, CPU fallback, a gym adapter.** Out of scope.
   Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
   (Documentation/Viewer.md).
-- **Changing gains or solver options at runtime.** Create a new sim (`world_parameters` covers
-  per-world masses, frictions and gains at creation).
 
 ## C ABI
 
-`Sources/SteelC/CSteel/include/steel.h` (ABI version 5) is the full contract. In short:
+`Sources/SteelC/CSteel/include/steel.h` (ABI version 1) is the full contract. In short:
 
 ```c
 steel_model_create / destroy / set_gravity / set_ground / begin_articulation / add_link(steel_link_desc{..., name, joint_name})
@@ -705,16 +738,10 @@ rows from host floats or from an MTLBuffer read on the GPU. Only
 collision modules, and `Import.swift`/`ImportEditing.swift` the importers and SteelScene's
 compiler; libSteelC does not depend on SteelSceneIO or SteelNewtonScene.
 
-ABI 3 changed `steel_link_desc` (names), `steel_sim_desc` (`contacts`) and `steel_sim_info`
-(`shapes_per_world`, `contact_pipeline`), and added the shape, layout and loading calls,
-`STEEL_ERROR_NOT_AVAILABLE` and `STEEL_WORLD_LAST_CONTACTS`. ABI 4 wired `steel_model_load`
-(URDF, MJCF, USDA), added `steel_load_options.lenient` (version-3 callers' smaller struct is
-still accepted), `STEEL_ERROR_ASSET`, `STEEL_ERROR_UNSUPPORTED_FEATURE`,
-`steel_last_error_element` and `steel_model_get_import_report`; links and shapes added to a
-loaded model join its description. ABI 5 removed `steel_sim_desc.solve_mode` and
-`STEEL_SOLVE_SERIAL`/`STEEL_SOLVE_COLORED`. The additive
-`steel_sim_create_colored` constructor uses the same descriptor and opaque
-`steel_sim` handle without changing the ABI layout.
+All simulation options, solve mode (`STEEL_SOLVE_SERIAL` / `STEEL_SOLVE_COLORED`),
+solver overrides, and constraint family limits live in `steel_sim_desc` and are
+passed to the single `steel_sim_create` constructor. Contact material fields live
+on `steel_link_desc`, `steel_shape_desc`, and `steel_ground_desc`.
 
 ## Distribution: finding the shaders
 

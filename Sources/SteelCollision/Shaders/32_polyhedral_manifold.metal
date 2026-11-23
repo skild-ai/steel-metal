@@ -395,7 +395,9 @@ inline NPCPolyEdge npcPolyEdge(thread const NPCShape& shape,
         vertices = npcBoxEdgeVertices(localEdge);
         result.a = shape.center + q_rotate(shape.rotation, npcBoxLocalVertex(shape, vertices.x));
         result.b = shape.center + q_rotate(shape.rotation, npcBoxLocalVertex(shape, vertices.y));
-        result.valid = true;
+        bool finite = finite3(result.a) && finite3(result.b);
+        result.degenerate = finite && distance_squared(result.a, result.b) <= 1.0e-16f;
+        result.valid = finite && !result.degenerate;
         return result;
     }
     if (shape.kind != 4u)
@@ -455,8 +457,13 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
     // coarse shape still creates an excessive Cartesian product, retain the
     // already-valid face/MPR manifold rather than spending unbounded time on
     // optional edge enrichment.
-    ushort supportingA[NPC_MAX_POLY_EDGES];
-    ushort supportingB[NPC_MAX_POLY_EDGES];
+#if NPC_WIDE_EDGE_INDICES
+    typedef uint EdgeIndex;
+#else
+    typedef ushort EdgeIndex;
+#endif
+    EdgeIndex supportingA[NPC_MAX_POLY_EDGES];
+    EdgeIndex supportingB[NPC_MAX_POLY_EDGES];
     uint supportingCountA = 0u;
     uint supportingCountB = 0u;
     for (uint indexA = 0u; indexA < countA; indexA++) {
@@ -467,7 +474,7 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
         if (deficitA <= supportTolerance) {
             if (supportingCountA == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingA[supportingCountA++] = ushort(indexA);
+            supportingA[supportingCountA++] = EdgeIndex(indexA);
         }
     }
     for (uint indexB = 0u; indexB < countB; indexB++) {
@@ -478,7 +485,7 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
         if (deficitB <= supportTolerance) {
             if (supportingCountB == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingB[supportingCountB++] = ushort(indexB);
+            supportingB[supportingCountB++] = EdgeIndex(indexB);
         }
     }
     uint supportingPairCount = supportingCountA * supportingCountB;
@@ -588,6 +595,7 @@ inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
         polygonA[index].referenceFeature = referenceFaceFeature;
     }
 
+    uint clipSteps = 0u;
     for (uint side = 0u; side < referenceFace.count; side++) {
         uint ignoredFeature;
         float3 p0 = npcPolyFaceVertex(referenceShape, referenceFace, side, colliderConvexAssetID, convexHulls,
@@ -595,20 +603,25 @@ inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
         float3 p1 =
             npcPolyFaceVertex(referenceShape, referenceFace, (side + 1u) % referenceFace.count, colliderConvexAssetID,
                               convexHulls, convexFaceVertexIndices, convexHullVertices, ignoredFeature);
-        float3 sideNormal = npcSafeNormalize(cross(p1 - p0, referenceFace.normal), float3(1, 0, 0));
+        float3 rawNormal = cross(p1 - p0, referenceFace.normal);
+        float rawLenSq = dot(rawNormal, rawNormal);
+        if (!finite_bits(rawLenSq) || rawLenSq <= 1.0e-16f)
+            continue;
+        float3 sideNormal = rawNormal * rsqrt(rawLenSq);
         uint edgeFeature = npcFaceEdgeFeature(referenceShape, referenceFace.localIndex, side);
-        if ((side & 1u) == 0u) {
+        if ((clipSteps & 1u) == 0u) {
             polygonCount =
                 npcClipPolygon(polygonA, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonB);
         } else {
             polygonCount =
                 npcClipPolygon(polygonB, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonA);
         }
+        clipSteps++;
         if (polygonCount == 0)
             break;
     }
 
-    thread NPCClipVertex* clipped = (referenceFace.count & 1u) == 0u ? polygonA : polygonB;
+    thread NPCClipVertex* clipped = (clipSteps & 1u) == 0u ? polygonA : polygonB;
     NPCManifoldContact candidates[NPC_MAX_FACE_VERTICES];
     int candidateCount = 0;
     float scale = max(1.0e-3f, max(fabs(a.dimensions.w), fabs(b.dimensions.w)));

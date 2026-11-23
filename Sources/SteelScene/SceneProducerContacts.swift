@@ -16,19 +16,18 @@ struct ProducerShapePlan {
         /// In the Steel (principal) body frame for body shapes, in the world for static ones.
         var pose: Transform
         var hull: [F3]
+        var faceLoops: ConvexFaceLoops?
         var friction: Float
         var restitution: Float
         var group: Int32
+        var angularFriction: SIMD2<Float> = .zero
     }
 
     var colliders: [Collider] = []
     var margin: Float = 0.004
     /// Shape-pair exclusions as collider index pairs.
     var excludedPairs: [SIMD2<Int32>] = []
-    /// Free-rigid (torsional, rolling) friction per description body (the contact ABI carries it
-    /// per solver body), and for static geometry (the stream's static side counts as the ground).
-    var angularFriction: [Int: SIMD2<Float>] = [:]
-    var groundAngularFriction: SIMD2<Float> = .zero
+
 }
 
 extension CompileBuilder {
@@ -48,6 +47,7 @@ extension CompileBuilder {
         switch options.contacts {
         case .builtIn, .producer: return options.contacts
         case .automatic:
+            if d.shapes.contains(where: { ($0.surfaceMargin != 0 || $0.gap < 0) && $0.collisionGroup != 0 }) { return .producer }
             deferred = []
             defer { deferred = nil }
             let plan = try planShapes(frames: frames)
@@ -82,6 +82,10 @@ extension CompileBuilder {
                 }
             }
         }
+        if d.worldCount == 1, plan.grounds.count > 1 {
+            try report(.plane, "shapes[\(plan.grounds[1].sceneShape)]", "the built-in ground represents one plane")
+            return
+        }
         if let g = plan.grounds.first,
             let other = plan.grounds.dropFirst().first(where: {
                 $0.friction != g.friction || $0.restitution != g.restitution
@@ -105,24 +109,6 @@ extension CompileBuilder {
             if w >= 0 { perWorld[w] += 1 }
             // Template: world 0's shapes and the shared statics.
             guard w <= 0 else { continue }
-            let angular = try angularFriction(i)
-            if let body = s.body {
-                if let previous = plan.angularFriction[body], previous != angular {
-                    try report(
-                        .contactMaterial, "shapes[\(i)] (\(s.name)).material",
-                        "shapes of body \(body) have different torsional/rolling friction; the solver holds one pair per body (lenient: the larger)"
-                    )
-                }
-                plan.angularFriction[body] = simd_max(plan.angularFriction[body] ?? .zero, angular)
-            } else if angular != .zero {
-                if plan.groundAngularFriction != .zero && plan.groundAngularFriction != angular {
-                    try report(
-                        .contactMaterial, "shapes[\(i)] (\(s.name)).material",
-                        "static shapes have different torsional/rolling friction; contact streams carry one static value (lenient: the larger)"
-                    )
-                }
-                plan.groundAngularFriction = simd_max(plan.groundAngularFriction, angular)
-            }
             var restitution = Float(s.material.restitution)
             if !(0...1).contains(restitution) {
                 try report(
@@ -131,6 +117,7 @@ extension CompileBuilder {
                 restitution = min(max(restitution, 0), 1)
             }
             guard var collider = try producerCollider(i, frames: frames) else { continue }
+            collider.angularFriction = try angularFriction(i)
             collider.friction = Float(s.material.friction)
             collider.restitution = restitution
             collider.group = Int32(clamping: s.collisionGroup)
@@ -144,13 +131,7 @@ extension CompileBuilder {
                 "world \(other) has \(perWorld[other]) colliding shapes, world 0 has \(perWorld[0]); worlds replicate one template"
             )
         }
-        if gaps.count > 1 {
-            try report(
-                .contactGap, "shapes[].gap",
-                "shapes use different contact gaps \(gaps.sorted()); the producer and the contact ABI have one margin (lenient: twice the largest)"
-            )
-        }
-        if let g = gaps.max() { plan.margin = Float(2 * g) }
+        if let g = gaps.max() { plan.margin = Float(2 * max(0, g)) }
         plan.excludedPairs = d.excludedShapePairs.compactMap { pair in
             guard let a = colliderOfShape[pair.a], let b = colliderOfShape[pair.b] else { return nil }
             return SIMD2(a, b)
@@ -180,44 +161,33 @@ extension CompileBuilder {
             return collider(.box, simd_max(hi - lo, F3(repeating: 1e-6)), hull: vertices)
         }
         switch s.geometry {
+        case .rectangularPlane(let h):
+            return collider(.box, F3(Float(2 * h.x), Float(2 * h.y), 0))
         case .plane:
-            guard s.body == nil else {
-                try report(.plane, loc, "a plane on a dynamic body has no representation")
-                return nil
-            }
-            // A static box whose top face is the plane: exact for contact within 100 m of its origin.
-            return collider(
-                .box, F3(200, 200, 2), Transform(position: F3(0, 0, -1), rotation: Quat(real: 1, imag: .zero)))
+            return collider(.box, .zero)
         case .sphere(let r):
             return collider(.sphere, F3(repeating: Float(2 * r)))
         case let .capsule(r, h):
             return collider(.capsule, F3(Float(2 * h), Float(r), Float(r)))
         case .box(let h):
             return collider(.box, SIMD3<Float>(2 * h))
-        case let .cylinder(r, h):
-            return try hullCollider(Self.prismPoints(radius: r, halfLength: h, apex: false))
-        case let .cone(r, h):
-            return try hullCollider(Self.prismPoints(radius: r, halfLength: h, apex: true))
+        case let .cylinder(r, h, b): return collider(.cylinder, F3(Float(r), Float(h), Float(b)))
+        case let .cone(r, h): return collider(.cone, F3(Float(r), Float(h), 0))
+        case let .ellipsoid(r): return collider(.ellipsoid, F3(r))
         case .convexHull(let hull):
-            return try hullCollider(hull.vertices)
+            var result = try hullCollider(hull.vertices)
+            // Small inline hulls retain their existing canonical feature ordering. Larger
+            // Newton exports already carry indexed faces; rebuilding these from their vertex
+            // clouds would discard the source polygons and require quadratic preprocessing.
+            if result.hull.count > ConvexAssetLimits.maximumVerticesPerHull {
+                let supplied = result.hull.count == hull.vertices.count && !hull.facePlanes.isEmpty
+                let polyhedron = supplied ? hull : try ConvexHull(points: result.hull)
+                result.hull = polyhedron.vertices
+                result.faceLoops = ConvexFaceLoops(planes: polyhedron.facePlanes,
+                    starts: polyhedron.faceStart, indices: polyhedron.faceVertices)
+            }
+            return result
         }
-    }
-
-    /// A cylinder's inscribed prism (two `cylinderSides`-gons at +-halfLength), or a cone's
-    /// pyramid (base at -halfLength, apex at +halfLength).
-    static func prismPoints(radius r: Double, halfLength h: Double, apex: Bool) -> [F3] {
-        let n = SceneCompiler.cylinderSides
-        let ring = (0..<n).map { k -> (Double, Double) in
-            let a = 2 * Double.pi * Double(k) / Double(n)
-            return (r * cos(a), r * sin(a))
-        }
-        var points = ring.map { F3(Float($0.0), Float($0.1), Float(-h)) }
-        if apex {
-            points.append(F3(0, 0, Float(h)))
-        } else {
-            points += ring.map { F3(Float($0.0), Float($0.1), Float(h)) }
-        }
-        return points
     }
 
     /// Hull vertices within `options.maxHullVertices`: reduced from inside (reported as `hullSize`)
@@ -288,15 +258,37 @@ extension CompileBuilder {
                     body: owner, size: c.size, friction: c.friction, restitution: c.restitution,
                     localPosition: c.pose.position, localRotation: c.pose.rotation, shape: c.shape,
                     convexHullVertices: c.hull, convexAssetID: nil))
+            template.colliders[template.colliders.count - 1].convexFaceLoops = c.faceLoops
+            template.colliders[template.colliders.count - 1].isInfinitePlane = d.shapes[c.sceneShape].geometry == .plane
+            template.colliders[template.colliders.count - 1].contactGap = Float(d.shapes[c.sceneShape].gap)
+            template.colliders[template.colliders.count - 1].surfaceMargin = Float(d.shapes[c.sceneShape].surfaceMargin)
             groups.append(c.group)
         }
         model.contactBodyOfShape = bodyOfShape
-        model.contactReductionGroups = SteelContactReduction.groups(
-            for: plan.colliders, body: { $0.sceneBody ?? -1 },
-            material: { collider in
-                let m = d.shapes[collider.sceneShape].material
-                return [m.friction, m.restitution, m.torsionalFriction, m.rollingFriction]
-            })
+        model.setContactPatchLeaves(from: template)
+        for (i, c) in plan.colliders.enumerated() where d.shapes[c.sceneShape].material.contactDimension != nil {
+            model.externalAngularMaterial[i] = d.shapes[c.sceneShape].material.angular
+        }
+        model.contactShapeGaps = plan.colliders.map { Float(d.shapes[$0.sceneShape].gap) }
+        let sources = plan.colliders.map { d.shapes[$0.sceneShape].sourceShape ?? $0.sceneShape }
+        if !sources.elementsEqual(sources.indices) { model.contactShapeSources = sources }
+        if plan.colliders.contains(where: { $0.angularFriction != .zero }) {
+            model.contactShapeAngularFriction = plan.colliders.map(\.angularFriction)
+        }
+        if plan.colliders.contains(where: { d.shapes[$0.sceneShape].adhesion > 0 }) {
+            model.contactShapeAdhesion = plan.colliders.map { collider in
+                let shape = d.shapes[collider.sceneShape]
+                return SIMD2(Float(shape.adhesion), Float(shape.gap))
+            }
+        }
+        if plan.colliders.contains(where: { d.shapes[$0.sceneShape].minTorsionalPatchRadius != 0 }) {
+            model.contactShapeTorsionRadius = plan.colliders.map { Float(d.shapes[$0.sceneShape].minTorsionalPatchRadius) }
+        }
+        model.setContactReductionMaterials(plan.colliders.map { collider in
+            let shape = d.shapes[collider.sceneShape], m = shape.material
+            return SteelContactReductionMaterial(friction: Float(m.friction), restitution: Float(m.restitution),
+                angular: m.angular, adhesion: Float(shape.adhesion), torsionRadius: Float(shape.minTorsionalPatchRadius), generationGap: shape.gap)
+        })
         let filter = RigidCollisionFilter(groupRule: .newton(groups: groups), excludedShapePairs: plan.excludedPairs)
         return try RigidContactBinding(
             template: template, bodyOfSolverBody: Array(localBodies.indices),

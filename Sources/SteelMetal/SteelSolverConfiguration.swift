@@ -1,7 +1,7 @@
 import Foundation
 
 /// Newton `SolverSteel(solve_mode=...)`: how a substep's rows are swept.
-public enum SteelSolveMode: String, Sendable, CaseIterable, Hashable {
+public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// Each world's rows in order, one SIMD group per world: batches of worlds. `SteelMetalSolver`
     /// and `SteelCPUSolver`, on a compiled model.
     case serial
@@ -62,13 +62,82 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
     public var description: String { articulatedContactResponse.rawValue }
 }
 
+
 extension SteelModel {
+
+    /// Newton classifies only a single world-rooted FREE joint as a free rigid body.
+    func usesFreeRigidContactRoute(body: Int) -> Bool {
+        let art = Int(jointArticulation[body])
+        return articulationRootIsFree[art] != 0 && articulationJointStart[art + 1] - articulationJointStart[art] == 1
+    }
+
     /// Reasons this model cannot use the propagation response, or nil.
     /// Newton rejects loop-closing joints with propagation as well.
     func propagationUnsupportedReason() -> String? {
         if !closureBodyA.isEmpty {
             return "loop-closing joints are not supported with articulated contact response 'propagation' "
                 + "(Newton raises NotImplementedError for the same case)"
+        }
+        return nil
+    }
+
+    /// A mimic row needs an independent scalar coordinate and its corresponding DOF on each side.
+    func mimicUnsupportedReason() -> String? {
+        if mimicConstraints.isEmpty { return nil }
+        let owners = dofJoint
+        for mimic in mimicConstraints {
+            guard owners.indices.contains(mimic.followerDof), owners.indices.contains(mimic.leaderDof),
+                mimic.followerDof != mimic.leaderDof, mimic.offset.isFinite, mimic.scale.isFinite
+            else { return "invalid mimic DOF indices or coefficients" }
+            let follower = Int(owners[mimic.followerDof]), leader = Int(owners[mimic.leaderDof])
+            guard SteelJointType(rawValue: jointType[follower])?.hasScalarCoordinates == true,
+                SteelJointType(rawValue: jointType[leader])?.hasScalarCoordinates == true,
+                mimic.followerCoordinate == Int(jointQStart[follower] - jointQdStart[follower]) + mimic.followerDof,
+                mimic.leaderCoordinate == Int(jointQStart[leader] - jointQdStart[leader]) + mimic.leaderDof,
+                articulationWorld[Int(jointArticulation[follower])] == articulationWorld[Int(jointArticulation[leader])]
+            else { return "mimic endpoints must be corresponding scalar coordinates and DOFs in one world" }
+        }
+        return nil
+    }
+
+    /// Checks combinations of serial solver options whose row schedules are incompatible.
+    public func serialOptionsUnsupportedReason(
+        _ options: SteelOptions, response: SteelArticulatedContactResponse
+    ) -> String? {
+        if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
+        if let reason = options.contactPreparationError { return reason }
+        if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
+        if !contactShapeAngularFriction.isEmpty && (contactShapeAngularFriction.count != contactBodyOfShape.count
+            || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {
+            return "external angular friction requires finite, nonnegative coefficients per shape"
+        }
+        func invalidGap(_ value: Float?) -> Bool { value.map { !$0.isFinite || $0 < 0 } ?? false }
+        if (!bodyContactGaps.isEmpty && bodyContactGaps.count != bodyCount)
+            || (!staticContactGaps.isEmpty && staticContactGaps.count != staticShapes.count)
+            || bodyContactGaps.contains(where: invalidGap)
+            || staticContactGaps.contains(where: invalidGap) || invalidGap(groundContactGap) {
+            return "collision gaps must be finite and nonnegative, with one entry per shape"
+        }
+        if options.contactCompliance {
+            return "contact_compliance requires per-contact hydroelastic material arrays; serial rigid contact streams lack stiffness, damping and friction arrays"
+        }
+        if options.contactGapGate.isNaN || options.contactGapGate < 0 {
+            return "contact_gap_gate must be nonnegative"
+        }
+        if options.contactFrictionPositionIterations < -1 || options.contactFrictionPositionIterations > Int(Int32.max) {
+            return "contact_friction_position_iterations must be -1 or a nonnegative 32-bit integer"
+        }
+        if options.contactFrictionPositionIterations >= 0 && options.contactWarmStart {
+            return "delayed friction requires contact_warmstart=false"
+        }
+        if options.contactFrictionGapMax.isNaN || !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
+            return "contact_friction_gap_max must be a number and contact_warmstart_decay must be finite and nonnegative"
+        }
+        if options.frictionModel == .steelMetal && (options.contactFrictionPositionIterations >= 0 || options.contactFrictionGapMax != .infinity) {
+            return "Newton friction scheduling and gap filtering require a Newton friction law"
+        }
+        if options.nesterovMomentum && response != .immediate {
+            return "nesterov_momentum requires articulated_contact_response='immediate'"
         }
         return nil
     }

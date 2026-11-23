@@ -52,7 +52,12 @@ final class SteelSceneDampingTests: XCTestCase {
             XCTAssertEqual(
                 m.passiveDamping.filter { $0 > 0 }.count / 3
                     + m.closureDamping.filter { $0 > 0 }.count, authored)
-            if scene.name == "chain" { XCTAssertTrue(m.closureDamping.contains { $0 > 0 }) }
+            if scene.name == "chain" {
+                let cut = try SteelSceneCompiler.compile(from: scene, budget: .init(jointDofs: 24, joints: 9)).model
+                XCTAssertTrue(cut.closureDamping.contains { $0 > 0 })
+                XCTAssertEqual(cut.passiveDamping.filter { $0 > 0 }.count / 3
+                               + cut.closureDamping.filter { $0 > 0 }.count, authored)
+            }
         }
     }
 

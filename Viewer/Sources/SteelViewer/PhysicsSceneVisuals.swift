@@ -66,6 +66,9 @@ extension VisualScene {
         case .box: return .box(size: size)
         case .sphere: return .sphere(radius: size.x / 2)
         case .capsule: return .capsule(length: size.x, radius: size.y)
+        case .cylinder: return geometry(.cylinder(radius: Double(size.x), halfLength: Double(size.y), barrelRadius: Double(size.z)))
+        case .cone: return geometry(.cone(radius: Double(size.x), halfLength: Double(size.y)))
+        case .ellipsoid: return geometry(.ellipsoid(radii: SIMD3<Double>(size)))
         case .torus: return .torus(majorRadius: size.x, minorRadius: size.y)
         }
     }

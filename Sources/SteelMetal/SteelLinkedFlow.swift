@@ -33,12 +33,17 @@ final class SteelLinkedFlow {
                 return false
             }
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
+            guard !joints.contains(where: model.jointIsPrescribed) else { return false }
+            let ds = Int(model.articulationDofStart[art])
+            let de = ds + Int(model.articulationDofCount[art])
+            guard !model.jointFrictionLoadCoefficient[ds..<de].contains(where: { $0 > 0 }) else { return false }
             if model.jointType[joints.lowerBound] == SteelJointType.free.rawValue {
                 guard model.centroidalTranslationFlows[art] else { return false }
             }
             guard
                 !joints.contains(where: {
-                    model.jointType[$0] == SteelJointType.free.rawValue && model.jointParent[$0] >= 0
+                    let type = SteelJointType(rawValue: model.jointType[$0])
+                    return type == .d6 || (type == .free && model.jointParent[$0] >= 0)
                 })
             else { return false }
             return joints.contains {

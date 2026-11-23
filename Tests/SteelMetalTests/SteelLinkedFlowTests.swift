@@ -165,11 +165,13 @@ final class SteelLinkedFlowTests: XCTestCase {
         }
         let mask = buffer([UInt32(0), 1, 0])
         let preparation = try SteelDeviceContactPreparation(solver: gpu)
+        let ops = try SteelResidentWorldOps(
+            solver: gpu, preparation: preparation, resetQ: buffer(initial.q), resetQd: buffer(initial.qd))
         let command = try XCTUnwrap(gpu.queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        preparation.encodeReset(
-            mask: mask, initialQ: buffer(initial.q), initialQd: buffer(initial.qd),
-            initialControls: gpu.bControls, into: encoder)
+        ops.encodeClear(
+            ops.templates + ops.history, mask: mask, worlds: 3, stamp: gpu.stepCounter,
+            consumeMask: true, into: encoder)
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()

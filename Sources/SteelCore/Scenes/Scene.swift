@@ -8,6 +8,100 @@ public enum BodyShape: Equatable {
     case sphere  // size.x = diameter (size.y/z ignored)
     case torus  // size.x = major (spine) radius, size.y = minor (tube) radius
     case capsule  // size.x = cylinder length (along local z), size.y = radius
+    case cylinder  // end radius, half-height along local Z, barrel radius (zero for flat sides)
+    case cone  // base radius, half-height along local Z; apex at +half-height
+    case ellipsoid  // local semi-axes
+
+    public var isCurvedConvex: Bool { self == .cylinder || self == .cone || self == .ellipsoid }
+
+    public func validCurvedSize(_ s: F3) -> Bool {
+        guard s.x.isFinite, s.y.isFinite, s.z.isFinite, s.x > 0 else { return false }
+        if self == .ellipsoid { return s.y > 0 && s.z > 0 }
+        return s.y >= 0 && (self != .cylinder || s.z == 0 || s.z >= s.y)
+    }
+
+    public func curvedSupport(direction d: F3, size s: F3) -> F3 {
+        if self == .ellipsoid {
+            let ad = s * d
+            return simd_length_squared(ad) > 1e-30 ? s * simd_normalize(ad) : F3(s.x, 0, 0)
+        }
+        let xy = SIMD2(d.x, d.y), lateral = simd_length(xy)
+        let radial = lateral > 0 ? xy / lateral : SIMD2(1, 0)
+        if self == .cone {
+            if 2 * s.y * d.z >= s.x * lateral { return F3(0, 0, s.y) }
+            return F3(radial * s.x, -s.y)
+        }
+        precondition(self == .cylinder)
+        if s.z == 0 {
+            return F3(radial * s.x, d.z == 0 ? 0 : (d.z > 0 ? s.y : -s.y))
+        }
+        let length = simd_length(d)
+        let z = length == 0 ? 0 : max(-s.y, min(s.y, s.z * d.z / length))
+        let denominator = sqrt(max(0, (s.z - z) * (s.z + z))) + sqrt(max(0, (s.z - s.y) * (s.z + s.y)))
+        let r = denominator > 0 ? s.x + (s.y - z) * (s.y + z) / denominator : s.x
+        return F3(radial * r, z)
+    }
+
+    /// Unit-density mass and principal moments about the centre of mass.
+    public func curvedMassProperties(size s: SIMD3<Double>) -> (volume: Double, inertia: SIMD3<Double>) {
+        let r = s.x, h = s.y
+        if self == .ellipsoid {
+            let m = 4 * Double.pi / 3 * r * h * s.z, q = s * s
+            return (m, (m / 5) * SIMD3(q.y + q.z, q.x + q.z, q.x + q.y))
+        }
+        if self == .cone {
+            let m = 2 * Double.pi / 3 * r * r * h
+            let side = 0.15 * m * (r * r + h * h)
+            return (m, SIMD3(side, side, 0.3 * m * r * r))
+        }
+        if s.z == 0 {
+            let m = 2 * Double.pi * r * r * h, side = m * (3 * r * r + 4 * h * h) / 12
+            return (m, SIMD3(side, side, 0.5 * m * r * r))
+        }
+        // Newton integrates the circular side profile at 32 Gauss–Legendre nodes.
+        // Its even moments need only the positive half of the rule.
+        var volume = 0.0, axial = 0.0, radial = 0.0
+        let end = sqrt(max(0, (s.z - h) * (s.z + h)))
+        for (node, weight) in Self.barrelQuadrature {
+            let z = h * node, den = sqrt(max(0, (s.z - z) * (s.z + z))) + end
+            let profile = den > 0 ? r + (h - z) * (h + z) / den : r
+            let disk = 2 * Double.pi * weight * h * profile * profile
+            volume += disk
+            axial += disk * 0.5 * profile * profile
+            radial += disk * (0.25 * profile * profile + z * z)
+        }
+        return (volume, SIMD3(radial, radial, axial))
+    }
+
+    private static let barrelQuadrature: [(Double, Double)] = [
+        (0.04830766568773832, 0.09654008851472785),
+        (0.1444719615827965, 0.09563872007927485),
+        (0.2392873622521371, 0.09384439908080448),
+        (0.3318686022821277, 0.09117387869576392),
+        (0.4213512761306353, 0.08765209300440389),
+        (0.5068999089322294, 0.08331192422694686),
+        (0.5877157572407623, 0.07819389578707027),
+        (0.6630442669302152, 0.07234579410884844),
+        (0.7321821187402897, 0.0658222227763617),
+        (0.7944837959679424, 0.05868409347853562),
+        (0.84936761373257, 0.05099805926237626),
+        (0.8963211557660521, 0.0428358980222269),
+        (0.9349060759377397, 0.03427386291302156),
+        (0.9647622555875064, 0.02539206530926193),
+        (0.9856115115452683, 0.01627439473090628),
+        (0.9972638618494816, 0.007018610009469141),
+    ]
+
+    public func curvedBoundsHalf(size s: F3) -> F3 {
+        if self == .ellipsoid { return s }
+        let r = self == .cylinder && s.z > 0 ? curvedSupport(direction: F3(1, 0, 0), size: s).x : s.x
+        return F3(r, r, s.y)
+    }
+
+    public func curvedBoundingRadius(size s: F3) -> Float {
+        if self == .ellipsoid { return s.max() }
+        return max(simd_length(SIMD2(s.x, s.y)), curvedBoundsHalf(size: s).x)
+    }
 }
 
 /// Contact-material coefficient combination. The legacy AVBD demos use the
@@ -160,6 +254,19 @@ public struct SceneBody {
     }
 }
 
+/// Face polygons supplied with a raw convex support map. They are independent of the
+/// serialized convex asset format and use indices into the collider's own vertex array.
+package struct ConvexFaceLoops: Sendable, Equatable {
+    package var planes: [SIMD4<Float>]
+    package var starts: [UInt32]
+    package var indices: [UInt32]
+    package init(planes: [SIMD4<Float>], starts: [UInt32], indices: [UInt32]) {
+        self.planes = planes
+        self.starts = starts
+        self.indices = indices
+    }
+}
+
 /// A collision primitive rigidly attached to a `SceneBody`.
 ///
 /// Keeping collision geometry separate from inertial bodies is required by
@@ -168,6 +275,27 @@ public struct SceneBody {
 /// MJCF/URDF instead of those shapes. `localPosition` and `localRotation` are
 /// expressed in the owning body's frame.
 public struct SceneCollider {
+    /// Raw support maps and their uploaded vertex ranges use 32-bit unsigned indices.
+    public static let maximumRawHullVertices = Int(UInt32.max)
+    package var convexFaceLoops: ConvexFaceLoops?
+
+    /// Raw hulls are stored centered. Their source frame remains the one authored by
+    /// the caller, including when the producer replaces or moves a live shape.
+    package var inlineHullSourceCenter: F3 = .zero
+    package var sourceLocalPose: Transform {
+        get { Transform(position: localPosition - localRotation.act(inlineHullSourceCenter), rotation: localRotation) }
+        set {
+            localPosition = newValue.point(inlineHullSourceCenter)
+            localRotation = newValue.rotation
+        }
+    }
+
+    /// The positive local Z half-space boundary. Its broad-phase extent is unbounded.
+    public var isInfinitePlane = false
+    /// Per-side contact generation distance. Nil uses half the collision scene's resting band.
+    public var contactGap: Float?
+    /// Outward shift of the physical contact surface, in metres.
+    public var surfaceMargin: Float = 0
     public var body: Int
     public var size: F3
     public var friction: Float
@@ -683,6 +811,8 @@ public struct SimSettings {
     /// This is also the rigid-contact equilibrium skin, so an oversized value
     /// visibly permits geometry to settle below the rendered surface.
     public var collisionMargin: Float = 0.01
+    /// Optional cap on additional rigid contact prediction from witness closing velocity.
+    public var speculativeContactGapMax: Float?
     /// Optional contact slop for deformable V-T, E-E, and rigid-triangle
     /// constraints. `nil` preserves the legacy radius-scaled 2 mm...1 cm
     /// heuristic. Small-scale manipulation scenes can choose a tighter value
@@ -1105,8 +1235,8 @@ public struct PhysicsScene {
     ) -> Int {
         precondition(bodies.indices.contains(body), "collider owner out of range")
         precondition(
-            vertices.count >= 4 && vertices.count <= ConvexAssetLimits.maximumVerticesPerHull,
-            "convex collider requires 4...\(ConvexAssetLimits.maximumVerticesPerHull) cooked hull vertices")
+            vertices.count >= 4 && vertices.count <= SceneCollider.maximumRawHullVertices,
+            "a raw convex collider needs at least four vertices with 32-bit indices")
         var lo = F3(repeating: .greatestFiniteMagnitude)
         var hi = F3(repeating: -.greatestFiniteMagnitude)
         for vertex in vertices {
@@ -1119,7 +1249,7 @@ public struct PhysicsScene {
         let center = (lo + hi) * 0.5
         let centered = vertices.map { $0 - center }
         let normalizedRotation = localRotation.normalized
-        return addCollider(
+        let index = addCollider(
             body: body, size: hi - lo, friction: friction,
             dynamicFriction: dynamicFriction,
             torsionalFriction: torsionalFriction,
@@ -1131,6 +1261,8 @@ public struct PhysicsScene {
             collisionGroup: collisionGroup,
             collidesWithSharedGeometry: collidesWithSharedGeometry,
             collisionEnabled: collisionEnabled, isRendered: isRendered)
+        colliders[index].inlineHullSourceCenter = center
+        return index
     }
 
     @discardableResult

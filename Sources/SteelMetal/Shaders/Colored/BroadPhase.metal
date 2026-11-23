@@ -246,10 +246,32 @@ struct BroadPhase {
         if (i / NSC != j / NSC) {
             return;
         }
-        const uint bit = (i % NSC) * NSC + j % NSC;
-        if ((scene_u[SU_FILTER + (bit >> 5)] & (1u << (bit & 31u))) != 0u) {
-            return;
+#if SPARSE_FILTERS
+        const uint a = i % NSC, b = j % NSC;
+        const device uint* filter = scene_u + SU_FILTER;
+        const int wa = as_type<int>(filter[a]), wb = as_type<int>(filter[b]);
+        const int ga = as_type<int>(filter[NSC + a]), gb = as_type<int>(filter[NSC + b]);
+        if (wa >= 0 && wb >= 0 && wa != wb) { return; }
+#if NATIVE_FILTER_GROUPS
+        const device uint* shared = filter + 2u * NSC;
+        if (ga != gb && !(ga == 0 && shared[b]) && !(gb == 0 && shared[a])) { return; }
+        const device uint* offsets = filter + 3u * NSC;
+#else
+        if (ga == 0 || gb == 0 ||
+            !(ga > 0 ? (ga == gb || gb < 0) : ga != gb)) { return; }
+        const device uint* offsets = filter + 2u * NSC;
+#endif
+        const device uint* partners = offsets + NSC + 1u;
+        uint lo = offsets[a], hi = offsets[a + 1u];
+        while (lo < hi) {
+            const uint mid = lo + (hi - lo) / 2u;
+            if (partners[mid] < b) { lo = mid + 1u; } else { hi = mid; }
         }
+        if (lo < offsets[a + 1u] && partners[lo] == b) { return; }
+#else
+        const uint bit = (i % NSC) * NSC + j % NSC;
+        if ((scene_u[SU_FILTER + (bit >> 5)] & (1u << (bit & 31u))) != 0u) { return; }
+#endif
         const float3 min_i = poses[P_AABB + i * 2u].xyz, max_i = poses[P_AABB + i * 2u + 1u].xyz;
         const float3 min_j = poses[P_AABB + j * 2u].xyz, max_j = poses[P_AABB + j * 2u + 1u].xyz;
         const float3 travel = (body_velocity(body_i) - body_velocity(body_j)) * frame_dt;

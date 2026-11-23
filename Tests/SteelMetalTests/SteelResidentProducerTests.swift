@@ -315,6 +315,21 @@ final class SteelResidentProducerTests: XCTestCase {
         XCTAssertEqual(world(reset.q, 1, nq), world(start, 1, nq))
     }
 
+    func testProducerCapacityWithConstraintStatusKeepsOtherWorldsAndSnapshot() throws {
+        let setup = try Setup(Self.pile(), worlds: 3)
+        let initial = try splitStart(setup)
+        let capacity = SteelCapacity(
+            maxRowsPerWorld: 256, maxContactPairsPerWorld: 64,
+            constraintFamilies: .init(articulation: 64, freeBody: 512))
+        let (resident, _) = try setup.resident(capacity: capacity, worldPairCapacity: 3)
+        try resident.upload(initial)
+        try resident.run(steps: 5, dt: Self.dt)
+        XCTAssertEqual(try resident.constraintOverflow(), [0, 8, 0, 0])
+        XCTAssertTrue(resident.failedWorlds.isEmpty)
+        try resident.reset(worlds: [1])
+        XCTAssertEqual(try resident.constraintOverflow(), [0, 0, 0, 0])
+    }
+
     func testProducerWorldPairCapacityIsIsolatedPerWorld() throws {
         let setup = try Setup(Self.pile(), worlds: 3)
         let model = setup.compiled.model
@@ -347,5 +362,81 @@ final class SteelResidentProducerTests: XCTestCase {
         try resident.run(steps: 2, dt: Self.dt, waitUntilCompleted: false)
         try resident.synchronize()
         XCTAssertEqual(resident.failedWorlds, [1])
+    }
+}
+
+extension SteelResidentProducerTests {
+    func testManualStreamPatchSupportUsesAvailablePrimitives() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), com: F3(7, 0, 0), shape: .sphere(radius: 0.17), friction: 0.42)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])],
+                               worlds: 1, gravity: .zero)
+        model.contactBodyOfShape = [0, -1, -1]
+        model.groundContactShape = 1
+        model.contactShapeOfStatic = [2]
+        model.staticShapes = [.box(F3(0.1, 0.2, 0.2))]
+        model.staticPoses = [Transform(position: F3(5, 0, 0), rotation: .init(real: 1, imag: .zero))]
+        model.staticFriction = [0.31]
+        model.staticRestitution = [0]
+        let solver = try SteelMetalSolver(model: model, options: .newtonSteel, contactStorage: .externalOnly)
+        try solver.prepareExternalPatchLeafSupport()
+        let p = try XCTUnwrap(solver.externalPatchLeafSupport).contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        XCTAssertEqual(p[0], SIMD4(0, 0, 0, 0.17))
+        XCTAssertEqual(p[1].x, 0.42)
+        XCTAssertEqual(p[1].y, 0.17)
+        XCTAssertEqual(p[2].w, 1e6)
+        XCTAssertEqual(p[4].x, 5)
+        XCTAssertEqual(p[4].w, 0.3, accuracy: 1e-6)
+        XCTAssertEqual(p[5].x, 0.31)
+    }
+
+    func testExternalPatchSupportFollowsPerWorldFrictionEdits() throws {
+        var scene = PhysicsScene(name: "compound patch support")
+        let staticBody = scene.addBody(size: F3(2, 2, 0.1), density: 0, friction: 0.5, position: F3(0, 0, -0.05))
+        let dynamic = scene.addBody(size: F3(repeating: 0.1), density: 100, friction: 0.8, position: F3(0, 0, 1), collisionEnabled: false)
+        let sphere = scene.addCollider(body: dynamic, size: F3(repeating: 0.4), friction: 0.9, dynamicFriction: 0.3,
+                                       localPosition: F3(1, 0, 0), shape: .sphere, convexAssetID: nil)
+        let box = scene.addCollider(body: dynamic, size: F3(0.2, 0.4, 0.4), friction: 0.4,
+                                    localPosition: F3(0, 0.1, 0), convexAssetID: nil)
+        let hull = scene.addConvexCollider(body: dynamic, vertices: [F3(8, 0, 0), F3(8.2, 0, 0), F3(8, 0.4, 0), F3(8, 0, 0.4)],
+                                           localPosition: F3(0.25, 0, 0))
+        let setup = try Setup(scene, worlds: 2)
+        var model = setup.compiled.model
+        model.contactShapeSources = model.contactBodyOfShape.indices.map { 24 + $0 }
+        func resident(beta: Float) throws -> SteelResidentSolver {
+            var options = SteelOptions()
+            options.frictionModel = .newtonFixedNormal
+            options.frictionAnchorBeta = beta
+            return try SteelResidentSolver(model: model, initialState: setup.compiled.initialState,
+                producer: setup.producer(), bodyTargets: setup.bodyTargets, worldOrigins: [.zero, .zero], options: options)
+        }
+        let point = try resident(beta: 0)
+        try point.run(steps: 1, dt: Self.dt)
+        XCTAssertNil(point.solver.externalPatchLeafSupport)
+        XCTAssertNil(point.solver.externalPatchBodyRadius)
+        XCTAssertNil(point.solver.compoundPatches)
+
+        let patch = try resident(beta: 0.2)
+        try patch.updateShapeMaterial(body: 0, slot: 1, world: 1, friction: 0.7)
+        try patch.run(steps: 1, dt: Self.dt)
+        let buffer = try XCTUnwrap(patch.solver.externalPatchLeafSupport)
+        let records = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        func at(_ w: Int, _ s: Int, _ field: Int) -> SIMD4<Float> {
+            records[2 * (w * patch.solver.externalPatchLeafStride + s) + field]
+        }
+        XCTAssertEqual(at(0, staticBody, 0).z, -0.05)
+        XCTAssertEqual(at(0, staticBody, 1).w, 0)
+        XCTAssertEqual(at(0, hull, 0).x, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(at(0, hull, 0).w, 0.3, accuracy: 1e-6)
+        XCTAssertEqual(at(0, sphere, 0), SIMD4(1, 0, 0, 0.2))
+        XCTAssertEqual(at(0, sphere, 1).x, 0.3)
+        XCTAssertEqual(at(0, box, 1).x, 0.4)
+        XCTAssertEqual(at(1, box, 1).x, 0.7)
+        XCTAssertEqual(Int(at(0, sphere, 1).z.bitPattern), 24 + sphere)
+        XCTAssertEqual(at(0, box, 1).w, 1)
+        XCTAssertEqual(at(0, box, 1).y, 1.2, accuracy: 1e-6)
+
+        try patch.updateShapeMaterial(body: 0, slot: 1, world: 1, friction: 0.5)
+        XCTAssertEqual(at(1, box, 1).x, 0.5)
+        XCTAssertEqual(at(0, box, 1).x, 0.4)
     }
 }

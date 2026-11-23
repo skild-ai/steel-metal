@@ -47,12 +47,15 @@ public enum ConvexNarrowPhase {
         case sphere
         case capsule
         case convexHull
+        case rectangularPlane
+        case cylinder, cone, ellipsoid
         case torus
     }
 
     public enum Algorithm: String, Equatable, Sendable {
         case mpr
         case gjk
+        case boxFeature
     }
 
     public enum Stage: String, Equatable, Sendable {
@@ -104,11 +107,15 @@ public enum ConvexNarrowPhase {
     }
 
     /// Shape dimensions are local-space dimensions. Capsules use the local Z axis.
-    /// Convex hull vertices must already be cooked and are bounded to 4...64 vertices.
+    /// Convex hull vertices must already be cooked and are bounded by the shared runtime hull vertex limit.
     public enum Shape: Sendable {
         case box(halfExtents: F3)
+        case rectangularPlane(halfExtents: SIMD2<Float>)
         case sphere(radius: Float)
         case capsule(radius: Float, halfHeight: Float)
+        case cylinder(radius: Float, halfHeight: Float, barrelRadius: Float = 0)
+        case cone(radius: Float, halfHeight: Float)
+        case ellipsoid(radii: F3)
         case convexHull(vertices: [F3])
 
         /// Present only so unsupported torus use fails explicitly rather than silently
@@ -118,8 +125,12 @@ public enum ConvexNarrowPhase {
         public var kind: ShapeKind {
             switch self {
             case .box: .box
+            case .rectangularPlane: .rectangularPlane
             case .sphere: .sphere
             case .capsule: .capsule
+            case .cylinder: .cylinder
+            case .cone: .cone
+            case .ellipsoid: .ellipsoid
             case .convexHull: .convexHull
             case .torus: .torus
             }
@@ -219,7 +230,7 @@ public enum ConvexNarrowPhase {
 
             let localQuery: LocalQuery
             if let standardMPRQuery {
-                localQuery = standardMPRQuery
+                localQuery = boxHullFeature(context) ?? standardMPRQuery
             } else {
                 switch solveGJK(
                     context: context,
@@ -240,7 +251,7 @@ public enum ConvexNarrowPhase {
                     // dilation, and require the corrected true-surface witness
                     // to satisfy the same finite/unit/projection contract as
                     // the Metal implementation.
-                    if let retry = boundedMPRFallback(
+                    if let retry = boxHullFeature(context) ?? boundedMPRFallback(
                         context: context,
                         maximumIterations: options.maximumIterations,
                         failedGJKUpperBound: 0,
@@ -251,7 +262,7 @@ public enum ConvexNarrowPhase {
                         throw Failure.didNotConverge(stage: .mpr)
                     }
                 case .didNotConverge(let upperBound):
-                    if let retry = boundedMPRFallback(
+                    if let retry = boxHullFeature(context) ?? boundedMPRFallback(
                         context: context,
                         maximumIterations: options.maximumIterations,
                         failedGJKUpperBound: upperBound,
@@ -330,7 +341,6 @@ private extension ConvexNarrowPhase {
     static let minimumVectorLengthSquared: Float = 1.0e-16
     static let mprNumericEpsilon: Float = 1.0e-16
     static let gjkSimplexEpsilon: Float = 1.0e-8
-    static let maximumHullVertices = 64
     static let maximumContacts = 5
     static let boxSupportDeadband: Float = 1.0e-10
     static let centeredBoxTieEpsilon: Float = 1.0e-6
@@ -339,6 +349,7 @@ private extension ConvexNarrowPhase {
         case box(F3)
         case sphere(Float)
         case capsule(radius: Float, halfHeight: Float)
+        case curved(BodyShape, F3)
         case hull(vertices: [F3], sourceCenter: F3, scale: Float)
 
         var center: F3 {
@@ -357,6 +368,7 @@ private extension ConvexNarrowPhase {
             case .box(let half): return max(half.x, max(half.y, half.z)) * 2
             case .sphere(let radius): return radius * 2
             case .capsule(let radius, let halfHeight): return 2 * (radius + halfHeight)
+            case let .curved(shape, size): return 2 * shape.curvedBoundingRadius(size: size)
             case .hull(_, _, let scale): return scale
             }
         }
@@ -364,7 +376,7 @@ private extension ConvexNarrowPhase {
         var isPolytope: Bool {
             switch self {
             case .box, .hull: true
-            case .sphere, .capsule: false
+            case .sphere, .capsule, .curved: false
             }
         }
 
@@ -396,6 +408,9 @@ private extension ConvexNarrowPhase {
                 result.z += direction.z >= 0 ? halfHeight : -halfHeight
                 return result
 
+            case let .curved(shape, size):
+                return shape.curvedSupport(direction: direction, size: size)
+
             case .hull(let vertices, _, _):
                 var best = vertices[0]
                 var bestDot = dot(best, direction)
@@ -423,6 +438,14 @@ private extension ConvexNarrowPhase {
         case .torus:
             throw Failure.unsupportedShape(operand: operand, kind: .torus)
 
+        case .rectangularPlane(let half):
+            guard half.x.isFinite && half.y.isFinite else {
+                throw Failure.nonFiniteParameter(operand: operand, parameter: .halfExtents)
+            }
+            guard half.min() >= 0 && half.max() > 0 else {
+                throw Failure.nonPositiveParameter(operand: operand, parameter: .halfExtents)
+            }
+            return .box(F3(half, 0))
         case .box(let half):
             guard isFinite(half) else {
                 throw Failure.nonFiniteParameter(operand: operand, parameter: .halfExtents)
@@ -441,7 +464,12 @@ private extension ConvexNarrowPhase {
             }
             return .sphere(radius)
 
-        case .capsule(let radius, let halfHeight):
+        case let .ellipsoid(radii):
+            guard isFinite(radii) else { throw Failure.nonFiniteParameter(operand: operand, parameter: .halfExtents) }
+            guard radii.min() > 0 else { throw Failure.nonPositiveParameter(operand: operand, parameter: .halfExtents) }
+            return .curved(.ellipsoid, radii)
+
+        case let .capsule(radius, halfHeight), let .cylinder(radius, halfHeight, _), let .cone(radius, halfHeight):
             guard radius.isFinite else {
                 throw Failure.nonFiniteParameter(operand: operand, parameter: .radius)
             }
@@ -454,10 +482,18 @@ private extension ConvexNarrowPhase {
             guard halfHeight >= 0 else {
                 throw Failure.negativeParameter(operand: operand, parameter: .halfHeight)
             }
+            if case let .cylinder(_, _, barrel) = shape {
+                guard barrel.isFinite else { throw Failure.nonFiniteParameter(operand: operand, parameter: .radius) }
+                guard barrel == 0 || barrel >= halfHeight else {
+                    throw Failure.negativeParameter(operand: operand, parameter: .radius)
+                }
+                return .curved(.cylinder, F3(radius, halfHeight, barrel))
+            }
+            if case .cone = shape { return .curved(.cone, F3(radius, halfHeight, 0)) }
             return .capsule(radius: radius, halfHeight: halfHeight)
 
         case .convexHull(let vertices):
-            let allowed = 4...maximumHullVertices
+            let allowed = 4...SceneCollider.maximumRawHullVertices
             guard allowed.contains(vertices.count) else {
                 throw Failure.invalidHullVertexCount(
                     operand: operand, actual: vertices.count, allowed: allowed)
@@ -634,6 +670,87 @@ private extension ConvexNarrowPhase {
             }
             return SupportVertex(pointB: pointB, delta: pointA - pointB)
         }
+    }
+
+    /// Certify a box face or edge when the hull support attains the surface
+    /// distance bound. Small objects can be completely inside a thick slab,
+    /// where a portal through its distant side is a poor penetration normal.
+    static func boxHullFeature(_ context: SupportContext) -> LocalQuery? {
+        let half: F3, hull: ValidatedShape, center: F3, rotation: Quat, boxFirst: Bool
+        switch (context.a, context.b) {
+        case (.box(let h), .hull):
+            (half, hull, center, rotation, boxFirst) = (h, context.b, context.positionB, context.orientationB, true)
+        case (.hull, .box(let h)):
+            let inverse = context.orientationB.inverse
+            (half, hull, center, rotation, boxFirst) = (h, context.a, inverse.act(-context.positionB), inverse, false)
+        default: return nil
+        }
+        func support(_ n: F3) -> F3 { center + rotation.act(hull.support(rotation.inverse.act(-n))) }
+        func witness(box: F3, point: F3, normal: F3, gap: Float) -> LocalQuery {
+            if boxFirst {
+                return LocalQuery(algorithm: .boxFeature, pointA: box, pointB: point, normal: normal, signedDistance: gap)
+            }
+            return LocalQuery(
+                algorithm: .boxFeature, pointA: context.positionB + context.orientationB.act(point),
+                pointB: context.positionB + context.orientationB.act(box),
+                normal: -context.orientationB.act(normal), signedDistance: gap)
+        }
+        let error = 8 * Float.ulpOfOne * (1 + simd_length(center) + simd_length(half) + hull.characteristicScale)
+        let side = F3(center.x < 0 ? -1 : 1, center.y < 0 ? -1 : 1, center.z < 0 ? -1 : 1)
+        for axis in 0..<3 {
+            let j = (axis + 1) % 3, k = (axis + 2) % 3
+            var normal = F3.zero
+            normal[axis] = side[axis]
+            let point = support(normal), gap = dot(normal, point) - half[axis]
+            // An interior support point at depth d contains a radius-d ball
+            // in the box. A smaller translation cannot free the hull, and
+            // translation by d along this face normal frees every vertex.
+            let clearance = min(half[j] - abs(point[j]), half[k] - abs(point[k]), half[axis] + dot(normal, point))
+            if clearance > max(-gap, 0) + error {
+                return witness(box: point - gap * normal, point: point, normal: normal, gap: gap)
+            }
+        }
+        // On a finite box edge the closest direction lies in the normal cone
+        // of its adjacent faces. Bisect between those faces, take a point on
+        // the bracketed hull segment, and check it against a fresh support.
+        for axis in 0..<3 {
+            let j = (axis + 1) % 3, k = (axis + 2) % 3
+            guard abs(abs(center[j]) - half[j]) <= hull.characteristicScale,
+                  abs(abs(center[k]) - half[k]) <= hull.characteristicScale else { continue }
+            var edge = F3.zero, low = F3.zero, high = F3.zero
+            low[j] = side[j]
+            high[k] = side[k]
+            edge[j] = half[j] * side[j]
+            edge[k] = half[k] * side[k]
+            var left = support(low), right = support(high)
+            guard (left[k] - edge[k]) * side[k] >= 0, (right[j] - edge[j]) * side[j] >= 0 else { continue }
+            for _ in 0..<18 {
+                let normal = simd_normalize(low + high), p = support(normal)
+                let slope = (p[k] - edge[k]) * side[k] * abs(normal[j]) - (p[j] - edge[j]) * side[j] * abs(normal[k])
+                if slope > 0 {
+                    low = normal
+                    left = p
+                } else {
+                    high = normal
+                    right = p
+                }
+            }
+            var segment = right - left, offset = left - edge
+            segment[axis] = 0
+            offset[axis] = 0
+            let squared = simd_length_squared(segment)
+            let t: Float = squared > 0 ? min(1, max(0, -dot(offset, segment) / squared)) : 0
+            let p = left + t * (right - left)
+            guard abs(p[axis]) < half[axis] - error else { continue }
+            edge[axis] = p[axis]
+            let delta = p - edge, gap = simd_length(delta)
+            guard gap > error, delta[j] * side[j] >= 0, delta[k] * side[k] >= 0 else { continue }
+            let normal = delta / gap
+            if abs(dot(normal, support(normal) - edge) - gap) <= error {
+                return witness(box: edge, point: p, normal: normal, gap: gap)
+            }
+        }
+        return nil
     }
 
     struct MPROverlap {

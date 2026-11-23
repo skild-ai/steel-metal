@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import simd
 import SteelCore
 
 /// When the resident loop runs collision detection (external producer only).
@@ -81,21 +82,25 @@ public struct SteelResidentState {
 /// `snapshot`/`restore`) each run as one GPU command, leave the other worlds
 /// bitwise untouched and never advance physics.
 public final class SteelResidentSolver {
-    public let model: SteelModel
-    public let options: SteelOptions
+    public var model: SteelModel { solver.model }
+    public internal(set) var options: SteelOptions
+
+    public func setIterations(_ count: Int) throws {
+        try setRuntimeIterations(count)
+    }
+
     public let device: MTLDevice
     public let failurePolicy: SteelResidentFailurePolicy
     /// GPU seconds of the last submitted command.
     public private(set) var lastGPUTime: Double = 0
     let solver: SteelMetalSolver
     private let producer: RigidContactMetalProducer?
-    private let preparation: SteelDeviceContactPreparation?
+    let preparation: SteelDeviceContactPreparation?
     /// Per-world contact failure isolation (producer only).
-    private let contactGuard: SteelResidentContactGuard?
+    let contactGuard: SteelResidentContactGuard?
+    var stickyLegacyCapacity: [UInt32] = []
     /// Publishes motion to the producer (or, built-in, the body poses).
     private let publication: SteelDeviceMotionPublication
-    /// Publishes the body poses; the same object as `publication` when built-in.
-    private let poses: SteelDeviceMotionPublication
     private let bodyPositions, bodyRotations: MTLBuffer
     private let ops: SteelResidentWorldOps
     private let resetQ, resetQd: MTLBuffer
@@ -212,8 +217,13 @@ public final class SteelResidentSolver {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
         try initialState.validateInput(for: model)
-        self.model = model
         self.options = options
+        if let cap = options.speculativeContactGapMax, let producer {
+            guard let predictive = producer as? RigidPredictiveContactProducer else {
+                throw SteelConfigurationError.unsupported("the selected collision producer cannot predict witness motion")
+            }
+            try predictive.setRigidPredictionGap(cap)
+        }
         self.producer = producer
         self.device = device
         self.failurePolicy = failurePolicy
@@ -234,12 +244,6 @@ public final class SteelResidentSolver {
         }
         bodyPositions = try zeros(model.bodyCount * 16, "body positions")
         bodyRotations = try zeros(model.bodyCount * 16, "body rotations")
-        let unused = try zeros(model.bodyCount * 16, "unused velocities")
-        let ownPoses = try SteelDeviceMotionPublication(
-            solver: solver, bodyTargets: Array(0..<model.bodyCount),
-            worldOrigins: Array(repeating: .zero, count: model.worldCount),
-            positions: bodyPositions, rotations: bodyRotations, linear: unused, angular: unused)
-        poses = ownPoses
         if let producer {
             let target = try producer.prepareRigidMotionTarget()
             let bodyTargets = bodyTargets ?? []
@@ -252,11 +256,16 @@ public final class SteelResidentSolver {
                 linear: target.linearVelocities, angular: target.angularVelocities,
                 prescribedMotion: model.kinematicRotations)
             preparation = try SteelDeviceContactPreparation(solver: solver)
+            solver.residentContactPreparation = preparation
             contactGuard = try SteelResidentContactGuard(
                 solver: solver,
                 producerFailures: try producer.rigidContactWorldFailures(worlds: model.worldCount))
         } else {
-            publication = ownPoses
+            let unused = try zeros(model.bodyCount * 16, "unused velocities")
+            publication = try SteelDeviceMotionPublication(
+                solver: solver, bodyTargets: Array(0..<model.bodyCount),
+                worldOrigins: Array(repeating: .zero, count: model.worldCount),
+                positions: bodyPositions, rotations: bodyRotations, linear: unused, angular: unused)
             preparation = nil
             contactGuard = nil
         }
@@ -287,6 +296,68 @@ public final class SteelResidentSolver {
             coordinatesPerWorld: model.coordCount / model.worldCount,
             dofsPerWorld: model.dofCount / model.worldCount,
             bodiesPerWorld: model.bodyCount / model.worldCount, worldCount: model.worldCount)
+    }
+
+    /// Stable, writable float32 view of world-frame force xyz and torque xyz at each body COM.
+    /// The view is world-major with six floats per body. Observe the ownership rules for controls.
+    public func bodyWrenchControl() -> (buffer: MTLBuffer, offset: Int) {
+        solver.readsBodyWrenches = true
+        return (solver.bControls, 3 * model.dofCount * MemoryLayout<Float>.stride)
+    }
+
+    /// A local collision shape's live friction and restitution. Slot zero selects a body's first
+    /// collider. Body -1 selects static colliders (the built-in ground comes first). Unspecified
+    /// fields persist.
+    public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil,
+                                    friction: Float? = nil, restitution: Float? = nil) throws {
+        try checkUsable("shape material update")
+        try steelValidateContactMaterial(friction: friction, restitution: restitution)
+        let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
+        guard body >= -1, body < model.bodyCount / model.worldCount,
+              worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
+            throw SteelConfigurationError.unsupported("invalid body or world for shape material")
+        }
+        if let producer {
+            guard let editor = producer as? RigidContactMaterialEditing else {
+                throw SteelConfigurationError.unsupported("this collision producer has no live material input")
+            }
+            let collider = try model.editedCollider(body: body, slot: slot)
+            let shapes = Set(collider.leaves)
+            try editor.setRigidContactMaterial(shapes: shapes, worlds: world.map { Set([$0]) },
+                                               friction: friction, restitution: restitution)
+            if let friction { solver.updatePatchLeafFriction(friction, shapes: shapes, worlds: worlds) }
+            solver.updateReductionMaterial(shapes: shapes, worlds: worlds, friction: friction, restitution: restitution)
+            solver.finishShapeEdit(.material(collider.source), worlds: worlds, body: body)
+        } else {
+            try solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+        }
+    }
+
+    public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
+        try checkUsable("link frame update")
+        try solver.updateLinkFrames(bodies, update)
+        try submit { command in
+            let encoder = try computeEncoder(command)
+            encodePoses(into: encoder)
+            encoder.endEncoding()
+        }
+    }
+
+    public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {
+        try checkUsable("joint DOF update")
+        try solver.updateJointDOFs(dofs, update)
+    }
+
+    /// Replace the mass and principal moments of selected bodies between completed runs.
+    public func setBodyInertia(_ bodies: [Int], mass: Float, inertia: SIMD3<Float>) throws {
+        try checkUsable("body inertia update")
+        try solver.setBodyInertia(bodies, mass: mass, inertia: inertia)
+    }
+
+    /// Change gravity after pending runs have completed, keeping every world's state and controls.
+    public func setWorldGravity(_ vectors: [SIMD3<Float>]) throws {
+        try checkUsable("gravity update")
+        try solver.setWorldGravity(vectors)
     }
 
     /// True when an external contact producer supplies the contacts.
@@ -328,7 +399,9 @@ public final class SteelResidentSolver {
     private func completeRuns() throws {
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
-            guard errorBits == 0 else {
+            if errorBits & 16 != 0 { stickyLegacyCapacity = .init(repeating: 8, count: model.worldCount + 1) }
+            let fatal = solver.capacity.constraintFamilies == nil || solver.articulatedTorsionK != nil ? errorBits : errorBits & ~UInt32(16)
+            guard fatal == 0 else {
                 failure = SteelMetalRunError.invalidContactBuffers(
                     "resident contact preparation failed (bits \(errorBits): "
                         + "\(producer?.rigidContactFailure().map { "\($0)" } ?? preparation.producerFailure)); restore state"
@@ -341,6 +414,7 @@ public final class SteelResidentSolver {
                 throw failure!
             }
         }
+        try solver.checkTorsionStatus()
         try applyFailurePolicy()
     }
 
@@ -372,8 +446,8 @@ public final class SteelResidentSolver {
 
     /// Publish motion (to the producer, if any) and the body poses.
     private func encodePoses(into encoder: MTLComputeCommandEncoder, time: Double? = nil) {
-        publication.encode(into: encoder, time: time ?? solver.simulationTime)
-        if poses !== publication { poses.encode(into: encoder) }
+        publication.encode(into: encoder, time: time ?? solver.simulationTime,
+            localPoses: producer == nil ? nil : (bodyPositions, bodyRotations))
     }
 
     private func computeEncoder(_ command: MTLCommandBuffer) throws -> MTLComputeCommandEncoder {
@@ -455,9 +529,13 @@ public final class SteelResidentSolver {
     /// with their solver history cleared and failure flags dropped. Controls
     /// are not touched. Does not advance physics; body poses are refreshed.
     public func reset(worlds: [Int]) throws {
+        try reset(worlds: worlds, global: worlds.count == model.worldCount)
+    }
+
+    private func reset(worlds: [Int], global: Bool) throws {
         try checkUsable("reset")
         try checkWorlds(worlds, "reset")
-        guard !worlds.isEmpty else { return }
+        guard !worlds.isEmpty else { clearConstraintFlags([], global: global); return }
         let mask = try maskBuffer(worlds)
         try submit { command in
             let encoder = try computeEncoder(command)
@@ -467,13 +545,14 @@ public final class SteelResidentSolver {
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
+        clearConstraintFlags(worlds, global: global)
         afterWrite(restored: worlds)
     }
 
     /// `reset(worlds:)` with a Newton-layout mask (`world_count + 1` entries,
     /// or `world_count`).
     public func reset(worldMask: [Bool]) throws {
-        try reset(worlds: try worlds(fromMask: worldMask))
+        try reset(worlds: worlds(fromMask: worldMask), global: worldMask.count > model.worldCount && worldMask.last == true)
     }
 
     /// Newton's `SolverSteel.reset(state, world_mask)`: clear the solver
@@ -483,7 +562,8 @@ public final class SteelResidentSolver {
     public func resetHistory(worldMask: [Bool]) throws {
         try checkUsable("history reset")
         let worlds = try worlds(fromMask: worldMask)
-        guard !worlds.isEmpty else { return }
+        let global = worldMask.count > model.worldCount && worldMask.last == true
+        guard !worlds.isEmpty else { clearConstraintFlags([], global: global); return }
         let mask = try maskBuffer(worlds)
         try submit { command in
             let encoder = try computeEncoder(command)
@@ -492,6 +572,7 @@ public final class SteelResidentSolver {
                 stamp: solver.stepCounter, consumeMask: false, into: encoder)
             encoder.endEncoding()
         }
+        clearConstraintFlags(worlds, global: global)
         if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
     }
 
@@ -625,6 +706,7 @@ public final class SteelResidentSolver {
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
+        solver.invalidateObservations(worlds: targets)
         for w in targets { failed[w] = failed[source] }
     }
 
@@ -695,6 +777,7 @@ public final class SteelResidentSolver {
             encoder.endEncoding()
         }
         solver.simulationTime = restoreTime
+        solver.invalidateObservations(worlds: targets)
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
         if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
@@ -883,7 +966,7 @@ public final class SteelResidentSolver {
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
                         contactInterval: interval, reusesContacts: !collides && producer != nil,
-                        contacts: stepContacts)
+                        posesPublished: collides, contacts: stepContacts)
                     last.endEncoding()
                 } catch {
                     // Without a stage callback encodeStep retains this encoder.
@@ -968,12 +1051,18 @@ public final class SteelResidentSolver {
                 contactPairCapacityExceeded: contactBits & SteelResidentContactGuard.pairCapacityBit != 0,
                 producerFailure: contactBits & SteelResidentContactGuard.producerFailureBit != 0)
         }
-        guard !lastRunFailures.isEmpty else { return }
-        let worlds = lastRunFailures.map(\.world)
+        for failure in lastRunFailures where failure.rowCapacityExceeded || failure.contactsIncomplete {
+            if stickyLegacyCapacity.isEmpty { stickyLegacyCapacity = .init(repeating: 0, count: model.worldCount + 1) }
+            stickyLegacyCapacity[failure.world] |= 8
+        }
+        let deferCapacityErrors = solver.capacity.constraintFamilies != nil && solver.articulatedTorsionK == nil
+        let failures = deferCapacityErrors ? lastRunFailures.filter(\.nonFinite) : lastRunFailures
+        guard !failures.isEmpty else { return }
+        let worlds = failures.map(\.world)
         switch failurePolicy {
         case .strict:
             for w in worlds { failed[w] = true }
-            if lastRunFailures.contains(where: \.rowCapacityExceeded) {
+            if !deferCapacityErrors && failures.contains(where: \.rowCapacityExceeded) {
                 throw SteelMetalRunError.rowCapacityExceeded(
                     (0..<model.worldCount).map { w in
                         SteelRowCapacityUsage(
@@ -981,8 +1070,8 @@ public final class SteelResidentSolver {
                             demanded: Int(status[w * 4]), emitted: Int(status[w * 4 + 1]))
                     })
             }
-            let contactFailures = lastRunFailures.filter(\.contactsIncomplete)
-            if !contactFailures.isEmpty {
+            let contactFailures = failures.filter(\.contactsIncomplete)
+            if !deferCapacityErrors && !contactFailures.isEmpty {
                 throw SteelResidentError.contactsIncomplete(contactFailures)
             }
             throw SteelMetalRunError.nonFiniteState(worlds: worlds)
@@ -1002,6 +1091,12 @@ public final class SteelResidentSolver {
     }
 
     /// Number of sleeping articulations after a completed run.
+    /// Body flags in world-major order after the last submitted step completes.
+    public func bodyAwake() throws -> [Bool] {
+        try synchronize()
+        return solver.bodyAwake
+    }
+
     public var sleepingArticulationCount: Int { solver.sleepingArticulationCount }
 
     /// Closures broken so far (all worlds).

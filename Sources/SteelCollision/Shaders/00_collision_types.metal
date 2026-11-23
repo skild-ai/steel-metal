@@ -13,8 +13,12 @@ using namespace metal;
 #define SHAPE_BOX 0u
 #define SHAPE_SPHERE 1u
 #define SHAPE_TORUS 2u
+#define SHAPE_PLANE 5u
 #define SHAPE_CAPSULE 3u
 #define SHAPE_HULL 4u
+#define SHAPE_CYLINDER 6u
+#define SHAPE_CONE 7u
+#define SHAPE_ELLIPSOID 8u
 // A centered standalone round primitive keeps its contact anchor as a
 // world-space offset from the body origin so it can roll freely. Offset
 // compound colliders use body-local anchors so they rotate with their owner.
@@ -93,6 +97,8 @@ inline float combine_restitution(float a, float b, uint mode) {
 // ----------------------------------------------------------------------------
 struct CollisionParams {
     float dt;              // speculative look-ahead of the query, seconds
+    float predictiveMax;
+    float defaultShapeGap;
     float collisionMargin; // scene contact margin, metres
     float queryMargin;     // extra resting band kept for the solver, metres
     float cellSize;        // spatial-hash cell edge
@@ -112,14 +118,14 @@ struct CollisionParams {
 
 // ----------------------------------------------------------------------------
 // Narrow-phase output: one manifold per broad-phase pair, in pair order.
-// Anchors are relative to each owner body: body-local, or a world-space
+// Support anchors are relative to each owner body: body-local, or a world-space
 // offset from the body origin when the MANIFOLD_ROUND_* flag is set.
 // ----------------------------------------------------------------------------
 struct ContactManifold {
     uint4 header;                 // bodyA, bodyB, contact count, anchor flags
     uint4 colliders;              // colliderA, colliderB, 0, 0
     float4 normalFriction;        // world normal A -> B, dynamic friction
-    float4 material;              // static friction, 0, 0, 0
+    float4 material;              // static friction, thickness A, thickness B, 0
     float4 anchorA[MAX_CONTACTS]; // xyz anchor, w = feature id bits
     float4 anchorB[MAX_CONTACTS];
 };

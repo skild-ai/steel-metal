@@ -4,7 +4,8 @@ import simd
 // layouts retain the ordinary solver, whose row blocks carry global indices.
 func steelSupportsContactTreeLayout(_ model: SteelModel) -> Bool {
     guard model.worldCount > 0, model.articulationCount > 0,
-        model.articulationCount % model.worldCount == 0
+        model.articulationCount % model.worldCount == 0,
+        !model.bodyMotionParameters.contains(where: { $0.w != 0 })
     else { return false }
     let width = model.articulationCount / model.worldCount
     var free = 0

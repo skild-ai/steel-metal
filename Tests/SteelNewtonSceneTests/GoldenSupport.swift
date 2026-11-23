@@ -228,13 +228,6 @@ func compare(
 
 enum Backend: String { case cpu = "CPU", metal = "Metal serial" }
 
-/// What a replay does at a golden's reset event.
-enum ResetHandling {
-    /// Write the initial joint state of the reset worlds back, keep all solver history. Steel has no
-    /// masked history reset; Newton's skipped-reset leak is 1e-6 m (RESET.md), below tolerance.
-    case writeStateOnly
-}
-
 /// Steps a compiled scene for `steps` steps on one backend and records every row in Newton layout,
 /// applying the golden's reset events.
 func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], backend: Backend) throws -> Trajectory {
@@ -260,6 +253,7 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
             try solver.stepChecked(&state, dt: dt)
             for e in events where e.after_step == k && e.type == "reset" {
                 compiled.write(newtonJointQ: initialQ, jointQd: initialQd, into: &state, worlds: Set(e.worlds))
+                try solver.resetHistory(worldMask: (0..<compiled.worldCount).map(e.worlds.contains))
             }
             record()
         }
@@ -275,6 +269,7 @@ func replay(_ compiled: CompiledScene, steps: Int, events: [GoldenMeta.Event], b
             for e in events where e.after_step == k && e.type == "reset" {
                 compiled.write(newtonJointQ: initialQ, jointQd: initialQd, into: &state, worlds: Set(e.worlds))
                 solver.upload(state)
+                try solver.resetHistory(worldMask: (0..<compiled.worldCount).map(e.worlds.contains))
             }
             record()
         }

@@ -11,6 +11,7 @@ extension SteelModel {
             let range = Int(articulationJointStart[art])..<Int(articulationJointStart[art + 1])
             guard
                 range.allSatisfy({ j in
+                    if jointIsPrescribed(j) { return false }
                     let t = jointType[j]
                     return t == SteelJointType.fixed.rawValue || t == SteelJointType.revolute.rawValue
                         || t == SteelJointType.prismatic.rawValue
@@ -70,6 +71,7 @@ extension SteelCPUSolver {
         let work = scalarDriftWorkspace!
         var sample = state
         sample.appliedTau = Array(repeating: 0, count: model.dofCount)
+        sample.bodyWrenches = []
         sample.qd = velocity
         work.qdWork = velocity
         work.forwardKinematics(sample)

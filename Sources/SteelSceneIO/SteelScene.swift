@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// A scene folder (`scene.json` + `scene.bin`) as Newton exports it for steel-webgpu, decoded and
 /// validated. See Documentation/SceneFormat.md.
@@ -30,6 +31,21 @@ public struct SteelScene: Sendable {
     public var substepDuration: Double { 1 / document.fps / Double(document.substeps) }
 
     /// The collision hull of shape `index`, or nil for a plane.
+    /// Old scene folders stored a sampled outline. Their circular end radius and axial
+    /// length survive in the vertices. Current exports store all three dimensions explicitly.
+    public func curvedScale(ofShape i: Int) -> SIMD3<Double>? {
+        let shape = shapes[i]
+        guard shape.geoType == .cylinder || shape.geoType == .cone || shape.geoType == .ellipsoid else { return nil }
+        if let scale = shape.scale { return scale.simd }
+        guard let hull = hull(ofShape: i), !hull.vertices.isEmpty else { return nil }
+        var half = SIMD3<Float>.zero, radius: Float = 0
+        for v in hull.vertices {
+            half = simd_max(half, abs(v))
+            radius = max(radius, simd_length(SIMD2(v.x, v.y)))
+        }
+        return shape.geoType == .ellipsoid ? SIMD3<Double>(half) : SIMD3(Double(radius), Double(half.z), 0)
+    }
+
     public func hull(ofShape index: Int) -> SceneConvexHull? { shapeHull[index].map { hulls[$0] } }
 
     /// Loads a scene folder. `url` may also point at the folder's `scene.json`.
