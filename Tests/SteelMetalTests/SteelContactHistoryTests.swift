@@ -7,7 +7,7 @@ final class SteelContactHistoryTests: XCTestCase {
     /// value formerly reserved to mean that a row stores no impulse.
     func testHashCollisionsAndGenerationsKeepExactIdentities() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let source = try SteelShaderResources.source("ContactHistory") + """
+        let source = try SteelShaderResources.source("Shared/ContactHistory") + """
 
         kernel void check_history(device atomic_uint* words [[buffer(0)]], device uint* result [[buffer(1)]]) {
             ContactHistoryTable table{words, words + 8, 4, 3};

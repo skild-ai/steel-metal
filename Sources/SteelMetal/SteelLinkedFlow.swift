@@ -86,7 +86,7 @@ final class SteelLinkedFlow {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
         var source = ""
-        for name in ["steel", "steel_linked_dynamics", "steel_linked_flow"] {
+        for name in ["Serial/Solver", "Serial/LinkedDynamics", "Serial/LinkedFlow"] {
             source += try SteelShaderResources.source(name) + "\n"
         }
         let options = MTLCompileOptions()

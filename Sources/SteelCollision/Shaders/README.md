@@ -1,25 +1,26 @@
 # SteelCollision shaders
 
-`CollisionShaderLibrary` concatenates every `.metal` file here in filename order into one
-translation unit, prepends one `#include <metal_stdlib>`, appends `static_assert`s that tie the
-struct layouts to their Swift mirrors (`Metal/CollisionGPUTypes.swift`), and compiles it at
-runtime with fast math. Each file keeps its own include so it reads standalone; later files use
-what earlier files declare, so the numeric prefixes are the assembly order.
+`CollisionShaderLibrary` concatenates the `.metal` files listed in
+`CollisionShaderLibrary.orderedSourceFiles` into one translation unit, prepends
+one `#include <metal_stdlib>`, appends `static_assert`s that tie the struct
+layouts to their Swift mirrors (`Metal/CollisionGPUTypes.swift`), and compiles
+it at runtime with fast math. Each file keeps its own include so it reads
+standalone; later files use what earlier files declare.
 
 | File | Concern | Kernels |
 | --- | --- | --- |
-| `00_collision_types.metal` | Shared constants, quaternion and finiteness helpers, `CollisionParams`, `ContactManifold`, convex hull records, support-query types, counter slots | none |
-| `10_scan.metal` | Exclusive prefix scan over `uint` (blocks, block sums, offsets) | `scan_blocks`, `scan_block_sums`, `scan_add_offsets` |
-| `20_broadphase_grid.metal` | Spatial hash of broad-phase items, group/world/exclusion rules, deterministic pair generation | `bp_count`, `bp_scatter`, `bp_rank_cells`, `bp_count_pairs`, `bp_emit_pairs`, `bp_finalize_pairs` |
-| `21_broadphase_hierarchy.metal` | Expansion of compound-body proxy pairs into collider pairs (body-local sphere BVH) | `bp_count_hierarchy_pairs`, `bp_emit_hierarchy_pairs`, `bp_finalize_hierarchy_pairs` |
-| `30_box_features.metal` | Oriented-box SAT with speculative band, face clipping, supporting edges, segment closest points | none |
-| `31_support_mapping.metal` | Support functions of box, sphere, capsule and hull; MPR (with enlargement) and GJK | none |
-| `32_polyhedral_manifold.metal` | Polygon faces and edges of boxes and hulls, reference/incident clipping, manifold reduction, edge contacts | none |
-| `33_polyhedral_separation.metal` | Complete polyhedral SAT witness (certified fallback), enlarged-portal support gap, query statistics | none |
-| `34_round_shapes.metal` | Segment closest point, torus frame and spine projection | none |
-| `40_pair_contacts.metal` | One contact routine per pair family: hull, capsule, torus, sphere, box | none |
-| `41_narrowphase.metal` | Pair context, manifold writing, the two narrow-phase kernels | `np_collide_analytic`, `np_collide_convex` |
-| `50_contact_export.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |
+| `CollisionTypes.metal` | Shared constants, quaternion and finiteness helpers, `CollisionParams`, `ContactManifold`, convex hull records, support-query types, counter slots | none |
+| `Scan.metal` | Exclusive prefix scan over `uint` (blocks, block sums, offsets) | `scan_blocks`, `scan_block_sums`, `scan_add_offsets` |
+| `BroadPhaseGrid.metal` | Spatial hash of broad-phase items, group/world/exclusion rules, deterministic pair generation | `bp_count`, `bp_scatter`, `bp_rank_cells`, `bp_count_pairs`, `bp_emit_pairs`, `bp_finalize_pairs` |
+| `BroadPhaseHierarchy.metal` | Expansion of compound-body proxy pairs into collider pairs (body-local sphere BVH) | `bp_count_hierarchy_pairs`, `bp_emit_hierarchy_pairs`, `bp_finalize_hierarchy_pairs` |
+| `BoxFeatures.metal` | Oriented-box SAT with speculative band, face clipping, supporting edges, segment closest points | none |
+| `SupportMapping.metal` | Support functions of box, sphere, capsule and hull; MPR (with enlargement) and GJK | none |
+| `PolyhedralManifold.metal` | Polygon faces and edges of boxes and hulls, reference/incident clipping, manifold reduction, edge contacts | none |
+| `PolyhedralSeparation.metal` | Complete polyhedral SAT witness (certified fallback), enlarged-portal support gap, query statistics | none |
+| `RoundShapes.metal` | Segment closest point, torus frame and spine projection | none |
+| `PairContacts.metal` | One contact routine per pair family: hull, capsule, torus, sphere, box | none |
+| `NarrowPhase.metal` | Pair context, manifold writing, the two narrow-phase kernels | `np_collide_analytic`, `np_collide_convex` |
+| `ContactExport.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |
 
 Dispatch order of one detection (`RigidContactGPUProducer.encodeDetection`):
 

@@ -187,7 +187,7 @@ final class SteelResidentWorldOps {
     ) throws {
         let device = solver.device
         let library = try SteelShaderResources.library(
-            device: device, source: SteelShaderResources.source("steel_resident"), options: nil)
+            device: device, source: SteelShaderResources.source("Serial/Resident"), options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw SteelMetalRunError.invalidContactBuffers("missing resident kernel \(name)")

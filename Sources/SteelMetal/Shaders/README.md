@@ -1,10 +1,10 @@
 # Steel Metal scheduling metadata
 
-`steel.metal` is specialized for row capacity and articulation block width by
+`Serial/Solver.metal` is specialized for row capacity and articulation block width by
 `SteelMetalSolver`. The world solve (`steel_gs_solve`) keeps one world's
 velocities in bounded threadgroup storage, one SIMD group per world, or in
 private storage, one lane per world, for packed narrow worlds. The propagation
-sweep (`steel_propagation.metal`) keeps them in device memory.
+sweep (`Serial/Propagation.metal`) keeps them in device memory.
 
 External contact slots hold the persistent feature slot of each witness (0–7).
 Geometry decides on the GPU whether to emit wrench rows or all point witnesses.
@@ -46,8 +46,8 @@ and explicitly configured contact regularization participate in the comparison.
 
 Full and per-world resets clear the adaptive interval and failure status;
 a plain state upload preserves solver history unless explicitly reset.
-`steel_linked_dynamics` and `steel_linked_flow` compile with the common prelude of
-`steel.metal` and use private per-thread scratch, one thread per articulation.
+`Serial/LinkedDynamics.metal` and `Serial/LinkedFlow.metal` compile with the common prelude of
+`Serial/Solver.metal` and use private per-thread scratch, one thread per articulation.
 Kinetic ABA includes authored armature, not the
 numerical diagonal loading retained in force/contact response factors.
 
