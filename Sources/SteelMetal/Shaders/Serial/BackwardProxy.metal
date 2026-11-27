@@ -1,0 +1,425 @@
+#include <metal_stdlib>
+using namespace metal;
+constant int N = PROXY_DOFS;
+
+// Local linearization in generalized tangent coordinates. N is the number of
+// moving DOFs in a replica. All snapshots belong to one held control interval.
+struct Config {
+    uint worlds, bodies, probes, maxRows;
+    float duration, dt, band, friction;
+    float4 center, halfSize; // halfSize.w = 0 for a horizontal plane
+};
+struct Probe {
+    float4 pointRadius;
+    uint body;
+    float share;
+    uint2 padding;
+};
+struct Sample {
+    float4 normalGap, velocityMass;
+    float load;
+    float tangentMass, share; // in the existing padding before impulse
+    float4 impulse;           // accumulated world impulse xyz, latest substep impulse norm in w
+};
+struct Pose {
+    float4 p, q;
+};
+struct Observed {
+    int4 ids;
+    float4 direction, pointA, pointB;
+};
+
+inline void inverse_mass(device const float* L, thread float* x) {
+    for (int k = N - 1; k >= 0; --k) {
+        x[k] /= L[k * N + k];
+        for (int j = 0; j < k; ++j)
+            x[j] -= L[k * N + j] * x[k];
+    }
+    for (int k = 0; k < N; ++k) {
+        for (int j = 0; j < k; ++j)
+            x[k] -= L[k * N + j] * x[j];
+        x[k] /= L[k * N + k];
+    }
+}
+
+kernel void proxy_factors(constant Config& c [[buffer(0)]],
+                          device const float* live [[buffer(1)]],
+                          device const int4* block [[buffer(2)]],
+                          device float* saved [[buffer(3)]],
+                          uint id [[thread_position_in_grid]]) {
+    uint w = id / (N * N);
+    if (w >= c.worlds)
+        return;
+    int row = (id / N) % N, col = id % N;
+    int4 b = block[w * N + row];
+    saved[id] = (col >= b.y && col < b.y + b.z) ? live[b.x + (row - b.y) * b.z + col - b.y] : 0;
+}
+
+// Local PD slopes at the first state. Scalar finite-effort drives are
+// approximated with a clipped PD law. Unactuated rotational bases have no gains.
+kernel void proxy_drives(constant Config& c [[buffer(0)]],
+                         device const float* params [[buffer(1)]],
+                         device const float* ctrl [[buffer(2)]],
+                         device const float* q [[buffer(3)]],
+                         device const float* v [[buffer(4)]],
+                         device const int* coord [[buffer(5)]],
+                         device float2* gain [[buffer(6)]],
+                         uint i [[thread_position_in_grid]]) {
+    uint total = c.worlds * N;
+    if (i >= total)
+        return;
+    float2 k = float2(params[total + i], params[2 * total + i]);
+    if (coord[i] < 0)
+        k = 0;
+    else {
+        float requested = k.x * (ctrl[i] - q[coord[i]] - c.dt * v[i]) + k.y * (ctrl[total + i] - v[i]);
+        if (abs(requested) >= abs(params[3 * total + i]))
+            k = 0;
+    }
+    gain[i] = k;
+}
+
+// Distance and world-space outward normal at a spherical probe center.
+inline float4 terrain(float3 point, constant Config& c) {
+    if (c.halfSize.w == 0)
+        return float4(0, 0, 1, point.z - c.center.z);
+    float3 local = point - c.center.xyz;
+    float3 d = abs(local) - c.halfSize.xyz;
+    float3 s = select(float3(1), float3(-1), local < 0);
+    float3 outside = max(d, 0.0f);
+    float dist = length(outside);
+    if (dist > 0)
+        return float4(s * outside / dist, dist);
+    uint k = d.x >= d.y && d.x >= d.z ? 0 : (d.y >= d.z ? 1 : 2);
+    float3 n = 0;
+    n[k] = s[k];
+    return float4(n, d[k]);
+}
+
+kernel void proxy_probes(constant Config& c [[buffer(0)]],
+                         device const Probe* sites [[buffer(1)]],
+                         device const Pose* poses [[buffer(2)]],
+                         device const float4* origin [[buffer(3)]],
+                         device const int* arts [[buffer(4)]],
+                         device const int* bodyJoint [[buffer(5)]],
+                         device const int* ancestor [[buffer(6)]],
+                         device const int* starts [[buffer(7)]],
+                         device const packed_float3* motion [[buffer(8)]],
+                         device const float* vhat [[buffer(9)]],
+                         device const float* L [[buffer(10)]],
+                         device float4* jac [[buffer(11)]],
+                         device Sample* samples [[buffer(12)]],
+                         uint id [[thread_position_in_grid]]) {
+    if (id >= c.worlds * c.probes)
+        return;
+    uint w = id / c.probes;
+    Probe site = sites[id % c.probes];
+    uint body = w * c.bodies + site.body;
+    Pose pose = poses[body];
+    float3 local = site.pointRadius.xyz;
+    float3 point = pose.p.xyz + local + 2 * cross(pose.q.xyz, cross(pose.q.xyz, local) + pose.q.w * local);
+    float3 arm = point - origin[arts[bodyJoint[body]]].xyz;
+    float4 ng = terrain(point, c);
+    ng.w -= site.pointRadius.w;
+    float3 u = 0;
+    float normalJ[N] = {};
+    float2 tangentJ[N] = {};
+    float3 axis = abs(ng.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
+    float3 t1 = normalize(cross(ng.xyz, axis)), t2 = cross(ng.xyz, t1);
+    device float4* J = jac + id * N;
+    for (int d = 0; d < N; ++d)
+        J[d] = 0;
+    for (int j = bodyJoint[body]; j >= 0; j = ancestor[j]) {
+        for (int d = starts[j]; d < starts[j + 1]; ++d) {
+            float3 col = float3(motion[2 * d]) + cross(float3(motion[2 * d + 1]), arm);
+            J[d - w * N] = float4(col, 0);
+            normalJ[d - w * N] = dot(ng.xyz, col);
+            tangentJ[d - w * N] = float2(dot(t1, col), dot(t2, col));
+            u += col * vhat[d];
+        }
+    }
+    device const float* factor = L + w * N * N;
+    inverse_mass(factor, normalJ);
+    float mobility = 0;
+    for (int d = 0; d < N; ++d)
+        mobility += dot(ng.xyz, J[d].xyz) * normalJ[d];
+    samples[id].normalGap = ng;
+    samples[id].velocityMass = float4(u, mobility > 1e-8f ? site.share / mobility : 0);
+    // Whiten both tangent Jacobian rows with the same inverse-mass factor.
+    // Their Gram matrix is the 2x2 tangential contact mobility.
+    float xx = 0, xy = 0, yy = 0;
+    for (int k = N - 1; k >= 0; --k) {
+        float2 z = tangentJ[k] / factor[k * N + k];
+        for (int j = 0; j < k; ++j)
+            tangentJ[j] -= factor[k * N + j] * z;
+        xx += z.x * z.x;
+        xy += z.x * z.y;
+        yy += z.y * z.y;
+    }
+    float maxMobility = 0.5f * (xx + yy + length(float2(xx - yy, 2 * xy)));
+    samples[id].tangentMass = maxMobility > 0 ? 1.0f / maxMobility : 0;
+    samples[id].share = site.share;
+    samples[id].load = 0;
+    samples[id].impulse = 0;
+}
+
+kernel void proxy_load(constant Config& c [[buffer(0)]],
+                       device const Probe* sites [[buffer(1)]],
+                       device const Observed* rows [[buffer(2)]],
+                       device const int* count [[buffer(3)]],
+                       device const int* type [[buffer(4)]],
+                       device const float* lambda [[buffer(5)]],
+                       device Sample* samples [[buffer(6)]],
+                       device const int* parent [[buffer(7)]],
+                       uint id [[thread_position_in_grid]]) {
+    if (id >= c.worlds * c.probes)
+        return;
+    uint w = id / c.probes;
+    Probe p = sites[id % c.probes];
+    int body = int(w * c.bodies + p.body);
+    float load = 0;
+    float3 impulse = 0;
+    for (int i = 0; i < count[w]; ++i) {
+        uint r = w * c.maxRows + i;
+        if (type[r] != 0 && type[r] != 2)
+            continue;
+        int localNormal = type[r] == 2 ? parent[r] : i;
+        if (localNormal < 0 || localNormal >= count[w])
+            continue;
+        int2 sides = rows[w * c.maxRows + uint(localNormal)].ids.xy;
+        float sign = sides.x == body ? 1 : (sides.y == body ? -1 : 0);
+        float3 value = sign * lambda[r] * rows[r].direction.xyz;
+        impulse += value;
+        if (type[r] == 0)
+            load += max(0.0f, dot(value, samples[id].normalGap.xyz));
+    }
+    samples[id].load += p.share * load;
+    samples[id].impulse = float4(samples[id].impulse.xyz + p.share * impulse, p.share * length(impulse));
+}
+
+// Returns the pullback to (relative velocity, signed gap) of the surrogate
+// impulse. Its normal channel is also available to an impact/support reward.
+inline float4 contact_pullback(Sample s, thread const Config& c, float3 seed, float normalSeed, float loadedShare) {
+    float gap = s.normalGap.w, mass = s.velocityMass.w;
+    if (gap >= c.band || mass == 0)
+        return 0;
+    float3 n = s.normalGap.xyz, v = s.velocityMass.xyz;
+    float vn = dot(n, v);
+    float t = saturate(gap / c.band);
+    float gate = 1 - t * t * (3 - 2 * t), gateSlope = -6 * t * (1 - t) / c.band;
+    // Smooth positive part of the closing speed including positional recovery.
+    constexpr float softness = 0.03f, recovery = 0.25f;
+    float a = -vn - recovery * gap / c.duration;
+    float hyp = sqrt(a * a + softness * softness);
+    float positive = 0.5f * (a + hyp), slope = 0.5f * (1 + a / hyp);
+    float scale = mass * gate * slope;
+    float virtualLoad = mass * gate * positive;
+    float load = s.load > 0 ? s.load : virtualLoad;
+    float3 vt = v - vn * n;
+    // Limit the small-slip slope to one effective mass. Slip scale is frozen.
+    float slip = max(0.03f, c.friction * load / mass);
+    float denom = sqrt(dot(vt, vt) + slip * slip);
+    float3 slipDir = vt / denom;
+    float normalBar = normalSeed + dot(seed, n - c.friction * slipDir);
+    float3 tangentSeed = seed - dot(seed, n) * n;
+    float slipSlope = (c.friction * load / denom);
+    if (s.load > 0)
+        slipSlope = min(slipSlope, s.tangentMass * s.share / loadedShare);
+    float3 vBar = -scale * normalBar * n - slipSlope * (tangentSeed - slipDir * dot(slipDir, tangentSeed));
+    return float4(vBar, normalBar * (mass * gateSlope * positive - scale * recovery / c.duration));
+}
+
+// Shared by the serial command encoder and the MLX Metal stream.
+inline void proxy_vjp(thread const Config& c,
+                      device const float* factors,
+                      device const float4* jac,
+                      device const Sample* samples,
+                      device const float2* gains,
+                      device const float* seeds,
+                      device const float* impulseSeeds,
+                      device const float* vectorSeeds,
+                      device float* out,
+                      uint w,
+                      device const float4* contactDelta = nullptr,
+                      device const float* freeColumns = nullptr,
+                      device const float* freeFactors = nullptr,
+                      device const float4* freeGains = nullptr,
+                      device const float2* contactRows = nullptr,
+                      device const float* geometry = nullptr) {
+    if (w >= c.worlds)
+        return;
+    uint base = w * N, total = c.worlds * N;
+    device const float* L = factors + w * N * N;
+    // A held kick integrated with semi-implicit Euler over equal substeps.
+    float drift = 0.5f * (c.duration + c.dt);
+    float adj[N], kick[N], position[N];
+    for (int d = 0; d < N; ++d) {
+        position[d] = seeds[base + d];
+        kick[d] = seeds[total + base + d] + drift * position[d];
+        if (freeGains && freeGains[base + d].w < 0)
+            kick[d] = freeGains[base + d].z * seeds[total + base + d] + drift * position[d];
+    }
+    // Transpose of q' = normalize([dt*omega/2, 1]) * q in world left tangents.
+    if (freeGains)
+        for (int d = 0; d + 2 < N; ++d) {
+            uint i = base + d;
+            if (freeGains[i].w != -2)
+                continue;
+            float3 v = float3(freeGains[i].x, freeGains[i + 1].x, freeGains[i + 2].x);
+            float s = freeGains[i].y;
+            float3 g = float3(position[d], position[d + 1], position[d + 2]);
+            float3 crossed = cross(v, g);
+            float3 prior = g + 2 * (cross(v, crossed) - s * crossed);
+            float3 rate = c.dt * s * (s * g - crossed);
+            for (int axis = 0; axis < 3; ++axis) {
+                position[d + axis] = prior[axis];
+                kick[d + axis] = freeGains[i + axis].z * seeds[total + i + axis] + rate[axis];
+            }
+        }
+    for (int d = 0; d < N; ++d)
+        adj[d] = kick[d];
+    inverse_mass(L, adj);
+    // Each loaded site's normalized tangential damping has operator norm at
+    // most its share. The sum can remove at most one incident velocity response.
+    float loadedShare = 0;
+    for (uint p = 0; p < c.probes; ++p) {
+        Sample s = samples[w * c.probes + p];
+        if (s.load > 0 && s.normalGap.w < c.band && s.velocityMass.w > 0)
+            loadedShare += s.share;
+    }
+    loadedShare = max(1.0f, loadedShare);
+    for (uint p = 0; p < c.probes; ++p) {
+        uint id = w * c.probes + p;
+        device const float4* J = jac + id * N;
+        float3 impulseBar =
+            vectorSeeds ? float3(vectorSeeds[id * 3], vectorSeeds[id * 3 + 1], vectorSeeds[id * 3 + 2]) : float3(0);
+        if (!contactRows)
+            for (int d = 0; d < N; ++d)
+                impulseBar += J[d].xyz * adj[d];
+        float4 pull = contact_pullback(samples[id], c, impulseBar, impulseSeeds[id], loadedShare);
+        if (contactDelta) {
+            // Rows correspond to world impulse xyz; columns to free velocity xyz and gap.
+            float3 seed = impulseBar + impulseSeeds[id] * samples[id].normalGap.xyz;
+            for (int k = 0; k < 3; ++k)
+                pull += seed[k] * contactDelta[3 * id + k];
+        }
+        for (int d = 0; d < N; ++d) {
+            kick[d] += dot(J[d].xyz, pull.xyz);
+            position[d] += dot(J[d].xyz, samples[id].normalGap.xyz) * pull.w;
+        }
+    }
+    if (contactRows) {
+        device const float2* header = contactRows + w * (N * (N + 1) + 1);
+        for (int k = int(header[0].x) - 1; k >= 0; --k) {
+            device const float2* row = header + 1 + k * (N + 1);
+            float impulseBar = 0;
+            for (int d = 0; d < N; ++d)
+                impulseBar += row[d].y * kick[d];
+            for (int d = 0; d < N; ++d) {
+                float constrained = row[d].x * impulseBar;
+                kick[d] -= constrained;
+                position[d] += row[N].x * constrained;
+                if (geometry)
+                    position[d] -= geometry[(w * N + k) * N + d] * impulseBar;
+            }
+        }
+    }
+    // v_free = v + H^-1 * driveImpulse, H symmetric.
+    for (int d = 0; d < N; ++d)
+        adj[d] = freeGains && freeGains[base + d].w > 0 ? 0 : kick[d];
+    inverse_mass(freeFactors ? freeFactors + w * N * N : L, adj);
+    for (int d = 0; d < N; ++d) {
+        uint i = base + d;
+        float forceBar = c.duration * adj[d];
+        float2 k = freeGains ? (freeGains[i].w < 0 ? float2(0) : freeGains[i].xy) : gains[i];
+        out[i] = position[d] - k.x * forceBar;
+        out[total + i] = kick[d] + (c.duration - drift) * seeds[i] - (k.y + c.dt * k.x) * forceBar;
+        out[2 * total + i] = k.x * forceBar;
+        out[3 * total + i] = k.y * forceBar;
+        out[4 * total + i] = forceBar;
+    }
+    if (freeColumns) {
+        device const float* H = freeFactors + w * N * N;
+        for (int d = 0; d < N; ++d)
+            if (freeGains[base + d].w > 0) {
+                float eta = kick[d];
+                for (int j = 0; j < N; ++j)
+                    if (j != d)
+                        eta -= H[min(d, j) * N + max(d, j)] * (out[4 * total + base + j] / c.dt);
+                out[base + d] += freeGains[base + d].z * eta;
+                out[total + base + d] -= eta;
+            }
+        for (int d = 0; d < 2 * N; ++d) {
+            float dotProduct = 0;
+            for (int j = 0; j < N; ++j)
+                dotProduct += freeColumns[(w * 2 * N + d) * N + j] * out[4 * total + base + j];
+            out[(d / N) * total + base + (d % N)] -= dotProduct;
+        }
+    }
+}
+
+kernel void proxy_backward(constant Config& c [[buffer(0)]],
+                           device const float* factors [[buffer(1)]],
+                           device const float4* jac [[buffer(2)]],
+                           device const Sample* samples [[buffer(3)]],
+                           device const float2* gains [[buffer(4)]],
+                           device const float* seeds [[buffer(5)]],
+                           device const float* impulseSeeds [[buffer(6)]],
+                           device float* out [[buffer(7)]],
+                           uint w [[thread_position_in_grid]]) {
+    Config local = c;
+    proxy_vjp(local, factors, jac, samples, gains, seeds, impulseSeeds, nullptr, out, w);
+}
+
+kernel void proxy_backward_free(constant Config& c [[buffer(0)]],
+                                device const float* factors [[buffer(1)]],
+                                device const float4* jac [[buffer(2)]],
+                                device const Sample* samples [[buffer(3)]],
+                                device const float2* gains [[buffer(4)]],
+                                device const float* seeds [[buffer(5)]],
+                                device const float* normal [[buffer(6)]],
+                                device float* out [[buffer(7)]],
+                                device const float* columns [[buffer(8)]],
+                                device const float* effective [[buffer(9)]],
+                                device const float4* active [[buffer(10)]],
+                                uint w [[thread_position_in_grid]]) {
+    Config local = c;
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active);
+}
+
+kernel void proxy_backward_rows(constant Config& c [[buffer(0)]],
+                                device const float* factors [[buffer(1)]],
+                                device const float4* jac [[buffer(2)]],
+                                device const Sample* samples [[buffer(3)]],
+                                device const float2* gains [[buffer(4)]],
+                                device const float* seeds [[buffer(5)]],
+                                device const float* normal [[buffer(6)]],
+                                device float* out [[buffer(7)]],
+                                device const float* columns [[buffer(8)]],
+                                device const float* effective [[buffer(9)]],
+                                device const float4* active [[buffer(10)]],
+                                device const float2* rows [[buffer(11)]],
+                                uint w [[thread_position_in_grid]]) {
+    Config local = c;
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active,
+              rows);
+}
+
+kernel void proxy_backward_geometry(constant Config& c [[buffer(0)]],
+                                    device const float* factors [[buffer(1)]],
+                                    device const float4* jac [[buffer(2)]],
+                                    device const Sample* samples [[buffer(3)]],
+                                    device const float2* gains [[buffer(4)]],
+                                    device const float* seeds [[buffer(5)]],
+                                    device const float* normal [[buffer(6)]],
+                                    device float* out [[buffer(7)]],
+                                    device const float* columns [[buffer(8)]],
+                                    device const float* effective [[buffer(9)]],
+                                    device const float4* active [[buffer(10)]],
+                                    device const float2* rows [[buffer(11)]],
+                                    device const float* geometry [[buffer(12)]],
+                                    uint w [[thread_position_in_grid]]) {
+    Config local = c;
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active,
+              rows, geometry);
+}

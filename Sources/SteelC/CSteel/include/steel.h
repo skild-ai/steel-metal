@@ -615,6 +615,40 @@ steel_status steel_sim_restore(steel_sim* sim, const steel_snapshot* snapshot, c
 uint64_t steel_snapshot_world_count(const steel_snapshot* snapshot);
 void steel_snapshot_destroy(steel_snapshot* snapshot);
 
+/* One reusable control-step tape. points_xyzw contains local center xyz and radius per link.
+ * Terrain is center xyz followed by half-extents xyz for a box, or center.z for a plane. */
+typedef struct steel_proxy steel_proxy;
+steel_status steel_proxy_create(steel_sim* sim,
+                                const int32_t* links,
+                                const float* points_xyzw,
+                                uint32_t count,
+                                int32_t is_box,
+                                const float* terrain,
+                                float band,
+                                float friction,
+                                steel_proxy** out);
+steel_status steel_proxy_enable_free_motion(steel_proxy* proxy);
+steel_status steel_proxy_enable_contact_rows(steel_proxy* proxy);
+steel_status steel_proxy_enable_contact_geometry(steel_proxy* proxy);
+steel_status steel_proxy_set_contact_response_time(steel_proxy* proxy, float seconds);
+steel_status steel_proxy_step_sequence(steel_proxy* const* proxies, uint32_t count, double* gpu_seconds);
+steel_status steel_proxy_step(steel_proxy* proxy, uint32_t substeps, double* gpu_seconds);
+/* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
+ * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
+steel_status steel_proxy_backward(steel_proxy* proxy,
+                                  const float* state_seeds,
+                                  uint64_t dofs,
+                                  const float* normal_seeds,
+                                  uint64_t sites,
+                                  float* output,
+                                  double* gpu_seconds);
+steel_status steel_proxy_get_normal_impulses(steel_proxy* proxy, float* output, uint64_t sites);
+/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer. Layout: mass factor, point Jacobians, probe samples, drive slopes. */
+steel_status steel_proxy_recorded_buffer(steel_proxy* proxy, uint32_t index, void** buffer);
+void steel_proxy_release_buffer(void* buffer);
+void steel_proxy_destroy(steel_proxy* proxy);
+steel_status steel_sim_serial_gpu_time(steel_sim* sim, double* seconds);
+
 /* Per-world status bits. */
 enum {
     STEEL_WORLD_FAILED = 1,          /* failed and not restored since */

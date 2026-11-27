@@ -776,6 +776,13 @@ final class SteelSimulation {
         SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "\(feature) is unavailable with the colored solver")
     }
     private var principalRotation: [Quat] = []
+
+    /// Orientation of the principal-inertia frame in the authored link frame.
+    func linkPrincipalRotation(_ link: Int) throws -> Quat {
+        guard (0..<linksPerWorld).contains(link) else { throw SteelCError.invalid("link index out of range") }
+        return principalRotation.isEmpty ? Quat(ix: 0, iy: 0, iz: 0, r: 1) : principalRotation[link]
+    }
+
     private let model: SteelModel
     /// Link records, names and shapes as the model was when the sim was created.
     let links: [SteelLinkRecord]

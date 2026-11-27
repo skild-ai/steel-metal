@@ -332,6 +332,7 @@ public final class SteelMetalSolver {
     }
 
     // Model buffers (immutable after init)
+    weak var recordingProxy: SteelBackwardProxy?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
     var bQ, bQd, bControls: MTLBuffer
@@ -2705,6 +2706,7 @@ public final class SteelMetalSolver {
             enc.dispatchThreadgroups(MTLSize(width: wideMassFactorCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         }
+        try recordingProxy?.capture(enc, dt: dt)
         try splitStage("Steel contacts")
 
         bindPositionParameters()
@@ -3340,6 +3342,7 @@ public final class SteelMetalSolver {
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
         }
+        recordingProxy?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }

@@ -345,6 +345,48 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    if hasattr(lib, "steel_proxy_release_buffer"):
+        lib.steel_proxy_release_buffer.argtypes = [vp]
+        lib.steel_proxy_release_buffer.restype = None
+    if hasattr(lib, "steel_proxy_destroy"):
+        lib.steel_proxy_destroy.argtypes = [vp]
+        lib.steel_proxy_destroy.restype = None
+    optional = {
+        "steel_proxy_create": [
+            vp,
+            P(ctypes.c_int32),
+            P(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_float),
+            ctypes.c_float,
+            ctypes.c_float,
+            P(vp),
+        ],
+        "steel_proxy_enable_free_motion": [vp],
+        "steel_proxy_enable_contact_rows": [vp],
+        "steel_proxy_enable_contact_geometry": [vp],
+        "steel_proxy_set_contact_response_time": [vp, ctypes.c_float],
+        "steel_proxy_step_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_proxy_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
+        "steel_proxy_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
+        "steel_proxy_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_proxy_backward": [
+            vp,
+            P(ctypes.c_float),
+            ctypes.c_uint64,
+            P(ctypes.c_float),
+            ctypes.c_uint64,
+            P(ctypes.c_float),
+            P(ctypes.c_double),
+        ],
+        "steel_sim_serial_gpu_time": [vp, P(ctypes.c_double)],
+    }
+    for name, argtypes in optional.items():
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = st
     abi = lib.steel_abi_version()
     if abi != ABI_VERSION:
         raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")

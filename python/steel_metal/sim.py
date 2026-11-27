@@ -792,6 +792,52 @@ class Sim:
             self._pending.extend(keep)
         del keep
 
+    def backward_proxy(
+        self,
+        probes=(),
+        *,
+        plane_height=0.0,
+        box=None,
+        band=0.04,
+        friction=0.8,
+        free_motion=False,
+        contact_rows=False,
+        contact_geometry=False,
+        contact_response_time=0.0,
+    ):
+        """Make a reusable serial GPU tape. Probes are (link, local xyz, radius).
+        Supply an axis-aligned box as (center, half_extents), or a horizontal plane height.
+        free_motion=True records a one-substep articulated inverse-dynamics derivative.
+        contact_rows=True includes free motion and differentiates loaded normal and friction rows.
+        contact_geometry=True also differentiates the loaded inertia and moving witness lever arms.
+        A positive contact_response_time in seconds uses a critically damped contact derivative.
+        Contact probes require observables=("contact_f",). See BackwardProxy.backward.
+        """
+        from .backward_proxy import BackwardProxy
+
+        return BackwardProxy(
+            self,
+            probes,
+            plane_height,
+            box,
+            band,
+            friction,
+            free_motion,
+            contact_rows,
+            contact_geometry,
+            contact_response_time,
+        )
+
+    @property
+    def serial_gpu_seconds(self) -> float:
+        """GPU command duration for the last serial step, including pose publication."""
+        self._check_open()
+        elapsed = ctypes.c_double()
+        native.check(
+            native.lib.steel_sim_serial_gpu_time(self._handle, ctypes.byref(elapsed))
+        )
+        return elapsed.value
+
     def synchronize(self) -> None:
         """Wait for steps submitted with ``wait=False`` and raise their
         failures as ``step`` would. Returns at once when nothing is queued."""
