@@ -1108,12 +1108,6 @@ struct Prepare {
     // as large as the scene's capacities, not its contacts, so a scene of thousands of bodies
     // clears it over many threadgroups (prepare_wide) and this threadgroup leaves it alone.
     void clear_tables(uint worker) {
-#if HAS_MESH_SDF
-        for (uint i = worker; i < NB; i += PWG) {
-            store(&schedule[S_ENCLOSED_FIRST + i], UINT_MAX);
-            store(&schedule[S_ENCLOSED_END + i], 0u);
-        }
-#endif
         if (WIDE == 0u) {
             clear_warm_tables(worker, PWG);
         }
@@ -1656,7 +1650,7 @@ struct Prepare {
         const uint key = ids.words.w;
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
-        float mu = phi <= params.friction_gap ? c1.w * F_FSCALE : 0.0f;
+        const float mu = phi <= params.friction_gap ? c1.w * F_FSCALE : 0.0f;
         float3 t1 = cross(n, float3(1, 0, 0));
         if (dot(t1, t1) < 0.1f) {
             t1 = cross(n, float3(0, 1, 0));
@@ -1680,28 +1674,6 @@ struct Prepare {
             fb = p - cb;
         }
         const uint o = row * ROWS;
-#if HAS_MESH_SDF
-        const uint meshFlags = reinterpret_cast<device const uint*>(contacts + MAXC * 6u)[c];
-        const uint support = meshFlags & mesh_contact_support;
-        store(&schedule[S_ENCLOSED + row], meshFlags);
-        // A speculative normal can limit approach. Sliding and angular friction
-        // require the two material witnesses to reach contact during the step.
-        bool frictionReachable = true;
-        if (phi > 0.f && (meshFlags & mesh_contact_both_fields)) {
-            const Twist va = start_twist(a), vb = start_twist(b);
-            const float normalSpeed = dot(n, vb.linear + cross(vb.angular, rb) - va.linear - cross(va.angular, ra));
-            frictionReachable = phi + params.dt * normalSpeed <= 0.f;
-            if (!frictionReachable)
-                mu = 0.f;
-        }
-        if (support) {
-            const int moving = table.is_fixed(a) ? b : (table.is_fixed(b) ? a : -1);
-            if (moving >= 0 && table.kind(moving) == body_free && !table.is_fixed(moving)) {
-                atomic_fetch_min_explicit(&schedule[S_ENCLOSED_FIRST + uint(moving)], unit, memory_order_relaxed);
-                atomic_fetch_max_explicit(&schedule[S_ENCLOSED_END + uint(moving)], unit + 1u, memory_order_relaxed);
-            }
-        }
-#endif
         if (!within_gap(c) || pair_asleep(a, b)) {
             // A candidate that is not in contact now, or a pair that is asleep: a row that does
             // nothing, in the place the contact keeps for the frame. The solve skips it by its bias, which also keeps it from
@@ -1771,20 +1743,7 @@ struct Prepare {
         }
         const float k00 = K[4] + 1e-6f * scale + F_CFM, k01 = 0.5f * (K[5] + K[7]), k11 = K[8] + 1e-6f * scale + F_CFM;
         const float det = k00 * k11 - k01 * k01;
-        float repairPhi = phi;
-#if HAS_MESH_SDF
-        repairPhi = mesh_stabilization_gap(phi, meshFlags);
-#endif
-        float bias = contact_bias(repairPhi, a, b);
-#if HAS_MESH_SDF
-        // A driven link can keep pushing throughout the integration interval. Recover
-        // the sampled overlap over this step, subject to the pair's depenetration limit.
-        // Restitution and compliant rows retain their material-specific targets below.
-        if ((meshFlags & mesh_contact_both_fields) && phi < 0.f
-            && ((a >= 0 && table.kind(a) == body_link) || (b >= 0 && table.kind(b) == body_link))) {
-            bias = min(bias, max(repairPhi / params.dt, -table.depenetration_cap(a, b)));
-        }
-#endif
+        float bias = contact_bias(phi, a, b);
         // Restitution from the closing speed before the step: a firing row targets the rebound and
         // stays rigid.
         const float restitution = contacts[c * 5u + 3u].x;
@@ -1797,12 +1756,7 @@ struct Prepare {
                 bias = restitution * closing;
             }
         }
-        float4 warm_impulse = warm_start(c, row);
-#if HAS_MESH_SDF
-        // Release the previous pressure and shear at a separated witness. The
-        // speculative row can acquire a new load if this step closes the gap.
-        if (phi > 0.f && (meshFlags & mesh_contact_both_fields)) warm_impulse = float4(0.f);
-#endif
+        const float4 warm_impulse = warm_start(c, row);
         const float pull = normal_mass > 0 ? pull_impulse(ids) : 0.0f;
 #if ADHESION
         rows[o + ADHO] = float4(pull, 0, 0, 0);
@@ -1853,10 +1807,6 @@ struct Prepare {
         rows[o + 6u] = float4(ln, lt, rebounds ? 1e30f : phi);
         if (ANG == 1u) {
             build_angular_rows(o, c, a, b, fa, fb, directions, Ma, Mb);
-#if HAS_MESH_SDF
-            if (!frictionReachable)
-                rows[o + row_angular].xy = 0.f;
-#endif
         }
     }
 

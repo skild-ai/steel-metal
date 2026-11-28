@@ -598,43 +598,7 @@ public enum ColoredScenePacker {
         let ownerWords = reserve("SU_FAMILY_OWNER", familyOwners ? bodyCount : 0, in: &wordOffsets)
         let worldWords = reserve("SU_CONTACT_WORLD", checksGlobal ? shapeCount : 0, in: &wordOffsets)
         let closureColorWords = reserve("SU_PINCOL", bodyClosures.isEmpty ? 0 : closureColors + 1, in: &wordOffsets)
-        // One job per free body, with all of its meshes that meet the same
-        // rigid, stationary plane. Multiple eligible planes would require a
-        // joint projection onto their intersection.
-        let staticPlanes = shapes.indices.filter {
-            let plane = shapes[$0]
-            return plane.geometry == .plane && plane.body < 0 && plane.surfaceMargin == 0
-        }
-        var supportJobs = [UInt32](), supportShapes = [UInt32]()
-        if hasMeshSDF && !staticPlanes.isEmpty && !options.compliance {
-            let planesByReplica = Dictionary(grouping: staticPlanes) { $0 / copyShapes }
-            func pairKey(_ a: Int, _ b: Int) -> SIMD2<Int> { SIMD2(min(a, b), max(a, b)) }
-            let exclusions = Set(input.excludedShapePairs.map { pairKey($0.0, $0.1) })
-            let meshShapes = shapes.indices.filter {
-                let mesh = shapes[$0]
-                return mesh.meshSDF != nil && mesh.surfaceMargin == 0 && mesh.body >= 0
-                    && bodyKind[mesh.body] == BodyKind.free && !isKinematic(mesh.body)
-            }
-            let meshesByBody = Dictionary(grouping: meshShapes) { shapes[$0].body }
-            for body in meshesByBody.keys.sorted() {
-                var pairs: [(mesh: Int, plane: Int)] = []
-                for mesh in meshesByBody[body, default: []] {
-                    for plane in planesByReplica[mesh / copyShapes, default: []] {
-                        let a = shapes[mesh], b = shapes[plane]
-                        guard a.world < 0 || b.world < 0 || a.world == b.world,
-                              groupsMeet(a.group, a.collidesWithSharedGeometry, b.group, b.collidesWithSharedGeometry),
-                              !exclusions.contains(pairKey(mesh % copyShapes, plane % copyShapes)) else { continue }
-                        pairs.append((mesh, plane))
-                    }
-                }
-                guard let plane = pairs.first?.plane, pairs.allSatisfy({ $0.plane == plane }) else { continue }
-                supportJobs += [UInt32(body), UInt32(plane), UInt32(supportShapes.count), UInt32(pairs.count)]
-                supportShapes += pairs.map { UInt32($0.mesh) }
-            }
-        }
-        let supportTable = reserve("SU_MESH_PLANE_JOBS", supportJobs.count + supportShapes.count, in: &wordOffsets)
         var sceneWords = [UInt32](repeating: 0, count: cursor)
-        sceneWords.replaceSubrange(supportTable..<cursor, with: supportJobs + supportShapes)
         func exclude(_ a: Int, _ b: Int) {
             for k in [a * copyShapes + b, b * copyShapes + a] {
                 sceneWords[filterWords + (k >> 5)] |= 1 << UInt32(k & 31)
@@ -1067,8 +1031,7 @@ public enum ColoredScenePacker {
         let complianceOffset = ellipticOffset + (angularArticulated ? 13 : 0)
         let momentumOffset = complianceOffset + (compliance ? 1 : 0)
         let adhesionOffset = momentumOffset + (momentum ? 2 : 0)
-        // A fixed mesh support uses the last float4 to link its rows across contact pairs.
-        let rowSize = adhesionOffset + (adhesive ? 1 : 0) + (hasMeshSDF ? 1 : 0)
+        let rowSize = adhesionOffset + (adhesive ? 1 : 0)
 
         let poseOffsets = [
             ("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2),
@@ -1091,8 +1054,6 @@ public enum ColoredScenePacker {
             ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts),
             ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
             ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts),
-            ("S_ENCLOSED", hasMeshSDF ? maxContacts : 0),
-            ("S_ENCLOSED_FIRST", hasMeshSDF ? bodyCount : 0), ("S_ENCLOSED_END", hasMeshSDF ? bodyCount : 0),
             ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
             ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount),
             ("S_UFF", bodyCount + articulationCount),
@@ -1233,7 +1194,6 @@ public enum ColoredScenePacker {
         for (name, value) in floatOffsets + wordOffsets + poseOffsets + scheduleOffsets + articulationOffsets {
             constants[name] = Double(value)
         }
-        constants["MESH_PLANE_JOBS"] = Double(supportJobs.count / 4)
 
         // Initial articulation state: coordinates, targets, and the rates of floating bases.
         var articulationState = [Float](repeating: 0, count: articulationFloats)
@@ -1355,8 +1315,8 @@ public enum ColoredScenePacker {
             .counters: contents(4 * (family != nil ? flagsOffset + logical + 1 : familyStart), [UInt32]?.none),
             .pairs: contents(capacity.pairs * 8, [UInt32]?.none),
             // Contact records, then the shapes' friction pair per contact.
-            .contacts: contents(maxContacts * (6 * 16 + (hasMeshSDF ? 4 : 0)), [UInt32]?.none),
-            .rawContacts: contents(maxContacts * (6 * 16 + (hasMeshSDF ? 4 : 0)), [UInt32]?.none),
+            .contacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
+            .rawContacts: contents(maxContacts * 6 * 16, [UInt32]?.none),
             .schedule: contents(scheduleWords * 4, [UInt32]?.none),
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),

@@ -21,30 +21,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constant uint geometry_box = 7u;
-
-// Per-witness mesh flags accompany the contact through sorting without changing
-// the public contact record or the feature keys used by the impulse cache.
-enum MeshContactFlag : uint {
-    mesh_contact_enclosed = 1u,
-    mesh_contact_both_fields = 2u,
-    mesh_contact_planar = 4u,
-    mesh_contact_sampled = 8u,
-    mesh_contact_support = mesh_contact_enclosed | mesh_contact_planar,
-};
-
-// The low bits describe the mesh contact. The upper half carries a signed
-// distance adjustment for positional stabilization. Published contacts keep
-// their measured separation and both material witnesses.
-inline uint mesh_contact_with_correction(uint flags, float correction) {
-    return flags | (uint(as_type<ushort>(half(correction))) << 16u);
-}
-
-inline float mesh_stabilization_gap(float gap, uint flags) {
-    const float corrected = gap + float(as_type<half>(ushort(flags >> 16u)));
-    return gap < 0.f ? min(0.f, corrected) : max(0.f, corrected);
-}
-
 // Independent worlds occupy aligned buffer planes. Strides are bytes, indexed by
 // the kernel's buffer binding. Immutable scene tables use zero stride. Each
 // dispatch's z dimension is the world; the existing x/y indices remain local.

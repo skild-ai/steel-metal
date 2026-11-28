@@ -22,6 +22,7 @@ constant uint geometry_sphere = 3u;
 constant uint geometry_capsule = 4u;
 constant uint geometry_ellipsoid = 5u;
 constant uint geometry_cylinder = 6u;
+constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
 constant uint geometry_convex = 10u;
 constant uint geometry_mesh_sdf = 11u;
@@ -673,7 +674,7 @@ struct NarrowPhase {
     }
 
     // Append one contact of shapes a and b: point p, normal n from a to b, distance phi.
-    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key, uint meshFlags = 0u) {
+    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
         const int ba = int(shape_field(sa, 0u).x);
         const int bb = int(shape_field(sb, 0u).x);
         const Bodies bodies{scene_f};
@@ -750,9 +751,6 @@ struct NarrowPhase {
             return;
         }
         raw[MAXC * 5u + k] = float4(shape_mu, candidateGap, impact);
-#if HAS_MESH_SDF
-        reinterpret_cast<device uint*>(raw + MAXC * 6u)[k] = meshFlags;
-#endif
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
         raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
@@ -1759,30 +1757,15 @@ struct NarrowPhase {
                 }
             }
         }
-        const bool enclosed = meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
+        meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
             min(shape_field(sa,0u).w + shape_field(sb,0u).w, params.contact_gap), candidate_threshold(sa,sb),
             scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals, edgeBins);
         if (lane != 0u) return;
         const uint seed = hash(sa * 7919u + sb * 104729u);
-        // A flat support has several normal constraints on the same free body.
-        // Recognize it from the emitted geometry, including a finite box face.
-        bool planar = found.count >= 3;
-        for (int i = 1; i < found.count && planar; ++i) {
-            planar = dot(normals[i], normals[0]) >= 1.f - 8.f * FLT_EPSILON;
-        }
-        const uint meshFlags = mesh_contact_sampled | (enclosed ? mesh_contact_enclosed : 0u)
-                               | (planar ? mesh_contact_planar : 0u)
-                               | (a.kind == SHAPE_MESH_SDF && b.kind == SHAPE_MESH_SDF ? mesh_contact_both_fields : 0u);
         for (int i = 0; i < found.count; ++i) {
             const NPContact witness = found.contacts[i];
             const float gap = dot(normals[i], witness.xB - witness.xA);
-            // Limit penetration repair at the overlapping witness. A different
-            // witness on the same pair can have genuine clearance.
-            const float correction = gap < 0.f && (meshFlags & mesh_contact_both_fields)
-                                         ? meshGapCorrection(witness, gap, query, fields, distances)
-                                         : 0.f;
-            emit(sa, sb, 0.5f * (witness.xA + witness.xB), normals[i], gap, hash(seed ^ witness.feature),
-                 mesh_contact_with_correction(meshFlags, correction));
+            emit(sa, sb, 0.5f * (witness.xA + witness.xB), normals[i], gap, hash(seed ^ witness.feature));
         }
     }
 #endif

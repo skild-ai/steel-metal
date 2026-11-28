@@ -115,21 +115,11 @@ constraint preparation. A SIMD group evaluates one broad-phase pair, skipping bl
 samples outside the query domain. Each lane keeps a bounded set of contact clusters. The group
 merges only those candidates, so dense overlaps do not serialize every hit. For two meshes it
 samples both surfaces. For opposing walls in a fitted mesh pair, it retains candidates at
-the boundary of each contact patch and reduces their normal forces and moments to eight
-witnesses. Each point keeps its measured separation. A constant-section shaft that spans a
+the boundary of each contact patch and selects material edges by direction, depth and
+moment arm. Each point keeps its measured separation. A constant-section shaft that spans a
 socket supplies its own lateral distance field, so the socket lip cannot block axial motion.
-For a free rigid body between fixed opposing walls, the colored solver balances the
-retained normal impulses using their lever arms. It redistributes sliding, rolling and spin
-impulses across the loaded witnesses when the normal loads change. Each witness then carries
-friction within its material limit, and the same impulses update the body and its warm-start
-cache. Friction patches and coupled contact modes use their respective solver rows.
-Planes use exact support over the original mesh vertices. After integration the colored solver
-rechecks the supported pose. When a single articulated link presses a free mesh onto a plane,
-it also checks the free mesh against that link’s contacting distance fields and boxes.
-The correction uses the free body’s mass, inertia and witness lever arms to preserve plane
-support while recovering an overlap beyond one field voxel. Velocities and contact impulses
-come from the velocity solve. A second fixed support or multiple pressing links disable this
-two-surface correction.
+Plane contacts use exact support over the original mesh vertices. The GPU exports the measured
+separation, normal and material witnesses to the standard contact solver.
 
 Boxes, spheres, capsules and tori have analytic distance queries. Convex hulls and other
 curved primitives supply surface samples to the mesh field. Each retained witness carries

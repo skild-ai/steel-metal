@@ -1031,7 +1031,7 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
 }
 
 // Current and swept contacts share the same finite-surface proof.
-inline bool meshPairContactsForStep(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
+inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
                                     float margin, float baseGap, float reach, device const float4* hulls,
                                     device const MeshSDFCollider* fields, device const float* distances,
                                     device const float4* samples, uint lane, uint width,
@@ -1069,8 +1069,7 @@ inline bool meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
         }
         contacts.count = patch.count;
     }
-    if (!fitted || !edges.anyWinner()) return fitted;
+    if (!fitted || !edges.anyWinner()) return;
     appendMeshEdgeSupports(pair, edges, reach, margin, min(reach, margin + baseGap),
                            fields, distances, samples, lane, width, contacts, normals);
-    return fitted;
 }

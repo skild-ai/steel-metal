@@ -48,10 +48,6 @@ static inline void place(device float4* contacts, const device float4* raw, uint
         contacts[slot * 5u + q] = raw[contact * 5u + q];
     }
     contacts[MAXC * 5u + slot] = raw[MAXC * 5u + contact];
-#if HAS_MESH_SDF
-    reinterpret_cast<device uint*>(contacts + MAXC * 6u)[slot] =
-        reinterpret_cast<const device uint*>(raw + MAXC * 6u)[contact];
-#endif
 }
 
 // CSB / 2 threads per threadgroup, one threadgroup per block.

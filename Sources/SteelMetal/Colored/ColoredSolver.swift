@@ -412,10 +412,6 @@ public final class ColoredSolver {
                 ],
                 nil, size(Code.solveThreads)
             ),
-            (
-                .meshPlaneSupport, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters)],
-                size(Int(scene.constants["MESH_PLANE_JOBS"] ?? 0)), size(32)
-            ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
         for (stage, uses, groups, threads) in collision.stages + solvePlan where stages.compiled.contains(stage) {
@@ -424,10 +420,6 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage == .meshSDFContacts {
                 bindings += meshSDFBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
-            }
-            if stage == .meshPlaneSupport {
-                bindings += [(index: 6, buffer: motion), (index: 21, buffer: meshSDFBuffers[0]),
-                             (index: 23, buffer: meshSDFBuffers[2])]
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [
