@@ -38,10 +38,8 @@ Six G1 optimizer forks reused seed 0 at update 750. Each method had the same act
 | --- | ---: | ---: | ---: |
 | Analytic, 5 ms response | 1.89905 | 484 ms | 1.00× |
 | Signed differences, one submission per substep | 1.88376 | 744 ms | 1.55× |
-| Signed differences, four substeps per submission | 1.88376 | 717 ms | 1.50× |
-| Four substeps with shared drive responses | 1.88376 | 725 ms | 1.49× |
 
-The starting mean return was 1.88574. All three finite-difference variants beat the analytic update on one batch. Grouping reduced median probe preparation from 253 to 224 ms, and sharing brought it to 221 ms. The nominal positions and velocities matched a separate hard solver bit for bit at all 384 substeps across the six batches. An earlier run with the predecessor training adapter measured a 1.64× finite-difference cost. Grouping and sharing each reproduced the reference finite-difference actor weights and individual held-out returns exactly. Across 30 additional held controls, all 806,400 grouped column values matched separate substeps and an independent float32 reduction bit for bit. Sharing saved 1.4% of scratch GPU time on the median paired batch and had little effect on complete update time in this run.
+The starting mean return was 1.88574. Finite differences beat the analytic update on one of six batches. Median probe preparation was 253 ms. Nominal positions and velocities matched a separate hard solver bit for bit at all 384 substeps across the six batches.
 
 ## Held-out walking
 

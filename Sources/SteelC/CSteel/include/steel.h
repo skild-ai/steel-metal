@@ -639,8 +639,6 @@ steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc*
 /* A scratch serial sim contains base nominal worlds and 8 signed replicas per support.
  * For one support pass -1 for right. All worlds must receive identical replicated controls. */
 steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
-/* Advance with held controls and return retained float32 columns [substep, base world, support mode, DOF]. */
-steel_status steel_fd_step(steel_sim* sim, uint32_t substeps, void** buffer);
 /* Retained pre-integration solver velocity; release with steel_proxy_release_buffer. */
 steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
 steel_status steel_proxy_set_contact_response_time(steel_proxy* proxy, float seconds);
