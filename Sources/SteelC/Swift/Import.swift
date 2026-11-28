@@ -204,9 +204,8 @@ extension SteelCollisionPipeline {
         do {
             let producer = try RigidContactGPUProducer(
                 scene: scene, device: device, maxPairsPerBody: 32, filter: binding.filter)
-            if let identities = binding.identities {
-                try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
-            }
+            let precompute = ProcessInfo.processInfo.environment["STEEL_PRECOMPUTED_PAIRS"] == "1"
+            try binding.configureExport(of: producer, broadPhase: precompute ? .precomputed : .automatic)
             self.init(
                 producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
                 patchLeaves: model.contactPatchLeaves)

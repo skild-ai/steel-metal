@@ -129,10 +129,14 @@ public struct RigidContactBinding {
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody, filter: filter)
+        try configureExport(of: producer, broadPhase: broadPhase)
+        return producer
+    }
+
+    package func configureExport(of producer: RigidContactGPUProducer, broadPhase: RigidBroadPhase) throws {
         if identities != nil || broadPhase == .precomputed {
             let shapes = identities ?? ContactExportLayout.identity(colliderCount: scene.colliders.count).identities
             try producer.configureRigidContactExport(shapes: shapes, worldOrigins: worldOrigins, broadPhase: broadPhase)
         }
-        return producer
     }
 }

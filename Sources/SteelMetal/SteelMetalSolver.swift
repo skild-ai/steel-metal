@@ -725,7 +725,14 @@ public final class SteelMetalSolver {
         publishMotion = try pipeline("steel_publish_motion")
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
-        dynamics = try pipeline("steel_dynamics")
+        let scalarTreeJoints = [SteelJointType.fixed, .revolute, .prismatic, .free].map(\.rawValue)
+        let regularTree = model.articulationDofCount.allSatisfy { $0 == 0 || (7...48).contains($0) }
+        let cooperative = ProcessInfo.processInfo.environment["STEEL_COOPERATIVE_FORWARD"] == "1"
+            && model.worldCount <= 96 && regularTree && widestJointCount <= 64
+            && options.integrator == .semiImplicitEuler && !hasJointFrictionLoad && !hasKinematicBodies
+            && !hasCentroidalTranslation && !linkedEligibility.contains(true) && !hasClosureRotors
+            && model.jointType.allSatisfy { scalarTreeJoints.contains($0) }
+        dynamics = try pipeline(cooperative ? "steel_tree_dynamics" : "steel_dynamics")
         wideMassFactor = wideArticulations.isEmpty ? nil : try pipeline("steel_wide_mass_factor")
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
@@ -2699,7 +2706,13 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("artWorld"), offset: 0, index: 26)
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
-        dispatch(enc, dynamics, threads: model.articulationCount)
+        if dynamics.label == "steel_tree_dynamics" {
+            enc.setComputePipelineState(dynamics)
+            enc.dispatchThreadgroups(MTLSize(width: model.articulationCount, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        } else {
+            dispatch(enc, dynamics, threads: model.articulationCount)
+        }
         if refreshMass, let wideMassFactor {
             enc.setBuffer(M("wideMassFactorArticulations"), offset: 0, index: 24)
             enc.setComputePipelineState(wideMassFactor)

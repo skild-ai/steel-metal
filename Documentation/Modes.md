@@ -462,6 +462,14 @@ frames, within the spread between identical worlds; SteelMetalTests pass):
 - `steel_solve_plan` decides each pass's units (scalar row, tangent pair, patch normals, patch
   friction) once, instead of re-deriving them through dependent loads on every sweep; impulses
   stay in threadgroup memory for the solve. Neither changed the solve's time.
+- Set `STEEL_COOPERATIVE_FORWARD=1` before constructing a serial simulator to use a
+  64-lane threadgroup per eligible articulation in batches of up to 96 worlds. The
+  kernel preserves the scalar solver’s child accumulation and mass-factor pivot order.
+- For an imported scene with a sparse, fixed collision graph, the C and Python APIs
+  accept `STEEL_PRECOMPUTED_PAIRS=1` to request the topology-based schedule. A graph
+  of plane–body pairs retains the grid producer's contact order. The export buffers
+  are bounded by the scheduled pair count. The producer uses the spatial grid if
+  the schedule exceeds its capacity.
 - The solve's lanes a world are a compile-time choice (`STEEL_WORLD_LANES`, 32 by default):
   16 lanes (two worlds a SIMD group) is 22% faster on G1, slower on wuji_objects.
 
