@@ -407,7 +407,7 @@ inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
             }
         }
     }
-    MeshSDFPair end = pair;
+    MeshSDFPair end{pair.a, pair.b, pair.hullA, pair.hullB};
     end.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], 1.f);
     end.b = meshSweepPose(pair.b, motion.shift[1], motion.spin[1], 1.f);
     MeshSurfacePatch atEnd;
@@ -861,7 +861,7 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
     }
     if (hit == 0.f) return;
     if (hit <= 1.f) {
-        MeshSDFPair impact = pair;
+        MeshSDFPair impact{pair.a, pair.b, pair.hullA, pair.hullB};
         impact.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], hit);
         impact.b = meshSweepPose(pair.b, motion.shift[1], motion.spin[1], hit);
         MeshSurfacePatch future;

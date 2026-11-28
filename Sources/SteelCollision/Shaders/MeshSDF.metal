@@ -10,9 +10,22 @@ struct MeshSDFCollider {
     uint2 triangleTree;
 };
 
+// Optional per-detection scratch supplied by a parallel contact producer.
+struct MeshSDFCachedWitness {
+    packed_float3 midpoint;
+    float gap;
+    packed_float3 normal;
+    uint feature;
+};
+
 struct MeshSDFPair {
     NPCShape a, b;
     uint2 hullA, hullB;
+    device const MeshSDFCachedWitness* surface[2];
+    device const uint2* fittedBins;
+    device const float2* translation;
+    device atomic_uint* translationVeto;
+    uint workTiles;
 };
 
 // Per-step rigid motion at a collider's centre, in world axes. Keeping this
@@ -875,6 +888,7 @@ struct MeshPairSampleQuery {
     MeshSDFCollider sourceField, targetField;
     uint2 range;
     device const float4* points;
+    device const MeshSDFCachedWitness* cache;
     float3 offset, targetHalf, axisX, axisY, axisZ;
     float4 rotation;
     float swept, reach;
@@ -886,6 +900,7 @@ struct MeshPairSampleQuery {
         side = which;
         reach = margin;
         sourceA = side == 0u;
+        cache = pair.surface[side];
         source = sourceA ? pair.a : pair.b;
         target = sourceA ? pair.b : pair.a;
         sourceField = sourceA ? a : b;
@@ -936,6 +951,12 @@ struct MeshPairSampleQuery {
 
     bool sample(uint feature, device const float* distances, thread MeshSDFWitness& witness) const {
         if (feature >= range.y) return false;
+        if (cache) {
+            const auto record = cache[feature];
+            if (record.feature == UINT_MAX || record.gap > reach) return false;
+            witness = {float3(record.midpoint), float3(record.normal), record.gap, record.feature};
+            return true;
+        }
         const float4 sampleData = points[range.x + feature];
         const float3 sample = sampleData.xyz;
         const uint sourceFeature = source.kind == SHAPE_MESH_SDF ? as_type<uint>(sampleData.w) : feature;
@@ -2073,12 +2094,15 @@ inline void binMeshEdge(threadgroup atomic_uint* bins, MeshSDFWitness w, uint id
     }
 }
 
-inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, MeshSDFCollider a, MeshSDFCollider b,
-                                      device const float4* samples, device const float* distances, uint lane, uint width,
-                                      thread MeshSurfacePatch& out, thread float3* normals, bool sampleMovingFaces,
-                                      thread MeshEdgeSupports* edgeSupports, threadgroup atomic_uint* edgeBins,
-                                      float margin, float regularReach, float sweptReach) {
-    MeshPatchBin bins[meshPatchSlots];
+// Each tile contributes winners in the same bins as the direct path. The
+// final pass merges these winners before constructing the pair's manifold.
+constant uint meshFittedBinCount = meshPatchSlots + meshEdgeSlots;
+
+inline void gatherMeshFittedBins(thread const MeshSDFPair& p, float reach, MeshSDFCollider a, MeshSDFCollider b,
+                                 device const float4* samples, device const float* distances, uint lane, uint width,
+                                 bool sampleMovingFaces, thread MeshEdgeSupports* edgeSupports,
+                                 threadgroup atomic_uint* edgeBins, float margin, float regularReach,
+                                 float sweptReach, uint tile, uint tiles, thread MeshPatchBin* bins) {
     for (uint j = 0; j < meshPatchSlots; ++j)
         bins[j] = {-FLT_MAX, UINT_MAX};
 
@@ -2089,6 +2113,14 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
         // step. Reduce both sets of material witnesses in one wrench hull.
         if (sampleMovingFaces) {
             MeshPairSampleQuery query(p, a, b, side, reach, samples, samples);
+            const uint blockCount = query.sourceField.sampleBlocks.y;
+            const uint blockSize = query.sourceField.sampleBlocks.z;
+            const uint firstBlock = (blockCount * tile) / tiles;
+            const uint lastBlock = (blockCount * (tile + 1u)) / tiles;
+            query.nextPage = firstBlock;
+            query.first = blockSize * firstBlock;
+            query.range.y = min(query.range.y, blockSize * lastBlock);
+            query.sourceField.sampleBlocks.y = lastBlock;
             uint sample;
             while (query.next(lane, width, samples, sample)) {
                 MeshSDFWitness witness;
@@ -2101,8 +2133,10 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
         const float contactBand = meshEdgeInnerReach(side ? a : b, margin, regularReach);
         const uint2 range = (side ? b : a).edgeRange;
 
-        for (uint start = 0; start < range.y; start += meshEdgeBlockSize) {
-            const uint end = min(start + meshEdgeBlockSize, range.y);
+        // Subdivide the original aligned slabs so small sets can fill the GPU.
+        const uint blockSize = tiles == 1u ? meshEdgeBlockSize : meshEdgeBlockSize / 4u;
+        for (uint start = tile * blockSize; start < range.y; start += tiles * blockSize) {
+            const uint end = min(start + blockSize, range.y);
             if (edgeSupports) clearMeshEdgeBins(edgeBins, lane, width);
             for (uint j = start + lane; j < end; j += width) {
                 const uint id = j | (side << 29);
@@ -2132,14 +2166,57 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
             if (edgeSupports) edgeSupports->mergeBlock(edgeBins, start | (side << 29u), lane, width);
         }
     }
+}
+
+inline void publishMeshFittedBins(thread MeshPatchBin* bins, thread const MeshEdgeSupports& edges,
+                                 device uint2* output, uint lane, uint width) {
+    for (uint j = 0; j < meshPatchSlots; ++j) {
+        const float best = simd_max(bins[j].score);
+        const uint key = simd_min(bins[j].score == best ? bins[j].sample : UINT_MAX);
+        if (lane == j % width) output[j] = uint2(as_type<uint>(best), key);
+    }
+    for (uint j = lane; j < meshEdgeSlots; j += width)
+        output[meshPatchSlots + j] = uint2(edges.ranks[j / width], edges.keys[j / width]);
+}
+
+inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, MeshSDFCollider a, MeshSDFCollider b,
+                                      device const float4* samples, device const float* distances, uint lane, uint width,
+                                      thread MeshSurfacePatch& out, thread float3* normals, bool sampleMovingFaces,
+                                      thread MeshEdgeSupports* edgeSupports, threadgroup atomic_uint* edgeBins,
+                                      float margin, float regularReach, float sweptReach) {
     uint kept[(meshPatchSlots + 31u) / 32u];
     for (uint k = 0; k < (meshPatchSlots + 31u) / 32u; ++k)
         kept[k] = UINT_MAX;
-    for (uint j = 0; j < meshPatchSlots; ++j) {
-        const float best = simd_max(bins[j].score);
-        const uint id = simd_min(bins[j].score == best ? bins[j].sample : UINT_MAX);
-        if (j % width == lane && best != -FLT_MAX)
-            kept[j / width] = id;
+    if (p.fittedBins && edgeSupports) {
+        for (uint j = lane; j < meshPatchSlots; j += width) {
+            MeshPatchBin winner{-FLT_MAX, UINT_MAX};
+            for (uint tile = 0u; tile < p.workTiles; ++tile) {
+                const uint2 offer = p.fittedBins[tile * meshFittedBinCount + j];
+                winner.offer(as_type<float>(offer.x), offer.y);
+            }
+            kept[j / width] = winner.sample;
+        }
+        for (uint j = lane; j < meshEdgeSlots; j += width) {
+            uint rank = 0u, key = UINT_MAX;
+            for (uint tile = 0u; tile < p.workTiles; ++tile) {
+                const uint2 offer = p.fittedBins[tile * meshFittedBinCount + meshPatchSlots + j];
+                if (offer.x > rank || (offer.x == rank && meshEdgeOrder(offer.y) > meshEdgeOrder(key))) {
+                    rank = offer.x;
+                    key = offer.y;
+                }
+            }
+            edgeSupports->ranks[j / width] = rank;
+            edgeSupports->keys[j / width] = key;
+        }
+    } else {
+        MeshPatchBin bins[meshPatchSlots];
+        gatherMeshFittedBins(p, reach, a, b, samples, distances, lane, width, sampleMovingFaces,
+                             edgeSupports, edgeBins, margin, regularReach, sweptReach, 0u, 1u, bins);
+        for (uint j = 0; j < meshPatchSlots; ++j) {
+            const float best = simd_max(bins[j].score);
+            const uint id = simd_min(bins[j].score == best ? bins[j].sample : UINT_MAX);
+            if (j % width == lane && best != -FLT_MAX) kept[j / width] = id;
+        }
     }
     constexpr uint capacity = (meshPatchSlots + 31u) / 32u;
     MeshSDFWitness candidates[capacity];
@@ -2162,6 +2239,22 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
     }
     const float voxel = min(a.originVoxel.w, b.originVoxel.w);
     emitMeshWrenchHull(candidates, p, a, b, samples, distances, voxel, 0.f, lane, width, out, normals);
+}
+
+inline bool meshKeepsDirections(thread const MeshSDFPair& p) {
+    const float3 delta = q_rotate(q_conj(p.a.rotation), p.b.center - p.a.center);
+    bool keepDirections = false;
+    if (p.a.kind == SHAPE_MESH_SDF && p.b.kind == SHAPE_MESH_SDF) {
+        const float3 localB = q_rotate(q_conj(p.b.rotation), p.b.center - p.a.center);
+        const float3 halfA = 0.5f * p.a.dimensions.xyz, halfB = 0.5f * p.b.dimensions.xyz;
+        // A part entering a bore can touch opposing flanks before either
+        // bounding-box centre is inside the other box.
+        const bool3 centralA = abs(delta) <= 0.6f * halfA, centralB = abs(localB) <= 0.6f * halfB;
+        const bool aligned = (int(centralA.x) + int(centralA.y) + int(centralA.z) >= 2)
+                          && (int(centralB.x) + int(centralB.y) + int(centralB.z) >= 2);
+        keepDirections = aligned || all(abs(delta) <= halfA) || all(abs(localB) <= halfB);
+    }
+    return keepDirections;
 }
 
 inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
@@ -2197,17 +2290,7 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
     const float3 delta = q_rotate(q_conj(p.a.rotation), p.b.center - p.a.center);
     const float radius = max(voxel, min(p.a.dimensions.w, p.b.dimensions.w));
     float3 diagonal = float3(0), offDiagonal = float3(0);
-    bool keepDirections = false;
-    if (p.a.kind == SHAPE_MESH_SDF && p.b.kind == SHAPE_MESH_SDF) {
-        const float3 localB = q_rotate(q_conj(p.b.rotation), p.b.center - p.a.center);
-        const float3 halfA = 0.5f * p.a.dimensions.xyz, halfB = 0.5f * p.b.dimensions.xyz;
-        // A part entering a bore can touch opposing flanks before either
-        // bounding-box centre is inside the other box.
-        const bool3 centralA = abs(delta) <= 0.6f * halfA, centralB = abs(localB) <= 0.6f * halfB;
-        const bool aligned = (int(centralA.x) + int(centralA.y) + int(centralA.z) >= 2)
-                          && (int(centralB.x) + int(centralB.y) + int(centralB.z) >= 2);
-        keepDirections = aligned || all(abs(delta) <= halfA) || all(abs(localB) <= halfB);
-    }
+    const bool keepDirections = meshKeepsDirections(p);
     MeshSDFWitness directions[meshNormalDirections];
     for (uint k = 0; k < meshNormalDirections; ++k) {
         directions[k] = MeshSDFWitness{float3(0), float3(0), FLT_MAX, UINT_MAX};

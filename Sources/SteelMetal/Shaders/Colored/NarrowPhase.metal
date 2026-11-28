@@ -1730,23 +1730,13 @@ struct NarrowPhase {
         return uint2(scene_u[SU_HULL + 4u * hull], vertex_count(hull));
     }
 
-    void collide_sdf(uint pair, uint lane, uint width, device const float* art, device const MeshSDFCollider* fields,
-                     device const float* distances, device const float4* samples, threadgroup atomic_uint* edgeBins,
-                     threadgroup MeshContactRow* rows) {
-        const uint2 shapes = pairs[pair];
-        const uint kindX = geometry_type(shapes.x), kindY = geometry_type(shapes.y);
-        if (kindX != geometry_mesh_sdf && kindY != geometry_mesh_sdf) return;
-        const bool swap = kindX > kindY;
-        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
-        const NPCShape a = sdf_shape(sa), b = sdf_shape(sb);
-        const MeshSDFPair query{a, b, sdf_hull_range(sa, a.kind), sdf_hull_range(sb, b.kind)};
-        MeshContactOutput found{rows, 0u, float3(0)};
+    MeshSDFMotion sdf_motion(thread const MeshSDFPair& query, uint sa, uint sb, device const float* art) const {
         MeshSDFMotion motion = {};
-        if (a.kind == SHAPE_MESH_SDF && b.kind == SHAPE_MESH_SDF) {
+        if (query.a.kind == SHAPE_MESH_SDF && query.b.kind == SHAPE_MESH_SDF) {
             const Bodies bodies{scene_f};
             for (uint j = 0; j < 2; ++j) {
                 const int body = int(shape_field(j ? sb : sa, 0u).x);
-                const float3 center = j ? b.center : a.center;
+                const float3 center = j ? query.b.center : query.a.center;
                 if (body >= 0 && bodies.kind(body) == body_free) {
                     const Twist v = free_body_velocity(uint(body), twists, poses, bodies, params, art);
                     motion.spin[j] = params.dt * v.angular;
@@ -1757,6 +1747,111 @@ struct NarrowPhase {
                 }
             }
         }
+        return motion;
+    }
+
+    // The job list contains broad-phase pair indices. Each pair has one tile
+    // group per disjoint input range, with separate output for every tile.
+    void mesh_work(uint pair, uint tile, uint lane, uint width, device const uint4* offsets,
+                   device MeshSDFCachedWitness* scratch, device const float* art,
+                   threadgroup atomic_uint* edgeBins, device const MeshSDFCollider* fields,
+                   device const float* distances, device const float4* samples) const {
+        const uint2 shapes = pairs[pair];
+        const MeshSDFPair query{sdf_shape(shapes.x), sdf_shape(shapes.y), uint2(0), uint2(0)};
+        const MeshSDFCollider a = fields[shapes.x], b = fields[shapes.y];
+        const uint4 slots = offsets[pair];
+        const float reach = candidate_threshold(shapes.x, shapes.y);
+        const float margin = shape_field(shapes.x, 1u).w + shape_field(shapes.y, 1u).w;
+        const float baseGap = min(shape_field(shapes.x, 0u).w + shape_field(shapes.y, 0u).w, params.contact_gap);
+        const uint start = tile * width + lane, stride = width * MESH_WORK_TILES;
+        for (uint side = 0; side < 2u; ++side) {
+            if (slots[side] != UINT_MAX) {
+                const MeshPairSampleQuery samplesQuery(query, a, b, side, FLT_MAX, samples, samples);
+                for (uint i = start; i < samplesQuery.range.y; i += stride) {
+                    MeshSDFWitness w{};
+                    if (!samplesQuery.sample(i, distances, w)) w.feature = UINT_MAX;
+                    scratch[slots[side] + i] = {packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature};
+                }
+            }
+        }
+        if (slots.z == UINT_MAX && slots.w == UINT_MAX) return;
+        const auto motion = sdf_motion(query, shapes.x, shapes.y, art);
+        if (slots.w != UINT_MAX) {
+            device float2* translation = reinterpret_cast<device float2*>(scratch + slots.w);
+            device atomic_uint* veto = reinterpret_cast<device atomic_uint*>(translation);
+            const float2 times = meshTranslationCandidateTimes(query, motion, margin, fields, veto, samples,
+                                                               tile, MESH_WORK_TILES, lane, width);
+            if (lane == 0u) translation[1u + tile] = times;
+        }
+        if (slots.z == UINT_MAX) return;
+        const float travel = length(motion.shift[1] - motion.shift[0]) + length(motion.spin[0]) * query.a.dimensions.w
+                           + length(motion.spin[1]) * query.b.dimensions.w;
+        const bool moving = travel > 0.5f * min(a.originVoxel.w, b.originVoxel.w);
+        MeshPatchBin bins[meshPatchSlots];
+        MeshEdgeSupports edges;
+        edges.clear();
+        gatherMeshFittedBins(query, reach, a, b, samples, distances, lane, width, moving, &edges, edgeBins,
+                             margin, min(reach, margin + baseGap), margin + travel, tile, MESH_WORK_TILES, bins);
+        device uint2* results = reinterpret_cast<device uint2*>(scratch + slots.z);
+        publishMeshFittedBins(bins, edges, results + tile * meshFittedBinCount, lane, width);
+    }
+
+    void mesh_jobs(uint count, device uint4* offsets, device uint* jobs, device MeshSDFCachedWitness* scratch,
+                   device const MeshSDFCollider* fields, device const float* distances) const {
+        uint used = 0, length = 0;
+        for (uint pair = 0; pair < count; ++pair) {
+            offsets[pair] = uint4(UINT_MAX);
+            const uint2 shape = pairs[pair];
+            if (geometry_type(shape.x) != geometry_mesh_sdf || geometry_type(shape.y) != geometry_mesh_sdf) continue;
+            const MeshSDFPair query{sdf_shape(shape.x), sdf_shape(shape.y), uint2(0), uint2(0)};
+            if (meshPairBoundsSeparated(query, candidate_threshold(shape.x, shape.y))) continue;
+            const MeshSDFCollider a = fields[shape.x], b = fields[shape.y];
+            uint spanning = UINT_MAX;
+            const bool fitted = !a.sampleBlocks.w && !b.sampleBlocks.w && meshKeepsDirections(query)
+                && meshEnclosesShaft(query, a, b, distances, min(a.originVoxel.w, b.originVoxel.w), spanning);
+            const uint binRecords = (MESH_WORK_TILES * meshFittedBinCount + 3u) / 4u;
+            // One float2 for the veto header and one for each tile's time
+            // bounds. The arena's 32-byte records hold four float2 values.
+            const uint translationRecords = (1u + MESH_WORK_TILES + 3u) / 4u;
+            const uint4 sizes(a.sampleRange.y, b.sampleRange.y, fitted ? binRecords : 0u, translationRecords);
+            for (uint k = 0; k < 4u; ++k) {
+                if (sizes[k] == 0u || sizes[k] > MESH_WORK_CAPACITY - used) continue;
+                offsets[pair][k] = used;
+                used += sizes[k];
+            }
+            if (offsets[pair].w != UINT_MAX)
+                atomic_store_explicit(reinterpret_cast<device atomic_uint*>(scratch + offsets[pair].w),
+                                      0u, memory_order_relaxed);
+            if (any(offsets[pair] != uint4(UINT_MAX))) jobs[++length] = pair;
+        }
+        jobs[0] = length;
+    }
+
+    void collide_sdf(uint pair, uint lane, uint width, device const float* art, device const MeshSDFCollider* fields,
+                     device const float* distances, device const float4* samples, threadgroup atomic_uint* edgeBins,
+                     threadgroup MeshContactRow* rows, device const uint4* offsets,
+                     device MeshSDFCachedWitness* scratch) {
+        const uint2 shapes = pairs[pair];
+        const uint kindX = geometry_type(shapes.x), kindY = geometry_type(shapes.y);
+        if (kindX != geometry_mesh_sdf && kindY != geometry_mesh_sdf) return;
+        const bool swap = kindX > kindY;
+        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+        const NPCShape a = sdf_shape(sa), b = sdf_shape(sb);
+        MeshSDFPair query{a, b, sdf_hull_range(sa, a.kind), sdf_hull_range(sb, b.kind)};
+        const uint4 slots = offsets[pair];
+        for (uint side = 0; side < 2u; ++side) {
+            if (slots[side] != UINT_MAX) query.surface[side] = scratch + slots[side];
+
+        }
+        if (slots.z != UINT_MAX)
+            query.fittedBins = reinterpret_cast<device const uint2*>(scratch + slots.z);
+        if (slots.w != UINT_MAX) {
+            query.translation = reinterpret_cast<device const float2*>(scratch + slots.w) + 1u;
+            query.translationVeto = reinterpret_cast<device atomic_uint*>(scratch + slots.w);
+        }
+        query.workTiles = MESH_WORK_TILES;
+        MeshContactOutput found{rows, 0u, float3(0)};
+        const auto motion = sdf_motion(query, sa, sb, art);
         meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
             min(shape_field(sa,0u).w + shape_field(sb,0u).w, params.contact_gap), candidate_threshold(sa,sb),
             scene_f + SF_VERTS, fields, distances, samples, lane, width, found, edgeBins);
@@ -2023,9 +2118,11 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]],
                          uint simd_width [[threads_per_simdgroup]],
+#if PACK_MANIFOLDS || MESH_WORK_PASS == 2
+                         uint3 groups [[threadgroups_per_grid]],
+#endif
 #if PACK_MANIFOLDS
                          device ManifoldJob* jobs [[buffer(19)]],
-                         uint3 groups [[threadgroups_per_grid]],
                          uint3 threads [[threads_per_threadgroup]],
 #endif
 #if MESH_SDF_PASS
@@ -2033,6 +2130,9 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          device const MeshSDFCollider* fields [[buffer(21)]],
                          device const float* distances [[buffer(22)]],
                          device const float4* samples [[buffer(23)]],
+                         device uint4* meshOffsets [[buffer(24)]],
+                         device uint* meshJobs [[buffer(25)]],
+                         device MeshSDFCachedWitness* meshScratch [[buffer(26)]],
 #endif
                          constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
@@ -2075,9 +2175,25 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that
     // number is; it is fastest when there is a threadgroup per pair.
     const uint pair_count = min(load(&counters[0]), uint(MAXP));
+#if MESH_SDF_PASS
+    meshOffsets = batch_plane(meshOffsets, planeStrides[24], group.z);
+    meshJobs = batch_plane(meshJobs, planeStrides[25], group.z);
+    meshScratch = batch_plane(meshScratch, planeStrides[26], group.z);
+#if MESH_WORK_PASS == 1
+    if (lane == 0u) narrow.mesh_jobs(pair_count, meshOffsets, meshJobs, meshScratch, fields, distances);
+    return;
+#elif MESH_WORK_PASS == 2
+    for (uint work = group.x; work < meshJobs[0] * MESH_WORK_TILES; work += groups.x) {
+        narrow.mesh_work(meshJobs[1u + work / MESH_WORK_TILES], work % MESH_WORK_TILES, lane, simd_width,
+                         meshOffsets, meshScratch, batch_const_plane(art, planeStrides[10], group.z),
+                         edgeBins, fields, distances, samples);
+    }
+    return;
+#endif
+#endif
     for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
 #if MESH_SDF_PASS
-        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples, edgeBins, meshRows);
+        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples, edgeBins, meshRows, meshOffsets, meshScratch);
 #else
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);
