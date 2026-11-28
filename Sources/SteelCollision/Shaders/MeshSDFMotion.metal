@@ -1035,7 +1035,8 @@ inline bool meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
                                     float margin, float baseGap, float reach, device const float4* hulls,
                                     device const MeshSDFCollider* fields, device const float* distances,
                                     device const float4* samples, uint lane, uint width,
-                                    thread NPPairContacts& contacts, thread float3* normals) {
+                                    thread NPPairContacts& contacts, thread float3* normals,
+                                    threadgroup atomic_uint* edgeBins) {
     MeshSurfacePatch patch;
     float3 patchNormals[MESH_PATCH_CAPACITY];
     MeshEdgeSupports edges;
@@ -1056,7 +1057,7 @@ inline bool meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
     bool fitted = false;
     if (!exterior) {
         fitted = npMeshSDFContacts(pair, reach, hulls, fields, distances, samples, lane, width, patch, patchNormals,
-                                   sampleMovingFaces, &edges, margin, min(reach, margin + baseGap), margin + travel);
+                                   sampleMovingFaces, &edges, edgeBins, margin, min(reach, margin + baseGap), margin + travel);
         refineSeparatedMeshSweep(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, patch, patchNormals);
     }
     contacts.count = 0;

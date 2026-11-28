@@ -128,6 +128,38 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+    func testWideFeatureValidationAcrossPartialTiles() throws {
+        var scene = PhysicsScene(name: "feature validation")
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: .zero)
+        let model = try SteelSceneCompiler.compile(from: scene).model
+        let gpu = try SteelMetalSolver(model: model,
+            capacity: SteelCapacity(maxRowsPerWorld: 1024, maxContactPairsPerWorld: 64), contactStorage: .externalOnly)
+        let device = gpu.device
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let stride = 264
+        for (count, repeated) in [(13, false), (13, true), (256, false), (257, false), (257, true)] {
+            var features = (0..<stride).map(Int32.init)
+            features[0] = -1
+            if repeated { features[count - 1] = -1 }
+            let preparation = try SteelDeviceContactPreparation(solver: gpu)
+            let storage = RigidContactMetalStorage(
+                records: try XCTUnwrap(device.makeBuffer(length: stride * 64, options: .storageModeShared)),
+                materials: try XCTUnwrap(device.makeBuffer(length: stride * 8, options: .storageModeShared)),
+                pairContactCounts: buffer([UInt32(count)], device: device),
+                pairShapes: buffer([SIMD2<Int32>(0, -1)], device: device),
+                pairFeatures: buffer(features, device: device), pairWorlds: buffer([Int32(0)], device: device),
+                pairCapacity: 1, contactStride: stride)
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+            _ = try preparation.encode(.init(storage: storage, header: buffer([UInt32(1), 1, 0, 0], device: device)), into: encoder)
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed, String(describing: command.error))
+            XCTAssertEqual(preparation.errors.contents().load(as: UInt32.self), repeated ? 8 : 0)
+        }
+    }
+
     func testResidentHistoryKeepsIdentityAcrossLargeReorderedPairSets() throws {
         var scene = PhysicsScene(name: "resident-pair-order")
         for i in 0..<128 {

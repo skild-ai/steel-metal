@@ -296,6 +296,23 @@ final class MeshSDFTests: XCTestCase {
         }
     }
 
+    func testTwoEnabledMeshCollidersReserveOneWideManifold() throws {
+        try CollisionTestSupport.requireMetal()
+        let field = try tube()
+        var scene = PhysicsScene(name: "one wide pair")
+        for density: Float in [0, 1] {
+            let body = scene.addBody(size: field.size, density: density, friction: 0.5,
+                                     position: .zero, collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: body, meshSDF: field, friction: 0.5))
+        }
+        let producer = try RigidContactGPUProducer(scene: scene)
+        XCTAssertEqual(producer.contactPairCapacity, 1)
+        let stream = try producer.detectRigidContactsMetal()
+        XCTAssertEqual(stream.pairCount, 1)
+        XCTAssertEqual(stream.pairCapacity, 1)
+        XCTAssertEqual(stream.contactStride, collisionMaxContacts)
+    }
+
     func testMeshPairExportsOpposingNormals() throws {
         try CollisionTestSupport.requireMetal()
         let sdf = try tube()
@@ -721,8 +738,8 @@ final class MeshSDFTests: XCTestCase {
         let source = try meshSDFQueryMetalSource() + """
             kernel void test_edge_support(device uint* result [[buffer(0)]], uint lane [[thread_index_in_simdgroup]],
                                           uint width [[threads_per_simdgroup]], uint group [[threadgroup_position_in_grid]]) {
-                MeshEdgeBin bins[meshEdgeSlots];
-                for (uint j = 0; j < meshEdgeSlots; ++j) bins[j] = {0u, UINT_MAX};
+                threadgroup atomic_uint bins[meshEdgeSlots];
+                clearMeshEdgeBins(bins, lane, width);
                 MeshSDFPair pair = {};
                 pair.a.rotation = pair.b.rotation = float4(0, 0, 0, 1);
                 pair.a.dimensions = pair.b.dimensions = float4(1);
@@ -731,6 +748,23 @@ final class MeshSDFTests: XCTestCase {
                     pair.b.dimensions.xyz = float3(.5f);
                 }
                 const MeshEdgeGrid grid(pair, .001f);
+                if (group == 5) {
+                    MeshEdgeSupports edges;
+                    edges.clear();
+                    for (uint side = 0; side < 2; ++side) {
+                        for (uint block = 0; block < 2; ++block) {
+                            clearMeshEdgeBins(bins, lane, width);
+                            const uint first = (side << 29u) | (block * meshEdgeBlockSize);
+                            // Equal scores use the full edge index first, then the sampling side.
+                            if (lane == 3) offerMeshEdge(bins[0], 42u, first + lane);
+                            // A higher score on an earlier block beats a later edge and side.
+                            if (lane == 1) offerMeshEdge(bins[1], side == 0 && block == 0 ? 43u : 42u, first + lane);
+                            edges.mergeBlock(bins, first, lane, width);
+                        }
+                    }
+                    if (lane < 2) result[2 * meshEdgeTiles * width + MESH_MANIFOLD_CAPACITY + 2 + lane] = edges.keys[0];
+                    return;
+                }
                 if (group == 4) {
                     if (lane < 2) {
                         const float gap = lane == 0 ? .002f : .020f;
@@ -741,7 +775,7 @@ final class MeshSDFTests: XCTestCase {
                     }
                     MeshEdgeSupports edges;
                     edges.clear();
-                    edges.reduce(bins, lane, width);
+                    edges.mergeBlock(bins, 0u, lane, width);
                     uint found = 0;
                     for (uint slot = lane; slot < meshEdgeSlots; slot += width) {
                         const uint key = edges.keys[slot / width];
@@ -764,7 +798,7 @@ final class MeshSDFTests: XCTestCase {
                     }
                     MeshEdgeSupports edges;
                     edges.clear();
-                    edges.reduce(bins, lane, width);
+                    edges.mergeBlock(bins, 0u, lane, width);
                     if (!lane) result[2 * meshEdgeTiles * width + MESH_MANIFOLD_CAPACITY] = edges.keys[0];
                     return;
                 }
@@ -785,7 +819,7 @@ final class MeshSDFTests: XCTestCase {
                 }
                 MeshEdgeSupports edges;
                 edges.clear();
-                edges.reduce(bins, lane, width);
+                edges.mergeBlock(bins, 0u, lane, width);
                 if (group == 2) {
                     NPPairContacts contacts;
                     contacts.count = 0;
@@ -811,21 +845,24 @@ final class MeshSDFTests: XCTestCase {
         let pipeline = try device.makeComputePipelineState(function: function)
         let width = pipeline.threadExecutionWidth
         let count = ((20 * 7 + 3 * 100 + width - 1) / width) * width
-        let buffer = try XCTUnwrap(device.makeBuffer(length: (2 * count + collisionMaxContacts + 2) * MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        let buffer = try XCTUnwrap(device.makeBuffer(length: (2 * count + collisionMaxContacts + 4) * MemoryLayout<UInt32>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(buffer, offset: 0, index: 0)
         let group = MTLSize(width: width, height: 1, depth: 1)
-        encoder.dispatchThreadgroups(MTLSize(width: 5, height: 1, depth: 1), threadsPerThreadgroup: group)
+        encoder.dispatchThreadgroups(MTLSize(width: 6, height: 1, depth: 1), threadsPerThreadgroup: group)
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         XCTAssertNil(command.error)
-        let slots = UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt32.self), count: 2 * count + collisionMaxContacts + 2)
-        XCTAssertEqual(slots[slots.count - 2], 1, "The larger material edge key wins a same-score inner-shell tie")
-        XCTAssertEqual(slots.last, 1, "Only the 2 mm gap lies within 3 mm of swept travel")
+        let slots = UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt32.self), count: 2 * count + collisionMaxContacts + 4)
+        let checks = 2 * count + collisionMaxContacts
+        XCTAssertEqual(slots[checks], 1, "The larger material edge key wins a same-score inner-shell tie")
+        XCTAssertEqual(slots[checks + 1], 1, "Only the 2 mm gap lies within 3 mm of swept travel")
+        XCTAssertEqual(slots[checks + 2], (1 << 29) + 1027)
+        XCTAssertEqual(slots[checks + 3], 1)
         let emitted = slots[(2 * count)..<(2 * count + collisionMaxContacts)].filter { $0 != UInt32.max }
         XCTAssertEqual(Set(emitted).count, emitted.count)
         let spatial = slots[(count + 20 * 7 + 100)..<(count + 20 * 7 + 3 * 100)].filter { $0 != UInt32.max }
@@ -865,17 +902,19 @@ final class MeshSDFTests: XCTestCase {
                 pair.a.dimensions = field[0]; pair.b.dimensions = field[1];
                 pair.a.rotation = field[2]; pair.b.rotation = field[3]; pair.b.center = field[4].xyz;
                 const MeshEdgeGrid grid(pair, min(field[0].w, field[1].w));
-                MeshEdgeBin bins[meshEdgeSlots];
-                for (uint i = 0; i < meshEdgeSlots; ++i) bins[i] = {0u, UINT_MAX};
-                for (uint i = lane; i < counts.y; i += width) {
-                    const int side = int(data[2*i+1].w);
-                    if (side < 0) continue;
-                    const MeshSDFWitness w = {data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i};
-                    binMeshEdge(bins, w, i, pair, uint(side), grid, .8660254f * field[1-side].w, sweptReach);
-                }
+                threadgroup atomic_uint bins[meshEdgeSlots];
                 MeshEdgeSupports winners;
                 winners.clear();
-                winners.reduce(bins, lane, width);
+                for (uint start = 0; start < counts.y; start += meshEdgeBlockSize) {
+                    clearMeshEdgeBins(bins, lane, width);
+                    for (uint i = start + lane; i < min(start + meshEdgeBlockSize, counts.y); i += width) {
+                        const int side = int(data[2*i+1].w);
+                        if (side < 0) continue;
+                        const MeshSDFWitness w = {data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i};
+                        binMeshEdge(bins, w, i, pair, uint(side), grid, .8660254f * field[1-side].w, sweptReach);
+                    }
+                    winners.mergeBlock(bins, start, lane, width);
+                }
                 NPPairContacts patch;
                 patch.count = 0;
                 float3 normals[MESH_MANIFOLD_CAPACITY];

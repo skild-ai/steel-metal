@@ -80,7 +80,7 @@ inline void npCollidePass(device const float4* posLin,
                           device const MeshSDFCollider* fields = nullptr,
                           device const float* distances = nullptr,
                           device const float4* samples = nullptr,
-                          uint lane = 0u, uint width = 1u) {
+                          uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
@@ -152,7 +152,7 @@ inline void npCollidePass(device const float4* posLin,
         const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB},
                                    {P.dt * velAng[p.ba].xyz, P.dt * velAng[p.bb].xyz}};
         meshPairContactsForStep(query, motion, margins, baseGap, pairParams.collisionMargin, convexHullVertices,
-                                fields, distances, samples, lane, width, found, pointNormals);
+                                fields, distances, samples, lane, width, found, pointNormals, edgeBins);
         if (lane != 0u) return;
     } else if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
         npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, found);
@@ -266,10 +266,12 @@ kernel void np_collide_mesh_sdf(
         device const float* distances [[buffer(25)]],
         device const float4* samples [[buffer(26)]],
         uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-        uint width [[threads_per_simdgroup]]) {
+        uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]]) {
+    // The 64-thread dispatch owns two independent 32-lane pair queries.
+    threadgroup atomic_uint edgeBins[2][meshEdgeSlots];
     npCollidePass<false, true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                                 shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
                                 colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,
                                 convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair, manifoldCapacity,
-                                gid / width, fields, distances, samples, lane, width);
+                                gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup]);
 }

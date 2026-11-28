@@ -29,9 +29,11 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
                                   device int* pageWorlds [[buffer(9)]],
                                   device int2* historyKeys [[buffer(10)]],
                                   device atomic_uint* errors [[buffer(11)]],
-                                  uint pair [[thread_position_in_grid]]) {
+                                  uint pair [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]],
+                                  uint width [[threads_per_threadgroup]]) {
     const uint capacity = layout.x, pages = layout.y, shapeCount = layout.z;
-    if (pair == 0) {
+    if (pair == 0 && lane == 0) {
         validate_contact_header(header, capacity, errors);
         pageHeader[0] = min(header[0], capacity) * pages;
         pageHeader[1] = min(header[1], capacity) * pages;
@@ -40,9 +42,9 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
     }
     if (pair >= min(header[0], capacity)) return;
     const uint count = counts[pair], stride = pages * 8u;
-    if (count > stride) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+    if (count > stride && lane == 0) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
     const int2 shape = shapes[pair];
-    for (uint page = 0; page < pages; ++page) {
+    for (uint page = lane; page < pages; page += width) {
         const uint id = pair * pages + page, start = page * 8u;
         pageCounts[id] = count > stride || start >= count ? 0u : min(8u, count - start);
         if (!pageCounts[id]) continue;
@@ -54,11 +56,50 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
         if (key.y >= 0) key.y = int(uint(key.y) + page * shapeCount);
         else if (key.x >= 0) key.x = int(uint(key.x) + page * shapeCount);
         historyKeys[id] = key;
-        for (uint k = start; k < start + pageCounts[id]; ++k)
-            for (uint prev = 0; prev < start; ++prev)
-                if (features[pair * stride + k] == features[pair * stride + prev])
-                    atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
     }
+    // The ordinary eight-row validator handles a single page. For a wide
+    // pair, sort its feature IDs in shared memory without moving its rows or
+    // changing their warm-start order. A feature may use every bit of an int.
+    if (count <= 8u || count > stride) return;
+    constexpr uint tileSize = 256u;
+    threadgroup uint sorted[tileSize];
+    const device int* ids = features + pair * stride;
+    bool duplicate = false;
+    for (uint start = 0; start < count; start += tileSize) {
+        const uint n = min(count - start, tileSize);
+        const uint padded = n == 1u ? 1u : 1u << (32u - clz(n - 1u));
+        for (uint i = lane; i < padded; i += width)
+            sorted[i] = i < n ? as_type<uint>(ids[start + i]) : UINT_MAX;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint span = 2u; span <= padded; span <<= 1u) {
+            for (uint step = span >> 1u; step; step >>= 1u) {
+                for (uint k = lane; k < padded / 2u; k += width) {
+                    const uint i = 2u * k - (k & (step - 1u));
+                    const uint a = sorted[i], b = sorted[i + step];
+                    const bool ascending = (i & span) == 0u;
+                    sorted[i] = ascending ? min(a, b) : max(a, b);
+                    sorted[i + step] = ascending ? max(a, b) : min(a, b);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint i = lane + 1u; i < n; i += width)
+            duplicate |= sorted[i - 1u] == sorted[i];
+        // Custom producers may supply a stride larger than the built-in
+        // manifold. Check later tiles against this one using binary search.
+        for (uint i = start + n + lane; i < count; i += width) {
+            const uint key = as_type<uint>(ids[i]);
+            uint lo = 0u, hi = n;
+            while (lo < hi) {
+                const uint mid = (lo + hi) / 2u;
+                if (sorted[mid] < key) lo = mid + 1u;
+                else hi = mid;
+            }
+            duplicate |= lo < n && sorted[lo] == key;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (duplicate) atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
 }
 inline void contact_clear_newton_history(uint id, device uint* frictionPatches, device float4* warmNormals) {
 #if NEWTON_PATCH_WORDS > 0

@@ -1869,53 +1869,57 @@ constant uint meshEdgeTiles = (meshEdgeSlots + 31u) / 32u;
 
 // Keep shell priority independent of projection precision. Adding a mesh-sized
 // offset to a short lever arm can collapse distinct tangent extrema to a tie.
-struct MeshEdgeBin {
-    uint rank, sample;
+// The 22-bit score leaves ten bits for a local edge index. Reduce one
+// contiguous block of 1024 edges from one material at a time. Then each
+// lane merges its own slots using the full material ID for equal scores.
+constant uint meshEdgeBlockSize = 1024u;
 
-    static uint ordered(float value) {
-        const uint bits = as_type<uint>(value);
-        return bits ^ ((bits >> 31u) ? UINT_MAX : 0x80000000u);
-    }
+inline uint meshEdgeScore(float value) {
+    const uint bits = as_type<uint>(value);
+    return bits ^ ((bits >> 31u) ? UINT_MAX : 0x80000000u);
+}
 
-    // Match deterministic material-edge reduction: use the 22 high score
-    // bits, then the edge index and sampling direction to resolve ties.
-    static uint edgeOrder(uint id) { return ((id & 0x07ffffffu) << 1u) | ((id >> 29u) & 1u); }
+inline uint meshEdgeOrder(uint id) {
+    return ((id & 0x07ffffffu) << 1u) | ((id >> 29u) & 1u);
+}
 
-    void store(uint candidate, uint id) {
-        if (sample == UINT_MAX || candidate > rank || (candidate == rank && edgeOrder(id) > edgeOrder(sample))) {
-            rank = candidate;
-            sample = id;
-        }
-    }
+inline void clearMeshEdgeBins(threadgroup atomic_uint* bins, uint lane, uint width) {
+    for (uint i = lane; i < meshEdgeSlots; i += width)
+        atomic_store_explicit(bins + i, 0u, memory_order_relaxed);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
 
-    void offer(float depth, uint id) { store(ordered(depth) >> 10u, id); }
-
-    void offer(float projection, uint id, bool inner) {
-        store((uint(inner) << 21u) | (ordered(projection) >> 11u), id);
-    }
-};
+inline void offerMeshEdge(threadgroup atomic_uint& bin, uint score, uint id) {
+    // Finite projections and depths have nonzero ordered scores.
+    atomic_fetch_max_explicit(&bin, (score << 10u) | (id & (meshEdgeBlockSize - 1u)), memory_order_relaxed);
+}
 
 struct MeshEdgeSupports {
-    // Slots are striped over a SIMD group, never an entire manifold per lane.
-    uint keys[meshEdgeTiles];
+    uint keys[meshEdgeTiles], ranks[meshEdgeTiles];
     void clear() {
-        for (uint i = 0; i < meshEdgeTiles; ++i) keys[i] = UINT_MAX;
+        for (uint i = 0; i < meshEdgeTiles; ++i) {
+            keys[i] = UINT_MAX;
+            ranks[i] = 0u;
+        }
     }
     bool anyWinner() const {
         bool occupied = false;
         for (uint i = 0; i < meshEdgeTiles; ++i) occupied |= keys[i] != UINT_MAX;
         return simd_any(occupied);
     }
-    void reduce(thread const MeshEdgeBin* bins, uint lane, uint width) {
-        for (uint k = 0; k < meshEdgeSlots; ++k) {
-            const uint best = simd_max(bins[k].rank);
-            const uint sample = bins[k].sample;
-            const uint winner = simd_max(sample != UINT_MAX && bins[k].rank == best ? MeshEdgeBin::edgeOrder(sample) + 1u : 0u);
-            if (k % width == lane) {
-                const uint order = winner - 1u;
-                keys[k / width] = winner ? (order >> 1u) | ((order & 1u) << 29u) : UINT_MAX;
+    void mergeBlock(threadgroup atomic_uint* bins, uint firstID, uint lane, uint width) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < meshEdgeSlots; k += width) {
+            const uint packed = atomic_load_explicit(bins + k, memory_order_relaxed);
+            if (!packed) continue;
+            const uint rank = packed >> 10u, id = firstID | (packed & (meshEdgeBlockSize - 1u));
+            const uint i = k / width;
+            if (rank > ranks[i] || (rank == ranks[i] && meshEdgeOrder(id) > meshEdgeOrder(keys[i]))) {
+                ranks[i] = rank;
+                keys[i] = id;
             }
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint uniqueKey(uint tile, uint lane, uint width) const {
         const uint id = keys[tile];
@@ -2031,7 +2035,7 @@ inline MeshSDFWitness sampleFittedMaterialEdge(thread const MeshSDFPair& pair, M
     return refineMaterialEdge(w, pair, (id >> 29u) & 1u, a, b, samples, innerReach);
 }
 
-inline void binMeshEdge(thread MeshEdgeBin* bins, MeshSDFWitness w, uint id,
+inline void binMeshEdge(threadgroup atomic_uint* bins, MeshSDFWitness w, uint id,
                         thread const MeshSDFPair& p, uint side, thread const MeshEdgeGrid& grid,
                         float innerReach, float sweptReach = 0.f) {
     const bool near = w.gap < innerReach;
@@ -2057,14 +2061,15 @@ inline void binMeshEdge(thread MeshEdgeBin* bins, MeshSDFWitness w, uint id,
         const uint3 dim = grid.material[side];
         const uint3 cell = uint3(clamp((local / size + .5f) * float3(dim), float3(0), float3(dim - 1u)));
         const uint slot = cell.x + dim.x * (cell.y + dim.y * cell.z);
-        bins[meshEdgeNormalBins * meshDirectionSlots + slot].offer(-w.gap, id);
-        bins[base + 6u].offer(-w.gap, id);
+        const uint depth = meshEdgeScore(-w.gap) >> 10u;
+        offerMeshEdge(bins[meshEdgeNormalBins * meshDirectionSlots + slot], depth, id);
+        offerMeshEdge(bins[base + 6u], depth, id);
     }
     // An impulse can redirect motion toward a different material surface.
     // Use the pair's one-step travel here, including angular motion, so an
     // initially opening flank can still supply the next limiting plane.
     if (w.gap < max(innerReach, sweptReach))
-        bins[meshMaterialSlots + side * meshSpatialSlots + grid.index(sourcePoint)].offer(-w.gap, id);
+        offerMeshEdge(bins[meshMaterialSlots + side * meshSpatialSlots + grid.index(sourcePoint)], meshEdgeScore(-w.gap) >> 10u, id);
     // Within a cone, distant material points can carry a moment that the
     // nearest point alone cannot. Prefer the inner shell in each direction.
     const float3 pole = meshEdgeNormalFaces[face], ref = abs(pole.y) < .9f ? float3(0, 1, 0) : float3(1, 0, 0);
@@ -2073,22 +2078,21 @@ inline void binMeshEdge(thread MeshEdgeBin* bins, MeshSDFWitness w, uint id,
     const float2 xy = float2(dot(pos, u), dot(pos, v));
     for (uint i = 0; i < 6; ++i) {
         const float angle = float(i) * 1.0471975512f;
-        bins[base + i].offer(dot(xy, float2(cos(angle), sin(angle))), id, near);
+        const float projection = dot(xy, float2(cos(angle), sin(angle)));
+        offerMeshEdge(bins[base + i], (uint(near) << 21u) | (meshEdgeScore(projection) >> 11u), id);
     }
 }
 
 inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, MeshSDFCollider a, MeshSDFCollider b,
                                       device const float4* samples, device const float* distances, uint lane, uint width,
                                       thread MeshSurfacePatch& out, thread float3* normals, bool sampleMovingFaces,
-                                      thread MeshEdgeSupports* edgeSupports, float margin, float regularReach, float sweptReach) {
+                                      thread MeshEdgeSupports* edgeSupports, threadgroup atomic_uint* edgeBins,
+                                      float margin, float regularReach, float sweptReach) {
     MeshPatchBin bins[meshPatchSlots];
     for (uint j = 0; j < meshPatchSlots; ++j)
         bins[j] = {-FLT_MAX, UINT_MAX};
 
     const MeshEdgeGrid grid(p, min(a.originVoxel.w, b.originVoxel.w));
-    MeshEdgeBin edges[meshEdgeSlots];
-    if (edgeSupports)
-        for (uint k = 0; k < meshEdgeSlots; ++k) edges[k] = {0u, UINT_MAX};
     for (uint side = 0; side < 2u; ++side) {
         // A minimum on a feature edge describes only its nearest flank. A
         // loaded fit can close a different flank between edges in the same
@@ -2107,33 +2111,37 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
         const float contactBand = meshEdgeInnerReach(side ? a : b, margin, regularReach);
         const uint2 range = (side ? b : a).edgeRange;
 
-        for (uint j = lane; j < range.y; j += width) {
-            const uint id = j | (side << 29);
-            const MeshSDFWitness w = edgeSupports ? sampleFittedMaterialEdge(p, a, b, samples, distances, id, reach, contactBand)
-                                                   : sampleContactEdge(p, a, b, samples, distances, id, reach);
-            if (w.feature == UINT_MAX)
-                continue;
-            // An edge minimum is a material witness in its own right. An
-            // adjacent face descending toward another flank does not remove it.
-            if (edgeSupports && w.gap < regularReach)
-                binMeshEdge(edges, w, id, p, side, grid, contactBand, sweptReach);
-            binFittedSurfaceWitness(bins, w, id, p, a, b, side, samples, distances);
-            // An endpoint at a corner can be deeper than an entire contacting
-            // edge. Keep its interior when the wall has a different normal.
-            const uint middleID = id | (1u << 27);
-            const MeshSDFWitness middle = sampleContactEdge(p, a, b, samples, distances, middleID, reach);
-            if (middle.feature != UINT_MAX && dot(middle.normal, w.normal) < 0.975f) {
-                binFittedSurfaceWitness(bins, middle, middleID, p, a, b, side, samples, distances);
-                for (uint end = 2u; end <= 3u; ++end) {
-                    const uint key = id | (end << 27);
-                    const MeshSDFWitness inside = sampleContactEdge(p, a, b, samples, distances, key, reach);
-                    if (inside.feature != UINT_MAX)
-                        binFittedSurfaceWitness(bins, inside, key, p, a, b, side, samples, distances);
+        for (uint start = 0; start < range.y; start += meshEdgeBlockSize) {
+            const uint end = min(start + meshEdgeBlockSize, range.y);
+            if (edgeSupports) clearMeshEdgeBins(edgeBins, lane, width);
+            for (uint j = start + lane; j < end; j += width) {
+                const uint id = j | (side << 29);
+                const MeshSDFWitness w = edgeSupports ? sampleFittedMaterialEdge(p, a, b, samples, distances, id, reach, contactBand)
+                                                       : sampleContactEdge(p, a, b, samples, distances, id, reach);
+                if (w.feature == UINT_MAX)
+                    continue;
+                // An edge minimum is a material witness in its own right. An
+                // adjacent face descending toward another flank does not remove it.
+                if (edgeSupports && w.gap < regularReach)
+                    binMeshEdge(edgeBins, w, id, p, side, grid, contactBand, sweptReach);
+                binFittedSurfaceWitness(bins, w, id, p, a, b, side, samples, distances);
+                // An endpoint at a corner can be deeper than an entire contacting
+                // edge. Keep its interior when the wall has a different normal.
+                const uint middleID = id | (1u << 27);
+                const MeshSDFWitness middle = sampleContactEdge(p, a, b, samples, distances, middleID, reach);
+                if (middle.feature != UINT_MAX && dot(middle.normal, w.normal) < 0.975f) {
+                    binFittedSurfaceWitness(bins, middle, middleID, p, a, b, side, samples, distances);
+                    for (uint end = 2u; end <= 3u; ++end) {
+                        const uint key = id | (end << 27);
+                        const MeshSDFWitness inside = sampleContactEdge(p, a, b, samples, distances, key, reach);
+                        if (inside.feature != UINT_MAX)
+                            binFittedSurfaceWitness(bins, inside, key, p, a, b, side, samples, distances);
+                    }
                 }
             }
+            if (edgeSupports) edgeSupports->mergeBlock(edgeBins, start | (side << 29u), lane, width);
         }
     }
-    if (edgeSupports) edgeSupports->reduce(edges, lane, width);
     uint kept[(meshPatchSlots + 31u) / 32u];
     for (uint k = 0; k < (meshPatchSlots + 31u) / 32u; ++k)
         kept[k] = UINT_MAX;
@@ -2176,7 +2184,8 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
                               uint width,
                               thread MeshSurfacePatch& out,
                               thread float3* normals, bool sampleMovingFaces = false,
-                              thread MeshEdgeSupports* edgeSupports = nullptr, float margin = 0.f,
+                              thread MeshEdgeSupports* edgeSupports = nullptr, threadgroup atomic_uint* edgeBins = nullptr,
+                              float margin = 0.f,
                               float regularReach = FLT_MAX, float sweptReach = 0.f) {
     out.count = 0;
     out.normalBA = float3(0);
@@ -2220,7 +2229,7 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
     // minima. A constant-section shaft has a direct side-wall query below.
     if (enclosed && width == 32u && !a.sampleBlocks.w && !b.sampleBlocks.w) {
         meshFittedSurfaceContacts(p, reach, a, b, samples, distances, lane, width, out, normals, sampleMovingFaces,
-                                  edgeSupports, margin, regularReach, sweptReach);
+                                  edgeSupports, edgeBins, margin, regularReach, sweptReach);
         if (simd_broadcast_first(out.count) > 0 || (edgeSupports && edgeSupports->anyWinner())) return true;
     }
     MeshPatchBin bins[meshPatchSlots];

@@ -198,7 +198,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
         pairCapacity = max(4096, enabled.count * maxPairsPerBody)
-        contactPairCapacity = min(pairCapacity, max(1024, enabled.count * maxContactPairsPerBody))
+        // An unordered collider pair can publish at most one manifold. Keep a
+        // single slot for an empty scene so all Metal bindings remain valid.
+        let possiblePairs = max(1, enabled.count * (enabled.count - 1) / 2)
+        contactPairCapacity = min(pairCapacity, possiblePairs, max(1024, enabled.count * maxContactPairsPerBody))
         itemCount = hierarchy?.proxies.count ?? scene.colliders.count
         let gridItems = hierarchy?.proxies.count ?? enabled.count
         gridHashSize = Self.nextPowerOfTwo(max(64, 2 * max(1, gridItems)))

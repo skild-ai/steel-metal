@@ -1733,7 +1733,7 @@ struct NarrowPhase {
     }
 
     void collide_sdf(uint pair, uint lane, uint width, device const float* art, device const MeshSDFCollider* fields,
-                     device const float* distances, device const float4* samples) {
+                     device const float* distances, device const float4* samples, threadgroup atomic_uint* edgeBins) {
         const uint2 shapes = pairs[pair];
         const uint kindX = geometry_type(shapes.x), kindY = geometry_type(shapes.y);
         if (kindX != geometry_mesh_sdf && kindY != geometry_mesh_sdf) return;
@@ -1761,7 +1761,7 @@ struct NarrowPhase {
         }
         const bool enclosed = meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
             min(shape_field(sa,0u).w + shape_field(sb,0u).w, params.contact_gap), candidate_threshold(sa,sb),
-            scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals);
+            scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals, edgeBins);
         if (lane != 0u) return;
         const uint seed = hash(sa * 7919u + sb * 104729u);
         // A flat support has several normal constraints on the same free body.
@@ -2060,6 +2060,9 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     counters = batch_plane(counters, planeStrides[4], group.z);
     pairs = batch_const_plane(pairs, planeStrides[5], group.z);
     raw = batch_plane(raw, planeStrides[6], group.z);
+#if MESH_SDF_PASS
+    threadgroup atomic_uint edgeBins[meshEdgeSlots];
+#endif
     threadgroup float lane_value[32];
     threadgroup uint lane_index[32];
     threadgroup float2 shared_best;
@@ -2090,7 +2093,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     const uint pair_count = min(load(&counters[0]), uint(MAXP));
     for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
 #if MESH_SDF_PASS
-        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples);
+        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples, edgeBins);
 #else
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);

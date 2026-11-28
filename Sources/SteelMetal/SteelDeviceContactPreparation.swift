@@ -238,7 +238,9 @@ final class SteelDeviceContactPreparation {
             encoder.setBytes(&layout, length: MemoryLayout.size(ofValue: layout), index: 0)
             bind([header, contactCounts, shapes, worlds, storage.pairFeatures,
                   layoutPages.header, layoutPages.counts, layoutPages.shapes, layoutPages.worlds, layoutPages.keys, errors])
-            dispatch(pageMetadata, storage.pairCapacity)
+            encoder.setComputePipelineState(pageMetadata)
+            encoder.dispatchThreadgroups(MTLSize(width: storage.pairCapacity, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: pageMetadata.threadExecutionWidth, height: 1, depth: 1))
             (header, contactCounts, shapes, worlds, historyKeys) =
                 (layoutPages.header, layoutPages.counts, layoutPages.shapes, layoutPages.worlds, layoutPages.keys)
         }
