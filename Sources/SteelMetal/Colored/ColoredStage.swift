@@ -18,6 +18,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case narrowPhase
     case meshSDFJobs
     case meshSDFGather
+    case meshSDFProjectEnd
+    case meshSDFGatherEnd
     case meshSDFContacts
     case buildManifolds
     case contactSortBlocks
@@ -47,7 +49,17 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// The rows of one exact color, or the unit loads, on a scene of thousands of bodies.
     case solveWide
 
-    var usesMeshSDF: Bool { self == .meshSDFJobs || self == .meshSDFGather || self == .meshSDFContacts }
+    var usesMeshSDF: Bool { meshWorkPass != 0 || self == .meshSDFContacts }
+
+    fileprivate var meshWorkPass: Int {
+        switch self {
+        case .meshSDFJobs: return 1
+        case .meshSDFGather: return 2
+        case .meshSDFProjectEnd: return 3
+        case .meshSDFGatherEnd: return 4
+        default: return 0
+        }
+    }
 
     /// The shader files that define the stage, in `Shaders/Colored`, in include order
     /// after the shared header.
@@ -56,7 +68,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .shapePoses: return ["Shapes.metal"]
         case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
         case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
-        case .meshSDFJobs, .meshSDFGather, .meshSDFContacts: return ["Articulation.metal", "FreeMotion.metal", "NarrowPhase.metal"]
+        case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts: return ["Articulation.metal", "FreeMotion.metal", "NarrowPhase.metal"]
         case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
@@ -70,7 +82,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// in later ones only when the solve asks for it.
     public var detectsContacts: Bool {
         switch self {
-        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFContacts, .contactSortBlocks,
+        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .contactSortBlocks,
             .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
             return true
         case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide:
@@ -96,7 +108,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         let available = allCases.filter { stage in
             switch stage {
             case .gridFill: return constants["PAIR_CELL_MASKS"] != 1
-            case .meshSDFJobs, .meshSDFGather, .meshSDFContacts: return constants["HAS_MESH_SDF"] == 1
+            case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts: return constants["HAS_MESH_SDF"] == 1
             case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
             case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
             default: return true
@@ -114,7 +126,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .gridOffsets: return "grid_offsets"
         case .gridFill: return "grid_fill"
         case .broadPhase: return "broad_phase"
-        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFContacts, .buildManifolds: return "narrow_phase"
+        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .buildManifolds: return "narrow_phase"
         case .reductionKeys: return "key_contact_runs"
         case .reductionWinners: return "certify_contact_runs"
         case .contactSortBlocks: return "contact_sort_blocks"
@@ -266,8 +278,7 @@ public struct ColoredShaders {
             if constants["MESH_WORK_CAPACITY"] == nil { options.preprocessorMacros?["MESH_WORK_CAPACITY"] = "0u" as NSString }
             if constants["MESH_WORK_TILES"] == nil { options.preprocessorMacros?["MESH_WORK_TILES"] = "16u" as NSString }
         }
-        options.preprocessorMacros?["MESH_WORK_PASS"] =
-            (stage == .meshSDFJobs ? "1" : stage == .meshSDFGather ? "2" : "0") as NSString
+        options.preprocessorMacros?["MESH_WORK_PASS"] = "\(stage.meshWorkPass)" as NSString
         options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
         let library: MTLLibrary
         do {

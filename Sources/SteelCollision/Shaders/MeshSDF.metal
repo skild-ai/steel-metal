@@ -18,14 +18,25 @@ struct MeshSDFCachedWitness {
     uint feature;
 };
 
+struct MeshSweepTile;
+struct MeshSweepFaceTile;
+struct MeshProjectedEnd;
+
 struct MeshSDFPair {
     NPCShape a, b;
     uint2 hullA, hullB;
     device const MeshSDFCachedWitness* surface[2];
     device const uint2* fittedBins;
+    device const MeshSDFCachedWitness* fittedEdges;
     device const float2* translation;
     device atomic_uint* translationVeto;
-    uint workTiles;
+    uint workTiles, fittedTiles;
+    device const MeshSweepTile* incidentSweep;
+    device const MeshSweepFaceTile* incidentFaces;
+    device const MeshProjectedEnd* projectedEnd;
+    device const MeshProjectedEnd* projectedSweep;
+    device const uint2* endBins;
+    device const MeshSDFCachedWitness* genericEndSurface;
 };
 
 // Per-step rigid motion at a collider's centre, in world axes. Keeping this
@@ -919,6 +930,17 @@ struct MeshPairSampleQuery {
         axisX = abs(q_rotate(rotation, float3(1, 0, 0)));
         axisY = abs(q_rotate(rotation, float3(0, 1, 0)));
         axisZ = abs(q_rotate(rotation, float3(0, 0, 1)));
+    }
+
+    void restrictToTile(uint tile, uint tiles) {
+        const uint count = sourceField.sampleBlocks.y;
+        const uint size = sourceField.sampleBlocks.z;
+        const uint begin = count * tile / tiles;
+        const uint end = count * (tile + 1u) / tiles;
+        nextPage = begin;
+        first = size * begin;
+        range.y = min(range.y, size * end);
+        sourceField.sampleBlocks.y = end;
     }
 
     bool next(uint lane, uint width, device const float4* samples, thread uint& index) {
@@ -2098,11 +2120,25 @@ inline void binMeshEdge(threadgroup atomic_uint* bins, MeshSDFWitness w, uint id
 // final pass merges these winners before constructing the pair's manifold.
 constant uint meshFittedBinCount = meshPatchSlots + meshEdgeSlots;
 
+inline MeshSDFWitness selectedFittedEdge(thread const MeshSDFPair& pair, MeshSDFCollider a, MeshSDFCollider b,
+                                         device const float4* samples, device const float* distances,
+                                         uint id, float reach, float margin, float regularReach) {
+    const uint side = (id >> 29u) & 1u;
+    if (pair.fittedEdges) {
+        const uint index = (id & ((1u << 27u) - 1u)) + (side ? a.edgeRange.y : 0u);
+        const auto w = pair.fittedEdges[index];
+        return {float3(w.midpoint), float3(w.normal), w.gap, w.feature};
+    }
+    const float inner = meshEdgeInnerReach(side ? a : b, margin, regularReach);
+    return sampleFittedMaterialEdge(pair, a, b, samples, distances, id, reach, inner);
+}
+
 inline void gatherMeshFittedBins(thread const MeshSDFPair& p, float reach, MeshSDFCollider a, MeshSDFCollider b,
                                  device const float4* samples, device const float* distances, uint lane, uint width,
                                  bool sampleMovingFaces, thread MeshEdgeSupports* edgeSupports,
                                  threadgroup atomic_uint* edgeBins, float margin, float regularReach,
-                                 float sweptReach, uint tile, uint tiles, thread MeshPatchBin* bins) {
+                                 float sweptReach, uint tile, uint tiles, thread MeshPatchBin* bins,
+                                 device MeshSDFCachedWitness* edgeOutput = nullptr) {
     for (uint j = 0; j < meshPatchSlots; ++j)
         bins[j] = {-FLT_MAX, UINT_MAX};
 
@@ -2113,14 +2149,7 @@ inline void gatherMeshFittedBins(thread const MeshSDFPair& p, float reach, MeshS
         // step. Reduce both sets of material witnesses in one wrench hull.
         if (sampleMovingFaces) {
             MeshPairSampleQuery query(p, a, b, side, reach, samples, samples);
-            const uint blockCount = query.sourceField.sampleBlocks.y;
-            const uint blockSize = query.sourceField.sampleBlocks.z;
-            const uint firstBlock = (blockCount * tile) / tiles;
-            const uint lastBlock = (blockCount * (tile + 1u)) / tiles;
-            query.nextPage = firstBlock;
-            query.first = blockSize * firstBlock;
-            query.range.y = min(query.range.y, blockSize * lastBlock);
-            query.sourceField.sampleBlocks.y = lastBlock;
+            query.restrictToTile(tile, tiles);
             uint sample;
             while (query.next(lane, width, samples, sample)) {
                 MeshSDFWitness witness;
@@ -2134,7 +2163,7 @@ inline void gatherMeshFittedBins(thread const MeshSDFPair& p, float reach, MeshS
         const uint2 range = (side ? b : a).edgeRange;
 
         // Subdivide the original aligned slabs so small sets can fill the GPU.
-        const uint blockSize = tiles == 1u ? meshEdgeBlockSize : meshEdgeBlockSize / 4u;
+        const uint blockSize = tiles == 1u ? meshEdgeBlockSize : meshEdgeBlockSize / 8u;
         for (uint start = tile * blockSize; start < range.y; start += tiles * blockSize) {
             const uint end = min(start + blockSize, range.y);
             if (edgeSupports) clearMeshEdgeBins(edgeBins, lane, width);
@@ -2142,6 +2171,9 @@ inline void gatherMeshFittedBins(thread const MeshSDFPair& p, float reach, MeshS
                 const uint id = j | (side << 29);
                 const MeshSDFWitness w = edgeSupports ? sampleFittedMaterialEdge(p, a, b, samples, distances, id, reach, contactBand)
                                                        : sampleContactEdge(p, a, b, samples, distances, id, reach);
+                if (edgeOutput)
+                    edgeOutput[j + (side ? a.edgeRange.y : 0u)] =
+                        {packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature};
                 if (w.feature == UINT_MAX)
                     continue;
                 // An edge minimum is a material witness in its own right. An
@@ -2187,26 +2219,28 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
     uint kept[(meshPatchSlots + 31u) / 32u];
     for (uint k = 0; k < (meshPatchSlots + 31u) / 32u; ++k)
         kept[k] = UINT_MAX;
-    if (p.fittedBins && edgeSupports) {
+    if (p.fittedBins) {
         for (uint j = lane; j < meshPatchSlots; j += width) {
             MeshPatchBin winner{-FLT_MAX, UINT_MAX};
-            for (uint tile = 0u; tile < p.workTiles; ++tile) {
+            for (uint tile = 0u; tile < p.fittedTiles; ++tile) {
                 const uint2 offer = p.fittedBins[tile * meshFittedBinCount + j];
                 winner.offer(as_type<float>(offer.x), offer.y);
             }
             kept[j / width] = winner.sample;
         }
-        for (uint j = lane; j < meshEdgeSlots; j += width) {
-            uint rank = 0u, key = UINT_MAX;
-            for (uint tile = 0u; tile < p.workTiles; ++tile) {
-                const uint2 offer = p.fittedBins[tile * meshFittedBinCount + meshPatchSlots + j];
-                if (offer.x > rank || (offer.x == rank && meshEdgeOrder(offer.y) > meshEdgeOrder(key))) {
-                    rank = offer.x;
-                    key = offer.y;
+        if (edgeSupports) {
+            for (uint j = lane; j < meshEdgeSlots; j += width) {
+                uint rank = 0u, key = UINT_MAX;
+                for (uint tile = 0u; tile < p.fittedTiles; ++tile) {
+                    const uint2 offer = p.fittedBins[tile * meshFittedBinCount + meshPatchSlots + j];
+                    if (offer.x > rank || (offer.x == rank && meshEdgeOrder(offer.y) > meshEdgeOrder(key))) {
+                        rank = offer.x;
+                        key = offer.y;
+                    }
                 }
+                edgeSupports->ranks[j / width] = rank;
+                edgeSupports->keys[j / width] = key;
             }
-            edgeSupports->ranks[j / width] = rank;
-            edgeSupports->keys[j / width] = key;
         }
     } else {
         MeshPatchBin bins[meshPatchSlots];
@@ -2229,9 +2263,7 @@ inline void meshFittedSurfaceContacts(thread const MeshSDFPair& p, float reach, 
             query.sample(id & ((1u << 29u) - 1u), distances, candidates[k]);
         } else {
             if (edgeSupports && ((id >> 27u) & 3u) == 0u) {
-                const uint side = (id >> 29u) & 1u;
-                const float inner = meshEdgeInnerReach(side ? a : b, margin, regularReach);
-                candidates[k] = sampleFittedMaterialEdge(p, a, b, samples, distances, id, reach, inner);
+                candidates[k] = selectedFittedEdge(p, a, b, samples, distances, id, reach, margin, regularReach);
             } else {
                 candidates[k] = sampleContactEdge(p, a, b, samples, distances, id, reach);
             }

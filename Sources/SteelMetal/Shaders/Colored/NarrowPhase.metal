@@ -526,6 +526,11 @@ static inline bool is_discrete(uint type) {
 }
 
 // The narrow phase of one pair, as seen by one of its 32 lanes.
+#if MESH_SDF_PASS
+// Edge minimization has longer tiles than field sampling at the same width.
+constant uint meshFittedTiles = 2u * MESH_WORK_TILES;
+#endif
+
 struct NarrowPhase {
     const device float4* scene_f;
     const device uint* scene_u;
@@ -1750,9 +1755,39 @@ struct NarrowPhase {
         return motion;
     }
 
+    static uint fittedBinRecords() { return (meshFittedTiles * meshFittedBinCount + 3u) / 4u; }
+
+    static uint fittedEdgeRecords(MeshSDFCollider a, MeshSDFCollider b) {
+        return fittedBinRecords() + a.edgeRange.y + b.edgeRange.y;
+    }
+
+    static uint projectedEndRecords() {
+        return (sizeof(MeshProjectedEnd) + sizeof(MeshSDFCachedWitness) - 1u) / sizeof(MeshSDFCachedWitness);
+    }
+
+    static uint translationRecords() { return (3u + MESH_WORK_TILES + 3u) / 4u; }
+
+    template<typename T> static uint sweepRecords() {
+        return (2u * MESH_WORK_TILES * sizeof(T) + sizeof(MeshSDFCachedWitness) - 1u) / sizeof(MeshSDFCachedWitness);
+    }
+
     // The job list contains broad-phase pair indices. Each pair has one tile
     // group per disjoint input range, with separate output for every tile.
-    void mesh_work(uint pair, uint tile, uint lane, uint width, device const uint4* offsets,
+    bool mesh_gather_surface(thread const MeshSDFPair& query, MeshSDFCollider a, MeshSDFCollider b, uint side,
+                             uint tile, uint lane, uint width, device MeshSDFCachedWitness* output,
+                             device const float* distances, device const float4* samples, float margin = -FLT_MAX) const {
+        bool touches = false;
+        const MeshPairSampleQuery sampleQuery(query, a, b, side, FLT_MAX, samples, samples);
+        for (uint i = tile * width + lane; i < sampleQuery.range.y; i += width * MESH_WORK_TILES) {
+            MeshSDFWitness w{};
+            if (!sampleQuery.sample(i, distances, w)) w.feature = UINT_MAX;
+            touches |= w.feature != UINT_MAX && w.gap <= margin;
+            output[i] = {packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature};
+        }
+        return touches;
+    }
+
+    void mesh_work(uint pair, uint tile, uint pass, uint lane, uint width, device const uint4* offsets,
                    device MeshSDFCachedWitness* scratch, device const float* art,
                    threadgroup atomic_uint* edgeBins, device const MeshSDFCollider* fields,
                    device const float* distances, device const float4* samples) const {
@@ -1763,27 +1798,41 @@ struct NarrowPhase {
         const float reach = candidate_threshold(shapes.x, shapes.y);
         const float margin = shape_field(shapes.x, 1u).w + shape_field(shapes.y, 1u).w;
         const float baseGap = min(shape_field(shapes.x, 0u).w + shape_field(shapes.y, 0u).w, params.contact_gap);
-        const uint start = tile * width + lane, stride = width * MESH_WORK_TILES;
-        for (uint side = 0; side < 2u; ++side) {
-            if (slots[side] != UINT_MAX) {
-                const MeshPairSampleQuery samplesQuery(query, a, b, side, FLT_MAX, samples, samples);
-                for (uint i = start; i < samplesQuery.range.y; i += stride) {
-                    MeshSDFWitness w{};
-                    if (!samplesQuery.sample(i, distances, w)) w.feature = UINT_MAX;
-                    scratch[slots[side] + i] = {packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature};
-                }
+        if (pass == 0u) {
+            bool touches = false;
+            for (uint side = 0u; side < 2u; ++side) {
+                if (slots[side] == UINT_MAX) continue;
+                touches |= mesh_gather_surface(query, a, b, side, tile, lane, width, scratch + slots[side],
+                                                distances, samples, margin);
             }
+            // This only selects work worth precomputing. A missing hint
+            // leaves the direct projected sweep available at emission.
+            const bool touching = simd_any(touches);
+            if (lane == 0u && slots.w != UINT_MAX && touching)
+                atomic_store_explicit(reinterpret_cast<device atomic_uint*>(scratch + slots.w) + 4u, 1u,
+                                      memory_order_relaxed);
         }
-        if (slots.z == UINT_MAX && slots.w == UINT_MAX) return;
+        if (pass == 1u && slots.z == UINT_MAX) return;
+        if (pass != 1u && slots.w == UINT_MAX) return;
         const auto motion = sdf_motion(query, shapes.x, shapes.y, art);
-        if (slots.w != UINT_MAX) {
+        if (pass == 0u) {
             device float2* translation = reinterpret_cast<device float2*>(scratch + slots.w);
             device atomic_uint* veto = reinterpret_cast<device atomic_uint*>(translation);
             const float2 times = meshTranslationCandidateTimes(query, motion, margin, fields, veto, samples,
                                                                tile, MESH_WORK_TILES, lane, width);
-            if (lane == 0u) translation[1u + tile] = times;
+            if (lane == 0u) translation[3u + tile] = times;
+            return;
         }
-        if (slots.z == UINT_MAX) return;
+        if (pass == 2u) {
+            device auto* store = scratch + slots.w;
+            const uint address = reinterpret_cast<device const uint*>(store)[1];
+            if (address == UINT_MAX) return;
+            device auto* sweep = scratch + (address & 0x7fffffffu);
+            device auto* faces = address >> 31u ? reinterpret_cast<device MeshSweepFaceTile*>(sweep + sweepRecords<MeshSweepTile>()) : nullptr;
+            gatherIncidentSweep(query, motion, margin, reach, a, b, distances, samples, lane, width, tile, MESH_WORK_TILES,
+                                reinterpret_cast<device MeshSweepTile*>(sweep), faces);
+            return;
+        }
         const float travel = length(motion.shift[1] - motion.shift[0]) + length(motion.spin[0]) * query.a.dimensions.w
                            + length(motion.spin[1]) * query.b.dimensions.w;
         const bool moving = travel > 0.5f * min(a.originVoxel.w, b.originVoxel.w);
@@ -1791,9 +1840,115 @@ struct NarrowPhase {
         MeshEdgeSupports edges;
         edges.clear();
         gatherMeshFittedBins(query, reach, a, b, samples, distances, lane, width, moving, &edges, edgeBins,
-                             margin, min(reach, margin + baseGap), margin + travel, tile, MESH_WORK_TILES, bins);
+                             margin, min(reach, margin + baseGap), margin + travel, tile, meshFittedTiles, bins,
+                             scratch + slots.z + fittedBinRecords());
         device uint2* results = reinterpret_cast<device uint2*>(scratch + slots.z);
         publishMeshFittedBins(bins, edges, results + tile * meshFittedBinCount, lane, width);
+    }
+
+    void mesh_project_end(uint pair, uint lane, uint width, device const uint4* offsets,
+                          device MeshSDFCachedWitness* scratch, device const float* art, threadgroup atomic_uint* edgeBins,
+                          device const MeshSDFCollider* fields, device const float* distances,
+                          device const float4* samples) const {
+        const uint4 slots = offsets[pair];
+        const bool hasFit = slots.z != UINT_MAX;
+        if (!hasFit && slots.w == UINT_MAX) return;
+        const uint2 shape = pairs[pair];
+        MeshSDFPair query{sdf_shape(shape.x), sdf_shape(shape.y), uint2(0), uint2(0)};
+        const MeshSDFCollider a = fields[shape.x], b = fields[shape.y];
+        const uint extra = hasFit ? slots.z + fittedEdgeRecords(a, b) : reinterpret_cast<device uint*>(scratch + slots.w)[2];
+        if (extra == UINT_MAX) return;
+        device auto* output = reinterpret_cast<device MeshProjectedEnd*>(scratch + extra);
+        if (lane == 0u) {
+            output->ready = 0u;
+            output->initialReady = 0u;
+        }
+        if (!hasFit && !atomic_load_explicit(reinterpret_cast<device atomic_uint*>(scratch + slots.w) + 4u,
+                                            memory_order_relaxed)) return;
+        const float spacing = min(a.originVoxel.w, b.originVoxel.w);
+        auto motion = sdf_motion(query, shape.x, shape.y, art);
+        const float travel = length(motion.shift[1] - motion.shift[0])
+            + length(motion.spin[0]) * query.a.dimensions.w + length(motion.spin[1]) * query.b.dimensions.w;
+        if (travel <= spacing) return;
+        for (uint side = 0u; side < 2u; ++side)
+            if (slots[side] != UINT_MAX) query.surface[side] = scratch + slots[side];
+        if (hasFit) {
+            query.fittedBins = reinterpret_cast<device const uint2*>(scratch + slots.z);
+            query.fittedEdges = scratch + slots.z + fittedBinRecords();
+            query.workTiles = MESH_WORK_TILES;
+            query.fittedTiles = meshFittedTiles;
+        }
+        const float reach = candidate_threshold(shape.x, shape.y);
+        const float margin = shape_field(shape.x, 1u).w + shape_field(shape.y, 1u).w;
+        const float baseGap = min(shape_field(shape.x, 0u).w + shape_field(shape.y, 0u).w, params.contact_gap);
+        MeshSurfacePatch patch;
+        float3 normals[MESH_PATCH_CAPACITY];
+        MeshEdgeSupports edges;
+        edges.clear();
+        const bool fitted = npMeshSDFContacts(query, reach, samples, fields, distances, samples, lane, width, patch, normals,
+                                              travel > 0.5f * spacing, &edges, edgeBins, margin,
+                                              min(reach, margin + baseGap), margin + travel);
+        if (!fitted && !hasFit && lane == 0u) {
+            output->initialPatch.count = patch.count;
+            output->initialPatch.normalBA = patch.normalBA;
+            for (int i = 0; i < patch.count; ++i) {
+                output->initialPatch.contacts[i] = patch.contacts[i];
+                output->initialNormals[i] = normals[i];
+            }
+            output->initialReady = 1u;
+        }
+        if (fitted != hasFit
+            || !projectMeshEnd(query, motion, fitted, margin, spacing, fields, distances, lane, patch, normals)) return;
+        if (lane == 0u) {
+            output->motion = motion;
+            output->ready = 1u;
+        }
+    }
+
+    void mesh_gather_end(uint pair, uint tile, uint lane, uint width, device const uint4* offsets,
+                         device MeshSDFCachedWitness* scratch, threadgroup atomic_uint* edgeBins,
+                         device const MeshSDFCollider* fields, device const float* distances,
+                         device const float4* samples) const {
+        const uint4 slots = offsets[pair];
+        const bool hasFit = slots.z != UINT_MAX;
+        if (!hasFit && slots.w == UINT_MAX) return;
+        const uint2 shape = pairs[pair];
+        const MeshSDFCollider a = fields[shape.x], b = fields[shape.y];
+        const uint start = hasFit ? slots.z + fittedEdgeRecords(a, b) : reinterpret_cast<device uint*>(scratch + slots.w)[2];
+        if (start == UINT_MAX) return;
+        device const auto* input = reinterpret_cast<device const MeshProjectedEnd*>(scratch + start);
+        if (!input->ready) return;
+        const MeshSDFMotion motion = input->motion;
+        const MeshSDFPair initial{sdf_shape(shape.x), sdf_shape(shape.y), uint2(0), uint2(0)};
+        const float margin = shape_field(shape.x, 1u).w + shape_field(shape.y, 1u).w;
+        if (!hasFit) {
+            device const uint* header = reinterpret_cast<device const uint*>(scratch + slots.w);
+            // The projected sweep and end-pose surface query write disjoint records.
+            if (tile < MESH_WORK_TILES) {
+                const uint address = header[1] & 0x7fffffffu;
+                gatherIncidentSweep(initial, motion, margin, candidate_threshold(shape.x, shape.y), a, b, distances,
+                                    samples, lane, width, tile, MESH_WORK_TILES,
+                                    reinterpret_cast<device MeshSweepTile*>(scratch + address), nullptr, true);
+            } else if (header[3] != UINT_MAX) {
+                const uint surface = header[3], surfaceTile = tile - MESH_WORK_TILES;
+                const MeshSDFPair end{meshSweepPose(initial.a, motion.shift[0], motion.spin[0], 1.f),
+                                      meshSweepPose(initial.b, motion.shift[1], motion.spin[1], 1.f), uint2(0), uint2(0)};
+                mesh_gather_surface(end, a, b, 0u, surfaceTile, lane, width, scratch + surface, distances, samples);
+                mesh_gather_surface(end, a, b, 1u, surfaceTile, lane, width, scratch + surface + a.sampleRange.y,
+                                    distances, samples);
+            }
+            return;
+        }
+        const float reach = projectedMeshEndReach(initial, motion, margin);
+        const MeshSDFPair query{meshSweepPose(initial.a, motion.shift[0], motion.spin[0], 1.f),
+                                meshSweepPose(initial.b, motion.shift[1], motion.spin[1], 1.f), uint2(0), uint2(0)};
+        MeshPatchBin bins[meshPatchSlots];
+        MeshEdgeSupports unused;
+        unused.clear();
+        gatherMeshFittedBins(query, reach, a, b, samples, distances, lane, width, true, nullptr, edgeBins,
+                             0.f, FLT_MAX, 0.f, tile, meshFittedTiles, bins);
+        device uint2* winners = reinterpret_cast<device uint2*>(scratch + start + projectedEndRecords());
+        publishMeshFittedBins(bins, unused, winners + tile * meshFittedBinCount, lane, width);
     }
 
     void mesh_jobs(uint count, device uint4* offsets, device uint* jobs, device MeshSDFCachedWitness* scratch,
@@ -1805,24 +1960,69 @@ struct NarrowPhase {
             if (geometry_type(shape.x) != geometry_mesh_sdf || geometry_type(shape.y) != geometry_mesh_sdf) continue;
             const MeshSDFPair query{sdf_shape(shape.x), sdf_shape(shape.y), uint2(0), uint2(0)};
             if (meshPairBoundsSeparated(query, candidate_threshold(shape.x, shape.y))) continue;
+            // Reserve the small translation veto for every job before
+            // allocating larger, optional caches for individual pairs.
+            const uint translation = translationRecords();
+            if (translation > MESH_WORK_CAPACITY - used) continue;
+            offsets[pair].w = used;
+            device uint* header = reinterpret_cast<device uint*>(scratch + used);
+            atomic_store_explicit(reinterpret_cast<device atomic_uint*>(header), 0u, memory_order_relaxed);
+            header[1] = UINT_MAX;
+            header[2] = UINT_MAX;
+            header[3] = UINT_MAX;
+            atomic_store_explicit(reinterpret_cast<device atomic_uint*>(header) + 4u, 0u, memory_order_relaxed);
+            used += translation;
+            jobs[++length] = pair;
+        }
+        // Fitted ranks and projected end poses are more expensive to
+        // recompute than the raw sampled surface.
+        for (uint index = 1u; index <= length; ++index) {
+            const uint pair = jobs[index];
+            const uint2 shape = pairs[pair];
+            const MeshSDFPair query{sdf_shape(shape.x), sdf_shape(shape.y), uint2(0), uint2(0)};
             const MeshSDFCollider a = fields[shape.x], b = fields[shape.y];
             uint spanning = UINT_MAX;
             const bool fitted = !a.sampleBlocks.w && !b.sampleBlocks.w && meshKeepsDirections(query)
                 && meshEnclosesShaft(query, a, b, distances, min(a.originVoxel.w, b.originVoxel.w), spanning);
-            const uint binRecords = (MESH_WORK_TILES * meshFittedBinCount + 3u) / 4u;
-            // One float2 for the veto header and one for each tile's time
-            // bounds. The arena's 32-byte records hold four float2 values.
-            const uint translationRecords = (1u + MESH_WORK_TILES + 3u) / 4u;
-            const uint4 sizes(a.sampleRange.y, b.sampleRange.y, fitted ? binRecords : 0u, translationRecords);
-            for (uint k = 0; k < 4u; ++k) {
-                if (sizes[k] == 0u || sizes[k] > MESH_WORK_CAPACITY - used) continue;
-                offsets[pair][k] = used;
-                used += sizes[k];
+            if (!fitted) continue;
+            const uint records = fittedEdgeRecords(a, b) + projectedEndRecords() + fittedBinRecords();
+            if (records > MESH_WORK_CAPACITY - used) continue;
+            offsets[pair].z = used;
+            used += records;
+        }
+        for (uint index = 1u; index <= length; ++index) {
+            const uint pair = jobs[index];
+            const uint2 shape = pairs[pair];
+            const bool fitted = offsets[pair].z != UINT_MAX;
+            const uint records = sweepRecords<MeshSweepTile>() + (fitted ? 0u : sweepRecords<MeshSweepFaceTile>());
+            if (records > MESH_WORK_CAPACITY - used) continue;
+            device uint* header = reinterpret_cast<device uint*>(scratch + offsets[pair].w);
+            header[1] = used | (fitted ? 0u : 0x80000000u);
+            used += records;
+            if (!fitted && projectedEndRecords() <= MESH_WORK_CAPACITY - used) {
+                header[2] = used;
+                used += projectedEndRecords();
             }
-            if (offsets[pair].w != UINT_MAX)
-                atomic_store_explicit(reinterpret_cast<device atomic_uint*>(scratch + offsets[pair].w),
-                                      0u, memory_order_relaxed);
-            if (any(offsets[pair] != uint4(UINT_MAX))) jobs[++length] = pair;
+        }
+        for (uint index = 1u; index <= length; ++index) {
+            const uint pair = jobs[index];
+            const uint2 shape = pairs[pair];
+            for (uint side = 0; side < 2u; ++side) {
+                const uint samples = fields[shape[side]].sampleRange.y;
+                if (samples == 0u || samples > MESH_WORK_CAPACITY - used) continue;
+                offsets[pair][side] = used;
+                used += samples;
+            }
+        }
+        for (uint index = 1u; index <= length; ++index) {
+            const uint pair = jobs[index];
+            device uint* header = reinterpret_cast<device uint*>(scratch + offsets[pair].w);
+            if (header[2] == UINT_MAX) continue;
+            const uint2 shape = pairs[pair];
+            const uint total = fields[shape.x].sampleRange.y + fields[shape.y].sampleRange.y;
+            if (total == 0u || total > MESH_WORK_CAPACITY - used) continue;
+            header[3] = used;
+            used += total;
         }
         jobs[0] = length;
     }
@@ -1843,13 +2043,30 @@ struct NarrowPhase {
             if (slots[side] != UINT_MAX) query.surface[side] = scratch + slots[side];
 
         }
-        if (slots.z != UINT_MAX)
+        if (slots.z != UINT_MAX) {
             query.fittedBins = reinterpret_cast<device const uint2*>(scratch + slots.z);
+            query.fittedEdges = scratch + slots.z + fittedBinRecords();
+            const uint start = slots.z + fittedEdgeRecords(fields[sa], fields[sb]);
+            query.projectedEnd = reinterpret_cast<device const MeshProjectedEnd*>(scratch + start);
+            query.endBins = reinterpret_cast<device const uint2*>(scratch + start + projectedEndRecords());
+        }
         if (slots.w != UINT_MAX) {
-            query.translation = reinterpret_cast<device const float2*>(scratch + slots.w) + 1u;
+            query.translation = reinterpret_cast<device const float2*>(scratch + slots.w) + 3u;
             query.translationVeto = reinterpret_cast<device atomic_uint*>(scratch + slots.w);
+            device const uint* header = reinterpret_cast<device const uint*>(scratch + slots.w);
+            const uint address = header[1];
+            if (header[2] != UINT_MAX)
+                query.projectedSweep = reinterpret_cast<device const MeshProjectedEnd*>(scratch + header[2]);
+            if (header[3] != UINT_MAX) query.genericEndSurface = scratch + header[3];
+            if (address != UINT_MAX) {
+                device const auto* sweep = scratch + (address & 0x7fffffffu);
+                query.incidentSweep = reinterpret_cast<device const MeshSweepTile*>(sweep);
+                if (address >> 31u)
+                    query.incidentFaces = reinterpret_cast<device const MeshSweepFaceTile*>(sweep + sweepRecords<MeshSweepTile>());
+            }
         }
         query.workTiles = MESH_WORK_TILES;
+        query.fittedTiles = meshFittedTiles;
         MeshContactOutput found{rows, 0u, float3(0)};
         const auto motion = sdf_motion(query, sa, sb, art);
         meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
@@ -2118,7 +2335,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]],
                          uint simd_width [[threads_per_simdgroup]],
-#if PACK_MANIFOLDS || MESH_WORK_PASS == 2
+#if PACK_MANIFOLDS || MESH_WORK_PASS == 2 || MESH_WORK_PASS == 3 || MESH_WORK_PASS == 4
                          uint3 groups [[threadgroups_per_grid]],
 #endif
 #if PACK_MANIFOLDS
@@ -2183,10 +2400,32 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     if (lane == 0u) narrow.mesh_jobs(pair_count, meshOffsets, meshJobs, meshScratch, fields, distances);
     return;
 #elif MESH_WORK_PASS == 2
-    for (uint work = group.x; work < meshJobs[0] * MESH_WORK_TILES; work += groups.x) {
-        narrow.mesh_work(meshJobs[1u + work / MESH_WORK_TILES], work % MESH_WORK_TILES, lane, simd_width,
+    // Dispatch the expensive searches independently so a long edge tile
+    // does not serialize the sweep on the same pair.
+    const uint jobCount = meshJobs[0];
+    const uint pairTiles = jobCount * MESH_WORK_TILES;
+    const uint interleaved = 3u * pairTiles;
+    const uint total = interleaved + jobCount * (meshFittedTiles - MESH_WORK_TILES);
+    for (uint work = group.x; work < total; work += groups.x) {
+        const bool additionalFit = work >= interleaved;
+        const uint index = additionalFit ? pairTiles + work - interleaved : work / 3u;
+        const uint job = index % jobCount, tile = index / jobCount;
+        narrow.mesh_work(meshJobs[1u + job], tile, additionalFit ? 1u : work % 3u, lane, simd_width,
                          meshOffsets, meshScratch, batch_const_plane(art, planeStrides[10], group.z),
                          edgeBins, fields, distances, samples);
+    }
+    return;
+#elif MESH_WORK_PASS == 3
+    for (uint job = group.x; job < meshJobs[0]; job += groups.x)
+        narrow.mesh_project_end(meshJobs[1u + job], lane, simd_width, meshOffsets, meshScratch,
+                                batch_const_plane(art, planeStrides[10], group.z), edgeBins, fields, distances, samples);
+    return;
+#elif MESH_WORK_PASS == 4
+    const uint jobCount = meshJobs[0];
+    for (uint work = group.x; work < jobCount * meshFittedTiles; work += groups.x) {
+        const uint tile = work / jobCount;
+        const uint pair = meshJobs[1u + work % jobCount];
+        narrow.mesh_gather_end(pair, tile, lane, simd_width, meshOffsets, meshScratch, edgeBins, fields, distances, samples);
     }
     return;
 #endif

@@ -237,8 +237,9 @@ struct SweptMeshPatch {
 // One free trajectory may intersect multiple walls. Each reachable wall
 // carries its own patch and its own initial material gaps.
 struct SweptMeshFaces {
-    MeshSDFWitness point[24];
-    float scores[24];
+    enum : uint { slots = 24u };
+    MeshSDFWitness point[slots];
+    float scores[slots];
     SweptMeshFaces() {
         for (uint i = 0; i < 24u; ++i)
             scores[i] = -FLT_MAX;
@@ -378,6 +379,19 @@ inline bool restoreMeshCrossing(thread NPContact& w,
 // A pair already touching one surface can reach a second surface in the same step.
 // Keep its touching points, then add the end-pose constraints and any surface
 // crossed completely during the step. Remaining slots carry separated contacts.
+struct MeshProjectedEnd {
+    MeshSDFMotion motion;
+    uint ready;
+    uint initialReady;
+    MeshSurfacePatch initialPatch;
+    float3 initialNormals[MESH_PATCH_CAPACITY];
+};
+
+inline bool sameMeshMotion(thread const MeshSDFMotion& a, thread const MeshSDFMotion& b) {
+    return all(a.shift[0] == b.shift[0]) && all(a.shift[1] == b.shift[1])
+        && all(a.spin[0] == b.spin[0]) && all(a.spin[1] == b.spin[1]);
+}
+
 inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
                                      MeshSDFMotion motion,
                                      uint projectedSupport,
@@ -410,6 +424,20 @@ inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
     MeshSDFPair end{pair.a, pair.b, pair.hullA, pair.hullB};
     end.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], 1.f);
     end.b = meshSweepPose(pair.b, motion.shift[1], motion.spin[1], 1.f);
+    if (pair.projectedEnd && pair.projectedEnd->ready) {
+        const MeshSDFMotion prepared = pair.projectedEnd->motion;
+        if (sameMeshMotion(motion, prepared)) {
+            end.fittedBins = pair.endBins;
+            end.fittedTiles = pair.fittedTiles;
+        }
+    }
+    if (pair.genericEndSurface && pair.projectedSweep && pair.projectedSweep->ready) {
+        const MeshSDFMotion prepared = pair.projectedSweep->motion;
+        if (sameMeshMotion(motion, prepared)) {
+            end.surface[0] = pair.genericEndSurface;
+            end.surface[1] = pair.genericEndSurface + fields[pair.a.collider].sampleRange.y;
+        }
+    }
     MeshSurfacePatch atEnd;
     float3 endNormals[MESH_PATCH_CAPACITY];
     npMeshSDFContacts(end, margin + uncertainty, samples, fields, distances, samples, lane, width, atEnd, endNormals, true);
@@ -671,6 +699,250 @@ inline float meshSweepFieldUncertainty(float radius, float span, float travel, f
     return 2.e-6f + 1.733f * curvature;
 }
 
+// Each tile owns contiguous sample blocks. Publishing the lane's winners
+// lets the consumer retain the direct scan's tie order within that lane.
+struct MeshSweepEntry {
+    MeshSDFCachedWitness witness;
+    float time, score;
+};
+struct MeshSweepTile {
+    float hit, uncertainty;
+    uint valid;
+    MeshSweepEntry entries[SweptMeshPatch::slots * 32u];
+};
+struct MeshSweepFaceTile {
+    MeshSweepEntry entries[SweptMeshFaces::slots * 32u];
+};
+
+inline bool scanSweptMeshSide(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
+                             bool fitted, bool alreadyTouching, float margin, float reach,
+                             MeshSDFCollider a, MeshSDFCollider b, device const float* distances,
+                             device const float4* samples, uint side, uint lane, uint width,
+                             uint tile, uint tiles, thread SweptMeshPatch& patch, thread SweptMeshFaces& faces,
+                             thread float& hit, thread float& uncertainty) {
+    const float span = length(pair.b.center - pair.a.center);
+    const float relativeTravel = length(motion.shift[1] - motion.shift[0]);
+    const float angleFrom = length(motion.spin[side]), angleTo = length(motion.spin[1u - side]);
+    const NPCShape source = side ? pair.b : pair.a;
+    const float radius = source.dimensions.w;
+    const float speedBound = relativeTravel + radius * angleFrom + (span + radius) * angleTo;
+    const float bound = margin + meshSweepFieldUncertainty(radius, span, relativeTravel, angleFrom, angleTo);
+    const NPCShape target = side ? pair.a : pair.b;
+    const MeshSDFCollider targetField = side ? a : b;
+    const float3 padding = -targetField.originVoxel.xyz - 0.5f * target.dimensions.xyz;
+    if (bound >= min(padding.x, min(padding.y, padding.z)))
+        return false;
+    uncertainty = max(uncertainty, bound - margin);
+    MeshPairSampleQuery scan(pair, a, b, side, max(reach, bound + 1.733f * speedBound), samples, samples);
+    scan.targetHalf += speedBound;
+    if (tiles > 1u) scan.restrictToTile(tile, tiles);
+    uint index;
+    while (scan.next(lane, width, samples, index)) {
+        if (index >= scan.range.y)
+            continue;
+        const float3 sample = scan.points[scan.range.x + index].xyz;
+        const float3 point = scan.source.center + q_rotate(scan.source.rotation, sample);
+        const float3 step = motion.relative(side, point, scan.source, scan.target);
+        const float3 local = scan.offset + q_rotate(scan.rotation, sample);
+        float gap;
+        float3 gradient;
+        const bool inGrid = sampleMeshSDF(local, targetField, distances, gap, gradient);
+        if (inGrid && gap > bound + 1.733f * length(step))
+            continue;
+        const float3 path = q_rotate(q_conj(scan.target.rotation), step);
+        // A witness initially within the trajectory-error band may still
+        // have positive physical clearance. Its zero-time conservative
+        // bound must not hide a later crossing by another material point.
+        const float threshold = !alreadyTouching && !fitted && inGrid && gap > margin && gap <= bound ? margin : bound;
+        const float time = meshSweepFirstHit(local, path, targetField, distances, threshold);
+        if (!alreadyTouching) hit = min(hit, time);
+        if (time <= 0.f || time > 1.f) continue;
+        const float3 at = local + time * path;
+        if (!sampleMeshSDF(at, targetField, distances, gap, gradient) || length_squared(gradient) < 1.e-10f)
+            continue;
+        const float3 unit = normalize(gradient), outward = q_rotate(scan.target.rotation, unit);
+        if (dot(step, outward) >= 0.f) continue;
+        // Transform both material anchors back to the beginning of the
+        // interval. The speculative row keeps their actual initial gap.
+        const float3 anchor = scan.target.center + q_rotate(scan.target.rotation, at - gap * unit);
+        const float initialGap = dot(outward, point - anchor);
+        if (initialGap <= margin) continue;
+        const float3 mid = .5f * ((point - pair.a.center) + (anchor - pair.a.center));
+        const float3 normal = side ? outward : -outward;
+        const uint feature = as_type<uint>(scan.points[scan.range.x + index].w) | (side << 29u);
+        if (!alreadyTouching && !fitted) {
+            float endGap;
+            float3 endGradient;
+            // A target first reached at an edge can deflect the trajectory.
+            // Include its later face only if the original path enters material.
+            if (sampleMeshSDF(local + path, targetField, distances, endGap, endGradient)
+                && endGap < margin - uncertainty
+                && meshMaterialFacesContact(source, scan.sourceField, sample,
+                                            -q_rotate(q_conj(source.rotation), outward), distances)) {
+                faces.offer({q_rotate(q_conj(pair.a.rotation), mid), q_rotate(q_conj(pair.a.rotation), normal),
+                             initialGap, feature});
+            }
+        }
+        if (alreadyTouching) {
+            // The end-pose manifold represents persistent penetration. A
+            // curved entrance tangent can otherwise jam a sliding wall.
+            // A point travelling along its own face does not expose new
+            // material. Casting it through a resting counterface would
+            // produce a false impact at every sample along that face.
+            const MeshSDFCollider sourceField = side ? b : a;
+            const float3 localStep = q_rotate(q_conj(source.rotation), step);
+            if (length_squared(localStep) < 1.e-15f) continue;
+            float sourceGap, aheadGap;
+            float3 unused;
+            const float3 ahead = sample + sourceField.originVoxel.w * normalize(localStep);
+            if (sampleMeshSDF(sample, sourceField, distances, sourceGap, unused)
+                && sampleMeshSDF(ahead, sourceField, distances, aheadGap, unused)
+                && aheadGap - sourceGap <= 32.f * FLT_EPSILON * source.dimensions.w) continue;
+            float endGap;
+            float3 endGradient;
+            if (sampleMeshSDF(local + path, targetField, distances, endGap, endGradient)
+                && endGap <= margin + uncertainty) continue;
+            hit = min(hit, time);
+        }
+        patch.offer({q_rotate(q_conj(pair.a.rotation), mid), q_rotate(q_conj(pair.a.rotation), normal),
+                     initialGap, feature}, time);
+    }
+    return true;
+}
+
+inline void gatherIncidentSweep(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
+                                float margin, float reach, MeshSDFCollider a, MeshSDFCollider b,
+                                device const float* distances, device const float4* samples,
+                                uint lane, uint width, uint tile, uint tiles, device MeshSweepTile* output,
+                                device MeshSweepFaceTile* faceOutput, bool projected = false) {
+    for (uint side = 0u; side < 2u; ++side) {
+        SweptMeshPatch patch(pair, motion);
+        SweptMeshFaces faces;
+        float hit = FLT_MAX, uncertainty = 0.f;
+        // Preserve the direct scan's running uncertainty for the second side.
+        if ((faceOutput || projected) && side == 1u) {
+            uncertainty = meshSweepFieldUncertainty(pair.a.dimensions.w, length(pair.b.center - pair.a.center),
+                length(motion.shift[1] - motion.shift[0]), length(motion.spin[0]), length(motion.spin[1]));
+            uncertainty = max(0.f, (margin + uncertainty) - margin);
+        }
+        const bool valid = scanSweptMeshSide(pair, motion, !faceOutput && !projected, projected, margin, reach, a, b, distances, samples,
+                                            side, lane, width, tile, tiles, patch, faces, hit, uncertainty);
+        device MeshSweepTile& result = output[side * tiles + tile];
+        const float tileHit = simd_min(hit);
+        if (lane == 0u) {
+            result.valid = valid;
+            result.hit = tileHit;
+            result.uncertainty = uncertainty;
+        }
+        for (uint k = 0u; k < SweptMeshPatch::slots; ++k) {
+            const auto w = patch.witnesses[k];
+            result.entries[k * width + lane] =
+                {{packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature}, patch.times[k], patch.scores[k]};
+        }
+        if (faceOutput) {
+            device auto* entries = faceOutput[side * tiles + tile].entries;
+            for (uint k = 0u; k < SweptMeshFaces::slots; ++k) {
+                const float score = faces.scores[k];
+                const MeshSDFWitness w = score == -FLT_MAX ? MeshSDFWitness{} : faces.point[k];
+                entries[k * width + lane] = {{packed_float3(w.midpoint), w.gap, packed_float3(w.normal), w.feature},
+                                              0.f, score};
+            }
+        }
+    }
+}
+
+inline bool mergeIncidentSweep(device const MeshSweepTile* tiles, device const MeshSweepFaceTile* faceTiles,
+                               uint count, uint lane, uint width, thread SweptMeshPatch& patch,
+                               thread SweptMeshFaces& faces, thread float& hit, thread float& uncertainty) {
+    for (uint tile = 0u; tile < 2u * count; ++tile) {
+        device const MeshSweepTile& work = tiles[tile];
+        if (work.valid == 0u) return false;
+        hit = min(hit, work.hit);
+        uncertainty = max(uncertainty, work.uncertainty);
+        for (uint k = 0u; k < SweptMeshPatch::slots; ++k) {
+            const auto candidate = work.entries[k * width + lane];
+            if (candidate.score <= patch.scores[k]) continue;
+            const auto w = candidate.witness;
+            patch.witnesses[k] = {float3(w.midpoint), float3(w.normal), w.gap, w.feature};
+            patch.times[k] = candidate.time;
+            patch.scores[k] = candidate.score;
+        }
+        if (faceTiles) {
+            for (uint k = 0u; k < SweptMeshFaces::slots; ++k) {
+                const auto candidate = faceTiles[tile].entries[k * width + lane];
+                if (candidate.score <= faces.scores[k]) continue;
+                const auto w = candidate.witness;
+                faces.point[k] = {float3(w.midpoint), float3(w.normal), w.gap, w.feature};
+                faces.scores[k] = candidate.score;
+            }
+        }
+    }
+    return true;
+}
+
+inline MeshSDFMotion projectMeshSlide(thread const MeshSDFPair& pair, MeshSDFMotion motion, bool fitted,
+                                      float margin, float spacing, device const MeshSDFCollider* fields,
+                                      device const float* distances, uint lane, thread MeshSurfacePatch& found,
+                                      thread float3* normals, thread uint& projectedSupport) {
+    // A tangent at the end of a finite wall can cross empty space. Verify
+    // its material path before using that plane to redirect the pair.
+    if (!lane && !fitted) {
+        const float span = length(pair.b.center - pair.a.center);
+        const float travel = length(motion.shift[1] - motion.shift[0]);
+        int kept = 0;
+        for (int i = 0; i < found.count; ++i) {
+            const NPContact w = found.contacts[i];
+            const float3 n = normals[i];
+            const float gap = dot(n, w.xB - w.xA);
+            const uint side = (w.feature >> 29u) & 1u;
+            const NPCShape src = side ? pair.b : pair.a, dst = side ? pair.a : pair.b;
+            const float3 point = side ? w.xB : w.xA, outward = side ? n : -n;
+            const float3 step = motion.relative(side, point, src, dst);
+            if (gap > margin && gap + dot(step, outward) < margin) {
+                const MeshSDFCollider field = fields[dst.collider];
+                const float bound = margin + meshSweepFieldUncertainty(src.dimensions.w, span, travel,
+                    length(motion.spin[side]), length(motion.spin[1u - side]));
+                const float3 padding = -field.originVoxel.xyz - .5f * dst.dimensions.xyz;
+                const float4 inverse = q_conj(dst.rotation);
+                if (all(padding > bound) && meshSweepFirstHit(q_rotate(inverse, point - dst.center),
+                    q_rotate(inverse, step), field, distances, bound) > 1.f) continue;
+            }
+            found.contacts[kept] = w;
+            normals[kept++] = n;
+        }
+        found.count = kept;
+    }
+    return slidingMeshMotion(pair, motion, margin, spacing, lane, found, normals, projectedSupport);
+}
+
+inline bool projectMeshEnd(thread const MeshSDFPair& pair, thread MeshSDFMotion& motion, bool fitted,
+                                 float margin, float spacing, device const MeshSDFCollider* fields, device const float* distances,
+                          uint lane, thread MeshSurfacePatch& patch, thread float3* normals) {
+    const float travel = length(motion.shift[1] - motion.shift[0])
+        + length(motion.spin[0]) * pair.a.dimensions.w + length(motion.spin[1]) * pair.b.dimensions.w;
+    if (travel <= spacing) return false;
+    bool touching = false;
+    if (lane == 0u) {
+        for (int i = 0; i < patch.count; ++i)
+            touching |= dot(normals[i], patch.contacts[i].xB - patch.contacts[i].xA) <= margin;
+    }
+    if (!simd_any(touching)) return false;
+    uint projectedSupport = 0u;
+    motion = projectMeshSlide(pair, motion, fitted, margin, spacing, fields, distances, lane, patch, normals, projectedSupport);
+    const float slide = length(motion.shift[1] - motion.shift[0])
+        + length(motion.spin[0]) * pair.a.dimensions.w + length(motion.spin[1]) * pair.b.dimensions.w;
+    return slide > spacing;
+}
+
+inline float projectedMeshEndReach(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion, float margin) {
+    const float span = length(pair.b.center - pair.a.center);
+    const float travel = length(motion.shift[1] - motion.shift[0]);
+    const float spinA = length(motion.spin[0]), spinB = length(motion.spin[1]);
+    const float boundA = margin + meshSweepFieldUncertainty(pair.a.dimensions.w, span, travel, spinA, spinB);
+    const float boundB = margin + meshSweepFieldUncertainty(pair.b.dimensions.w, span, travel, spinB, spinA);
+    return margin + max(0.f, max(boundA - margin, boundB - margin));
+}
+
 inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
                                     MeshSDFMotion motion,
                                     float margin,
@@ -713,35 +985,8 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
     // A second surface can still acquire load if a wall redirects that displacement.
     const bool extendFootprint = alreadyTouching && !fitted && simd_any(redirected);
     if (alreadyTouching) {
-        // A tangent at the end of a finite wall can cross empty space. Verify
-        // its material path before using that plane to redirect the pair.
-        if (!lane && !fitted) {
-            const float span = length(pair.b.center - pair.a.center);
-            const float travel = length(motion.shift[1] - motion.shift[0]);
-            int kept = 0;
-            for (int i = 0; i < found.count; ++i) {
-                const NPContact w = found.contacts[i];
-                const float3 n = normals[i];
-                const float gap = dot(n, w.xB - w.xA);
-                const uint side = (w.feature >> 29u) & 1u;
-                const NPCShape src = side ? pair.b : pair.a, dst = side ? pair.a : pair.b;
-                const float3 point = side ? w.xB : w.xA, outward = side ? n : -n;
-                const float3 step = motion.relative(side, point, src, dst);
-                if (gap > margin && gap + dot(step, outward) < margin) {
-                    const MeshSDFCollider field = fields[dst.collider];
-                    const float bound = margin + meshSweepFieldUncertainty(src.dimensions.w, span, travel,
-                        length(motion.spin[side]), length(motion.spin[1u - side]));
-                    const float3 padding = -field.originVoxel.xyz - .5f * dst.dimensions.xyz;
-                    const float4 inverse = q_conj(dst.rotation);
-                    if (all(padding > bound) && meshSweepFirstHit(q_rotate(inverse, point - dst.center),
-                        q_rotate(inverse, step), field, distances, bound) > 1.f) continue;
-                }
-                found.contacts[kept] = w;
-                normals[kept++] = n;
-            }
-            found.count = kept;
-        }
-        motion = slidingMeshMotion(pair, motion, margin, spacing, lane, found, normals, projectedSupport);
+        motion = projectMeshSlide(pair, motion, fitted, margin, spacing, fields, distances, lane, found,
+                                  normals, projectedSupport);
         const float slide = length(motion.shift[1] - motion.shift[0]) + length(motion.spin[0]) * pair.a.dimensions.w
                             + length(motion.spin[1]) * pair.b.dimensions.w;
         if (slide <= spacing) {
@@ -751,100 +996,25 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
             return;
         }
     }
-    const float span = length(pair.b.center - pair.a.center);
     const float relativeTravel = length(motion.shift[1] - motion.shift[0]);
     SweptMeshPatch patch(pair, motion);
     SweptMeshFaces faces;
     float hit = FLT_MAX;
     float uncertainty = 0.f;
     const MeshSDFCollider a = fields[pair.a.collider], b = fields[pair.b.collider];
-    // Bound the arc omitted by linearizing each material point and expressing
-    // it in the moving target's frame (second-order remainder of rotation).
-    for (uint side = 0; side < 2; ++side) {
-        const float angleFrom = length(motion.spin[side]), angleTo = length(motion.spin[1u - side]);
-        const NPCShape source = side ? pair.b : pair.a;
-        const float radius = source.dimensions.w;
-        const float speedBound = relativeTravel + radius * angleFrom + (span + radius) * angleTo;
-        const float bound = margin + meshSweepFieldUncertainty(radius, span, relativeTravel, angleFrom, angleTo);
-        const NPCShape target = side ? pair.a : pair.b;
-        const MeshSDFCollider targetField = side ? a : b;
-        const float3 padding = -targetField.originVoxel.xyz - 0.5f * target.dimensions.xyz;
-        if (bound >= min(padding.x, min(padding.y, padding.z)))
-            return;
-        uncertainty = max(uncertainty, bound - margin);
-        MeshPairSampleQuery scan(pair, a, b, side, max(reach, bound + 1.733f * speedBound), samples, samples);
-        scan.targetHalf += speedBound;
-        uint index;
-        while (scan.next(lane, width, samples, index)) {
-            if (index >= scan.range.y)
-                continue;
-            const float3 sample = scan.points[scan.range.x + index].xyz;
-            const float3 point = scan.source.center + q_rotate(scan.source.rotation, sample);
-            const float3 step = motion.relative(side, point, scan.source, scan.target);
-            const float3 local = scan.offset + q_rotate(scan.rotation, sample);
-            float gap;
-            float3 gradient;
-            const bool inGrid = sampleMeshSDF(local, targetField, distances, gap, gradient);
-            if (inGrid && gap > bound + 1.733f * length(step))
-                continue;
-            const float3 path = q_rotate(q_conj(scan.target.rotation), step);
-            // A witness initially within the trajectory-error band may still
-            // have positive physical clearance. Its zero-time conservative
-            // bound must not hide a later crossing by another material point.
-            const float threshold = !alreadyTouching && !fitted && inGrid && gap > margin && gap <= bound ? margin : bound;
-            const float time = meshSweepFirstHit(local, path, targetField, distances, threshold);
-            if (!alreadyTouching) hit = min(hit, time);
-            if (time <= 0.f || time > 1.f) continue;
-            const float3 at = local + time * path;
-            if (!sampleMeshSDF(at, targetField, distances, gap, gradient) || length_squared(gradient) < 1.e-10f)
-                continue;
-            const float3 unit = normalize(gradient), outward = q_rotate(scan.target.rotation, unit);
-            if (dot(step, outward) >= 0.f) continue;
-            // Transform both material anchors back to the beginning of the
-            // interval. The speculative row keeps their actual initial gap.
-            const float3 anchor = scan.target.center + q_rotate(scan.target.rotation, at - gap * unit);
-            const float initialGap = dot(outward, point - anchor);
-            if (initialGap <= margin) continue;
-            const float3 mid = .5f * ((point - pair.a.center) + (anchor - pair.a.center));
-            const float3 normal = side ? outward : -outward;
-            const uint feature = as_type<uint>(scan.points[scan.range.x + index].w) | (side << 29u);
-            if (!alreadyTouching && !fitted) {
-                float endGap;
-                float3 endGradient;
-                // A target first reached at an edge can deflect the trajectory.
-                // Include its later face only if the original path enters material.
-                if (sampleMeshSDF(local + path, targetField, distances, endGap, endGradient)
-                    && endGap < margin - uncertainty
-                    && meshMaterialFacesContact(source, scan.sourceField, sample,
-                                                -q_rotate(q_conj(source.rotation), outward), distances)) {
-                    faces.offer({q_rotate(q_conj(pair.a.rotation), mid), q_rotate(q_conj(pair.a.rotation), normal),
-                                 initialGap, feature});
-                }
-            }
-            if (alreadyTouching) {
-                // The end-pose manifold represents persistent penetration. A
-                // curved entrance tangent can otherwise jam a sliding wall.
-                // A point travelling along its own face does not expose new
-                // material. Casting it through a resting counterface would
-                // produce a false impact at every sample along that face.
-                const MeshSDFCollider sourceField = side ? b : a;
-                const float3 localStep = q_rotate(q_conj(source.rotation), step);
-                if (length_squared(localStep) < 1.e-15f) continue;
-                float sourceGap, aheadGap;
-                float3 unused;
-                const float3 ahead = sample + sourceField.originVoxel.w * normalize(localStep);
-                if (sampleMeshSDF(sample, sourceField, distances, sourceGap, unused)
-                    && sampleMeshSDF(ahead, sourceField, distances, aheadGap, unused)
-                    && aheadGap - sourceGap <= 32.f * FLT_EPSILON * source.dimensions.w) continue;
-                float endGap;
-                float3 endGradient;
-                if (sampleMeshSDF(local + path, targetField, distances, endGap, endGradient)
-                    && endGap <= margin + uncertainty) continue;
-                hit = min(hit, time);
-            }
-            patch.offer({q_rotate(q_conj(pair.a.rotation), mid), q_rotate(q_conj(pair.a.rotation), normal),
-                         initialGap, feature}, time);
-        }
+    const bool projected = pair.projectedSweep && pair.projectedSweep->ready;
+    bool matchingProjection = false;
+    if (projected && alreadyTouching && !fitted) {
+        const MeshSDFMotion prepared = pair.projectedSweep->motion;
+        matchingProjection = sameMeshMotion(motion, prepared);
+    }
+    if (pair.incidentSweep && (matchingProjection || (!projected && !alreadyTouching && fitted == (pair.incidentFaces == nullptr)))) {
+        if (!mergeIncidentSweep(pair.incidentSweep, alreadyTouching ? nullptr : pair.incidentFaces, pair.workTiles,
+                               lane, width, patch, faces, hit, uncertainty)) return;
+    } else {
+        for (uint side = 0u; side < 2u; ++side)
+            if (!scanSweptMeshSide(pair, motion, fitted, alreadyTouching, margin, reach, a, b, distances, samples,
+                                   side, lane, width, 0u, 1u, patch, faces, hit, uncertainty)) return;
     }
     hit = simd_min(hit);
     const float travel = relativeTravel + length(motion.spin[0]) * pair.a.dimensions.w
@@ -1019,6 +1189,53 @@ struct MeshContactOutput {
     }
 };
 
+// Resolve duplicates while the tail of the output buffer is still scratch.
+// Once each lane has its mask, the same space can hold the emitted rows.
+inline uint meshUniqueEdgeTiles(thread const MeshEdgeSupports& edges, uint lane, uint width,
+                                threadgroup MeshContactRow* rows) {
+    constexpr uint capacity = 1024u;
+    static_assert(meshEdgeSlots < capacity, "edge deduplication needs an empty slot");
+    uint mask = 0u;
+    if ((MESH_MANIFOLD_CAPACITY - MESH_PATCH_CAPACITY) * sizeof(MeshContactRow)
+                  >= 2u * capacity * sizeof(uint)) {
+        threadgroup atomic_uint* ids = reinterpret_cast<threadgroup atomic_uint*>(rows + MESH_PATCH_CAPACITY);
+        threadgroup atomic_uint* first = ids + capacity;
+        for (uint i = lane; i < capacity; i += width) {
+            atomic_store_explicit(ids + i, UINT_MAX, memory_order_relaxed);
+            atomic_store_explicit(first + i, UINT_MAX, memory_order_relaxed);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint slots[meshEdgeTiles];
+        for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
+            slots[tile] = UINT_MAX;
+            const uint id = edges.keys[tile];
+            if (id == UINT_MAX) continue;
+            uint slot = ((id ^ (id >> 16u)) * 0x9e3779b1u) >> 22u;
+            while (true) {
+                uint key = atomic_load_explicit(ids + slot, memory_order_relaxed);
+                if (key == UINT_MAX && atomic_compare_exchange_weak_explicit(ids + slot, &key, id,
+                                                                            memory_order_relaxed, memory_order_relaxed))
+                    key = id;
+                if (key == id) break;
+                if (key != UINT_MAX) slot = (slot + 1u) & (capacity - 1u);
+            }
+            slots[tile] = slot;
+            atomic_fetch_min_explicit(first + slot, tile * width + lane, memory_order_relaxed);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
+            const uint slot = slots[tile];
+            if (slot != UINT_MAX && atomic_load_explicit(first + slot, memory_order_relaxed) == tile * width + lane)
+                mask |= 1u << tile;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (uint tile = 0; tile < meshEdgeTiles; ++tile)
+            mask |= uint(edges.uniqueKey(tile, lane, width) != UINT_MAX) << tile;
+    }
+    return mask;
+}
+
 // The directional and material-cell winners come first. Each physical
 // feature is emitted once, even when it wins several independent slots.
 inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const MeshEdgeSupports& edges,
@@ -1028,9 +1245,10 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
                                    thread MeshContactOutput& contacts) {
     const uint base = contacts.count;
     const MeshSDFCollider a = fields[pair.a.collider], b = fields[pair.b.collider];
+    const uint unique = meshUniqueEdgeTiles(edges, lane, width, contacts.rows);
     for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
         if (contacts.count >= MESH_MANIFOLD_CAPACITY) break;
-        uint id = edges.uniqueKey(tile, lane, width);
+        uint id = (unique & (1u << tile)) ? edges.keys[tile] : UINT_MAX;
         if (!simd_any(id != UINT_MAX)) continue;
         for (uint i = 0; i < base; ++i) {
             const uint feature = contacts.rows[i].feature;
@@ -1038,9 +1256,7 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
         }
         MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
         if (id != UINT_MAX) {
-            const uint side = (id >> 29u) & 1u;
-            const float inner = meshEdgeInnerReach(side ? a : b, margin, regularReach);
-            w = sampleFittedMaterialEdge(pair, a, b, samples, distances, id, reach, inner);
+            w = selectedFittedEdge(pair, a, b, samples, distances, id, reach, margin, regularReach);
         }
         contacts.appendBatch(w, pair.a);
     }
@@ -1109,8 +1325,22 @@ inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
     }
     bool fitted = false;
     if (!exterior) {
-        fitted = npMeshSDFContacts(pair, reach, hulls, fields, distances, samples, lane, width, patch, patchNormals,
-                                   sampleMovingFaces, &edges, edgeBins, margin, min(reach, margin + baseGap), margin + travel);
+        if (pair.projectedSweep && pair.projectedSweep->initialReady) {
+            patch.count = 0;
+            patch.normalBA = float3(0);
+            if (lane == 0u) {
+                const device auto& prepared = *pair.projectedSweep;
+                patch.count = prepared.initialPatch.count;
+                patch.normalBA = prepared.initialPatch.normalBA;
+                for (int i = 0; i < patch.count; ++i) {
+                    patch.contacts[i] = prepared.initialPatch.contacts[i];
+                    patchNormals[i] = prepared.initialNormals[i];
+                }
+            }
+        } else {
+            fitted = npMeshSDFContacts(pair, reach, hulls, fields, distances, samples, lane, width, patch, patchNormals,
+                                       sampleMovingFaces, &edges, edgeBins, margin, min(reach, margin + baseGap), margin + travel);
+        }
         refineSeparatedMeshSweep(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, patch, patchNormals);
     }
     contacts.count = uint(simd_broadcast_first(patch.count));
