@@ -30,7 +30,7 @@ inline Twist free_body_pick(uint body, float3 v, float3 w, Bodies table, device 
 
 // Unconstrained end-of-step velocity used by both the swept contact query and the solve.
 inline Twist free_body_velocity(uint b, device const float4* twists, device const float4* poses, Bodies table,
-                                constant StepParams& params, device const float* art) {
+                                constant StepParams& params, device const float* art, bool acceptsPick = true) {
     // Kinematic bodies keep their prescribed twist; gravity skips them, bodies with gravity
     // disabled and sleeping bodies.
     const bool asleep = SLEEP && art[A_SLP + b * 4u + 1u] > 0.5f;
@@ -77,7 +77,7 @@ inline Twist free_body_velocity(uint b, device const float4* twists, device cons
 #endif
         w = R * steel_gyroscopic_velocity(I, effective, transpose(R) * w, params.dt);
     }
-    if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
+    if (acceptsPick && params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
         const Twist pulled = free_body_pick(b, v, w, table, poses, params);
         v = pulled.linear;
         w = pulled.angular;

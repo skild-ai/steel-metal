@@ -9,7 +9,10 @@ package struct MeshSDFColliderGPU: Sendable {
     var sampleBlocks = SIMD4<UInt32>.zero
     var edgeRange = SIMD2<UInt32>.zero
     var exteriorFaceMask: UInt32 = 0
+    // The header is uploaded and compared byte-for-byte on a masked reset.
+    private var reserved0: UInt32 = 0
     var triangleTree = SIMD2<UInt32>.zero
+    private var reserved1 = SIMD2<UInt32>.zero
 }
 
 /// Consecutive GPU address ranges backed by the original immutable cooked grids.

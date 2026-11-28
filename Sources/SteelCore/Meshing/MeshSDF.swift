@@ -78,7 +78,7 @@ public final class MeshSDF: Sendable, Equatable {
         }
         let vertices = unique.map { $0 - center }
         let field = try TriangleMeshDistanceField(mesh: SurfaceMesh(
-            vertices: vertices, normals: Array(repeating: .zero, count: vertices.count), triangles: triangles))
+            vertices: vertices, normals: [], triangles: triangles), buildsSurfaceGrid: false)
 
         let queries = TriangleMeshCookingQueries(field)
 
@@ -102,26 +102,37 @@ public final class MeshSDF: Sendable, Equatable {
         // must detect a small feature meeting it away from its vertices.
         let spacing = max(2 * voxel, size.max() / 48)
         let cellSize = spacing * 0.5
-        var seen: Set<SIMD3<Int32>> = []
+        var seen: Set<SIMD4<Int32>> = []
         var surface: [F3] = []
-        func add(_ p: F3, originalVertex: Bool = false) {
+        func sampleKey(_ p: F3, face: Int32) -> SIMD4<Int32> {
             let bin = (p / cellSize).rounded(.toNearestOrEven)
-            let key = SIMD3<Int32>(Int32(bin.x), Int32(bin.y), Int32(bin.z))
-            // Distinct welded vertices can bound opposite sides of a thin ridge in the same bin.
-            if seen.insert(key).inserted || originalVertex { surface.append(p) }
+            return SIMD4(Int32(bin.x), Int32(bin.y), Int32(bin.z), face)
         }
+        func faceBin(_ tri: SIMD3<Int32>) -> Int32 {
+            let a = vertices[Int(tri.x)], b = vertices[Int(tri.y)], c = vertices[Int(tri.z)]
+            let normal = simd_cross(b - a, c - a), magnitude = simd_abs(normal)
+            let axis = magnitude.x >= max(magnitude.y, magnitude.z) ? 0 : (magnitude.y >= magnitude.z ? 1 : 2)
+            return Int32(2 * axis + (normal[axis] < 0 ? 1 : 0))
+        }
+        let faces = field.triangles.map(faceBin)
         var used: Set<Int32> = []
-        for tri in field.triangles {
-            for i in [tri.x, tri.y, tri.z] where used.insert(i).inserted { add(vertices[Int(i)], originalVertex: true) }
+        for (tri, face) in zip(field.triangles, faces) {
+            for index in [tri.x, tri.y, tri.z] {
+                let point = vertices[Int(index)]
+                seen.insert(sampleKey(point, face: face))
+                if used.insert(index).inserted { surface.append(point) }
+            }
         }
-        for tri in field.triangles {
+        // Opposing sides can share a spatial cell without sharing a material surface.
+        for (tri, face) in zip(field.triangles, faces) {
             let a = vertices[Int(tri.x)], b = vertices[Int(tri.y)], c = vertices[Int(tri.z)]
             let longest = max(simd_length(b - a), simd_length(c - b), simd_length(a - c))
             let steps = Int(ceilf(longest / spacing))
             if steps > 1 {
                 for i in 0...steps {
                     for j in 0...(steps - i) {
-                        add(a + (Float(i) / Float(steps)) * (b - a) + (Float(j) / Float(steps)) * (c - a))
+                        let point = a + (Float(i) / Float(steps)) * (b - a) + (Float(j) / Float(steps)) * (c - a)
+                        if seen.insert(sampleKey(point, face: face)).inserted { surface.append(point) }
                     }
                 }
             }

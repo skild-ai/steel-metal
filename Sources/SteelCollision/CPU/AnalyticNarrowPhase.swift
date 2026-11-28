@@ -455,7 +455,7 @@ extension CPUNarrowPhase {
             ? nil : collider.convexHullVertices
     }
 
-    private static func convexShape(
+    static func convexShape(
         _ collider: CPUCollider, hullVertices: [F3]?
     ) -> ConvexNarrowPhase.Shape {
         if let hullVertices { return .convexHull(vertices: hullVertices) }

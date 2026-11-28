@@ -51,13 +51,25 @@ inline float meshTriangleCast(thread const MeshCastTriangle& a,
             || !meshCastAxis(a, b, delta, cross(direction, b.edge(i)), tolerance, time))
             return FLT_MAX;
     }
-    if (!meshCastAxis(a, b, delta, a.normal(), tolerance, time)
-        || !meshCastAxis(a, b, delta, b.normal(), tolerance, time))
+    const float3 na = a.normal(), nb = b.normal();
+    if (!meshCastAxis(a, b, delta, na, tolerance, time)
+        || !meshCastAxis(a, b, delta, nb, tolerance, time))
         return FLT_MAX;
-    for (uint i = 0; i < 3u; ++i)
-        for (uint j = 0; j < 3u; ++j)
-            if (!meshCastAxis(a, b, delta, cross(a.edge(i), b.edge(j)), tolerance, time))
+    const float angularTolerance = 8.f * FLT_EPSILON;
+    if (length_squared(cross(na, nb)) <= angularTolerance * angularTolerance * length_squared(na) * length_squared(nb)) {
+        // Parallel triangles also need in-plane axes. The edge cross products
+        // all point along the shared plane normal in this case.
+        for (uint i = 0; i < 3u; ++i) {
+            if (!meshCastAxis(a, b, delta, cross(na, a.edge(i)), tolerance, time)
+                || !meshCastAxis(a, b, delta, cross(nb, b.edge(i)), tolerance, time))
                 return FLT_MAX;
+        }
+    } else {
+        for (uint i = 0; i < 3u; ++i)
+            for (uint j = 0; j < 3u; ++j)
+                if (!meshCastAxis(a, b, delta, cross(a.edge(i), b.edge(j)), tolerance, time))
+                    return FLT_MAX;
+    }
     return time.x;
 }
 

@@ -335,12 +335,12 @@ public final class ColoredSolver {
             // Bound the cache across batched worlds. Pairs that do not fit use the same direct query.
             let witnessBytes = 32
             let budget = min(16 << 20, (64 << 20) / batchWorlds)
-            let capacity = budget / witnessBytes
+            let capacity = scene.constants["HAS_MESH_PAIR"] == 1 ? budget / witnessBytes : 0
             shaderConstants["MESH_WORK_CAPACITY"] = Double(capacity)
             shaderConstants["MESH_WORK_TILES"] = 16
             meshWork = try [
-                makeBuffer(scene.capacity.pairs * 16, "mesh SDF pair offsets"),
-                makeBuffer((scene.capacity.pairs + 1) * 4, "mesh SDF jobs"),
+                makeBuffer(capacity == 0 ? 0 : scene.capacity.pairs * 16, "mesh SDF pair offsets"),
+                makeBuffer(capacity == 0 ? 0 : (scene.capacity.pairs + 1) * 4, "mesh SDF jobs"),
                 makeBuffer(capacity * witnessBytes, "mesh SDF witnesses"),
             ]
         } else {
@@ -432,6 +432,9 @@ public final class ColoredSolver {
         let stages = ColoredStage.stages(constants: scene.constants)
         for (stage, uses, groups, threads) in collision.stages + solvePlan where stages.compiled.contains(stage) {
             let pipeline = try Self.makePipeline(stage, threads: threads, shaders: shaders, device: device)
+            if stage.usesMeshSDF, pipeline.threadExecutionWidth != 32 {
+                throw ColoredSolverError.scene("mesh SDF collision requires a 32-lane SIMD group")
+            }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {

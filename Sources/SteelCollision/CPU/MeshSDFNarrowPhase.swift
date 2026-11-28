@@ -84,14 +84,21 @@ extension CPUNarrowPhase {
             } else {
                 samples = source.sdfSamples
             }
+            let pointDistance = target.meshSDF == nil
+                && (target.hasConvexHull || [.cylinder, .cone, .ellipsoid].contains(target.shape))
+                ? ConvexNarrowPhase.pointDistance(to: convexShape(target, hullVertices: colliderHullVertices(
+                    assets: assets, collider: target)))
+                : nil
             let swept = source.contactCoreRadius
             for (index, p) in samples.enumerated() {
                 let local = offset + rotation.act(p)
                 let hit: (distance: Float, gradient: F3)?
                 if let field = target.meshSDF {
                     hit = field.sample(local)
+                } else if let pointDistance {
+                    hit = pointDistance(local)
                 } else if target.hasConvexHull {
-                    return
+                    hit = nil
                 } else {
                     hit = primitiveDistance(local, target)
                 }

@@ -108,7 +108,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         let available = allCases.filter { stage in
             switch stage {
             case .gridFill: return constants["PAIR_CELL_MASKS"] != 1
-            case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts: return constants["HAS_MESH_SDF"] == 1
+            case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd: return constants["HAS_MESH_PAIR"] == 1
+            case .meshSDFContacts: return constants["HAS_MESH_SDF"] == 1
             case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
             case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
             default: return true

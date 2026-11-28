@@ -7,7 +7,9 @@ struct MeshSDFCollider {
     uint4 sampleBlocks;
     uint2 edgeRange;
     uint exteriorFaceMask;
+    uint reserved0;
     uint2 triangleTree;
+    uint2 reserved1;
 };
 
 // Optional per-detection scratch supplied by a parallel contact producer.
@@ -450,9 +452,8 @@ inline uint meshNormalBin(float3 n) {
     return uint(rotated.x < 0) | (uint(rotated.y < 0) << 1) | (uint(rotated.z < 0) << 2);
 }
 
-// Each lane retains either a deepest point or support in a signed moment
-// direction. This keeps collinear normals at different moment arms available
-// for the final reduction without a list proportional to the mesh size.
+// Keep additional lane-local alternatives to the seven cooperative
+// direction winners. The final reduction needs a range of wrench supports.
 inline void keepMeshDirection(thread MeshSDFWitness& old, MeshSDFWitness candidate, float3 origin,
                               float radius, float band, uint lane) {
     const uint direction = lane % 7u;
@@ -2324,6 +2325,11 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
     float3 diagonal = float3(0), offDiagonal = float3(0);
     const bool keepDirections = meshKeepsDirections(p);
     MeshSDFWitness directions[meshNormalDirections];
+    constexpr uint directionsPerOctant = 7u;
+    MeshPatchBin directionRanks[meshNormalDirections * directionsPerOctant];
+    if (keepDirections)
+        for (uint k = 0; k < meshNormalDirections * directionsPerOctant; ++k)
+            directionRanks[k] = {-FLT_MAX, UINT_MAX};
     for (uint k = 0; k < meshNormalDirections; ++k) {
         directions[k] = MeshSDFWitness{float3(0), float3(0), FLT_MAX, UINT_MAX};
     }
@@ -2363,7 +2369,17 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
                     diagonal += n * n;
                     offDiagonal += n * n.yzx;
                 }
-                keepMeshDirection(directions[meshNormalBin(n)], witness, 0.5f * delta, radius, 2.0f * voxel, lane);
+                const uint normalBin = meshNormalBin(n);
+                keepMeshDirection(directions[normalBin], witness, 0.5f * delta, radius, 2.0f * voxel, lane);
+                const float3 moment = cross(witness.midpoint - 0.5f * delta, n) * (2.f * voxel / radius);
+                const uint key = feature | (side << 31u);
+                for (uint direction = 0; direction < directionsPerOctant; ++direction) {
+                    const float support = direction == 0u ? 0.f
+                        : (direction & 1u ? 1.f : -1.f) * moment[(direction - 1u) / 2u];
+                    const float score = support - witness.gap;
+                    thread auto& rank = directionRanks[normalBin * directionsPerOctant + direction];
+                    rank.offer(score, key);
+                }
             } else {
                 keepMeshWitness(witnesses, witness, clusterSize2);
             }
@@ -2388,6 +2404,22 @@ inline bool npMeshSDFContacts(thread const MeshSDFPair& p,
         }
     }
     if (keepDirections) {
+        // Every direction considers the entire sample stream. Keep the global
+        // winners in the first seven lanes and retain alternatives in the rest.
+        for (uint bin = 0; bin < meshNormalDirections; ++bin) {
+            uint key = UINT_MAX;
+            for (uint direction = 0; direction < directionsPerOctant; ++direction) {
+                const auto rank = directionRanks[bin * directionsPerOctant + direction];
+                const float score = simd_max(rank.score);
+                const uint winner = simd_min(rank.score == score ? rank.sample : UINT_MAX);
+                if (lane == direction) key = winner;
+            }
+            if (lane < directionsPerOctant && key != UINT_MAX) {
+                const MeshPairSampleQuery query(p, a, b, key >> 31u, reach, samples, hullVertices);
+                MeshSDFWitness witness;
+                if (query.sample(key & 0x7fffffffu, distances, witness)) directions[bin] = witness;
+            }
+        }
         const float3 axis = meshPatchAxis(diagonal, offDiagonal);
         reduceFittedMeshContacts(directions, 0.5f * delta, radius, 2.0f * voxel, axis, p.a, lane, width, out, normals);
         // Two shells can meet on opposed walls and on an end face without a

@@ -376,7 +376,9 @@ extension ColoredSceneInput {
             }
             let authored = scene.bodies[collider.body]
             let hullID = geometry?.indices[index] ?? UInt32.max
-            let local = Transform(position: geometry?.localPositions[index] ?? collider.localPosition, rotation: collider.localRotation)
+            let local = collider.meshSDF == nil
+                ? Transform(position: geometry?.localPositions[index] ?? collider.localPosition, rotation: collider.localRotation)
+                : collider.sourceLocalPose
             let body: Int, frame: Transform
             if let moving = bodyOfSceneBody[collider.body] {
                 (body, frame) = (moving, local)
@@ -389,39 +391,43 @@ extension ColoredSceneInput {
             }
             let friction = Double(collider.friction), size = SIMD3<Double>(collider.size)
             var parts: [Shape] = []
-            switch collider.shape {
-            case _ where hullID != UInt32.max:
-                var hull = Shape(body: body, pose: Self.pose(frame), geometry: .convexHull, friction: friction)
-                hull.hull = hullStart + Int(hullID)
-                parts = [hull]
-            case _ where collider.isInfinitePlane:
-                var plane = Self.plane(pose: Self.pose(frame), friction: friction)
-                plane.body = body
-                parts = [plane]
-            case .box:
-                parts = [box(body: body, pose: Self.pose(frame), halfExtents: size / 2, friction: friction)]
-            case .sphere:
-                parts = [sphere(body: body, pose: Self.pose(frame), radius: size.x / 2, friction: friction)]
-            case .capsule:
-                parts = [
-                    capsule(
-                        body: body, pose: Self.pose(frame), radius: size.y, halfHeight: size.x / 2, friction: friction)
-                ]
-            case .cylinder, .cone, .ellipsoid:
-                parts = [curved(body: body, pose: Self.pose(frame), kind: collider.shape, size: size, friction: friction)]
-            case .torus:
-                // The spine is a circle of radius size.x in the collider's XY plane; a segment
-                // spans the chord between two of its points.
-                let count = Self.torusSegments, half = Float.pi / Float(count)
-                for segment in 0..<count {
-                    let angle = (2 * Float(segment) + 1) * half
-                    let outward = F3(cos(angle), sin(angle), 0), along = F3(-sin(angle), cos(angle), 0)
-                    let turned = Transform(
-                        position: outward * Float(size.x) * cos(half), rotation: Quat(from: F3(0, 0, 1), to: along))
-                    parts.append(
+            if let field = collider.meshSDF {
+                parts = [meshSDF(body: body, pose: Self.pose(frame), field: field, friction: friction)]
+            } else {
+                switch collider.shape {
+                case _ where hullID != UInt32.max:
+                    var hull = Shape(body: body, pose: Self.pose(frame), geometry: .convexHull, friction: friction)
+                    hull.hull = hullStart + Int(hullID)
+                    parts = [hull]
+                case _ where collider.isInfinitePlane:
+                    var plane = Self.plane(pose: Self.pose(frame), friction: friction)
+                    plane.body = body
+                    parts = [plane]
+                case .box:
+                    parts = [box(body: body, pose: Self.pose(frame), halfExtents: size / 2, friction: friction)]
+                case .sphere:
+                    parts = [sphere(body: body, pose: Self.pose(frame), radius: size.x / 2, friction: friction)]
+                case .capsule:
+                    parts = [
                         capsule(
-                            body: body, pose: Self.pose(frame * turned), radius: size.y,
-                            halfHeight: size.x * Double(sin(half)), friction: friction))
+                            body: body, pose: Self.pose(frame), radius: size.y, halfHeight: size.x / 2, friction: friction)
+                    ]
+                case .cylinder, .cone, .ellipsoid:
+                    parts = [curved(body: body, pose: Self.pose(frame), kind: collider.shape, size: size, friction: friction)]
+                case .torus:
+                    // The spine is a circle of radius size.x in the collider's XY plane; a segment
+                    // spans the chord between two of its points.
+                    let count = Self.torusSegments, half = Float.pi / Float(count)
+                    for segment in 0..<count {
+                        let angle = (2 * Float(segment) + 1) * half
+                        let outward = F3(cos(angle), sin(angle), 0), along = F3(-sin(angle), cos(angle), 0)
+                        let turned = Transform(
+                            position: outward * Float(size.x) * cos(half), rotation: Quat(from: F3(0, 0, 1), to: along))
+                        parts.append(
+                            capsule(
+                                body: body, pose: Self.pose(frame * turned), radius: size.y,
+                                halfHeight: size.x * Double(sin(half)), friction: friction))
+                    }
                 }
             }
             let angular = model.contactShapeAngularFriction.indices.contains(index)
@@ -434,6 +440,7 @@ extension ColoredSceneInput {
                         torsional: angular.x, rolling: angular.y, raw: model.externalAngularMaterial[index], adhesion: adhesiveMaterial?.x ?? 0,
                         torsionRadius: model.contactShapeTorsionRadius.indices.contains(index) ? model.contactShapeTorsionRadius[index] : 0)
                 shape.group = Int(collider.collisionGroup)
+                shape.surfaceMargin = Double(collider.surfaceMargin)
                 shape.collidesWithSharedGeometry = collider.collidesWithSharedGeometry
                 shape.sourceShape = model.contactShapeSources.indices.contains(index) ? model.contactShapeSources[index] : index
                 shapes.append(shape)

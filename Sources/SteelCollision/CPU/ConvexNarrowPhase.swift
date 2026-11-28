@@ -180,6 +180,26 @@ public enum ConvexNarrowPhase {
         public var intersects: Bool { signedDistance <= 0 }
     }
 
+    // Prepare the convex support map once for a batch of mesh-surface witnesses.
+    static func pointDistance(to shape: Shape) -> ((F3) -> (distance: Float, gradient: F3)?)? {
+        guard let target = try? validate(shape, operand: .a) else { return nil }
+        let center = target.sourceCenter
+        return { point in
+            let context = SupportContext(a: target, b: .sphere(0), orientationB: Pose.identity.orientation,
+                                         positionB: point - center)
+            let iterations = Options().maximumIterations
+            if case .separated(let witness) = solveGJK(context: context, maximumIterations: iterations) {
+                return (witness.distance, witness.normal)
+            }
+            if case .overlap(let overlap) = solveMPR(context: context, extend: antiFlickerEpsilon,
+                                                     maximumIterations: iterations) {
+                let witness = correctedMPRQuery(overlap, enlarge: antiFlickerEpsilon)
+                if isConsistentCorrectedMPR(witness) { return (witness.signedDistance, witness.normal) }
+            }
+            return nil
+        }
+    }
+
     /// Query two convex shapes. Every successful value is finite and contains one
     /// through five deterministic contacts. Invalid or unsupported inputs return a
     /// typed failure before arithmetic can produce NaNs.

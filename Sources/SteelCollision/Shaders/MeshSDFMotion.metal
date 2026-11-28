@@ -57,6 +57,7 @@ inline bool meshExteriorFaceContacts(thread const MeshSDFPair& pair, thread cons
         contacts.count = 0;
         contacts.normalBA = float3(0);
         meshPlanarSupportContacts(mesh, origin, normal, side != 0u, reach, meshField, samples, lane, width, contacts, normals);
+        if (simd_broadcast_first(contacts.count) == 0) continue;
         if (lane == 0u) {
             for (int i = 0; i < contacts.count; ++i) {
                 const uint feature = contacts.contacts[i].feature;
@@ -227,7 +228,9 @@ struct SweptMeshPatch {
             const MeshSDFWitness chosen = selectMeshWitness(witnesses[k], score, best, lane, width);
             if (lane == 0u && found.count < MESH_PATCH_CAPACITY) {
                 bool duplicate = false;
-                for (int j = 0; j < found.count; ++j) duplicate |= found.contacts[j].feature == chosen.feature;
+                const float3 normal = q_rotate(reference.rotation, chosen.normal);
+                for (int j = 0; j < found.count; ++j)
+                    duplicate |= found.contacts[j].feature == chosen.feature && dot(normals[j], normal) > .99f;
                 if (!duplicate) emitMeshWitness(chosen, reference, found, normals);
             }
         }
@@ -335,7 +338,7 @@ appendNewMeshContact(NPContact point, float3 normal, thread MeshSurfacePatch& co
     if (contacts.count == MESH_PATCH_CAPACITY)
         return;
     for (int j = 0; j < contacts.count; ++j) {
-        if (contacts.contacts[j].feature == point.feature)
+        if (contacts.contacts[j].feature == point.feature && dot(normals[j], normal) > .99f)
             return;
     }
     normals[contacts.count] = normal;
@@ -675,19 +678,20 @@ inline void completeSweptFlatPatches(thread const MeshSDFPair& pair,
         }
     }
     if (!lane && planes.count) {
-        found = planes;
-        for (int j = 0; j < planes.count; ++j)
-            normals[j] = newNormals[j];
-        for (int j = 0; j < previous.count && found.count < MESH_PATCH_CAPACITY; ++j) {
-            bool duplicate = false;
-            for (int k = 0; k < found.count; ++k)
-                duplicate |=
-                    found.contacts[k].feature == previous.contacts[j].feature && dot(normals[k], saved[j]) > .99f;
-            if (!duplicate) {
-                normals[found.count] = saved[j];
-                found.contacts[found.count++] = previous.contacts[j];
+        found.count = 0;
+        // When the union does not fit, protect current material contacts
+        // before admitting speculative planes.
+        if (planes.count + previous.count > MESH_PATCH_CAPACITY) {
+            for (int j = 0; j < previous.count; ++j) {
+                const auto p = previous.contacts[j];
+                if (dot(saved[j], p.xB - p.xA) <= margin)
+                    appendNewMeshContact(p, saved[j], found, normals);
             }
         }
+        for (int j = 0; j < planes.count; ++j)
+            appendNewMeshContact(planes.contacts[j], newNormals[j], found, normals);
+        for (int j = 0; j < previous.count; ++j)
+            appendNewMeshContact(previous.contacts[j], saved[j], found, normals);
     }
 }
 
@@ -753,9 +757,8 @@ inline bool scanSweptMeshSide(thread const MeshSDFPair& pair, thread const MeshS
         // A witness initially within the trajectory-error band may still
         // have positive physical clearance. Its zero-time conservative
         // bound must not hide a later crossing by another material point.
-        const float threshold = !alreadyTouching && !fitted && inGrid && gap > margin && gap <= bound ? margin : bound;
+        const float threshold = !alreadyTouching && inGrid && gap > margin && gap <= bound ? margin : bound;
         const float time = meshSweepFirstHit(local, path, targetField, distances, threshold);
-        if (!alreadyTouching) hit = min(hit, time);
         if (time <= 0.f || time > 1.f) continue;
         const float3 at = local + time * path;
         if (!sampleMeshSDF(at, targetField, distances, gap, gradient) || length_squared(gradient) < 1.e-10f)
@@ -767,6 +770,7 @@ inline bool scanSweptMeshSide(thread const MeshSDFPair& pair, thread const MeshS
         const float3 anchor = scan.target.center + q_rotate(scan.target.rotation, at - gap * unit);
         const float initialGap = dot(outward, point - anchor);
         if (initialGap <= margin) continue;
+        if (!alreadyTouching) hit = min(hit, time);
         const float3 mid = .5f * ((point - pair.a.center) + (anchor - pair.a.center));
         const float3 normal = side ? outward : -outward;
         const uint feature = as_type<uint>(scan.points[scan.range.x + index].w) | (side << 29u);
@@ -1029,7 +1033,6 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
                                      found, normals);
         return;
     }
-    if (hit == 0.f) return;
     if (hit <= 1.f) {
         MeshSDFPair impact{pair.a, pair.b, pair.hullA, pair.hullB};
         impact.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], hit);

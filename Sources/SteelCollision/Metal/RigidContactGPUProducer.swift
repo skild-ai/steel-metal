@@ -153,10 +153,16 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     ///     candidate without contacts takes none.
     ///   - filter: group rule and shape-pair filters on top of the scene's
     ///     own body exclusions.
-    public init(
+    public convenience init(
         scene: PhysicsScene, device: MTLDevice? = nil, maxPairsPerBody: Int = 16,
         maxContactPairsPerBody: Int = 12, filter: RigidCollisionFilter = RigidCollisionFilter()
     ) throws {
+        try self.init(scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
+                      maxContactPairsPerBody: maxContactPairsPerBody, filter: filter, exportLayout: nil)
+    }
+
+    init(scene: PhysicsScene, device: MTLDevice?, maxPairsPerBody: Int,
+         maxContactPairsPerBody: Int, filter: RigidCollisionFilter, exportLayout: ContactExportLayout?) throws {
         precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
         precondition(maxContactPairsPerBody > 0, "maxContactPairsPerBody must be positive")
         precondition(
@@ -176,17 +182,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         self.layout = layout
         self.convex = convex
         self.hierarchy = hierarchy
-        let meshBodies = Set(scene.colliders.lazy.filter { $0.collisionEnabled && $0.meshSDF != nil }.map(\.body))
-        if meshBodies.count > 1 && meshBodies.contains(where: { scene.bodies[$0].isDynamic }) {
-            contactSlotsPerPair = collisionMaxContacts
-        } else {
-            contactSlotsPerPair = meshBodies.isEmpty ? collisionConvexMaxContacts : collisionSurfacePatchContacts
-        }
+        var allocationPolicy = policy
+        if let exportLayout { allocationPolicy.worlds = exportLayout.identities.map(\.world) }
+        contactSlotsPerPair = Self.requiredContactSlots(scene: scene, policy: allocationPolicy)
         library = try CollisionShaderLibrary.shared(
             device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
                 largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
             contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil)
+        if contactSlotsPerPair != collisionConvexMaxContacts,
+            library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
+            throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
+        }
         bodyCount = scene.bodies.count
         colliderCount = scene.colliders.count
         timeStep = scene.settings.dt
@@ -376,6 +383,27 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         return kind | (centeredRound ? ColliderKindGPU.worldRoundAnchor : 0)
     }
 
+    private static func requiredContactSlots(scene: PhysicsScene, policy: CollisionPairPolicy) -> Int {
+        let meshes = scene.colliders.indices.filter {
+            scene.colliders[$0].collisionEnabled && scene.colliders[$0].meshSDF != nil && policy.participates($0)
+        }
+        let meshesByWorld = Dictionary(grouping: meshes, by: { policy.worlds[$0] })
+        let sharedMeshes = meshesByWorld[-1, default: []]
+        func hasWidePeer(_ a: Int, in candidates: [Int]) -> Bool {
+            let ownerA = scene.colliders[a].body
+            return candidates.contains { b in
+                let ownerB = scene.colliders[b].body
+                return ownerA != ownerB && (scene.bodies[ownerA].isDynamic || scene.bodies[ownerB].isDynamic)
+                    && policy.pairAllowed(colliderA: a, colliderB: b, bodyA: ownerA, bodyB: ownerB)
+            }
+        }
+        let hasWidePair = sharedMeshes.contains { hasWidePeer($0, in: meshes) } || meshesByWorld.contains { world, local in
+            world >= 0 && local.contains { hasWidePeer($0, in: local) }
+        }
+        if hasWidePair { return collisionMaxContacts }
+        return meshes.isEmpty ? collisionConvexMaxContacts : collisionSurfacePatchContacts
+    }
+
     // MARK: - Configuration
 
     /// Map producer colliders to the solver's replica-local shapes and
@@ -392,6 +420,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: origins, scene: scene)
         var configured = policy
         configured.worlds = layout.identities.map(\.world)
+        guard Self.requiredContactSlots(scene: scene, policy: configured) <= contactSlotsPerPair else {
+            throw ProducerError.invalidEncoding("export layout requires wider mesh manifolds than the producer allocated")
+        }
         try scene.validateTorusHullPairs(policy: configured)
         torusHullPairsChecked = true
         func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {

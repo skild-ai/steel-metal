@@ -36,6 +36,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 2)
         XCTAssertTrue(solver.stages.contains(.meshSDFContacts))
+        XCTAssertFalse(solver.stages.contains(.meshSDFJobs), "a single mesh has no mesh-pair work")
         try solver.advance(frames: 1, substeps: 1, dt: 0.01)
         for world in 0..<2 {
             XCTAssertGreaterThan(solver.bodyPoses(world: world)[2], 0.019)
@@ -89,6 +90,113 @@ final class SceneDescriptionCompileTests: XCTestCase {
             triangles += [(i, j, j + 4), (i, j + 4, i + 4)]
         }
         return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles), resolution: 36)
+    }
+
+    func testMaskedResetAcceptsIndependentlyPackedMeshHeaders() throws {
+        let field = try boxField(F3(0.03, 0.03, 0.03))
+        let shape = SceneDescription.Shape(body: 0, geometry: .meshSDF(field))
+        let a = try ColoredScenePacker.pack(SceneCompiler.coloredInput(droppedBox([shape], height: 0.10)))
+        let b = try ColoredScenePacker.pack(SceneCompiler.coloredInput(droppedBox([shape], height: 0.17)))
+        let solver = try ColoredSolver(scene: a, device: XCTUnwrap(MTLCreateSystemDefaultDevice()),
+                                       keepsGPUWarm: false, batchWorlds: 2)
+        try solver.reset(worlds: [1: b])
+        XCTAssertEqual(solver.bodyPoses(world: 0)[2], 0.10, accuracy: 1e-6)
+        XCTAssertEqual(solver.bodyPoses(world: 1)[2], 0.17, accuracy: 1e-6)
+    }
+
+    func testColoredModelConversionPreservesMeshFieldPoseAndMargin() throws {
+        let field = try MeshSDF(mesh: .init(
+            vertices: [F3(0.02, 0, 0), F3(0.04, 0, 0), F3(0.02, 0.02, 0), F3(0.02, 0, 0.02)],
+            normals: [], triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]), resolution: 16)
+        var shape = SceneDescription.Shape(body: 0, pose: .translation(0.04, 0, 0), geometry: .meshSDF(field))
+        shape.surfaceMargin = 0.001
+        let authored = droppedBox([shape])
+        let compiled = try SceneCompiler.compile(authored)
+        let binding = try XCTUnwrap(compiled.contacts)
+        let input = try ColoredSceneInput(name: "mesh model", model: compiled.model, state: compiled.initialState,
+            options: compiled.options, frameDuration: 0.01, substeps: 1, colliders: (binding.scene, binding.bodyTargets))
+        let mesh = try XCTUnwrap(input.shapes.first { $0.meshSDF != nil })
+        XCTAssertTrue(mesh.meshSDF === field)
+        XCTAssertEqual(mesh.pose.position.x, 0.04, accuracy: 1e-6)
+        XCTAssertEqual(mesh.surfaceMargin, 0.001, accuracy: 1e-6)
+        let scaled = droppedBox([shape, shape]).scaled(by: 2)
+        guard case .meshSDF(let a) = scaled.shapes[1].geometry,
+              case .meshSDF(let b) = scaled.shapes[2].geometry else { return XCTFail("expected two mesh fields") }
+        XCTAssertTrue(a === b)
+        XCTAssertEqual(a.size, field.size * 2)
+    }
+
+    private func meshSweepScene(height: Double, speed: Double) throws -> SceneDescription {
+        let field = try boxField(F3(0.024, 0.024, 0.024))
+        var scene = SceneDescription(name: "mesh sweep across replicas")
+        scene.gravity = .zero
+        scene.bodies = [.box(name: "falling", mass: 1, halfExtents: .init(repeating: 0.012))]
+        scene.joints = [.free("falling", child: 0, pose: .translation(0, 0, height))]
+        scene.joints[0].velocity = [0, 0, -speed, 0, 0, 0]
+        scene.shapes = [
+            .init(body: nil, geometry: .meshSDF(field), material: .init(friction: 0)),
+            .init(body: 0, geometry: .meshSDF(field), material: .init(friction: 0))
+        ]
+        scene.solver.options = .newtonSteel
+        scene.solver.options.iterations = 8
+        return scene
+    }
+
+    func testMeshSweepUsesTheIntervalBetweenDetections() throws {
+        let scene = try meshSweepScene(height: 0.033, speed: 1.5)
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let options = MTLCompileOptions()
+        options.languageVersion = .version3_1
+        var macros = packed.constants.reduce(into: [String: NSObject]()) { result, item in
+            result[item.key] = (item.key.hasPrefix("F_") ? "\(Float(item.value))f" : "\(UInt32(item.value))u") as NSString
+        }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, stage in stage }
+        for (name, value) in ["MESH_SDF_PASS": "1", "MESH_WORK_PASS": "0", "BUILD_MANIFOLDS": "0",
+                              "MESH_WORK_CAPACITY": "0", "MESH_WORK_TILES": "16", "HAS_CURVED": "0"] {
+            macros[name] = value as NSString
+        }
+        options.preprocessorMacros = macros
+        let source = try ColoredShaders(constants: packed.constants).source(of: .meshSDFContacts) + """
+            kernel void detection_interval(constant float4* values [[buffer(0)]],
+                                           device float* result [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+                const float4 input = values[i];
+                result[i] = mesh_detection_interval(input.x, input.y, input.z);
+            }
+            """
+        let library = try device.makeLibrary(source: source, options: options)
+        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "detection_interval")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        let parameters = [0 as Float, -1, 0.001].map { SIMD4<Float>(0.004, 0.016, $0, 0) }
+        let output = try XCTUnwrap(device.makeBuffer(length: 3 * MemoryLayout<Float>.stride, options: .storageModeShared))
+        encoder.setComputePipelineState(pipeline)
+        parameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+        encoder.setBuffer(output, offset: 0, index: 1)
+        let grid = MTLSize(width: 3, height: 1, depth: 1)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: grid)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let times = output.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(times[0], 0.016, accuracy: 1e-7)
+        XCTAssertEqual(times[1], 0.004, accuracy: 1e-7)
+        XCTAssertEqual(times[2], 0.004, accuracy: 1e-7)
+    }
+
+    func testMeshSweepPickupStaysInTheViewedReplica() throws {
+        let scene = try meshSweepScene(height: 0.026, speed: 0.3)
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let reference = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        let batched = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 2)
+        batched.setPick(body: 0, localPoint: .zero, target: F3(0, 0, 0.20))
+        try reference.advance(frames: 1, substeps: 1, dt: 0.01)
+        try batched.advance(frames: 1, substeps: 1, dt: 0.01)
+        let expected = reference.bodyPoses(world: 0)
+        XCTAssertEqual(batched.bodyPoses(world: 1), expected)
+        XCTAssertGreaterThan(batched.bodyPoses(world: 0)[2] - expected[2], 0.001)
     }
 
     func testOffsetPrismaticJawsHoldMeshPlate() throws {

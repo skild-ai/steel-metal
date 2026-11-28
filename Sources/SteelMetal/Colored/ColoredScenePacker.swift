@@ -428,7 +428,8 @@ public enum ColoredScenePacker {
         guard shapes.allSatisfy({ ($0.geometry == .meshSDF) == ($0.meshSDF != nil) }) else {
             throw ColoredSceneError.unsupported("a mesh SDF shape requires a cooked field")
         }
-        let hasMeshSDF = shapes.contains { $0.meshSDF != nil }
+        let meshOwners = Set(shapes.lazy.filter { $0.meshSDF != nil }.map(\.body))
+        let hasMeshSDF = !meshOwners.isEmpty
         var meshSDF = MeshSDFUpload()
         guard shapes.allSatisfy({ Float($0.surfaceMargin).isFinite && Float($0.gap).isFinite }) else {
             throw ColoredSceneError.unsupported("shape surface margins and gaps must be finite")
@@ -1269,6 +1270,7 @@ public enum ColoredScenePacker {
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0
         if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
+        if meshOwners.count > 1 { constants["HAS_MESH_PAIR"] = 1 }
         let family = options.constraintFamilies
         let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count

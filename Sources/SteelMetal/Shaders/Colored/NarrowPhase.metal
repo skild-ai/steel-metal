@@ -531,6 +531,11 @@ static inline bool is_discrete(uint type) {
 constant uint meshFittedTiles = 2u * MESH_WORK_TILES;
 #endif
 
+// The host schedules fresh collision work every substep when slack is nonzero.
+inline float mesh_detection_interval(float dt, float frameDt, float detectionSlack) {
+    return detectionSlack != 0.f ? dt : frameDt;
+}
+
 struct NarrowPhase {
     const device float4* scene_f;
     const device uint* scene_u;
@@ -541,6 +546,7 @@ struct NarrowPhase {
     device atomic_uint* counters;
     device float4* raw;
     bool one_simd;
+    bool accepts_pick;
     // Shared by the pair's lanes.
     threadgroup float* lane_value;
     threadgroup uint* lane_index;
@@ -1700,11 +1706,16 @@ struct NarrowPhase {
         const int body_a = int(shape_field(sa, 0u).x), body_b = int(shape_field(sb, 0u).x);
         const float3 va = body_a >= 0 ? twists[uint(body_a) * 2u].xyz : float3(0);
         const float3 vb = body_b >= 0 ? twists[uint(body_b) * 2u].xyz : float3(0);
-        const float closing =
-            poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
-            + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * params.frame_dt) * params.frame_dt;
-        return min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
-                                + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
+        const float gap = shape_field(sa, 0u).w + shape_field(sb, 0u).w;
+        const float surface = shape_field(sa, 1u).w + shape_field(sb, 1u).w;
+        const float gravity = max(length(world_gravity(params, poses, scene_f, body_a)),
+                                  length(world_gravity(params, poses, scene_f, body_b)));
+        const bool sweep = uint(shape_field(sa, 6u).x) == geometry_mesh_sdf
+                        && uint(shape_field(sb, 6u).x) == geometry_mesh_sdf;
+        const float interval = sweep ? mesh_detection_interval(params.dt, params.frame_dt, params.detection_slack) : params.frame_dt;
+        const float closing = poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
+                            + (length(vb - va) + 0.5f * gravity * interval) * interval;
+        return (sweep ? min(gap, params.contact_gap) + closing : min(gap + closing, params.contact_gap)) + surface;
     }
 
 #if MESH_SDF_PASS
@@ -1737,18 +1748,19 @@ struct NarrowPhase {
 
     MeshSDFMotion sdf_motion(thread const MeshSDFPair& query, uint sa, uint sb, device const float* art) const {
         MeshSDFMotion motion = {};
+        const float interval = mesh_detection_interval(params.dt, params.frame_dt, params.detection_slack);
         if (query.a.kind == SHAPE_MESH_SDF && query.b.kind == SHAPE_MESH_SDF) {
             const Bodies bodies{scene_f};
             for (uint j = 0; j < 2; ++j) {
                 const int body = int(shape_field(j ? sb : sa, 0u).x);
                 const float3 center = j ? query.b.center : query.a.center;
                 if (body >= 0 && bodies.kind(body) == body_free) {
-                    const Twist v = free_body_velocity(uint(body), twists, poses, bodies, params, art);
-                    motion.spin[j] = params.dt * v.angular;
-                    motion.shift[j] = params.dt * v.linear + cross(motion.spin[j], center - poses[P_BODY + 2u * uint(body)].xyz);
+                    const Twist v = free_body_velocity(uint(body), twists, poses, bodies, params, art, accepts_pick);
+                    motion.spin[j] = interval * v.angular;
+                    motion.shift[j] = interval * v.linear + cross(motion.spin[j], center - poses[P_BODY + 2u * uint(body)].xyz);
                 } else {
-                    motion.shift[j] = params.dt * point_velocity(body, center);
-                    motion.spin[j] = body < 0 ? float3(0) : params.dt * twists[2u * uint(body) + 1u].xyz;
+                    motion.shift[j] = interval * point_velocity(body, center);
+                    motion.spin[j] = body < 0 ? float3(0) : interval * twists[2u * uint(body) + 1u].xyz;
                 }
             }
         }
@@ -2038,7 +2050,7 @@ struct NarrowPhase {
         const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
         const NPCShape a = sdf_shape(sa), b = sdf_shape(sb);
         MeshSDFPair query{a, b, sdf_hull_range(sa, a.kind), sdf_hull_range(sb, b.kind)};
-        const uint4 slots = offsets[pair];
+        const uint4 slots = MESH_WORK_CAPACITY > 0u ? offsets[pair] : uint4(UINT_MAX);
         for (uint side = 0; side < 2u; ++side) {
             if (slots[side] != UINT_MAX) query.surface[side] = scratch + slots[side];
 
@@ -2371,7 +2383,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup uint shared_flag;
     threadgroup SegmentQuery shared_segment;
     NarrowPhase narrow{scene_f,    scene_u,    poses,       twists,      params,      pairs,          counters,     raw,
-                       simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag,
+                       simd_width == lanes, group.z == 0u, lane_value, lane_index, shared_best, shared_edge, shared_flag,
                        shared_segment, ManifoldJob{}};
 #if PACK_MANIFOLDS
     // Sorting writes the new canonical contact list after all jobs have finished. When the

@@ -59,6 +59,11 @@ public struct TriangleMeshDistanceField: Sendable {
     private let cellTris: [Int32]
 
     public init(mesh: SurfaceMesh, cellSize: Float? = nil) throws {
+        try self.init(mesh: mesh, cellSize: cellSize, buildsSurfaceGrid: true)
+    }
+
+    // MeshSDF queries the same oriented triangles through its cooking BVH.
+    init(mesh: SurfaceMesh, cellSize: Float? = nil, buildsSurfaceGrid: Bool) throws {
         for (i, v) in mesh.vertices.enumerated()
         where !(v.x.isFinite && v.y.isFinite && v.z.isFinite) {
             throw Error.nonFiniteVertex(index: i)
@@ -147,12 +152,22 @@ public struct TriangleMeshDistanceField: Sendable {
             en[key(tri.x, tri.y), default: .zero] += unit
             en[key(tri.y, tri.z), default: .zero] += unit
             en[key(tri.z, tri.x), default: .zero] += unit
-            edgeSum += simd_length(b - a) + simd_length(c - b) + simd_length(a - c)
+            if buildsSurfaceGrid {
+                edgeSum += simd_length(b - a) + simd_length(c - b) + simd_length(a - c)
+            }
         }
         faceNormals = fn
         vertexNormals = vn
         edgeNormals = en
 
+        guard buildsSurfaceGrid else {
+            origin = .zero
+            cell = 1
+            dims = .zero
+            cellStart = []
+            cellTris = []
+            return
+        }
         let (lo, hi) = mesh.bounds()
         let meanEdge = edgeSum / Float(tris.count * 3)
         cell = max(cellSize ?? meanEdge * 2, 1e-5)
@@ -291,7 +306,8 @@ public struct TriangleMeshDistanceField: Sendable {
 
     /// Signed distance: negative inside.
     public func signedDistance(_ p: F3) -> Float {
-        signedDistance(p, feature: closestFeature(p), winding: nil)
+        if cellStart.isEmpty { return TriangleMeshCookingQueries(self).distance(p) }
+        return signedDistance(p, feature: closestFeature(p), winding: nil)
     }
 
     fileprivate func signedDistance(

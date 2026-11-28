@@ -29,6 +29,99 @@ final class MeshSDFTests: XCTestCase {
                            resolution: 40, padding: 0.01)
     }
 
+    func testThinPlateRetainsInteriorSamplesOnBothFaces() throws {
+        let h: Float = 0.0025
+        let vertices = [-h, h].flatMap { z in
+            [F3(-0.5, -0.5, z), F3(0.5, -0.5, z), F3(0.5, 0.5, z), F3(-0.5, 0.5, z)]
+        }
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            faces += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        let field = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces), resolution: 96)
+        for z in [-h, h] {
+            XCTAssertGreaterThan(field.surface.filter { abs($0.x) < 0.4 && abs($0.y) < 0.4 && $0.z == z }.count, 100)
+        }
+    }
+
+    func testCoplanarTriangleCastMeasuresInPlaneSeparation() throws {
+        try CollisionTestSupport.requireMetal()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let reference = try meshSDFQueryMetalSource() + """
+            kernel void cast(device float* result [[buffer(0)]]) {
+                const MeshCastTriangle a = {{float3(0, 0, 0), float3(1, 0, 0), float3(0, 1, 0)}};
+                const MeshCastTriangle hit = {{float3(3, 0, 0), float3(4, 0, 0), float3(3, 1, 0)}};
+                const MeshCastTriangle miss = {{float3(3, 2, 0), float3(4, 2, 0), float3(3, 3, 0)}};
+                result[0] = meshTriangleCast(a, hit, float3(4, 0, 0), float3(1, 0, 0), 1.f, 1.e-6f);
+                result[1] = meshTriangleCast(a, miss, float3(4, 0, 0), float3(1, 0, 0), 1.f, 1.e-6f);
+            }
+            """
+        let library = try device.makeLibrary(source: reference, options: nil)
+        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "cast")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        let result = try XCTUnwrap(device.makeBuffer(length: 2 * MemoryLayout<Float>.stride, options: .storageModeShared))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(result, offset: 0, index: 0)
+        let single = MTLSize(width: 1, height: 1, depth: 1)
+        encoder.dispatchThreadgroups(single, threadsPerThreadgroup: single)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let times = result.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(times[0], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(times[1], .greatestFiniteMagnitude)
+    }
+
+    func testConvexPointDistanceMatchesInteriorAndExteriorWitnesses() throws {
+        let vertices = [-1 as Float, 1].flatMap { z in
+            [F3(-1, -1, z), F3(1, -1, z), F3(1, 1, z), F3(-1, 1, z)]
+        }
+        for shape: ConvexNarrowPhase.Shape in [.convexHull(vertices: vertices), .cylinder(radius: 2, halfHeight: 1),
+                                               .cone(radius: 2, halfHeight: 1), .ellipsoid(radii: F3(1, 1, 1))] {
+            let distance = try XCTUnwrap(ConvexNarrowPhase.pointDistance(to: shape))
+            let exterior = try XCTUnwrap(distance(F3(0, 0, 1.02)))
+            XCTAssertEqual(exterior.distance, 0.02, accuracy: 0.0002)
+            XCTAssertGreaterThan(exterior.gradient.z, 0.99)
+            XCTAssertLessThan(try XCTUnwrap(distance(F3(0, 0, -0.05))).distance, -0.1)
+        }
+    }
+
+    func testCPUMeshSamplesFindTheMiddleOfAConvexHullFace() throws {
+        let hull = [-0.1 as Float, 0.1].flatMap { z in
+            [F3(-1, -1, z), F3(1, -1, z), F3(1, 1, z), F3(-1, 1, z)]
+        }
+        let mesh = try tube()
+        var scene = PhysicsScene(name: "small mesh on a large hull")
+        let support = scene.addBody(size: F3(2, 2, 0.2), density: 0, friction: 0.5,
+                                     position: .zero, collisionEnabled: false)
+        let part = scene.addBody(size: mesh.size, density: 1, friction: 0.5,
+                                  position: F3(0, 0, 0.118), collisionEnabled: false)
+        scene.colliders = [
+            SceneCollider(body: support, size: F3(2, 2, 0.2), friction: 0.5, convexHullVertices: hull),
+            SceneCollider(body: part, meshSDF: mesh, friction: 0.5)
+        ]
+        let rows = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene), scene: scene)
+        let deepest = try XCTUnwrap(rows.max { $0.depth < $1.depth })
+        XCTAssertEqual(deepest.depth, 0.002, accuracy: 0.0001)
+        XCTAssertGreaterThan(deepest.normal.z, 0.99)
+    }
+
+    func testReplicatedSingleMeshDoesNotAllocateWideManifolds() throws {
+        try CollisionTestSupport.requireMetal()
+        let field = try tube()
+        var scene = PhysicsScene(name: "one mesh per world")
+        let mesh = scene.addBody(size: field.size, density: 1, friction: 0.5,
+                                 position: F3(0, 0, 0.02), collisionEnabled: false)
+        scene.colliders.append(SceneCollider(body: mesh, meshSDF: field, friction: 0.5))
+        let binding = try RigidContactBinding(template: scene, bodyOfSolverBody: [mesh], worlds: 3)
+        let producer = try binding.makeGPUProducer(maxPairsPerBody: 4)
+        XCTAssertEqual(try producer.detectRigidContactsMetal().contactStride, collisionSurfacePatchContacts)
+    }
+
     func testGridPreservesConcavityAndGradient() throws {
         let sdf = try tube()
         XCTAssertTrue(sdf.topology.isClosedManifold)
