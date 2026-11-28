@@ -49,7 +49,7 @@ template <int Capacity> struct NPContactPatch {
     float3 normalBA;
     NPContact contacts[Capacity];
 };
-using NPPairContacts = NPContactPatch<MESH_MANIFOLD_CAPACITY>;
+using NPPairContacts = NPContactPatch<MAX_CONTACTS>;
 using MeshSurfacePatch = NPContactPatch<MESH_PATCH_CAPACITY>;
 
 
