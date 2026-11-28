@@ -13,24 +13,28 @@ final class CollisionShaderLibrary {
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
         "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
         "bp_finalize_hierarchy_pairs", "np_collide_analytic", "np_collide_convex",
-        "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
+        "np_collide_mesh_sdf", "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
     ]
 
     private struct Key: Hashable {
         let device: UInt64
         let clipWorkspaceVertices: Int
         let wideEdgeIndices: Bool
+        let contactSlots: Int
         let predictive: Bool
     }
     private static var cache: [Key: CollisionShaderLibrary] = [:]
     private static let lock = NSLock()
 
-    static func shared(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool = false, predictive: Bool = false) throws -> CollisionShaderLibrary {
-        let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
+    static func shared(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool = false,
+                       contactSlots: Int = collisionConvexMaxContacts, predictive: Bool = false) throws -> CollisionShaderLibrary {
+        let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices,
+                      wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive)
         lock.lock()
         defer { lock.unlock() }
         if let library = cache[key] { return library }
-        let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
+        let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices,
+            wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive)
         cache[key] = library
         return library
     }
@@ -42,8 +46,10 @@ final class CollisionShaderLibrary {
         return pipeline
     }
 
-    private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool, predictive: Bool) throws {
+    private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool,
+                 contactSlots: Int, predictive: Bool) throws {
         var source = "#include <metal_stdlib>\nusing namespace metal;\n"
+        source += "#define MESH_MANIFOLD_CAPACITY \(contactSlots)\n"
         if wideEdgeIndices { source += "#define NPC_WIDE_EDGE_INDICES 1\n" }
         if predictive { source += "#define NPC_PREDICT 1\n" }
         if clipWorkspaceVertices != 32 {
@@ -66,8 +72,9 @@ final class CollisionShaderLibrary {
             static_assert(sizeof(ConvexHullGPU) == \(MemoryLayout<ConvexHullGPU>.stride), "ConvexHullGPU layout");
             static_assert(sizeof(ConvexFaceGPU) == \(MemoryLayout<ConvexFaceGPU>.stride), "ConvexFaceGPU layout");
             static_assert(sizeof(ConvexEdgeGPU) == \(MemoryLayout<ConvexEdgeGPU>.stride), "ConvexEdgeGPU layout");
-            static_assert(sizeof(ContactManifold) == \(MemoryLayout<ContactManifoldGPU>.stride), "ContactManifold layout");
-            static_assert(MAX_CONTACTS == \(collisionMaxContacts), "contact slots per pair");
+            static_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), "MeshSDFCollider layout");
+            static_assert(sizeof(ContactManifold) == \(collisionManifoldStride(contactSlots: contactSlots)), "ContactManifold layout");
+            static_assert(MESH_MANIFOLD_CAPACITY == \(contactSlots), "contact slots per pair");
             static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
             static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
 
@@ -108,6 +115,9 @@ final class CollisionShaderLibrary {
         "PolyhedralSeparation.metal",
         "RoundShapes.metal",
         "PairContacts.metal",
+        "MeshSDF.metal",
+        "MeshSDFTranslation.metal",
+        "MeshSDFMotion.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
     ]
@@ -176,4 +186,13 @@ package func convexQueryMetalSource() throws -> String {
         ["CollisionTypes.metal", "SupportMapping.metal"].contains($0.lastPathComponent)
     }
     return try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+}
+
+/// Shared SDF pair geometry and the layout of the immutable asset buffers.
+package func meshSDFQueryMetalSource() throws -> String {
+    let files = try CollisionShaderLibrary.sourceURLs().filter {
+        ["CollisionTypes.metal", "MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal"].contains($0.lastPathComponent)
+    }
+    let source = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+    return "#define MESH_MANIFOLD_CAPACITY \(collisionMaxContacts)\n" + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }

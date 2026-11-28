@@ -119,7 +119,7 @@ extension SceneDescription {
             case .rectangularPlane(let h):
                 try check(h.x.isFinite && h.y.isFinite && h.min() >= 0 && h.max() > 0,
                           path, "rectangle half extents must be finite and nonnegative, with a positive dimension")
-            case .plane: break
+            case .meshSDF, .plane: break
             }
         }
         for (i, p) in excludedShapePairs.enumerated() {

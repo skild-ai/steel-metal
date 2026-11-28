@@ -215,4 +215,8 @@ kernel void bp_finalize_hierarchy_pairs(device const uint* pairCounts [[buffer(0
     dispatchArgs[0] = (n + 63) / 64;
     dispatchArgs[1] = 1;
     dispatchArgs[2] = 1;
+    // The SDF query uses one 32-lane SIMD group per pair, two per dispatch group.
+    dispatchArgs[3] = (n + 1u) / 2u;
+    dispatchArgs[4] = 1;
+    dispatchArgs[5] = 1;
 }

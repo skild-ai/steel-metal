@@ -1,4 +1,5 @@
 import Foundation
+import SteelCore
 import simd
 
 /// What the colored step is packed from: one world's bodies, joints, collision shapes and solver
@@ -150,11 +151,11 @@ public struct ColoredSceneInput: Sendable {
     }
 
     /// The kind of geometry a shape was made from, by the narrow phase's codes (Newton's
-    /// `GeoType`). A plane is the XY plane of the shape's frame; every other shape collides as its
-    /// hull, and a sphere or capsule also by its analytic form.
+    /// `GeoType`), with a Steel mesh SDF extension.
     public enum Geometry: Int, Sendable {
         case plane = 1, sphere = 3, capsule = 4, ellipsoid = 5, cylinder = 6, box = 7, mesh = 8, cone = 9, convexHull =
             10
+        case meshSDF = 11
     }
 
     /// A sphere, or a capsule along the shape's Z axis.
@@ -178,6 +179,8 @@ public struct ColoredSceneInput: Sendable {
         public var geometry: Geometry
         /// The index of the shape's hull in `hulls`; every shape but a plane has one.
         public var hull: Int?
+        /// For a mesh SDF, the hull encloses the field's source mesh for broad-phase bounds.
+        public internal(set) var meshSDF: MeshSDF?
         /// A sphere's or capsule's analytic form, next to its hull.
         public var round: Round?
         /// Dimensions for the analytic convex support map. The hull only bounds these shapes.

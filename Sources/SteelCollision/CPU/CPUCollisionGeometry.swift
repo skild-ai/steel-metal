@@ -38,6 +38,7 @@ struct CPUContactPoint {
     var featureKey: Int32 = 0
     var rA: F3 = .zero
     var rB: F3 = .zero
+    var normalAB: F3?
 }
 
 /// Scene validation failures that make a collision scene unusable.
@@ -61,7 +62,7 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
         case let .invalidAssetReference(collider, asset):
             return "collider \(collider) references missing convex asset \(asset)"
         case let .conflictingAssetSources(collider):
-            return "collider \(collider) supplies both shared and inline hull geometry"
+            return "collider \(collider) supplies multiple collision geometry sources"
         case let .invalidAssetGeometry(asset, reason):
             return "convex asset \(asset) is invalid: \(reason)"
         case let .unsupportedTorusHull(colliderA, colliderB):
@@ -82,6 +83,8 @@ struct CPUCollider {
     var shape: BodyShape
     var convexHullVertices: [F3]
     var convexAssetID: Int?
+    let meshSDF: MeshSDF?
+    var sdfSamples: [F3] = []
     var usesWorldSpaceRoundAnchor: Bool
     var localBoundsCenter: F3
     var localBoundsHalf: F3
@@ -111,6 +114,7 @@ struct CPUCollider {
         shape = collider.shape
         convexHullVertices = collider.convexHullVertices
         convexAssetID = collider.convexAssetID
+        meshSDF = collider.meshSDF
         usesWorldSpaceRoundAnchor = collider.usesWorldSpaceRoundAnchor
 
         if let convexAssetID = collider.convexAssetID {
@@ -195,6 +199,10 @@ extension PhysicsScene {
             }
             guard bodies.indices.contains(collider.body) else {
                 throw CollisionSceneError.invalidColliderOwner(collider: index, body: collider.body)
+            }
+            if collider.meshSDF != nil &&
+                (collider.isInfinitePlane || collider.convexAssetID != nil || !collider.convexHullVertices.isEmpty) {
+                throw CollisionSceneError.conflictingAssetSources(collider: index)
             }
             if let asset = collider.convexAssetID {
                 guard collider.convexHullVertices.isEmpty else {

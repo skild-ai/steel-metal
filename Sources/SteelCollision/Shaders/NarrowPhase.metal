@@ -22,7 +22,8 @@ inline void npWriteManifold(device ContactManifold& m,
                             bool roundA,
                             bool roundB,
                             device const float4* colliderFriction, // static, dynamic
-                            constant CollisionParams& P) {
+                            constant CollisionParams& P,
+                            thread const float3* pointNormals) {
     m.colliders = uint4(p.ia, p.ib, 0u, 0u);
     if (found.count == 0) {
         m.header = uint4(p.ba, p.bb, 0u, 0u);
@@ -32,6 +33,7 @@ inline void npWriteManifold(device ContactManifold& m,
     float dynamicFriction = combine_friction(colliderFriction[p.ia].y, colliderFriction[p.ib].y, P.frictionCombineMode);
     m.header =
         uint4(p.ba, p.bb, uint(found.count), (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
+    if (pointNormals) m.header.w |= MANIFOLD_POINT_NORMALS;
     m.normalFriction = float4(-found.normalBA, dynamicFriction);
     const float radiusA = contact_core_radius(p.stA, p.shapeA);
     const float radiusB = contact_core_radius(p.stB, p.shapeB);
@@ -39,16 +41,17 @@ inline void npWriteManifold(device ContactManifold& m,
     float4 qAc = q_conj(p.qBodyA);
     float4 qBc = q_conj(p.qBodyB);
     for (int i = 0; i < found.count; i++) {
-        const float3 offsetA = (found.contacts[i].xA - p.bodyPA) + radiusA * found.normalBA;
-        const float3 offsetB = (found.contacts[i].xB - p.bodyPB) - radiusB * found.normalBA;
+        const float3 normal = pointNormals ? pointNormals[i] : -found.normalBA;
+        const float3 offsetA = (found.contacts[i].xA - p.bodyPA) - radiusA * normal;
+        const float3 offsetB = (found.contacts[i].xB - p.bodyPB) + radiusB * normal;
         float3 rA = roundA ? offsetA : q_rotate(qAc, offsetA);
         float3 rB = roundB ? offsetB : q_rotate(qBc, offsetB);
         m.anchorA[i] = float4(rA, as_type<float>(found.contacts[i].feature));
-        m.anchorB[i] = float4(rB, 0.0f);
+        m.anchorB[i] = float4(rB, pointNormals ? as_type<float>(pack_contact_normal(normal)) : 0.0f);
     }
 }
 
-template <bool CONVEX_PASS>
+template <bool CONVEX_PASS, bool SDF_PASS = false>
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
                           device const float4* velLin,
@@ -73,7 +76,11 @@ inline void npCollidePass(device const float4* posLin,
                           device atomic_uint* convexQueryPoison,
                           device uint* manifoldOfPair,
                           uint manifoldCapacity,
-                          uint gid) {
+                          uint gid,
+                          device const MeshSDFCollider* fields = nullptr,
+                          device const float* distances = nullptr,
+                          device const float4* samples = nullptr,
+                          uint lane = 0u, uint width = 1u) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
@@ -84,9 +91,10 @@ inline void npCollidePass(device const float4* posLin,
     p.ib = pair.y;
     p.stA = shapeType[p.ia] & SHAPE_KIND_MASK;
     p.stB = shapeType[p.ib] & SHAPE_KIND_MASK;
+    const bool sdfPair = p.stA == SHAPE_MESH_SDF || p.stB == SHAPE_MESH_SDF;
     bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL || p.stA >= SHAPE_CYLINDER || p.stB >= SHAPE_CYLINDER;
     // Reject the other pass's pairs before loading poses.
-    if (CONVEX_PASS != hullPair)
+    if (SDF_PASS != sdfPair || (!SDF_PASS && CONVEX_PASS != hullPair))
         return;
 
     p.ba = colliderOwner[p.ia];
@@ -134,7 +142,19 @@ inline void npCollidePass(device const float4* posLin,
     pairParams.collisionMargin = max(0.0f, pairParams.collisionMargin + margins);
     pairParams.queryMargin = pairParams.collisionMargin;
     NPPairContacts found;
-    if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
+    float3 pointNormals[MESH_MANIFOLD_CAPACITY];
+    if (SDF_PASS) {
+        const MeshSDFPair query{
+            NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
+            NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
+            p.stA == SHAPE_HULL ? colliderHullRange[p.ia] : uint2(0),
+            p.stB == SHAPE_HULL ? colliderHullRange[p.ib] : uint2(0)};
+        const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB},
+                                   {P.dt * velAng[p.ba].xyz, P.dt * velAng[p.bb].xyz}};
+        meshPairContactsForStep(query, motion, margins, pairParams.collisionMargin, convexHullVertices,
+                                fields, distances, samples, lane, width, found, pointNormals);
+        if (lane != 0u) return;
+    } else if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
         npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, found);
     } else if (CONVEX_PASS) {
         npHullPairContacts(p, pairParams, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
@@ -158,11 +178,15 @@ inline void npCollidePass(device const float4* posLin,
         int kept = 0;
         for (int i = 0; i < found.count; ++i) {
             const float3 a = found.contacts[i].xA, b = found.contacts[i].xB;
-            const float gap = dot(a-b,found.normalBA) - margins;
+            const float3 normalBA = SDF_PASS ? -pointNormals[i] : found.normalBA;
+            const float gap = dot(a-b,normalBA) - margins;
             const float3 vA = p.vA + cross(velAng[p.ba].xyz,a-p.centerA);
             const float3 vB = p.vB + cross(velAng[p.bb].xyz,b-p.centerB);
-            const float closing = max(0.0f,dot(vB-vA,found.normalBA));
-            if (gap <= max(baseGap,min(P.predictiveMax,P.dt*closing))) found.contacts[kept++] = found.contacts[i];
+            const float closing = max(0.0f,dot(vB-vA,normalBA));
+            if (gap <= max(baseGap,min(P.predictiveMax,P.dt*closing))) {
+                if (SDF_PASS) pointNormals[kept] = pointNormals[i];
+                found.contacts[kept++] = found.contacts[i];
+            }
         }
         found.count = kept;
     }
@@ -170,8 +194,11 @@ inline void npCollidePass(device const float4* posLin,
     if (colliderFriction[p.ia].w > 0 || colliderFriction[p.ib].w > 0 || aMargin != 0 || bMargin != 0) {
         int kept = 0;
         for (int i = 0; i < found.count; ++i) {
-            if (dot(found.contacts[i].xA - found.contacts[i].xB, found.normalBA) <= baseGap + margins)
+            const float3 normalBA = SDF_PASS ? -pointNormals[i] : found.normalBA;
+            if (dot(found.contacts[i].xA - found.contacts[i].xB, normalBA) <= baseGap + margins) {
+                if (SDF_PASS) pointNormals[kept] = pointNormals[i];
                 found.contacts[kept++] = found.contacts[i];
+            }
         }
         found.count = kept;
     }
@@ -188,7 +215,7 @@ inline void npCollidePass(device const float4* posLin,
         return;
     }
     manifoldOfPair[gid] = place;
-    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P);
+    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P, SDF_PASS ? pointNormals : nullptr);
 }
 
 #define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
@@ -218,3 +245,31 @@ inline void npCollidePass(device const float4* posLin,
 
 NARROWPHASE_KERNEL(np_collide_analytic, false)
 NARROWPHASE_KERNEL(np_collide_convex, true)
+
+kernel void np_collide_mesh_sdf(
+        device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
+        device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
+        device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
+        device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],
+        device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
+        device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
+        device const float4* colliderLocalRotation [[buffer(12)]],
+        device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],
+        device const float4* convexHullVertices [[buffer(15)]],
+        device const uint* colliderConvexAssetID [[buffer(16)]],
+        device const ConvexHullGPU* convexHulls [[buffer(17)]],
+        device const ConvexFaceGPU* convexFaces [[buffer(18)]],
+        device const uint* convexFaceVertexIndices [[buffer(19)]],
+        device const ConvexEdgeGPU* convexEdges [[buffer(20)]], device atomic_uint* convexQueryPoison [[buffer(21)]],
+        device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
+        device const MeshSDFCollider* fields [[buffer(24)]],
+        device const float* distances [[buffer(25)]],
+        device const float4* samples [[buffer(26)]],
+        uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint width [[threads_per_simdgroup]]) {
+    npCollidePass<false, true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
+                                shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
+                                colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,
+                                convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair, manifoldCapacity,
+                                gid / width, fields, distances, samples, lane, width);
+}

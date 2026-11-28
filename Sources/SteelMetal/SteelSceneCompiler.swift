@@ -75,7 +75,7 @@ public enum SteelSceneCompiler {
     public static let supportedFeatures: SceneFeatures = [
         .rigidBodies, .hingeJoints, .sphericalJoints, .weldJoints,
         .restitution, .capsules, .tori, .convexHulls,
-        .customStaticGeometry, .kinematicSurfaces,
+        .customStaticGeometry, .kinematicSurfaces, .meshSDF,
     ]
 
     public static func supports(_ scene: PhysicsScene) -> Bool {
@@ -710,8 +710,7 @@ public enum SteelSceneCompiler {
             }
             return SteelBody(
                 mass: m, inertia: d, com: .zero,
-                shape: collider.map { shape($0.shape, size: $0.size) }
-                    ?? .none,
+                shape: collider.map { $0.meshSDF == nil ? shape($0.shape, size: $0.size) : .none } ?? .none,
                 friction: collider?.friction ?? b.friction,
                 restitution: collider?.restitution ?? b.restitution,
                 gravityScale: b.gravityScale)
@@ -974,7 +973,7 @@ public enum SteelSceneCompiler {
         var staticIndicesOfScene: [Int: [Int]] = [:]
         var contactShapeOfStatic: [Int32] = []
         for (colliderIndex, collider) in scene.colliders.enumerated()
-        where collider.collisionEnabled {
+        where collider.collisionEnabled && collider.meshSDF == nil {
             guard scene.bodies.indices.contains(collider.body) else { continue }
             let body = scene.bodies[collider.body]
             guard !body.isDynamic && !body.isParticle else { continue }

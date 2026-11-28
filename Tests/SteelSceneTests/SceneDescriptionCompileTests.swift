@@ -2,7 +2,7 @@ import simd
 import Metal
 import SteelCore
 import SteelDemos
-import SteelMetal
+@testable import SteelMetal
 import SteelScene
 import XCTest
 
@@ -16,6 +16,387 @@ final class SceneDescriptionCompileTests: XCTestCase {
         d.joints = [.free("root", child: 0, pose: .translation(0, 0, height))]
         d.shapes = [.ground()] + shapes
         return d
+    }
+
+    func testMeshSDFColoredContactsAcrossReplicaPlanes() throws {
+        let upper = 0.02 as Float
+        let vertices = [F3(-0.04, -0.04, -upper), F3(0.04, -0.04, -upper),
+                        F3(0, 0.04, -upper), F3(0, 0, upper)]
+        let offset = F3(0.15, 0.1, 0.03)
+        let mesh = SurfaceMesh(vertices: vertices.map { $0 + offset }, normals: [],
+                               triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        let field = try MeshSDF(mesh: mesh, resolution: 24)
+        let shape = SceneDescription.Shape(body: 0, pose: .translation(-0.15, -0.1, -0.03), geometry: .meshSDF(field))
+        var description = droppedBox([shape], height: 0.019)
+        description.solver.options = .newtonSteel
+        description.solver.options.observables = [.contactForce]
+        description.solver.options.contactReductionPolicy = .allWitnesses
+        let input = try SceneCompiler.coloredInput(description)
+        let packed = try ColoredScenePacker.pack(input)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 2)
+        XCTAssertTrue(solver.stages.contains(.meshSDFContacts))
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        for world in 0..<2 {
+            XCTAssertGreaterThan(solver.bodyPoses(world: world)[2], 0.019)
+        }
+        let forces = solver.contactForces()
+        XCTAssertEqual(forces.filter { $0.world == 0 }.count, 3)
+        XCTAssertEqual(forces.filter { $0.world == 1 }.count, 3)
+        solver.reset()
+        XCTAssertEqual(solver.bodyPoses(world: 1)[2], 0.019, accuracy: 1e-6)
+    }
+
+    func testMeshSDFFreeBodyKeepsPlaneSupportAfterIntegration() throws {
+        let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02),
+                        F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
+        let mesh = SurfaceMesh(vertices: vertices, normals: [],
+                               triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        let field = try MeshSDF(mesh: mesh, resolution: 24)
+        let shape = SceneDescription.Shape(body: 0, geometry: .meshSDF(field))
+        var description = droppedBox([shape], height: 0.032)
+        description.gravity = .zero
+        description.joints[0].velocity = [0.2, 0, -2, 0, 0, 0]
+        description.solver.options = .newtonSteel
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+
+        for excluded in [false, true] {
+            description.excludedShapePairs = excluded ? [.init(0, 1)] : []
+            let scene = try ColoredScenePacker.pack(SceneCompiler.coloredInput(description))
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false, batchWorlds: 2)
+            XCTAssertEqual(solver.stages.contains(.meshPlaneSupport), !excluded)
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            for world in 0..<2 {
+                let pose = solver.bodyPoses(world: world)
+                XCTAssertEqual(pose[0], 0.002, accuracy: 1e-6)
+                XCTAssertEqual(pose[2], excluded ? 0.012 : 0.020, accuracy: 1e-6)
+            }
+        }
+    }
+
+    private func boxField(_ size: F3) throws -> MeshSDF {
+        let h = size * 0.5
+        let vertices = [-h.z, h.z].flatMap { z in
+            [F3(-h.x, -h.y, z), F3(h.x, -h.y, z), F3(h.x, h.y, z), F3(-h.x, h.y, z)]
+        }
+        var triangles = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            triangles += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles), resolution: 36)
+    }
+
+    func testOffsetPrismaticJawsHoldMeshPlate() throws {
+        let size = F3(0.021, 0.034, 0.008)
+        let plate = try boxField(size)
+        let padHalf = SIMD3<Double>(0.00875, 0.00825, 0.0076)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for angle in [0.0, 0.12, 0.27] {
+            var scene = SceneDescription(name: "Offset prismatic jaws")
+            scene.gravity = .zero
+            scene.bodies = [.box(name: "plate", mass: 0.03, halfExtents: SIMD3<Double>(size) / 2)]
+            let tilt = simd_quatd(angle: angle, axis: SIMD3(0, 1, 0))
+            scene.joints = [.free("plate", child: 0, pose: .init(rotation: tilt))]
+            scene.shapes = [.init(body: 0, geometry: .meshSDF(plate))]
+            for (index, side) in [-1.0, 1.0].enumerated() {
+                let body = index + 1
+                scene.bodies.append(.box(name: "jaw-\(body)", mass: 0.12, halfExtents: padHalf))
+                var slide = SceneDescription.Joint(name: "slide-\(body)", kind: .prismatic, parent: nil, child: body,
+                                                   parentFrame: .translation(0.003 * side, 0, 0.018 * side))
+                slide.dofs[0].drive = .init(stiffness: 350, damping: 175, targetPosition: -0.018 * side, maxForce: 70)
+                scene.joints.append(slide)
+                scene.shapes.append(.init(body: body, geometry: .box(halfExtents: padHalf)))
+            }
+            scene.solver.options = .newtonSteel
+            scene.solver.options.iterations = 8
+            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.contactWarmStart = true
+            let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            var peak: Float = 0, settled: Float = 0
+            for step in 0..<160 {
+                try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+                let part = solver.bodyFrame(0)
+                let partRotation = simd_quatf(vector: part.orientation)
+                for jaw in 1...2 {
+                    let finger = solver.bodyFrame(jaw)
+                    let inverse = simd_quatf(vector: finger.orientation).inverse
+                    for sample in plate.surface {
+                        let local = inverse.act(part.position - finger.position + partRotation.act(sample))
+                        let depth = (F3(padHalf) - simd_abs(local)).min()
+                        peak = max(peak, depth)
+                        if step >= 140 { settled = max(settled, depth) }
+                    }
+                }
+            }
+            XCTAssertLessThan(peak, 0.002, "Initial plate angle \(angle)")
+            XCTAssertLessThan(settled, plate.voxelSize, "Initial plate angle \(angle)")
+            // A part ejected from the jaws would also have zero measured overlap.
+            let pose = solver.bodyFrame(0)
+            XCTAssertLessThan(simd_length(pose.position), size.y / 2)
+            XCTAssertGreaterThan(solver.bodyFrame(2).position.z - solver.bodyFrame(1).position.z,
+                                 2 * Float(padHalf.z))
+        }
+    }
+
+    func testInclinedLinkPressesMeshAgainstPlane() throws {
+        let blockSize = F3(0.04, 0.025, 0.018), platenSize = F3(0.04, 0.04, 0.012)
+        let block = try boxField(blockSize), platen = try boxField(platenSize)
+        let tilt = simd_quatd(angle: 0.53, axis: SIMD3(0, 1, 0))
+        var d = SceneDescription(name: "Inclined platen")
+        d.gravity = SIMD3(0, 0, -9.81)
+        d.bodies = [.box(name: "block", mass: 0.035, halfExtents: SIMD3<Double>(blockSize) / 2),
+                    .box(name: "platen", mass: 0.8, halfExtents: SIMD3<Double>(platenSize) / 2)]
+        var press = SceneDescription.Joint(name: "press", kind: .prismatic, parent: nil, child: 1,
+                                           parentFrame: .translation(0.01826, 0, 0.03))
+        press.velocity = [-0.35]
+        press.dofs[0].drive = .init(stiffness: 1000, damping: 20, targetPosition: -0.02, maxForce: 65)
+        d.joints = [.free("block", child: 0, pose: .translation(0, 0, 0.009)), press]
+        d.shapes = [.ground(), .init(body: 0, geometry: .meshSDF(block)),
+                    .init(body: 1, pose: .init(rotation: tilt), geometry: .meshSDF(platen))]
+        d.solver.options = .newtonSteel
+        d.solver.options.iterations = 8
+        d.solver.options.contactWarmStart = true
+        d.solver.options.frictionAnchorBeta = 0
+        let scene = try ColoredScenePacker.pack(SceneCompiler.coloredInput(d))
+        let solver = try ColoredSolver(scene: scene, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        var minFloor = Float.greatestFiniteMagnitude, maxOverlap: Float = 0
+        for _ in 0..<22 {
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            let piece = solver.bodyFrame(0), link = solver.bodyFrame(1)
+            let rotation = simd_quatf(vector: link.orientation) * simd_quatf(vector: SIMD4<Float>(tilt.vector))
+            for vertex in block.vertices {
+                let point = piece.position + simd_quatf(vector: piece.orientation).act(vertex)
+                minFloor = min(minFloor, point.z)
+                let box = simd_abs(rotation.inverse.act(point - link.position)) - platenSize * 0.5
+                maxOverlap = max(maxOverlap, -box.max())
+            }
+        }
+        XCTAssertGreaterThanOrEqual(minFloor, -1e-6)
+        XCTAssertLessThan(maxOverlap, 0.0015)
+    }
+
+    private func squareSleeve() throws -> MeshSDF {
+        let vertices: [F3] = [-0.02 as Float, 0.02].flatMap { z in
+            [0.04 as Float, 0.015].flatMap { r in
+                [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)]
+            }
+        }
+        var triangles: [(Int, Int, Int)] = []
+        func quad(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+            triangles.append((a, b, c))
+            triangles.append((a, c, d))
+        }
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            quad(i, j, j + 8, i + 8)
+            quad(j + 4, i + 4, i + 12, j + 12)
+            quad(i + 8, j + 8, j + 12, i + 12)
+            quad(j, i, i + 4, j + 4)
+        }
+        return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles), resolution: 32)
+    }
+
+    func testMeshSDFColoredContactsPreserveOpenSocket() throws {
+        let socket = try squareSleeve()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for x in [0.0, 0.009] {
+            var description = droppedBox([], height: 0)
+            description.gravity = .zero
+            description.joints[0] = .free("root", child: 0, pose: .translation(x, 0, 0))
+            description.shapes = [.init(body: nil, geometry: .meshSDF(socket)), .init(body: 0, geometry: .sphere(radius: 0.008))]
+            description.solver.options = .newtonSteel
+            description.solver.options.observables = [.contactForce]
+            let input = try SceneCompiler.coloredInput(description)
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            let contacts = solver.contactForces()
+            if x == 0 {
+                XCTAssertTrue(contacts.isEmpty)
+            } else {
+                XCTAssertFalse(contacts.isEmpty)
+                XCTAssertLessThan(solver.bodyPoses(world: 0)[0], Float(x))
+                XCTAssertTrue(contacts.contains { abs($0.normal.x) > 0.99 }, "expected a socket wall normal")
+            }
+        }
+    }
+
+    func testClearShaftCrossesSocketRimWithoutAnImpulse() throws {
+        let sleeve = try squareSleeve()
+        let half = SIMD3<Double>(0.0148, 0.0148, 0.025)
+        let shaft = try boxField(F3(2 * half))
+        // Both the start and end of this straight sweep have 0.2 mm of side
+        // clearance. The leading face moves from above the lip to inside it.
+        var scene = SceneDescription(name: "Free passage across a socket rim")
+        scene.gravity = .zero
+        scene.bodies = [.box(name: "shaft", mass: 0.05, halfExtents: half)]
+        scene.joints = [.free("shaft", child: 0, pose: .translation(0, 0, 0.046))]
+        scene.joints[0].velocity = [0, 0, -0.3, 0, 0, 0]
+        scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(shaft))]
+        scene.solver.options = .newtonSteel
+        scene.solver.options.observables = [.contactForce]
+        scene.solver.options.iterations = 8
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        XCTAssertEqual(solver.bodyFrame(0).position.z, 0.043, accuracy: 0.000005)
+        XCTAssertLessThan(simd_length(SIMD2(solver.bodyFrame(0).position.x, solver.bodyFrame(0).position.y)), 0.000005)
+        XCTAssertLessThan(solver.contactForces().map { simd_length($0.wrench.force) }.max() ?? 0, 0.001)
+
+        // Starting at rest under load gives the same unconstrained displacement.
+        scene.joints[0].velocity = [0, 0, 0, 0, 0, 0]
+        let pressed = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
+                                        device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        pressed.setJointForces([0, 0, 0, 0, 0, 0], bodyWrenches: [0, 0, -1.5, 0, 0, 0], world: 0)
+        try pressed.advance(frames: 1, substeps: 1, dt: 0.01)
+        XCTAssertEqual(pressed.bodyFrame(0).position.z, 0.043, accuracy: 0.000005)
+        XCTAssertLessThan(pressed.contactForces().map { simd_length($0.wrench.force) }.max() ?? 0, 0.001)
+
+        // With the same motion and a rim underneath the shaft, the distal
+        // face must carry normal load. Preserve this real collision.
+        scene.joints[0].position = [0.005, 0, 0.046, 0, 0, 0, 1]
+        scene.joints[0].velocity = [0, 0, -0.3, 0, 0, 0]
+        let blocked = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
+                                        device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try blocked.advance(frames: 1, substeps: 1, dt: 0.01)
+        XCTAssertGreaterThan(blocked.bodyFrame(0).position.z, 0.0431)
+        let loads = blocked.contactForces().map { abs($0.wrench.force.z) }
+        XCTAssertGreaterThan(loads.max() ?? 0, 0.01, "blocked pose \(blocked.bodyFrame(0).position), vertical loads \(loads)")
+    }
+
+    func testSlenderMeshRestsOnItsEndFace() throws {
+        let half = SIMD3<Double>(0.002, 0.0018, 0.020)
+        let field = try boxField(F3(2 * half))
+        var scene = SceneDescription(name: "Slender prism on a fixed plate")
+        var peg = SceneDescription.Body.box(name: "prism", mass: 0.019, halfExtents: half)
+        for diagonal in [0, 4, 8] { peg.inertia[diagonal] += 0.00001 }
+        scene.bodies = [peg]
+        let start = ScenePose(position: SIMD3(0, 0, half.z + 0.0003),
+                              rotation: simd_quatd(angle: 0.004, axis: SIMD3(1, 0, 0)))
+        scene.joints = [.free("root", child: 0, pose: start)]
+        scene.shapes = [.ground(friction: 0.75), .init(body: 0, geometry: .meshSDF(field))]
+        scene.solver.options = .newtonSteel
+        scene.solver.options.iterations = 8
+        scene.solver.options.contactWarmStart = true
+        scene.solver.options.frictionAnchorBeta = 0
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
+                                       device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try solver.advance(frames: 150, substeps: 1, dt: 0.01)
+        var rotations: [simd_quatf] = []
+        var peakHalfAngleSine: Float = 0
+        var peakHeightError: Float = 0
+        for _ in 0..<50 {
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            let pose = solver.bodyFrame(0)
+            peakHeightError = max(peakHeightError, abs(pose.position.z - Float(half.z)))
+            let current = simd_quatf(vector: pose.orientation)
+            for previous in rotations {
+                let delta = previous.inverse * current
+                peakHalfAngleSine = max(peakHalfAngleSine, simd_length(delta.imag))
+            }
+            rotations.append(current)
+        }
+        XCTAssertLessThan(peakHeightError, 0.0001)
+        XCTAssertLessThan(peakHalfAngleSine, sin(Float.pi * 0.1 / 360))
+    }
+
+    func testFittedPinRejectsAnUnbalancedCachedImpulse() throws {
+        let sleeve = try squareSleeve()
+        let pin = try boxField(F3(0.0302, 0.0302, 0.12))
+        let half = SIMD3<Double>(0.0151, 0.0151, 0.06)
+        var scene = SceneDescription(name: "Fitted pin with a changed support set")
+        scene.gravity = .zero
+        scene.bodies = [.box(name: "pin", mass: 0.09, halfExtents: half)]
+        scene.joints = [.free("root", child: 0, pose: .translation(0, 0, 0.004))]
+        scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
+        scene.solver.options = .newtonSteel
+        scene.solver.options.frictionAnchorBeta = 0
+        scene.solver.options.contactWarmStart = true
+        scene.solver.options.iterations = 4
+        scene.solver.options.observables = [.contactForce]
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        let poseBuffer = try XCTUnwrap(solver.buffers[.poses])
+        let twistBuffer = try XCTUnwrap(solver.buffers[.twists])
+        let initialPoses = Data(bytes: poseBuffer.contents(), count: poseBuffer.length)
+        let initialTwists = Data(bytes: twistBuffer.contents(), count: twistBuffer.length)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        XCTAssertGreaterThanOrEqual(solver.contactForces().count, 4)
+        let history = solver.frictionHistory.contents().assumingMemoryBound(to: UInt32.self)
+        let capacity = packed.capacity.warmStartHash
+        let table = try XCTUnwrap(solver.buffers[.schedule]).contents().assumingMemoryBound(to: UInt32.self)
+        let enclosed = Int(try XCTUnwrap(packed.constants["S_ENCLOSED"]))
+        let fitted = (0..<solver.contactForces().count).filter { table[enclosed + $0] != 0 }
+        XCTAssertFalse(fitted.isEmpty)
+        // Keep the previous step's feature identity but remove its opposing support.
+        // The single remaining entry carries normal pressure and axial friction.
+        var injected = false
+        for index in 0..<(2 * capacity) where history[index] != 0 {
+            let value = history + 2 * capacity + 4 * index
+            let use = !injected && fitted.contains(Int(history[index]) - 1)
+            value[0] = use ? Float(10).bitPattern : 0
+            value[1] = 0
+            value[2] = 0
+            value[3] = use ? Float(6).bitPattern : 0
+            injected = injected || use
+        }
+        XCTAssertTrue(injected)
+        // Replay the same configuration and zero velocity with that surviving entry.
+        initialPoses.copyBytes(to: poseBuffer.contents().assumingMemoryBound(to: UInt8.self), count: poseBuffer.length)
+        initialTwists.copyBytes(to: twistBuffer.contents().assumingMemoryBound(to: UInt8.self), count: twistBuffer.length)
+        let initial = solver.bodyFrame(0)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        let final = solver.bodyFrame(0)
+        XCTAssertLessThan(simd_distance(initial.position, final.position), 0.0005)
+        var state = SteelState(model: try SceneCompiler.compile(scene).model)
+        solver.download(into: &state)
+        XCTAssertLessThan(simd_length(F3(state.qd[0], state.qd[1], state.qd[2])), 0.05)
+        XCTAssertLessThan(simd_length(F3(state.qd[3], state.qd[4], state.qd[5])), 1)
+    }
+
+    func testFittedMeshFrictionRequiresCompressiveSupport() throws {
+        let sleeve = try squareSleeve()
+        let r: Float = 0.0151
+        let vertices: [F3] = [-0.06 as Float, 0.06].flatMap { z in
+            [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)]
+        }
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let next = (i + 1) % 4
+            faces += [(i, next, next + 4), (i, next + 4, i + 4)]
+        }
+        let pin = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces), resolution: 48)
+        let material = SceneDescription.Material(friction: 0.75)
+        var description = droppedBox([], height: 0)
+        description.gravity = .zero
+        description.bodies[0] = .box(name: "pin", mass: 0.09, halfExtents: SIMD3(0.015, 0.015, 0.06))
+        let pose = ScenePose(position: SIMD3(0.001, 0, 0.004),
+                             rotation: simd_quatd(angle: 0.12, axis: SIMD3(0, 0, 1)))
+        description.joints[0] = .free("root", child: 0, pose: pose)
+        description.joints[0].velocity = [0.015, -0.01, -0.15, 0.2, 0.1, 1.5]
+        description.shapes = [.init(body: nil, geometry: .meshSDF(sleeve), material: material),
+                              .init(body: 0, geometry: .meshSDF(pin), material: material)]
+        description.solver.options = .newtonSteel
+        description.solver.options.frictionAnchorBeta = 0
+        description.solver.options.frictionModel = .steelMetal
+        description.solver.options.contactWarmStart = true
+        description.solver.options.iterations = 8
+        description.solver.options.observables = [.contactForce]
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(description))
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        var peakFriction: Float = 0, peakExcess: Float = 0
+        for _ in 0..<12 {
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            for contact in solver.contactForces() {
+                let normal = simd_dot(contact.wrench.force, contact.normal)
+                let tangential = simd_length(contact.wrench.force - normal * contact.normal)
+                peakFriction = max(peakFriction, tangential)
+                peakExcess = max(peakExcess, tangential - Float(material.friction) * abs(normal))
+            }
+        }
+        XCTAssertGreaterThan(peakFriction, 0.001)
+        XCTAssertLessThan(peakExcess, 0.001)
     }
 
     func testIndependentHeterogeneousWorldsAndSharedMovingSupport() throws {

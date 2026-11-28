@@ -3,7 +3,7 @@ import simd
 // Backend-agnostic scene description, consumed by both the CPU reference
 // solver and the Metal GPU solver (and by tests for parity checks).
 
-public enum BodyShape: Equatable {
+public enum BodyShape: Hashable, Sendable {
     case box
     case sphere  // size.x = diameter (size.y/z ignored)
     case torus  // size.x = major (spine) radius, size.y = minor (tube) radius
@@ -283,9 +283,12 @@ public struct SceneCollider {
     /// the caller, including when the producer replaces or moves a live shape.
     package var inlineHullSourceCenter: F3 = .zero
     package var sourceLocalPose: Transform {
-        get { Transform(position: localPosition - localRotation.act(inlineHullSourceCenter), rotation: localRotation) }
+        get {
+            let center = meshSDF?.center ?? inlineHullSourceCenter
+            return Transform(position: localPosition - localRotation.act(center), rotation: localRotation)
+        }
         set {
-            localPosition = newValue.point(inlineHullSourceCenter)
+            localPosition = newValue.point(meshSDF?.center ?? inlineHullSourceCenter)
             localRotation = newValue.rotation
         }
     }
@@ -319,6 +322,8 @@ public struct SceneCollider {
     /// reference lets replicated bodies and compound parts share one immutable
     /// vertex/topology payload instead of copying it into every collider.
     public var convexAssetID: Int?
+    /// An immutable triangle-mesh distance field, shared by replicated colliders.
+    public private(set) var meshSDF: MeshSDF?
     /// Collision domain used by batched simulations. Group zero is shared
     /// geometry; nonzero groups collide with shared geometry and themselves,
     /// but never with a different nonzero group.
@@ -390,6 +395,19 @@ public struct SceneCollider {
         self.isRendered = isRendered
         self.usesWorldSpaceRoundAnchor = usesWorldSpaceRoundAnchor
         self.renderColor = renderColor
+    }
+
+    /// Adds a collision mesh with its authored, uncentred source frame.
+    public init(
+        body: Int, meshSDF: MeshSDF, friction: Float, restitution: Float = 0,
+        localPosition: F3 = .zero, localRotation: Quat = Quat(real: 1, imag: .zero),
+        collisionGroup: UInt32 = 0
+    ) {
+        self.init(
+            body: body, size: meshSDF.size, friction: friction, restitution: restitution,
+            localPosition: localPosition + localRotation.normalized.act(meshSDF.center),
+            localRotation: localRotation, collisionGroup: collisionGroup, isRendered: false)
+        self.meshSDF = meshSDF
     }
 
     /// Source- and ABI-compatible initializer from before shared convex
@@ -1396,6 +1414,7 @@ public struct SceneFeatures: OptionSet, Sendable {
     public static let kinematicSurfaces = SceneFeatures(rawValue: 1 << 13)
     /// Authored contact-normal twisting resistance.
     public static let torsionalFriction = SceneFeatures(rawValue: 1 << 14)
+    public static let meshSDF = SceneFeatures(rawValue: 1 << 15)
 }
 
 extension PhysicsScene {
@@ -1426,6 +1445,7 @@ extension PhysicsScene {
             }
         }
         for collider in colliders {
+            if collider.collisionEnabled && collider.meshSDF != nil { f.insert(.meshSDF) }
             if !collider.convexHullVertices.isEmpty || collider.convexAssetID != nil {
                 f.insert(.convexHulls)
             }

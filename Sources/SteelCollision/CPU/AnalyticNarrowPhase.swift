@@ -442,7 +442,7 @@ extension CPUNarrowPhase {
         return .success(count)
     }
 
-    private static func colliderHullVertices(
+    static func colliderHullVertices(
         assets: [ConvexHullAsset], collider: CPUCollider
     ) -> [F3]? {
         if let assetID = collider.convexAssetID {
@@ -498,7 +498,7 @@ extension CPUNarrowPhase {
             : proxy.positionLin + anchor
     }
 
-    private static func ownerAnchor(
+    static func ownerAnchor(
         worldPoint: F3, body: CollisionProxy, collider: CPUCollider
     ) -> F3 {
         if collider.usesWorldSpaceRoundAnchor {

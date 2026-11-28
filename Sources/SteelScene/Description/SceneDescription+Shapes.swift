@@ -1,4 +1,5 @@
 import simd
+import SteelCore
 import SteelMetal
 
 extension SceneDescription {
@@ -14,6 +15,7 @@ extension SceneDescription {
         /// Axis along local Z, apex at +halfLength.
         case cone(radius: Double, halfLength: Double)
         case convexHull(ConvexHull)
+        case meshSDF(MeshSDF)
         /// A zero-thickness rectangle in local XY. Each dimension is a half extent.
         case rectangularPlane(halfExtents: SIMD2<Double>)
         /// The infinite plane z = 0 of the shape frame, normal +Z.
@@ -29,6 +31,7 @@ extension SceneDescription {
             case let .ellipsoid(radii): return radii.max()
             case let .rectangularPlane(halfExtents): return simd_length(halfExtents)
             case .plane: return 1e6
+            case let .meshSDF(field): return Double(simd_length(field.center) + 0.5 * simd_length(field.size))
             case let .convexHull(hull):
                 guard let first = hull.vertices.first else { return 0 }
                 var lower = first, upper = first
@@ -49,6 +52,7 @@ extension SceneDescription {
             case .cylinder: return "cylinder"
             case .cone: return "cone"
             case .convexHull: return "convex hull"
+            case .meshSDF: return "mesh SDF"
             case .rectangularPlane: return "rectangular plane"
             case .plane: return "plane"
             }

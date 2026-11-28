@@ -22,9 +22,9 @@ constant uint geometry_sphere = 3u;
 constant uint geometry_capsule = 4u;
 constant uint geometry_ellipsoid = 5u;
 constant uint geometry_cylinder = 6u;
-constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
 constant uint geometry_convex = 10u;
+constant uint geometry_mesh_sdf = 11u;
 
 // Tolerances of Newton's manifold builder (geometry/multicontact.py).
 constant float manifold_epsilon = 1e-5f;
@@ -673,7 +673,7 @@ struct NarrowPhase {
     }
 
     // Append one contact of shapes a and b: point p, normal n from a to b, distance phi.
-    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
+    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key, uint meshFlags = 0u) {
         const int ba = int(shape_field(sa, 0u).x);
         const int bb = int(shape_field(sb, 0u).x);
         const Bodies bodies{scene_f};
@@ -750,6 +750,9 @@ struct NarrowPhase {
             return;
         }
         raw[MAXC * 5u + k] = float4(shape_mu, candidateGap, impact);
+#if HAS_MESH_SDF
+        reinterpret_cast<device uint*>(raw + MAXC * 6u)[k] = meshFlags;
+#endif
         raw[k * 5u] = float4(p, phi);
         raw[k * 5u + 1u] = float4(normal, mu);
         raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
@@ -1687,17 +1690,7 @@ struct NarrowPhase {
         return FaceQuery{r.x, uint(r.y)};
     }
 
-    void collide(uint pair, uint lane) {
-        const uint2 shapes = pairs[pair];
-        // Newton's pair order: shape A has the lower geometry type.
-        const bool swap = geometry_type(shapes.x) > geometry_type(shapes.y);
-        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
-        const uint ha = uint(shape_field(sa, 0u).y);
-        const uint hb = uint(shape_field(sb, 0u).y);
-        const float3 pa = poses[P_SHAPE + sa * 2u].xyz;
-        const float4 qa = poses[P_SHAPE + sa * 2u + 1u];
-        const float3 pb = poses[P_SHAPE + sb * 2u].xyz;
-        const float4 qb = poses[P_SHAPE + sb * 2u + 1u];
+    float candidate_threshold(uint sa, uint sb) const {
         // The detection margin: the shapes' gaps, plus the most the pair can close before the next
         // detection (each shape's reach, the bodies' relative travel, half a frame of free fall).
         // This bounds which pairs are examined; `emit` then keeps the contacts that can close.
@@ -1707,8 +1700,107 @@ struct NarrowPhase {
         const float closing =
             poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
             + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * params.frame_dt) * params.frame_dt;
-        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
+        return min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
                                 + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
+    }
+
+#if MESH_SDF_PASS
+    NPCShape sdf_shape(uint shape) const {
+        const float4 g = shape_field(shape, 6u);
+        uint kind = SHAPE_HULL;
+        float3 size = g.yzw;
+        const uint hull = uint(shape_field(shape, 0u).y);
+        float reach = 0.0f;
+        switch (uint(g.x)) {
+            case geometry_plane: kind = SHAPE_PLANE; break;
+            case geometry_box: kind = SHAPE_BOX; size *= 2.0f; break;
+            case geometry_sphere: kind = SHAPE_SPHERE; size = float3(2.0f * g.y); break;
+            case geometry_capsule: kind = SHAPE_CAPSULE; size = float3(2.0f * g.z, g.y, g.y); break;
+            case geometry_cylinder: kind = SHAPE_CYLINDER; break;
+            case geometry_cone: kind = SHAPE_CONE; break;
+            case geometry_ellipsoid: kind = SHAPE_ELLIPSOID; break;
+            case geometry_mesh_sdf: kind = SHAPE_MESH_SDF; break;
+        }
+        if (kind != SHAPE_PLANE) reach = length(abs(hull_centre(hull)) + hull_half(hull));
+        return NPCShape{shape, kind, poses[P_SHAPE + shape * 2u].xyz,
+                        poses[P_SHAPE + shape * 2u + 1u], float4(size, reach)};
+    }
+
+    uint2 sdf_hull_range(uint shape, uint kind) const {
+        if (kind != SHAPE_HULL) return uint2(0);
+        const uint hull = uint(shape_field(shape, 0u).y);
+        return uint2(scene_u[SU_HULL + 4u * hull], vertex_count(hull));
+    }
+
+    void collide_sdf(uint pair, uint lane, uint width, device const float* art, device const MeshSDFCollider* fields,
+                     device const float* distances, device const float4* samples) {
+        const uint2 shapes = pairs[pair];
+        const uint kindX = geometry_type(shapes.x), kindY = geometry_type(shapes.y);
+        if (kindX != geometry_mesh_sdf && kindY != geometry_mesh_sdf) return;
+        const bool swap = kindX > kindY;
+        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+        const NPCShape a = sdf_shape(sa), b = sdf_shape(sb);
+        const MeshSDFPair query{a, b, sdf_hull_range(sa, a.kind), sdf_hull_range(sb, b.kind)};
+        NPPairContacts found;
+        float3 normals[MESH_MANIFOLD_CAPACITY];
+        MeshSDFMotion motion = {};
+        if (a.kind == SHAPE_MESH_SDF && b.kind == SHAPE_MESH_SDF) {
+            const Bodies bodies{scene_f};
+            for (uint j = 0; j < 2; ++j) {
+                const int body = int(shape_field(j ? sb : sa, 0u).x);
+                const float3 center = j ? b.center : a.center;
+                if (body >= 0 && bodies.kind(body) == body_free) {
+                    const Twist v = free_body_velocity(uint(body), twists, poses, bodies, params, art);
+                    motion.spin[j] = params.dt * v.angular;
+                    motion.shift[j] = params.dt * v.linear + cross(motion.spin[j], center - poses[P_BODY + 2u * uint(body)].xyz);
+                } else {
+                    motion.shift[j] = params.dt * point_velocity(body, center);
+                    motion.spin[j] = body < 0 ? float3(0) : params.dt * twists[2u * uint(body) + 1u].xyz;
+                }
+            }
+        }
+        const bool enclosed = meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
+            candidate_threshold(sa,sb), scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals);
+        if (lane != 0u) return;
+        const uint seed = hash(sa * 7919u + sb * 104729u);
+        // A flat support has several normal constraints on the same free body.
+        // Recognize it from the emitted geometry, including a finite box face.
+        bool planar = found.count >= 3;
+        for (int i = 1; i < found.count && planar; ++i) {
+            planar = dot(normals[i], normals[0]) >= 1.f - 8.f * FLT_EPSILON;
+        }
+        const uint meshFlags = mesh_contact_sampled | (enclosed ? mesh_contact_enclosed : 0u)
+                               | (planar ? mesh_contact_planar : 0u)
+                               | (a.kind == SHAPE_MESH_SDF && b.kind == SHAPE_MESH_SDF ? mesh_contact_both_fields : 0u);
+        for (int i = 0; i < found.count; ++i) {
+            const NPContact witness = found.contacts[i];
+            const float gap = dot(normals[i], witness.xB - witness.xA);
+            // Limit penetration repair at the overlapping witness. A different
+            // witness on the same pair can have genuine clearance.
+            const float correction = gap < 0.f && (meshFlags & mesh_contact_both_fields)
+                                         ? meshGapCorrection(witness, gap, query, fields, distances)
+                                         : 0.f;
+            emit(sa, sb, 0.5f * (witness.xA + witness.xB), normals[i], gap, hash(seed ^ witness.feature),
+                 mesh_contact_with_correction(meshFlags, correction));
+        }
+    }
+#endif
+
+    void collide(uint pair, uint lane) {
+        const uint2 shapes = pairs[pair];
+#if HAS_MESH_SDF
+        if (geometry_type(shapes.x) == geometry_mesh_sdf || geometry_type(shapes.y) == geometry_mesh_sdf) return;
+#endif
+        // Newton's pair order: shape A has the lower geometry type.
+        const bool swap = geometry_type(shapes.x) > geometry_type(shapes.y);
+        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+        const uint ha = uint(shape_field(sa, 0u).y);
+        const uint hb = uint(shape_field(sb, 0u).y);
+        const float3 pa = poses[P_SHAPE + sa * 2u].xyz;
+        const float4 qa = poses[P_SHAPE + sa * 2u + 1u];
+        const float3 pb = poses[P_SHAPE + sb * 2u].xyz;
+        const float4 qb = poses[P_SHAPE + sb * 2u + 1u];
+        const float threshold = candidate_threshold(sa, sb);
         const float4 rBA = multiply(conjugate(qa), qb);
         const float3 tBA = rotate_inverse(qa, pb - pa);
         const float4 rAB = conjugate(rBA);
@@ -1844,6 +1936,7 @@ struct NarrowPhase {
             return;
         }
         const Bodies bodies{scene_f};
+        const int body_a = int(shape_field(sa, 0u).x), body_b = int(shape_field(sb, 0u).x);
         const bool flip_support = geometry_type(sa) == geometry_convex && bodies.is_fixed(body_b);
         if (geometry_type(sb) == geometry_convex && bodies.is_fixed(flip_support ? body_b : body_a)) {
             const uint support = flip_support ? hb : ha;
@@ -1951,6 +2044,12 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
                          uint3 groups [[threadgroups_per_grid]],
                          uint3 threads [[threads_per_threadgroup]],
 #endif
+#if MESH_SDF_PASS
+                         device const float* art [[buffer(10)]],
+                         device const MeshSDFCollider* fields [[buffer(21)]],
+                         device const float* distances [[buffer(22)]],
+                         device const float4* samples [[buffer(23)]],
+#endif
                          constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
     scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
@@ -1989,6 +2088,9 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     // number is; it is fastest when there is a threadgroup per pair.
     const uint pair_count = min(load(&counters[0]), uint(MAXP));
     for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
+#if MESH_SDF_PASS
+        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples);
+#else
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);
         if (narrow.job.pending) {
@@ -2001,5 +2103,6 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
 #endif
             narrow.run_manifold();
         }
+#endif
     }
 }

@@ -99,9 +99,47 @@ body and a collision domain go through the broad-phase hierarchy.
 | hull-sphere, hull-capsule | MPR/GJK, sampled manifold | MPR/GJK, recovery ladder with certified smooth witness | yes | |
 | hull-torus | rejected | rejected | - | a torus has no support map (as in avbd-metal). Checked against the filters and export worlds when `configureRigidContactExport` runs (or before the first detection), so batched worlds may hold a hull and a torus that never meet |
 
-Triangle meshes, signed distance fields and heightfields have no shape here
-(meshes reach the collision pipeline as convex decompositions). Cylinders, cones,
-ellipsoids and bounded rectangular planes are supported through the convex support-map path.
+Cylinders, cones, ellipsoids and bounded rectangular planes use the convex support-map path.
+Heightfields require a separately authored approximation.
+
+### Triangle mesh distance fields
+
+`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid and stable surface samples
+from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
+mesh at the authored local pose. Reuse the same asset for repeated shapes. Replicated worlds
+share the immutable grid and surface buffers. `SceneDescription.Geometry.meshSDF` works with
+both Metal solver modes. The shape pose refers to the original mesh origin.
+
+The serial and colored Metal collision stages call the same SteelCollision mesh SDF query before
+constraint preparation. A SIMD group evaluates one broad-phase pair, skipping blocks of surface
+samples outside the query domain. Each lane keeps a bounded set of contact clusters. The group
+merges only those candidates, so dense overlaps do not serialize every hit. For two meshes it
+samples both surfaces. For opposing walls in a fitted mesh pair, it retains candidates at
+the boundary of each contact patch and reduces their normal forces and moments to eight
+witnesses. Each point keeps its measured separation. A constant-section shaft that spans a
+socket supplies its own lateral distance field, so the socket lip cannot block axial motion.
+For a free rigid body between fixed opposing walls, the colored solver balances the
+retained normal impulses using their lever arms. It redistributes sliding, rolling and spin
+impulses across the loaded witnesses when the normal loads change. Each witness then carries
+friction within its material limit, and the same impulses update the body and its warm-start
+cache. Friction patches and coupled contact modes use their respective solver rows.
+Planes use exact support over the original mesh vertices. After integration the colored solver
+rechecks the supported pose. When a single articulated link presses a free mesh onto a plane,
+it also checks the free mesh against that link’s contacting distance fields and boxes.
+The correction uses the free body’s mass, inertia and witness lever arms to preserve plane
+support while recovering an overlap beyond one field voxel. Velocities and contact impulses
+come from the velocity solve. A second fixed support or multiple pressing links disable this
+two-surface correction.
+
+Boxes, spheres, capsules and tori have analytic distance queries. Convex hulls and other
+curved primitives supply surface samples to the mesh field. Each retained witness carries
+its own normal and stable feature so a concave pair can push in opposing directions.
+
+Resolution controls the longest unpadded grid axis. Choose a voxel size finer than the clearance
+you need to resolve and enough padding for the contact search distance. Trilinear sampling and
+finite surface sampling approximate contact at sharp features. Closed oriented meshes use the closest-feature
+pseudonormal to determine the sign at grid nodes. Open or nonmanifold surfaces use generalized
+winding number, where the meaning of the interior depends on the mesh.
 
 ## 4. The contact ABI
 
@@ -334,8 +372,7 @@ two projected face normals differ. If one sampled surface spans multiple planes 
 lies on a verified supporting face, the detector projects the individual surface vertices onto
 that face. A slightly warped resting hull therefore retains each penetrating corner at its own depth.
 
-Triangle mesh contacts, signed distance fields and hydroelastic contacts are outside this
-implementation. Enabling `speculative_contact_gap_max` admits a separated witness if its
+Enabling `speculative_contact_gap_max` admits a separated witness if its
 normal closing velocity brings it into contact by the next collision query, up to the chosen
 cap. See [the feature comparison](NewtonFeatureParity.md).
 

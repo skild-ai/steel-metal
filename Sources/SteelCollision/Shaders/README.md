@@ -19,7 +19,10 @@ standalone; later files use what earlier files declare.
 | `PolyhedralSeparation.metal` | Complete polyhedral SAT witness (certified fallback), enlarged-portal support gap, query statistics | none |
 | `RoundShapes.metal` | Segment closest point, torus frame and spine projection | none |
 | `PairContacts.metal` | One contact routine per pair family: hull, capsule, torus, sphere, box | none |
-| `NarrowPhase.metal` | Pair context, manifold writing, the two narrow-phase kernels | `np_collide_analytic`, `np_collide_convex` |
+| `MeshSDF.metal` | Mesh SDF sampling, analytic distance queries, per-point witnesses | Shared narrow-phase functions |
+| `MeshSDFTranslation.metal` | First contact between translating triangle surfaces and their finite bearing footprints | Shared narrow-phase functions |
+| `MeshSDFMotion.metal` | Current and swept contact selection for mesh pairs | Shared narrow-phase functions |
+| `NarrowPhase.metal` | Pair context and manifold writing | `np_collide_analytic`, `np_collide_convex`, `np_collide_mesh_sdf` |
 | `ContactExport.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |
 
 Dispatch order of one detection (`RigidContactGPUProducer.encodeDetection`):
@@ -29,7 +32,8 @@ Dispatch order of one detection (`RigidContactGPUProducer.encodeDetection`):
    `bp_finalize_pairs`;
 3. for scenes with compound bodies: `bp_count_hierarchy_pairs`, scan, `bp_emit_hierarchy_pairs`
    (indirect), `bp_finalize_hierarchy_pairs`;
-4. `np_collide_analytic` (indirect), and `np_collide_convex` (indirect) when a hull pair is possible;
+4. Run the indirect narrow-phase passes. `np_collide_analytic` handles primitives,
+   `np_collide_convex` handles hull pairs and `np_collide_mesh_sdf` handles pairs containing a mesh SDF.
 5. `rigid_contact_export_header`, `rigid_contact_export` (indirect).
 
 Provenance: everything here comes from avbd-metal's `Sources/PhysicsAVBD/Shaders`

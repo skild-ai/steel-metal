@@ -23,6 +23,30 @@ final class USDAImporterTests: XCTestCase {
         XCTAssertEqual(geoms.map(\.adhesion), [6.25, 0])
     }
 
+    func testMeshCanOptIntoSignedDistanceCollision() throws {
+        let source = """
+            #usda 1.0
+            (
+                metersPerUnit = 1
+                upAxis = "Z"
+            )
+            def Mesh "tetrahedron" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+                int[] faceVertexCounts = [3, 3, 3, 3]
+                int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+                custom int steel:sdfResolution = 16
+                custom float steel:sdfPadding = 0.2
+            }
+            """
+        let shape = try XCTUnwrap(USDAImporter().load(text: source).scene.shapes.first { $0.name == "/tetrahedron" })
+        guard case let .meshSDF(field) = shape.geometry else { return XCTFail("expected mesh SDF geometry") }
+        XCTAssertEqual(field.voxelSize, 1.0 / 16)
+        XCTAssertTrue(field.topology.isClosedManifold)
+        XCTAssertLessThan(try XCTUnwrap(field.sample(SIMD3(repeating: -0.25))).distance, 0)
+    }
+
     func testPhysicsSchemaSubset() throws {
         let asset = try USDAImporter().load(fixtures.appendingPathComponent("pendulum_and_cube.usda"))
         let d = asset.scene

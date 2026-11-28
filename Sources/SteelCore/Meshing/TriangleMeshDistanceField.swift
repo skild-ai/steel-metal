@@ -204,7 +204,7 @@ public struct TriangleMeshDistanceField: Sendable {
 
     /// Closest point on triangle abc to p; feature 0-2 vertex, 3-5 edge
     /// (ab, bc, ca), 6 face.
-    private static func closest(
+    fileprivate static func closest(
         _ p: F3, _ a: F3, _ b: F3, _ c: F3
     )
         -> (point: F3, feature: Int)
@@ -291,12 +291,19 @@ public struct TriangleMeshDistanceField: Sendable {
 
     /// Signed distance: negative inside.
     public func signedDistance(_ p: F3) -> Float {
-        let (distance, t, point, feature) = closestFeature(p)
+        signedDistance(p, feature: closestFeature(p), winding: nil)
+    }
+
+    fileprivate func signedDistance(
+        _ p: F3, feature hit: (distance: Float, tri: Int, point: F3, feature: Int),
+        winding: Float?
+    ) -> Float {
+        let (distance, t, point, feature) = hit
         guard t >= 0 else { return .infinity }
         let inside: Bool
         switch signMethod {
         case .windingNumber:
-            inside = windingNumber(p) > 0.5
+            inside = (winding ?? windingNumber(p)) > 0.5
         case .pseudonormal:
             let tri = triangles[t]
             let normal: F3
@@ -312,5 +319,142 @@ public struct TriangleMeshDistanceField: Sendable {
             inside = simd_dot(p - point, normal) < 0
         }
         return inside ? -distance : distance
+    }
+}
+
+/// BVH for repeated queries during grid cooking. Near the surface it evaluates
+/// winding contributions explicitly. Distant nodes use their aggregate area
+/// vector, with exact winding as a fallback near the inside/outside threshold.
+struct TriangleMeshCookingQueries: Sendable {
+    private struct Node: Sendable {
+        let lower, upper, centroid, areaVector: F3
+        let radius: Float
+        let left, right: Int
+        let triangles: [Int]
+    }
+
+    private let field: TriangleMeshDistanceField
+    private let nodes: [Node]
+    private let root: Int
+
+    init(_ field: TriangleMeshDistanceField) {
+        self.field = field
+        let geometry = field.triangles.map { tri in
+            let a = field.vertices[Int(tri.x)], b = field.vertices[Int(tri.y)], c = field.vertices[Int(tri.z)]
+            return (lower: simd_min(a, simd_min(b, c)), upper: simd_max(a, simd_max(b, c)),
+                centroid: (a + b + c) / 3, area: 0.5 * simd_cross(b - a, c - a))
+        }
+        var nodes: [Node] = []
+        func build(_ indices: [Int]) -> Int {
+            var lower = F3(repeating: .infinity), upper = F3(repeating: -.infinity)
+            var areaVector = F3.zero, firstMoment = F3.zero, area: Float = 0
+            for index in indices {
+                let t = geometry[index]
+                lower = simd_min(lower, t.lower)
+                upper = simd_max(upper, t.upper)
+                let weight = simd_length(t.area)
+                area += weight
+                firstMoment += weight * t.centroid
+                areaVector += t.area
+            }
+            let centroid = firstMoment / area
+            let radius = simd_length(simd_max(simd_abs(upper - centroid), simd_abs(lower - centroid)))
+            let left: Int, right: Int
+            if indices.count <= 8 {
+                left = -1; right = -1
+            } else {
+                let size = upper - lower
+                let axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2
+                let sorted = indices.sorted { (geometry[$0].centroid[axis], $0) < (geometry[$1].centroid[axis], $1) }
+                let middle = sorted.count / 2
+                left = build(Array(sorted[..<middle]))
+                right = build(Array(sorted[middle...]))
+            }
+            nodes.append(Node(lower: lower, upper: upper, centroid: centroid,
+                areaVector: areaVector, radius: radius, left: left, right: right,
+                triangles: left < 0 ? indices : []))
+            return nodes.count - 1
+        }
+        root = build(Array(geometry.indices))
+        self.nodes = nodes
+    }
+
+    /// Leaves are appended in spatial order by the depth-first cooker.
+    /// Retain that order for traversals of the original surface after cooking.
+    var spatialTriangleOrder: [UInt32] {
+        var order: [UInt32] = []
+        order.reserveCapacity(field.triangles.count)
+        for node in nodes {
+            order.append(contentsOf: node.triangles.lazy.map(UInt32.init))
+        }
+        return order
+    }
+
+    private struct Closest {
+        var squaredDistance: Float = .infinity
+        var triangle = -1
+        var point = F3.zero
+        var feature = 0
+    }
+
+    private func boundsDistance(_ i: Int, _ p: F3) -> Float {
+        let node = nodes[i]
+        return simd_length_squared(simd_max(.zero, simd_max(node.lower - p, p - node.upper)))
+    }
+
+    private func find(_ i: Int, _ p: F3, _ best: inout Closest) {
+        let node = nodes[i]
+        if node.left < 0 {
+            for index in node.triangles {
+                let t = field.triangles[index]
+                let hit = TriangleMeshDistanceField.closest(p,
+                    field.vertices[Int(t.x)], field.vertices[Int(t.y)], field.vertices[Int(t.z)])
+                let distance = simd_length_squared(hit.point - p)
+                if distance < best.squaredDistance || (distance == best.squaredDistance && index < best.triangle) {
+                    best = Closest(squaredDistance: distance, triangle: index, point: hit.point, feature: hit.feature)
+                }
+            }
+        } else {
+            let a = boundsDistance(node.left, p), b = boundsDistance(node.right, p)
+            if a <= b {
+                if a <= best.squaredDistance { find(node.left, p, &best) }
+                if b <= best.squaredDistance { find(node.right, p, &best) }
+            } else {
+                if b <= best.squaredDistance { find(node.right, p, &best) }
+                if a <= best.squaredDistance { find(node.left, p, &best) }
+            }
+        }
+    }
+
+    private func winding(_ i: Int, _ p: F3) -> Float {
+        let node = nodes[i], delta = node.centroid - p
+        let r2 = simd_length_squared(delta)
+        if r2 > 16 * node.radius * node.radius {
+            return simd_dot(node.areaVector, delta) / (4 * .pi * r2 * sqrt(r2))
+        }
+        if node.left >= 0 { return winding(node.left, p) + winding(node.right, p) }
+        var total: Float = 0
+        for index in node.triangles {
+            let t = field.triangles[index]
+            let a = field.vertices[Int(t.x)] - p
+            let b = field.vertices[Int(t.y)] - p
+            let c = field.vertices[Int(t.z)] - p
+            let la = simd_length(a), lb = simd_length(b), lc = simd_length(c)
+            total += atan2(simd_dot(a, simd_cross(b, c)),
+                la * lb * lc + simd_dot(a, b) * lc + simd_dot(b, c) * la + simd_dot(c, a) * lb)
+        }
+        return total / (2 * .pi)
+    }
+
+    func distance(_ p: F3) -> Float {
+        var closest = Closest()
+        find(root, p, &closest)
+        var approximateWinding: Float?
+        if field.signMethod == .windingNumber {
+            let w = winding(root, p)
+            if abs(w - 0.5) > 0.08 { approximateWinding = w }
+        }
+        return field.signedDistance(p, feature: (sqrt(closest.squaredDistance),
+            closest.triangle, closest.point, closest.feature), winding: approximateWinding)
     }
 }

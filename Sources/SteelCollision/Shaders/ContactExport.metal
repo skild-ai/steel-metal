@@ -4,7 +4,7 @@ using namespace metal;
 // ============================================================================
 // Export of narrow-phase manifolds to the solver contact ABI of SteelCore
 // (RigidContactRecord / RigidContactMaterial, RigidContactMetalBatch):
-// MAX_CONTACTS record slots per pair, pair metadata, and a four-word header
+// MESH_MANIFOLD_CAPACITY record slots per pair, pair metadata, and a four-word header
 // [pairs with contacts kept, pairs with contacts demanded, failure bits, 0].
 // ============================================================================
 
@@ -77,7 +77,7 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
         return;
 
     device const ContactManifold& manifold = manifolds[manifoldOfPair[candidate]];
-    uint count = min(manifold.header.z, uint(MAX_CONTACTS));
+    uint count = min(manifold.header.z, uint(MESH_MANIFOLD_CAPACITY));
     if (count == 0u)
         return;
     // Its place among the pairs with contacts; past the capacity the header reports the demand.
@@ -116,7 +116,7 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
         combine_restitution(colliderRestitution[shapeA], colliderRestitution[shapeB], P.restitutionCombineMode);
 
     for (uint contact = 0u; contact < count; ++contact) {
-        uint index = pair * uint(MAX_CONTACTS) + contact;
+        uint index = pair * uint(MESH_MANIFOLD_CAPACITY) + contact;
         RigidContactRecordGPU record;
         record.metadata = int4(a.x, b.x, world, as_type<int>(manifold.anchorA[contact].w));
         pairFeatures[index] = record.metadata.w;
@@ -129,6 +129,8 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
         if (posLin[bodyB].w == 0.0f)
             record.pointBThickness.xyz -= origin;
         record.normalFriction = manifold.normalFriction;
+        if ((manifold.header.w & MANIFOLD_POINT_NORMALS) != 0u)
+            record.normalFriction.xyz = unpack_contact_normal(as_type<uint>(manifold.anchorB[contact].w));
         records[index] = record;
         materials[index] = float2(restitution, manifold.material.x);
     }

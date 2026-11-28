@@ -186,12 +186,17 @@ UsdPhysics schema by its attribute names:
 | `PhysicsScene` | `physics:gravityDirection`, `physics:gravityMagnitude` |
 | `PhysicsRigidBodyAPI` | `physics:rigidBodyEnabled`, `physics:kinematicEnabled`, `physics:velocity`, `physics:angularVelocity` (degrees/s) |
 | `PhysicsMassAPI` | `physics:mass`, `physics:density`, `physics:centerOfMass`, `physics:diagonalInertia`, `physics:principalAxes`; without mass, from the collision shapes |
-| `PhysicsCollisionAPI` on `Cube` (`size`), `Sphere` (`radius`), `Capsule`, `Cylinder`, `Cone` (`radius`, `height`, `axis`), `Mesh` (`points`, `faceVertexCounts`, `faceVertexIndices`), `Plane` (`axis`) | shapes on the nearest rigid-body ancestor, static without one; `physics:collisionEnabled`; meshes as their convex hull whatever `physics:approximation` says (reported) |
+| `PhysicsCollisionAPI` on `Cube` (`size`), `Sphere` (`radius`), `Capsule`, `Cylinder`, `Cone` (`radius`, `height`, `axis`), `Mesh` (`points`, `faceVertexCounts`, `faceVertexIndices`), `Plane` (`axis`) | shapes on the nearest rigid-body ancestor, static without one; `physics:collisionEnabled`; meshes as convex hulls by default or distance fields with `steel:sdfResolution` |
 | `material:binding:physics` -> `PhysicsMaterialAPI` | `physics:dynamicFriction`, `physics:restitution` (`physics:staticFriction` reported: one coefficient) |
 | `PhysicsRevoluteJoint`, `PhysicsPrismaticJoint`, `PhysicsSphericalJoint`, `PhysicsFixedJoint` | `physics:body0`, `physics:body1`, `physics:localPos0/1`, `physics:localRot0/1`, `physics:axis`, `physics:lowerLimit`/`upperLimit` (degrees for revolute), `physics:jointEnabled`, `physics:excludeFromArticulation` (a loop closure), `physics:collisionEnabled`; the initial coordinate reproduces the authored body poses |
 | `PhysicsDriveAPI:angular` / `:linear` | `drive:*:physics:stiffness`, `damping` (per degree converted to per radian), `targetPosition`, `targetVelocity`, `maxForce`; `type = "acceleration"` is applied as a force drive (reported) |
 | geometry without `PhysicsCollisionAPI` | visuals (`primvars:displayColor`) |
 | rigid bodies no joint holds | free joints at their authored pose |
+
+To select the mesh collision producer, author `custom int steel:sdfResolution` (8–256 cells on
+the largest dimension) on a colliding mesh. `custom float steel:sdfPadding` sets the grid padding in
+stage length units. The collision shape retains the original mesh, including cavities. Native
+code can also build a `MeshSDF` and use `SceneDescription.Geometry.meshSDF` directly.
 
 Not read, and why: binary `.usdc` and `.usdz` (a typed error says to convert with `usdcat`;
 ModelIO can read their geometry and transforms but not the UsdPhysics schema, so it would give

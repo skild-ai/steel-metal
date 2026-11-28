@@ -1,5 +1,6 @@
 import Foundation
 import simd
+import SteelCore
 import SteelScene
 
 /// Imports the UsdPhysics subset of a USDA (text) layer into a `SceneDescription`, natively.
@@ -280,13 +281,28 @@ struct USDABuilder {
             let path = bodyOfPath.first { $0.value == b }?.key ?? scene.bodies[b].name
             let parts = (collisionParts[b] ?? []).compactMap {
                 part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
-                guard let props = MassProperties.of(part.geometry), props.volume > 0 else { return nil }
+                let props: (volume: Double, centroid: SIMD3<Double>, inertia: [Double])?
+                if case let .meshSDF(field) = part.geometry, !field.topology.isClosedManifold,
+                    spec.inertia?.contains(where: { $0 > 0 }) != true {
+                    let hull = try? ConvexHull(points: field.vertices.map { $0 + field.center })
+                    props = hull?.massProperties
+                } else {
+                    props = MassProperties.of(part.geometry)
+                }
+                guard let props, props.volume > 0 else { return nil }
                 let m = part.mass ?? (part.density ?? spec.density ?? 1000) * props.volume
                 let s = m / props.volume
                 return (
                     m, part.pose.act(props.centroid),
                     AssetGeometry.rotate(inertia: props.inertia.map { $0 * s }, by: part.pose.rotation)
                 )
+            }
+            if spec.inertia?.contains(where: { $0 > 0 }) != true,
+                (collisionParts[b] ?? []).contains(where: {
+                    if case let .meshSDF(field) = $0.geometry { return !field.topology.isClosedManifold }
+                    return false
+                }) {
+                report.convert(path, "physics:diagonalInertia", "estimated mass properties from the open mesh's convex envelope")
             }
             var total = AssetGeometry.combine(parts)
             if let mass = spec.mass, mass > 0 {
@@ -335,6 +351,7 @@ struct USDABuilder {
         var pose = ScenePose(position: world.position, rotation: world.rotation)
         let geometry: SceneDescription.Geometry
         var mesh: TriangleMesh?
+        let sdfResolution = prim.attribute("steel:sdfResolution")?.number
         switch prim.typeName {
         case "Cube":
             let size = prim.attribute("size")?.number ?? 2
@@ -374,11 +391,26 @@ struct USDABuilder {
             guard triangles.allSatisfy({ Int(max($0.x, $0.y, $0.z)) < points.count }) else {
                 throw invalid(prim, "faceVertexIndices", "an index is out of range")
             }
+            let reverse = (prim.attribute("orientation")?.string == "leftHanded") != (s.x * s.y * s.z < 0)
             let m = TriangleMesh(
                 positions: points.map { SIMD3<Float>(Float($0[0] * s.x), Float($0[1] * s.y), Float($0[2] * s.z)) },
-                triangles: triangles)
+                triangles: reverse ? triangles.map { SIMD3($0.x, $0.z, $0.y) } : triangles)
             mesh = m
-            if prim.has("PhysicsCollisionAPI") {
+            if prim.has("PhysicsCollisionAPI"), let sdfResolution {
+                let padding = (prim.attribute("steel:sdfPadding")?.number ?? 0.01 / unit) * unit
+                guard (8...256).contains(sdfResolution), sdfResolution.rounded() == sdfResolution,
+                    Float(padding).isFinite, padding >= 0 else {
+                    throw invalid(prim, "steel:sdfResolution", "expected 8–256 cells and finite nonnegative padding")
+                }
+                let soup = SurfaceMesh(vertices: m.positions,
+                    normals: Array(repeating: .zero, count: m.positions.count),
+                    triangles: m.triangles.map { (Int($0.x), Int($0.y), Int($0.z)) })
+                do {
+                    geometry = .meshSDF(try MeshSDF(mesh: soup, resolution: Int(sdfResolution), padding: Float(padding)))
+                } catch {
+                    throw invalid(prim, "steel:sdfResolution", "could not cook collision mesh: \(error)")
+                }
+            } else if prim.has("PhysicsCollisionAPI") {
                 geometry = .convexHull(
                     try AssetGeometry.collisionHull(
                         m, maxVertices: options.maxHullVertices, element: prim.path,

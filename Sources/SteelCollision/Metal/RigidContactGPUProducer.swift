@@ -69,6 +69,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
 
     public let device: MTLDevice
     let queue: MTLCommandQueue
+    private let contactSlotsPerPair: Int
     private var library: CollisionShaderLibrary
     private var scene: PhysicsScene
     private var policy: CollisionPairPolicy
@@ -106,6 +107,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let colliderOwner, shapeType, shapeBuffer, colliderLocalPosition, colliderLocalRotation: MTLBuffer
     private let colliderFriction, colliderRestitution: MTLBuffer
     private let hullRange, hullVertices, hullAssetID, hullHeaders, hullFaces, hullFaceIndices, hullEdges: MTLBuffer
+    private let meshSDFBuffers: [MTLBuffer]
     // Broad phase.
     private var fixedPairHeader: MTLBuffer?
     /// Number of topology-allowed pairs sent to the narrow phase when the
@@ -174,10 +176,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         self.layout = layout
         self.convex = convex
         self.hierarchy = hierarchy
+        contactSlotsPerPair = scene.colliders.contains { $0.collisionEnabled && $0.meshSDF != nil }
+            ? collisionMaxContacts : collisionConvexMaxContacts
         library = try CollisionShaderLibrary.shared(
             device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
-                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices, predictive: scene.settings.speculativeContactGapMax != nil)
+                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
+            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil)
         bodyCount = scene.bodies.count
         colliderCount = scene.colliders.count
         timeStep = scene.settings.dt
@@ -252,6 +257,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         hullFaces = try array(convex.faces, "convexFaces")
         hullFaceIndices = try array(convex.faceVertexIndices, "convexFaceVertexIndices")
         hullEdges = try array(convex.edges, "convexEdges")
+        if enabled.contains(where: { scene.colliders[$0].meshSDF != nil }) {
+            let sdf = try MeshSDFUpload(scene: scene, convex: convex)
+            let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
+            sdf.distances.copy(to: .init(start: grids.contents(), count: grids.length))
+            meshSDFBuffers = [
+                try array(sdf.colliders, "mesh SDF collider headers"),
+                grids,
+                try array(sdf.samples, "mesh SDF surface samples"),
+            ]
+        } else {
+            meshSDFBuffers = []
+        }
 
         // Broad phase.
         items = try buffer(max(1, itemCount) * MemoryLayout<BroadphaseItemGPU>.stride, "broadphaseItems")
@@ -283,14 +300,14 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         scanMetadata = try buffer(8 * 4, "active pair scan metadata")
 
         counters = try buffer(CollisionCounters.total * 4, "counters")
-        dispatchArgs = try buffer(3 * 4, "dispatchArgs")
+        dispatchArgs = try buffer(6 * 4, "dispatchArgs")
         // A manifold for each pair with contacts, and each candidate's place among them.
-        manifolds = try buffer(contactPairCapacity * MemoryLayout<ContactManifoldGPU>.stride, "manifolds")
+        manifolds = try buffer(contactPairCapacity * collisionManifoldStride(contactSlots: contactSlotsPerPair), "manifolds")
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
         // Word 0: sticky failure flag; words 2-27: first failing pair.
         poison = try buffer(32 * 4, "convexQueryPoison")
 
-        let slots = contactPairCapacity * collisionMaxContacts
+        let slots = contactPairCapacity * contactSlotsPerPair
         records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
         materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
         pairContactCounts = try buffer(contactPairCapacity * 4, "rigidContactPairCounts")
@@ -330,9 +347,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
     }
 
-    private static func colliderKind(_ collider: SceneCollider, hull: Bool) -> UInt32 {
+    static func colliderKind(_ collider: SceneCollider, hull: Bool) -> UInt32 {
         var kind: UInt32
         if collider.isInfinitePlane { kind = ColliderKindGPU.plane }
+        else if collider.meshSDF != nil { kind = ColliderKindGPU.meshSDF }
         else if hull {
             kind = ColliderKindGPU.hull
         } else {
@@ -397,7 +415,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 if let base = bytes.baseAddress { pairs.contents().copyMemory(from: base, byteCount: bytes.count) }
             }
             let n = UInt32(schedule.count)
-            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1], "precomputed pair dispatch")
+            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1, (n + 1) / 2, 1, 1], "precomputed pair dispatch")
         }
     }
 
@@ -667,7 +685,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         var exported: [(RigidContactRecord, RigidContactMaterial)] = []
         for pair in 0..<stream.pairCount {
             for contact in 0..<Int(counts[pair]) {
-                let slot = pair * collisionMaxContacts + contact
+                let slot = pair * contactSlotsPerPair + contact
                 exported.append((recordPointer[slot], materialPointer[slot]))
             }
         }
@@ -808,7 +826,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         try synchronize()
         library = try CollisionShaderLibrary.shared(device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: convex.largestFaceVertexCount),
-            wideEdgeIndices: convex.needsWideEdgeIndices, predictive: true)
+            wideEdgeIndices: convex.needsWideEdgeIndices, contactSlots: contactSlotsPerPair, predictive: true)
         params.predictiveMax = cap
         uploadBroadphase()
     }
@@ -869,7 +887,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         clear.fill(buffer: worldFailures, range: 0..<worldFailures.length, value: 0)
         if let fixedPairHeader {
             clear.copy(from: fixedPairHeader, sourceOffset: 0, to: counters, destinationOffset: 0, size: 8)
-            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 12)
+            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 24)
         }
         clear.endEncoding()
 
@@ -1017,6 +1035,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             dispatchIndirect(encoder, "np_collide_convex", bindNarrowPhase)
         }
 
+        if !meshSDFBuffers.isEmpty {
+            dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
+                bindNarrowPhase(e)
+                e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
+            }
+        }
+
         try stage("contact export")
         // Which candidates have contacts, and each one's place among them.
         dispatchIndirect(encoder, "rigid_contact_flag_pairs") { e in
@@ -1068,13 +1093,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     }
 
     private func dispatchIndirect(
-        _ encoder: MTLComputeCommandEncoder, _ name: String,
+        _ encoder: MTLComputeCommandEncoder, _ name: String, argumentsOffset: Int = 0,
         _ bind: (MTLComputeCommandEncoder) -> Void
     ) {
         encoder.setComputePipelineState(library.pipeline(name))
         bind(encoder)
         encoder.dispatchThreadgroups(
-            indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
+            indirectBuffer: dispatchArgs, indirectBufferOffset: argumentsOffset,
             threadsPerThreadgroup: MTLSize(width: Self.pairThreadgroup, height: 1, depth: 1))
     }
 

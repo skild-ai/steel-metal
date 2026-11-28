@@ -204,13 +204,6 @@ inline void npClosestSegSeg(float3 p0, float3 p1, float3 q0, float3 q1, thread f
     c1 = q0 + d2 * t;
 }
 
-// Local contact scratch (feature key + world points)
-struct NPContact {
-    float3 xA;
-    float3 xB;
-    uint feature;
-};
-
 inline bool npAddContact(
     thread NPContact* contacts, thread int& count, thread float3* midpoints, float3 xA, float3 xB, uint feature) {
     float3 mid = (xA + xB) * 0.5f;

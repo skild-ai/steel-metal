@@ -99,7 +99,7 @@ extension CompileBuilder {
             case .sphere(let r): shape = .sphere(radius: Float(r))
             case let .capsule(r, h): shape = .capsule(radius: Float(r), halfLength: Float(h))
             case .box(let h): shape = .box(SIMD3<Float>(h))
-            case .rectangularPlane, .cylinder, .cone, .ellipsoid, .convexHull:
+            case .rectangularPlane, .cylinder, .cone, .ellipsoid, .convexHull, .meshSDF:
                 try report(
                     .shapeType, "\(loc).geometry",
                     "\(s.geometry.name) collision needs the contact producer; the built-in narrow phase has sphere, box and capsule only"

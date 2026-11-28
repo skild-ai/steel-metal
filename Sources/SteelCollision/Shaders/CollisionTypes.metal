@@ -19,16 +19,50 @@ using namespace metal;
 #define SHAPE_CYLINDER 6u
 #define SHAPE_CONE 7u
 #define SHAPE_ELLIPSOID 8u
+#define SHAPE_MESH_SDF 9u
 // A centered standalone round primitive keeps its contact anchor as a
 // world-space offset from the body origin so it can roll freely. Offset
 // compound colliders use body-local anchors so they rotate with their owner.
 #define COLLIDER_WORLD_ROUND_ANCHOR 0x20u
 
 #define MAX_CONTACTS 8
+#ifndef MESH_MANIFOLD_CAPACITY
+#define MESH_MANIFOLD_CAPACITY MAX_CONTACTS
+#endif
+
+// World-space witness pairs shared by the narrow phases.
+struct NPContact {
+    float3 xA;
+    float3 xB;
+    uint feature;
+};
+
+struct NPPairContacts {
+    int count;
+    float3 normalBA;
+    NPContact contacts[MESH_MANIFOLD_CAPACITY];
+};
+
 
 // Anchor flags in ContactManifold.header.w.
 #define MANIFOLD_ROUND_A 2u
 #define MANIFOLD_ROUND_B 4u
+#define MANIFOLD_POINT_NORMALS 8u
+
+// Octahedral encoding keeps a per-point normal in the unused anchor word.
+inline float2 oct_sign(float2 p) { return select(float2(1), float2(-1), p < 0.0f); }
+inline uint pack_contact_normal(float3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 p = n.z < 0.0f ? (1.0f - abs(n.yx)) * oct_sign(n.xy) : n.xy;
+    const short2 bits = short2(rint(p * 32767.0f));
+    return as_type<uint>(bits);
+}
+inline float3 unpack_contact_normal(uint bits) {
+    const float2 p = float2(as_type<short2>(bits)) / 32767.0f;
+    float3 n = float3(p, 1.0f - abs(p.x) - abs(p.y));
+    if (n.z < 0.0f) n.xy = (1.0f - abs(p.yx)) * oct_sign(p);
+    return normalize(n);
+}
 
 // ----------------------------------------------------------------------------
 // Quaternions on float4 (xyz imaginary, w real)
@@ -126,8 +160,8 @@ struct ContactManifold {
     uint4 colliders;              // colliderA, colliderB, 0, 0
     float4 normalFriction;        // world normal A -> B, dynamic friction
     float4 material;              // static friction, thickness A, thickness B, 0
-    float4 anchorA[MAX_CONTACTS]; // xyz anchor, w = feature id bits
-    float4 anchorB[MAX_CONTACTS];
+    float4 anchorA[MESH_MANIFOLD_CAPACITY]; // xyz anchor, w = feature id bits
+    float4 anchorB[MESH_MANIFOLD_CAPACITY]; // w = octahedral normal bits when MANIFOLD_POINT_NORMALS
 };
 
 // ----------------------------------------------------------------------------

@@ -1,0 +1,800 @@
+import XCTest
+import simd
+import SteelCore
+@testable import SteelCollision
+
+final class MeshSDFTests: XCTestCase {
+    // Square tube. The hole is in the centre of the original mesh, so a
+    // convex conversion would report contact for a peg down the middle.
+    private func tube() throws -> MeshSDF {
+        let rings: [[F3]] = [-0.02 as Float, 0.02].flatMap { z in
+            [0.04 as Float, 0.015].map { r in
+                [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)]
+            }
+        }
+        var tris: [(Int, Int, Int)] = []
+        func quad(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+            tris.append((a, b, c))
+            tris.append((a, c, d))
+        }
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            quad(i, j, j + 8, i + 8)                 // outer wall
+            quad(j + 4, i + 4, i + 12, j + 12)      // inner wall
+            quad(i + 8, j + 8, j + 12, i + 12)      // top
+            quad(j, i, i + 4, j + 4)                // bottom
+        }
+        return try MeshSDF(mesh: SurfaceMesh(vertices: rings.flatMap { $0 }, normals: [], triangles: tris),
+                           resolution: 40, padding: 0.01)
+    }
+
+    func testGridPreservesConcavityAndGradient() throws {
+        let sdf = try tube()
+        XCTAssertTrue(sdf.topology.isClosedManifold)
+        XCTAssertEqual(try XCTUnwrap(sdf.sample(.zero)).distance, 0.015, accuracy: 1e-5)
+        let inside = try XCTUnwrap(sdf.sample(F3(0.020, 0, 0)))
+        XCTAssertEqual(inside.distance, -0.005, accuracy: 1e-5)
+        XCTAssertEqual(inside.gradient.x, -1, accuracy: 1e-5)
+        XCTAssertNil(sdf.sample(F3(1, 0, 0)))
+    }
+
+    func testUploadPreservesDistinctVerticesWithinOneWitnessBin() throws {
+        let mesh = SurfaceMesh(vertices: [.zero, F3(0.0002, 0, 0), F3(0, 0.04, 0), F3(0, 0, 0.04)],
+                               normals: [], triangles: [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)])
+        let field = try MeshSDF(mesh: mesh, resolution: 32)
+        let surface = Set(field.surface)
+        for index in field.supportVertexIndices { XCTAssertTrue(surface.contains(field.vertices[index])) }
+
+        var upload = MeshSDFUpload()
+        try upload.append(field: field, primitive: nil, size: field.size)
+        let header = try XCTUnwrap(upload.colliders.first)
+        var features = Set<Int>()
+        for index in field.surface.indices {
+            let sample = upload.samples[Int(header.sampleRange.x) + index]
+            let feature = Int(sample.w.bitPattern)
+            XCTAssertTrue(field.surface.indices.contains(feature))
+            guard field.surface.indices.contains(feature) else { continue }
+            let point = F3(sample.x, sample.y, sample.z)
+            XCTAssertEqual(point, field.surface[feature])
+            XCTAssertTrue(features.insert(feature).inserted)
+            let block = Int(header.sampleBlocks.x) + 2 * (index / Int(header.sampleBlocks.z))
+            let lo = upload.samples[block], hi = upload.samples[block + 1]
+            for axis in 0..<3 {
+                XCTAssertGreaterThanOrEqual(point[axis], lo[axis])
+                XCTAssertLessThanOrEqual(point[axis], hi[axis])
+            }
+        }
+    }
+
+    func testFeatureEdgeUploadOmitsCoplanarFaceDiagonalsAndReusesGeometry() throws {
+        let sleeve = try tube()
+        var upload = MeshSDFUpload()
+        try upload.append(field: sleeve, primitive: nil, size: sleeve.size)
+        let range = upload.colliders[0].edgeRange
+        // Each of the two square walls has four vertical and eight rim edges.
+        XCTAssertEqual(range.y, 24)
+        for edge in 0..<Int(range.y) {
+            let first = Int(range.x) + 2 * edge
+            let delta = upload.samples[first + 1] - upload.samples[first]
+            XCTAssertEqual((0..<3).filter { abs(delta[$0]) > 1e-6 }.count, 1)
+        }
+        let count = upload.samples.count
+        try upload.append(field: sleeve, primitive: nil, size: sleeve.size)
+        XCTAssertEqual(upload.colliders[1].edgeRange, range)
+        XCTAssertEqual(upload.samples.count, count)
+    }
+
+    func testFeatureEdgeUploadRetainsAShallowCrease() throws {
+        let mesh = SurfaceMesh(
+            vertices: [F3(-0.01, 0, 0), F3(0.01, 0, 0), F3(0, 0.01, 0), F3(0, -0.01, 0.00005)],
+            normals: [], triangles: [(0, 1, 2), (1, 0, 3)])
+        let field = try MeshSDF(mesh: mesh, resolution: 24)
+        var upload = MeshSDFUpload()
+        try upload.append(field: field, primitive: nil, size: field.size)
+        // Four boundary edges and the common edge of the two distinct planes.
+        XCTAssertEqual(upload.colliders[0].edgeRange.y, 5)
+    }
+
+    func testDistinctDistanceGridsUploadOnceAtTheirColliderOffsets() throws {
+        let sleeve = try tube()
+        let tetrahedron = SurfaceMesh(vertices: [.zero, F3(0.01, 0, 0), F3(0, 0.02, 0), F3(0, 0, 0.03)],
+                                      normals: [], triangles: [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)])
+        let pin = try MeshSDF(mesh: tetrahedron, resolution: 24)
+        var upload = MeshSDFUpload()
+        for field in [sleeve, pin, sleeve] {
+            try upload.append(field: field, primitive: nil, size: field.size)
+        }
+        XCTAssertEqual(upload.colliders.map { $0.dimensionsOffset.w }, [0, UInt32(sleeve.distances.count), 0])
+        var copied = [Float](repeating: .nan, count: upload.distances.count)
+        copied.withUnsafeMutableBytes { upload.distances.copy(to: $0) }
+        XCTAssertEqual(copied, sleeve.distances + pin.distances)
+    }
+
+    func testTriangleHierarchyCoversEveryFaceAndSharesRepeatedFields() throws {
+        let field = try tube()
+        var upload = MeshSDFUpload()
+        for _ in 0..<2 {
+            try upload.append(field: field, primitive: nil, size: field.size)
+        }
+        let range = upload.colliders[0].triangleTree
+        XCTAssertEqual(upload.colliders[1].triangleTree, range)
+        let buffer = upload.samples
+        let end = Int(range.y)
+        var node = Int(range.x)
+        XCTAssertEqual(Int(buffer[node].w.bitPattern), end)
+        var triangles = [[F3]: Int]()
+        for face in field.triangles {
+            triangles[(0..<3).map { field.vertices[Int(face[$0])] }, default: 0] += 1
+        }
+        while node < end {
+            let lower = buffer[node], upper = buffer[node + 1]
+            let skip = Int(lower.w.bitPattern), count = Int(upper.w.bitPattern)
+            guard skip <= end, skip > node + 1, count <= 8 else { return XCTFail("Invalid subtree") }
+            node += 2
+            if count == 0 { continue }
+            XCTAssertEqual(node + 3 * count, skip)
+            for _ in 0..<count {
+                let points = buffer[node..<node + 3].map { F3($0.x, $0.y, $0.z) }
+                for point in points {
+                    for axis in 0..<3 {
+                        XCTAssertGreaterThanOrEqual(point[axis], lower[axis])
+                        XCTAssertLessThanOrEqual(point[axis], upper[axis])
+                    }
+                }
+                triangles[points, default: 0] -= 1
+                node += 3
+            }
+        }
+        XCTAssertEqual(node, end)
+        XCTAssertTrue(triangles.values.allSatisfy { $0 == 0 })
+    }
+
+    func testTaperedShaftFindsEdgeMinimaInBothColliderOrders() throws {
+        try CollisionTestSupport.requireMetal()
+        let sleeve = try tube()
+        // The widest ring meets all four walls in the interior of the guide.
+        // The two ends have 2 mm clearance from those walls.
+        let ends: [(Float, Float)] = [(-0.06, 0.013), (0, 0.0153), (0.06, 0.013)]
+        let vertices = ends.flatMap { z, r in
+            [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)]
+        }
+        var faces = [(0, 2, 1), (0, 3, 2), (8, 9, 10), (8, 10, 11)]
+        for start in [0, 4] {
+            for i in 0..<4 {
+                let a = start + i, b = start + (i + 1) % 4
+                faces += [(a, b, b + 4), (a, b + 4, a + 4)]
+            }
+        }
+        let pin = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces),
+                              resolution: 96, padding: 0.002)
+        var scene = PhysicsScene(name: "waisted guide contact")
+        scene.settings.collisionMargin = 0.0005
+        let s = scene.addBody(size: sleeve.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let p = scene.addBody(size: pin.size, density: 1, friction: 0, position: .zero, collisionEnabled: false)
+        scene.colliders.append(.init(body: s, meshSDF: sleeve, friction: 0))
+        scene.colliders.append(.init(body: p, meshSDF: pin, friction: 0))
+        for _ in 0..<2 {
+            let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            XCTAssertTrue((1...collisionMaxContacts).contains(contacts.count))
+            XCTAssertEqual(Set(contacts.map(\.feature)).count, contacts.count)
+            for axis in 0..<2 {
+                for sign: Float in [-1, 1] {
+                    let wall = contacts.filter { sign * $0.normal[axis] > 0.90 }
+                    let deepest = try XCTUnwrap(wall.max { $0.depth < $1.depth })
+                    XCTAssertGreaterThan(deepest.depth, 0.00010)
+                    XCTAssertLessThan(abs(deepest.pointA.z), 0.008)
+                }
+            }
+            scene.colliders.reverse()
+        }
+
+        // Move the widest ring to the sleeve lip. Here the signed-distance
+        // gradient varies between adjacent voxels. Each interior edge minimum
+        // must use the derivative of the cell that supplied its distance.
+        scene.bodies[p].position = F3(0.00021, -0.00013, 0.0203)
+        scene.bodies[p].rotation = Quat(angle: 0.033, axis: simd_normalize(F3(0.3, -0.1, 1)))
+        for _ in 0..<2 {
+            let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            var checked = 0
+            for hit in contacts {
+                let feature = UInt32(bitPattern: hit.feature)
+                guard feature & (1 << 30) != 0 else { continue }
+                let fromB = feature & (1 << 29) != 0
+                let target = scene.colliders[Int(fromB ? hit.shapeA : hit.shapeB)]
+                let field = try XCTUnwrap(target.meshSDF)
+                let body = scene.bodies[target.body]
+                let source = fromB ? hit.pointB : hit.pointA
+                let local = target.localRotation.inverse.act(body.rotation.inverse.act(source - body.position)
+                                                             - target.localPosition)
+                let cell = (local - field.origin) / field.voxelSize
+                guard simd_abs(cell - cell.rounded(.toNearestOrEven)).min() > 0.002 else { continue }
+                let derivative = try XCTUnwrap(field.sample(local)).gradient
+                let outward = body.rotation.act(target.localRotation.act(simd_normalize(derivative)))
+                XCTAssertGreaterThan(dot(outward, fromB ? hit.normal : -hit.normal), 0.9999)
+                checked += 1
+            }
+            XCTAssertGreaterThan(checked, 0)
+            scene.colliders.reverse()
+        }
+    }
+
+    func testMeshSphereExportAgreesAndLeavesHoleClear() throws {
+        try CollisionTestSupport.requireMetal()
+        let sdf = try tube()
+        func scene(_ x: Float) -> PhysicsScene {
+            var scene = PhysicsScene(name: "mesh SDF square socket")
+            scene.settings.collisionMargin = 0.001
+            let socket = scene.addBody(size: sdf.size, density: 0, friction: 0.5,
+                position: .zero, collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: socket, meshSDF: sdf, friction: 0.5))
+            scene.addBody(size: F3(repeating: 0.016), density: 1, friction: 0.5,
+                position: F3(x, 0, 0), shape: .sphere)
+            return scene
+        }
+
+        let clear = scene(0)
+        XCTAssertEqual(try CollisionTestSupport.cpuContacts(clear).count, 0)
+        XCTAssertEqual(try CollisionTestSupport.gpuContacts(clear).count, 0)
+        let touching = scene(0.009)
+        let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(touching), scene: touching)
+        let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(touching), scene: touching)
+        let deepestCPU = try XCTUnwrap(cpu.max { $0.depth < $1.depth })
+        let deepestGPU = try XCTUnwrap(gpu.max { $0.depth < $1.depth })
+        XCTAssertEqual(deepestCPU.depth, 0.002, accuracy: 0.0001)
+        XCTAssertEqual(deepestCPU.depth, deepestGPU.depth, accuracy: 0.0001)
+        XCTAssertLessThan(deepestGPU.normal.x, -0.999)
+    }
+
+    func testPlaneKeepsSpreadOfCoplanarMeshSupport() throws {
+        try CollisionTestSupport.requireMetal()
+        let sdf = try tube()
+        var scene = PhysicsScene(name: "mesh SDF planar support")
+        scene.settings.collisionMargin = 0.001
+        scene.addBody(size: F3(1, 1, 0), density: 0, friction: 0.5, position: .zero)
+        scene.colliders[0].isInfinitePlane = true
+        let body = scene.addBody(size: sdf.size, density: 1, friction: 0.5,
+            position: F3(0, 0, 0.019), collisionEnabled: false)
+        scene.colliders.append(SceneCollider(body: body, meshSDF: sdf, friction: 0.5))
+        let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene), scene: scene)
+        let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        for contacts in [cpu, gpu] {
+            XCTAssertEqual(contacts.count, 4)
+            XCTAssertEqual(contacts.map { $0.pointB.x }.min() ?? 0, -0.04, accuracy: 1e-6)
+            XCTAssertEqual(contacts.map { $0.pointB.x }.max() ?? 0, 0.04, accuracy: 1e-6)
+            XCTAssertEqual(contacts.map { $0.depth }.min() ?? 0, 0.001, accuracy: 1e-6)
+        }
+    }
+
+    func testTiltedMeshKeepsTheOppositeFloorEdgeWithinTheContactGap() throws {
+        try CollisionTestSupport.requireMetal()
+        let field = try tube()
+        let axis = F3(0, 1, 0)
+        let start = simd_quatf(angle: 0.05, axis: axis)
+        let tipped = simd_quatf(angle: -0.20, axis: axis)
+        let height = -field.vertices.map { start.act($0).z }.min()!
+        var scene = PhysicsScene(name: "tipping mesh on a plane")
+        scene.settings.collisionMargin = 0.005
+        scene.addBody(size: F3(1, 1, 0), density: 0, friction: 0.5, position: .zero)
+        scene.colliders[0].isInfinitePlane = true
+        let body = scene.addBody(size: field.size, density: 1, friction: 0.5,
+                                       position: F3(0, 0, height), collisionEnabled: false)
+        scene.bodies[body].rotation = start
+        var shape = SceneCollider(body: body, meshSDF: field, friction: 0.5)
+        shape.contactGap = 0.005
+        scene.colliders.append(shape)
+        let rows = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        let nextHeight = field.vertices.map { height + tipped.act($0).z }.min()!
+        XCTAssertLessThan(nextHeight, -0.005)
+        // An external load can reverse the tilt after collision detection. The
+        // currently separated edge must already have a genuine unilateral row.
+        let rotation = tipped * start.inverse
+        for sign: Float in [-1, 1] {
+            let points = rows.map(\.pointB).filter { sign * $0.y > 0.035 }
+            let lowest = try XCTUnwrap(points.map { height + rotation.act($0 - F3(0, 0, height)).z }.min())
+            XCTAssertEqual(lowest, nextHeight, accuracy: 0.00001)
+        }
+    }
+
+    func testMeshPairExportsOpposingNormals() throws {
+        try CollisionTestSupport.requireMetal()
+        let sdf = try tube()
+        // Two identical tubes overlap slightly after a quarter turn around Y,
+        // engaging both sides of the central opening in the same pair.
+        var scene = PhysicsScene(name: "interlocking mesh SDF sockets")
+        let moving = scene.addBody(size: sdf.size, density: 1, friction: 0.5,
+            position: .zero, rotation: Quat(angle: .pi / 2, axis: F3(0, 1, 0)), collisionEnabled: false)
+        let fixed = scene.addBody(size: sdf.size, density: 0, friction: 0.5,
+            position: .zero, collisionEnabled: false)
+        for body in [moving, fixed] {
+            scene.colliders.append(SceneCollider(body: body, meshSDF: sdf, friction: 0.5))
+        }
+        let cpu = try CollisionTestSupport.cpuContacts(scene)
+        let gpu = try CollisionTestSupport.gpuContacts(scene)
+        for stream in [cpu, gpu] {
+            let normals = stream.records.prefix(stream.count).map(\.normal)
+            XCTAssertGreaterThanOrEqual(normals.count, 2)
+            XCTAssertTrue(normals.contains { a in normals.contains { dot(a, $0) < -0.7 } })
+        }
+    }
+
+    private func plates(_ heights: [Float], half: F3) throws -> MeshSDF {
+        var vertices: [F3] = []
+        var triangles: [(Int, Int, Int)] = []
+        let faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                     (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                     (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+        for height in heights {
+            let base = vertices.count
+            for z in [height - half.z, height + half.z] {
+                vertices += [F3(-half.x, -half.y, z), F3(half.x, -half.y, z),
+                             F3(half.x, half.y, z), F3(-half.x, half.y, z)]
+            }
+            triangles += faces.map { (base + $0.0, base + $0.1, base + $0.2) }
+        }
+        return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles),
+                           resolution: 64, padding: 0.006)
+    }
+
+    func testTranslatingInsertFindsTheInteriorBearingFaceInBothOrders() throws {
+        try CollisionTestSupport.requireMetal()
+        let guide = try plates([-0.001, 0.013], half: F3(0.009, 0.007, 0.001))
+        let insert = try plates([0], half: F3(0.006, 0.003, 0.001))
+        var scene = PhysicsScene(name: "Translating insert between shelves")
+        scene.settings.dt = 0.01
+        scene.settings.collisionMargin = 0.004
+        let fixed = scene.addBody(size: guide.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let moving = scene.addBody(size: insert.size, density: 1, friction: 0,
+            position: F3(0.0004, -0.0002, 0.004), rotation: CollisionTestSupport.rotation(0.31, F3(0, 0, 1)),
+            collisionEnabled: false)
+        scene.bodies[moving].velocity = F3(0, 0, -0.5)
+        let bottom = SceneCollider(body: fixed, meshSDF: guide, friction: 0)
+        let top = SceneCollider(body: moving, meshSDF: insert, friction: 0)
+        for reverse in [false, true] {
+            scene.colliders = reverse ? [top, bottom] : [bottom, top]
+            let rows = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            XCTAssertGreaterThanOrEqual(rows.count, 3)
+            var columns: [[Double]] = []
+            for row in rows {
+                let support = reverse ? row.pointB : row.pointA
+                let part = reverse ? row.pointA : row.pointB
+                XCTAssertEqual(support.z, 0, accuracy: 0.000002)
+                XCTAssertEqual(part.z, 0.003, accuracy: 0.000002)
+                XCTAssertGreaterThan((reverse ? -row.normal : row.normal).z, 0.9999)
+                columns.append([1, Double(support.x / 0.006), Double(support.y / 0.003)])
+            }
+            XCTAssertTrue(supports([1, 0, 0], using: columns))
+            XCTAssertEqual(Set(rows.map(\.feature)).count, rows.count)
+        }
+    }
+
+    func testBoxOnMeshFaceRetainsBothMomentArms() throws {
+        try CollisionTestSupport.requireMetal()
+        let half = F3(0.0105, 0.017, 0.004)
+        let mesh = try plates([0], half: half)
+        let pad = F3(0.0175, 0.0165, 0.0152)
+        for boxFirst in [false, true] {
+            var scene = PhysicsScene(name: "Box against plate")
+            scene.settings.collisionMargin = 0.001
+            if boxFirst { scene.addBody(size: pad, density: 0, friction: 0.5, position: F3(0.003, 0, 0.0115)) }
+            let body = scene.addBody(size: 2 * half, density: 1, friction: 0.5, position: .zero, collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: body, meshSDF: mesh, friction: 0.5))
+            if !boxFirst { scene.addBody(size: pad, density: 0, friction: 0.5, position: F3(0.003, 0, 0.0115)) }
+            let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            let points = contacts.map { 0.5 * ($0.pointA + $0.pointB) }
+            for sx in [-1, 1] as [Float] {
+                for sy in [-1, 1] as [Float] {
+                    XCTAssertTrue(points.contains { sx * ($0.x - 0.002) > 0.005 && sy * $0.y > 0.006 },
+                                  "Missing face support in quadrant \(sx), \(sy)")
+                }
+            }
+        }
+    }
+
+    func testFiniteBoxFaceClipsCrossingMeshEdgesInBothOrders() throws {
+        try CollisionTestSupport.requireMetal()
+        let half = F3(0.015, 0.011, 0.018)
+        let field = try plates([0], half: half)
+        let pad = F3(0.008, 0.024, 0.020)
+        let center = F3(0.018995, 0.0014, 0.003)
+        for boxFirst in [false, true] {
+            var scene = PhysicsScene(name: "Partially overlapping faces")
+            scene.settings.collisionMargin = 0.001
+            scene.addBody(size: pad, density: 0, friction: 0.5, position: center)
+            let block = scene.addBody(size: 2 * half, density: 1, friction: 0.5, position: .zero, collisionEnabled: false)
+            scene.colliders.append(.init(body: block, meshSDF: field, friction: 0.5))
+            if !boxFirst { scene.colliders.reverse() }
+            let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            let points = contacts.map { 0.5 * ($0.pointA + $0.pointB) }
+            // One y bound comes from each body. Both z bounds come from the pad.
+            for y in [center.y - pad.y / 2, half.y] {
+                for z in [center.z - pad.z / 2, center.z + pad.z / 2] {
+                    let corner = F3(half.x - 0.0000025, y, z)
+                    XCTAssertTrue(points.contains { simd_distance($0, corner) < 0.00002 },
+                                  "Missing material corner at \(corner), contacts \(points)")
+                }
+            }
+        }
+    }
+
+    func testShallowBoxContactRetainsLoadedEdgeOfTiltedRidge() throws {
+        try CollisionTestSupport.requireMetal()
+        // A narrow ridge approaching a pad. Only the lower long edge has
+        // reached the face. The opposite edge is still within detection range.
+        let footprint = [F3(-0.003, -0.001, 0.00009), F3(0.003, -0.001, 0.00005),
+                         F3(0.003, 0.001, -0.00008), F3(-0.003, 0.001, -0.00005)]
+        let vertices = footprint + footprint.map { $0 + F3(0, 0, 0.012) }
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            faces += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        let ridge = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces),
+                                resolution: 32, padding: 0.004)
+        let rotation = CollisionTestSupport.rotation(0.31, F3(0, 0, 1))
+        for boxFirst in [false, true] {
+            var scene = PhysicsScene(name: "Approaching ridge")
+            scene.settings.collisionMargin = 0.004
+            scene.addBody(size: F3(0.0175, 0.0152, 0.0165), density: 0, friction: 0,
+                          position: F3(0, 0, -0.00825))
+            let body = scene.addBody(size: ridge.size, density: 1, friction: 0,
+                                     position: .zero, rotation: rotation, collisionEnabled: false)
+            scene.colliders.append(.init(body: body, meshSDF: ridge, friction: 0))
+            if !boxFirst { scene.colliders.reverse() }
+            let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            let engaged = contacts.filter { $0.depth > 1e-7 }
+            let points = engaged.map { rotation.inverse.act(0.5 * ($0.pointA + $0.pointB)) }
+            XCTAssertTrue(points.contains { $0.x < -0.002 && $0.y > 0 }, "Missing left end of loaded edge")
+            XCTAssertTrue(points.contains { $0.x > 0.002 && $0.y > 0 }, "Missing right end of loaded edge")
+            var area: Float = 0
+            for a in points {
+                for b in points {
+                    for c in points { area = max(area, 0.5 * abs(cross(b - a, c - a).z)) }
+                }
+            }
+            XCTAssertGreaterThan(area, 0.000001, "The touching patch requires three noncollinear supports")
+            XCTAssertGreaterThanOrEqual(engaged.map(\.depth).max() ?? 0, 0.000075)
+            XCTAssertLessThanOrEqual(contacts.count, collisionMaxContacts)
+        }
+    }
+
+    func testClosedSocketKeepsEndStopAndSideWallsInOnePair() throws {
+        try CollisionTestSupport.requireMetal()
+        // A square pocket whose walls and end stop are one closed mesh.
+        // Each wall interferes by 0.10 mm. The end face has 0.20 mm clearance.
+        let rings: [(Float, Float)] = [(0.04, -0.02), (0.04, 0.02), (0.015, 0.02), (0.015, -0.015)]
+        let vertices = rings.flatMap { r, z in
+            [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)]
+        }
+        var faces = [(0, 2, 1), (0, 3, 2), (12, 13, 14), (12, 14, 15)]
+        for ring in 0..<3 {
+            for i in 0..<4 {
+                let a = 4 * ring + i, b = 4 * ring + (i + 1) % 4
+                faces += [(a, b, b + 4), (a, b + 4, a + 4)]
+            }
+        }
+        let socket = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces),
+                                 resolution: 96, padding: 0.003)
+        let solid = try plates([0], half: F3(0.0151, 0.0151, 0.025))
+        try assertPocketContacts(socket: socket, slider: solid)
+        // The same end stop must support a shell whose centre lies in a hole.
+        let sleeve = try tube()
+        let scale = F3(0.0151 / 0.04, 0.0151 / 0.04, 0.025 / 0.02)
+        let hollow = try MeshSDF(mesh: .init(vertices: sleeve.vertices.map { $0 * scale }, normals: [],
+            triangles: sleeve.triangles.map { (Int($0.x), Int($0.y), Int($0.z)) }), resolution: 96, padding: 0.003)
+        try assertPocketContacts(socket: socket, slider: hollow)
+    }
+
+    private func assertPocketContacts(socket: MeshSDF, slider: MeshSDF) throws {
+        var scene = PhysicsScene(name: "Mesh pocket with an end stop")
+        scene.settings.collisionMargin = 0.0006
+        let fixed = scene.addBody(size: socket.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let moving = scene.addBody(size: slider.size, density: 1, friction: 0, position: F3(0, 0, 0.0102), collisionEnabled: false)
+        let fixedShape = SceneCollider(body: fixed, meshSDF: socket, friction: 0)
+        let movingShape = SceneCollider(body: moving, meshSDF: slider, friction: 0)
+        for reversed in [false, true] {
+            scene.colliders = reversed ? [movingShape, fixedShape] : [fixedShape, movingShape]
+            for rotation in [CollisionTestSupport.identity, CollisionTestSupport.rotation(0.71, F3(1, 2, 3))] {
+                for body in [fixed, moving] { scene.bodies[body].rotation = rotation }
+                for height: Float in [0.00995, 0.0102, 0.013] {
+                    scene.bodies[moving].position = rotation.act(F3(0, 0, height))
+                    let rows = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+                    let normals = rows.map { rotation.inverse.act(reversed ? -$0.normal : $0.normal) }
+                    let end = rows.indices.filter { normals[$0].z > 0.9 }
+                    if height <= 0.0102 {
+                        XCTAssertFalse(end.isEmpty, "The end stop disappeared between four touching walls")
+                        for row in end {
+                            let point = reversed ? rows[row].pointB : rows[row].pointA
+                            XCTAssertEqual(rotation.inverse.act(point).z, -0.015, accuracy: 0.00005)
+                        }
+                    } else {
+                        XCTAssertTrue(end.isEmpty, "The end stop is outside the detection margin")
+                    }
+                    if height < 0.010 {
+                        // The bottom is touching. It must carry an axial load over
+                        // a finite area with zero wall friction.
+                        let columns = end.map { row -> [Double] in
+                            let position = rotation.inverse.act(reversed ? rows[row].pointB : rows[row].pointA)
+                            return [1, Double(position.y / 0.015), Double(-position.x / 0.015)]
+                        }
+                        for moment in [[0.25, 0.0], [-0.25, 0.0], [0.0, 0.25], [0.0, -0.25]] {
+                            XCTAssertTrue(supports([1] + moment, using: columns), "end stop lost its support polygon")
+                        }
+                    }
+                    for axis in 0..<2 {
+                        // In the straight section away from the stop, two corner
+                        // reactions can also carry a side load.
+                        let minimumAlignment: Float = height <= 0.0102 ? 0.9 : 0.65
+                        XCTAssertTrue(normals.contains { $0[axis] > minimumAlignment })
+                        XCTAssertTrue(normals.contains { $0[axis] < -minimumAlignment })
+                    }
+                }
+            }
+        }
+    }
+
+    func testMeshPairRetainsSeparatedOpposingFlank() throws {
+        try CollisionTestSupport.requireMetal()
+        let fixture = try plates([-0.003, 0.024], half: F3(0.05, 0.05, 0.003))
+        let slider = try plates([0], half: F3(0.04, 0.04, 0.01))
+        var scene = PhysicsScene(name: "loaded mesh slider between two flanks")
+        scene.settings.collisionMargin = 0.004
+        let fixed = scene.addBody(size: fixture.size, density: 0, friction: 0.5,
+            position: .zero, collisionEnabled: false)
+        let moving = scene.addBody(size: slider.size, density: 1, friction: 0.5,
+            position: F3(0, 0, 0.009), collisionEnabled: false)
+        scene.colliders.append(SceneCollider(body: fixed, meshSDF: fixture, friction: 0.5))
+        scene.colliders.append(SceneCollider(body: moving, meshSDF: slider, friction: 0.5))
+
+        for offset: Float in [0, 0.07] {
+            // At partial overlap neither centre lies within the opposite local box.
+            for rotation in [CollisionTestSupport.identity, CollisionTestSupport.rotation(1.17, F3(1, 2, 3))] {
+                var entering = scene
+                entering.bodies[moving].position.x += offset
+                for body in [fixed, moving] {
+                    entering.bodies[body].position = rotation.act(entering.bodies[body].position)
+                    entering.bodies[body].rotation = rotation
+                }
+                let stream = try CollisionTestSupport.gpuContacts(entering)
+                let contacts = CollisionTestSupport.world(stream, scene: entering)
+                let axis = rotation.act(F3(0, 0, 1))
+                let tangent = rotation.act(F3(0, 1, 0))
+                for sign: Float in [-1, 1] {
+                    let support = contacts.filter { sign * simd_dot($0.normal, axis) > 0.99 }
+                        .map { simd_dot($0.pointA, tangent) }
+                    XCTAssertLessThan(support.min() ?? 0, -0.015, "missing negative moment arm for flank \(sign), offset \(offset)")
+                    XCTAssertGreaterThan(support.max() ?? 0, 0.015, "missing positive moment arm for flank \(sign), offset \(offset)")
+                }
+            }
+        }
+    }
+
+    func testTightShaftKeepsOpposingWallForcesAndTiltingMomentsInEightContacts() throws {
+        try CollisionTestSupport.requireMetal()
+        let sleeve = try tube()
+        let radius: Float = 0.0151
+        let vertices: [F3] = [-0.06 as Float, 0.06].flatMap { z in
+            [F3(-radius, -radius, z), F3(radius, -radius, z),
+             F3(radius, radius, z), F3(-radius, radius, z)]
+        }
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            faces += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        let shaft = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces),
+                                resolution: 96, padding: 0.003)
+        var scene = PhysicsScene(name: "four-sided guide")
+        scene.settings.collisionMargin = 0.0004
+        let fixed = scene.addBody(size: sleeve.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let moving = scene.addBody(size: shaft.size, density: 1, friction: 0, position: .zero, collisionEnabled: false)
+        scene.colliders.append(.init(body: fixed, meshSDF: sleeve, friction: 0))
+        scene.colliders.append(.init(body: moving, meshSDF: shaft, friction: 0))
+        let colliders = scene.colliders
+        for order in [colliders, Array(colliders.reversed())] {
+            scene.colliders = order
+            var baseline: Set<Int32>?
+            // A common rotation preserves the relative pose and the identity of each support.
+            for rotation in [CollisionTestSupport.identity, CollisionTestSupport.rotation(0.71, F3(1, 2, 3))] {
+                scene.bodies[fixed].rotation = rotation
+                scene.bodies[moving].rotation = rotation
+                let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+                let features = Set(contacts.map(\.feature))
+                if let baseline {
+                    XCTAssertEqual(features, baseline)
+                } else {
+                    baseline = features
+                }
+                XCTAssertLessThanOrEqual(contacts.count, 8)
+                XCTAssertEqual(features.count, contacts.count)
+                let columns = contacts.map { c -> [Double] in
+                    let n = rotation.inverse.act(c.normal)
+                    let m = rotation.inverse.act(cross(c.pointA, c.normal)) / 0.02
+                    XCTAssertEqual(n.z, 0, accuracy: 1e-4, "axial translation must remain free")
+                    return [n.x, n.y, m.x, m.y, m.z].map(Double.init)
+                }
+                for component in 0..<5 {
+                    for sign in [-1.0, 1.0] {
+                        var load = [Double](repeating: 0, count: 5)
+                        load[component] = sign
+                        XCTAssertTrue(supports(load, using: columns), "unsupported guide load \(load)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func threadedShell(collar: Bool, radius: Float, pitch: Float, clearance: Float) throws -> MeshSDF {
+        let angles = 32, layers = collar ? 24 : 48
+        var vertices: [F3] = [], triangles: [(Int, Int, Int)] = []
+        func quad(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+            triangles += [(a, b, c), (a, c, d)]
+        }
+        for layer in 0...layers {
+            let z = Float(layer - layers / 2) * pitch / 10
+            for side in 0..<2 {
+                for i in 0..<angles {
+                    let angle = Float(i) * 2 * .pi / Float(angles)
+                    let phase = z / pitch - angle / (2 * .pi)
+                    let thread = radius + 0.0015 * (abs(phase - round(phase)) * 4 - 1)
+                    let r = collar ? (side == 0 ? 0.016 : thread + clearance)
+                                   : (side == 0 ? thread : 0.005)
+                    vertices.append(F3(r * cos(angle), r * sin(angle), z))
+                }
+            }
+        }
+        for layer in 0...layers {
+            for i in 0..<angles {
+                let a = 2 * layer * angles + i, b = 2 * layer * angles + (i + 1) % angles
+                if layer < layers {
+                    quad(a, b, b + 2 * angles, a + 2 * angles)
+                    quad(b + angles, a + angles, a + 3 * angles, b + 3 * angles)
+                }
+                if layer == 0 { quad(b, a, a + angles, b + angles) }
+                if layer == layers { quad(a, b, b + angles, a + angles) }
+            }
+        }
+        return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles),
+                           resolution: 80, padding: 0.001)
+    }
+
+    // Contact normals on a threaded surface must sustain either sign of
+    // axial load with the corresponding moment about the axis. Opposite
+    // normal directions alone cannot certify this.
+    func testFittedMeshPairBalancesAxialLoadAndMoment() throws {
+        try CollisionTestSupport.requireMetal()
+        let radius: Float = 0.01, pitch: Float = 0.003
+
+        let pin = try threadedShell(collar: false, radius: radius, pitch: pitch, clearance: 0)
+        let ring = try threadedShell(collar: true, radius: radius, pitch: pitch, clearance: -0.0001)
+        var scene = PhysicsScene(name: "opposed helical flanks")
+        scene.settings.collisionMargin = 0.0005
+        let axle = scene.addBody(size: pin.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let slider = scene.addBody(size: ring.size, density: 1, friction: 0, position: .zero, collisionEnabled: false)
+        scene.colliders.append(.init(body: axle, meshSDF: pin, friction: 0))
+        scene.colliders.append(.init(body: slider, meshSDF: ring, friction: 0))
+        for phase: Float in [0, 0.87, 2.19] {
+            let rotation = CollisionTestSupport.rotation(phase, F3(1, 2, 3))
+            let center = F3(0.31, -0.25, 0.17)
+            scene.bodies[axle].position = center
+            scene.bodies[axle].rotation = rotation
+            scene.bodies[slider].rotation = rotation * Quat(angle: phase, axis: F3(0, 0, 1))
+            scene.bodies[slider].position = center + rotation.act(F3(0, 0, pitch * phase / (2 * .pi)))
+            let stream = try CollisionTestSupport.gpuContacts(scene)
+            let contacts = CollisionTestSupport.world(stream, scene: scene).filter { $0.depth >= -0.0001 }
+            let columns = contacts.map { c -> [Double] in
+                let n = rotation.inverse.act(c.normal)
+                let m = cross(rotation.inverse.act(c.pointA - center), n) / radius
+                return [n.x, n.y, n.z, m.x, m.y, m.z].map(Double.init)
+            }
+            for sign: Double in [-1, 1] {
+                let load = [0, 0, sign, 0, 0, -sign * Double(pitch / (2 * .pi * radius))]
+                XCTAssertTrue(supports(load, using: columns), "missing balanced load \(sign) at phase \(phase)")
+            }
+        }
+    }
+
+    /// A collar with backlash can be driven across its clearance by another
+    /// contact after narrow phase. Test the current manifold against the
+    /// original field for translations in either direction while it turns.
+    func testThreadFlanksResistOffAxisMotionAcrossClearance() throws {
+        try CollisionTestSupport.requireMetal()
+        let pitch: Float = 0.003, radius: Float = 0.01
+        let pin = try threadedShell(collar: false, radius: radius, pitch: pitch, clearance: 0)
+        let ring = try threadedShell(collar: true, radius: radius, pitch: pitch, clearance: 0.00025)
+        var scene = PhysicsScene(name: "Threaded collar with radial play")
+        scene.settings.dt = 0.01
+        scene.settings.collisionMargin = 0.001
+        let axle = scene.addBody(size: pin.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+        let collar = scene.addBody(size: ring.size, density: 1, friction: 0, position: .zero, collisionEnabled: false)
+        scene.colliders = [.init(body: axle, meshSDF: pin, friction: 0), .init(body: collar, meshSDF: ring, friction: 0)]
+        scene.bodies[collar].velocity = F3(-0.003, 0.002, 0.0009)
+        scene.bodies[collar].angularVelocity = F3(-1.6, -0.78, -9.05)
+        let spin = Quat(angle: -0.12, axis: F3(0, 0, 1))
+        let tolerance = max(pin.voxelSize, ring.voxelSize)
+        var exercised = 0
+        for phase: Float in [0.23, 0.87, 1.51, 2.19, 2.83, 3.47, 4.11, 4.75, 5.39, 6.03] {
+            let turn = Quat(angle: phase, axis: F3(0, 0, 1))
+            let origin = F3(0.00013, -0.00009, pitch * (1.5 + phase / (2 * .pi)))
+            scene.bodies[collar].position = origin
+            scene.bodies[collar].rotation = turn
+            let contacts = try CollisionTestSupport.world(CollisionTestSupport.gpuContacts(scene), scene: scene)
+            for i in 0..<8 {
+                let angle = Float(i) * .pi / 4
+                let travel = F3(0.0012 * cos(angle), 0.0012 * sin(angle), i.isMultiple(of: 2) ? 0.0008 : -0.0008)
+                // Move the material samples to the proposed pose and query the
+                // opposing field directly, independently of contact reduction.
+                let rotation = spin * turn
+                var measured: Float = 0
+                for x in ring.surface {
+                    let point = origin + travel + rotation.act(x + ring.center) - pin.center
+                    if let field = pin.sample(point) { measured = max(measured, -field.distance) }
+                }
+                for x in pin.surface {
+                    let point = rotation.inverse.act(x + pin.center - origin - travel) - ring.center
+                    if let field = ring.sample(point) { measured = max(measured, -field.distance) }
+                }
+                guard measured > 2 * tolerance else { continue }
+                exercised += 1
+                let predicted = contacts.map { row -> Float in
+                    let movingB = row.shapeB == 1
+                    let arm = (movingB ? row.pointB : row.pointA) - origin
+                    let displacement = travel + spin.act(arm) - arm
+                    return row.depth - simd_dot(movingB ? row.normal : -row.normal, displacement)
+                }.max() ?? 0
+                XCTAssertGreaterThan(predicted, tolerance, "phase \(phase), motion \(i), field overlap \(measured), retained \(predicted)")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(exercised, 32)
+    }
+
+    // A feasible nonnegative load has a basic solution with at most as many
+    // contacts as independent load components. Enumerate those bases and
+    // require a bounded total normal load, ruling out cancellation of
+    // arbitrarily large forces in an ill-conditioned manifold.
+    private func supports(_ load: [Double], using columns: [[Double]]) -> Bool {
+        let dimension = load.count
+        guard (dimension...collisionMaxContacts).contains(columns.count) else { return false }
+        for mask in 0..<(1 << columns.count) where mask.nonzeroBitCount == dimension {
+            let basis = columns.indices.filter { mask & (1 << $0) != 0 }
+            var rows = load.indices.map { i in basis.map { columns[$0][i] } + [load[i]] }
+            var singular = false
+            for i in load.indices {
+                let pivot = (i..<dimension).max { abs(rows[$0][i]) < abs(rows[$1][i]) }!
+                if abs(rows[pivot][i]) < 1e-7 { singular = true; break }
+                rows.swapAt(i, pivot)
+                let diagonal = rows[i][i]
+                for j in i...dimension { rows[i][j] /= diagonal }
+                for k in load.indices where k != i {
+                    let scale = rows[k][i]
+                    for j in i...dimension { rows[k][j] -= scale * rows[i][j] }
+                }
+            }
+            if !singular && rows.allSatisfy({ $0[dimension] >= -1e-6 }) && rows.reduce(0, { $0 + $1[dimension] }) < 20 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func testThinPlateContactPushesTowardsTheExposedSurface() throws {
+        try CollisionTestSupport.requireMetal()
+        let sheet = try plates([0], half: F3(0.010, 0.011, 0.0005))
+        let foot = try plates([0], half: F3(0.005, 0.005, 0.002))
+        for reversed in [false, true] {
+            var scene = PhysicsScene(name: "Press against a thin sheet")
+            scene.settings.collisionMargin = 0.0002
+            let plate = scene.addBody(size: sheet.size, density: 0, friction: 0, position: .zero,
+                                      collisionEnabled: false)
+            let tool = scene.addBody(size: foot.size, density: 1, friction: 0, position: F3(0.001, 0, 0.0018),
+                                     collisionEnabled: false)
+            scene.colliders.append(.init(body: plate, meshSDF: sheet, friction: 0))
+            scene.colliders.append(.init(body: tool, meshSDF: foot, friction: 0))
+            if reversed { scene.colliders.reverse() }
+            let hits = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+            let entering = hits.filter { $0.depth > 0.0001 }
+            let normals = entering.map { scene.colliders[Int($0.shapeB)].body == tool ? $0.normal.z : -$0.normal.z }
+            XCTAssertTrue(normals.contains { $0 > 0.9 })
+            XCTAssertFalse(normals.contains { $0 < -0.9 }, "An inward-facing sample reversed the contact normal: \(normals)")
+        }
+    }
+}

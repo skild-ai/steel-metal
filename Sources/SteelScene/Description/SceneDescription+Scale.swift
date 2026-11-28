@@ -24,6 +24,7 @@ extension SceneDescription {
             case let .ellipsoid(r): return .ellipsoid(radii: r * s)
             case let .cone(r, h): return .cone(radius: r * s, halfLength: h * s)
             case .convexHull(let h): return .convexHull(hull(h))
+            case let .meshSDF(field): return .meshSDF(field.scaled(by: Float(s)))
             case .rectangularPlane(let h): return .rectangularPlane(halfExtents: h * s)
             case .plane: return .plane
             }

@@ -99,12 +99,14 @@ public final class RigidContactCPUProducer {
         exported.reserveCapacity(scene.colliders.count * 4)
         contacts.reserveCapacity(8)
 
+        let hasSDF = scene.colliders.contains { $0.meshSDF != nil && $0.collisionEnabled }
         for (shapeIndex, collider) in scene.colliders.enumerated()
         where collider.collisionEnabled && policy.participates(shapeIndex) {
-            proxies.append(
-                Proxy(
-                    shapeIndex: shapeIndex, collider: collider,
-                    geometry: CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)))
+            var geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
+            if hasSDF && geometry.meshSDF == nil && !geometry.hasConvexHull && !geometry.isInfinitePlane {
+                geometry.sdfSamples = sdfPrimitiveSamples(collider.shape, size: collider.size)
+            }
+            proxies.append(Proxy(shapeIndex: shapeIndex, collider: collider, geometry: geometry))
         }
     }
 
@@ -311,27 +313,27 @@ public final class RigidContactCPUProducer {
                 let ownerB = b.collider.body
                 contacts.removeAll(keepingCapacity: true)
                 let baseGap = (a.collider.contactGap ?? contactMargin / 2) + (b.collider.contactGap ?? contactMargin / 2)
+                let margin = max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin)
                 let count: Int
-                switch CPUNarrowPhase.collideColliders(
-                    assets: scene.convexAssets,
-                    bodyA: owner(ownerA), colliderA: a.geometry,
-                    bodyB: owner(ownerB), colliderB: b.geometry,
-                    margin: max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin),
-                    &contacts, &basis)
-                {
-                case .success(let value):
-                    count = value
-                case .failure(let failure):
-                    throw ProducerError.convexQuery(
-                        colliderA: a.shapeIndex, colliderB: b.shapeIndex,
-                        failure: failure)
+                if a.geometry.meshSDF != nil || b.geometry.meshSDF != nil {
+                    CPUNarrowPhase.collideMeshSDF(
+                        a.geometry, owner(ownerA), b.geometry, owner(ownerB),
+                        margin: margin, assets: scene.convexAssets, contacts: &contacts)
+                    count = contacts.count
+                } else {
+                    switch CPUNarrowPhase.collideColliders(
+                        assets: scene.convexAssets,
+                        bodyA: owner(ownerA), colliderA: a.geometry,
+                        bodyB: owner(ownerB), colliderB: b.geometry,
+                        margin: margin, &contacts, &basis) {
+                    case .success(let value):
+                        count = value
+                    case .failure(let failure):
+                        throw ProducerError.convexQuery(
+                            colliderA: a.shapeIndex, colliderB: b.shapeIndex, failure: failure)
+                    }
                 }
                 guard count > 0 else { continue }
-                let normal = -basis.0
-                let normalLengthSquared = simd_length_squared(normal)
-                guard normalLengthSquared.isFinite, normalLengthSquared > 1e-12 else {
-                    throw ProducerError.invalidContactNormal(shapeA: a.shapeIndex, shapeB: b.shapeIndex)
-                }
                 let identity = try layout.map(a.shapeIndex, b.shapeIndex, pair: pairIndex)
                 pairIndex += 1
 
@@ -345,6 +347,11 @@ public final class RigidContactCPUProducer {
                     a.collider.restitution, b.collider.restitution)
                 let radiusA = a.geometry.contactCoreRadius, radiusB = b.geometry.contactCoreRadius
                 for contact in contacts.prefix(count) {
+                    let normal = contact.normalAB ?? -basis.0
+                    let normalLengthSquared = simd_length_squared(normal)
+                    guard normalLengthSquared.isFinite, normalLengthSquared > 1e-12 else {
+                        throw ProducerError.invalidContactNormal(shapeA: a.shapeIndex, shapeB: b.shapeIndex)
+                    }
                     let surfaceA = witnessWorld(contact.rA, proxy: a), surfaceB = witnessWorld(contact.rB, proxy: b)
                     let worldA = surfaceA + normal * a.collider.surfaceMargin
                     let worldB = surfaceB - normal * b.collider.surfaceMargin

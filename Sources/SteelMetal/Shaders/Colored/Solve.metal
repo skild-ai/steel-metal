@@ -1661,6 +1661,16 @@ struct Solve {
     }
 
     // Returns whether any row changed the joint rates.
+    float bounded_drive_impulse(uint d, float q, float rate, float old, float4 drive, float inverse) const {
+        const float dt = params.dt;
+        const float ca = dt * (dt * drive.y + drive.z);
+        const float x = 1.f / (1.f + ca * inverse);
+        const float bias = x * dt * drive.z * links.art[A_TGTV + d]
+                         + drive.y * x * dt * (links.art[A_TGT + d] - q);
+        const float bound = drive.w > 0.f ? dt * drive.w : 1.e20f;
+        return clamp(old * (1.f - x) - x * ca * rate + bias, -bound, bound);
+    }
+
     bool solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
         bool changed = false;
         device float* art = links.art;
@@ -1679,12 +1689,8 @@ struct Solve {
         if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
             const float q = art[A_Q + links.link_coordinate(link) + r];
             const float advanced = velocity_pass ? dt * art[A_SNAP + NB * 8u + d] : 0.0f;
-            const float ca = dt * (dt * drive.y + drive.z);
-            const float x = 1.0f / (1.0f + ca * inverse_inertia);
-            const float bias = x * dt * drive.z * art[A_TGTV + d] + drive.y * x * dt * (art[A_TGT + d] - q - advanced);
-            const float bound = drive.w > 0 ? drive.w * dt : 1e20f;
             const float old = art[A_DRV + d];
-            const float impulse = clamp(old * (1.0f - x) - x * ca * joint_rate[d] + bias, -bound, bound);
+            const float impulse = bounded_drive_impulse(d, q + advanced, joint_rate[d], old, drive, inverse_inertia);
             if (impulse != old) {
                 art[A_DRV + d] = impulse;
                 apply_dof_impulse(a, d, impulse - old);
@@ -2019,6 +2025,819 @@ struct Solve {
             }
         }
     }
+#if HAS_MESH_SDF
+    // Refine the normal impulses of a free body against its fixed supports
+    // after the sweep has applied the other bodies' loads. Each active row is
+    // a real unilateral contact; its lever arm enters the full spatial response.
+    // The small diagonal regularizer resolves nearly dependent contact normals.
+    // The normal load sets the radii of the sliding, spin and rolling disks.
+    // Project onto their intersection. A contact couple divided by the lever
+    // arm has force units, so the squared displacement has consistent units.
+    void project_contact_friction(thread float3& force, thread float3& couple,
+                                  float3 friction, float radius) const {
+        const float3 magnitude(length(force.yz), abs(couple.x) / radius, length(couple.yz) / radius);
+        const float3 slope(friction.x, friction.y / radius, friction.z / radius);
+        float load = max(0.f, force.x);
+        bool3 constrained = magnitude > slope * load;
+        // The derivative is affine between disk breakpoints. Each disk can
+        // become inactive once as the common load grows.
+        for (uint i = 0; i < 4u; ++i) {
+            const float3 active = select(float3(0.f), slope, constrained);
+            load = max(0.f, (force.x + dot(magnitude, active)) / (1.f + dot(active, active)));
+            const bool3 next = magnitude > slope * load;
+            if (all(next == constrained)) break;
+            constrained = next;
+        }
+        force.x = load;
+        if (magnitude.x > 0.f) force.yz *= min(1.f, friction.x * load / magnitude.x);
+        couple.x = clamp(couple.x, -friction.y * load, friction.y * load);
+        if (magnitude.z > 0.f) couple.yz *= min(1.f, slope.z * load / magnitude.z);
+    }
+
+    // Map a change in the row's normal, tangent and angular impulses to the
+    // moving body's velocity. Normal and friction anchors may be distinct.
+    Twist fitted_wrench_response(Side body, float sign, uint o, float3 arm, float3 frictionArm,
+                                 float3 force, float3 couple) const {
+        const float3 n = sign * rows[o].xyz, t1 = sign * rows[o + 1u].xyz, t2 = sign * rows[o + 2u].xyz;
+        const float3 normal = force.x * n, tangent = force.y * t1 + force.z * t2;
+        return answer(body, 0, normal + tangent,
+                      cross(arm, normal) + cross(frictionArm, tangent) + couple.x * n + couple.y * t1 + couple.z * t2);
+    }
+
+    // The twelve twist columns are positive and negative translation and rotation.
+    // Column 12 scales geometric recovery, column 13 is the right hand side.
+    // Slack variables start as the basis. Bland's tie break handles coincident faces.
+    float compatible_repair_fraction(thread float (&tableau)[34][14],
+                                     thread uint* basis,
+                                     thread uint* variables,
+                                     uint count) const {
+        const uint limit = count, objective = count + 1u;
+        tableau[limit][12] = 1.f;
+        tableau[limit][13] = 1.f;
+        basis[limit] = 13u + limit;
+        tableau[objective][12] = -1.f;
+
+        for (uint iteration = 0; iteration < 96u; ++iteration) {
+            uint entering = 13u;
+            for (uint k = 0; k < 13u; ++k)
+                if (tableau[objective][k] < -1.e-6f && (entering == 13u || variables[k] < variables[entering]))
+                    entering = k;
+            if (entering == 13u)
+                return clamp(tableau[objective][13], 0.f, 1.f);
+            uint leaving = objective;
+            float bound = FLT_MAX;
+            for (uint i = 0; i <= limit; ++i) {
+                if (tableau[i][entering] <= 2.e-6f)
+                    continue;
+                const float candidate = max(0.f, tableau[i][13]) / tableau[i][entering];
+                if (candidate < bound - 1.e-7f
+                    || (abs(candidate - bound) <= 1.e-7f && (leaving == objective || basis[i] < basis[leaving]))) {
+                    leaving = i;
+                    bound = candidate;
+                }
+            }
+            if (leaving == objective)
+                return 0.f;
+            const float pivot = tableau[leaving][entering];
+            for (uint k = 0; k < 14u; ++k)
+                tableau[leaving][k] /= pivot;
+            tableau[leaving][entering] = 1.f / pivot;
+            for (uint i = 0; i <= objective; ++i) {
+                if (i == leaving)
+                    continue;
+                const float factor = tableau[i][entering];
+                for (uint k = 0; k < 14u; ++k)
+                    if (k != entering)
+                        tableau[i][k] -= factor * tableau[leaving][k];
+                tableau[i][entering] = -factor * tableau[leaving][entering];
+            }
+            uint old = variables[entering];
+            variables[entering] = basis[leaving];
+            basis[leaving] = old;
+        }
+        return 0.f;
+    }
+
+    // Compute the largest fraction of the requested position repair that one
+    // relative rigid twist can provide. A positive gap keeps its ordinary
+    // approach allowance, and an overlapping witness can never close faster.
+    // Force, friction, impacts and geometric separations are left intact.
+    void compatible_position_repair(uint worker) {
+        if (COMPL || ADHESION)
+            return;
+        for (uint unit = worker; unit < shared_pair.x; unit += solve_threads) {
+            const uint start = load(&schedule[S_USTART + unit]), rowCount = load(&schedule[S_USIZE + unit]);
+            if (rowCount < 3u || rowCount > 32u)
+                continue;
+            const uint ids = load(&schedule[S_UKEY + unit]);
+            const int a = int(ids & 65535u) - 1, b = int(ids >> 16) - 1;
+            const Bodies table = bodies();
+            const bool onA = !table.is_fixed(a);
+            if (!table.is_fixed(onA ? b : a) || table.kind(onA ? a : b) != body_free)
+                continue;
+            uint rowOffsets[32], count = 0;
+            float maxRecovery = 0.f, radius = 0.f;
+            bool sampled = false;
+            float3 average = 0.f, centroid = 0.f;
+            for (uint j = 0; j < rowCount; ++j) {
+                const uint o = (start + j) * ROWS;
+                if (rows[o].w <= 0.f || rows[o + 1].w == inert_bias || rows[o + 6].w >= 1.e29f)
+                    continue;
+                sampled |= (load(&schedule[S_ENCLOSED + start + j]) & mesh_contact_sampled) != 0u;
+                const float3 n = rows[o].xyz;
+                average += n;
+                centroid += rows[o + (onA ? 3u : 4u)].xyz;
+                maxRecovery = max(maxRecovery, -rows[o + 1].w);
+                rowOffsets[count++] = o;
+            }
+            if (!sampled || count < 3u || maxRecovery < 1.e-7f)
+                continue;
+            centroid /= float(count);
+            bool opposed = false;
+            for (uint i = 0; i < count; ++i) {
+                const uint o = rowOffsets[i];
+                opposed |= dot(rows[o].xyz, average) <= 0.f;
+                radius = max(radius, length(rows[o + (onA ? 3u : 4u)].xyz - centroid));
+            }
+            if (!opposed)
+                continue;
+            float tableau[34][14] = {};
+            uint basis[33], variables[13];
+            for (uint k = 0; k < 13; ++k)
+                variables[k] = k;
+            for (uint i = 0; i < count; ++i) {
+                const uint o = rowOffsets[i];
+                const float3 n = rows[o].xyz;
+                const float3 moment = cross(rows[o + (onA ? 3u : 4u)].xyz - centroid, n) / max(radius, 1.e-6f);
+                const float bias = rows[o + 1].w / maxRecovery;
+                for (uint k = 0; k < 3u; ++k) {
+                    tableau[i][k] = -n[k];
+                    tableau[i][3u + k] = -moment[k];
+                    tableau[i][6u + k] = n[k];
+                    tableau[i][9u + k] = moment[k];
+                }
+                tableau[i][12] = max(0.f, -bias);
+                tableau[i][13] = max(0.f, bias);
+                basis[i] = 13u + i;
+            }
+            float fraction = compatible_repair_fraction(tableau, basis, variables, count);
+            // Nearly parallel constraints can lose rank during pivoting. Check
+            // the actual twist against the original rows before using the
+            // objective value as a feasible separation rate.
+            float primal[13] = {};
+            for (uint i = 0; i <= count; ++i)
+                if (basis[i] < 13u) primal[basis[i]] = tableau[i][13];
+            const float3 translation(primal[0] - primal[6], primal[1] - primal[7], primal[2] - primal[8]);
+            const float3 rotation(primal[3] - primal[9], primal[4] - primal[10], primal[5] - primal[11]);
+            for (uint i = 0; i < count && fraction > 0.f; ++i) {
+                const uint o = rowOffsets[i];
+                const float3 lever = (rows[o + (onA ? 3u : 4u)].xyz - centroid) / max(radius, 1.e-6f);
+                const float achieved = dot(rows[o].xyz, translation + cross(rotation, lever));
+                const float bias = rows[o + 1u].w / maxRecovery;
+                if (!isfinite(achieved) || achieved + max(0.f, bias) < -1.e-5f)
+                    fraction = 0.f;
+                else if (bias < 0.f)
+                    fraction = min(fraction, max(0.f, achieved / -bias));
+            }
+            for (uint i = 0; i < count; ++i) {
+                const uint o = rowOffsets[i];
+                if (rows[o + 1u].w < 0.f)
+                    rows[o + 1u].w *= fraction;
+            }
+        }
+    }
+
+    // Row drives start cold. Their impulses are absent from the free velocity
+    // used to assess contact history. Predict their work on the contact wrench
+    // using the same bounded drive law and coupled articulation response.
+    float fitted_drive_work(uint4 info, thread const float* generalized) const {
+        float rate[NDA + 1u];
+        for (uint i = 0; i < info.w; ++i) rate[i] = joint_rate[info.z + i];
+        float work = 0.f;
+        for (uint i = 0; i < info.w; ++i) {
+            const uint d = info.z + i;
+            const float4 drive = links.dof_drive(d);
+            if (!links.dof_drives_as_row(d) || (drive.y <= 0.f && drive.z <= 0.f)) continue;
+            const uint link = uint(links.dof_limit(d).w);
+            const uint coord = links.link_coordinate(link) + d - links.link_dof(link);
+            const float inverse = max(links.art[A_HINV + d], 1.e-12f);
+            const float impulse = bounded_drive_impulse(d, links.art[A_Q + coord], rate[i], 0.f, drive, inverse);
+            for (uint j = 0; j < info.w; ++j) {
+                const float change = joint_response[d * NDA + j] * impulse;
+                rate[j] += change;
+                work += generalized[j] * change;
+            }
+        }
+        return work;
+    }
+
+    // A change of supporting features can leave only one side of a balanced
+    // fitted contact in the history table. Test the surviving wrench against
+    // the free body's kinetic energy before applying it. Other contacts can
+    // still load the fit, and moving supports can supply work.
+    void condition_fitted_history(uint worker) {
+        if (params.warm_scale == 0.f || PATCH || TORS || FMODE || COMPL || ADHESION)
+            return;
+        const Bodies table = bodies();
+        const uint units = shared_pair.x;
+        for (uint body = worker; body < NB; body += solve_threads) {
+            const uint start = load(&schedule[S_ENCLOSED_FIRST + body]);
+            const uint end = min(units, load(&schedule[S_ENCLOSED_END + body]));
+            const int tree = supported_tree(body, units);
+            const bool cluster = tree >= 0 || tree == fixedSupports;
+            if (!cluster && start >= end)
+                continue;
+            const uint4 info = tree >= 0 ? links.articulation(uint(tree)) : uint4(0);
+            float generalized[3u * NDA + 1u] = {};
+            float3 force = 0.f, torque = 0.f, externalForce = 0.f, externalTorque = 0.f;
+            float targetWork = 0.f;
+            for (uint unit = 0; unit < units; ++unit) {
+                const uint pair = load(&schedule[S_UKEY + unit]);
+                const int a = int(pair & 65535u) - 1, b = int(pair >> 16u) - 1;
+                const bool onB = b == int(body);
+                if (!onB && a != int(body))
+                    continue;
+                const int other = onB ? a : b;
+                const Twist surface = twist(other);
+                const uint first = load(&schedule[S_USTART + unit]);
+                const uint last = first + load(&schedule[S_USIZE + unit]);
+                for (uint i = first; i < last; ++i) {
+                    const uint o = i * ROWS;
+                    if (rows[o].w <= 0.f || rows[o + 1u].w == inert_bias)
+                        continue;
+                    const float3 lambda = rows[o + 6u].xyz;
+                    const float sign = onB ? 1.f : -1.f;
+                    const float3 n = sign * rows[o].xyz, t1 = sign * rows[o + 1u].xyz, t2 = sign * rows[o + 2u].xyz;
+                    const float3 push = lambda.x * n, slide = lambda.y * t1 + lambda.z * t2;
+                    const float3 arm = rows[o + (onB ? 4u : 3u)].xyz;
+                    const float3 lever = EXTRA ? rows[o + PO + (onB ? 1u : 0u)].xyz : arm;
+                    const float3 moment = cross(arm, push) + cross(lever, slide);
+                    if ((cluster || (table.is_fixed(other) && (load(&schedule[S_ENCLOSED + i]) & mesh_contact_support)))
+                        && rows[o + 6u].w < 1.e29f) {
+                        const float3 armOther = rows[o + (onB ? 3u : 4u)].xyz;
+                        const float3 leverOther = EXTRA ? rows[o + PO + (onB ? 0u : 1u)].xyz : armOther;
+                        if (cluster && !table.is_fixed(other)) {
+                            const uint link = uint(table.link(other));
+                            const float3 com = poses[P_BODY + 2u * uint(other)].xyz;
+                            links.add_point_jacobian(link, com + armOther, -1.f, push, float3(0), float3(0), info.z,
+                                                     generalized);
+                            links.add_point_jacobian(link, com + leverOther, -1.f, slide, float3(0), float3(0), info.z,
+                                                     generalized);
+                        }
+                        force += push + slide;
+                        torque += moment;
+                        targetWork += dot(surface.linear, push + slide)
+                                    + dot(surface.angular, cross(armOther, push) + cross(leverOther, slide))
+                                    - lambda.x * rows[o + 1u].w;
+                    } else {
+                        externalForce += push + slide;
+                        externalTorque += moment;
+                    }
+                }
+            }
+            const Side moving = side(int(body), -1, not_shared, 1.f);
+            const Twist initial = twist(int(body));
+            const Twist external = answer(moving, 0u, externalForce, externalTorque);
+            const Twist delta = answer(moving, 0u, force, torque);
+            float linear = dot(force, initial.linear + external.linear)
+                               + dot(torque, initial.angular + external.angular) - targetWork;
+            float quadratic = dot(force, delta.linear) + dot(torque, delta.angular);
+            // The opposite impulse also changes the mobile tree's kinetic energy.
+            for (uint i = 0; i < info.w; ++i)
+                for (uint j = 0; j < info.w; ++j)
+                    quadratic += generalized[i] * joint_response[(info.z + i) * NDA + j] * generalized[j];
+            if (info.w > 0u) linear += fitted_drive_work(info, generalized);
+            if (linear + .5f * quadratic <= 0.f) continue;
+            const float scale = quadratic > 0.f ? clamp(-linear / quadratic, 0.f, 1.f) : 0.f;
+            for (uint unit = cluster ? 0u : start; unit < (cluster ? units : end); ++unit) {
+                const uint pair = load(&schedule[S_UKEY + unit]);
+                const int a = int(pair & 65535u) - 1, b = int(pair >> 16u) - 1;
+                if (a != int(body) && b != int(body)) continue;
+                const int other = a == int(body) ? b : a;
+                if (!cluster && !table.is_fixed(other)) continue;
+                const uint first = load(&schedule[S_USTART + unit]);
+                const uint last = first + load(&schedule[S_USIZE + unit]);
+                for (uint i = first; i < last; ++i) {
+                    const uint o = i * ROWS;
+                    if ((cluster || (load(&schedule[S_ENCLOSED + i]) & mesh_contact_support)) && rows[o + 6u].w < 1.e29f)
+                        rows[o + 6u].xyz *= scale;
+                }
+            }
+        }
+    }
+
+    void solve_enclosed_contacts(uint worker, uint units) {
+        const Bodies table = bodies();
+        for (uint body = worker; body < NB; body += solve_threads) {
+            const uint firstUnit = load(&schedule[S_ENCLOSED_FIRST + body]);
+            const uint endUnit = min(units, load(&schedule[S_ENCLOSED_END + body]));
+            if (firstUnit >= endUnit) continue;
+            constexpr uint maxRows = 192;
+            uint order[maxRows], count = 0;
+            float3 normals[maxRows], moments[maxRows];
+            float rhs[maxRows];
+            bool overflow = false, curved = false, planar = true, enclosed = false;
+            const Twist initial = twist(int(body));
+            const Side movingSide = side(int(body), -1, not_shared, 1.f);
+            for (uint u = firstUnit; u < endUnit; ++u) {
+                const uint ids = load(&schedule[S_UKEY + u]);
+                int a = int(ids & 65535u) - 1, b = int(ids >> 16) - 1;
+                bool A = a == int(body);
+                if (!A && b != int(body))
+                    continue;
+                if (!table.is_fixed(A ? b : a))
+                    continue;
+                const Twist other = twist(A ? b : a);
+                const uint first = load(&schedule[S_USTART + u]), nr = load(&schedule[S_USIZE + u]);
+                for (uint i = first; i < first + nr; ++i) {
+                    const uint o = i * ROWS;
+                    const uint support = load(&schedule[S_ENCLOSED + i]) & mesh_contact_support;
+                    if (rows[o].w <= 0 || rows[o + 1].w == inert_bias || !support)
+                        continue;
+                    // Leave compliant, adhesive and restituting rows to their own constitutive laws.
+                    if ((COMPL && rows[o + CO].x > 0) || rows[o + 6u].w >= 1.e29f)
+                        continue;
+#if ADHESION
+                    if (row_adhesive_pull(rows, o) > 0)
+                        continue;
+#endif
+                    if (count == maxRows) {
+                        overflow = true;
+                        break;
+                    }
+                    const float3 normal = rows[o].xyz * (A ? -1.f : 1.f);
+                    enclosed |= (support & mesh_contact_enclosed) != 0u;
+                    planar &= (support & mesh_contact_planar) != 0u
+                              && (!count || dot(normal, normals[0]) >= 1.f - 8.f * FLT_EPSILON);
+                    const float3 arm = rows[o + (A ? 3u : 4u)].xyz, otherArm = rows[o + (A ? 4u : 3u)].xyz;
+                    if (count > 0u && dot(normal, normals[0]) < .55f)
+                        curved = true;
+                    order[count] = i;
+                    normals[count] = normal;
+                    moments[count] = cross(arm, normal);
+                    // Reuse the bias prepared for this normal constraint.
+                    rhs[count] = dot(normal, initial.linear - other.linear - cross(other.angular, otherArm))
+                                 + dot(moments[count], initial.angular)
+                                 + rows[o + 1u].w;
+                    ++count;
+                }
+            }
+            if (overflow || (!planar && !(enclosed && curved)) || count < 2)
+                continue;
+            Twist warmResponse = {float3(0), float3(0)};
+            for (uint j = 0; j < count; ++j) {
+                float lambda = rows[order[j] * ROWS + 6u].x;
+                const Twist resp = answer(movingSide, 0, normals[j], moments[j]);
+                warmResponse.linear += lambda * resp.linear;
+                warmResponse.angular += lambda * resp.angular;
+            }
+            for (uint j = 0; j < count; ++j)
+                rhs[j] -= dot(normals[j], warmResponse.linear) + dot(moments[j], warmResponse.angular);
+            constexpr uint maxActive = 12;
+            uint active[maxActive];
+            float impulse[maxActive];
+            Twist responses[maxActive];
+            uint activeCount = 0, factored = 0;
+            float factor[maxActive * maxActive];
+            Twist correction = {float3(0), float3(0)};
+            bool converged = false;
+            for (uint outer = 0; outer < 28; ++outer) {
+                // For nearly parallel rows, angular support is determined by small
+                // differences in point velocity. A coarse residual leaves a finite
+                // torque on a resting body even when its COM has stopped falling.
+                float violation = 0.f;
+                uint entering = count;
+                for (uint j = 0; j < count; ++j) {
+                    float residual = rhs[j] + dot(normals[j], correction.linear) + dot(moments[j], correction.angular);
+                    const bool flat = (load(&schedule[S_ENCLOSED + order[j]]) & mesh_contact_planar) != 0u;
+                    const float tolerance = flat ? 1.e-7f : 1.e-4f;
+                    if (residual >= -tolerance || residual >= violation)
+                        continue;
+                    bool present = false;
+                    for (uint i = 0; i < activeCount; ++i)
+                        present |= (active[i] == j);
+                    if (!present) {
+                        violation = residual;
+                        entering = j;
+                    }
+                }
+                if (entering == count) {
+                    converged = true;
+                    break;
+                }
+                if (activeCount == maxActive) break;
+                active[activeCount] = entering;
+                impulse[activeCount] = 0;
+                responses[activeCount++] = answer(movingSide, 0, normals[entering], moments[entering]);
+                for (uint inner = 0; inner < maxActive; ++inner) {
+                    // Extending the active set leaves its leading Cholesky factor intact.
+                    for (uint i = factored; i < activeCount; ++i) {
+                        uint row = active[i];
+                        for (uint j = 0; j <= i; ++j) {
+                            float h = dot(normals[row], responses[j].linear) + dot(moments[row], responses[j].angular);
+                            if (i == j) {
+                                const bool flat = (load(&schedule[S_ENCLOSED + order[row]]) & mesh_contact_planar) != 0u;
+                                h *= flat ? 1.00001f : 1.005f;
+                            }
+                            for (uint l = 0; l < j; ++l)
+                                h -= factor[i * maxActive + l] * factor[j * maxActive + l];
+                            factor[i * maxActive + j] = i == j ? sqrt(max(h, 1.e-12f)) : h / factor[j * maxActive + j];
+                        }
+                    }
+                    factored = activeCount;
+                    float x[maxActive];
+                    for (uint i = 0; i < activeCount; ++i) {
+                        float h = -rhs[active[i]];
+                        for (uint j = 0; j < i; ++j)
+                            h -= factor[i * maxActive + j] * x[j];
+                        x[i] = h / factor[i * maxActive + i];
+                    }
+                    uint leaving = activeCount;
+                    float alpha = 1.f;
+                    for (int i = int(activeCount) - 1; i >= 0; --i) {
+                        float h = x[i];
+                        for (uint j = i + 1; j < activeCount; ++j)
+                            h -= factor[j * maxActive + i] * x[j];
+                        x[i] = h / factor[i * maxActive + i];
+                        if (x[i] < 0) {
+                            float step = impulse[i] / (impulse[i] - x[i]);
+                            if (step <= alpha) {
+                                leaving = i;
+                                alpha = step;
+                            }
+                        }
+                    }
+                    for (uint i = 0; i < activeCount; ++i)
+                        impulse[i] = max(0.f, mix(impulse[i], x[i], alpha));
+                    if (leaving == activeCount)
+                        break;
+                    --activeCount;
+                    factored = leaving;
+                    active[leaving] = active[activeCount];
+                    impulse[leaving] = impulse[activeCount];
+                    responses[leaving] = responses[activeCount];
+                }
+                correction = {float3(0), float3(0)};
+                for (uint i = 0; i < activeCount; ++i) {
+                    correction.linear += impulse[i] * responses[i].linear;
+                    correction.angular += impulse[i] * responses[i].angular;
+                }
+            }
+            if (!converged || !all(isfinite(correction.linear)) || !all(isfinite(correction.angular)))
+                continue;
+            float work = 0;
+            for (uint i = 0; i < activeCount; ++i) {
+                uint j = active[i];
+                work += impulse[i]
+                        * (rhs[j] + .5f * (dot(normals[j], correction.linear) + dot(moments[j], correction.angular)));
+            }
+            if (work > 1e-8f)
+                continue;
+            Twist v = {initial.linear - warmResponse.linear + correction.linear,
+                       initial.angular - warmResponse.angular + correction.angular};
+            for (uint j = 0; j < count; ++j)
+                rows[order[j] * ROWS + 6u].x = 0;
+            for (uint i = 0; i < activeCount; ++i)
+                rows[order[active[i]] * ROWS + 6u].x += impulse[i];
+            // The active normal set can move load onto another flank. Redistribute
+            // friction over the supporting witnesses to match the target spatial
+            // wrench in the body's kinetic metric. Publish the same increments
+            // to the body velocities and the rows used for warm starts.
+            Twist excess = {float3(0), float3(0)};
+            for (uint pass = 0; pass <= 8u; ++pass) {
+                float largestChange = 0;
+                for (uint k = 0; k < count; ++k) {
+                    const uint j = (pass & 1u) ? count - 1u - k : k;
+                    const uint o = order[j] * ROWS;
+                    const bool onB = dot(normals[j], rows[o].xyz) > 0;
+                    const float sign = onB ? 1.f : -1.f;
+                    const float3 n = normals[j], t1 = sign * rows[o + 1u].xyz, t2 = sign * rows[o + 2u].xyz;
+                    const float3 arm = rows[o + (onB ? 4u : 3u)].xyz;
+                    const float3 frictionArm = EXTRA ? rows[o + PO + (onB ? 1u : 0u)].xyz : arm;
+                    const float radius = max(1.e-4f, length(frictionArm));
+                    const float3 previousForce = rows[o + 6u].xyz;
+                    const float3 previousCouple = ANG ? rows[o + row_angular + 2u].xyz : float3(0);
+                    float3 force = previousForce, couple = previousCouple;
+                    float3 friction(rows[o + 2u].w, 0, 0);
+                    if (ANG) friction.yz = rows[o + row_angular].xy;
+                    const float residual = rhs[j] + dot(n, correction.linear) + dot(moments[j], correction.angular);
+                    if (previousForce.x <= 0.f && residual > 1.e-4f) {
+                        // An unloaded witness separating at the solved velocity cannot supply friction.
+                        force = float3(0);
+                        couple = float3(0);
+                    } else {
+                        if (pass > 0u) {
+                            const float3 atNormal = excess.linear + cross(excess.angular, arm);
+                            const float3 atTangent = excess.linear + cross(excess.angular, frictionArm);
+                            // The trace bounds the largest eigenvalue of the local
+                            // impulse-to-velocity response for a projected gradient step.
+                            const float normalResponse = 1.f / max(rows[o].w, 1.e-10f);
+                            const float4 inverseTangent = rows[o + 5u];
+                            const float tangentTrace = (inverseTangent.x + inverseTangent.z)
+                                / max(inverseTangent.x * inverseTangent.z - inverseTangent.y * inverseTangent.y, 1.e-15f);
+                            float angularTrace = 0.f;
+                            if (ANG) {
+                                const float4 inverseRoll = rows[o + row_angular + 1u];
+                                if (friction.y > 0.f) angularTrace += 1.f / max(rows[o + row_angular].z, 1.e-10f);
+                                if (friction.z > 0.f) angularTrace += (inverseRoll.x + inverseRoll.z)
+                                    / max(inverseRoll.x * inverseRoll.z - inverseRoll.y * inverseRoll.y, 1.e-15f);
+                            }
+                            const float step = 1.f / max(1.e-10f, normalResponse + tangentTrace + radius * radius * angularTrace);
+                            force -= step * float3(dot(n, atNormal), dot(t1, atTangent), dot(t2, atTangent));
+                            couple -= step * radius * radius
+                                      * float3(dot(n, excess.angular), dot(t1, excess.angular), dot(t2, excess.angular));
+                        }
+                        project_contact_friction(force, couple, friction, radius);
+                    }
+                    const float3 deltaForce = force - previousForce, deltaCouple = couple - previousCouple;
+                    if (all(deltaForce == 0.f) && all(deltaCouple == 0.f)) continue;
+                    const Twist delta = fitted_wrench_response(movingSide, sign, o, arm, frictionArm, deltaForce, deltaCouple);
+                    rows[o + 6u].xyz = force;
+                    if (ANG) rows[o + row_angular + 2u].xyz = couple;
+                    excess.linear += delta.linear;
+                    excess.angular += delta.angular;
+                    largestChange = max(largestChange, length(delta.linear) + radius * length(delta.angular));
+                }
+                if (largestChange < 1.e-6f) break;
+            }
+            v.linear += excess.linear;
+            v.angular += excess.angular;
+            body_twist[2u * body] = float4(v.linear, 0);
+            body_twist[2u * body + 1u] = float4(v.angular, 0);
+        }
+    }
+
+#endif
+
+#if HAS_MESH_SDF
+    // Identify the articulation whose generalized velocity this group updates.
+    // Groups that span several trees run after the disjoint-tree pass.
+    enum : int { noSupportTree = -1, multipleSupportTrees = -2, fixedSupports = -3 };
+    int supported_tree(uint body, uint units) const {
+        const Bodies table = bodies();
+        if (table.kind(int(body)) != body_free || table.is_fixed(int(body))) return noSupportTree;
+        int tree = noSupportTree;
+        bool hasField = false;
+        for (uint unit = 0; unit < units; ++unit) {
+            const uint key = load(&schedule[S_UKEY + unit]);
+            const int a = int(key & 65535u) - 1, b = int(key >> 16u) - 1;
+            if (a != int(body) && b != int(body))
+                continue;
+            if (!hasField) {
+                const uint first = load(&schedule[S_USTART + unit]);
+                const uint end = first + load(&schedule[S_USIZE + unit]);
+                for (uint row = first; row < end && !hasField; ++row)
+                    hasField = (load(&schedule[S_ENCLOSED + row]) & mesh_contact_sampled) != 0u;
+            }
+            const int peer = a == int(body) ? b : a;
+            if (table.is_fixed(peer))
+                continue;
+            if (table.kind(peer) != body_link)
+                return noSupportTree;
+            const int neighbor = table.articulation(peer);
+            if (tree == noSupportTree)
+                tree = neighbor;
+            else if (tree != neighbor)
+                tree = multipleSupportTrees;
+        }
+        return !hasField ? noSupportTree : (tree == noSupportTree ? fixedSupports : tree);
+    }
+
+    struct SupportRow {
+        float3 normal, moment;
+        Twist response;
+        float jacobian[NDA + 1u], jointResponse[NDA + 1u];
+        float biasVelocity, lower, compliance;
+        uint offset, firstDof, dofs, unit;
+    };
+
+    float support_mobility(thread const SupportRow& a, thread const SupportRow& b) const {
+        float value = dot(a.normal, b.response.linear) + dot(a.moment, b.response.angular);
+        if (a.firstDof == b.firstDof) {
+            for (uint k = 0; k < min(a.dofs, b.dofs); ++k)
+                value += a.jacobian[k] * b.jointResponse[k];
+        }
+        return value;
+    }
+
+    // Minimum normal impulse compatible with the friction impulses retained by
+    // the current sweep. The following sweep can release or redistribute friction.
+    float supported_minimum_load(uint offset) const {
+        const float mu = rows[offset + 2u].w;
+        float minimum = mu > 0.f ? length(rows[offset + 6u].yz) / mu : 0.f;
+        if (ANG) {
+            const float2 angularMu = rows[offset + row_angular].xy;
+            const float3 couple = rows[offset + row_angular + 2u].xyz;
+            if (angularMu.x > 0.f) minimum = max(minimum, abs(couple.x) / angularMu.x);
+            if (angularMu.y > 0.f) minimum = max(minimum, length(couple.yz) / angularMu.y);
+        }
+        return minimum;
+    }
+
+    enum : uint { supportRowLimit = 64u, supportRankLimit = 18u };
+
+    // Active-set solve of the normal complementarity equations. Only the
+    // active principal minor is factored. Products with the full Delassus
+    // matrix go through the free twist and the generalized joint rates.
+    bool solve_support_impulses(thread const SupportRow* contact, uint count, thread float* delta) const {
+        float gradient[supportRowLimit], factor[supportRankLimit * supportRankLimit], step[supportRankLimit];
+        uint active[supportRankLimit], rank = 0;
+        bool live[supportRowLimit] = {}, refactor = false;
+        for (uint i = 0; i < count; ++i) delta[i] = contact[i].lower;
+        for (uint pass = 0; pass < 3u * count + 1u; ++pass) {
+            Twist velocity = {float3(0), float3(0)};
+            float jointVelocity[ND + 1u] = {};
+            for (uint i = 0; i < count; ++i) {
+                if (delta[i] == 0.f) continue;
+                velocity.linear += delta[i] * contact[i].response.linear;
+                velocity.angular += delta[i] * contact[i].response.angular;
+                for (uint k = 0; k < contact[i].dofs; ++k) jointVelocity[contact[i].firstDof + k] += delta[i] * contact[i].jointResponse[k];
+            }
+            for (uint i = 0; i < count; ++i) {
+                float value = contact[i].biasVelocity + dot(contact[i].normal, velocity.linear)
+                            + dot(contact[i].moment, velocity.angular) + contact[i].compliance * delta[i];
+                for (uint k = 0; k < contact[i].dofs; ++k) value += contact[i].jacobian[k] * jointVelocity[contact[i].firstDof + k];
+                gradient[i] = value;
+            }
+            if (!refactor) {
+                uint add = count;
+                float worst = -1.e-5f;
+                for (uint i = 0; i < count; ++i) {
+                    if (!live[i] && gradient[i] < worst) { worst = gradient[i]; add = i; }
+                }
+                if (add == count) return true;
+                if (rank == supportRankLimit) return false;
+                active[rank++] = add;
+                live[add] = true;
+            }
+            for (uint i = 0; i < rank; ++i) {
+                for (uint j = 0; j <= i; ++j) {
+                    float entry = support_mobility(contact[active[i]], contact[active[j]]);
+                    if (i == j) entry += contact[active[i]].compliance;
+                    for (uint k = 0; k < j; ++k)
+                        entry -= factor[i * supportRankLimit + k] * factor[j * supportRankLimit + k];
+                    if (i == j && !(entry > 0.f)) return false;
+                    factor[i * supportRankLimit + j] = i == j ? sqrt(entry) : entry / factor[j * supportRankLimit + j];
+                }
+                float value = -gradient[active[i]];
+                for (uint j = 0; j < i; ++j) value -= factor[i * supportRankLimit + j] * step[j];
+                step[i] = value / factor[i * supportRankLimit + i];
+            }
+            for (uint k = rank; k > 0; --k) {
+                const uint i = k - 1u;
+                float value = step[i];
+                for (uint j = i + 1; j < rank; ++j) value -= factor[j * supportRankLimit + i] * step[j];
+                step[i] = value / factor[i * supportRankLimit + i];
+            }
+            float alpha = 1.f;
+            uint drop = rank;
+            for (uint i = 0; i < rank; ++i) {
+                if (step[i] >= 0.f) continue;
+                const uint j = active[i];
+                const float fraction = (contact[j].lower - delta[j]) / step[i];
+                if (fraction < alpha) { alpha = max(fraction, 0.f); drop = i; }
+            }
+            for (uint i = 0; i < rank; ++i) delta[active[i]] += alpha * step[i];
+            refactor = drop != rank;
+            if (refactor) {
+                const uint j = active[drop];
+                delta[j] = contact[j].lower;
+                live[j] = false;
+                active[drop] = active[--rank];
+            }
+        }
+        return false;
+    }
+
+    void solve_supported_body(uint body, int tree, uint units) {
+        const Bodies table = bodies();
+        const Side moving = side(int(body), -1, not_shared, 1.f);
+        const Twist initial = twist(int(body));
+        SupportRow contact[supportRowLimit];
+        uint count = 0;
+        float worst = 0.f;
+        bool passiveNormals = tree == fixedSupports;
+        float loadedSeparationSpeed = 0.f;
+        for (uint unit = 0; unit < units; ++unit) {
+            const uint key = load(&schedule[S_UKEY + unit]);
+            const int a = int(key & 65535u) - 1, b = int(key >> 16u) - 1;
+            if (a != int(body) && b != int(body)) continue;
+            const bool onA = a == int(body);
+            const int peer = onA ? b : a;
+            const Twist neighbor = twist(peer);
+            const uint first = load(&schedule[S_USTART + unit]), last = first + load(&schedule[S_USIZE + unit]);
+            for (uint row = first; row < last; ++row) {
+                const uint o = row * ROWS;
+                if (rows[o].w <= 0.f || rows[o + 1u].w == inert_bias) continue;
+                if (rows[o + 6u].w >= 1.e29f || count == supportRowLimit) return;
+                // A pooled tangential impulse couples the normal loads in its
+                // patch. Before any such impulse acts, the normal pressures
+                // can balance the load just as they do on a frictionless patch.
+                if (PATCH && rows[o + PO].w != 1.f
+                    && (any(rows[o + 6u].yz != 0.f) || (ANG && any(rows[o + row_angular + 2u].xyz != 0.f))))
+                    return;
+                thread SupportRow& c = contact[count++];
+                c.offset = o;
+                c.unit = unit;
+                c.normal = rows[o].xyz * (onA ? -1.f : 1.f);
+                const float3 arm = rows[o + (onA ? 3u : 4u)].xyz, peerArm = rows[o + (onA ? 4u : 3u)].xyz;
+                c.moment = cross(arm, c.normal);
+                c.response = answer(moving, 0, c.normal, c.moment);
+                const float3 relative = initial.linear + cross(initial.angular, arm)
+                                      - neighbor.linear - cross(neighbor.angular, peerArm);
+                const float weight = rows[o + 5u].w;
+                if (weight <= 0.f) return;
+                c.compliance = (1.f - weight) / (weight * rows[o].w);
+                const float normalImpulse = rows[o + 6u].x;
+                c.biasVelocity = dot(c.normal, relative) + rows[o + 1u].w + c.compliance * normalImpulse;
+                worst = min(worst, c.biasVelocity);
+                c.lower = min(0.f, supported_minimum_load(o) - normalImpulse);
+                passiveNormals &= rows[o + 1u].w >= 0.f && rows[o + 2u].w == 0.f
+                                 && (!ANG || all(rows[o + row_angular].xy == 0.f));
+                if (c.lower < 0.f)
+                    loadedSeparationSpeed = max(loadedSeparationSpeed, c.biasVelocity);
+                const uint4 info = table.is_fixed(peer) ? uint4(0) : links.articulation(uint(table.articulation(peer)));
+                c.firstDof = info.z;
+                c.dofs = info.w;
+                float jacobian[3u * NDA + 1u] = {};
+                if (!table.is_fixed(peer)) {
+                    const float3 point = poses[P_BODY + 2u * uint(peer)].xyz + peerArm;
+                    links.add_point_jacobian(uint(table.link(peer)), point, -1.f, c.normal, float3(0), float3(0), info.z, jacobian);
+                }
+                for (uint j = 0; j < info.w; ++j) {
+                    c.jacobian[j] = jacobian[j];
+                    c.jointResponse[j] = 0.f;
+                    for (uint k = 0; k < info.w; ++k)
+                        c.jointResponse[j] += joint_response[(info.z + k) * NDA + j] * jacobian[k];
+                }
+                c.compliance += max(F_CFM, 1.e-6f * support_mobility(c, c));
+            }
+        }
+        // An impulse on a separating contact violates complementarity even
+        // when none of the other contacts is closing.
+        if (passiveNormals) worst = min(worst, -loadedSeparationSpeed);
+        if (count < 2u || worst >= -1.e-5f)
+            return;
+        float delta[supportRowLimit];
+        if (!solve_support_impulses(contact, count, delta))
+            return;
+        // Stationary supports can redistribute load without adding kinetic
+        // energy. Evaluate the work of the whole impulse increment before
+        // applying it, including moments about the free body's center.
+        // A frictionless unilateral solution with nonnegative velocity bias b
+        // has total work -lambda dot b - 1/2 lambda dot W lambda <= 0.
+        // Releasing an excessive impulse from the preceding row sweep may
+        // increase energy relative to that intermediate iterate.
+        if (tree == fixedSupports && !passiveNormals) {
+            Twist change = {float3(0), float3(0)};
+            float linear = 0.f;
+            for (uint i = 0; i < count; ++i) {
+                const float impulse = delta[i];
+                const thread SupportRow& c = contact[i];
+                const uint o = c.offset;
+                const float compliance = (1.f - rows[o + 5u].w) / (rows[o + 5u].w * rows[o].w);
+                linear += impulse * (c.biasVelocity - rows[o + 1u].w - compliance * rows[o + 6u].x);
+                change.linear += impulse * c.response.linear;
+                change.angular += impulse * c.response.angular;
+            }
+            float quadratic = 0.f;
+            for (uint i = 0; i < count; ++i)
+                quadratic +=
+                    delta[i] * (dot(contact[i].normal, change.linear) + dot(contact[i].moment, change.angular));
+            if (linear + 0.5f * quadratic > 0.f) {
+                const float fraction = quadratic > 0.f ? clamp(-linear / quadratic, 0.f, 1.f) : 0.f;
+                for (uint i = 0; i < count; ++i)
+                    delta[i] *= fraction;
+            }
+        }
+        Twist velocity = initial;
+        for (uint i = 0; i < count; ++i) {
+            const float impulse = delta[i];
+            rows[contact[i].offset + 6u].x += impulse;
+            if (PATCH && rows[contact[i].offset + PO].w != 1.f)
+                add_patch_load(contact[i].unit, contact[i].offset / ROWS, impulse);
+            velocity.linear += impulse * contact[i].response.linear;
+            velocity.angular += impulse * contact[i].response.angular;
+            for (uint k = 0; k < contact[i].dofs; ++k)
+                joint_rate[contact[i].firstDof + k] += impulse * contact[i].jointResponse[k];
+        }
+        if (tree >= 0) {
+            update_link_twists(uint(tree));
+        } else if (tree == multipleSupportTrees) {
+            for (uint t = 0; t < NA; ++t) {
+                const uint firstDof = links.articulation(t).z;
+                for (uint i = 0; i < count; ++i) {
+                    if (contact[i].dofs && contact[i].firstDof == firstDof) {
+                        update_link_twists(t);
+                        break;
+                    }
+                }
+            }
+        }
+        body_twist[2u * body] = float4(velocity.linear, 0);
+        body_twist[2u * body + 1u] = float4(velocity.angular, 0);
+    }
+#endif
     void finish_sweep(uint worker, uint mode, uint phase) {
         const bool solve_limits = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
         for (uint a = worker; a < NA; a += solve_threads) {
@@ -2029,7 +2848,44 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!NEWTON_INTEGRATION || solve_limits) limit_free_body_velocities(worker);
+#if HAS_MESH_SDF
+        if (!PATCH && !TORS && !FMODE && mode == solve_rows && phase != phase_joints && !velocity_pass)
+            solve_enclosed_contacts(worker, shared_pair.x);
+        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool rigidSupportPass = phase != phase_joints && !velocity_pass && !TORS && !FMODE && !COMPL && !ADHESION;
+        if (rigidSupportPass) {
+            // Distribute the normal load after applying contact history, before
+            // point friction uses it. An off-centre first row on a rigid support
+            // can otherwise take the whole load and generate a spurious torque.
+            for (uint body = worker; body < NB; body += solve_threads)
+                if (supported_tree(body, shared_pair.x) == fixedSupports)
+                    solve_supported_body(body, fixedSupports, shared_pair.x);
+            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        }
+        if (rigidSupportPass && mode == solve_rows) {
+            // Separate articulations have independent generalized velocities.
+            // Bodies supported by the same articulation update it in sequence.
+            for (uint tree = worker; tree < NA; tree += solve_threads) {
+                for (uint body = 0; body < NB; ++body) {
+                    if (supported_tree(body, shared_pair.x) == int(tree))
+                        solve_supported_body(body, tree, shared_pair.x);
+                }
+            }
+            if (NA > 1u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+                if (worker == 0u) {
+                    for (uint body = 0; body < NB; ++body) {
+                        if (supported_tree(body, shared_pair.x) == multipleSupportTrees)
+                            solve_supported_body(body, multipleSupportTrees, shared_pair.x);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+#endif
+        if (!NEWTON_INTEGRATION || solve_limits)
+            limit_free_body_velocities(worker);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -2114,35 +2970,7 @@ struct Solve {
         return abs(links.art[A_DENSE + (i - contact_rows) * DPS + 21u]) <= 0.5f;
     }
 
-    // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
-    // the grab point exactly the spring's velocity change. Using the point's effective mass keeps
-    // light bodies grabbed far from their centre stable.
-    Twist pull(uint body, float3 v, float3 w) const {
-        const Bodies table = bodies();
-        const float3 c = poses[P_BODY + body * 2u].xyz;
-        const float4 q = poses[P_BODY + body * 2u + 1u];
-        const float3x3 R = rotation_matrix(q);
-        float3x3 inverse_inertia = R * table.inverse_inertia(int(body)) * transpose(R);
-        float3x3 inverse_mass = float3x3(table.inverse_mass(int(body)));
-#if HAS_FREE_ARMATURE
-        const FreeRotor rotor = free_rotor(table, int(body));
-        if (rotor.active) {
-            inverse_mass = rotor_inverse_mass(table, int(body), rotor);
-            inverse_inertia = rotor_inverse_inertia(table, int(body), R, rotor);
-        }
-#endif
-        const float3 r = rotate(q, params.pick_local.xyz);
-        const float wn = 2.0f * 3.14159265f * 5.0f;
-        float3 dv = (wn * wn * (params.pick_target.xyz - (c + r)) - 2.0f * wn * (v + cross(w, r))) * params.dt;
-        const float limit = 60.0f * params.dt; // at most about 6 g of pull
-        if (length(dv) > limit) {
-            dv *= limit / length(dv);
-        }
-        const float3x3 S = skew(r);
-        const float3x3 K = inverse_mass - S * inverse_inertia * S;
-        const float3 j = inverse(K) * dv;
-        return Twist{v + inverse_mass * j, w + inverse_inertia * cross(r, j)};
-    }
+
 
     // What prepare decided, for the threadgroup: units and colors, the shared bodies, the first
     // batch, and where each color's rows start.
@@ -2190,57 +3018,9 @@ struct Solve {
                 body_response[b * 3u + 1u] = float4(response[1], 0);
                 body_response[b * 3u + 2u] = float4(response[2], 0);
             }
-            // Kinematic bodies keep their prescribed twist; gravity skips them, bodies with gravity
-            // disabled and sleeping bodies.
-            const uint flags = table.flags(int(b));
-#if HAS_FREE_ARMATURE
-            const FreeRotor rotor = free_rotor(table, int(b));
-#endif
-            float3 v = twists[b * 2u].xyz
-                       + ((links.node_solve_asleep(int(b)) || flags != 0u) ? float3(0) : world_gravity(params, poses, scene_f, int(b)) * params.dt);
-            float3 w = twists[b * 2u + 1u].xyz;
-            // Applied wrench: force and torque at the centre of mass, world frame.
-            const uint wrench = A_BF + b * 8u;
-#if HAS_FREE_ARMATURE
-            if (rotor.active) {
-                const uint li = (NB + b) * 3u, ai = b * 3u;
-                const float3x3 L(body_response[li].xyz, body_response[li + 1u].xyz, body_response[li + 2u].xyz);
-                const float3x3 A(body_response[ai].xyz, body_response[ai + 1u].xyz, body_response[ai + 2u].xyz);
-                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
-                const float3 oldV = twists[b * 2u].xyz;
-                const float3 grav = flags == 0u && !links.node_solve_asleep(int(b)) ? world_gravity(params, poses, scene_f, int(b)) : float3(0);
-                const float3 transport = cross(w, oldV);
-                const float3 F = links.load3(wrench) + table.mass(int(b)) * (grav - transport);
-                const float3 torque = links.load3(wrench + 4u);
-                v = oldV + params.dt * (L * F + transport);
-                w += params.dt * (A * torque);
-            } else
-#endif
-            if ((flags & 1u) == 0u
-                && (any(links.load3(wrench) != float3(0)) || any(links.load3(wrench + 4u) != float3(0)))) {
-                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
-                v += links.load3(wrench) * table.inverse_mass(int(b)) * params.dt;
-                w += R * (table.inverse_inertia(int(b)) * (transpose(R) * links.load3(wrench + 4u))) * params.dt;
-            }
-            const float3x3 I = table.inertia(int(b));
-            const bool isotropic =
-                I[0][0] == I[1][1] && I[1][1] == I[2][2] && I[0][1] == 0 && I[0][2] == 0 && I[1][2] == 0;
-            if ((flags & 1u) == 0u && !isotropic && any(w != float3(0))) {
-                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
-                float3x3 effective = I;
-#if HAS_FREE_ARMATURE
-                if (rotor.active)
-                    effective += rotated_diagonal(transpose(R) * rotor.axes, rotor.angular);
-#endif
-                w = R * steel_gyroscopic_velocity(I, effective, transpose(R) * w, params.dt);
-            }
-            if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
-                const Twist pulled = pull(b, v, w);
-                v = pulled.linear;
-                w = pulled.angular;
-            }
-            body_twist[b * 2u] = float4(v, 0);
-            body_twist[b * 2u + 1u] = float4(w, 0);
+            const Twist velocity = free_body_velocity(b, twists, poses, table, params, links.art);
+            body_twist[b * 2u] = float4(velocity.linear, 0);
+            body_twist[b * 2u + 1u] = float4(velocity.angular, 0);
         }
     }
     // Every `stride`-th slot from `first`: the slot table, which gives a sweep one load per row.
@@ -2318,6 +3098,12 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HAS_MESH_SDF
+        compatible_position_repair(worker);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        condition_fitted_history(worker);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+#endif
     }
 
     // The velocity pass: positions integrate with the velocities reached by the position sweeps;

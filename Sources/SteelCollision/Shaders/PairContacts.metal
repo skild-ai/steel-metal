@@ -32,12 +32,6 @@ struct NPPair {
     NPBox A, B;              // oriented boxes of both colliders
 };
 
-struct NPPairContacts {
-    int count;
-    float3 normalBA;
-    NPContact contacts[MAX_CONTACTS];
-};
-
 // One-sided, unbounded plane. A sufficiently deep or high-valence footprint
 // retains the deepest witnesses, breaking ties by stable local feature ID.
 inline void npPlanePairContacts(thread const NPPair& p, float reach, device const uint2* hullRanges,

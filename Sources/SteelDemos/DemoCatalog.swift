@@ -45,6 +45,9 @@ public enum DemoContactSupport: Equatable, Sendable {
             return .requiresExternalContacts(
                 "\(scene.spinners.count) prescribed rotating surface(s) need fresh external contacts every step")
         }
+        if scene.colliders.contains(where: { $0.collisionEnabled && $0.meshSDF != nil }) {
+            return .requiresExternalContacts("mesh SDF colliders need the contact producer")
+        }
         var reasons: [String] = []
         var colliderCount: [Int: Int] = [:]
         var tori = 0, hulls = 0, offsets = 0

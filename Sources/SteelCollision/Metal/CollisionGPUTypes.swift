@@ -7,7 +7,8 @@ import SteelCore
 // checks the strides when it compiles the library.
 
 /// Contacts per narrow-phase manifold, and record slots per exported pair.
-let collisionMaxContacts = 8
+let collisionConvexMaxContacts = 8
+let collisionMaxContacts = 16
 
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {
@@ -59,6 +60,7 @@ enum ColliderKindGPU {
     static let cylinder: UInt32 = 6, cone: UInt32 = 7, ellipsoid: UInt32 = 8
     static let hull: UInt32 = 4
     static let plane: UInt32 = 5
+    static let meshSDF: UInt32 = 9
     /// `COLLIDER_WORLD_ROUND_ANCHOR`
     static let worldRoundAnchor: UInt32 = 0x20
 }
@@ -123,23 +125,10 @@ struct ColliderBVHNodeGPU {
     var links: SIMD4<UInt32> = .zero
 }
 
-/// `ContactManifold` in 00_collision_types.metal (stride check only; the
-/// host reads exported records, not manifolds).
-struct ContactManifoldGPU {
-    var header: SIMD4<UInt32> = .zero
-    var colliders: SIMD4<UInt32> = .zero
-    var normalFriction: SIMD4<Float> = .zero
-    var material: SIMD4<Float> = .zero
-    var anchorA:
-        (
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
-        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
-    var anchorB:
-        (
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
-        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+/// Four vector headers and two local anchor vectors per contact. The host
+/// reads the exported records. The shader checks this stride when compiled.
+func collisionManifoldStride(contactSlots: Int) -> Int {
+    (4 + 2 * contactSlots) * MemoryLayout<SIMD4<Float>>.stride
 }
 
 /// Counter slots (`CTR_*` in 00_collision_types.metal).
