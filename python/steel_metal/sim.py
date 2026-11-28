@@ -805,6 +805,14 @@ class Sim:
             self._pending.extend(keep)
         del keep
 
+    def backward_batch(self):
+        """Group contact solves across controls. Pass this context to each tape's step_sequence."""
+        from .backward_proxy import BackwardBatch
+        self._check_open()
+        if not hasattr(native.lib, "steel_proxy_finish_batch"):
+            raise UnsupportedModelError("batched backward recording requires an updated SteelC library")
+        return BackwardBatch(self)
+
     def backward_proxy(
         self,
         probes=(),

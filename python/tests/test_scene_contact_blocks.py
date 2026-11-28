@@ -317,3 +317,92 @@ def test_friction_anchor_birth_preserves_global_yaw_of_planted_box():
         np.testing.assert_allclose(
             tape.backward(v, seed)["q_tangent"][0, 5], actual, atol=0.002
         )
+
+
+def test_batched_contact_solves_keep_forward_states_and_anchor_gradients():
+    # A rail-mounted box forms an anchor while the other world approaches from air.
+    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
+    q = np.array([[0, 0.09995], [0, 0.105]], dtype="f")
+    v = np.array([[0.03, 0], [0.1, -0.7]], dtype="f")
+    seed = np.array([[1.0, -0.3], [0.6, 0.2]], dtype="f")
+    with simulator(model, len(q), friction_anchor_beta=0.2) as sim:
+        tapes = [sim.backward_proxy() for _ in range(4)]
+
+        def state():
+            return np.concatenate([sim.joint_q.numpy(), sim.joint_qd.numpy()], axis=1).copy()
+
+        def pullback():
+            return tapes[0].backward_sequence(tapes, -seed, seed)
+
+        sim.set_state(q, v)
+        reference = []
+        for tape in tapes:
+            tape.step_sequence([tape])
+            reference.append(state())
+        expected = pullback()
+        sim.set_state(q, v)
+        with sim.backward_batch() as batch:
+            for i, tape in enumerate(tapes):
+                tape.step_sequence([tape], batch=batch)
+                np.testing.assert_array_equal(state(), reference[i])
+        for step, original in zip(pullback(), expected, strict=True):
+            for field in original:
+                np.testing.assert_allclose(step[field], original[field], rtol=1e-4, atol=1e-4)
+        # A closed batch leaves its tapes available for an ordinary synchronous step.
+        tapes[0].step_sequence(tapes[:1])
+        assert np.isfinite(tapes[0].backward(seed, seed)["qd"]).all()
+
+
+def test_batch_rejects_tape_reuse_and_finishes_on_early_exit():
+    from steel_metal.errors import InvalidArgumentError
+
+    model = rail_foot([sm.Collider(sm.Sphere(0.1))])
+    with simulator(model, 1) as sim, simulator(model, 1) as other:
+        tape = sim.backward_proxy()
+        foreign = other.backward_proxy()
+        with pytest.raises(RuntimeError, match="end rollout"):
+            with sim.backward_batch() as batch:
+                with pytest.raises(InvalidArgumentError):
+                    tape.step_sequence([foreign], batch=batch)
+                tape.step_sequence([tape], batch=batch)
+                with pytest.raises(InvalidArgumentError):
+                    tape.step_sequence([tape], batch=batch)
+                with pytest.raises(InvalidArgumentError):
+                    tape.step()
+                with pytest.raises(InvalidArgumentError):
+                    tape.step_sequence([tape])
+                raise RuntimeError("end rollout")
+        seed = np.ones((1, 2), "f")
+        assert np.isfinite(tape.backward(seed, seed)["qd"]).all()
+
+
+@pytest.mark.parametrize("columns, friction", [(4, 0.0), (4, 0.6), (6, 0.6)])
+def test_backward_batch_preserves_mixed_small_and_large_manifolds(columns, friction):
+    from steel_metal.proxy_mlx import MLXRecording
+
+    positions = np.linspace(-0.18, 0.18, columns)
+    spheres = [
+        sm.Collider(
+            sm.Sphere(0.04),
+            sm.Pose(position=(x, y, 0 if x < -0.1 else 0.02)),
+            friction=friction,
+        )
+        for x in positions
+        for y in (-0.12, 0, 0.12)
+    ]
+    q = np.array([[0, 0.0405], [0, 0.071]], "f")
+    v = np.array([[0.01, -0.3], [0.05, -0.2]], "f")
+    with simulator(rail_foot(spheres), len(q)) as sim:
+        tape = sim.backward_proxy()
+        sim.set_state(q, v)
+        tape.step()
+        expected = tape.backward(q, v)
+        hard_qd = sim.joint_qd.numpy().copy()
+        sim.set_state(q, v)
+        with sim.backward_batch() as batch:
+            tape.step_sequence([tape], batch=batch)
+        rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
+        np.testing.assert_array_equal(rows, [9 * columns, 9 * np.count_nonzero(positions < -0.1)])
+        np.testing.assert_array_equal(sim.joint_qd.numpy(), hard_qd)
+        for key, value in tape.backward(q, v).items():
+            np.testing.assert_allclose(value, expected[key], rtol=1e-4, atol=1e-5)

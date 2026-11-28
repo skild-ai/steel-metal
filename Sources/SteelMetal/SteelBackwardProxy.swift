@@ -57,6 +57,8 @@ public final class SteelBackwardProxy {
     private var geometry: ContactGeometry?
     private var blockLibrary: MTLLibrary?
     private var blocks: SteelContactBlocks?
+    private var deferContactSolve = false
+    private var pendingContactSolve = false
     private var blockHistory: SteelContactAnchorHistory?
     private weak var following: SteelBackwardProxy?
     private var groupedRoot: (pipeline: MTLComputePipelineState, pose: MTLBuffer, layout: SIMD2<UInt32>)?
@@ -542,6 +544,8 @@ public final class SteelBackwardProxy {
                     observedRows(enc, at: 8)
                     var l = b.layout
                     enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
+                    var deferAnchors: UInt32 = deferContactSolve ? 1 : 0
+                    enc.setBytes(&deferAnchors, length: 4, index: 9)
                     bind(
                         enc, b.kernels.historyKernel, [b.sites, b.basis, solver.bBodyQ, free.active, b.anchorResponse],
                         Int(config.worlds * l.points) * 6)
@@ -621,9 +625,13 @@ public final class SteelBackwardProxy {
 
     package func prepareContactBlocks(
         _ records: [RigidContactRecord], shapeBodies: [Int32], shapes: [SteelContactPatchLeaf],
-        history: SteelContactAnchorHistory, step: UInt64, dt: Float
+        history: SteelContactAnchorHistory, step: UInt64, dt: Float, batch: Bool = false
     ) throws {
+        guard !pendingContactSolve else {
+            throw SteelConfigurationError.unsupported("finish the outstanding backward batch before reusing its tape")
+        }
         recorded = false
+        deferContactSolve = false
         guard let library = blockLibrary else {
             throw SteelConfigurationError.unsupported("contact geometry recording required")
         }
@@ -658,6 +666,7 @@ public final class SteelBackwardProxy {
         var keys = Array<SteelContactAnchorKey?>(repeating: nil, count: sites.count)
         var current = Array<SteelContactAnchor?>(repeating: nil, count: sites.count), previous = current
         let beta = solver.options.frictionAnchorBeta
+        let materialAnchor: Float = solver.params(dt: dt, velocityPass: false).newtonFriction == 2 ? 1 : 0
         for world in 0..<w {
             let contacts = grouped[world] ?? []
             let multiplicity = Dictionary(grouping: contacts, by: { SIMD2($0.shapeA, $0.shapeB) })
@@ -678,38 +687,42 @@ public final class SteelBackwardProxy {
                     normal: normal, generation: history.generation, ordinal: i)
                 let prev = history.contacts[key].flatMap { simd_dot($0.normal, normal) > 0.9 ? $0 : nil }
                 let anchor = prev ?? fresh
-                keys[i] = key; current[i] = fresh; previous[i] = prev
-                sites[i].key = r.metadata; sites[i].ids = SIMD4(a, b, prev == nil ? 0 : 1, 1)
-                sites[i].a = r.pointAAndThickness; sites[i].b = r.pointBAndThickness
+                keys[i] = key
+                current[i] = fresh
+                previous[i] = prev
+                sites[i].key = r.metadata
+                sites[i].ids = SIMD4(a, b, prev == nil ? 0 : 1, 1)
+                sites[i].a = r.pointAAndThickness
+                sites[i].b = r.pointBAndThickness
                 sites[i].normal = SIMD4(normal, solver.options.frictionEnabled ? r.friction : 0)
                 for (side, shape) in [r.shapeA, r.shapeB].enumerated() where shapes.indices.contains(Int(shape)) {
                     let leaf = shapes[Int(shape)]
                     sites[i].radii[side] = leaf.isSphere ? leaf.radius : 0
                 }
-                sites[i].anchorA = SIMD4(anchor.localA, 0); sites[i].anchorB = SIMD4(anchor.localB, 0)
+                sites[i].anchorA = SIMD4(anchor.localA, 0)
+                sites[i].anchorB = SIMD4(anchor.localB, 0)
                 // Split the barrier energy across the witnesses of a shape pair.
                 let energy: Float = 0.00001 / Float(multiplicity[SIMD2(r.shapeA, r.shapeB)]!.count)
-                sites[i].settings = SIMD4(
-                    energy, beta / dt,
-                    solver.params(dt: dt, velocityPass: false).newtonFriction == 2 ? 1 : 0, 0)
+                sites[i].settings = SIMD4(energy, beta / dt, materialAnchor, 0)
             }
         }
         blocks = try SteelContactBlocks(
             solver: solver, library: library, sites: sites, keys: keys, current: current,
             lineage: previous, generation: history.generation, points: points, dt: dt)
         blockHistory = history
+        if let b = blocks, batch, solver.device.argumentBuffersSupport == .tier2 {
+            deferContactSolve =
+                b.kernels.smallSolve.threadExecutionWidth == 32
+                && analyticSupportModes == nil && b.kernels.overlay == nil
+        }
     }
 
     package func finishContactBlocks(step: UInt64) throws {
         guard let b = blocks, let history = blockHistory else { return }
-        let residual = UnsafeBufferPointer(
-            start: b.errors.contents().assumingMemoryBound(to: Float.self), count: Int(config.worlds))
-        guard residual.allSatisfy({ $0.isFinite && $0 <= 1e-4 }) else {
-            recorded = false
-            history.invalidate()
-            throw SteelConfigurationError.unsupported("conditional Coulomb solve failed, residual \(Array(residual))")
-        }
+        if !deferContactSolve { try checkContactResidual(b, history) }
         let status = b.status.contents().assumingMemoryBound(to: Int32.self)
+        pendingContactSolve = deferContactSolve
+        if deferContactSolve { recorded = false }
         history.contacts.removeAll(keepingCapacity: true)
         for (i, k) in b.keys.enumerated() {
             guard let k else { continue }
@@ -724,23 +737,104 @@ public final class SteelBackwardProxy {
                 }
             }
         }
-        b.scratch = nil
+        if !pendingContactSolve { b.scratch = nil }
         history.expectedStep = step
     }
 
-    private func captureBlocks(_ enc: MTLComputeCommandEncoder, _ b: SteelContactBlocks, _ free: FreeMotion, positionVelocity: MTLBuffer) {
+    private func checkContactResidual(_ b: SteelContactBlocks, _ history: SteelContactAnchorHistory) throws {
+        let residual = UnsafeBufferPointer(
+            start: b.errors.contents().assumingMemoryBound(to: Float.self), count: Int(config.worlds))
+        guard residual.allSatisfy({ $0.isFinite && $0 <= 1e-4 }) else {
+            recorded = false
+            history.invalidate()
+            throw SteelConfigurationError.unsupported("conditional Coulomb solve failed, residual \(Array(residual))")
+        }
+    }
+
+    /// Finish independent contact linearizations from a closed-loop rollout in one GPU submission.
+    package static func finishBatch(_ tapes: [SteelBackwardProxy]) throws {
+        guard let first = tapes.first, tapes.allSatisfy({ $0.resident === first.resident }),
+            Set(tapes.map(ObjectIdentifier.init)).count == tapes.count
+        else {
+            throw SteelConfigurationError.unsupported("a backward batch requires distinct tapes from one simulator")
+        }
+        let pending = tapes.filter { $0.pendingContactSolve }
+        guard !pending.isEmpty else { return }
+        // A failed submission invalidates every pending output while keeping the tapes reusable.
+        var success = false
+        defer {
+            for t in pending {
+                t.pendingContactSolve = false
+                t.deferContactSolve = false
+                t.recorded = success
+                t.blocks?.scratch = nil
+            }
+        }
+        let solver = first.solver
+        var entries: [SteelContactBatchEntry] = []
+        var resources: [MTLResource] = []
+        for t in pending {
+            let b = t.blocks!, active = t.freeMotion!.active, scratch = b.scratch!
+            entries.append(
+                SteelContactBatchEntry(
+                    basis: b.basis.gpuAddress, sites: b.sites.gpuAddress, bias: b.bias.gpuAddress,
+                    scratch: scratch.gpuAddress, errors: b.errors.gpuAddress, anchors: b.anchorResponse.gpuAddress,
+                    active: active.gpuAddress, layout: b.layout))
+            resources.append(contentsOf: [b.basis, b.sites, b.bias, scratch, b.errors, b.anchorResponse, active])
+        }
+        guard
+            let table = entries.withUnsafeBytes({ bytes in
+                solver.device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+            }), let command = solver.queue.makeCommandBuffer(), let enc = command.makeComputeCommandEncoder()
+        else {
+            throw SteelMetalRunError.commandBufferUnavailable
+        }
+        let kernels = pending[0].blocks!.kernels
+        var worlds = first.config.worlds
+        let systems = pending.count * Int(worlds)
+        enc.useResources(resources, usage: [.read, .write])
+        enc.setBuffer(table, offset: 0, index: 0)
+        enc.setBytes(&worlds, length: 4, index: 1)
+        solver.dispatch(enc, kernels.batchSolve, threads: systems * 32, threadgroup: 32)
+        enc.memoryBarrier(scope: .buffers)
+        solver.dispatch(enc, kernels.batchConditioned, threads: systems * 32, threadgroup: 32)
+        enc.memoryBarrier(scope: .buffers)
+        solver.dispatch(enc, kernels.batchFallback, threads: systems)
+        enc.memoryBarrier(scope: .buffers)
+        solver.dispatch(enc, kernels.batchAnchors, threads: systems * 32, threadgroup: 32)
+        enc.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw SteelMetalRunError.executionFailed(
+                status: Int(command.status.rawValue),
+                message: command.error?.localizedDescription ?? "batched contact pullback failed")
+        }
+        for t in pending { try t.checkContactResidual(t.blocks!, t.blockHistory!) }
+        success = true
+    }
+
+    private func captureBlocks(
+        _ enc: MTLComputeCommandEncoder, _ b: SteelContactBlocks, _ free: FreeMotion, positionVelocity: MTLBuffer
+    ) {
         var l = b.layout, stride = UInt32(solver.rowStride)
         let m = solver.bModel, worlds = Int(config.worlds), points = Int(l.points)
         enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 9)
         observedRows(enc, at: 5)
         let params = solver.params(dt: config.dt, velocityPass: false)
-        let regularization = positionVelocity === solver.bVOut && solver.options.frictionModel.coupledMode==0 ? params.contactRegularization : 0
+        let regularization =
+            positionVelocity === solver.bVOut && solver.options.frictionModel.coupledMode == 0
+            ? params.contactRegularization : 0
         var compliance = SIMD2(regularization, params.cfm)
-        enc.setBuffer(solver.bRowDiag, offset: 0, index: 10); enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 11)
+        enc.setBuffer(solver.bRowDiag, offset: 0, index: 10)
+        enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 11)
         enc.setBytes(&compliance, length: 8, index: 12)
         enc.setBuffer(solver.bFrictionPatches, offset: 0, index: 6)
-        enc.setBuffer(b.status, offset: 0, index: 7); enc.setBuffer(solver.bBodyQ, offset: 0, index: 8)
-        bind(enc, b.kernels.anchorStatus, [b.sites, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta], worlds * points)
+        enc.setBuffer(b.status, offset: 0, index: 7)
+        enc.setBuffer(solver.bBodyQ, offset: 0, index: 8)
+        bind(
+            enc, b.kernels.anchorStatus, [b.sites, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta],
+            worlds * points)
         enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
         bind(
             enc, b.kernels.witnesses,
@@ -760,7 +854,17 @@ public final class SteelBackwardProxy {
             enc, b.kernels.responses, [b.basis, free.effective, free.active, b.incidentVelocity, b.sites, b.bias],
             worlds * 3 * points)
         enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
-        bind(enc, b.kernels.solve, [b.basis, b.sites, b.bias, b.scratch!, b.errors], worlds)
+        if deferContactSolve {
+            bind(enc, b.kernels.headers, [b.sites, b.basis], worlds)
+        } else {
+            let solveBuffers = [b.basis, b.sites, b.bias, b.scratch!, b.errors]
+            var small: UInt32 = b.kernels.smallSolve.threadExecutionWidth == 32 ? 1 : 0
+            if small != 0 {
+                bind(enc, b.kernels.smallSolve, solveBuffers, worlds * 32, threadgroup: 32)
+            }
+            enc.setBytes(&small, length: 4, index: 7)
+            bind(enc, b.kernels.solve, solveBuffers, worlds)
+        }
         if let geo = geometry {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
             bind(

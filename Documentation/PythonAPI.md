@@ -795,6 +795,17 @@ first_torque_gradient = steps[0]["joint_torque"] + steps[1]["joint_torque"]
 
 The list contains one result per physics substep in forward order. A new recording replaces that tape. Use distinct tapes from the same simulator for contiguous intervals. A reset, restore or unrecorded advance starts a new differentiable segment. A one-step `backward` holds the incoming anchor history fixed. For explicit collision refresh on every physics step, use `tape.step_sequence([t0, t1, ...])`.
 
+For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
+
+```python
+tapes = [sim.backward_proxy() for _ in range(horizon)]
+with sim.backward_batch() as batch:
+    for tape in tapes:
+        target = policy(sim.joint_q, sim.joint_qd)
+        tape.step_sequence([tape], batch=batch, target_pos=target)
+gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
+```
+
 `MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
 Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector impulse readouts. For these readouts, a site uses a local spherical approximation against a plane or an axis-aligned box. Probes are unnecessary for state gradients. Their `friction`, `plane_height` and `box` arguments apply to the impulse readout. The scene contact derivative uses the shapes’ combined friction. Request `observables="contact_f"` to retrieve hard contact forces separately.

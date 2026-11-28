@@ -12,6 +12,53 @@ def _ptr(a):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
 
+class BackwardBatch:
+    """Record hard steps normally and finish their contact derivatives together on context exit."""
+
+    def __init__(self, sim):
+        self._sim = sim
+        self._tapes = []
+        self._active = False
+
+    def __enter__(self):
+        if self._active:
+            raise InvalidArgumentError("backward batch already entered")
+        self._active = True
+        return self
+
+    def record(self, tapes, inputs):
+        tapes = list(tapes)
+        if (
+            not self._active
+            or not tapes
+            or len(set(tapes)) != len(tapes)
+            or any(t._sim is not self._sim or not t._handle or t._batch is not None for t in tapes)
+        ):
+            raise InvalidArgumentError("a backward batch requires distinct open tapes from its simulator")
+        # A native interval can fail after recording its first substep.
+        for tape in tapes:
+            tape._batch = self
+        self._tapes.extend(tapes)
+        return BackwardProxy._record_steps(tapes, False, inputs, deferred=True)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            live = [t._handle for t in self._tapes if t._handle]
+            if live:
+                handles = (ctypes.c_void_p * len(live))(*live)
+                try:
+                    native.check(native.lib.steel_proxy_finish_batch(handles, len(handles)))
+                except Exception:
+                    for tape in self._tapes:
+                        tape._interval = 0
+                    raise
+        finally:
+            for tape in self._tapes:
+                tape._batch = None
+            self._active = False
+            self._tapes.clear()
+
+
 class BackwardProxy:
     def __init__(
         self,
@@ -71,6 +118,7 @@ class BackwardProxy:
         )
         self.support_modes = finite_difference
         self._subtapes = []
+        self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
         self.backward_gpu_seconds = 0.0
 
@@ -92,6 +140,8 @@ class BackwardProxy:
         self._sim._check_open()
         if not self._handle:
             raise InvalidArgumentError("closed backward proxy")
+        if self._batch is not None:
+            raise InvalidArgumentError("finish the backward batch before recording over its tape")
         n = self._sim.substeps if substeps is None else substeps
         if not isinstance(n, (int, np.integer)) or not 1 <= n <= 0xFFFFFFFF:
             raise InvalidArgumentError("substeps must be a positive uint32")
@@ -138,18 +188,22 @@ class BackwardProxy:
         return values
 
     @staticmethod
-    def step_sequence(tapes, **inputs):
-        """Record consecutive hard physics steps under the same controls."""
-        return BackwardProxy._record_steps(tapes, False, inputs)
+    def step_sequence(tapes, *, batch=None, **inputs):
+        """Record consecutive hard physics steps. A backward_batch finishes their derivatives on exit."""
+        if batch is None:
+            return BackwardProxy._record_steps(tapes, False, inputs)
+        return batch.record(tapes, inputs)
 
     @staticmethod
-    def _record_steps(tapes, held_interval, inputs):
+    def _record_steps(tapes, held_interval, inputs, *, deferred=False):
         tapes = list(tapes)
         if not tapes or not hasattr(native.lib, "steel_proxy_record_steps"):
             raise UnsupportedModelError(
                 "a nonempty sequence and a grouping-enabled SteelC are required"
             )
         sim = tapes[0]._sim
+        if not deferred and any(t._batch is not None for t in tapes):
+            raise InvalidArgumentError("finish the backward batch before recording over its tape")
         if any(t._sim is not sim or not t._handle for t in tapes) or len(
             set(tapes)
         ) != len(tapes):
@@ -164,7 +218,7 @@ class BackwardProxy:
             t._interval = 0
         native.check(
             native.lib.steel_proxy_record_steps(
-                handles, len(tapes), int(held_interval), ctypes.byref(elapsed)
+                handles, len(tapes), int(held_interval) | (2 if deferred else 0), ctypes.byref(elapsed)
             )
         )
         for t in tapes:

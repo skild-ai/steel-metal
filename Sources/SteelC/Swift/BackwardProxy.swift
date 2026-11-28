@@ -8,11 +8,11 @@ private final class ProxyHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardProxy
     let band: Float
-    func prepare() throws {
+    func prepare(batch: Bool = false) throws {
         let (candidates, bodies, leaves) = try sim.contactCandidates(gap: band)
         try tape.prepareContactBlocks(
             candidates, shapeBodies: bodies, shapes: leaves, history: sim.backwardAnchors,
-            step: sim.substepCount, dt: sim.dt)
+            step: sim.substepCount, dt: sim.dt, batch: batch)
     }
     let queue: MTLCommandQueue
     let seeds, impulseSeeds, result: MTLBuffer
@@ -96,7 +96,9 @@ public func steelProxyStepSequence(
     _ gpuSeconds: UnsafeMutablePointer<Double>?
 ) -> steel_status {
     steelCall {
-        guard count > 0, let handles else { throw SteelCError.invalid("empty proxy sequence") }
+        guard count > 0, let handles, (0...3).contains(heldInterval) else {
+            throw SteelCError.invalid("invalid proxy sequence")
+        }
         let sequence = try (0..<Int(count)).map { try unbox(handles[$0], ProxyHandle.self) }
         let first = sequence[0]
         guard sequence.allSatisfy({ $0.sim === first.sim }),
@@ -107,20 +109,28 @@ public func steelProxyStepSequence(
         var elapsed = 0.0
         func record() throws {
             for p in sequence {
-                try p.prepare()
-                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: heldInterval == 0) {
+                try p.prepare(batch: (heldInterval & 2) != 0)
+                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: (heldInterval & 1) == 0) {
                     try p.sim.step(1)
                 }
                 try p.tape.finishContactBlocks(step: p.sim.substepCount)
                 elapsed += p.tape.forwardGPUTime
             }
         }
-        if heldInterval != 0 {
+        if (heldInterval & 1) != 0 {
             try first.sim.resident.withRecordedInterval(length: sequence.count, record)
         } else {
             try record()
         }
         gpuSeconds?.pointee = elapsed
+    }
+}
+
+@_cdecl("steel_proxy_finish_batch")
+public func steelProxyFinishBatch(_ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32) -> steel_status {
+    steelCall {
+        guard let handles, count > 0 else { throw SteelCError.invalid("empty backward batch") }
+        try SteelBackwardProxy.finishBatch((0..<Int(count)).map { try unbox(handles[$0], ProxyHandle.self).tape })
     }
 }
 

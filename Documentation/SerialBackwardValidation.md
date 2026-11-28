@@ -23,7 +23,7 @@ The default requires no G1 asset, foot list, plane height or actor. Capturing a 
 
 ## Current short tests
 
-The release build passed 331 Python tests with three skips. A second run enabled cooperative forward dynamics and precomputed collision pairs and passed all 98 selected backward, finite-difference, MLX and packaging tests. In a two-world G1 smoke test, the default found eight sole witnesses in each world at each of four 5 ms substeps, produced finite pullbacks and reproduced every hard position and velocity bit for bit. The G1 optimizer forks and the from-scratch walking evaluation appear below.
+The rollout-batching change passed 336 Python tests across resumed test groups. Two optional cases and the viewer module were skipped. The correctness fixtures include mixed worlds with 3, 6, 12 and 18 candidate contacts, frictional and frictionless supports, hard-state parity, tape reuse and material-anchor pullbacks. On the preceding release, a second run enabled cooperative forward dynamics and precomputed collision pairs and passed all 98 selected backward, finite-difference, MLX and packaging tests. In a two-world G1 smoke test, the default found eight sole witnesses in each world at each of four 5 ms substeps, produced finite pullbacks and reproduced every hard position and velocity bit for bit. The G1 optimizer forks and the from-scratch walking evaluation appear below.
 
 The planted-box fixture distinguishes two experiments that the old one-step composition treated alike. Translating the box before its friction anchor forms translates the anchor with it. Translating the box after contact creates a restoring friction velocity. Steel's hard slopes agreed at perturbation widths of ±25 and ±50 µm. The table reports the derivative of horizontal velocity with respect to initial horizontal displacement in s⁻¹.
 
@@ -50,7 +50,7 @@ Six one-update forks used the old 5 ms proxy's seed-0 actor at update 750, its c
 | Default coupled contact pass with anchor history | 1.89507 | 4/6 |
 | Full learned MLP | 1.89395 | 4/6 |
 
-The default exceeded the old proxy on 6/6 batches and the full MLP on 4/6. Its paired mean advantages were 0.02429 and 0.00112, respectively. In a sequential Apple M5 repeat, the median synchronized actor update took 1.877 s with the default, 0.450 s with the old proxy and 0.0313 s with the full MLP. The timings include rollout, backward preparation, the actor pullback and Adam. Collection, critic training, MLP dynamics fitting and held-out evaluation are outside this timing.
+The default exceeded the old proxy on 6/6 batches and the full MLP on 4/6. Its paired mean advantages were 0.02429 and 0.00112, respectively. In the original four-substep Apple M5 repeat, before batching the contact solves across the rollout, the median synchronized actor update took 1.877 s with the scalar implementation of the default, 0.450 s with the old proxy and 0.0313 s with the full MLP. The timings include rollout, backward preparation, the actor pullback and Adam. Collection, critic training, MLP dynamics fitting and held-out evaluation are outside this timing.
 
 From a fresh seed-0 initialization, the default then ran for 2,000 optimizer updates on `walk1_subject1`. All three saved 2,000-update actors were evaluated in the same serial Steel configuration on `walk1_subject2`, with four 5 ms substeps and 12 PGS iterations per control. The normalized tracking score counts a missed control after a fall as zero.
 
@@ -61,6 +61,20 @@ From a fresh seed-0 initialization, the default then ran for 2,000 optimizer upd
 | Full learned MLP | 0.65920 | 16/16 | 0.62130 | 13,065/13,065 |
 
 The default used Steel for collection and for all actor rollouts. Its exported policy SHA-256 is `8e30a2c36911ae539bacbd92423c0348330354cef2b4fcd3ae500eedda57572d`. The independently repeated evaluations reproduced both archived comparator policies' scores and termination steps in all 34 trials per policy.
+
+## Batched rollout speed on Apple M5
+
+The timing comparison uses one 20 ms substep with eight PGS iterations per control in both arms. The old proxy uses its original 5 ms contact response. The coupled 3×3 arm uses `sim.backward_batch()` to record each hard step and its anchor lineage in forward order. After the rollout the GPU solves the independent world and timestep systems together. Each world selects the solver for its active contact count. All contacts within that world remain coupled through the articulated mass. The acceptance threshold on the constitutive residual stays at 1e-4, including on the generic fallback.
+
+| Synchronized measurement | Old proxy | Batched 3×3 | 3×3 / old |
+|---|---:|---:|---:|
+| Complete training update, 250 schedule positions in reversed-order windows | 191.7 ms | 163.6 ms | 0.853× |
+| Complete training update, 125 schedule positions alternating the GPU every five updates | 213.1 ms | 200.4 ms | 0.940× |
+| Isolated actor update, six saved batches | 111.9 ms | 100.9 ms | 0.902× |
+
+Each complete-update fixture starts from identical seed-0 weights and RNG state, fills its collection buffer, takes six warm-up updates and then runs the training loop with the schedule counter set to the measured phase. Times include 64-world collection, the 24-world 16-control actor update, the critic, logging every 50 updates, the scheduled probes and the checkpoint. Across positions 1,001–1,125 the old-then-new pair measured 159.9 and 180.6 ms per update (1.130×). Across positions 1,126–1,250 the order-reversed pair measured 223.5 and 146.5 ms (0.655×). The alternating comparison controls for the shared Mac's changing load. It combines the first 100 paired positions from 1,126 with a fresh matched 25-update fixture for 1,226–1,250 after a memory-guard interruption. These short windows measure throughput.
+
+The isolated actor test restores the one-substep seed-0 training state at update 750 with the same critic, Adam state, starts and noise for both arms. Each batch contributes the median of six interleaved warm trials, including the hard rollout, MLX pullback, Adam and synchronization. The 3×3 actor update was faster on all six batches, and every hard state trajectory matched bit for bit. On the separate 64-control hard-Steel evaluator with four 5 ms substeps and 12 iterations, the mean return was 1.73634 before the update, 1.73934 after the old update, and 1.73685 after 3×3. Longer-term policy quality at the one-substep training cadence remains unmeasured here.
 
 ## Historical experiments
 

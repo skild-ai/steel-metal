@@ -639,7 +639,12 @@ steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc*
 steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
 /* Retained pre-integration solver velocity; release with steel_proxy_release_buffer. */
 steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
-steel_status steel_proxy_record_steps(steel_proxy* const* proxies, uint32_t count, int32_t held_interval, double* gpu_seconds);
+/* HELD_INTERVAL preserves the hard contact cadence across a held control.
+ * DEFER_CONTACT_SOLVE groups independent contact pullbacks for finish_batch. The flags may be combined. */
+enum { STEEL_PROXY_HELD_INTERVAL = 1, STEEL_PROXY_DEFER_CONTACT_SOLVE = 2 };
+steel_status steel_proxy_record_steps(steel_proxy* const* proxies, uint32_t count, int32_t flags, double* gpu_seconds);
+/* Finish deferred contact pullbacks on distinct tapes from the same simulator. */
+steel_status steel_proxy_finish_batch(steel_proxy* const* proxies, uint32_t count);
 steel_status steel_proxy_step(steel_proxy* proxy, uint32_t substeps, double* gpu_seconds);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */

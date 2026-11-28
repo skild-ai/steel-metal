@@ -45,9 +45,16 @@ struct SteelBlockLayout {
     var sharedNormal, sharedTangent: UInt32
 }
 
+// Matches ContactBatchEntry in ContactBlocks.metal. Every address refers to one immutable substep tape.
+struct SteelContactBatchEntry {
+    let basis, sites, bias, scratch, errors, anchors, active: UInt64
+    let layout: SteelBlockLayout
+}
+
 struct SteelContactBlockKernels {
     let witnesses, incident, responses, solve, anchorStatus: MTLComputePipelineState
     let historyKernel, modeKernel, velocityColumns: MTLComputePipelineState
+    let smallSolve, headers, batchSolve, batchConditioned, batchFallback, batchAnchors: MTLComputePipelineState
     let overlay: MTLComputePipelineState?
 
     init(solver: SteelMetalSolver, library: MTLLibrary) throws {
@@ -68,6 +75,12 @@ struct SteelContactBlockKernels {
         incident = try pipeline("block_incident")
         responses = try pipeline("block_responses")
         solve = try pipeline("block_coulomb")
+        smallSolve = try pipeline("block_small_coulomb")
+        headers = try pipeline("block_headers")
+        batchSolve = try pipeline("block_batch_solve")
+        batchConditioned = try pipeline("block_batch_conditioned")
+        batchFallback = try pipeline("block_batch_fallback")
+        batchAnchors = try pipeline("block_batch_anchors")
     }
 }
 
