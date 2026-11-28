@@ -208,6 +208,21 @@ public func steelFDConfigure(_ sim: OpaquePointer?, _ base: UInt32, _ left: Int3
 public func steelProxyEnableSupportModes(_ handle: OpaquePointer?) -> steel_status {
     steelCall { try unbox(handle, ProxyHandle.self).tape.enableContactGeometry(supportModes: true) }
 }
+
+@_cdecl("steel_fd_step")
+public func steelFDStep(_ sim: OpaquePointer?, _ substeps: UInt32,
+                        _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing contact difference output") }
+        out.pointee = nil
+        let machine = try unbox(sim, SteelSimulation.self)
+        let buffer = try machine.resident.recordContactProbeColumns(substeps: Int(substeps)) {
+            try machine.step(Int(substeps))
+        }
+        out.pointee = Unmanaged.passRetained(buffer as AnyObject).toOpaque()
+    }
+}
+
 @_cdecl("steel_fd_velocity")
 public func steelFDVelocity(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> steel_status {
     steelCall {

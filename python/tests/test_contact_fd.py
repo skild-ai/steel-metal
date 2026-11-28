@@ -315,7 +315,7 @@ def test_warm_probe_lanes_recover_from_independent_states_and_cleared_history():
 
 def test_warm_speed_probes_match_independent_signed_forces_without_resetting_history():
     model = sphere_model()
-    options = dict(contact_warmstart=True, friction_anchor_beta=0.2)
+    options = {"contact_warmstart": True, "friction_anchor_beta": 0.2}
     q = np.array([0, 0, 0.099, 0, 0, 0, 1], dtype="f")
     v = np.array([0.12, -0.03, 0, 0, 0, 0], dtype="f")
     speed = 0.02
@@ -493,7 +493,7 @@ def test_planted_motor_target_gradient_reaches_the_action_once():
             ),
         ]
     )
-    options = dict(contact_regularization=0.0, friction_anchor_beta=0.0)
+    options = {"contact_regularization": 0.0, "friction_anchor_beta": 0.0}
     q, v, u = [np.array(x, dtype="f") for x in ([0, 0.099], [-0.3, -0.7], [0, 0.095])]
     scratch = simulator(model, 17, contact_probe_kernels=True, **options)
     with (
@@ -634,6 +634,88 @@ def test_probe_configuration_rejects_incompatible_layouts_and_widths():
             ContactProbeBatch(scratch, 1, ["sole", "sole"])
         with pytest.raises(SteelError, match="widths"):
             ContactProbeBatch(scratch, 1, ["sole"], gap=0.0)
-    with simulator(model, 9) as ordinary:
-        with pytest.raises(SteelError, match="probe library"):
-            ContactProbeBatch(ordinary, 1, ["sole"])
+    with simulator(model, 9) as ordinary, pytest.raises(SteelError, match="probe library"):
+        ContactProbeBatch(ordinary, 1, ["sole"])
+
+
+def test_grouped_differences_match_separate_steps_and_own_their_output():
+    model = sphere_model()
+    worlds, steps = 3, 4
+    q = np.tile([0, 0, 0.1, 0, 0, 0, 1], (worlds, 1)).astype("f")
+    q[:, 2] += [-0.0005, 0.00005, 0.002]
+    v = np.zeros((worlds, 6), dtype="f")
+    v[:, :3] = [[0.03, -0.1, 0], [0.08, 0.2, -0.13], [0, 0, -0.3]]
+    with (
+        simulator(model, worlds * 9, contact_probe_kernels=True) as grouped,
+        simulator(model, worlds * 9, contact_probe_kernels=True) as separate,
+    ):
+        group = ContactProbeBatch(grouped, worlds, ["sole"])
+        grouped.set_contact_refresh_substeps(4)
+        single = ContactProbeBatch(separate, worlds, ["sole"])
+        for sim in [grouped, separate]:
+            sim.set_state(np.tile(q, (9, 1)), np.tile(v, (9, 1)))
+        saved = []
+        for force in (1, -2):
+            torque = np.zeros((9 * worlds, 6), dtype="f")
+            torque[:, 0] = force
+            columns = group.record(steps, joint_torque=torque)
+            expected = []
+            for substep in range(steps):
+                separate.step(1, joint_torque=torque if substep == 0 else None)
+                expected.append(np.array(single.columns()))
+            saved.append((columns, np.stack(expected)))
+            for name in ("joint_q", "joint_qd"):
+                np.testing.assert_array_equal(
+                    getattr(grouped, name).numpy().view("u4"),
+                    getattr(separate, name).numpy().view("u4"),
+                )
+        for columns, expected in saved:
+            np.testing.assert_array_equal(np.asarray(columns).view("u4"), expected.view("u4"))
+        with pytest.raises(ValueError, match="positive"):
+            group.record(0)
+
+
+def test_sharing_bounded_drive_rows_preserves_all_perturbation_lanes(monkeypatch):
+    model = sm.Model(ground=sm.Ground(friction=0.8)).add_articulation(
+        [
+            sm.Link(joint="free", mass=5, inertia=(0.2,) * 3, name="trunk"),
+            sm.Link(
+                parent=0,
+                joint="prismatic",
+                axis=(0, 0, 1),
+                mass=1,
+                inertia=(0.05,) * 3,
+                name="sole",
+                shape=sm.Sphere(0.1),
+                stiffness=2000,
+                damping=2,
+                effort_limit=15,
+            ),
+        ]
+    )
+    worlds = 3
+    q = np.zeros((worlds, 8), dtype="f")
+    q[:, 6] = 1
+    q[:, 2] = [0.099, 0.102, 0.25]
+    v = np.zeros((worlds, 7), dtype="f")
+    v[:, 0] = [0.05, 0.1, 0.2]
+    v[:, 2] = [0, -0.5, -1]
+    monkeypatch.setenv("STEEL_FD_SHARED_DRIVES", "0")
+    regular = simulator(model, 9 * worlds, contact_probe_kernels=True)
+    monkeypatch.setenv("STEEL_FD_SHARED_DRIVES", "1")
+    with regular, simulator(model, 9 * worlds, contact_probe_kernels=True) as shared:
+        probes = [ContactProbeBatch(sim, worlds, ["sole"]) for sim in (regular, shared)]
+        for sim in (regular, shared):
+            sim.set_state(np.tile(q, (9, 1)), np.tile(v, (9, 1)))
+        for target in (0.0, 0.2, -0.1):
+            control = np.tile(np.zeros((worlds, 7), dtype="f"), (9, 1))
+            control[:, 6] = target
+            outputs = [p.record(4, target_pos=control) for p in probes]
+            np.testing.assert_array_equal(
+                np.asarray(outputs[0]).view("u4"), np.asarray(outputs[1]).view("u4")
+            )
+            for field in ("joint_q", "joint_qd"):
+                np.testing.assert_array_equal(
+                    getattr(regular, field).numpy().view("u4"),
+                    getattr(shared, field).numpy().view("u4"),
+                )

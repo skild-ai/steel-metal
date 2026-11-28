@@ -32,14 +32,16 @@ With a 0.12 m minimum torsional patch radius, the tilted rotor's predicted spin 
 
 The GPU unit tests compare scratch lanes to independently perturbed hard Steel worlds. They sweep the default detector and touchdown at two perturbation widths, check the closed-form sticking and sliding sphere response, and exercise two-support load transfer, bounded drives, persistent friction history, and a moving tree on imported fixed terrain. The nominal position and velocity are compared bit for bit.
 
-A prior G1 training experiment used six paired one-update forks at seed 0, update 750. Each fork used the same actor, critic, optimizer, starts and noise. Walking used a 16-control update with 24 actor worlds and four 5 ms substeps per control. Held-out returns were scored for 64 controls in hard Steel. These measurements used the training adapter preceding the native integration in this PR.
+Six G1 optimizer forks reused seed 0 at update 750. Each method had the same actor, critic, optimizer, starts and noise. The actor update used 24 worlds, 16 controls and four 5 ms substeps per control with 12 solver iterations. Two supports added 16 signed lanes per world. Each updated actor was scored for 64 controls in hard Steel. Times on Apple M5 include recording, probe setup, collision, PGS, the actor pullback, Adam and synchronization. Each batch’s timing is the median of three warm runs. Ratios are paired within batch.
 
-| Contact derivative | Mean return after update | Median complete update |
-| --- | ---: | ---: |
-| Analytic, 5 ms response | 1.89869 | 0.434 s |
-| Paired differences, two supports | 1.88388 | 0.708 s |
+| Contact derivative | Mean return after update | Median complete update | Paired cost vs analytic |
+| --- | ---: | ---: | ---: |
+| Analytic, 5 ms response | 1.89905 | 484 ms | 1.00× |
+| Signed differences, one submission per substep | 1.88376 | 744 ms | 1.55× |
+| Signed differences, four substeps per submission | 1.88376 | 717 ms | 1.50× |
+| Four substeps with shared drive responses | 1.88376 | 725 ms | 1.49× |
 
-Mean return before the update was 1.88574. Finite differences won one of six pairs. The median paired cost ratio was 1.64×. Scratch preparation and execution accounted for 0.252 s of the finite-difference update, including 0.227 s of native GPU work. A 1.1–1.2× cost ratio remains an optimization target.
+The starting mean return was 1.88574. All three finite-difference variants beat the analytic update on one batch. Grouping reduced median probe preparation from 253 to 224 ms, and sharing brought it to 221 ms. The nominal positions and velocities matched a separate hard solver bit for bit at all 384 substeps across the six batches. An earlier run with the predecessor training adapter measured a 1.64× finite-difference cost. Grouping and sharing each reproduced the reference finite-difference actor weights and individual held-out returns exactly. Across 30 additional held controls, all 806,400 grouped column values matched separate substeps and an independent float32 reduction bit for bit. Sharing saved 1.4% of scratch GPU time on the median paired batch and had little effect on complete update time in this run.
 
 ## Held-out walking
 

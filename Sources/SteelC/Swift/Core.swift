@@ -1327,6 +1327,12 @@ final class SteelSimulation {
         }
     }
 
+    func setContactRefreshSubsteps(_ count: Int) throws {
+        guard count >= 1 else { throw SteelCError.invalid("contact refresh interval must be positive") }
+        guard colored == nil else { throw Self.unsupportedColored("external contact refresh interval") }
+        try resident.contactCadence = .perRun(maxSubsteps: count)
+    }
+
     func synchronize() throws {
         switch backend {
         case .serial(let serial, _): try serial.synchronize()

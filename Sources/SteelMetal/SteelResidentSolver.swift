@@ -695,6 +695,15 @@ public final class SteelResidentSolver {
         contactCadence = .everySubstep
     }
 
+    /// Capture one contact-only velocity Jacobian per physics substep of a synchronous run.
+    public func recordContactProbeColumns(substeps: Int, advance: () throws -> Void) throws -> MTLBuffer {
+        try checkUsable("contact difference recording")
+        guard let probe = solver.contactProbeBatch else {
+            throw SteelConfigurationError.unsupported("contact probe batch is disabled")
+        }
+        return try probe.record(solver: solver, substeps: substeps, advance: advance)
+    }
+
     public func contactProbeVelocityBuffer() throws -> MTLBuffer {
         guard solver.contactProbeBatch != nil else {
             throw SteelConfigurationError.unsupported("contact probe batch is disabled")
@@ -944,7 +953,8 @@ public final class SteelResidentSolver {
             // can move a world inside the run, so it collides every substep.
             let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
                 && !options.sleepEnabled
-            let interval = canReuse ? contactCadence.interval(steps: steps) : 1
+            // A signed gap perturbation can introduce a contact on any substep.
+            let interval = canReuse && solver.contactProbeBatch == nil ? contactCadence.interval(steps: steps) : 1
             if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
@@ -991,6 +1001,7 @@ public final class SteelResidentSolver {
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
                         contactInterval: interval, reusesContacts: !collides && producer != nil,
                         posesPublished: collides, contacts: stepContacts)
+                    solver.contactProbeBatch?.capture(solver, last)
                     last.endEncoding()
                 } catch {
                     // Without a stage callback encodeStep retains this encoder.

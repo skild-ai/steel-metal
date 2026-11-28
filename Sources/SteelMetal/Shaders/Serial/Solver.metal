@@ -2205,6 +2205,21 @@ kernel void steel_fd_broadcast(constant uint3& dims [[buffer(0)]],
     if (i < (dims.y - dims.x) * dims.z)
         data[dims.x * dims.z + i] = data[i % (dims.x * dims.z)];
 }
+// Reduce the lane-major solved velocities to world-major columns before the next
+// substep overwrites them. The width is in metres for gap and m/s for velocity.
+kernel void steel_fd_difference(constant uint3& layout [[buffer(0)]],
+                                constant float2& denominators [[buffer(1)]],
+                                device const float* solved [[buffer(2)]],
+                                device float* columns [[buffer(3)]],
+                                uint id [[thread_position_in_grid]]) {
+    uint worlds = layout.x, modes = layout.y, dofs = layout.z;
+    if (id >= worlds * modes * dofs)
+        return;
+    uint mode = (id / dofs) % modes, world = id / (dofs * modes);
+    uint minus = ((2 * mode + 1) * worlds + world) * dofs + id % dofs;
+    columns[id] = precise::divide(solved[minus + worlds * dofs] - solved[minus], denominators[mode % 4 == 0 ? 0 : 1]);
+}
+
 kernel void steel_fd_publish(constant uint& worlds [[buffer(0)]],
                              device const int* body [[buffer(1)]],
                              device const float4* inputs [[buffer(2)]],
@@ -6197,14 +6212,55 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                            device float* responseScratch [[buffer(23)]],
 #endif
+#if STEEL_CONTACT_FD
+                           constant uint& firstProbeWorld [[buffer(24)]],
+#endif
                            uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
+#if STEEL_CONTACT_FD
+    w += firstProbeWorld;
+#endif
     uint i = tid % MAX_ROWS;
     if (w >= P.worldCount || (int)i >= rowCount[w])
         return;
     const uint gi = w * MAX_ROWS + i;
     const device float* J = rowJ + gi * ROW_STRIDE;
     device float* Y = rowY + gi * ROW_STRIDE;
+
+#if STEEL_CONTACT_FD && STEEL_FACTOR_ROWS
+    // A bounded scalar drive has the same prepared response in every perturbation
+    // of this world when its unit Jacobian and drive settings match. The nominal
+    // rows were prepared in a preceding dispatch. Each lane still runs the full
+    // coupled PGS sweep with its own contacts, warm starts and drive impulses.
+    if (firstProbeWorld > 0 && rowType[gi] == ROW_DRIVE) {
+        uint nominalWorld = w % firstProbeWorld;
+        uint source = nominalWorld * MAX_ROWS + i;
+        int n = rowBlockMeta[8 * gi + 1];
+        int localStart = rowBlockMeta[8 * gi] - int(w * (P.dofCount / P.worldCount));
+        int nominalStart = rowBlockMeta[8 * source] - int(nominalWorld * (P.dofCount / P.worldCount));
+        bool same = i < uint(rowCount[nominalWorld]) && rowType[source] == ROW_DRIVE
+                    && n == rowBlockMeta[8 * source + 1] && localStart == nominalStart
+                    && rowMuOut[gi] == rowMuOut[source] && rowTargetVel[gi] == rowTargetVel[source];
+        for (int k = 0; same && k < n; ++k)
+            same = J[k] == rowJ[source * ROW_STRIDE + k];
+        if (same) {
+            int count = rowBlockMeta[8 * source + 7];
+            int padded = max(count, min(BLOCK_DOFS, 16));
+            for (int k = 0; k < 2 * padded; ++k)
+                Y[k] = rowY[source * ROW_STRIDE + k];
+            rowBlockMeta[8 * gi + 7] = count;
+#if STEEL_DRIVE_VELOCITY_LIMITS
+            if (P.clampsDrivenVelocities)
+                rowBlockMeta[8 * gi + 6] = rowBlockMeta[8 * source + 6];
+#endif
+            rowDiag[gi] = rowDiag[source];
+            rowRhs[gi] = rowRhs[source];
+            rowRhsU[gi] = rowRhsU[source];
+            rowContactFlags[gi] = rowContactFlags[source];
+            return;
+        }
+    }
+#endif
 
     float depenetration = P.maxDepenetrationVelocity;
 #if STEEL_HAS_BODY_DEPENETRATION

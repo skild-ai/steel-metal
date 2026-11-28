@@ -886,6 +886,17 @@ with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
 
 `fd.columns()` returns the raw derivative of solved generalized velocity, shaped `(worlds, 4 * supports, dofs)`. Each support contributes gap, then incident x, y and z velocity. `fd.correction(tape)` subtracts the matching analytic contact columns before insertion in the VJP. Other motion, geometry and contact directions retain their analytic treatment. Losses on the reported contact impulses also use the analytic impulse proxy.
 
+For a control held across multiple physics steps, set `sim.set_contact_refresh_substeps(1)` on the nominal simulator to match the scratch simulator’s collision cadence. Record the signed columns on the GPU in one submission. Each returned array owns its storage across later calls. With one nominal tape per substep, the matching corrections can stay on the MLX stream.
+
+```python
+tapes[0].step_sequence(tapes, target_pos=targets)
+columns = fd.record(len(tapes), target_pos=np.tile(targets, (fd.lanes, 1)))
+corrections = columns - mx.stack([MLXRecording.support_modes(t) for t in tapes])
+mx.eval(corrections)  # Before reusing the nominal tapes.
+```
+
+For the factor-row solver, setting `STEEL_FD_SHARED_DRIVES=1` before constructing the scratch simulator lets signed lanes reuse a matching bounded joint drive’s prepared Jacobian response, diagonal and target. Each lane still projects its own drive impulse together with its own contact and friction rows.
+
 The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement currently uses two equally sampled supports on a horizontal plane. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
 
 For a held control, allocate one tape per physics substep on the same simulator.

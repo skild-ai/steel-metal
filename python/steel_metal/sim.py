@@ -764,6 +764,16 @@ class Sim:
                     raise InvalidArgumentError(f"{name}: {error}") from None
         return keep
 
+    def set_contact_refresh_substeps(self, substeps: int) -> None:
+        """Set the serial collision producer's maximum substeps between refreshes."""
+        self._check_open()
+        if not isinstance(substeps, (int, np.integer)) or not 1 <= substeps <= 0xffffffff:
+            raise InvalidArgumentError("contact refresh substeps must be a positive uint32")
+        configure = getattr(native.lib, "steel_sim_set_contact_refresh_substeps", None)
+        if configure is None:
+            raise UnsupportedModelError("contact refresh settings require an updated SteelC library")
+        native.check(configure(self._handle, int(substeps)))
+
     def step(self, substeps: Optional[int] = None, *, wait: bool = True, **inputs) -> None:
         """Advance every world by `substeps` (default: the Sim's) solver
         substeps of dt with controls held constant, in one GPU submission.

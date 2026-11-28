@@ -369,6 +369,8 @@ def _load() -> ctypes.CDLL:
         "steel_proxy_enable_support_modes": [vp],
         "steel_fd_sim_create": [vp, P(SimDesc), P(vp)],
         "steel_fd_configure": [vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float],
+        "steel_fd_step": [vp, ctypes.c_uint32, P(vp)],
+        "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
         "steel_fd_velocity": [vp, P(vp)],
         "steel_proxy_set_contact_response_time": [vp, ctypes.c_float],
         "steel_proxy_step_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_double)],

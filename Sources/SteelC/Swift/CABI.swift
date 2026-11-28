@@ -531,6 +531,13 @@ public func steelModelGetLinkInfo(
     }
 }
 
+@_cdecl("steel_sim_set_contact_refresh_substeps")
+public func steelSimSetContactRefreshSubsteps(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_status {
+    steelCall {
+        try unbox(sim, SteelSimulation.self).setContactRefreshSubsteps(Int(substeps))
+    }
+}
+
 @_cdecl("steel_sim_get_link_info")
 public func steelSimGetLinkInfo(
     _ sim: OpaquePointer?, _ link: UInt32,

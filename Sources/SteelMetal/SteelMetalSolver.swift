@@ -335,6 +335,7 @@ public final class SteelMetalSolver {
     let contactProbeLibrary: Bool
     var contactProbePipelines: [MTLComputePipelineState] = []
     var contactProbeBatch: SteelContactProbeBatch?
+    let sharedProbeDrives = ProcessInfo.processInfo.environment["STEEL_FD_SHARED_DRIVES"] == "1"
     weak var recordingProxy: SteelBackwardProxy?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -725,7 +726,7 @@ public final class SteelMetalSolver {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
         if contactProbeLibrary {
-            contactProbePipelines = try ["steel_fd_broadcast", "steel_fd_publish"].map(pipeline)
+            contactProbePipelines = try ["steel_fd_broadcast", "steel_fd_publish", "steel_fd_difference"].map(pipeline)
         }
         contactTrees = useContactTrees ? try pipeline("steel_contact_trees") : nil
         deviceContactParams = try pipeline("steel_device_contact_params")
@@ -2965,7 +2966,18 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
-        dispatch(enc, response, threads: model.worldCount * maxRows)
+        if contactProbeLibrary {
+            var firstWorld = UInt32(0)
+            enc.setBytes(&firstWorld, length: 4, index: 24)
+            if let probe = contactProbeBatch, sharedProbeDrives && factorRows {
+                dispatch(enc, response, threads: probe.base * maxRows)
+                firstWorld = UInt32(probe.base)
+                enc.setBytes(&firstWorld, length: 4, index: 24)
+            }
+            dispatch(enc, response, threads: (model.worldCount - Int(firstWorld)) * maxRows)
+        } else {
+            dispatch(enc, response, threads: model.worldCount * maxRows)
+        }
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
