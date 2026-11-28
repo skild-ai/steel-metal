@@ -76,6 +76,12 @@ Each complete-update fixture starts from identical seed-0 weights and RNG state,
 
 The isolated actor test restores the one-substep seed-0 training state at update 750 with the same critic, Adam state, starts and noise for both arms. Each batch contributes the median of six interleaved warm trials, including the hard rollout, MLX pullback, Adam and synchronization. The 3×3 actor update was faster on all six batches, and every hard state trajectory matched bit for bit. On the separate 64-control hard-Steel evaluator with four 5 ms substeps and 12 iterations, the mean return was 1.73634 before the update, 1.73934 after the old update, and 1.73685 after 3×3. Longer-term policy quality at the one-substep training cadence remains unmeasured here.
 
+### One-substep policy at 2,000 updates
+
+At seed 0, a seven-contact configuration encountered during training exceeded the original Newton residual cutoff. The final GPU retry reduces barrier energy over 64 smaller increments and accepts the original contact equations at their existing tolerance. The saved system reached a scaled residual of 2.46e-6. Nearly redundant supports still made the local derivative sensitive: its relative Frobenius error against an independent double-precision derivative was about 56% on this configuration.
+
+Training resumed from its own actor, critic, optimizer, RNGs, replay buffer and native histories at update 200. It reached update 2,000 in 342.7 seconds of active training with zero nonfinite updates. On held-out `walk1_subject2`, the coupled policy scored 0.65533 over 16 windows and 0.62899 over the full walk, completing all 13,065 controls. The one-substep old proxy scored 0.61036 and 0.32341 and completed 7,189 controls. The archived four-substep full MLP scored 0.65920 and 0.62130 and completed the full walk. All three policies completed 16/16 windows and used the same four-substep hard-Steel evaluator.
+
 ## Historical experiments
 
 The experiments below used the methods and parameter settings named in each table. The previous eight-sphere G1 prototype used 0.01 J per foot. It did not use the generalized scene detector or this anchor-history adjoint. Its policy returns and timings do not measure the current implementation.

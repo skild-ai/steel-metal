@@ -455,7 +455,12 @@ inline bool block_contact_root(int K,
     for (int i = 0; i < K; i++)
         x[i] = b[i];
     float norm = INFINITY;
-    for (int stage = 0; stage < 34; stage++) {
+    // The final continuation is used only if both coordinate systems fail
+    // the ordinary residual tolerance, including the proximal initial guesses.
+    constexpr int energySteps = 64;
+    constexpr int firstEnergyStep = 34;
+    int stages = firstEnergyStep + (shifted ? energySteps + 1 : 0);
+    for (int stage = 0; stage < stages; stage++) {
         if ((stage == 3 || stage == 20) && norm < 1.e-5f)
             break;
         float scale = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f);
@@ -475,7 +480,7 @@ inline bool block_contact_root(int K,
                     x[k + 1] = x[k + 2] = 0;
                 }
         }
-        if (stage >= 28) {
+        if (stage >= 28 && stage < firstEnergyStep) {
             if (norm < 1.e-5f)
                 break;
             device float* warm = (device float*)(piv + K);
@@ -496,6 +501,19 @@ inline bool block_contact_root(int K,
                 }
             } else
                 block_proximal_sweeps(K, W, b, sites, warm, x, 16 << (2 * (stage - 29)), shifted);
+        }
+        if (stage >= firstEnergyStep) {
+            if (stage == firstEnergyStep) {
+                norm = block_system(K, x, b, W, sites, 1, 1, shifted, impulses, D, res);
+                if (norm <= 1.e-4f)
+                    break;
+                for (int k = 0; k < K; k++)
+                    x[k] = b[k];
+            }
+            // On nearly redundant supports, smaller changes in barrier energy
+            // keep Newton on the loaded root. The last stage uses the authored energy.
+            float progress = float(stage - firstEnergyStep) / float(energySteps);
+            scale = exp2(12.f * (1.f - progress));
         }
         for (int it = 0; it < 45; it++) {
             norm = block_system(K, x, b, W, sites, scale, muScale, shifted, impulses, D, res);
