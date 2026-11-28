@@ -107,6 +107,22 @@ kernel void block_witnesses(constant Config& c [[buffer(0)]],
         row[k * (N + 1) + N].y = site.settings.y * dot(block_axis(n, k), site.offset.xyz);
 }
 
+// Apply (LᵀL)⁻¹ in the output lane. Incident motion uses contiguous scalars;
+// contact responses use component y of each (Jacobian, response) pair.
+template <uint stride> inline void block_inverse_mass(device const float* L, device float* x) {
+    for (int k = N - 1; k >= 0; --k) {
+        x[stride * k] /= L[k * N + k];
+        for (int j = 0; j < k; ++j)
+            x[stride * j] -= L[k * N + j] * x[stride * k];
+    }
+    for (int k = 0; k < N; ++k) {
+        float value = x[stride * k];
+        for (int j = 0; j < k; ++j)
+            value -= L[k * N + j] * x[stride * j];
+        x[stride * k] = value / L[k * N + k];
+    }
+}
+
 // The hard motor/contact solution supplies incident motion, holding the
 // realized motor and stop branch. Only the hard contact impulses are removed.
 kernel void block_incident(constant Config& c [[buffer(0)]],
@@ -123,7 +139,9 @@ kernel void block_incident(constant Config& c [[buffer(0)]],
                            uint w [[thread_position_in_grid]]) {
     if (w >= c.worlds)
         return;
-    float force[N] = {};
+    device float* force = incident + w * N;
+    for (int j = 0; j < N; j++)
+        force[j] = 0;
     for (int i = 0; i < counts[w]; i++) {
         uint r = w * c.maxRows + i;
         int kind = types[r];
@@ -135,7 +153,7 @@ kernel void block_incident(constant Config& c [[buffer(0)]],
     for (int j = 0; j < N; j++)
         if (active[w * N + j].w > 0)
             force[j] = 0;
-    inverse_mass(factor + w * N * N, force);
+    block_inverse_mass<1>(factor + w * N * N, force);
     for (int j = 0; j < N; j++)
         incident[w * N + j] = velocity[w * N + j] - force[j];
 }
@@ -153,16 +171,15 @@ kernel void block_responses(constant Config& c [[buffer(0)]],
     if (w >= c.worlds)
         return;
     device float2* row = basis + w * (1 + l.slots * (N + 1)) + 1 + k * (N + 1);
-    float y[N], incoming = 0;
+    float incoming = 0;
     for (int j = 0; j < N; j++) {
-        y[j] = active[w * N + j].w > 0 ? 0.f : row[j].x;
+        row[j].y = active[w * N + j].w > 0 ? 0.f : row[j].x;
         incoming += row[j].x * freeVelocity[w * N + j];
     }
-    inverse_mass(factor + w * N * N, y);
+    block_inverse_mass<2>(factor + w * N * N, reinterpret_cast<device float*>(row) + 1);
     float mobility = 0;
     for (int j = 0; j < N; j++) {
-        row[j].y = y[j];
-        mobility += row[j].x * y[j];
+        mobility += row[j].x * row[j].y;
     }
     float offset = row[N].y;
     if (k % 3 == 0) {
@@ -176,6 +193,14 @@ kernel void block_responses(constant Config& c [[buffer(0)]],
     bias[id] = incoming + offset;
 }
 
+// Diagonal preconditioning in both slip directions. At the root
+// x_t = v_t - a * lambda_t and the physical friction law is unchanged.
+inline float block_shift(int K, device const float* W, int i) {
+    int base = i - i % 3;
+    if (i == base)
+        return W[i * K + i];
+    return max(1.e-9f, .5f * (W[(base + 1) * K + base + 1] + W[(base + 2) * K + base + 2]));
+}
 // x contains unconstrained contact speeds. The scalar normal root and the
 // conditional tangent disk parameterization keep every Newton iterate inside
 // the cone. The residual couples all contacts, including different trees.
@@ -186,6 +211,7 @@ inline float block_system(int K,
                           device const BlockSite* sites,
                           float energyScale,
                           float muScale,
+                          bool shifted,
                           device float* impulse,
                           device float* D,
                           device float* residual) {
@@ -198,17 +224,57 @@ inline float block_system(int K,
             n = 0;
         float dn = -n / root, r = mu * n;
         float2 u = float2(x[i + 1], x[i + 2]);
-        float speed = length(u), y = length(float2(e, r * speed));
-        float h = r * r / (e + y);
-        float2 unit = speed > 0 ? u / speed : float2(0), coupling = -mu * r * u / y;
-        device float* d = D + 3 * i;
-        d[0] = dn;
-        d[1] = d[2] = 0;
-        d[3] = coupling.x * dn;
-        d[6] = coupling.y * dn;
-        for (int j = 0; j < 2; j++)
-            for (int k = 0; k < 2; k++)
-                d[3 * (j + 1) + k + 1] = -h * (float(j == k) - (1 - e / y) * unit[j] * unit[k]);
+        float h;
+        if (shifted) {
+            float speed = length(u), tang = block_shift(K, W, i + 1);
+            float2 unit = speed > 0 ? u / speed : float2(0);
+            float across = 0.f, along = 0.f, dr = 0.f;
+            if (r > 0) {
+                // z=|lambda_t|/r. The monotone speed law is
+                // speed = a*r*z + (2e/r)*z/(1-z*z), 0 <= z < 1.
+                float ar = tang * r, tau = 2 * e / r, lo = 0, hi = 1;
+                float z = min(1.f, speed / (ar + tau));
+                for (int k = 0; k < 32; k++) {
+                    float c = (1 - z) * (1 + z), d = ar * z - speed;
+                    float f = d * c + tau * z, df = ar * c - 2 * z * d + tau;
+                    float nz = z - f / df;
+                    if (nz == z || abs(f) <= 2e-7f * (tau * z + abs(d * c)))
+                        break;
+                    if (f > 0)
+                        hi = z;
+                    else
+                        lo = z;
+                    z = (nz > lo && nz < hi) ? nz : (lo + hi) * .5f;
+                }
+                float c = (1 - z) * (1 + z);
+                float denom = tang * r * r * c * c + 2 * e * (1 + z * z);
+                along = r * r * c * c / denom;
+                across = speed > 0 ? r * z / speed : r * r / (tang * r * r + 2 * e);
+                dr = 4 * e * z / denom;
+            }
+            float2 coupling = -mu * dr * unit;
+            device float* d = D + 3 * i;
+            d[0] = dn;
+            d[1] = d[2] = 0.f;
+            d[3] = coupling.x * dn;
+            d[6] = coupling.y * dn;
+            for (int j = 0; j < 2; j++)
+                for (int k = 0; k < 2; k++)
+                    d[3 * (j + 1) + k + 1] = -across * float(j == k) + (across - along) * unit[j] * unit[k];
+            h = across;
+        } else {
+            float speed = length(u), y = length(float2(e, r * speed));
+            h = r * r / (e + y);
+            float2 unit = speed > 0 ? u / speed : float2(0), coupling = -mu * r * u / y;
+            device float* d = D + 3 * i;
+            d[0] = dn;
+            d[1] = d[2] = 0;
+            d[3] = coupling.x * dn;
+            d[6] = coupling.y * dn;
+            for (int j = 0; j < 2; j++)
+                for (int k = 0; k < 2; k++)
+                    d[3 * (j + 1) + k + 1] = -h * (float(j == k) - (1 - e / y) * unit[j] * unit[k]);
+        }
         impulse[i] = n;
         impulse[i + 1] = -h * u.x;
         impulse[i + 2] = -h * u.y;
@@ -218,20 +284,22 @@ inline float block_system(int K,
         float v = x[i] - b[i];
         for (int j = 0; j < K; j++)
             if (i != j || i % 3)
-                v -= W[i * K + j] * impulse[j];
+                v -= (W[i * K + j] - ((shifted && i == j) ? block_shift(K, W, i) : 0.f)) * impulse[j];
         residual[i] = v;
         norm = max(norm, abs(v) / (1 + abs(b[i])));
     }
     return norm;
 }
-inline bool block_factor(int K, device const float* W, device const float* D, device float* A, device int* piv) {
+inline bool
+block_factor(int K, device const float* W, device const float* D, device float* A, device int* piv, bool shifted) {
     for (int i = 0; i < K; i++)
         for (int j = 0; j < K; j++) {
             int base = j - j % 3;
             float g = float(i == j);
             for (int t = 0; t < 3; t++)
                 if (i != base + t || i % 3)
-                    g -= W[i * K + base + t] * D[3 * base + 3 * t + j % 3];
+                    g -= (W[i * K + base + t] - ((shifted && i == base + t) ? block_shift(K, W, i) : 0.f))
+                         * D[3 * base + 3 * t + j % 3];
             A[i * K + j] = g;
         }
     for (int j = 0; j < K; j++) {
@@ -288,6 +356,161 @@ inline void block_solve(int K, device const float* A, device const int* piv, dev
         }
     }
 }
+// Initialize the same residual with contact-local proximal updates. A Newton
+// residual line search can stall at a change of sliding direction when several
+// supports carry load. Each block here reads the latest impulses on all other
+// blocks and keeps its own update inside the conditional Coulomb disk.
+inline void block_proximal_sweeps(int K,
+                                  device const float* W,
+                                  device const float* b,
+                                  device const BlockSite* sites,
+                                  device float* lambda,
+                                  device float* x,
+                                  int sweeps,
+                                  bool shifted) {
+    for (int it = 0; it < sweeps; ++it) {
+        for (int i = 0; i < K; i += 3) {
+            float3 u;
+            float shift = 1.e-9f;
+            for (int k = 0; k < 3; ++k) {
+                device const float* row = W + (i + k) * K;
+                shift = max(shift, abs(row[i]) + abs(row[i + 1]) + abs(row[i + 2]));
+                float v = b[i + k];
+                for (int j = 0; j < K; ++j)
+                    v += row[j] * lambda[j];
+                u[k] = v;
+            }
+            u -= shift * float3(lambda[i], lambda[i + 1], lambda[i + 2]);
+            float e = sites[i / 3].settings.x, a = W[i * K + i];
+            float root = length(float2(u.x, 2 * sqrt(shift * e)));
+            float n = a < 1.e-10f ? 0.f : (u.x < 0 ? (root - u.x) / (2 * shift) : 2 * e / (root + u.x));
+            float r = n * sites[i / 3].normal.w;
+            float speed = length(u.yz);
+            float2 unit = speed > 0 ? u.yz / speed : float2(0);
+            float lo = 0, hi = 1;
+            if (r > 0 && speed > 0) {
+                // speed = shift*r*z + 2e*z/(r*(1-z²)), z = |lambda_t|/r.
+                for (int j = 0; j < 24; ++j) {
+                    float z = .5f * (lo + hi);
+                    if ((shift * r * z - speed) * (1 - z) * (1 + z) + (2 * e / r) * z > 0)
+                        hi = z;
+                    else
+                        lo = z;
+                }
+            } else
+                hi = 0;
+            float z = .5f * (lo + hi);
+            lambda[i] = n;
+            lambda[i + 1] = -r * z * unit.x;
+            lambda[i + 2] = -r * z * unit.y;
+            x[i] = u.x + (shift - a) * n;
+            float slip = z < .5f && r > 0 ? 2 * e * z / (r * (1 - z * z)) : speed - shift * r * z;
+            if (shifted)
+                slip += block_shift(K, W, i + 1) * r * z;
+            x[i + 1] = slip * unit.x;
+            x[i + 2] = slip * unit.y;
+        }
+    }
+}
+
+// Solve the coupled contact equations and record their implicit derivative.
+// The shifted tangent coordinate is used only when the ordinary residual
+// stalls on redundant, heavily loaded supports. Specialize the two coordinate
+// choices so the ordinary Newton loop keeps its closed-form tangent response.
+template <bool shifted>
+inline bool block_contact_root(int K,
+                               device float2* rows,
+                               device const BlockSite* sites,
+                               device const float* b,
+                               device float* W,
+                               device float& error) {
+    device float* A = W + K * K;
+    device float* D = A + K * K;
+    device float* x = D + 3 * K;
+    device float* candidate = x + K;
+    device float* impulses = candidate + K;
+    device float* res = impulses + K;
+    device float* dx = res + K;
+    device int* piv = (device int*)(dx + K);
+    for (int i = 0; i < K; i++)
+        x[i] = b[i];
+    float norm = INFINITY;
+    for (int stage = 0; stage < 33; stage++) {
+        if ((stage == 3 || stage == 20) && norm < 1.e-5f)
+            break;
+        float scale = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f);
+        float muScale = 1;
+        if (stage >= 3 && stage < 20) {
+            if (stage == 3)
+                for (int k = 0; k < K; k++)
+                    x[k] = b[k];
+            muScale = float(stage - 3) / 16;
+        }
+        if (stage >= 20 && stage < 28) {
+            scale = float(1 << (27 - stage));
+            if (stage == 20)
+                for (int k = 0; k < K; k += 3) {
+                    float a = max(W[k * K + k], 1.e-9f), n = max(1.f, -b[k] / a);
+                    x[k] = sites[k / 3].settings.x * scale / n - a * n;
+                    x[k + 1] = x[k + 2] = 0;
+                }
+        }
+        if (stage >= 28) {
+            if (norm < 1.e-5f)
+                break;
+            device float* warm = (device float*)(piv + K);
+            if (stage == 28)
+                for (int k = 0; k < K; ++k)
+                    warm[k] = 0;
+            block_proximal_sweeps(K, W, b, sites, warm, x, 16 << (2 * (stage - 28)), shifted);
+        }
+        for (int it = 0; it < 45; it++) {
+            norm = block_system(K, x, b, W, sites, scale, muScale, shifted, impulses, D, res);
+            if (norm < 1.e-5f || !block_factor(K, W, D, A, piv, shifted))
+                break;
+            for (int i = 0; i < K; i++)
+                dx[i] = -res[i];
+            block_solve(K, A, piv, dx, false);
+            bool improved = false;
+            float rate = 1;
+            for (int j = 0; j < 20; j++, rate *= .5f) {
+                for (int i = 0; i < K; i++)
+                    candidate[i] = x[i] + rate * dx[i];
+                if (block_system(K, candidate, b, W, sites, scale, muScale, shifted, impulses, D, res) < norm) {
+                    for (int i = 0; i < K; i++)
+                        x[i] = candidate[i];
+                    improved = true;
+                    break;
+                }
+            }
+            if (!improved)
+                break;
+        }
+    }
+    norm = block_system(K, x, b, W, sites, 1, 1, shifted, impulses, D, res);
+    if (!block_factor(K, W, D, A, piv, shifted)) {
+        error = INFINITY;
+        return false;
+    }
+    error = norm;
+    if (!(norm <= 1.e-4f))
+        return false;
+    // -(d impulse/db)^T J H^-1, one transpose solve per generalized
+    // velocity output. The backward application contracts all rows once.
+    for (int d = 0; d < N; d++) {
+        for (int k = 0; k < K; k++) {
+            int base = k - k % 3;
+            float value = 0;
+            for (int t = 0; t < 3; t++)
+                value += D[3 * base + 3 * t + k % 3] * rows[(base + t) * (N + 1) + d].y;
+            dx[k] = value;
+        }
+        block_solve(K, A, piv, dx, true);
+        for (int k = 0; k < K; k++)
+            rows[k * (N + 1) + d].y = -dx[k];
+    }
+    return true;
+}
 kernel void block_coulomb(constant Config& c [[buffer(0)]],
                           device float2* tape [[buffer(1)]],
                           device const BlockSite* allSites [[buffer(2)]],
@@ -311,16 +534,7 @@ kernel void block_coulomb(constant Config& c [[buffer(0)]],
     device float2* rows = header + 1;
     device const float* b = bias + w * maxK;
     device float* W = scratch + w * (2 * maxK * maxK + 10 * maxK);
-    device float* A = W + K * K;
-    device float* D = A + K * K;
-    device float* x = D + 3 * K;
-    device float* candidate = x + K;
-    device float* impulses = candidate + K;
-    device float* res = impulses + K;
-    device float* dx = res + K;
-    device int* piv = (device int*)(dx + K);
     for (int i = 0; i < K; i++) {
-        x[i] = b[i];
         for (int j = 0; j < K; j++) {
             float val = 0;
             for (int d = 0; d < N; d++)
@@ -328,74 +542,8 @@ kernel void block_coulomb(constant Config& c [[buffer(0)]],
             W[i * K + j] = val + ((i == j && i % 3 == 0) ? sites[i / 3].offset.w : 0.f);
         }
     }
-    float norm = INFINITY;
-    // Try three decreasing barrier energies first. Strongly coupled contacts
-    // can need continuation from zero friction. A final high-load restart
-    // decreases the energy with full friction. Every accepted result is
-    // checked against the same requested energy and coefficient below.
-    for (int stage = 0; stage < 28; stage++) {
-        if ((stage == 3 || stage == 20) && norm < 1.e-5f)
-            break;
-        float scale = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f);
-        float muScale = 1;
-        if (stage >= 3 && stage < 20) {
-            if (stage == 3)
-                for (int k = 0; k < K; k++)
-                    x[k] = b[k];
-            muScale = float(stage - 3) / 16;
-        }
-        if (stage >= 20) {
-            scale = float(1 << (27 - stage));
-            if (stage == 20)
-                for (int k = 0; k < K; k += 3) {
-                    float a = max(W[k * K + k], 1.e-9f), n = max(1.f, -b[k] / a);
-                    x[k] = sites[k / 3].settings.x * scale / n - a * n;
-                    x[k + 1] = x[k + 2] = 0;
-                }
-        }
-        for (int it = 0; it < 45; it++) {
-            norm = block_system(K, x, b, W, sites, scale, muScale, impulses, D, res);
-            if (norm < 1.e-5f || !block_factor(K, W, D, A, piv))
-                break;
-            for (int i = 0; i < K; i++)
-                dx[i] = -res[i];
-            block_solve(K, A, piv, dx, false);
-            bool improved = false;
-            float rate = 1;
-            for (int j = 0; j < 20; j++, rate *= .5f) {
-                for (int i = 0; i < K; i++)
-                    candidate[i] = x[i] + rate * dx[i];
-                if (block_system(K, candidate, b, W, sites, scale, muScale, impulses, D, res) < norm) {
-                    for (int i = 0; i < K; i++)
-                        x[i] = candidate[i];
-                    improved = true;
-                    break;
-                }
-            }
-            if (!improved)
-                break;
-        }
-    }
-    norm = block_system(K, x, b, W, sites, 1, 1, impulses, D, res);
-    if (!block_factor(K, W, D, A, piv)) {
-        errors[w] = INFINITY;
-        return;
-    }
-    errors[w] = norm;
-    // -(d impulse/db)^T J H^-1, one transpose solve per generalized
-    // velocity output. The backward application contracts all rows once.
-    for (int d = 0; d < N; d++) {
-        for (int k = 0; k < K; k++) {
-            int base = k - k % 3;
-            float value = 0;
-            for (int t = 0; t < 3; t++)
-                value += D[3 * base + 3 * t + k % 3] * rows[(base + t) * (N + 1) + d].y;
-            dx[k] = value;
-        }
-        block_solve(K, A, piv, dx, true);
-        for (int k = 0; k < K; k++)
-            rows[k * (N + 1) + d].y = -dx[k];
-    }
+    if (!block_contact_root<false>(K, rows, sites, b, W, errors[w]))
+        block_contact_root<true>(K, rows, sites, b, W, errors[w]);
 }
 
 // Match to the hard solver's retained material patch. A miss is still a

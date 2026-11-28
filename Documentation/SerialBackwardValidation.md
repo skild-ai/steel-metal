@@ -23,7 +23,7 @@ The default requires no G1 asset, foot list, plane height or actor. Capturing a 
 
 ## Current short tests
 
-The release build passed the same 97 Python backward, finite-difference, MLX and packaging tests in both serial configurations. The second run enabled cooperative forward dynamics and precomputed collision pairs. In a two-world G1 smoke test, the default found eight sole witnesses in each world at each of four 5 ms substeps, produced finite pullbacks and reproduced every hard position and velocity bit for bit. This is a short numerical check. Policy results for earlier implementations appear below.
+The release build passed 331 Python tests with three skips. A second run enabled cooperative forward dynamics and precomputed collision pairs and passed all 98 selected backward, finite-difference, MLX and packaging tests. In a two-world G1 smoke test, the default found eight sole witnesses in each world at each of four 5 ms substeps, produced finite pullbacks and reproduced every hard position and velocity bit for bit. The G1 optimizer forks and the from-scratch walking evaluation appear below.
 
 The planted-box fixture distinguishes two experiments that the old one-step composition treated alike. Translating the box before its friction anchor forms translates the anchor with it. Translating the box after contact creates a restoring friction velocity. Steel's hard slopes agreed at perturbation widths of ±25 and ±50 µm. The table reports the derivative of horizontal velocity with respect to initial horizontal displacement in s⁻¹.
 
@@ -34,6 +34,33 @@ The planted-box fixture distinguishes two experiments that the old one-step comp
 | 3 | 0 | 0.0000019 | −25.60 | −25.67 |
 
 Additional fixtures cover approaching and separating spheres, a box edge, anisotropic spin, ball and D6 pendulums, global yaw before contact formation, a masked world reset, and NumPy/MLX sequence agreement. [Short scene tests](../python/tests/test_scene_contact_blocks.py)
+
+## Coupled contact solve on G1
+
+A 35-DOF regression embeds a free sphere alongside 29 independent rotors. On 24 worlds it checks the normal velocity slope against the scalar barrier solution at positive and negative gaps and verifies hard-forward parity. The test caught a Metal inverse-mass solve that returned zero mobility on the larger articulation. Incident velocity and contact responses now perform triangular solves directly in their output buffers.
+
+Two loaded G1 configurations exercise convergence when several witnesses share the same load. The GPU solves the same conditional Coulomb equations using a contact-local proximal initial guess or a diagonal change of slip coordinates when Newton stalls. Four signed perturbation directions at each of two widths were compared with an independent double-precision solution of the contact equations. The largest relative error in generalized velocity response was 0.00000113 with four witnesses and 0.000592 with eight. These measurements establish local accuracy for the smooth backward equations. The hard forward step still uses Steel's configured solver.
+
+Six one-update forks used the old 5 ms proxy's seed-0 actor at update 750, its critic and Adam state, and identical starts and exploration noise. Each update used 24 worlds and 16 controls. Every updated policy was evaluated on the same separate 64-control hard-Steel rollouts. The Steel arms reproduced the archived hard trajectories bit for bit. The full MLP used its own differentiable rollout and its contemporaneous world model trained on Steel.
+
+| One actor update | Mean 64-control Steel return | Batches above the starting policy |
+| --- | ---: | ---: |
+| Starting actor | 1.88574 | — |
+| Old 5 ms proxy | 1.87077 | 1/6 |
+| Default coupled contact pass with anchor history | 1.89507 | 4/6 |
+| Full learned MLP | 1.89395 | 4/6 |
+
+The default exceeded the old proxy on 6/6 batches and the full MLP on 4/6. Its paired mean advantages were 0.02429 and 0.00112, respectively. In a sequential Apple M5 repeat, the median synchronized actor update took 1.877 s with the default, 0.450 s with the old proxy and 0.0313 s with the full MLP. The timings include rollout, backward preparation, the actor pullback and Adam. Collection, critic training, MLP dynamics fitting and held-out evaluation are outside this timing.
+
+From a fresh seed-0 initialization, the default then ran for 2,000 optimizer updates on `walk1_subject1`. All three saved 2,000-update actors were evaluated in the same serial Steel configuration on `walk1_subject2`, with four 5 ms substeps and 12 PGS iterations per control. The normalized tracking score counts a missed control after a fall as zero.
+
+| Actor at update 2,000 | Mean tracking over 16 windows of 250 controls | Windows completed | Full-walk tracking | Full-walk controls |
+| --- | ---: | ---: | ---: | ---: |
+| Old 5 ms proxy | 0.63478 | 16/16 | 0.33680 | 6,699/13,065 |
+| Default coupled contact pass with anchor history | 0.65148 | 16/16 | 0.63113 | 13,065/13,065 |
+| Full learned MLP | 0.65920 | 16/16 | 0.62130 | 13,065/13,065 |
+
+The default used Steel for collection and for all actor rollouts. Its exported policy SHA-256 is `8e30a2c36911ae539bacbd92423c0348330354cef2b4fcd3ae500eedda57572d`. The independently repeated evaluations reproduced both archived comparator policies' scores and termination steps in all 34 trials per policy.
 
 ## Historical experiments
 

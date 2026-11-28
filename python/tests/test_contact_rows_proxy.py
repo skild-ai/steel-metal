@@ -215,12 +215,17 @@ def test_rotating_eccentric_loaded_sphere(axis, angle):
         tape.close()
 
 
-def test_coulomb_normal_matches_scalar_barrier_at_positive_and_negative_gap():
+@pytest.mark.parametrize("extra_dofs,worlds", [(0, 2), (29, 24)])
+def test_coulomb_normal_matches_scalar_barrier_at_positive_and_negative_gap(extra_dofs, worlds):
     dt = 0.005
     energy = 1e-5
+    model = sphere_model()
+    # A 35-DOF tape must retain the same mass response as the isolated sphere.
+    for j in range(extra_dofs):
+        model.add_articulation([sm.Link(name=f"rotor_{j}", joint="revolute", inertia=(0.1,) * 3)])
     with sm.Sim(
-        sphere_model(),
-        2,
+        model,
+        worlds,
         dt=dt,
         preset="newton",
         solve_mode="serial",
@@ -228,9 +233,9 @@ def test_coulomb_normal_matches_scalar_barrier_at_positive_and_negative_gap():
         observables="contact_f",
     ) as sim:
         q = sim.joint_q.numpy().copy()
-        q[:, 2] = [0.099, 0.101]
-        v = np.zeros((2, 6), "f")
-        v[:, 2] = -1
+        q[:, 2] = np.resize([0.099, 0.101], worlds)
+        v = np.zeros((worlds, sim.dofs_per_world), "f")
+        v[:, 2] = np.resize([-1.0, -0.2], worlds)
         sim.set_state(q, v)
         sim.step(1)
         expected = sim.joint_qd.numpy().copy()
@@ -246,10 +251,10 @@ def test_coulomb_normal_matches_scalar_barrier_at_positive_and_negative_gap():
         # smoothly from penetration recovery to the speculative-contact slope.
         mass = 2.0
         mobility = 1 / mass
-        gap = q[:, 2].astype(float) - 0.1
+        gap = q[:, 2].astype(float) - float(np.float32(0.1))
         width = dt * np.sqrt(mobility * energy)
         soft = width * (np.logaddexp(0, gap / width) - np.log(2))
-        bias = -1 + (0.2 * gap + 0.8 * soft) / dt
+        bias = v[:, 2] + (0.2 * gap + 0.8 * soft) / dt
         root = np.sqrt(bias**2 + 4 * mobility * energy)
         velocity = 0.5 * (1 + bias / root)
         slope = (0.2 + 0.8 / (1 + np.exp(-gap / width))) / dt
