@@ -654,7 +654,11 @@ steel_status steel_proxy_backward(steel_proxy* proxy,
                                   float* output,
                                   double* gpu_seconds);
 steel_status steel_proxy_get_normal_impulses(steel_proxy* proxy, float* output, uint64_t sites);
-/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer. Layout: mass factor, point Jacobians, probe samples, drive slopes. */
+/* Row capacity per world for the recorded basis and contact-geometry slopes. */
+steel_status steel_proxy_get_contact_row_capacity(steel_proxy* proxy, uint32_t* capacity);
+/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer.
+   Index 11: basis [worlds, 1 + capacity * (dofs + 1), 2]. Index 12: geometry [worlds, capacity, dofs].
+   Legacy indices 7 and 8 require capacity == dofs. */
 steel_status steel_proxy_recorded_buffer(steel_proxy* proxy, uint32_t index, void** buffer);
 void steel_proxy_release_buffer(void* buffer);
 void steel_proxy_destroy(steel_proxy* proxy);

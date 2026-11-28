@@ -6,6 +6,7 @@ import SteelCore
 final class SteelContactProbeBatch {
     let base: Int
     let sources, targets, bodies, perturbations, stationaryLinks, articulationOrder: MTLBuffer
+    private let sharedDynamics: [(buffer: MTLBuffer, wordsPerWorld: Int)]
     let nominalArticulations: Int
     let historyTable: [SteelResidentSegmentGPU]
     let historyBuffers: [MTLBuffer]
@@ -47,6 +48,20 @@ final class SteelContactProbeBatch {
         guard model.kinematicRotations.isEmpty,
             feet.allSatisfy({ model.articulationDofCount[Int(model.jointArticulation[$0])] > 0 })
         else { throw SteelConfigurationError.unsupported("support probes require moving links and stationary terrain") }
+        // Logical strides of each replicated field. Metal allocations can be
+        // padded. The centroidal buffer also has private scratch after its first plane.
+        let dofs = model.dofCount / worlds
+        var dynamics: [(MTLBuffer, Int)] = [
+            (solver.bL, dofs * dofs), (solver.bBodyQ, n * 8), (solver.bBodyComWorld, n * 4),
+            (solver.bArtOrigin, arts * 4), (solver.bJointS, dofs * 6), (solver.bQdWork, dofs),
+            (solver.bVHat, dofs), (solver.bBodySpeed, n),
+        ]
+        if let observed = solver.bObservationTime { dynamics.append((observed, 1)) }
+        if solver.hasCentroidalTranslation { dynamics.append((solver.bCentroidalBias, arts * 4)) }
+        guard dynamics.allSatisfy({ $0.1 <= $0.0.length / MemoryLayout<Float>.stride / worlds }) else {
+            throw SteelConfigurationError.unsupported("invalid contact probe dynamics buffer layout")
+        }
+        sharedDynamics = dynamics
         self.base = base
         func buffer<T>(_ elements: [T]) throws -> MTLBuffer {
             let b = elements.withUnsafeBytes { raw in
@@ -86,14 +101,7 @@ final class SteelContactProbeBatch {
     /// Factors and free velocity are calculated only in the B nominal worlds.
     func shareDynamics(_ solver: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder) {
         let worlds = solver.model.worldCount
-        var scratch = [
-            solver.bL, solver.bBodyQ, solver.bBodyComWorld, solver.bArtOrigin, solver.bJointS, solver.bQdWork,
-            solver.bVHat, solver.bBodySpeed,
-        ]
-        if let observed = solver.bObservationTime { scratch.append(observed) }
-        if solver.hasCentroidalTranslation { scratch.append(solver.bCentroidalBias) }
-        for buffer in scratch {
-            let stride = buffer.length / 4 / worlds
+        for (buffer, stride) in sharedDynamics {
             var dims = SIMD3(UInt32(base), UInt32(worlds), UInt32(stride))
             encoder.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 0)
             encoder.setBuffer(buffer, offset: 0, index: 1)

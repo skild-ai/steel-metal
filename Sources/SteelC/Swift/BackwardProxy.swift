@@ -177,6 +177,14 @@ public func steelProxyGetNormalImpulses(
     }
 }
 
+@_cdecl("steel_proxy_get_contact_row_capacity")
+public func steelProxyGetContactRowCapacity(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing row capacity") }
+        out.pointee = try unbox(handle, ProxyHandle.self).tape.contactRowCapacity
+    }
+}
+
 @_cdecl("steel_proxy_recorded_buffer")
 public func steelProxyRecordedBuffer(
     _ handle: OpaquePointer?, _ index: UInt32, _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>?

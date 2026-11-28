@@ -114,7 +114,6 @@ inline bool steel_curvature_row(int type) {
     return type == ROW_CONTACT || type == ROW_FRICTION || type == ROW_JOINT_LIMIT || type == ROW_PATCH_MOMENT
            || type == ROW_PATCH_TIPPING || steel_closure_row(type);
 }
-constant constexpr uint CONTACT_HARD_TARGET = 1u << 0;
 constant constexpr uint CONTACT_INVALID_HISTORY = 1u << 1;
 constant constexpr uint CONTACT_TIMED_TARGET = 1u << 2;
 constant constexpr uint CONTACT_STARTED_SLIDING = 1u << 3;
@@ -2222,22 +2221,9 @@ kernel void steel_fd_publish(constant uint& worlds [[buffer(0)]],
 }
 #endif
 
-struct FrictionAnchorRecord {
-    float4 anchorA;  // xyz: anchor on body a (local); w: combined mu
-    float4 anchorB;  // xyz: anchor on body b (local)
-    float4 surfaceA; // support witnesses of the anchor's contact (local)
-    float4 surfaceB;
-    float4 normal;       // frame normal, body-a local
-    float4 displacement; // carried tangential displacement, body-a local
-    int4 meta;           // valid, owner (region seed position), first friction row, unused
-};
-struct FrictionPatchPair {
-    XForm poseA; // frame bodies' poses at the build (Newton previous_q)
-    XForm poseB;
-    uint4 meta;   // build step, world, canonical flip, number of supporting witnesses
-    float4 extra; // body radius, frozen witness mask and its step (the last two are uint bit patterns)
-    FrictionAnchorRecord records[SLOTS_PER_PAIR];
-};
+using FrictionAnchorRecord = steel_patch::FrictionAnchorRecord;
+using FrictionPatchPair = steel_patch::SteelFrictionPatch<XForm>;
+static_assert(SLOTS_PER_PAIR == steel_patch::slots && WARM_ROWS_PER_PAIR == steel_patch::warmRows, "patch layout");
 
 // One owner per world builds sleep islands from the current staged contacts.
 inline uint steel_sleep_root(device uint4* state, uint art) {

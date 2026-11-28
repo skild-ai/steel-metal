@@ -235,7 +235,7 @@ public final class SteelBackwardProxy {
             throw SteelConfigurationError.unsupported("contact rows require a free-motion tape")
         }
         let w = Int(config.worlds), n = dofCount / w
-        let count = w * (n * (n + 1) + 1)
+        let count = w * (solver.maxRows * (n + 1) + 1)
         guard count <= Int(UInt32.max), count <= solver.device.maxBufferLength / 8,
             let basis = solver.device.makeBuffer(length: count * 8, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("contact-row tape exceeds Metal buffer capacity") }
@@ -243,6 +243,7 @@ public final class SteelBackwardProxy {
         options.preprocessorMacros = ["PROXY_DOFS": NSNumber(value: n)]
         let source =
             try SteelShaderResources.source("Serial/BackwardProxy") + "\n"
+            + SteelShaderResources.source("Shared/SerialContactState") + "\n"
             + SteelShaderResources.source("Serial/ContactRowsProxy")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: options)
         guard let capture = library.makeFunction(name: "proxy_contact_rows"),
@@ -277,8 +278,9 @@ public final class SteelBackwardProxy {
             "PROXY_DOFS": NSNumber(value: n), "PROXY_JOINTS": NSNumber(value: joints),
             "CONTACT_GEOMETRY": NSNumber(value: 1),
         ]
-        let source = try ["BackwardProxy", "FreeMotionProxy", "ContactRowsProxy", "ContactGeometryProxy"]
-            .map { try SteelShaderResources.source("Serial/" + $0) }.joined(separator: "\n")
+        let source = try ["Serial/BackwardProxy", "Serial/FreeMotionProxy", "Shared/SerialContactState",
+                          "Serial/ContactRowsProxy", "Serial/ContactGeometryProxy"]
+            .map { try SteelShaderResources.source($0) }.joined(separator: "\n")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
@@ -332,7 +334,7 @@ public final class SteelBackwardProxy {
             prepare: pipeline("contact_realized_drives"), wrenches: pipeline("contact_wrenches"),
             differentiate: pipeline("free_inverse_differential"), constraints: pipeline("contact_velocity_columns"),
             capture: pipeline("proxy_contact_rows"), backward: pipeline("proxy_backward_geometry"),
-            loads: buffer(w * b * 5 * 16), sources: buffer(w * n * 16), slopes: buffer(w * n * n * 4),
+            loads: buffer(w * b * 5 * 16), sources: buffer(w * solver.maxRows * 16), slopes: buffer(w * solver.maxRows * n * 4),
             bodyJoint: joint, radius: radii)
         recorded = false
     }
@@ -527,13 +529,22 @@ public final class SteelBackwardProxy {
             if geometry != nil { captureInverseDynamics(enc, free) }
             struct ContactOptions {
                 var stride, sharedLoads: UInt32
-                var beta, dt, responseTime: Float
+                var beta, dt, responseTime, anchorBeta, regularization, cfm: Float
             }
             let p = solver.params(dt: config.dt, velocityPass: false)
+            // A separate terminal velocity pass and coupled-cone variants have
+            // different row equations. The normal regularizer below belongs to
+            // the ordinary position-pass normal.
+            let regularization = positionVelocity === solver.bVOut && solver.options.frictionModel.coupledMode == 0
+                ? p.contactRegularization : 0
             var opt = ContactOptions(
                 stride: UInt32(solver.rowStride), sharedLoads: p.newtonFriction == 2 ? 1 : 0,
-                beta: p.beta, dt: p.dt, responseTime: contactResponseTime)
+                beta: p.beta, dt: p.dt, responseTime: contactResponseTime, anchorBeta: p.frictionAnchorBeta,
+                regularization: regularization, cfm: p.cfm)
             enc.setBytes(&opt, length: MemoryLayout<ContactOptions>.stride, index: 13)
+            enc.setBuffer(solver.bFrictionPatches, offset: 0, index: 15)
+            enc.setBuffer(solver.bRowDiag, offset: 0, index: 16)
+            enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 17)
             if let geo = geometry { enc.setBuffer(geo.sources, offset: 0, index: 14) }
             bind(
                 enc, geometry?.capture ?? rows.capture,
@@ -580,9 +591,17 @@ public final class SteelBackwardProxy {
         for i in 0..<siteCount { output[i] = data[16 * i + 8] }
     }
 
+    public var contactRowCapacity: UInt32 { config.maxRows }
+
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
     public func recordedBuffer(_ index: Int) throws -> MTLBuffer {
-        if index == 8, recorded, let geo = geometry { return geo.slopes }
+        // Legacy raw-buffer callers assume one row slot per DOF. Reject an
+        // incompatible view instead of exporting the wrong per-world stride.
+        if (index == 7 || index == 8) && solver.maxRows != dofCount / Int(config.worlds) {
+            throw SteelConfigurationError.unsupported("use capacity-sized contact-row buffers (11 and 12)")
+        }
+        if index == 11, recorded, let rows = contactRows { return rows.basis }
+        if (index == 8 || index == 12), recorded, let geo = geometry { return geo.slopes }
         if index == 10, recorded, let modes = analyticSupportModes { return modes.output }
         if index == 9, recorded, let root = groupedRoot { return root.pose }
         let buffers =

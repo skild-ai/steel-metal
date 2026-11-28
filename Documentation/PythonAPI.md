@@ -763,6 +763,8 @@ from the staged bundle.
 
 ## Serial backward proxy
 
+See the [backward support matrix](SerialBackwardValidation.md#backward-support-matrix) for scene, contact, solver and input coverage.
+
 A serial Sim can record one held-action interval and apply an approximate vector–Jacobian
 product (VJP) on Metal. The forward step still uses the configured collision and constraint
 solver. This example differentiates a quadruped’s upward base velocity through one physics step.
@@ -845,9 +847,13 @@ loaded contact wrench and the velocity of the contact point as the robot moves.
 The G1 flat-ground case uses Steel's spherical foot colliders. A state-only
 loss can use an empty probe list with this mode.
 
-The default `contact_response_time=0.0` differentiates the selected contact
-branch. A positive value, in seconds, gives its derivative a critically damped
-spring response. The forward solver still applies its original contact law.
+The default `contact_response_time=0.0` differentiates the selected branch.
+For ordinary position-pass normals the tape uses the forward row regularizer,
+including Steel's exemption for hard speculative targets.
+A positive value, in seconds, gives each accepted normal row a critically damped
+spring response. Parallel witnesses can increase a patch's effective stiffness.
+A retained sticking friction anchor contributes a position slope of
+`-friction_anchor_beta / dt` along its tangent, holding its previous history fixed. The forward solver still applies its original contact law.
 These local derivatives assume the active contact features and plane normal
 persist through the perturbation. Use separate sensitivity tests for a switch
 in supporting foot, slip direction or contact feature.

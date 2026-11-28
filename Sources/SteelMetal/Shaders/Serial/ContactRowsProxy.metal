@@ -3,7 +3,7 @@
 // earlier rows. The backward kernel applies these factors in reverse order.
 struct ContactOptions {
     uint stride, sharedLoads;
-    float beta, dt, responseTime;
+    float beta, dt, responseTime, anchorBeta, regularization, cfm;
 };
 
 inline bool normal_supports(
@@ -32,9 +32,7 @@ inline void add_constraint(device float2* basis,
                            device const float4* active,
                            float compliance,
                            float gapSlope,
-                           constant ContactOptions& opt) {
-    if (count >= N)
-        return;
+                           constant ContactOptions& opt, bool softenNormal = false) {
     for (int d = 0; d < N; ++d)
         if (active[d].w > 0)
             response[d] = 0;
@@ -44,7 +42,7 @@ inline void add_constraint(device float2* basis,
         initial += row[d] * response[d];
     // A critically damped, implicit contact with stiffness m/tau^2
     // and damping 2m/tau. Zero response time retains the hard active set.
-    if (opt.responseTime > 0) {
+    if (softenNormal && opt.responseTime > 0) {
         float rate = opt.dt / opt.responseTime;
         float extra = max(initial - compliance, 0.f) / (rate * rate + 2 * rate);
         compliance += extra;
@@ -182,11 +180,14 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
 #if CONTACT_GEOMETRY
                                device float4* sources [[buffer(14)]],
 #endif
+                               device const steel_patch::SteelFrictionPatch<Pose>* patches [[buffer(15)]],
+                               device const float* rowDiag [[buffer(16)]],
+                               device const uint* rowFlags [[buffer(17)]],
                                uint w [[thread_position_in_grid]]) {
     if (w >= c.worlds)
         return;
     uint base = w * N, first = w * c.maxRows, nr = uint(counts[w]);
-    device float2* header = tape + w * (N * (N + 1) + 1);
+    device float2* header = tape + w * (c.maxRows * (N + 1) + 1);
     device float2* basis = header + 1;
     device const float* factor = effective + w * N * N;
     device const int* links = meta + 8 * c.worlds * c.maxRows + first;
@@ -223,11 +224,13 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
             ++t;
         }
 #if CONTACT_GEOMETRY
-        if (accepted < N)
-            sources[w * N + accepted] = float4(i, i, 1, 0);
+        sources[w * c.maxRows + accepted] = float4(i, i, 1, 0);
 #endif
-        add_constraint(basis, accepted, constraint, response, factor, active + base, 0,
-                       -(phi[r] < 0 ? opt.beta : 1.0f) / opt.dt, opt);
+        // Steel applies alpha * lambda only to regularized position-pass
+        // normals. CFM is part of the iteration denominator, not this residual.
+        float alpha = (rowFlags[r] & CONTACT_HARD_TARGET) ? 0.f : opt.regularization * max(rowDiag[r] - opt.cfm, 0.f);
+        add_constraint(basis, accepted, constraint, response, factor, active + base, alpha,
+                       -(phi[r] < 0 ? opt.beta : 1.0f) / opt.dt, opt, true);
     }
     for (uint t = 0; t + 1 < nr; ++t) {
         uint a = first + t;
@@ -239,6 +242,20 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
             float mag = length(impulse);
             bool sliding = mag >= 0.999f * radius && mag > 0;
             float2 slip = sliding ? impulse / mag : float2(0);
+            // New anchors have zero displacement for any incoming pose. Only a
+            // matched sticking anchor carries relative material motion from history.
+            float anchorSlope = 0;
+            int warm = meta[8 * a + 4];
+            if (!sliding && types[a] == tangentRow && opt.sharedLoads && warm >= 0) {
+                const device auto& patch = patches[warm / steel_patch::warmRows];
+                for (int k = 0; k < steel_patch::slots; ++k) {
+                    int4 record = patch.records[k].meta;
+                    if (record.x && record.w && record.z == int(t)) {
+                        anchorSlope = -opt.anchorBeta / opt.dt;
+                        break;
+                    }
+                }
+            }
             for (int axis = 0; axis < (sliding ? 1 : 2); ++axis) {
                 float2 v = sliding ? float2(-slip.y, slip.x) : (axis == 0 ? float2(1, 0) : float2(0, 1));
                 float along = 0;
@@ -252,10 +269,9 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
                     spin_response(response, branch, opt, jac, base, parent[a], 0, v);
                 float compliance = sliding ? abs(along) / max(mag, 1e-7f) : 0;
 #if CONTACT_GEOMETRY
-                if (accepted < N)
-                    sources[w * N + accepted] = float4(t, t + 1, v);
+                sources[w * c.maxRows + accepted] = float4(t, t + 1, v);
 #endif
-                add_constraint(basis, accepted, constraint, response, factor, active + base, compliance, 0, opt);
+                add_constraint(basis, accepted, constraint, response, factor, active + base, compliance, anchorSlope, opt);
             }
         }
         ++t;
@@ -270,8 +286,7 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
         for (int d = 0; d < N; ++d)
             constraint[d] = response[d] = joint_row(jac, meta, r, d, base, opt.stride);
 #if CONTACT_GEOMETRY
-        if (accepted < N)
-            sources[w * N + accepted] = float4(i, i, 1, 0);
+        sources[w * c.maxRows + accepted] = float4(i, i, 1, 0);
 #endif
         add_constraint(basis, accepted, constraint, response, factor, active + base, 0, 0, opt);
     }

@@ -429,6 +429,57 @@ def test_imported_fixed_terrain_and_moving_tree_share_the_nominal_factorization(
         )
 
 
+@pytest.mark.parametrize("speed", [0.02, 0.01])
+def test_box_on_vertical_wall_probes_incident_velocity(speed):
+    # A vertical displacement moves parallel to this wall. The x-speed
+    # perturbation changes the normal impulse, while y/z are frictionless.
+    model = sm.Model(gravity=(0, 0, 0))
+    model.add_articulation(
+        [
+            sm.Link(
+                joint="fixed",
+                shape=sm.Box((0.1, 0.5, 0.5)),
+                friction=0,
+                parent_anchor=sm.Pose(position=(-0.1, 0, 0)),
+            )
+        ]
+    )
+    model.add_articulation(
+        [
+            sm.Link(
+                joint="prismatic",
+                name="slider",
+                axis=(1, 0, 0),
+                mass=2,
+                shape=sm.Box((0.08, 0.06, 0.06)),
+                friction=0,
+            )
+        ]
+    )
+    q = np.array([[0.079], [0.09]], dtype="f")
+    v = np.full_like(q, -0.7)
+    with (
+        simulator(model, 18, contact_probe_kernels=True) as scratch,
+        simulator(model, 6) as direct,
+    ):
+        probes = ContactProbeBatch(scratch, 2, ["slider"], speed=speed)
+        scratch.set_state(np.tile(q, (9, 1)), np.tile(v, (9, 1)))
+        direct.set_state(np.tile(q, (3, 1)), np.concatenate([v, v - speed, v + speed]))
+        scratch.step(1)
+        direct.step(1)
+        for name in ("joint_q", "joint_qd"):
+            np.testing.assert_array_equal(
+                getattr(scratch, name).numpy()[:2].view("u4"),
+                getattr(direct, name).numpy()[:2].view("u4"),
+            )
+        velocities = direct.joint_qd.numpy().reshape(3, 2)
+        np.testing.assert_allclose(velocities[0], [0.04, -0.7], atol=0.0002)
+        signed = (velocities[2] - velocities[1]) / (2 * speed) - 1
+        columns = np.asarray(probes.columns())[:, :, 0]
+        np.testing.assert_allclose(columns[:, 1], signed, atol=0.0002)
+        np.testing.assert_allclose(columns[:, [0, 2, 3]], 0, atol=0.002)
+
+
 def test_contact_columns_predict_unseen_combined_gap_and_velocity_changes():
     model = sphere_model()
     starts = 3

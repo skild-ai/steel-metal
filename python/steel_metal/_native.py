@@ -373,6 +373,7 @@ def _load() -> ctypes.CDLL:
         "steel_fd_velocity": [vp, P(vp)],
         "steel_proxy_set_contact_response_time": [vp, ctypes.c_float],
         "steel_proxy_step_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_proxy_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
         "steel_proxy_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
         "steel_proxy_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
         "steel_proxy_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],

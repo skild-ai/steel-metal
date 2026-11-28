@@ -53,7 +53,7 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
 // The surface point of a sphere on a plane is center minus radius times the
 // world normal. Only the center lever rotates. Other witnesses use a material point.
 inline float3 contact_material_lever(float3 lever, float3 normal, float radius) {
-    return abs(normal.z) > 0.9999f ? lever + radius * normal : lever;
+    return lever + radius * normal;
 }
 
 kernel void contact_wrenches(constant Config& c [[buffer(0)]],
@@ -127,7 +127,7 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
     if (i >= c.worlds * N)
         return;
     uint w = i / N, col = i % N, first = w * c.maxRows;
-    int count = int(basis[w * (N * (N + 1) + 1)].x);
+    int count = int(basis[w * (c.maxRows * (N + 1) + 1)].x);
     if (count == 0)
         return;
     int start = w * PROXY_JOINTS;
@@ -171,7 +171,7 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
         links[j] = {theta, wp + ja, vc};
     }
     for (int k = 0; k < count; ++k) {
-        float4 src = sources[w * N + k];
+        float4 src = sources[w * c.maxRows + k];
         float result = 0;
         for (int slot = 0; slot < 2; ++slot) {
             if (src[slot + 2] == 0)
@@ -199,7 +199,7 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
                 result += src[slot + 2] * sign * dot(row.direction.xyz, dv);
             }
         }
-        columns[(w * N + k) * N + col] = result;
+        columns[(w * c.maxRows + k) * N + col] = result;
     }
 }
 
@@ -217,10 +217,10 @@ kernel void contact_analytic_support_modes(constant Config& c [[buffer(0)]],
     if (w >= c.worlds)
         return;
     int body = int(w * c.bodies + sites[side == 0 ? 0 : c.probes - 1].body);
-    device const float2* header = tape + w * (N * (N + 1) + 1);
+    device const float2* header = tape + w * (c.maxRows * (N + 1) + 1);
     float v[N] = {};
     for (int k = 0; k < int(header[0].x); k++) {
-        float4 s = sources[w * N + k];
+        float4 s = sources[w * c.maxRows + k];
         device const float2* row = header + 1 + k * (N + 1);
         float3 direction = 0;
         for (int i = 0; i < 2; i++) {

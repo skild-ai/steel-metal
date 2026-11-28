@@ -90,6 +90,7 @@ def kernel(
         Config c = {{}};
         c.worlds = uint(params[4]);
         c.probes = uint(params[5]);
+        {"c.maxRows = (rows_shape[1] - 1) / (N + 1);" if contact_rows else ""}
         c.duration = params[0];
         c.dt = params[1];
         c.band = params[2];
@@ -116,15 +117,23 @@ class MLXRecording:
         shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
         if tape.free_motion:
             shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
+        indices = list(range(len(shapes)))
         if tape.contact_rows:
-            shapes.append((w, n * (n + 1) + 1, 2))
-        if tape.contact_geometry:
-            shapes.append((w, n, n))
+            query = getattr(_native.lib, "steel_proxy_get_contact_row_capacity", None)
+            capacity = ctypes.c_uint32(n)
+            if query is not None:
+                _native.check(query(tape._handle, ctypes.byref(capacity)))
+            rows = capacity.value
+            indices.append(11 if query is not None else 7)
+            shapes.append((w, rows * (n + 1) + 1, 2))
+            if tape.contact_geometry:
+                indices.append(12 if query is not None else 8)
+                shapes.append((w, rows, n))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
             else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
-            for i, shape in enumerate(shapes)
+            for i, shape in zip(indices, shapes, strict=True)
         ]
         self._has_support_modes = tape.support_modes
         dt = tape._sim.dt
@@ -207,7 +216,10 @@ def recorded_vjp(
     def device_array(a):
         if a.size == 0:
             return mx.zeros(8, dtype=a.dtype)
-        return mx.pad(a.reshape(-1), (0, 8 - a.size)) if a.size < 8 else a
+        if a.size < 8:
+            # Repeat complete worlds so row-capacity metadata stays valid.
+            return mx.concatenate([a] * ((8 + a.size - 1) // a.size), axis=0)
+        return a
 
     arrays = [device_array(a) for a in [*buffers[:4], *inputs]]
     arguments = [*arrays, params]

@@ -293,6 +293,24 @@ inline void proxy_vjp(thread const Config& c,
     for (int d = 0; d < N; ++d)
         adj[d] = kick[d];
     inverse_mass(L, adj);
+    // Only the post-solve state seed goes through the contact projection.
+    // Probe impulse losses below already differentiate incoming velocity.
+    if (contactRows) {
+        device const float2* header = contactRows + w * (c.maxRows * (N + 1) + 1);
+        for (int k = int(header[0].x) - 1; k >= 0; --k) {
+            device const float2* row = header + 1 + k * (N + 1);
+            float impulseBar = 0;
+            for (int d = 0; d < N; ++d)
+                impulseBar += row[d].y * kick[d];
+            for (int d = 0; d < N; ++d) {
+                float constrained = row[d].x * impulseBar;
+                kick[d] -= constrained;
+                position[d] += row[N].x * constrained;
+                if (geometry)
+                    position[d] -= geometry[(w * c.maxRows + k) * N + d] * impulseBar;
+            }
+        }
+    }
     // Each loaded site's normalized tangential damping has operator norm at
     // most its share. The sum can remove at most one incident velocity response.
     float loadedShare = 0;
@@ -320,22 +338,6 @@ inline void proxy_vjp(thread const Config& c,
         for (int d = 0; d < N; ++d) {
             kick[d] += dot(J[d].xyz, pull.xyz);
             position[d] += dot(J[d].xyz, samples[id].normalGap.xyz) * pull.w;
-        }
-    }
-    if (contactRows) {
-        device const float2* header = contactRows + w * (N * (N + 1) + 1);
-        for (int k = int(header[0].x) - 1; k >= 0; --k) {
-            device const float2* row = header + 1 + k * (N + 1);
-            float impulseBar = 0;
-            for (int d = 0; d < N; ++d)
-                impulseBar += row[d].y * kick[d];
-            for (int d = 0; d < N; ++d) {
-                float constrained = row[d].x * impulseBar;
-                kick[d] -= constrained;
-                position[d] += row[N].x * constrained;
-                if (geometry)
-                    position[d] -= geometry[(w * N + k) * N + d] * impulseBar;
-            }
         }
     }
 #if PROXY_CONTACT_FD
