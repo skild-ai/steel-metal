@@ -74,13 +74,23 @@ The timing comparison uses one 20 ms substep with eight PGS iterations per contr
 
 Each complete-update fixture starts from identical seed-0 weights and RNG state, fills its collection buffer, takes six warm-up updates and then runs the training loop with the schedule counter set to the measured phase. Times include 64-world collection, the 24-world 16-control actor update, the critic, logging every 50 updates, the scheduled probes and the checkpoint. Across positions 1,001–1,125 the old-then-new pair measured 159.9 and 180.6 ms per update (1.130×). Across positions 1,126–1,250 the order-reversed pair measured 223.5 and 146.5 ms (0.655×). The alternating comparison controls for the shared Mac's changing load. It combines the first 100 paired positions from 1,126 with a fresh matched 25-update fixture for 1,226–1,250 after a memory-guard interruption. These short windows measure throughput.
 
-The isolated actor test restores the one-substep seed-0 training state at update 750 with the same critic, Adam state, starts and noise for both arms. Each batch contributes the median of six interleaved warm trials, including the hard rollout, MLX pullback, Adam and synchronization. The 3×3 actor update was faster on all six batches, and every hard state trajectory matched bit for bit. On the separate 64-control hard-Steel evaluator with four 5 ms substeps and 12 iterations, the mean return was 1.73634 before the update, 1.73934 after the old update, and 1.73685 after 3×3. Longer-term policy quality at the one-substep training cadence remains unmeasured here.
+The isolated actor test restores the one-substep seed-0 training state at update 750 with the same critic, Adam state, starts and noise for both arms. Each batch contributes the median of six interleaved warm trials, including the hard rollout, MLX pullback, Adam and synchronization. The 3×3 actor update was faster on all six batches, and every hard state trajectory matched bit for bit. On the separate 64-control hard-Steel evaluator with four 5 ms substeps and 12 iterations, the mean return was 1.73634 before the update, 1.73934 after the old update, and 1.73685 after 3×3. The next section reports the seed-0 training run at this cadence.
 
-### One-substep policy at 2,000 updates
+### One-substep policy through 5,000 updates
 
 At seed 0, a seven-contact configuration encountered during training exceeded the original Newton residual cutoff. The final GPU retry reduces barrier energy over 64 smaller increments and accepts the original contact equations at their existing tolerance. The saved system reached a scaled residual of 2.46e-6. Nearly redundant supports still made the local derivative sensitive: its relative Frobenius error against an independent double-precision derivative was about 56% on this configuration.
 
 Training resumed from its own actor, critic, optimizer, RNGs, replay buffer and native histories at update 200. It reached update 2,000 in 342.7 seconds of active training with zero nonfinite updates. On held-out `walk1_subject2`, the coupled policy scored 0.65533 over 16 windows and 0.62899 over the full walk, completing all 13,065 controls. The one-substep old proxy scored 0.61036 and 0.32341 and completed 7,189 controls. The archived four-substep full MLP scored 0.65920 and 0.62130 and completed the full walk. All three policies completed 16/16 windows and used the same four-substep hard-Steel evaluator.
+
+The run continued from its full training state at update 2,000 using commit `c48333e`. It reached 5,000 updates in 1,047.1 seconds of cumulative active training with zero nonfinite updates. The archived MLP trained at four 5 ms substeps with 12 PGS iterations. Both policies used the same 16 held-out starts and the same full hard-Steel walk at that four-substep cadence.
+
+| Seed-0 update | 3×3 mean window return | MLP mean window return | 3×3 full return | MLP full return | Completed controls, each |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 0.65533 | 0.65920 | 0.62899 | 0.62130 | 13,065 |
+| 3,500 | 0.66631 | 0.67497 | 0.63163 | 0.64691 | 13,065 |
+| 5,000 | 0.69341 | 0.68637 | 0.66095 | 0.64728 | 13,065 |
+
+At update 5,000 the 3×3 policy scored higher on five of the 16 matched windows. Both policies finished every window. Full held-out joint-angle RMSE was 0.15802 rad for 3×3 and 0.18224 rad for the MLP. This comparison covers one training seed and one held-out motion.
 
 ## Historical experiments
 
