@@ -49,6 +49,31 @@ The original 40-test Metal suite produced the measurements below. Each error is 
 
 With a 0.12 m minimum torsional patch radius, the tilted rotor's predicted spin sensitivity was 0.402422 and Steel measured 0.402391. With the radius zero, Steel measured -0.003546. Perturbing either shoulder of the two-arm fixture gave a predicted payload velocity derivative of 0.103590. Steel measured 0.103593 and 0.103578.
 
+## G1 matched policy updates
+
+After the contact-row and friction-anchor fixes, 84 backward tests passed on the default serial GPU path. A second run with cooperative dynamics and precomputed pairs passed 74 tests. The selected Swift collision and scene suites passed all 23 tests.
+
+The seed-0 update-750 experiment restores the same actor, critic, Adam state, starts and noise for each of six batches. Each update uses 24 worlds and 16 controls. Each held-out score uses 64 controls in hard Steel. All methods reproduce the archived hard trajectory and the per-world score of the unchanged actor. The starting mean was 1.88574.
+
+| Backward pass | Mean held-out return after one update | Wins against corrected analytic |
+|---|---:|---:|
+| Corrected analytic with 5 ms normal response | 1.87077 | — |
+| Signed differences at ±0.1 mm and ±0.02 m/s | 1.87010 | 3/6 |
+| Signed differences at ±2 mm and ±0.1 m/s | 1.87423 | 2/6 |
+| Research GPU solver with one normal and two conditional Coulomb tangents per sole sphere | 1.88669 | 5/6 |
+| Analytic with only the retained-anchor pose derivative disabled | 1.90455 | 6/6 |
+| Analytic with response-time smoothing restored on tangential rows | 1.89493 | 6/6 |
+
+The 3×3 solver and the last two analytic variants were research controls. Hard forward friction and persistent anchors remained active in every arm. The research solver used eight candidate spheres at every physics substep, including 772 of 9,216 world-substeps with zero hard rows. It used an interior impulse solution, articulated contact coupling and a total barrier energy of 0.01 J per foot. Its tangential target used instantaneous slip. These one-update results measure local policy improvement at one checkpoint.
+
+The analytic and 3×3 passes took 556 and 626 ms per complete update on M5, with a median paired cost of 1.14×. In a separate order-reversed timing sweep the analytic, narrow-FD and wide-FD passes took 560, 867 and 849 ms. The median paired cost was 1.57× for either FD width. Each timing is the median across six batches after averaging two warmed repeats per method and batch. Every update includes hard capture, backward preparation, the MLX pullback, Adam and synchronization.
+
+Increasing the FD width reduced the largest observed gap-to-pelvis-vertical-speed slope from 752 to 88 s⁻¹. The two widths gave similar mean policy returns. Replaying the old row smoothing with expanded storage found at most 23 accepted rows in any G1 substep, below the previous 35-row cap. The separate low-DOF regression exercises the overflow.
+
+### Persistent-anchor history across substeps
+
+At 5 ms with anchor coefficient 0.2, nudging a planted box sideways **after** it stores an anchor gives horizontal-velocity slopes of −40, −32 and −25.6 s⁻¹ on the next three steps. The analytic pullback matches signed hard-Steel perturbations at ±25 and ±50 µm. Translating the box **before** contact creates the anchor at the translated point. Hard Steel then measures zero on all three steps. Composing pose-and-velocity tapes with fixed previous anchor state still gives −40, −32 and −25.6 s⁻¹. A rollout derivative needs to propagate the stored anchor through its creation and retention to recover translation invariance.
+
 ## Contact finite differences
 
 The GPU unit tests compare scratch lanes to independently perturbed hard Steel worlds. They sweep the default detector and touchdown at two perturbation widths, check the closed-form sticking and sliding sphere response, and exercise two-support load transfer, bounded drives, persistent friction history, and a moving tree on imported fixed terrain. The nominal position and velocity are compared bit for bit.
