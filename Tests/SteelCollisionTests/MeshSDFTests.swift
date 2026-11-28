@@ -293,6 +293,39 @@ final class MeshSDFTests: XCTestCase {
         }
     }
 
+    func testPlaneKeepsTheRidgeThatBecomesLowestDuringContactResolution() throws {
+        try CollisionTestSupport.requireMetal()
+        // The original bottom edge and both outer edges bracket a shallow
+        // ridge. A three-degree tip makes that intermediate ridge the support.
+        let profile: [SIMD2<Float>] = [SIMD2(-0.022, 0.0018), SIMD2(-0.012, 0.00025), .zero,
+                                       SIMD2(0.012, 0.00025), SIMD2(0.022, 0.0018),
+                                       SIMD2(0.022, 0.010), SIMD2(-0.022, 0.010)]
+        let vertices = [-0.004 as Float, 0.004].flatMap { y in profile.map { F3($0.x, y, $0.y - 0.005) } }
+        let n = profile.count
+        var triangles: [(Int, Int, Int)] = []
+        for i in 1..<(n - 1) { triangles += [(0, i, i + 1), (n, n + i + 1, n + i)] }
+        for i in 0..<n {
+            let j = (i + 1) % n
+            triangles += [(i, i + n, j + n), (i, j + n, j)]
+        }
+        let field = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles), resolution: 48)
+        let height = -field.vertices.map(\.z).min()!
+        var scene = PhysicsScene(name: "Shallow support ridge")
+        scene.settings.collisionMargin = 0.002
+        scene.addBody(size: F3(1, 1, 0), density: 0, friction: 0, position: .zero)
+        scene.colliders[0].isInfinitePlane = true
+        let body = scene.addBody(size: field.size, density: 1, friction: 0,
+                                 position: F3(0, 0, height), collisionEnabled: false)
+        scene.colliders.append(SceneCollider(body: body, meshSDF: field, friction: 0))
+        let rows = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        for angle in [-0.05236 as Float, 0.05236] {
+            let tip = simd_quatf(angle: angle, axis: F3(0, 1, 0))
+            let expected = field.vertices.map { tip.act($0).z + height }.min()!
+            let actual = try XCTUnwrap(rows.map { tip.act($0.pointB - F3(0, 0, height)).z + height }.min())
+            XCTAssertEqual(actual, expected, accuracy: 2e-7)
+        }
+    }
+
     func testTiltedMeshKeepsTheOppositeFloorEdgeWithinTheContactGap() throws {
         try CollisionTestSupport.requireMetal()
         let field = try tube()

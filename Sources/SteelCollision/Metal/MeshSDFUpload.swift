@@ -83,7 +83,14 @@ package struct MeshSDFUpload: Sendable {
                 distances.append(field.distances)
                 let ordered = Self.spatialSamples(field)
                 samples.append(contentsOf: ordered)
-                samples.append(contentsOf: field.supportVertexIndices.lazy.map { SIMD4(field.vertices[$0], 0) })
+                let material = field.supportVertexIndices.map { field.vertices[$0] }
+                // A plane constraint is affine in the material point. Interior vertices
+                // are convex combinations of hull vertices for every orientation.
+                var hull = Quickhull(points: material.map(SIMD3<Double>.init), tolerance: nil)
+                let extreme = (try? hull.run()).map { hull.vertexIndices }
+                samples.append(contentsOf: material.enumerated().map { index, vertex in
+                    SIMD4(vertex, extreme?.contains(index) == false ? 0 : 1)
+                })
                 // Spatially adjacent witnesses share a tight block bound.
                 for first in stride(from: 0, to: field.surface.count, by: Self.samplesPerBlock) {
                     let points = ordered[first..<min(first + Self.samplesPerBlock, ordered.count)]

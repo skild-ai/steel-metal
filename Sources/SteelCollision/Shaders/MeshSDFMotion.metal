@@ -1046,6 +1046,44 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
     }
 }
 
+// Under a second contact the post-solve support direction can differ from
+// the incoming velocity. Keep the reachable material hull vertices with their
+// own gaps. A convex combination obeys a plane inequality whenever all of
+// its vertices do, including under a subsequent rigid rotation.
+inline void appendMeshPlaneHull(const thread MeshSDFPair& pair, float reach,
+                                device const MeshSDFCollider* fields, device const float4* samples,
+                                uint lane, uint width, thread MeshContactOutput& contacts) {
+    const bool planeA = pair.a.kind == SHAPE_PLANE;
+    if (!contacts.count || (!planeA && pair.b.kind != SHAPE_PLANE)) return;
+    const NPCShape plane = planeA ? pair.a : pair.b, mesh = planeA ? pair.b : pair.a;
+    const float3 normal = q_rotate(plane.rotation, float3(0, 0, 1));
+    const float3 localNormal = q_rotate(q_conj(mesh.rotation), normal);
+    const float offset = dot(mesh.center - plane.center, normal);
+    const uint2 range = fields[mesh.collider].sampleRange.zw;
+    const uint original = contacts.count;
+    const float tolerance = 8.f * FLT_EPSILON * mesh.dimensions.w;
+    for (uint first = 0; first < range.y && contacts.count < MESH_MANIFOLD_CAPACITY; first += width) {
+        const uint i = first + lane;
+        const float4 sample = i < range.y ? samples[range.x + i] : float4(0);
+        const float gap = offset + dot(sample.xyz, localNormal);
+        const float3 point = mesh.center + q_rotate(mesh.rotation, sample.xyz);
+        bool keep = sample.w != 0 && gap <= reach;
+        for (uint j = 0; keep && j < original; ++j) {
+            const MeshContactRow row = contacts.rows[j];
+            const float3 other = planeA ? float3(row.pointB) : float3(row.pointA);
+            keep = distance_squared(point, other) > tolerance * tolerance;
+        }
+        const uint slot = contacts.count + simd_prefix_exclusive_sum(uint(keep));
+        if (keep && slot < MESH_MANIFOLD_CAPACITY) {
+            const float3 projection = point - gap * normal;
+            contacts.rows[slot] = {packed_float3(planeA ? projection : point), packed_float3(planeA ? point : projection),
+                                   packed_float3(planeA ? normal : -normal), i | (1u << 30)};
+        }
+        contacts.count = min(uint(MESH_MANIFOLD_CAPACITY), contacts.count + simd_sum(uint(keep)));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Current and swept contacts share the same finite-surface proof.
 inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
                                     float margin, float baseGap, float reach, device const float4* hulls,
@@ -1089,4 +1127,5 @@ inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
         appendMeshEdgeSupports(pair, edges, reach, margin, min(reach, margin + baseGap),
                                fields, distances, samples, lane, width, contacts);
     simdgroup_barrier(mem_flags::mem_threadgroup);
+    appendMeshPlaneHull(pair, reach, fields, samples, lane, width, contacts);
 }
