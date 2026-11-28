@@ -165,7 +165,7 @@ extension SteelMetalSolver {
                 var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
                 encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 14)
             }
-            if !observables.isEmpty { bind([bRowBlockMeta], from: 15) }
+            if hasObservedRows { bind([bRowBlockMeta], from: 15) }
             if let angular = bModel["shapeAngularFriction"] {
                 bind([angular], from: 16)
                 var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
@@ -207,7 +207,7 @@ extension SteelMetalSolver {
             if let bodyAdhesion = bModel["bodyAdhesion"], let staticAdhesion = bModel["staticAdhesion"] {
                 bind([bodyAdhesion, staticAdhesion], from: 16)
             }
-            if !observables.isEmpty { bind([bRowBlockMeta], from: 18) }
+            if hasObservedRows { bind([bRowBlockMeta], from: 18) }
             bind([modelBuffer("bodyResponds")], from: 19)
             dispatchPairs(contacts)
             predict(nil)

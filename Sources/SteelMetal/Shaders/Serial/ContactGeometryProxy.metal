@@ -23,7 +23,9 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
     uint w = i / N, d = i % N, size = c.worlds * N;
     int motor = -1;
     float jointVelocitySlope = 0, stopMode = 0;
-    if (coord[i] <= -2) {
+    if (coord[i] <= INT_MIN + 2) {
+        active[i] = float4(0, 0, 1, -1);
+    } else if (coord[i] <= -2) {
         float4 material = com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6];
         float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
         active[i] = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
@@ -106,6 +108,62 @@ struct WitnessMotion {
     MotionDual angular, linear;
 };
 
+inline void contact_motion(constant Config& c,
+                           uint w,
+                           uint col,
+                           device const FreeLink* tree,
+                           device const Pose* poses,
+                           device const float4* comWorld,
+                           device const Pose* xc,
+                           device const float4* com,
+                           device const packed_float3* S,
+                           device const float* vel,
+                           thread WitnessMotion* links) {
+    int start = w * PROXY_JOINTS;
+    const MotionDual zero = {float3(0), float3(0)};
+    for (int j = 0; j < PROXY_JOINTS; ++j) {
+        FreeLink t = tree[j];
+        int body = w * c.bodies + t.child, base = w * N + t.dof;
+        float3 tp = t.parent < 0 ? float3(0) : links[t.parent].theta, theta = tp;
+        MotionDual wp = t.parent < 0 ? zero : links[t.parent].angular,
+                   vp = t.parent < 0 ? zero : links[t.parent].linear;
+        MotionDual ja = zero, slide = zero;
+        float3 shift = 0;
+        MotionDual axis = zero;
+        if (t.type == 3) {
+            for (int k = 0; k < 3; ++k) {
+                float3 lin = S[2 * (base + k)], ang = S[2 * (base + 3 + k) + 1];
+                vp.x += lin * vel[base + k];
+                ja.x += ang * vel[base + 3 + k];
+                if (int(col) == t.dof + 3 + k)
+                    theta += ang;
+            }
+        } else if (t.type >= 4) {
+            MotionDual angularAcc = zero, slideAcc = zero;
+            general_motion(t, w, int(col), -1, tp, S, vel, nullptr, theta, shift, ja, slide, angularAcc, slideAcc);
+        } else if (t.type == 1 || t.type == 0) {
+            axis = moving_vector(S[2 * base + (t.type == 1)], tp);
+            if (t.type == 1) {
+                ja = vel[base] * axis;
+                if (int(col) == t.dof)
+                    theta += axis.x;
+            } else
+                slide = vel[base] * axis;
+        }
+        MotionDual vc = vp;
+        if (t.type != 3) {
+            MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
+            float3 r =
+                comWorld[body].xyz - (t.parent < 0 ? float3(0) : comWorld[w * c.bodies + tree[t.parent].child].xyz);
+            MotionDual sep = {r, cross(tp, r - arm.x) + arm.d + shift};
+            if (t.type == 0 && int(col) == t.dof)
+                sep.d += axis.x;
+            vc = vp + mcross(wp, sep) + slide + mcross(ja, arm);
+        }
+        links[j] = {theta, wp + ja, vc};
+    }
+}
+
 // At fixed post-solve generalized velocity, differentiate each active constraint's
 // witness velocity with respect to the incoming pose, including the kinetic tree.
 kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
@@ -130,46 +188,8 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
     int count = int(basis[w * (c.maxRows * (N + 1) + 1)].x);
     if (count == 0)
         return;
-    int start = w * PROXY_JOINTS;
-    const MotionDual zero = {float3(0), float3(0)};
     WitnessMotion links[PROXY_JOINTS];
-    for (int j = 0; j < PROXY_JOINTS; ++j) {
-        FreeLink t = tree[j];
-        int body = w * c.bodies + t.child, base = w * N + t.dof;
-        float3 tp = t.parent < 0 ? float3(0) : links[t.parent].theta, theta = tp;
-        MotionDual wp = t.parent < 0 ? zero : links[t.parent].angular,
-                   vp = t.parent < 0 ? zero : links[t.parent].linear;
-        MotionDual ja = zero, slide = zero;
-        MotionDual axis = zero;
-        if (t.type == 3) {
-            for (int k = 0; k < 3; ++k) {
-                float3 lin = S[2 * (base + k)], ang = S[2 * (base + 3 + k) + 1];
-                vp.x += lin * vel[base + k];
-                ja.x += ang * vel[base + 3 + k];
-                if (int(col) == t.dof + 3 + k)
-                    theta += ang;
-            }
-        } else if (t.type == 1 || t.type == 0) {
-            axis = moving_vector(S[2 * base + (t.type == 1)], tp);
-            if (t.type == 1) {
-                ja = vel[base] * axis;
-                if (int(col) == t.dof)
-                    theta += axis.x;
-            } else
-                slide = vel[base] * axis;
-        }
-        MotionDual vc = vp;
-        if (t.type != 3) {
-            MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
-            float3 r =
-                comWorld[body].xyz - (t.parent < 0 ? float3(0) : comWorld[w * c.bodies + tree[t.parent].child].xyz);
-            MotionDual sep = {r, cross(tp, r - arm.x) + arm.d};
-            if (t.type == 0 && int(col) == t.dof)
-                sep.d += axis.x;
-            vc = vp + mcross(wp, sep) + slide + mcross(ja, arm);
-        }
-        links[j] = {theta, wp + ja, vc};
-    }
+    contact_motion(c, w, col, tree, poses, comWorld, xc, com, S, vel, links);
     for (int k = 0; k < count; ++k) {
         float4 src = sources[w * c.maxRows + k];
         float result = 0;
@@ -212,9 +232,14 @@ kernel void contact_analytic_support_modes(constant Config& c [[buffer(0)]],
                                            device const Probe* sites [[buffer(3)]],
                                            device float* output [[buffer(4)]],
                                            device const Observed* rows [[buffer(5)]],
+                                           constant uint& extendedOnly [[buffer(6)]],
+                                           device const float2* selected [[buffer(7)]],
+                                           constant uint& capacity [[buffer(8)]],
                                            uint id [[thread_position_in_grid]]) {
     uint w = id / 8, axis = id % 4, side = id % 8 / 4;
     if (w >= c.worlds)
+        return;
+    if (extendedOnly && selected[w * (1 + capacity * (N + 1))].y < 0)
         return;
     int body = int(w * c.bodies + sites[side == 0 ? 0 : c.probes - 1].body);
     device const float2* header = tape + w * (c.maxRows * (N + 1) + 1);

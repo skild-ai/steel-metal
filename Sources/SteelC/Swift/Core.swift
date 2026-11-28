@@ -750,6 +750,57 @@ final class SteelSimulation {
         case colored(SteelColoredSimulation)
     }
     private let backend: Backend
+    // Construct the backward detector lazily. Tapes on the same simulation
+    // share its scratch storage, and own the resulting witness records.
+    private var makeBackwardDetector: ((Float) throws -> SteelCollisionPipeline)?
+    let backwardAnchors = SteelContactAnchorHistory()
+    private struct MaterialKey: Hashable { let body, slot: Int; let world: Int? }
+    private var backwardFrictions: [MaterialKey: Float] = [:]
+
+    private func applyFriction(_ key: MaterialKey, _ value: Float, to pipe: SteelCollisionPipeline) throws {
+        let collider = try SteelEditedCollider(
+            body: key.body, slot: key.slot, owners: pipe.contactBodyOfShape, sources: pipe.sources)
+        try pipe.producer.setRigidContactMaterial(
+            shapes: Set(collider.leaves), worlds: key.world.map { Set([$0]) },
+            friction: value, restitution: nil)
+    }
+    private var backwardDetector: (gap: Float, pipeline: SteelCollisionPipeline)?
+    func contactCandidates(gap: Float) throws -> ([RigidContactRecord], [Int32], [SteelContactPatchLeaf]) {
+        guard let makeBackwardDetector else { throw Self.unsupportedColored("contact candidates") }
+        try resident.synchronize()
+        if backwardDetector?.gap != gap {
+            let pipe = try makeBackwardDetector(gap)
+            // Global material changes precede any later per-world overrides.
+            for (key, mu) in backwardFrictions where key.world == nil { try applyFriction(key, mu, to: pipe) }
+            for (key, mu) in backwardFrictions where key.world != nil { try applyFriction(key, mu, to: pipe) }
+            backwardDetector = (gap, pipe)
+        }
+        let pipe = backwardDetector!.pipeline
+        let state = try resident.state
+        let positions = state.bodyPositions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let rotations = state.bodyRotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        var poses: [BodyPoseRecord] = []
+        for (body, target) in pipe.bodyTargets.enumerated() where target >= 0 {
+            poses.append(
+                BodyPoseRecord(
+                    body: target,
+                    position: F3(positions[body].x, positions[body].y, positions[body].z)
+                        + pipe.origins[body / linksPerWorld],
+                    rotation: simd_quatf(vector: rotations[body])))
+        }
+        try pipe.producer.setBodyStates(poses)
+        let stream = try pipe.producer.detectRigidContactsMetal()
+        let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
+        let records = stream.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        var contacts: [RigidContactRecord] = []
+        for pair in 0..<stream.pairCount {
+            contacts.append(contentsOf: UnsafeBufferPointer(start: records + 8 * pair, count: Int(counts[pair])))
+        }
+        contacts.sort {
+            ($0.worldIndex, $0.shapeA, $0.shapeB, $0.feature) < ($1.worldIndex, $1.shapeA, $1.shapeB, $1.feature)
+        }
+        return (contacts, pipe.contactBodyOfShape, pipe.patchLeaves)
+    }
     let deterministic: SteelDeterminism
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
@@ -895,6 +946,22 @@ final class SteelSimulation {
             principalRotation = compiled.principalRotation
             let linkFriction = try Self.applyWorldParameters(desc, to: &model)
             options = compiled.options
+            let description = imported.description, lenient = imported.lenient
+            let savedOptions = options
+            makeBackwardDetector = { gap in
+                let candidate =
+                    try compiled.contacts != nil
+                    ? compiled
+                    : SteelImportedModel.compile(
+                        description, worlds: worlds,
+                        contacts: .producer, lenient: lenient, options: savedOptions, response: response, mode: mode)
+                guard let binding = candidate.contacts else {
+                    throw SteelCError.invalid("missing collision geometry for backward recording")
+                }
+                return try SteelCollisionPipeline(
+                    binding: binding, model: candidate.model, linkFriction: linkFriction,
+                    device: device, minimumGap: gap)
+            }
             if let binding = compiled.contacts {
                 model.setContactPatchLinkFriction(linkFriction)
                 let pipeline = try SteelCollisionPipeline(
@@ -941,9 +1008,16 @@ final class SteelSimulation {
         }
         var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
+        let geometry = SteelCollisionGeometry(builder)
+        let candidateDt = desc.dt, candidateMargin = options.contactMargin
+        makeBackwardDetector = { gap in
+            try SteelCollisionPipeline(
+                builder: geometry, worlds: worlds, dt: candidateDt, margin: candidateMargin,
+                linkFriction: linkFriction, device: device, minimumGap: gap)
+        }
         if usePipeline {
             let pipeline = try SteelCollisionPipeline(
-                builder: builder, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
+                builder: geometry, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
                 linkFriction: linkFriction, device: device)
             model.contactBodyOfShape = pipeline.contactBodyOfShape
             model.contactPatchLeaves = pipeline.patchLeaves
@@ -1187,7 +1261,14 @@ final class SteelSimulation {
             try colored.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities, dt: dt)
         } else {
             try resident.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities)
+            if slot == STEEL_STATE_CURRENT { invalidateAnchors(in: selected) }
         }
+    }
+
+    func invalidateAnchors(in selected: [Int]) {
+        var mask = Array(repeating: false, count: worlds)
+        for i in selected { mask[i] = true }
+        backwardAnchors.invalidate(mask)
     }
 
     func setState(q: [Float], qd: [Float]) throws {
@@ -1222,6 +1303,7 @@ final class SteelSimulation {
             controls.contents().assumingMemoryBound(to: Float.self).update(from: base, count: values.count)
         }
         try result.get()
+        backwardAnchors.invalidate()
         time = 0
         substepCount = 0
     }
@@ -1242,6 +1324,15 @@ final class SteelSimulation {
             try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
         } else {
             try resident.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
+            if let friction {
+                let key = MaterialKey(body: body, slot: slot, world: world)
+                if world == nil {
+                    backwardFrictions = backwardFrictions.filter { $0.key.body != body || $0.key.slot != slot }
+                }
+                backwardFrictions[key] = friction
+                if let pipe = backwardDetector?.pipeline { try applyFriction(key, friction, to: pipe) }
+            }
+            invalidateAnchors(in: world.map { [$0] } ?? Array(0..<worlds))
         }
     }
 
@@ -1348,6 +1439,7 @@ final class SteelSimulation {
         } else {
             try resident.reset(worldMask: mask)
         }
+        backwardAnchors.invalidate(mask)
         if let colored, !historyOnly { colored.solver.resetConstraintFlags(mask: mask) }
     }
 

@@ -99,6 +99,9 @@ public final class SteelMetalSolver {
     private let compiledCoupledFrictionMode: UInt32
     public let observables: SteelObservables
     var bObservationTime: MTLBuffer?
+    private var observationLibrary: (() throws -> MTLLibrary)?
+    private var tapeRowBytes = 0
+    var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
     public var options: SteelOptions {
         didSet {
             if options.angularDamping != oldValue.angularDamping { invalidateMassMatrix() }
@@ -162,11 +165,11 @@ public final class SteelMetalSolver {
     let dynamics: MTLComputePipelineState
     let wideMassFactor: MTLComputePipelineState?
     let wideMassFactorCount: Int
-    let contacts: MTLComputePipelineState
+    var contacts: MTLComputePipelineState
     /// Built-in contact reuse across substeps (`contactCadence`).
     let contactsCaptureLocal: MTLComputePipelineState
     let contactsRefresh: MTLComputePipelineState
-    let externalContacts: MTLComputePipelineState
+    var externalContacts: MTLComputePipelineState
     /// Body-pair contact reduction after staging (`steel_reduce_contacts`).
     let reducePrimitiveManifold: MTLComputePipelineState
     let reduceSupportPolygon: MTLComputePipelineState
@@ -178,8 +181,8 @@ public final class SteelMetalSolver {
     let buildRows: MTLComputePipelineState
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
-    let articulatedTorsionK: MTLComputePipelineState?
-    let pairFillK: MTLComputePipelineState
+    var articulatedTorsionK: MTLComputePipelineState?
+    var pairFillK: MTLComputePipelineState
     /// Newton's fixed_normal friction rows and anchor release
     /// (SteelFrictionModel.newtonFixedNormal).
     struct CompoundPatches {
@@ -188,9 +191,9 @@ public final class SteelMetalSolver {
         let indices, history: MTLBuffer
     }
     static func compoundLinkWords(rows: Int) -> Int { (rows + 3) & ~3 }
-    let compoundPatches: CompoundPatches?
+    var compoundPatches: CompoundPatches?
     private let hasExternalCompoundShapes: Bool
-    let frictionPatchFillK: MTLComputePipelineState
+    var frictionPatchFillK: MTLComputePipelineState
     let newtonWarmSeed: MTLComputePipelineState?
     let newtonWarmStore: MTLComputePipelineState?
     let frictionPatchFinishK: MTLComputePipelineState
@@ -335,6 +338,7 @@ public final class SteelMetalSolver {
     let contactProbeLibrary: Bool
     var contactProbePipelines: [MTLComputePipelineState] = []
     var contactProbeBatch: SteelContactProbeBatch?
+    var blockKernels: SteelContactBlockKernels?
     weak var recordingProxy: SteelBackwardProxy?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -700,6 +704,7 @@ public final class SteelMetalSolver {
             && model.contactBodyOfShape.contains { $0 >= 0 && !compoundOwners.insert($0).inserted }
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
+        var compileObservations: (() throws -> MTLLibrary)?
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -720,7 +725,9 @@ public final class SteelMetalSolver {
             hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
-            worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow)
+            worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
+            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 })
+        observationLibrary = observables.isEmpty ? compileObservations : nil
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
@@ -1209,7 +1216,8 @@ public final class SteelMetalSolver {
         bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
         bRowJ = makeZeros(count: rowsTotal * rowStride, stride: 4)
         bRowY = makeZeros(count: rowsTotal * rowStride, stride: 4)
-        let observationWords = observables.isEmpty ? 0 : rowsTotal * 16 + pairWorkCapacity * Self.slotsPerPair * 4
+        tapeRowBytes = (rowsTotal * 16 + pairWorkCapacity * Self.slotsPerPair * 4) * 4
+        let observationWords = observables.isEmpty ? 0 : tapeRowBytes / 4
         let linkWords = compounds ? Self.compoundLinkWords(rows: rowsTotal) : 0
         bRowBlockMeta = makeZeros(count: rowsTotal * 8 + linkWords + observationWords, stride: 4)
         bObservationTime = observables.isEmpty ? nil : makeZeros(count: model.worldCount, stride: 4)
@@ -1335,14 +1343,13 @@ public final class SteelMetalSolver {
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
-        longestFactorRow: Int = Int.max
+        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
         // and must never be concatenated into the release library.
         let source =
-            "#define STEEL_OBSERVE \(observables.isEmpty ? 0 : 1)\n"
-            + "#define STEEL_FAMILY_CAPACITY \(constraintFamilies == nil ? 0 : 1)\n"
+            "#define STEEL_FAMILY_CAPACITY \(constraintFamilies == nil ? 0 : 1)\n"
             + "#define STEEL_DENSE_CAP \(constraintFamilies?.articulation ?? maxRows)\n"
             + "#define STEEL_FREE_CAP \(constraintFamilies?.freeBody ?? maxRows)\n"
             + "#define STEEL_PROP_CAP \(constraintFamilies?.effectivePropagation ?? maxRows)\n"
@@ -1402,7 +1409,43 @@ public final class SteelMetalSolver {
         } else {
             options.fastMathEnabled = true
         }
-        return try SteelShaderResources.library(device: device, source: source, options: options)
+        func compile(_ observed: Bool) throws -> MTLLibrary {
+            try SteelShaderResources.library(
+                device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n" + source, options: options)
+        }
+        if observables.isEmpty { capture?({ try compile(true) }) }
+        return try compile(!observables.isEmpty)
+    }
+
+    // Add witness storage only when a caller first requests a tape. Preserve
+    // row metadata and warm history. Ordinary forward-only sims keep their layout.
+    func enableTapeObservations() throws {
+        guard let compile = observationLibrary else { return }
+        let library = try compile()
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let f = library.makeFunction(name: name) else { throw SteelConfigurationError.unsupported(name) }
+            return try device.makeLabeledPipeline(f)
+        }
+        guard bRowBlockMeta.length <= device.maxBufferLength - tapeRowBytes,
+            let meta = device.makeBuffer(length: bRowBlockMeta.length + tapeRowBytes, options: .storageModeShared)
+        else { throw SteelConfigurationError.unsupported("cannot allocate tape row observations") }
+        let observed = try [
+            "steel_contacts", "steel_external_contacts", "steel_pair_fill", "steel_friction_patch_fill",
+        ].map(pipeline)
+        let torsion = try articulatedTorsionK.map { _ in try pipeline("steel_articulated_torsion") }
+        let compounds = try compoundPatches.map { old in
+            try CompoundPatches(
+                order: old.order, build: pipeline("steel_compound_build"), link: old.link,
+                save: old.save, indices: old.indices, history: old.history)
+        }
+        memcpy(meta.contents(), bRowBlockMeta.contents(), bRowBlockMeta.length)
+        bRowBlockMeta = meta
+        (contacts, externalContacts, pairFillK, frictionPatchFillK) = (
+            observed[0], observed[1], observed[2], observed[3]
+        )
+        articulatedTorsionK = torsion
+        compoundPatches = compounds
+        observationLibrary = nil
     }
 
     func params(

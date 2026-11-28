@@ -7,16 +7,25 @@ import SteelMetal
 private final class ProxyHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardProxy
+    let band: Float
+    func prepare() throws {
+        let (candidates, bodies, leaves) = try sim.contactCandidates(gap: band)
+        try tape.prepareContactBlocks(
+            candidates, shapeBodies: bodies, shapes: leaves, history: sim.backwardAnchors,
+            step: sim.substepCount, dt: sim.dt)
+    }
     let queue: MTLCommandQueue
     let seeds, impulseSeeds, result: MTLBuffer
 
     init(
         sim: SteelSimulation, probes: [SteelFootProbe], terrain: SteelProxyTerrain,
-        band: Float, friction: Float
+        band: Float, friction: Float, finiteDifference: Bool
     ) throws {
         self.sim = sim
+        self.band = band
         tape = try SteelBackwardProxy(
-            resident: sim.resident, probes: probes, terrain: terrain, band: band, friction: friction)
+            resident: sim.resident, probes: probes, terrain: terrain, band: band, friction: friction,
+            finiteDifference: finiteDifference)
         guard let q = sim.device.makeCommandQueue(),
             let s = sim.device.makeBuffer(length: tape.dofCount * 8, options: .storageModeShared),
             let p = sim.device.makeBuffer(length: max(4, tape.siteCount * 4), options: .storageModeShared),
@@ -31,11 +40,11 @@ private final class ProxyHandle {
     }
 }
 
-@_cdecl("steel_proxy_create")
+@_cdecl("steel_proxy_create_scene")
 public func steelProxyCreate(
     _ sim: OpaquePointer?, _ links: UnsafePointer<Int32>?, _ points: UnsafePointer<Float>?,
     _ count: UInt32, _ box: Int32, _ terrain: UnsafePointer<Float>?, _ band: Float, _ friction: Float,
-    _ out: UnsafeMutablePointer<OpaquePointer?>?
+    _ finiteDifference: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
     steelCall {
         guard let out, let terrain, box == 0 || box == 1 else { throw SteelCError.invalid("invalid proxy descriptor") }
@@ -58,29 +67,11 @@ public func steelProxyCreate(
             : .box(
                 center: SIMD3(terrain[0], terrain[1], terrain[2]),
                 halfExtents: SIMD3(terrain[3], terrain[4], terrain[5]))
-        let proxy = try ProxyHandle(sim: simulation, probes: sites, terrain: geometry, band: band, friction: friction)
+        let proxy = try ProxyHandle(
+            sim: simulation, probes: sites, terrain: geometry, band: band, friction: friction,
+            finiteDifference: finiteDifference != 0)
         out.pointee = OpaquePointer(Unmanaged.passRetained(proxy).toOpaque())
     }
-}
-
-@_cdecl("steel_proxy_enable_free_motion")
-public func steelProxyEnableFreeMotion(_ handle: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(handle, ProxyHandle.self).tape.enableFreeMotion() }
-}
-
-@_cdecl("steel_proxy_enable_contact_rows")
-public func steelProxyEnableContactRows(_ handle: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(handle, ProxyHandle.self).tape.enableContactRows() }
-}
-
-@_cdecl("steel_proxy_enable_contact_geometry")
-public func steelProxyEnableContactGeometry(_ handle: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(handle, ProxyHandle.self).tape.enableContactGeometry() }
-}
-
-@_cdecl("steel_proxy_set_contact_response_time")
-public func steelProxySetContactResponseTime(_ handle: OpaquePointer?, _ seconds: Float) -> steel_status {
-    steelCall { try unbox(handle, ProxyHandle.self).tape.setContactResponseTime(seconds) }
 }
 
 @_cdecl("steel_proxy_step")
@@ -89,24 +80,47 @@ public func steelProxyStep(
 ) -> steel_status {
     steelCall {
         let p = try unbox(handle, ProxyHandle.self)
+        guard substeps == 1 else {
+            throw SteelCError.invalid("a native tape records one physics substep; use a sequence for held controls")
+        }
+        try p.prepare()
         try p.tape.record(substeps: Int(substeps), dt: p.sim.dt) { try p.sim.step(Int(substeps)) }
+        try p.tape.finishContactBlocks(step: p.sim.substepCount)
         gpuSeconds?.pointee = p.tape.forwardGPUTime
     }
 }
 
-@_cdecl("steel_proxy_step_sequence")
+@_cdecl("steel_proxy_record_steps")
 public func steelProxyStepSequence(
-    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32,
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ heldInterval: Int32,
     _ gpuSeconds: UnsafeMutablePointer<Double>?
 ) -> steel_status {
     steelCall {
         guard count > 0, let handles else { throw SteelCError.invalid("empty proxy sequence") }
         let sequence = try (0..<Int(count)).map { try unbox(handles[$0], ProxyHandle.self) }
         let first = sequence[0]
-        try SteelBackwardProxy.recordSequence(sequence.map(\.tape), dt: first.sim.dt) {
-            try first.sim.step(sequence.count)
+        guard sequence.allSatisfy({ $0.sim === first.sim }),
+            Set(sequence.map(ObjectIdentifier.init)).count == sequence.count
+        else {
+            throw SteelCError.invalid("expected distinct contact tapes from one simulator")
         }
-        gpuSeconds?.pointee = first.tape.forwardGPUTime
+        var elapsed = 0.0
+        func record() throws {
+            for p in sequence {
+                try p.prepare()
+                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: heldInterval == 0) {
+                    try p.sim.step(1)
+                }
+                try p.tape.finishContactBlocks(step: p.sim.substepCount)
+                elapsed += p.tape.forwardGPUTime
+            }
+        }
+        if heldInterval != 0 {
+            try first.sim.resident.withRecordedInterval(length: sequence.count, record)
+        } else {
+            try record()
+        }
+        gpuSeconds?.pointee = elapsed
     }
 }
 
@@ -212,15 +226,45 @@ public func steelFDConfigure(_ sim: OpaquePointer?, _ base: UInt32, _ left: Int3
     }
 }
 
-@_cdecl("steel_proxy_enable_support_modes")
-public func steelProxyEnableSupportModes(_ handle: OpaquePointer?) -> steel_status {
-    steelCall { try unbox(handle, ProxyHandle.self).tape.enableContactGeometry(supportModes: true) }
-}
 @_cdecl("steel_fd_velocity")
 public func steelFDVelocity(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> steel_status {
     steelCall {
         guard let out else { throw SteelCError.invalid("missing contact probe buffer output") }
         let machine = try unbox(sim, SteelSimulation.self)
         out.pointee = Unmanaged.passRetained(try machine.resident.contactProbeVelocityBuffer() as AnyObject).toOpaque()
+    }
+}
+
+@_cdecl("steel_proxy_anchor_lineage")
+public func steelProxyAnchorLineage(
+    _ handle: OpaquePointer?, _ count: UInt32, _ generation: UnsafeMutablePointer<UInt64>?,
+    _ origins: UnsafeMutablePointer<UInt64>?, _ indices: UnsafeMutablePointer<Int32>?
+) -> steel_status {
+    steelCall {
+        guard let generation, let origins, let indices else { throw SteelCError.invalid("missing anchor outputs") }
+        try unbox(handle, ProxyHandle.self).tape.copyAnchorLineage(
+            &generation.pointee,
+            UnsafeMutableBufferPointer(start: origins, count: Int(count)),
+            UnsafeMutableBufferPointer(start: indices, count: Int(count)))
+    }
+}
+
+@_cdecl("steel_proxy_copy_anchor_derivatives")
+public func steelProxyCopyAnchorDerivatives(
+    _ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?, _ count: UInt64
+) -> steel_status {
+    steelCall {
+        guard let out, index == 13 || index == 14 else { throw SteelCError.invalid("invalid anchor buffer") }
+        let b = try unbox(handle, ProxyHandle.self).tape.recordedBuffer(Int(index))
+        guard count == b.length / 4 else { throw SteelCError.invalid("invalid anchor derivative shape") }
+        memcpy(out, b.contents(), b.length)
+    }
+}
+
+@_cdecl("steel_proxy_anchor_points")
+public func steelProxyAnchorPoints(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing point count") }
+        out.pointee = try unbox(handle, ProxyHandle.self).tape.anchorPointCount
     }
 }

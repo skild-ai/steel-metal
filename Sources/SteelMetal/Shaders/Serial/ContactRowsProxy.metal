@@ -3,7 +3,7 @@
 // earlier rows. The backward kernel applies these factors in reverse order.
 struct ContactOptions {
     uint stride, sharedLoads;
-    float beta, dt, responseTime, anchorBeta, regularization, cfm;
+    float beta, dt, anchorBeta, regularization, cfm;
 };
 
 inline bool normal_supports(
@@ -32,7 +32,7 @@ inline void add_constraint(device float2* basis,
                            device const float4* active,
                            float compliance,
                            float gapSlope,
-                           constant ContactOptions& opt, bool softenNormal = false) {
+                           constant ContactOptions& opt) {
     for (int d = 0; d < N; ++d)
         if (active[d].w > 0)
             response[d] = 0;
@@ -40,15 +40,6 @@ inline void add_constraint(device float2* basis,
     float initial = compliance;
     for (int d = 0; d < N; ++d)
         initial += row[d] * response[d];
-    // A critically damped, implicit contact with stiffness m/tau^2
-    // and damping 2m/tau. Zero response time retains the hard active set.
-    if (softenNormal && opt.responseTime > 0) {
-        float rate = opt.dt / opt.responseTime;
-        float extra = max(initial - compliance, 0.f) / (rate * rate + 2 * rate);
-        compliance += extra;
-        initial += extra;
-        gapSlope = max(gapSlope, -1.f / (opt.dt + 2 * opt.responseTime));
-    }
     for (int k = 0; k < count; ++k) {
         device const float2* saved = basis + k * (N + 1);
         float coupling = 0;
@@ -230,7 +221,7 @@ kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
         // normals. CFM is part of the iteration denominator, not this residual.
         float alpha = (rowFlags[r] & CONTACT_HARD_TARGET) ? 0.f : opt.regularization * max(rowDiag[r] - opt.cfm, 0.f);
         add_constraint(basis, accepted, constraint, response, factor, active + base, alpha,
-                       -(phi[r] < 0 ? opt.beta : 1.0f) / opt.dt, opt, true);
+                       -(phi[r] < 0 ? opt.beta : 1.0f) / opt.dt, opt);
     }
     for (uint t = 0; t + 1 < nr; ++t) {
         uint a = first + t;

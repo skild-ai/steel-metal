@@ -240,7 +240,6 @@ inline void proxy_vjp(thread const Config& c,
                       device const float* vectorSeeds,
                       device float* out,
                       uint w,
-                      device const float4* contactDelta = nullptr,
                       device const float* freeColumns = nullptr,
                       device const float* freeFactors = nullptr,
                       device const float4* freeGains = nullptr,
@@ -297,11 +296,14 @@ inline void proxy_vjp(thread const Config& c,
     // Probe impulse losses below already differentiate incoming velocity.
     if (contactRows) {
         device const float2* header = contactRows + w * (c.maxRows * (N + 1) + 1);
+        float post[N];
+        for (int d = 0; d < N; ++d)
+            post[d] = kick[d];
         for (int k = int(header[0].x) - 1; k >= 0; --k) {
             device const float2* row = header + 1 + k * (N + 1);
             float impulseBar = 0;
             for (int d = 0; d < N; ++d)
-                impulseBar += row[d].y * kick[d];
+                impulseBar += row[d].y * (header[0].y < 0 ? post[d] : kick[d]);
             for (int d = 0; d < N; ++d) {
                 float constrained = row[d].x * impulseBar;
                 kick[d] -= constrained;
@@ -329,12 +331,6 @@ inline void proxy_vjp(thread const Config& c,
             for (int d = 0; d < N; ++d)
                 impulseBar += J[d].xyz * adj[d];
         float4 pull = contact_pullback(samples[id], c, impulseBar, impulseSeeds[id], loadedShare);
-        if (contactDelta) {
-            // Rows correspond to world impulse xyz; columns to free velocity xyz and gap.
-            float3 seed = impulseBar + impulseSeeds[id] * samples[id].normalGap.xyz;
-            for (int k = 0; k < 3; ++k)
-                pull += seed[k] * contactDelta[3 * id + k];
-        }
         for (int d = 0; d < N; ++d) {
             kick[d] += dot(J[d].xyz, pull.xyz);
             position[d] += dot(J[d].xyz, samples[id].normalGap.xyz) * pull.w;
@@ -418,7 +414,7 @@ kernel void proxy_backward_free(constant Config& c [[buffer(0)]],
                                 device const float4* active [[buffer(10)]],
                                 uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active);
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active);
 }
 
 kernel void proxy_backward_rows(constant Config& c [[buffer(0)]],
@@ -435,8 +431,7 @@ kernel void proxy_backward_rows(constant Config& c [[buffer(0)]],
                                 device const float2* rows [[buffer(11)]],
                                 uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active,
-              rows);
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows);
 }
 
 kernel void proxy_backward_geometry(constant Config& c [[buffer(0)]],
@@ -454,6 +449,6 @@ kernel void proxy_backward_geometry(constant Config& c [[buffer(0)]],
                                     device const float* geometry [[buffer(12)]],
                                     uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, nullptr, columns, effective, active,
-              rows, geometry);
+    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows,
+              geometry);
 }

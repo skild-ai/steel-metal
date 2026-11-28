@@ -1,7 +1,8 @@
 import Metal
+import simd
 import SteelCore
 
-/// A spherical site in the solver's link frame. Sites on the same foot share its load.
+/// An optional impulse readout in a link frame. Sites on the same link share its measured load.
 public struct SteelFootProbe {
     public let link: Int
     public let point: SIMD3<Float>
@@ -48,13 +49,15 @@ public final class SteelBackwardProxy {
         let basis: MTLBuffer
     }
     private var contactRows: ContactRows?
-    private var contactResponseTime: Float = 0
     private struct ContactGeometry {
         let prepare, wrenches, differentiate, constraints, capture, backward: MTLComputePipelineState
         let loads, sources, slopes, bodyJoint, radius: MTLBuffer
     }
     private var analyticSupportModes: (pipeline: MTLComputePipelineState, output: MTLBuffer)?
     private var geometry: ContactGeometry?
+    private var blockLibrary: MTLLibrary?
+    private var blocks: SteelContactBlocks?
+    private var blockHistory: SteelContactAnchorHistory?
     private weak var following: SteelBackwardProxy?
     private var groupedRoot: (pipeline: MTLComputePipelineState, pose: MTLBuffer, layout: SIMD2<UInt32>)?
     private var config: Config
@@ -64,8 +67,8 @@ public final class SteelBackwardProxy {
     public var forwardGPUTime: Double { resident.lastGPUTime }
 
     public init(
-        resident: SteelResidentSolver, probes: [SteelFootProbe], terrain: SteelProxyTerrain,
-        band: Float = 0.04, friction: Float = 0.8
+        resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProxyTerrain = .plane(height: 0),
+        band: Float = 0.04, friction: Float = 0.8, finiteDifference: Bool = false
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         let n = m.dofCount / w, b = m.bodyCount / w
@@ -73,9 +76,8 @@ public final class SteelBackwardProxy {
         guard n > 0, band.isFinite, band > 0, friction.isFinite, friction >= 0 else {
             throw fail("positive DOF count and band and nonnegative friction required")
         }
-        if !probes.isEmpty && !solver.observables.contains(.contactForce) {
-            throw fail("foot load requires the contact_f observable")
-        }
+        try resident.synchronize()
+        try solver.enableTapeObservations()
         // The kernels index world-major arrays with 32-bit device offsets.
         let maxIndex = Int(UInt32.max)
         guard w <= maxIndex / n / n, probes.count <= maxIndex / w / n else {
@@ -95,6 +97,9 @@ public final class SteelBackwardProxy {
         var coords = Array(repeating: Int32(-1), count: m.dofCount)
         for j in 0..<m.jointCount {
             let kind = m.jointType[j]
+            if kind == SteelJointType.ball.rawValue {
+                for axis in 0..<3 { coords[Int(m.jointQdStart[j]) + axis] = Int32.min + Int32(axis) }
+            }
             if kind == SteelJointType.free.rawValue && m.jointAncestor[j] < 0 {
                 let body = m.jointChild[j] % Int32(b)
                 for axis in 0..<6 { coords[Int(m.jointQdStart[j]) + axis] = -2 - 6 * body - Int32(axis) }
@@ -166,26 +171,32 @@ public final class SteelBackwardProxy {
         gains = try buffer(m.dofCount * 8)
         jacobian = try buffer(siteCount * n * 16)
         samples = try buffer(siteCount * 64)
+        try enableFreeMotion()
+        try enableContactRows()
+        try enableContactGeometry(supportModes: finiteDifference)
     }
 
     /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
-    public func enableFreeMotion() throws {
+    private func enableFreeMotion() throws {
         let m = solver.model, w = Int(config.worlds), n = dofCount / w
         let joints = m.jointCount / w
         let tree = (0..<joints).map { j in
-            SIMD4(m.jointAncestor[j], m.jointChild[j], m.jointType[j], m.jointQdStart[j])
+            var kind = m.jointType[j]
+            if kind == SteelJointType.d6.rawValue {
+                kind += 16 * m.jointD6LinearDofCount[j] + 128 * (m.jointQdStart[j + 1] - m.jointQdStart[j])
+            }
+            return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
-        for a in 0..<m.articulationCount where m.articulationWorld[a] == 0 {
-            let start = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
-            if end == start + 1 && m.jointType[start] == SteelJointType.free.rawValue {
-                let inertia = m.bodyInertia[Int(m.jointChild[start])]
-                guard inertia.x == inertia.y && inertia.y == inertia.z else {
-                    throw SteelConfigurationError.unsupported("anisotropic single-body gyroscopic derivative")
-                }
+        let constantScalarMass = (0..<m.articulationCount).allSatisfy { a in
+            let begin = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
+            return (begin..<end).allSatisfy { j in
+                let k = m.jointType[j]
+                return k == SteelJointType.fixed.rawValue || k == SteelJointType.prismatic.rawValue
+                    || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        guard solver.options.integrator == .semiImplicitEuler,
-            tree.allSatisfy({ [0, 1, 2, 3].contains($0.z) && ($0.z != 3 || $0.x < 0) }),
+        guard solver.options.integrator == .semiImplicitEuler || constantScalarMass,
+            tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             m.jointFriction.allSatisfy({ $0 <= 0 }), m.jointFrictionLoadCoefficient.allSatisfy({ $0 == 0 }),
             m.passiveStiffness.allSatisfy({ $0 == 0 }), m.passiveDamping.allSatisfy({ $0 == 0 }),
@@ -230,12 +241,13 @@ public final class SteelBackwardProxy {
         recorded = false
     }
 
-    public func enableContactRows() throws {
+    private func enableContactRows() throws {
         guard freeMotion != nil else {
             throw SteelConfigurationError.unsupported("contact rows require a free-motion tape")
         }
         let w = Int(config.worlds), n = dofCount / w
-        let count = w * (solver.maxRows * (n + 1) + 1)
+        let extended = solver.supportsFreeAngularMaterials || solver.articulatedTorsionK != nil
+        let count = extended ? w * (solver.maxRows * (n + 1) + 1) : 1
         guard count <= Int(UInt32.max), count <= solver.device.maxBufferLength / 8,
             let basis = solver.device.makeBuffer(length: count * 8, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("contact-row tape exceeds Metal buffer capacity") }
@@ -255,20 +267,10 @@ public final class SteelBackwardProxy {
         recorded = false
     }
 
-    /// Time constant in seconds of the contact derivative used by the backward pass.
-    public func setContactResponseTime(_ seconds: Float) throws {
-        guard contactRows != nil, seconds.isFinite && seconds >= 0 else {
-            throw SteelConfigurationError.unsupported(
-                "contact response time requires contact rows and a finite nonnegative duration")
-        }
-        contactResponseTime = seconds
-        recorded = false
-    }
-
     /// Differentiate the loaded inertia, rotating contact levers and witness velocity
     /// for the fixed active set. Spherical supports use a world-fixed plane normal.
-    public func enableContactGeometry(supportModes: Bool = false) throws {
-        guard let free = freeMotion, contactRows != nil, !solver.observables.isEmpty else {
+    private func enableContactGeometry(supportModes: Bool = false) throws {
+        guard let free = freeMotion, contactRows != nil, solver.hasObservedRows else {
             throw SteelConfigurationError.unsupported("contact geometry requires contact rows and solver observations")
         }
         let w = Int(config.worlds), n = dofCount / w, b = Int(config.bodies)
@@ -279,9 +281,11 @@ public final class SteelBackwardProxy {
             "CONTACT_GEOMETRY": NSNumber(value: 1),
         ]
         let source = try ["Serial/BackwardProxy", "Serial/FreeMotionProxy", "Shared/SerialContactState",
-                          "Serial/ContactRowsProxy", "Serial/ContactGeometryProxy"]
-            .map { try SteelShaderResources.source($0) }.joined(separator: "\n")
+            "Serial/ContactRowsProxy", "Serial/ContactGeometryProxy", "Serial/ContactBlocks",
+        ]
+        .map { try SteelShaderResources.source($0) }.joined(separator: "\n")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
+        blockLibrary = library
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw SteelConfigurationError.unsupported(name)
@@ -330,18 +334,36 @@ public final class SteelBackwardProxy {
         } else {
             analyticSupportModes = nil
         }
+        let extendedRowCount =
+            solver.supportsFreeAngularMaterials || solver.articulatedTorsionK != nil ? w * solver.maxRows : 1
         geometry = try ContactGeometry(
             prepare: pipeline("contact_realized_drives"), wrenches: pipeline("contact_wrenches"),
             differentiate: pipeline("free_inverse_differential"), constraints: pipeline("contact_velocity_columns"),
             capture: pipeline("proxy_contact_rows"), backward: pipeline("proxy_backward_geometry"),
-            loads: buffer(w * b * 5 * 16), sources: buffer(w * solver.maxRows * 16), slopes: buffer(w * solver.maxRows * n * 4),
+            loads: buffer(w * b * 5 * 16), sources: buffer(extendedRowCount * 16),
+            slopes: buffer(extendedRowCount * n * 4),
             bodyJoint: joint, radius: radii)
         recorded = false
     }
 
+    /// Record one ordinary hard step. Supply a separate candidate query at the
+    /// incoming pose, in the same world-local shape/body layout as the solver.
+    /// Reuse the history across contiguous tapes and invalidate it on state edits.
+    public func record(
+        dt: Float, step: UInt64, candidates: [RigidContactRecord],
+        shapeBodies: [Int32], shapes: [SteelContactPatchLeaf] = [], history: SteelContactAnchorHistory,
+        advance: () throws -> Void
+    ) throws {
+        try resident.synchronize()
+        try prepareContactBlocks(
+            candidates, shapeBodies: shapeBodies, shapes: shapes, history: history, step: step, dt: dt)
+        try record(substeps: 1, dt: dt, advance: advance)
+        try finishContactBlocks(step: step + 1)
+    }
+
     /// Run an ordinary synchronous simulator step under capture. On any failure
     /// the previous tape is invalidated. Gradients never cross failed/reset worlds.
-    public func record(substeps: Int, dt: Float, advance: () throws -> Void) throws {
+    package func record(substeps: Int, dt: Float, advance: () throws -> Void) throws {
         recorded = false
         try resident.synchronize()
         try steelValidateTimeStep(dt)
@@ -364,7 +386,9 @@ public final class SteelBackwardProxy {
     }
 
     /// Record successive one-step tapes in one submission, preserving a contact refresh every step.
-    public static func recordSequence(_ tapes: [SteelBackwardProxy], dt: Float, advance: () throws -> Void) throws {
+    package static func recordSequence(
+        _ tapes: [SteelBackwardProxy], dt: Float, everySubstep: Bool = true, advance: () throws -> Void
+    ) throws {
         guard let first = tapes.first, first.solver.recordingProxy == nil,
             tapes.allSatisfy({ $0.resident === first.resident }),
             Set(tapes.map(ObjectIdentifier.init)).count == tapes.count
@@ -398,7 +422,7 @@ public final class SteelBackwardProxy {
             tape.following = i + 1 < tapes.count ? tapes[i + 1] : nil
         }
         let previousCadence = first.resident.contactCadence
-        first.resident.contactCadence = .everySubstep
+        if everySubstep { first.resident.contactCadence = .everySubstep }
         solver.recordingProxy = first
         defer {
             solver.recordingProxy = nil
@@ -513,6 +537,15 @@ public final class SteelBackwardProxy {
         defer {
             if let free = freeMotion {
                 bind(enc, free.rotation, [coordinates, positionVelocity, free.active], dofCount)
+                if let b = blocks, let geo = geometry {
+                    enc.setBuffer(geo.sources, offset: 0, index: 7)
+                    observedRows(enc, at: 8)
+                    var l = b.layout
+                    enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
+                    bind(
+                        enc, b.kernels.historyKernel, [b.sites, b.basis, solver.bBodyQ, free.active, b.anchorResponse],
+                        Int(config.worlds * l.points) * 6)
+                }
             }
             if let root = groupedRoot {
                 var layout = root.layout
@@ -525,11 +558,11 @@ public final class SteelBackwardProxy {
             }
             if let following { solver.recordingProxy = following }
         }
-        if let rows = contactRows, let free = freeMotion {
-            if geometry != nil { captureInverseDynamics(enc, free) }
+        if geometry != nil, let free = freeMotion { captureInverseDynamics(enc, free) }
+        if let rows = contactRows, let free = freeMotion, blocks == nil || blocks?.kernels.overlay != nil {
             struct ContactOptions {
                 var stride, sharedLoads: UInt32
-                var beta, dt, responseTime, anchorBeta, regularization, cfm: Float
+                var beta, dt, anchorBeta, regularization, cfm: Float
             }
             let p = solver.params(dt: config.dt, velocityPass: false)
             // A separate terminal velocity pass and coupled-cone variants have
@@ -539,7 +572,7 @@ public final class SteelBackwardProxy {
                 ? p.contactRegularization : 0
             var opt = ContactOptions(
                 stride: UInt32(solver.rowStride), sharedLoads: p.newtonFriction == 2 ? 1 : 0,
-                beta: p.beta, dt: p.dt, responseTime: contactResponseTime, anchorBeta: p.frictionAnchorBeta,
+                beta: p.beta, dt: p.dt, anchorBeta: p.frictionAnchorBeta,
                 regularization: regularization, cfm: p.cfm)
             enc.setBytes(&opt, length: MemoryLayout<ContactOptions>.stride, index: 13)
             enc.setBuffer(solver.bFrictionPatches, offset: 0, index: 15)
@@ -556,6 +589,10 @@ public final class SteelBackwardProxy {
             if let geo = geometry {
                 if let modes = analyticSupportModes {
                     observedRows(enc, at: 5)
+                    var extendedOnly: UInt32 = 0, capacity = config.maxRows
+                    enc.setBytes(&extendedOnly, length: 4, index: 6)
+                    enc.setBuffer(rows.basis, offset: 0, index: 7)
+                    enc.setBytes(&capacity, length: 4, index: 8)
                     bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], Int(config.worlds)*8)
                 }
                 observedRows(enc, at: 14)
@@ -569,6 +606,7 @@ public final class SteelBackwardProxy {
                     ], dofCount)
             }
         }
+        if let blocks, let free = freeMotion { captureBlocks(enc, blocks, free, positionVelocity: positionVelocity) }
         guard siteCount > 0 else { return }
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         enc.setBuffer(sites, offset: 0, index: 1)
@@ -581,6 +619,195 @@ public final class SteelBackwardProxy {
         solver.dispatch(enc, accumulateLoad, threads: siteCount)
     }
 
+    package func prepareContactBlocks(
+        _ records: [RigidContactRecord], shapeBodies: [Int32], shapes: [SteelContactPatchLeaf],
+        history: SteelContactAnchorHistory, step: UInt64, dt: Float
+    ) throws {
+        recorded = false
+        guard let library = blockLibrary else {
+            throw SteelConfigurationError.unsupported("contact geometry recording required")
+        }
+        if history.expectedStep != step { history.invalidate() }
+        history.generation += 1
+        let w = Int(config.worlds), bodies = Int(config.bodies)
+        guard shapeBodies.allSatisfy({ $0 >= -1 && $0 < bodies }),
+            records.allSatisfy({ r in
+                r.worldIndex >= 0 && Int(r.worldIndex) < w && r.shapeA >= -1 && r.shapeB >= -1
+                    && Int(r.shapeA) < shapeBodies.count && Int(r.shapeB) < shapeBodies.count
+                    && r.normalAndFriction.w >= 0 && abs(simd_length_squared(r.normal) - 1) < 0.001
+                    && [r.pointAAndThickness, r.pointBAndThickness, r.normalAndFriction].allSatisfy {
+                        $0.x.isFinite && $0.y.isFinite && $0.z.isFinite && $0.w.isFinite
+                    }
+            })
+        else { throw SteelConfigurationError.unsupported("invalid scene contact witness or body index") }
+        let grouped = Dictionary(grouping: records, by: { Int($0.worldIndex) })
+        let points = max(1, grouped.values.map(\.count).max() ?? 0)
+        let n = dofCount / w
+        let limit = min(Int(UInt32.max), solver.device.maxBufferLength / 4)
+        // Check before multiplying. The Newton workspace contains two dense
+        // K by K matrices and ten vectors per world, where K = 3 * points.
+        guard points <= limit / w / 12 / n,
+            points <= (limit / w / 3 / points - 10) / 6
+        else {
+            throw SteelConfigurationError.unsupported("contact block workspace exceeds device capacity")
+        }
+        let positions = resident.state.bodyPositions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let rotations = resident.state.bodyRotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        func xyz(_ x: SIMD4<Float>) -> SIMD3<Float> { SIMD3(x.x, x.y, x.z) }
+        var sites = Array(repeating: SteelBlockSite(), count: w * points)
+        var keys = Array<SteelContactAnchorKey?>(repeating: nil, count: sites.count)
+        var current = Array<SteelContactAnchor?>(repeating: nil, count: sites.count), previous = current
+        let beta = solver.options.frictionAnchorBeta
+        for world in 0..<w {
+            let contacts = grouped[world] ?? []
+            let multiplicity = Dictionary(grouping: contacts, by: { SIMD2($0.shapeA, $0.shapeB) })
+            for (slot, r) in contacts.enumerated() {
+                let i = world * points + slot
+                let a = r.shapeA < 0 ? -1 : shapeBodies[Int(r.shapeA)]
+                let b = r.shapeB < 0 ? -1 : shapeBodies[Int(r.shapeB)]
+                func point(_ body: Int32, _ x: SIMD3<Float>, inverse: Bool = false) -> SIMD3<Float> {
+                    guard body >= 0 else { return x }
+                    let j = world * bodies + Int(body), q = simd_quatf(vector: rotations[j]), p = xyz(positions[j])
+                    return inverse ? q.inverse.act(x - p) : p + q.act(x)
+                }
+                let normal = -r.normal
+                let mid = (point(a, r.pointA) + point(b, r.pointB) + (r.thicknessB - r.thicknessA) * normal) * 0.5
+                let key = SteelContactAnchorKey(world: r.worldIndex, a: r.shapeA, b: r.shapeB, feature: r.feature)
+                let fresh = SteelContactAnchor(
+                    localA: point(a, mid, inverse: true), localB: point(b, mid, inverse: true),
+                    normal: normal, generation: history.generation, ordinal: i)
+                let prev = history.contacts[key].flatMap { simd_dot($0.normal, normal) > 0.9 ? $0 : nil }
+                let anchor = prev ?? fresh
+                keys[i] = key; current[i] = fresh; previous[i] = prev
+                sites[i].key = r.metadata; sites[i].ids = SIMD4(a, b, prev == nil ? 0 : 1, 1)
+                sites[i].a = r.pointAAndThickness; sites[i].b = r.pointBAndThickness
+                sites[i].normal = SIMD4(normal, solver.options.frictionEnabled ? r.friction : 0)
+                for (side, shape) in [r.shapeA, r.shapeB].enumerated() where shapes.indices.contains(Int(shape)) {
+                    let leaf = shapes[Int(shape)]
+                    sites[i].radii[side] = leaf.isSphere ? leaf.radius : 0
+                }
+                sites[i].anchorA = SIMD4(anchor.localA, 0); sites[i].anchorB = SIMD4(anchor.localB, 0)
+                // Split the barrier energy across the witnesses of a shape pair.
+                let energy: Float = 0.00001 / Float(multiplicity[SIMD2(r.shapeA, r.shapeB)]!.count)
+                sites[i].settings = SIMD4(
+                    energy, beta / dt,
+                    solver.params(dt: dt, velocityPass: false).newtonFriction == 2 ? 1 : 0, 0)
+            }
+        }
+        blocks = try SteelContactBlocks(
+            solver: solver, library: library, sites: sites, keys: keys, current: current,
+            lineage: previous, generation: history.generation, points: points, dt: dt)
+        blockHistory = history
+    }
+
+    package func finishContactBlocks(step: UInt64) throws {
+        guard let b = blocks, let history = blockHistory else { return }
+        let residual = UnsafeBufferPointer(
+            start: b.errors.contents().assumingMemoryBound(to: Float.self), count: Int(config.worlds))
+        guard residual.allSatisfy({ $0.isFinite && $0 <= 1e-4 }) else {
+            recorded = false
+            history.invalidate()
+            throw SteelConfigurationError.unsupported("conditional Coulomb solve failed, residual \(Array(residual))")
+        }
+        let status = b.status.contents().assumingMemoryBound(to: Int32.self)
+        history.contacts.removeAll(keepingCapacity: true)
+        for (i, k) in b.keys.enumerated() {
+            guard let k else { continue }
+            if status[i] & 1 == 0 { b.lineage[i] = nil }
+            if status[i] & 2 != 0, let fresh = b.current[i] {
+                if status[i] & 1 != 0 && b.lineage[i] == nil {
+                    // This hard anchor predates the recorded rollout.
+                    history.contacts[k] = SteelContactAnchor(
+                        localA: fresh.localA, localB: fresh.localB, normal: fresh.normal, generation: 0, ordinal: 0)
+                } else {
+                    history.contacts[k] = b.lineage[i] ?? fresh
+                }
+            }
+        }
+        b.scratch = nil
+        history.expectedStep = step
+    }
+
+    private func captureBlocks(_ enc: MTLComputeCommandEncoder, _ b: SteelContactBlocks, _ free: FreeMotion, positionVelocity: MTLBuffer) {
+        var l = b.layout, stride = UInt32(solver.rowStride)
+        let m = solver.bModel, worlds = Int(config.worlds), points = Int(l.points)
+        enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 9)
+        observedRows(enc, at: 5)
+        let params = solver.params(dt: config.dt, velocityPass: false)
+        let regularization = positionVelocity === solver.bVOut && solver.options.frictionModel.coupledMode==0 ? params.contactRegularization : 0
+        var compliance = SIMD2(regularization, params.cfm)
+        enc.setBuffer(solver.bRowDiag, offset: 0, index: 10); enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 11)
+        enc.setBytes(&compliance, length: 8, index: 12)
+        enc.setBuffer(solver.bFrictionPatches, offset: 0, index: 6)
+        enc.setBuffer(b.status, offset: 0, index: 7); enc.setBuffer(solver.bBodyQ, offset: 0, index: 8)
+        bind(enc, b.kernels.anchorStatus, [b.sites, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta], worlds * points)
+        enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
+        bind(
+            enc, b.kernels.witnesses,
+            [
+                b.sites, solver.bBodyQ, solver.bArtOrigin, m["jointArticulation"]!, m["bodyJoint"]!,
+                m["jointAncestor"]!, m["jointQdStart"]!, solver.bJointS, b.basis, b.geometry, b.birth,
+            ], worlds * points)
+        enc.setBytes(&stride, length: 4, index: 10)
+        bind(
+            enc, b.kernels.incident,
+            [
+                solver.bRowCount, solver.bRowType, solver.bRowBlockMeta, solver.bRowJ, solver.bRowLambda,
+                free.effective, free.active, solver.bVOut, b.incidentVelocity,
+            ], worlds)
+        enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 7)
+        bind(
+            enc, b.kernels.responses, [b.basis, free.effective, free.active, b.incidentVelocity, b.sites, b.bias],
+            worlds * 3 * points)
+        enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
+        bind(enc, b.kernels.solve, [b.basis, b.sites, b.bias, b.scratch!, b.errors], worlds)
+        if let geo = geometry {
+            enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
+            bind(
+                enc, b.kernels.velocityColumns,
+                [
+                    free.tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
+                    solver.bJointS, solver.bVOut, geo.bodyJoint, b.sites, b.geometry, b.basis,
+                ], dofCount)
+        }
+        if let modes = analyticSupportModes {
+            enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 5)
+            bind(enc, b.kernels.modeKernel, [b.sites, b.basis, sites, modes.output], worlds * 8)
+        }
+        if let overlay = b.kernels.overlay, let geo = geometry, let rows = contactRows {
+            enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 9)
+            bind(
+                enc, overlay,
+                [solver.bRowCount, solver.bRowType, rows.basis, geo.slopes, b.basis, b.geometry, b.sites, b.errors],
+                worlds)
+            if let modes = analyticSupportModes {
+                // For angular contacts the measured columns must replace the
+                // same coupled hard constraints used by the nominal tape.
+                observedRows(enc, at: 5)
+                var extendedOnly: UInt32 = 1
+                enc.setBytes(&extendedOnly, length: 4, index: 6)
+                enc.setBuffer(b.basis, offset: 0, index: 7)
+                var capacity = b.layout.slots
+                enc.setBytes(&capacity, length: 4, index: 8)
+                bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], worlds * 8)
+            }
+        }
+    }
+
+    package func copyAnchorLineage(
+        _ generation: inout UInt64, _ origins: UnsafeMutableBufferPointer<UInt64>,
+        _ indices: UnsafeMutableBufferPointer<Int32>
+    ) throws {
+        guard recorded, let b = blocks, origins.count == b.keys.count, indices.count == origins.count else {
+            throw SteelConfigurationError.unsupported("incorrect anchor lineage shape or missing recording")
+        }
+        generation = b.generation
+        for i in origins.indices {
+            origins[i] = b.lineage[i]?.generation ?? 0
+            indices[i] = Int32(b.lineage[i]?.ordinal ?? 0)
+        }
+    }
+
     /// Projected normal impulse [N s] accumulated from realized substeps.
     /// A foot with multiple probes divides its load evenly between them.
     public func copyNormalImpulses(to output: UnsafeMutableBufferPointer<Float>) throws {
@@ -591,22 +818,21 @@ public final class SteelBackwardProxy {
         for i in 0..<siteCount { output[i] = data[16 * i + 8] }
     }
 
-    public var contactRowCapacity: UInt32 { config.maxRows }
+    package var anchorPointCount: UInt32 { blocks?.layout.points ?? 0 }
+    public var contactRowCapacity: UInt32 { blocks?.layout.slots ?? config.maxRows }
 
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
     public func recordedBuffer(_ index: Int) throws -> MTLBuffer {
-        // Legacy raw-buffer callers assume one row slot per DOF. Reject an
-        // incompatible view instead of exporting the wrong per-world stride.
-        if (index == 7 || index == 8) && solver.maxRows != dofCount / Int(config.worlds) {
-            throw SteelConfigurationError.unsupported("use capacity-sized contact-row buffers (11 and 12)")
+        if recorded, let b = blocks {
+            if index == 11 { return b.basis }
+            if index == 12 { return b.geometry }
+            if index == 13 { return b.birth }
+            if index == 14 { return b.anchorResponse }
         }
-        if index == 11, recorded, let rows = contactRows { return rows.basis }
-        if (index == 8 || index == 12), recorded, let geo = geometry { return geo.slopes }
         if index == 10, recorded, let modes = analyticSupportModes { return modes.output }
         if index == 9, recorded, let root = groupedRoot { return root.pose }
         let buffers =
             [factors, jacobian, samples, gains] + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
-            + (contactRows.map { [$0.basis] } ?? [])
         guard recorded, buffers.indices.contains(index) else {
             throw SteelConfigurationError.unsupported("expected a recorded proxy buffer")
         }
@@ -629,11 +855,15 @@ public final class SteelBackwardProxy {
             throw SteelConfigurationError.unsupported(
                 "proxy requires a completed recording and distinct, correctly sized Metal buffers")
         }
+        let hardRows = config.maxRows
+        config.maxRows = contactRowCapacity
+        defer { config.maxRows = hardRows }
         bind(
             enc, geometry?.backward ?? contactRows?.backward ?? freeMotion?.backward ?? backward,
             [factors, jacobian, samples, gains, stateSeeds, normalImpulseSeeds, gradients]
                 + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
-                + (contactRows.map { [$0.basis] } ?? []) + (geometry.map { [$0.slopes] } ?? []),
+                + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
+                + (geometry.map { [blocks?.geometry ?? $0.slopes] } ?? []),
             Int(config.worlds))
     }
 }

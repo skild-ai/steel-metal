@@ -284,6 +284,7 @@ public func steelSimRestore(
         let held = try unbox(snapshot, SteelSnapshot.self)
         let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
         try simulation.resident.restore(held.snapshot, worlds: selected)
+        simulation.invalidateAnchors(in: selected ?? Array(0..<simulation.worlds))
     }
 }
 

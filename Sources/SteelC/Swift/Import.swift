@@ -189,8 +189,12 @@ final class SteelImportedModel {
 extension SteelCollisionPipeline {
     /// The pipeline of a compiled description: its binding's Metal producer, with per-world link
     /// frictions (domain randomization) written into the colliders of the dynamic bodies.
-    init(binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice) throws {
+    init(
+        binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice,
+        minimumGap: Float = 0
+    ) throws {
         var scene = binding.scene
+        if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
         if let linkFriction {
             var steelOfSceneBody: [Int: Int] = [:]
             for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }
@@ -208,7 +212,8 @@ extension SteelCollisionPipeline {
             try binding.configureExport(of: producer, broadPhase: precompute ? .precomputed : .automatic)
             self.init(
                 producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
-                patchLeaves: model.contactPatchLeaves)
+                patchLeaves: model.contactPatchLeaves, origins: binding.worldOrigins, sources: model.contactShapeSources
+            )
         } catch let error as CollisionSceneError {
             throw SteelCError.invalid("collision shapes: \(error)")
         } catch let error as CollisionConfigurationError {

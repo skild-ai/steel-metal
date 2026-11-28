@@ -21,14 +21,13 @@ class BackwardProxy:
         box,
         band,
         friction,
-        free_motion=False,
-        contact_rows=False,
-        contact_geometry=False,
-        contact_response_time=0.0,
-        support_modes=False,
+        *,
+        finite_difference=False,
     ):
         sim._check_open()
-        if sim.solve_mode != "serial" or not hasattr(native.lib, "steel_proxy_create"):
+        if sim.solve_mode != "serial" or not hasattr(
+            native.lib, "steel_proxy_create_scene"
+        ):
             raise UnsupportedModelError(
                 "the backward proxy requires the serial backend and a proxy-enabled SteelC"
             )
@@ -54,7 +53,7 @@ class BackwardProxy:
         self._interval = 0
         self._handle = ctypes.c_void_p()
         native.check(
-            native.lib.steel_proxy_create(
+            native.lib.steel_proxy_create_scene(
                 sim._handle,
                 links.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 _ptr(points),
@@ -63,58 +62,22 @@ class BackwardProxy:
                 _ptr(terrain),
                 band,
                 friction,
+                int(finite_difference),
                 ctypes.byref(self._handle),
             )
         )
-        if not np.isfinite(contact_response_time) or contact_response_time < 0:
-            raise InvalidArgumentError(
-                "contact_response_time must be finite and nonnegative"
-            )
         self._support_links = (
-            tuple(dict.fromkeys(map(int, links))) if support_modes else ()
+            tuple(dict.fromkeys(map(int, links))) if finite_difference else ()
         )
-        self.support_modes = support_modes
-        contact_geometry = contact_geometry or support_modes
-        contact_rows = contact_rows or contact_geometry or contact_response_time > 0
-        self.contact_geometry = contact_geometry
-        self.free_motion = free_motion or contact_rows
-        self.contact_rows = contact_rows
-        if self.free_motion:
-            if not hasattr(native.lib, "steel_proxy_enable_free_motion"):
-                raise UnsupportedModelError(
-                    "free-motion recording requires an updated SteelC library"
-                )
-            native.check(native.lib.steel_proxy_enable_free_motion(self._handle))
-        if contact_rows:
-            if not hasattr(native.lib, "steel_proxy_enable_contact_rows"):
-                raise UnsupportedModelError(
-                    "contact-row recording requires an updated SteelC library"
-                )
-            native.check(native.lib.steel_proxy_enable_contact_rows(self._handle))
-        if contact_geometry:
-            name = (
-                "steel_proxy_enable_support_modes"
-                if support_modes
-                else "steel_proxy_enable_contact_geometry"
-            )
-            if not hasattr(native.lib, name):
-                raise UnsupportedModelError(
-                    "contact geometry recording requires an updated SteelC library"
-                )
-            native.check(getattr(native.lib, name)(self._handle))
-        if contact_response_time > 0:
-            if not hasattr(native.lib, "steel_proxy_set_contact_response_time"):
-                raise UnsupportedModelError(
-                    "contact response time requires an updated SteelC library"
-                )
-            native.check(
-                native.lib.steel_proxy_set_contact_response_time(
-                    self._handle, contact_response_time
-                )
-            )
+        self.support_modes = finite_difference
+        self._subtapes = []
+        self._constructor = (list(probes), plane_height, box, band, friction)
         self.backward_gpu_seconds = 0.0
 
     def close(self):
+        for child in getattr(self, "_subtapes", ()):
+            child.close()
+        self._subtapes = []
         if getattr(self, "_handle", None):
             native.lib.steel_proxy_destroy(self._handle)
             self._handle = None
@@ -132,6 +95,20 @@ class BackwardProxy:
         n = self._sim.substeps if substeps is None else substeps
         if not isinstance(n, (int, np.integer)) or not 1 <= n <= 0xFFFFFFFF:
             raise InvalidArgumentError("substeps must be a positive uint32")
+        self._interval = 0
+        if n > 1:
+            while len(self._subtapes) < n:
+                self._subtapes.append(
+                    BackwardProxy(
+                        self._sim,
+                        *self._constructor,
+                        finite_difference=self.support_modes,
+                    )
+                )
+            sequence = self._subtapes[:n]
+            elapsed = self._record_steps(sequence, True, inputs)
+            self._interval = int(n)
+            return elapsed
         keep = self._sim.set_inputs(**inputs)
         elapsed = ctypes.c_double()
         native.check(
@@ -147,6 +124,11 @@ class BackwardProxy:
         """Realized normal impulses over the recorded interval, in N s per probe."""
         if not self._handle:
             raise InvalidArgumentError("closed backward proxy")
+        if self._interval > 1:
+            return sum(t._step_impulses() for t in self.substeps)
+        return self._step_impulses()
+
+    def _step_impulses(self):
         values = np.empty((self._sim.worlds, self._count), dtype=np.float32)
         native.check(
             native.lib.steel_proxy_get_normal_impulses(
@@ -157,9 +139,13 @@ class BackwardProxy:
 
     @staticmethod
     def step_sequence(tapes, **inputs):
-        """Record consecutive one-step tapes in one synchronously submitted Metal command buffer."""
+        """Record consecutive hard physics steps under the same controls."""
+        return BackwardProxy._record_steps(tapes, False, inputs)
+
+    @staticmethod
+    def _record_steps(tapes, held_interval, inputs):
         tapes = list(tapes)
-        if not tapes or not hasattr(native.lib, "steel_proxy_step_sequence"):
+        if not tapes or not hasattr(native.lib, "steel_proxy_record_steps"):
             raise UnsupportedModelError(
                 "a nonempty sequence and a grouping-enabled SteelC are required"
             )
@@ -177,8 +163,8 @@ class BackwardProxy:
         for t in tapes:
             t._interval = 0
         native.check(
-            native.lib.steel_proxy_step_sequence(
-                handles, len(tapes), ctypes.byref(elapsed)
+            native.lib.steel_proxy_record_steps(
+                handles, len(tapes), int(held_interval), ctypes.byref(elapsed)
             )
         )
         for t in tapes:
@@ -187,7 +173,95 @@ class BackwardProxy:
         del retained
         return elapsed.value
 
+    @property
+    def substeps(self):
+        """Individual physics tapes in chronological order for a held control interval."""
+        return (
+            tuple(self._subtapes[: self._interval]) if self._interval > 1 else (self,)
+        )
+
+    def _anchor_layout(self):
+        rows = ctypes.c_uint32()
+        native.check(
+            native.lib.steel_proxy_anchor_points(self._handle, ctypes.byref(rows))
+        )
+        points = rows.value
+        shape = self._sim.worlds, points
+        origins = np.empty(shape, np.uint64)
+        slots = np.empty(shape, np.int32)
+        generation = ctypes.c_uint64()
+        native.check(
+            native.lib.steel_proxy_anchor_lineage(
+                self._handle,
+                origins.size,
+                ctypes.byref(generation),
+                origins.ctypes.data,
+                slots.ctypes.data,
+            )
+        )
+        return generation.value, origins, slots
+
+    @staticmethod
+    def backward_sequence(tapes, grad_q, grad_qd, *, grad_normal_impulse=None):
+        """Differentiate a contiguous rollout, treating anchors predating the rollout as given.
+
+        Returns each substep's input cotangents in forward order. The first entry
+        contains the initial state gradient. Sum control cotangents across the
+        substeps over which a control was held.
+        """
+        steps = [step for tape in tapes for step in tape.substeps]
+        if not steps or any(t._sim is not steps[0]._sim for t in steps):
+            raise InvalidArgumentError(
+                "expected scene contact recordings from one simulation"
+            )
+        layouts = [s._anchor_layout() for s in steps]
+        history = _AnchorAdjoint(layouts, np)
+        q, v = grad_q, grad_qd
+        gradients = []
+        for t, layout in reversed(list(zip(steps, layouts))):
+            g = t._backward_step(q, v, grad_normal_impulse=grad_normal_impulse)
+            world, points = layout[1].shape
+            n = t._sim.dofs_per_world
+
+            def read(i, shape):
+                a = np.empty(shape, np.float32)
+                native.check(
+                    native.lib.steel_proxy_copy_anchor_derivatives(
+                        t._handle, i, a.ctypes.data, a.size
+                    )
+                )
+                return a
+
+            q0 = history.apply(
+                layout,
+                q,
+                v,
+                g["q_tangent"],
+                lambda: read(13, (world, points, 6, n)),
+                lambda: read(14, (world, points, 6, 2, n)),
+            )
+            g["q_tangent"] = q0
+            q, v = q0, g["qd"]
+            gradients.append(g)
+        return gradients[::-1]
+
     def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None):
+        if self._interval > 1:
+            gradients = BackwardProxy.backward_sequence(
+                [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
+            )
+            self.backward_gpu_seconds = sum(
+                t.backward_gpu_seconds for t in self.substeps
+            )
+            result = gradients[0].copy()
+            for key in ("joint_torque", "target_pos", "target_vel"):
+                result[key] = sum(g[key] for g in gradients)
+            return result
+        return self._backward_step(
+            grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
+        )
+
+    def _backward_step(self, grad_q, grad_qd, *, grad_normal_impulse=None):
         """Apply the recorded VJP. q and qd seeds have shape (worlds, DOFs);
         orientation perturbations are three-component joint tangents. Optional
         normal impulse seeds have shape (worlds, probes). Results are float32
@@ -206,8 +280,8 @@ class BackwardProxy:
                 raise InvalidArgumentError(
                     "expected a normal impulse seed per world and probe"
                 )
-        if not self._handle:
-            raise InvalidArgumentError("closed backward proxy")
+        if not self._handle or self._interval < 1:
+            raise InvalidArgumentError("expected a completed recording")
         result = np.empty((5, *shape), dtype=np.float32)
         elapsed = ctypes.c_double()
         native.check(
@@ -225,3 +299,43 @@ class BackwardProxy:
         return dict(
             zip(("q_tangent", "qd", "target_pos", "target_vel", "joint_torque"), result)
         )
+
+
+class _AnchorAdjoint:
+    """Accumulate cotangents on the birth state of each retained material point."""
+
+    def __init__(self, layouts, xp):
+        self.xp = xp
+        self.shapes = {generation: origins.shape for generation, origins, _ in layouts}
+        self.pending = {}
+        if len(self.shapes) != len(layouts) or any(
+            b[0] != a[0] + 1 for a, b in zip(layouts, layouts[1:])
+        ):
+            raise InvalidArgumentError(
+                "expected consecutive, distinct recordings in forward order"
+            )
+
+    def apply(self, layout, q, v, input_q, birth, response):
+        xp = self.xp
+        generation, origins, slots = layout
+        if generation in self.pending:
+            local = self.pending.pop(generation)
+            input_q = input_q + (birth() * local[..., None]).sum(axis=(1, 2))
+        sources = [int(g) for g in np.unique(origins) if g in self.shapes]
+        if sources:
+            seeds = xp.stack([q, v], axis=1)[:, None, None]
+            local = (response() * seeds).sum(axis=(-1, -2)).reshape(-1, 6)
+            for g in sources:
+                src = np.flatnonzero(origins.ravel() == g)
+                dst = slots.ravel()[src]
+                shape = self.shapes[g]
+                adj = self.pending.get(g)
+                if adj is None:
+                    adj = xp.zeros((*shape, 6), dtype=xp.float32)
+                flat = adj.reshape(-1, 6)
+                if xp is np:
+                    np.add.at(flat, dst, local[src])
+                else:
+                    flat = flat.at[xp.array(dst)].add(local[xp.array(src)])
+                self.pending[g] = flat.reshape(*shape, 6)
+        return input_q

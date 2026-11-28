@@ -352,7 +352,7 @@ def _load() -> ctypes.CDLL:
         lib.steel_proxy_destroy.argtypes = [vp]
         lib.steel_proxy_destroy.restype = None
     optional = {
-        "steel_proxy_create": [
+        "steel_proxy_create_scene": [
             vp,
             P(ctypes.c_int32),
             P(ctypes.c_float),
@@ -361,18 +361,40 @@ def _load() -> ctypes.CDLL:
             P(ctypes.c_float),
             ctypes.c_float,
             ctypes.c_float,
+            ctypes.c_int32,
             P(vp),
         ],
-        "steel_proxy_enable_free_motion": [vp],
-        "steel_proxy_enable_contact_rows": [vp],
-        "steel_proxy_enable_contact_geometry": [vp],
-        "steel_proxy_enable_support_modes": [vp],
+        "steel_proxy_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
+        "steel_proxy_anchor_lineage": [
+            vp,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+            vp,
+            vp,
+        ],
+        "steel_proxy_copy_anchor_derivatives": [
+            vp,
+            ctypes.c_uint32,
+            vp,
+            ctypes.c_uint64,
+        ],
         "steel_fd_sim_create": [vp, P(SimDesc), P(vp)],
-        "steel_fd_configure": [vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float],
+        "steel_fd_configure": [
+            vp,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_float,
+        ],
         "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
         "steel_fd_velocity": [vp, P(vp)],
-        "steel_proxy_set_contact_response_time": [vp, ctypes.c_float],
-        "steel_proxy_step_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_proxy_record_steps": [
+            P(vp),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_double),
+        ],
         "steel_proxy_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
         "steel_proxy_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
         "steel_proxy_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],

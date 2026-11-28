@@ -146,6 +146,22 @@ public final class SteelResidentSolver {
     /// Milliseconds per labeled stage of that substep; "other" is the
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
+    // Host-visible substep tapes can split one held action into separate
+    // submissions. Share the nominal producer stream and its detection clock.
+    private final class RecordedInterval {
+        let length: Int
+        var index = 0
+        var contacts = SteelStepContacts.primitives
+        init(_ length: Int) { self.length = length }
+    }
+    private var recordedInterval: RecordedInterval?
+    package func withRecordedInterval(length: Int, _ body: () throws -> Void) rethrows {
+        precondition(recordedInterval == nil)
+        recordedInterval = RecordedInterval(length)
+        defer { recordedInterval = nil }
+        try body()
+    }
+
     /// How often a run with an external producer regenerates contacts.
     /// Default: once per run (one frame step), at most every
     /// `SteelContactCadence.defaultMaxSubsteps` substeps.
@@ -945,11 +961,13 @@ public final class SteelResidentSolver {
             let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
                 && !options.sleepEnabled
             // A signed gap perturbation can introduce a contact on any substep.
-            let interval = canReuse && solver.contactProbeBatch == nil ? contactCadence.interval(steps: steps) : 1
+            let interval =
+                canReuse && solver.contactProbeBatch == nil
+                ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
             if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            var stepContacts = SteelStepContacts.primitives
+            var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
             for step in 0..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
@@ -963,7 +981,7 @@ public final class SteelResidentSolver {
                     copy.endEncoding()
                 }
                 try beforeStep?(command, state, step)
-                let collides = producer != nil && step % interval == 0
+                let collides = producer != nil && (step + (recordedInterval?.index ?? 0)) % interval == 0
                 if SteelGPUDebugLabels.enabled {
                     command.pushDebugGroup(
                         "substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")")
@@ -1018,6 +1036,8 @@ public final class SteelResidentSolver {
                     }
                 }
             }
+            recordedInterval?.contacts = stepContacts
+            recordedInterval?.index += steps
             if !published {
                 let poses = try computeEncoder(command)
                 encodePoses(into: poses)

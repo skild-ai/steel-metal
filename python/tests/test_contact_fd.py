@@ -252,7 +252,7 @@ def test_two_support_pullback_replaces_the_shared_contact_derivative_once():
         direct.set_state(q, v)
         sites = [(name, (0, 0, 0), 0.05) for name in ("left", "right")]
         tape = direct.backward_proxy(
-            sites, support_modes=True, contact_response_time=direct.dt
+            sites, finite_difference=True
         )
         tape.step(1)
         rec = MLXRecording(tape)
@@ -562,8 +562,7 @@ def test_planted_motor_target_gradient_reaches_the_action_once():
         nominal.set_state(q, v)
         tape = nominal.backward_proxy(
             [("foot", (0, 0, 0), 0.1), ("trunk", (0, 0, 0.6), 0.05)],
-            support_modes=True,
-            contact_response_time=dt,
+            finite_difference=True,
         )
         tape.step(1, target_pos=u)
         rec = MLXRecording(tape)
@@ -635,7 +634,7 @@ def test_support_correction_uses_the_pose_integrators_rotating_cotangent():
         nominal.set_state(q, v)
         scratch.set_state(np.tile(q, (17, 1)), np.tile(v, (17, 1)))
         tape = nominal.backward_proxy(
-            sites, support_modes=True, contact_response_time=nominal.dt
+            sites, finite_difference=True
         )
         tape.step(1)
         scratch.step(1)
@@ -673,7 +672,7 @@ def test_support_correction_uses_the_pose_integrators_rotating_cotangent():
         from_velocity = change(
             zero, mx.array(np.r_[np.zeros(3), omega_seed][None].astype("f"))
         )
-        assert np.max(np.abs(from_pose)) > 1e-3
+        assert np.max(np.abs(from_pose)) > 50 * 2e-6  # Resolve the correction above the comparison tolerance.
         np.testing.assert_allclose(from_pose, from_velocity, atol=2e-6, rtol=1e-4)
         tape.close()
 

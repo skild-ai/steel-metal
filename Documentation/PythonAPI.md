@@ -763,100 +763,41 @@ from the staged bundle.
 
 ## Serial backward proxy
 
-See the [backward support matrix](SerialBackwardValidation.md#backward-support-matrix) for scene, contact, solver and input coverage.
-
-A serial Sim can record one held-action interval and apply an approximate vector–Jacobian
-product (VJP) on Metal. The forward step still uses the configured collision and constraint
-solver. This example differentiates a quadruped’s upward base velocity through one physics step.
+`sim.backward_proxy()` records a hard serial Steel step and differentiates the outgoing pose tangent and velocity with respect to the incoming state, drive targets and applied torque. A separate collision query finds nearby witnesses from the scene’s shapes and collision filters. Ordinary frictional witnesses contribute one normal impulse and two tangential impulses. Their response couples every participating body through the drive-effective generalized mass, including bodies in different articulations. Actual rolling or torsion rows use Steel’s extended constraint derivative so their normal and friction budgets stay coupled.
 
 ```python
 import numpy as np
 import steel_metal as sm
 
-with sm.Sim(
-    sm.quadruped(), worlds=64, preset="newton", solve_mode="serial", observables="contact_f"
-) as sim:
-    tape = sim.backward_proxy(contact_geometry=True)
+with sm.Sim(sm.quadruped(), worlds=8, preset="newton", solve_mode="serial") as sim:
+    tape = sim.backward_proxy()
     tape.step(1)
-    pose_seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)
-    velocity_seed = np.zeros_like(pose_seed)
-    velocity_seed[:, 2] = 1
-    inputs = tape.backward(pose_seed, velocity_seed)
-    target_gradient = inputs["target_pos"]
+    seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)
+    seed[:, 2] = 1
+    result = tape.backward(np.zeros_like(seed), seed)
+    target_gradient = result["target_pos"]
 ```
 
-The tape assembles the mass factors of all articulations in each replica. A contact between two moving trees acts on both trees.
+Each world has its own candidate count and friction history. The default query band is 0.04 m. The normal and Coulomb interior equations use a positive barrier energy of 10 µJ per shape pair, shared equally among its witnesses. A candidate can therefore have a gradient on either side of the hard detector boundary. The finite width also leaves a small tangential velocity response on deeply sticking contacts. Forward positions, velocities and impulses always come from the configured hard solver.
 
-For a cost on contact impulse, pass optional probes as `(link, local_center_xyz, radius_m)` tuples.
-Each link can be named or indexed. Supply the terrain's plane height or an axis-aligned
-`box=(center_xyz, half_extents_xyz)` in replica-local world coordinates.
-Multiple probes on a link split its projected load equally.
-`normal_impulses` reads those loads in N·s over all substeps. Pass `grad_normal_impulse`
-with shape `(worlds, probes)` to differentiate a cost on these loads.
+### Backpropagation across contact history
 
-For an MLX training loop, construct `steel_metal.proxy_mlx.MLXRecording(tape)` after
-the forward interval. Its `contact` property returns views of accumulated normal impulse,
-accumulated world-space impulse xyz, and final-substep impulse magnitude per probe.
-`recording.backward(pose_seed, velocity_seed, normal_seed, vector_seed)` runs on the MLX
-Metal stream and returns the five input gradients stacked on axis zero. Evaluate dependent
-MLX work before reusing that tape. Keep a separate recording for each interval in a differentiated rollout.
+`tape.step(n)` records the same collision refresh schedule as a held `sim.step(n)`. Its `backward` sums control gradients over the interval and carries cotangents through the creation of an anchor. For separately recorded actions, use the sequence pullback. It treats anchors established before the first recorded step as fixed initial history.
 
-An optional `contact_delta` argument adds a float32 Jacobian of shape
-`(worlds, probes, 3, 4)` to the MLX pullback. Rows are world-space impulse xyz;
-columns are incident world velocity xyz and signed gap. The caller supplies the
-active-contact mask and physical bounds.
+```python
+early, late = sim.backward_proxy(), sim.backward_proxy()
+early.step(2, joint_torque=first_torque)
+late.step(2, joint_torque=second_torque)
+steps = early.backward_sequence([early, late], pose_seed, velocity_seed)
+initial_pose_gradient = steps[0]["q_tangent"]
+first_torque_gradient = steps[0]["joint_torque"] + steps[1]["joint_torque"]
+```
 
-State seeds and returned `q_tangent` and `qd` use the generalized DOF layout, with three
-rotation tangents for a ball or floating joint. Control gradients have keys `target_pos`,
-`target_vel`, and `joint_torque`. Reuse a tape after consuming its gradients, or keep one
-per control step and compose VJPs in reverse. Ordinary steps and resets leave prior tapes
-available. Each call to `tape.step()` replaces that tape. Serialize operations on a Sim and
-its tapes. Swift callers can encode VJPs directly with Metal buffers via
-`SteelBackwardProxy.encodeBackward`. The Python method stages NumPy arrays and waits for
-completion. `backward_gpu_seconds` exposes the GPU duration of that call.
+The list contains one result per physics substep in forward order. A new recording replaces that tape. Use distinct tapes from the same simulator for contiguous intervals. A reset, restore or unrecorded advance starts a new differentiable segment. A one-step `backward` holds the incoming anchor history fixed. For explicit collision refresh on every physics step, use `tape.step_sequence([t0, t1, ...])`.
 
-Pass `free_motion=True` to record an articulated free-motion derivative for one
-Newton physics step. Chain one tape per substep for a held action. The Metal
-recording differentiates configuration-dependent inertia, gravity, Coriolis and
-gyroscopic forces, and the local motor and scalar position-stop branches.
-It uses the converged derivative on the selected branch of the joint solve.
-At a torque-limit or stop transition, a finite perturbation can switch branches.
-This mode supports fixed, revolute, and prismatic links and floating roots.
-The solver discovers each free root from joint metadata. It differentiates
-Newton's normalized quaternion step in left tangent coordinates using the same
-angular velocity as the pose integrator. Native and MLX consumers pass the pose
-seed directly. Remove any application-side quaternion-step correction when using
-this version. The analytic mode requires zero passive material and dry joint friction.
-The root velocity pullback includes Newton's post-integration damping. Independent
-speed-cap rows, velocity prescaling, and the standalone anisotropic rigid body's
-special rotation solve fall outside this derivative.
-With `free_motion=True` alone, contact uses the foot-probe approximation described below.
+`MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
-Pass `contact_rows=True` to differentiate the active normal and friction rows
-from the solved Steel step. This enables the free-motion derivative. The pullback
-couples sticking rows through the articulated inverse mass and differentiates
-the friction bound with respect to normal load on sliding contacts.
-For Newton contact, a rolling pair has a disk bound, free-body spin has a scalar
-bound, and articulated patch torsion uses the normal load left after tangential
-impulses. Pure angular contact impulses act on relative angular velocity and
-apply a moment to each moving endpoint. The derivative assumes the current
-stick/slip branch and positive residual budget. Switching contacts and the
-joint reprojection at exhaustion of the torsional budget require separate treatment.
-`contact_geometry=True` also includes the changing contact lever arm, the
-loaded contact wrench and the velocity of the contact point as the robot moves.
-The G1 flat-ground case uses Steel's spherical foot colliders. A state-only
-loss can use an empty probe list with this mode.
-
-The default `contact_response_time=0.0` differentiates the selected branch.
-For ordinary position-pass normals the tape uses the forward row regularizer,
-including Steel's exemption for hard speculative targets.
-A positive value, in seconds, gives each accepted normal row a critically damped
-spring response. Parallel witnesses can increase a patch's effective stiffness.
-A retained sticking friction anchor contributes a position slope of
-`-friction_anchor_beta / dt` along its tangent, holding its previous history fixed. The forward solver still applies its original contact law.
-These local derivatives assume the active contact features and plane normal
-persist through the perturbation. Use separate sensitivity tests for a switch
-in supporting foot, slip direction or contact feature.
+Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector impulse readouts. For these readouts, a site uses a local spherical approximation against a plane or an axis-aligned box. Probes are unnecessary for state gradients. Their `friction`, `plane_height` and `box` arguments apply to the impulse readout. The scene contact derivative uses the shapes’ combined friction. Request `observables="contact_f"` to retrieve hard contact forces separately.
 
 ### Finite differences for support contacts
 
@@ -881,7 +822,7 @@ with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
     fd = ContactProbeBatch(scratch, worlds, ["left", "right"], gap=0.0001, speed=0.02)
     sim.set_state(q, qd)
     scratch.set_state(np.tile(q, (fd.lanes, 1)), np.tile(qd, (fd.lanes, 1)))
-    tape = sim.backward_proxy(sites, support_modes=True, contact_response_time=sim.dt)
+    tape = sim.backward_proxy(sites, finite_difference=True)
     tape.step(1, target_pos=targets)
     scratch.step(1, target_pos=np.tile(targets, (fd.lanes, 1)))
     record = MLXRecording(tape)
@@ -901,18 +842,4 @@ For a held control, allocate one tape per physics substep on the same simulator.
 GPU submission with collision refresh at each substep. Consume the tapes in
 reverse order and sum the target cotangents for the held control.
 
-The default interval proxy freezes the starting effective mass factor, probe Jacobians, surface normals, and
-actuator slopes. It uses identity tangent transport, a semi-implicit held kick, smooth normal
-recovery, and load-limited slip. For probes carrying a measured normal impulse, the
-slip-velocity derivative is capped using the largest eigenvalue of the two-dimensional
-tangential contact mobility. Loaded probes share a per-world damping budget so their
-combined sliding-velocity term can remove at most the incident response in the
-mass-weighted velocity norm defined by the saved factor. The forward solver still uses
-its usual friction law. Nearby geometry contributes a backward signal inside the
-configured band. Joint limits, changes in inertia and bias forces, patch torques, contact
-history and coupling between simultaneous contact impulse solves are omitted. The surrogate
-can give a nonzero direction at a missed contact even when small perturbations leave the
-forward return flat. Costs involving fast rotations or changes of contact within an interval
-may need shorter intervals.
-
-The [solver validation report](SerialBackwardValidation.md) gives the finite-difference checks, supported contact regimes, and reproduction commands.
+The [validation report and support matrix](SerialBackwardValidation.md) cover the tested derivatives and the limits of the approximation.

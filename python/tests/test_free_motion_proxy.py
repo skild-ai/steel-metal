@@ -17,7 +17,7 @@ def test_free_root_uses_undamped_velocity_for_pose():
         eps = 0.001
         v[:, 4] = [0, eps, -eps]
         sim.set_state(q, v)
-        tape = sim.backward_proxy(free_motion=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         z = np.zeros_like(v)
         seed = z.copy()
@@ -73,7 +73,7 @@ def test_bounded_motor_and_gravity(target):
         sim.set_state(perturbed)
         # A remote probe allows native/MLX comparisons for the same contact-free step.
         tape = sim.backward_proxy(
-            [(0, (0, 0, 0), 0)], plane_height=-100.0, free_motion=True
+            [(0, (0, 0, 0), 0)], plane_height=-100.0
         )
         tape.step(1, target_pos=q + target)
         vel = sim.joint_qd.numpy()[:, 0].copy()
@@ -132,7 +132,7 @@ def test_joint_stop_transfers_pitch_to_parent(gap, beta):
         scene, 5, dt=dt, substeps=1, preset="newton", solve_mode="serial"
     ) as sim:
         sim.set_state(q, v)
-        tape = sim.backward_proxy(free_motion=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         recording = MLXRecording(tape)
         velocity = sim.joint_qd.numpy().copy()
@@ -182,7 +182,7 @@ def test_coaxial_chain_impulse_and_pullback(joints):
     with sm.Sim(
         scene, 6, dt=dt, substeps=1, preset="newton", solve_mode="serial"
     ) as sim:
-        tape = sim.backward_proxy(free_motion=True)
+        tape = sim.backward_proxy()
         tape.step(1, joint_torque=epsilon * np.concatenate((torques, -torques)))
         velocity = sim.joint_qd.numpy()
         signed = (velocity[:3] - velocity[3:]) / (2 * epsilon)

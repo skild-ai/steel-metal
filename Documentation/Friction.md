@@ -56,10 +56,10 @@ A positive minimum torsional patch radius on either collider enables resistance 
 | Serial Metal, immediate response | Supports touching contact groups, including a velocity pass. |
 | Serial or colored Metal, propagation response | Requires zero velocity iterations. A Newton export selecting propagation requires `contact_torsion_device=true`. Metal prepares these rows on the GPU. An explicit request for host preparation fails. |
 | Any Metal torsion solve | Requires fixed-normal Newton friction, positive solver iterations, interleaved rows, rigid contacts and no adhesion. |
-| Contact warm starting with torsion | Colored Metal warm-starts normal and sliding impulses. The spin impulse is solved from zero against the current patch load. Serial Metal requires warm starting off. |
-| Two movable links of the same articulation in colored mode | Not supported for an actual touching, frictional self-contact with a positive patch radius. Same-articulation contacts use dense rows, and the dense path raises for that step. Separated links can still grasp other objects. |
+| Contact warm starting with torsion | Serial and colored Metal support contact warm starting. The available spin budget follows the current patch load and sliding impulse. |
+| Two movable links of the same articulation in colored mode | Touching links use dense rows for same-articulation contact. A positive patch radius can damp their relative spin. |
 | CPU, or a scene containing only independent free bodies | Rejected. |
-| Mixed radii within one persistent friction patch | If a touching patch pools marked and unmarked shape pairs, its shared sliding load cannot be assigned to the marked pairs. The step raises. Give each participating pair a positive radius or use point friction. |
+| Mixed radii within one persistent friction patch | Marked and unmarked shape pairs can coexist. A loaded pair with a positive radius can damp spin in the presence of a zero-radius neighbor. |
 | Insufficient contact or constraint row capacity | With torsion active the checked step raises, even when overflow warnings are disabled. Incomplete contact loads cannot supply a valid spin budget. |
 | When a colored error is raised | The GPU reports these errors in a status word. Colored Metal reads it without waiting for the frame, like the capacity overflow flags: `ColoredSolver.step()` returns as soon as the frame is committed, and the first `step()` or `checkCapacity()` after the frame has run raises. With frames in flight that is one or more frames later. `advance(frames:substeps:dt:)`, and therefore the C and Python `step`, waits for each frame and raises on the frame itself. |
 

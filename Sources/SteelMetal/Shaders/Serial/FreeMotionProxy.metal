@@ -77,7 +77,9 @@ kernel void free_joint_solve(constant Config& c [[buffer(0)]],
                 mobility[d * N + j] = col[j];
         }
         slopes[i] = float4(k, 0, 0);
-        if (coord <= -2) {
+        if (coord <= INT_MIN + 2) {
+            slopes[i] = float4(0, 0, 1, -1);
+        } else if (coord <= -2) {
             // The pose uses the undamped velocity. Newton damps the stored root velocity afterwards.
             float4 material = bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6];
             float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
@@ -192,6 +194,53 @@ inline MotionDual inertia_dual(float4 r, float3 principal, float3 theta, MotionD
     float3 y = apply_inertia(r, principal, x.x);
     return {y, cross(theta, y) + apply_inertia(r, principal, x.d - cross(theta, x.x))};
 }
+// Ball rates use the parent joint frame. For a D6 the linear axes precede
+// an ordered product of rotations: each angular axis sees all prior angles.
+inline int general_count(FreeLink t) {
+    return t.type == 4 ? 3 : t.type / 128;
+}
+inline int general_linear(FreeLink t) {
+    return t.type == 4 ? 0 : (t.type / 16) % 8;
+}
+inline void general_motion(FreeLink t,
+                           int w,
+                           int dq,
+                           int dv,
+                           float3 parentTheta,
+                           device const packed_float3* S,
+                           device const float* vel,
+                           device const float* acceleration,
+                           thread float3& theta,
+                           thread float3& shift,
+                           thread MotionDual& ja,
+                           thread MotionDual& slide,
+                           thread MotionDual& angularAcc,
+                           thread MotionDual& slideAcc) {
+    for (int k = 0; k < general_count(t); k++) {
+        int d = t.dof + k, i = w * N + d;
+        bool angular = k >= general_linear(t);
+        MotionDual axis = moving_vector(S[2 * i + int(angular)], t.type == 4 ? parentTheta : theta);
+        MotionDual rate = vel[i] * axis;
+        if (dv == d)
+            rate.d += axis.x;
+        if (angular) {
+            if (t.type != 4)
+                angularAcc = angularAcc + mcross(ja, rate);
+            ja = ja + rate;
+            if (acceleration)
+                angularAcc = angularAcc + acceleration[i] * axis;
+            if (dq == d)
+                theta += axis.x;
+        } else {
+            slide = slide + rate;
+            if (acceleration)
+                slideAcc = slideAcc + acceleration[i] * axis;
+            if (dq == d)
+                shift += axis.x;
+        }
+    }
+}
+
 struct LinkMotion {
     float3 theta;
     MotionDual w, angular, linear, force, moment, arm, separation, axis;
@@ -234,7 +283,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         MotionDual alphaP = parent < 0 ? zero : b[parent].angular;
         MotionDual aP = parent < 0 ? zero : b[parent].linear;
         MotionDual ja = zero, angularAcc = zero, slide = zero, slideAcc = zero;
-        float3 theta = thetaP;
+        float3 theta = thetaP, shift = 0;
         MotionDual axis = zero;
         if (t.type == 3) {
             for (int k = 0; k < 3; ++k) {
@@ -247,6 +296,8 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                 angularAcc.x += ang * acceleration[base + 3 + k];
                 aP.x += lin * acceleration[base + k];
             }
+        } else if (t.type >= 4) {
+            general_motion(t, w, dq, dv, thetaP, S, vel, acceleration, theta, shift, ja, slide, angularAcc, slideAcc);
         } else if (t.type == 1 || t.type == 0) {
             axis = moving_vector(S[2 * base + (t.type == 1)], thetaP);
             MotionDual rate = vel[base] * axis;
@@ -267,7 +318,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         MotionDual sep = zero;
         if (t.type != 3) {
             float3 r = comWorld[body].xyz - (parent < 0 ? float3(0) : comWorld[w * c.bodies + tree[parent].child].xyz);
-            sep = {r, cross(thetaP, r - arm.x) + arm.d};
+            sep = {r, cross(thetaP, r - arm.x) + arm.d + shift};
             if (t.type == 0 && dq == d)
                 sep.d += axis.x;
         }
@@ -304,6 +355,15 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                 result[d + k] = dot(float3(S[2 * (w * N + d + k)]), s.force.d);
                 result[d + 3 + k] = dot(float3(S[2 * (w * N + d + 3 + k) + 1]), s.moment.d);
             }
+        } else if (t.type >= 4) {
+            float3 parentTheta = t.parent < 0 ? float3(0) : b[t.parent].theta, theta = parentTheta;
+            for (int k = 0; k < general_count(t); k++) {
+                bool angular = k >= general_linear(t);
+                MotionDual axis = moving_vector(S[2 * (w * N + d + k) + int(angular)], theta);
+                result[d + k] = mdot(axis, angular ? s.moment + mcross(s.arm, s.force) : s.force);
+                if (t.type != 4 && angular && dq == d + k)
+                    theta += axis.x;
+            }
         } else if (t.type == 1) {
             result[d] = mdot(s.axis, s.moment + mcross(s.arm, s.force));
         } else if (t.type == 0)
@@ -323,7 +383,8 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
                                device const float* velocity [[buffer(2)]],
                                device float4* active [[buffer(3)]],
                                uint i [[thread_position_in_grid]]) {
-    if (i >= c.worlds * N || coord[i] > -2 || (-2 - coord[i]) % 6 != 3)
+    if (i >= c.worlds * N
+        || (coord[i] != INT_MIN && (coord[i] <= INT_MIN + 2 || coord[i] > -2 || (-2 - coord[i]) % 6 != 3)))
         return;
     float3 omega = float3(velocity[i], velocity[i + 1], velocity[i + 2]);
     float4 delta = normalize(float4(0.5f * c.dt * omega, 1));

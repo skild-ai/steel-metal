@@ -42,7 +42,7 @@ def test_two_floating_roots_after_fixed_arm():
                 q[row, qc : qc + 4] = mul(unit_quat(sign * eps * pose_axis), reference)
                 v[row + 2, vc : vc + 3] += sign * eps * rate_axis
         sim.set_state(q, v)
-        tape = sim.backward_proxy(free_motion=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         import mlx.core as mx
         from steel_metal.proxy_mlx import MLXRecording
@@ -98,7 +98,7 @@ def finite_difference_velocity(scene, pose, velocity, directions, output, **opti
             v[2 * i + 1] += eps * direction
             v[2 * i + 2] -= eps * direction
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         y = sim.joint_qd.numpy().copy()[:, output]
         seed = np.zeros_like(v)
@@ -238,7 +238,7 @@ def test_actuator_torque_through_tree(floating):
         sim.set_state(q, v)
         drive = np.zeros_like(v)
         drive[1, -1], drive[2, -1] = 0.02, -0.02
-        tape = sim.backward_proxy(free_motion=True)
+        tape = sim.backward_proxy()
         tape.step(1, joint_torque=drive)
         out = sim.joint_qd.numpy().copy()
         measured = (out[1] - out[2]) / 0.04
@@ -343,7 +343,7 @@ def test_torsion_pose_gradient_at_tilted_rotor():
             q[:, 3] += [0, eps, -eps]
             v = np.tile([0, 0, -0.8, 0, 2.0], (3, 1)).astype("f")
             sim.set_state(q, v)
-            tape = sim.backward_proxy(contact_geometry=True)
+            tape = sim.backward_proxy()
             tape.step(1)
             out = sim.joint_qd.numpy().copy()[:, 4]
             seed = np.zeros_like(v)

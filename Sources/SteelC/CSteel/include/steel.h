@@ -620,7 +620,7 @@ void steel_snapshot_destroy(steel_snapshot* snapshot);
 /* One reusable control-step tape. points_xyzw contains local center xyz and radius per link.
  * Terrain is center xyz followed by half-extents xyz for a box, or center.z for a plane. */
 typedef struct steel_proxy steel_proxy;
-steel_status steel_proxy_create(steel_sim* sim,
+steel_status steel_proxy_create_scene(steel_sim* sim,
                                 const int32_t* links,
                                 const float* points_xyzw,
                                 uint32_t count,
@@ -628,12 +628,10 @@ steel_status steel_proxy_create(steel_sim* sim,
                                 const float* terrain,
                                 float band,
                                 float friction,
-                                steel_proxy** out);
-steel_status steel_proxy_enable_free_motion(steel_proxy* proxy);
-steel_status steel_proxy_enable_contact_rows(steel_proxy* proxy);
-steel_status steel_proxy_enable_contact_geometry(steel_proxy* proxy);
-/* As above, also record the row response to gap and incident xyz for each of two supports. */
-steel_status steel_proxy_enable_support_modes(steel_proxy* proxy);
+                                int32_t finite_difference, steel_proxy** out);
+steel_status steel_proxy_anchor_points(steel_proxy* proxy, uint32_t* count);
+steel_status steel_proxy_anchor_lineage(steel_proxy* proxy, uint32_t count, uint64_t* generation, uint64_t* origins, int32_t* indices);
+steel_status steel_proxy_copy_anchor_derivatives(steel_proxy* proxy, uint32_t index, float* out, uint64_t count);
 /* Create a serial simulator with the contact probe kernels. The descriptor ABI is shared with steel_sim_create. */
 steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
 /* A scratch serial sim contains base nominal worlds and 8 signed replicas per support.
@@ -641,8 +639,7 @@ steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc*
 steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
 /* Retained pre-integration solver velocity; release with steel_proxy_release_buffer. */
 steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
-steel_status steel_proxy_set_contact_response_time(steel_proxy* proxy, float seconds);
-steel_status steel_proxy_step_sequence(steel_proxy* const* proxies, uint32_t count, double* gpu_seconds);
+steel_status steel_proxy_record_steps(steel_proxy* const* proxies, uint32_t count, int32_t held_interval, double* gpu_seconds);
 steel_status steel_proxy_step(steel_proxy* proxy, uint32_t substeps, double* gpu_seconds);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
@@ -658,7 +655,7 @@ steel_status steel_proxy_get_normal_impulses(steel_proxy* proxy, float* output, 
 steel_status steel_proxy_get_contact_row_capacity(steel_proxy* proxy, uint32_t* capacity);
 /* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer.
    Index 11: basis [worlds, 1 + capacity * (dofs + 1), 2]. Index 12: geometry [worlds, capacity, dofs].
-   Legacy indices 7 and 8 require capacity == dofs. */
+   Indices 13 and 14: birth tangent [worlds,points,6,dofs] and retained-anchor response [worlds,points,6,2,dofs]. */
 steel_status steel_proxy_recorded_buffer(steel_proxy* proxy, uint32_t index, void** buffer);
 void steel_proxy_release_buffer(void* buffer);
 void steel_proxy_destroy(steel_proxy* proxy);

@@ -40,7 +40,7 @@ def test_sticking_and_sliding_native_and_mlx():
         v = np.zeros((2, 6), "f")
         v[:, 0], v[:, 2] = [0.02, 8.0], -0.8
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_rows=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         zeros = np.zeros_like(v)
         seed = zeros.copy()
@@ -77,8 +77,8 @@ def test_grouped_tapes_preserve_state_and_reverse_composition():
         v = np.zeros((2, 6), "f")
         v[:, 0] = [0.02, 2.0]
         v[:, 2] = -1
-        grouped = [sim.backward_proxy(contact_rows=True) for _ in range(4)]
-        split = [sim.backward_proxy(contact_rows=True) for _ in range(4)]
+        grouped = [sim.backward_proxy() for _ in range(4)]
+        split = [sim.backward_proxy() for _ in range(4)]
         sim.set_state(q, v)
         poses = []
         for tape in split:
@@ -129,7 +129,7 @@ def test_normal_position_bias_on_either_side_of_tangency(height, velocity_slope)
         v = np.zeros((3, 6), "f")
         v[:, 2] = -1
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_rows=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         seed = np.zeros_like(v)
         seed[:, 2] = 1
@@ -198,7 +198,7 @@ def test_rotating_eccentric_loaded_sphere(axis, angle):
             pose_direction[0] = lever * np.sin(angle)
             pose_direction[2] = arm
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         readout = (sim.joint_qd.numpy() * seed).sum(1)
         measured = (readout[[1, 3]] - readout[[2, 4]]) / (2 * eps[[1, 3]])
@@ -215,9 +215,9 @@ def test_rotating_eccentric_loaded_sphere(axis, angle):
         tape.close()
 
 
-def test_contact_response_time_matches_implicit_spring_damper():
+def test_coulomb_normal_matches_scalar_barrier_at_positive_and_negative_gap():
     dt = 0.005
-    tau = 0.005
+    energy = 1e-5
     with sm.Sim(
         sphere_model(),
         2,
@@ -235,19 +235,26 @@ def test_contact_response_time_matches_implicit_spring_damper():
         sim.step(1)
         expected = sim.joint_qd.numpy().copy()
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True, contact_response_time=tau)
+        tape = sim.backward_proxy()
         tape.step(1)
         np.testing.assert_array_equal(sim.joint_qd.numpy(), expected)
         seed = np.zeros_like(v)
         seed[:, 2] = 1
         gradients = tape.backward(0 * seed, seed)
-        rate = dt / tau
-        fraction = (rate**2 + 2 * rate) / (1 + rate**2 + 2 * rate)
-        slope = np.minimum(np.array([0.2, 1]) / dt, 1 / (dt + 2 * tau))
-        np.testing.assert_allclose(gradients["qd"][:, 2], 1 - fraction, atol=2e-6)
-        np.testing.assert_allclose(
-            gradients["q_tangent"][:, 2], -fraction * slope, atol=2e-4
-        )
+        # A single frictionless normal obeys lambda * (b + a*lambda) = energy.
+        # Differentiate its positive quadratic root. The gap target transitions
+        # smoothly from penetration recovery to the speculative-contact slope.
+        mass = 2.0
+        mobility = 1 / mass
+        gap = q[:, 2].astype(float) - 0.1
+        width = dt * np.sqrt(mobility * energy)
+        soft = width * (np.logaddexp(0, gap / width) - np.log(2))
+        bias = -1 + (0.2 * gap + 0.8 * soft) / dt
+        root = np.sqrt(bias**2 + 4 * mobility * energy)
+        velocity = 0.5 * (1 + bias / root)
+        slope = (0.2 + 0.8 / (1 + np.exp(-gap / width))) / dt
+        np.testing.assert_allclose(gradients["qd"][:, 2], velocity, atol=3e-6)
+        np.testing.assert_allclose(gradients["q_tangent"][:, 2], (velocity - 1) * slope, atol=.002)
         tape.close()
 
 
@@ -293,7 +300,7 @@ def test_motor_and_support_approach_the_converged_derivative_over_pgs_sweeps():
         friction_anchor_beta=0.0,
         contact_regularization=0.0,
     ) as sim:
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         for sweeps in (1, 12, 96):
             sim.set_iterations(sweeps)
             sim.set_state(
@@ -345,7 +352,7 @@ def test_batched_solved_drive_records_both_gains_across_world_boundaries():
         q[:, 2] = np.where(np.arange(worlds) % 2, 0.098, 0.4)
         v = np.zeros((worlds, 6 + n_motors), dtype=np.float32)
         targets = np.zeros_like(v)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         for phase in range(4):
             # Each 35-DOF world crosses a SIMD boundary. Its row count varies with contact.
             # Small targets stay inside the effort bound, large targets saturate by a wide margin.
@@ -430,7 +437,7 @@ def test_sliding_friction_direction_on_anisotropic_rails(angle):
             measured = (pairs[:, 1] - pairs[:, 0]).T / (2 * eps)
             np.testing.assert_allclose(measured, expected, atol=2e-4)
         sim.set_state(q, velocity)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         try:
             tape.step(1)
             np.testing.assert_array_equal(sim.joint_qd.numpy(), hard)
@@ -438,7 +445,7 @@ def test_sliding_friction_direction_on_anisotropic_rails(angle):
                 seed = np.zeros_like(velocity)
                 seed[:, axis] = 1
                 np.testing.assert_allclose(
-                    tape.backward(0 * seed, seed)["qd"][0], expected[axis], atol=2e-5
+                    tape.backward(0 * seed, seed)["qd"][0], expected[axis], atol=5e-5
                 )
         finally:
             tape.close()

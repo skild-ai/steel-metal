@@ -1,29 +1,43 @@
 # Serial backward validation
 
-The native Metal solver identifies each floating root from its joint and DOF layout. Its normalized quaternion step uses the angular velocity supplied to the pose integrator. The velocity output uses its own damping derivative. The same recorded step feeds the native and MLX pullbacks.
-
-A world's articulated mass factor is block diagonal before contact. A contact row can span two blocks and send a gradient to both robots through the payload. Newton rolling uses a two-axis impulse disk. Free-body spin uses a scalar bound proportional to the supporting normal impulse. Articulated patch torsion also differentiates the part of the friction budget spent on tangential impulses.
+The default serial pullback uses the current articulated state and a scene-derived contact manifold. The configured hard solver supplies every forward trajectory. A separate detector can expand the candidate gap without changing the collision thickness, hard rows or warm-start history. The backward solve combines one normal and two Coulomb tangent impulses per witness, with off-diagonal coupling between witnesses and between articulations. A world with active rolling, spin or torsion rows uses the extended hard-row derivative to include its angular impulse budget.
 
 ## Backward support matrix
 
-The table describes gradients with respect to the incoming pose tangent, velocity, drive targets and applied joint torque. **Supported** means the listed direction has a numerical or closed-form test. **Partial** names the approximation or missing direction. **Unsupported** means this implementation does not supply the derivative, even if the forward scene runs. Coverage depends on the contact feature. A box resting on one face and a box tipping onto another edge have different pose derivatives.
+| Quantity | Scope and evidence |
+|---|---|
+| Rigid articulation and drives | Fixed, revolute, prismatic, ball, ordered D6 and floating-root joints in Newton semi-implicit trees. Tests cover a ball pendulum, a mixed-axis D6 pendulum, multiple floating roots, quadrupeds, scalar motor saturation and position stops. Kinetic-flow scalar trees with constant mass support the tested prismatic chains and single-axis rotors. |
+| Isolated anisotropic floating body | The tape uses the continuous gyroscopic differential. Short signed tests cover a moderately spinning rectangular box in air and in contact. The separate nonlinear Cayley microsteps in the hard gyroscopic solve are approximated at larger rates. |
+| Two moving endpoints | A single generalized contact Jacobian includes both endpoints. Tests exercise parallel and oblique rails, sibling links, two arms and a shared payload. Sphere, box, capsule, cylinder, cone, ellipsoid and convex-hull faces have signed tests in selected directions. |
+| Touchdown and near misses | A smooth normal response uses the signed gap and incident velocity inside the query band. Tests cover approach and separation, a remote sphere, and opposite sides of a box edge with no user-authored probe. A scalar frictionless test differentiates the positive root of the barrier equation independently. |
+| Friction, redundant supports and normal regularization | The two tangent impulses share a Coulomb disk conditional on the normal impulse. All simultaneous supports interact through the articulated mass. The captured hard normal regularizer respects the forward hard-target flag. Tests cover load sharing, sticking, sliding, anisotropic rails and friction edits in individual worlds. |
+| Angular friction | When rolling, spin or patch torsion is active, the selected hard-row derivative covers the whole world to preserve shared load and friction budgets. Tests cover both rotation signs and stick/slide. In such a world the extended-row derivative has no pre-contact response for an absent row. |
+| Persistent anchors | Fresh anchors have zero displacement derivative. A retained anchor differentiates both current material motion and the two body-local points at its recorded birth. The sequence VJP accumulates those contributions at the birth state. Tested before and after anchor creation at two perturbation widths, with a warmed simulator, partial-world reset and native/MLX agreement. Feature reassignment, hard two-sample patch resampling and normal transport at a changing contact frame are approximate. |
+| Geometry | The shadow detector supplies each actual surface witness. The pose derivative includes articulated witness velocity and material levers on the captured feature. General derivatives of moving normals, changing closest points, mesh feature switches and changes of candidate membership are incomplete. |
+| Impulse losses | Per-link hard impulses are apportioned to authored sites, with a local sphere/plane or sphere/box derivative for the readout. State losses use the coupled scene derivative. |
+| Optional contact finite differences | A dedicated hard-Steel scratch batch measures vertical gap and three incoming velocity directions per support. Raw columns support one or two links on stationary geometry. The MLX replacement supports two equally sampled links on horizontal ground and subtracts the corresponding analytic columns once. |
+| Other solver features | Nonlinear kinetic-flow integration, non-root free joints, prescription, passive material and joint friction, closure/mimic sensitivities, restitution, adhesion, changed regularization parameters and a separate impact-velocity pass lack complete derivatives. The tape approximates a converged response; a deliberately short PGS solve may have a different local slope. |
+| Backend and size | Serial Metal. Each world's dense contact solve uses quadratic preparation storage in its candidate count and a device-capacity check. The tape discards Newton scratch after recording. Forward-only simulators allocate row observations when first needed. |
 
-| Scene or quantity | Status | What the backward pass computes |
-|---|---|---|
-| Serial Newton trees with fixed, revolute and prismatic links, and floating roots | **Supported** | One semi-implicit physics step per tape. Articulated mass, gravity, velocity bias, scalar motor and position-stop branches, free-root quaternion integration and post-step root damping. Tested on arms, a quadruped and multiple floating roots. |
-| Contacts between moving articulations or sibling links | **Supported on a fixed branch** | Both endpoint Jacobians enter the same solve. Tests include two arms pushing a payload, contact between sibling links of one tree, and two translating bodies in oblique world coordinates. The translating-body test checks incoming position and speed against signed Steel steps for a box contacting a second box, capsule, cylinder, cone, ellipsoid or convex hull. |
-| Persistent planar face, floor, wall or incline | **Supported for the tested directions** | Normal relative speed, penetration bias and reaction on a stable feature. A centered sphere on an inclined box checks that rotating the sphere leaves its normal reaction unchanged. Non-spherical witnesses use the captured material lever. |
-| Surface friction, rolling and spin | **Supported on the selected branch** | Stick, slide, transverse sliding response and normal-to-friction coupling. Two moving boxes test tangential momentum transfer in stick and slip. Other fixtures cover both rolling directions, free spin and articulated torsion with a positive remaining budget. Near a stick/slip transition, the finite response depends on perturbation size. |
-| Persistent friction anchors | **Partial** | For a retained, sticking Newton anchor, the tangent target differentiates relative displacement at fixed previous history. A fresh anchor has zero position stiffness. Anchor selection, resampling, normal transport and the previous step’s stored state have no adjoint. |
-| Multiple contact points and softened normals | **Partial** | The tape uses the forward row budget, including cases with more accepted rows than DOFs. Ordinary position-pass normals use Steel’s regularization and hard-target flag. A positive `contact_response_time` softens each normal. Multiple loaded witnesses on one patch can therefore increase its effective stiffness. Tangential and angular rows keep their own laws. |
-| Curved surfaces, edges, corners and mixed-radius compounds | **Partial for emitted rows** | Velocity projection can use emitted rows. Pose derivatives hold the normal, tangent frame and feature identity fixed. Changes of closest point, rolling directions on curved surfaces, depth-dependent midpoint shifts and feature switches have no full geometry derivative. |
-| Detector misses, impact and optional solver passes | **Unsupported by the analytic row solve** | Absent or unloaded rows contribute zero. Restitution, a separate velocity pass, exhausted patch-budget reprojection, adhesion, closure constraints and configuration-dependent changes in the regularizer have no complete pullback. The row solve differentiates a converged branch. A short PGS run can produce a different slope. |
-| Per-site impulse losses and interval probes | **Partial** | The hard link load is apportioned to the caller’s sites. The incoming-velocity and gap sensitivities use the local sphere/plane or sphere/axis-aligned-box proxy. Differentiating the exact impulse distribution of a coupled stack is unsupported. The interval proxy can supply a near-miss signal inside its band. |
-| Contact-only signed finite differences | **Supported in a restricted mode** | One moving tree of up to 64 DOFs against stationary terrain. Each of one or two links has eight signed lanes for vertical displacement and incident world x/y/z speed. The MLX replacement requires two equally sampled links on a horizontal plane. Multiple samples on a link use the mean point Jacobian, so heel/toe and other off-center rotations are approximate. Perturbations across a detector switch give a width-dependent secant. |
-| Triangle meshes and sampled heightfields | **Unsupported as terrain geometry in this revision** | The Python collision path supports terrain represented as convex pieces. Derivatives of mesh vertices, triangle feature selection and height samples are unavailable. |
-| Other joints, solvers and gradient inputs | **Unsupported by the detailed analytic mode** | Ball/D6 joint dynamics, prescribed motion, passive springs and dry joint friction, independent speed caps, and the isolated anisotropic free-body gyroscopic solve. No gradients with respect to scene geometry, mass, friction coefficients or timestep. Colored and CPU solvers have no recording API here. |
+The default requires no G1 asset, foot list, plane height or actor. Capturing a hard interval preserves its contact cadence. NumPy and MLX sequence pullbacks both resolve retained anchor cotangents against their birth tapes. The Python API gives the [usage examples](PythonAPI.md#serial-backward-proxy).
 
-`contact_geometry=True` enables the free-motion and solved-row paths. The native and MLX pullbacks cover all supported trees in a replica. The optional `MLXRecording.grouped_root()` view exposes just the quaternion of the first moving articulation when its root is free.
+## Current short tests
+
+The release build passed the same 97 Python backward, finite-difference, MLX and packaging tests in both serial configurations. The second run enabled cooperative forward dynamics and precomputed collision pairs. In a two-world G1 smoke test, the default found eight sole witnesses in each world at each of four 5 ms substeps, produced finite pullbacks and reproduced every hard position and velocity bit for bit. This is a short numerical check. Policy results for earlier implementations appear below.
+
+The planted-box fixture distinguishes two experiments that the old one-step composition treated alike. Translating the box before its friction anchor forms translates the anchor with it. Translating the box after contact creates a restoring friction velocity. Steel's hard slopes agreed at perturbation widths of ±25 and ±50 µm. The table reports the derivative of horizontal velocity with respect to initial horizontal displacement in s⁻¹.
+
+| Steps after anchor formation | Hard, moved before birth | Default, moved before birth | Hard, moved after birth | Default, moved after birth |
+|---:|---:|---:|---:|---:|
+| 1 | 0 | 0 | −40.00 | −39.76 |
+| 2 | 0 | 0.0000038 | −32.00 | −32.10 |
+| 3 | 0 | 0.0000019 | −25.60 | −25.67 |
+
+Additional fixtures cover approaching and separating spheres, a box edge, anisotropic spin, ball and D6 pendulums, global yaw before contact formation, a masked world reset, and NumPy/MLX sequence agreement. [Short scene tests](../python/tests/test_scene_contact_blocks.py)
+
+## Historical experiments
+
+The experiments below used the methods and parameter settings named in each table. The previous eight-sphere G1 prototype used 0.01 J per foot. It did not use the generalized scene detector or this anchor-history adjoint. Its policy returns and timings do not measure the current implementation.
 
 ## G1 contact audit
 
@@ -70,10 +84,6 @@ The analytic and 3×3 passes took 556 and 626 ms per complete update on M5, with
 
 Increasing the FD width reduced the largest observed gap-to-pelvis-vertical-speed slope from 752 to 88 s⁻¹. The two widths gave similar mean policy returns. Replaying the old row smoothing with expanded storage found at most 23 accepted rows in any G1 substep, below the previous 35-row cap. The separate low-DOF regression exercises the overflow.
 
-### Persistent-anchor history across substeps
-
-At 5 ms with anchor coefficient 0.2, nudging a planted box sideways **after** it stores an anchor gives horizontal-velocity slopes of −40, −32 and −25.6 s⁻¹ on the next three steps. The analytic pullback matches signed hard-Steel perturbations at ±25 and ±50 µm. Translating the box **before** contact creates the anchor at the translated point. Hard Steel then measures zero on all three steps. Composing pose-and-velocity tapes with fixed previous anchor state still gives −40, −32 and −25.6 s⁻¹. A rollout derivative needs to propagate the stored anchor through its creation and retention to recover translation invariance.
-
 ## Contact finite differences
 
 The GPU unit tests compare scratch lanes to independently perturbed hard Steel worlds. They sweep the default detector and touchdown at two perturbation widths, check the closed-form sticking and sliding sphere response, and exercise two-support load transfer, bounded drives, persistent friction history, and a moving tree on imported fixed terrain. The nominal position and velocity are compared bit for bit.
@@ -114,9 +124,9 @@ swift build -c release --product SteelC -j 1
 export STEEL_METAL_LIB="$PWD/.build/release/libSteelC.dylib"
 export STEEL_METAL_RESOURCES="$PWD/.build/release"
 export PYTHONPATH="$PWD/python"
-python -m pytest -q python/tests/test_*proxy.py python/tests/test_general_backward.py python/tests/test_contact_fd.py python/tests/test_contact_branches.py
+python -m pytest -q python/tests/test_*proxy.py python/tests/test_general_backward.py python/tests/test_contact_fd.py python/tests/test_contact_branches.py python/tests/test_scene_contact_blocks.py
 ```
 
-Use `sim.backward_proxy(contact_geometry=True)` for the analytic one-substep path with active contacts. Pass pose tangents directly to the tape. An older G1 adapter that transports quaternion gradients itself must disable its extra correction when paired with this solver.
+Use `sim.backward_proxy()` for the scene contact pullback. Pass pose tangents directly to the tape. An older G1 adapter that transports quaternion gradients itself must disable its extra correction when paired with this solver.
 
-The contact derivative is local to a fixed witness and stick/slip branch. The joint reprojection when a multi-contact torsion budget is exhausted, moving contact normals, and the isolated anisotropic rigid-body gyroscopic solve remain outside this coverage. The fixtures validate local derivatives independently of policy training. [Articulation fixtures](../python/tests/test_general_backward.py) · [Contact branch and shape fixtures](../python/tests/test_contact_branches.py) · [Contact finite differences](../python/tests/test_contact_fd.py)
+The shape and anchor tests exercise the public default. The separate FD suite checks signed probe lanes and replacement of their analytic responses. [Scene contacts and anchor history](../python/tests/test_scene_contact_blocks.py) · [Articulation fixtures](../python/tests/test_general_backward.py) · [Contact branch and shape fixtures](../python/tests/test_contact_branches.py) · [Contact finite differences](../python/tests/test_contact_fd.py)

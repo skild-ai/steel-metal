@@ -65,7 +65,7 @@ def test_impulse_seed_bypasses_state_projection_and_matches_signed_impulses():
         sim.set_state(
             np.full((3, 1), 0.099, "f"), np.array([[-1], [-1 + eps], [-1 - eps]], "f")
         )
-        tape = sim.backward_proxy([("foot", (0, 0, 0), radius)], contact_rows=True)
+        tape = sim.backward_proxy([("foot", (0, 0, 0), radius)])
         tape.step(1)
         seed = np.zeros((3, 1), "f")
         impulses = tape.normal_impulses[:, 0]
@@ -83,14 +83,6 @@ def test_impulse_seed_bypasses_state_projection_and_matches_signed_impulses():
         impulse = mx.broadcast_to(mx.array([0.0, 0.0, 1.0]), (3, 1, 3))
         vector = recording.backward(v, v, v, impulse)
         np.testing.assert_allclose(np.asarray(vector[1, 0, 0]), signed, atol=0.002)
-        correction = np.zeros((3, 1, 3, 4), "f")
-        correction[:, 0, 2, 2] = 0.375
-        corrected = recording.backward(
-            v, v, v, impulse, contact_delta=mx.array(correction)
-        )
-        np.testing.assert_allclose(
-            np.asarray(corrected[1] - vector[1]), 0.375, atol=1e-6
-        )
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -113,34 +105,35 @@ def test_soft_redundant_normals_preserve_sticking_friction(reverse):
         q = np.tile([0, 0.099], (2, 1)).astype("f")
         v = np.array([[0.002, -0.6], [-0.002, -0.6]], "f")
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True, contact_response_time=DT)
+        tape = sim.backward_proxy()
         tape.step(1)
         rec = MLXRecording(tape)
         counts = np.asarray(rec.buffers[7])[:, 0, 0]
-        np.testing.assert_array_equal(counts, 4)
+        np.testing.assert_array_equal(counts, 9)  # Three coupled 3-component witnesses.
         zeros = np.zeros_like(v)
-        for axis, expected in [(0, 0), (1, 4 / 13)]:
+        for axis, expected in [(0, 0), (1, 0.25)]:
             seed = np.zeros_like(v)
             seed[:, axis] = 1
             native = tape.backward(zeros, seed)["qd"]
             mlx = rec.backward(
                 mx.array(zeros), mx.array(seed), mx.zeros((2, 0)), mx.zeros((2, 0, 3))
             )
-            # Each normal has alpha / mobility = 1 + 1/3. Three in parallel give 4/13.
-            np.testing.assert_allclose(native[:, axis], expected, atol=2e-5)
+            # Each normal has alpha / mobility = 1. Three equal supports in parallel give 1/4.
+            # The cone interior has finite tangential compliance. Use the
+            # same absolute error budget as a 0.2 mm/s velocity perturbation.
+            np.testing.assert_allclose(native[:, axis], expected, atol=2e-4)
             np.testing.assert_allclose(np.asarray(mlx[1]), native, atol=2e-6)
 
 
 @pytest.mark.parametrize("beta", [0.0, 0.2])
-@pytest.mark.parametrize("tau", [0.0, DT])
-def test_loaded_anchor_with_identical_history(beta, tau):
+def test_loaded_anchor_with_identical_history(beta):
     model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
     offsets = np.array([0, 0.00005, -0.00005, 0.000025, -0.000025], "f")
     with simulator(model, len(offsets), friction_anchor_beta=beta) as sim:
         sim.set_state(
             np.tile([0, 0.09995], (len(offsets), 1)), np.zeros((len(offsets), 2))
         )
-        tape = sim.backward_proxy(contact_geometry=True, contact_response_time=tau)
+        tape = sim.backward_proxy()
         seed = np.zeros((len(offsets), 2), "f")
         seed[:, 0] = 1
         tape.step(1)
@@ -161,7 +154,12 @@ def test_loaded_anchor_with_identical_history(beta, tau):
         np.testing.assert_allclose(
             grad["q_tangent"][0, 0], measured, rtol=0.012, atol=0.04
         )
-        np.testing.assert_allclose(grad["qd"][0, 0], 0, atol=1e-5)
+        # The interior Coulomb law retains a small positive mobility in stick.
+        # Perturbing the anchor target must give the complementary part of the
+        # incident-velocity response from exactly the same impulse derivative.
+        mobility = grad["qd"][0, 0]
+        assert 0 <= mobility < 0.01
+        np.testing.assert_allclose(grad["q_tangent"][0, 0], -(beta / DT) * (1 - mobility), atol=2e-4)
 
 
 @pytest.mark.parametrize(
@@ -236,7 +234,7 @@ def test_two_moving_shapes_on_oblique_rails(shape, same_tree):
             sim.step(1)
             hard = sim.joint_q.numpy().copy(), sim.joint_qd.numpy().copy()
             sim.set_state(q, v)
-            tape = sim.backward_proxy(contact_geometry=True)
+            tape = sim.backward_proxy()
             tape.step(1)
             for actual, expected in zip((sim.joint_q, sim.joint_qd), hard, strict=True):
                 np.testing.assert_array_equal(
@@ -296,7 +294,7 @@ def test_centered_sphere_on_inclined_box_has_no_orientation_stiffness():
         v = np.zeros((len(q), 6), dtype="f")
         v[:, :3] = -normal
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         velocity = sim.joint_qd.numpy()
         assert np.max(np.abs(velocity[:, :3] @ normal)) < 0.001
@@ -336,7 +334,7 @@ def test_normal_regularization_applies_only_to_non_hard_targets(
     v[4, 0] -= 0.01
     with simulator(model, 5, contact_regularization=0.5) as sim:
         sim.set_state(q, v)
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         hard = sim.joint_qd.numpy()[:, 0]
         signed_q = (hard[1] - hard[2]) / (q[1, 0] - q[2, 0])
@@ -382,7 +380,7 @@ def test_box_patch_transfers_tangential_momentum_between_moving_trees(
     q = np.zeros((len(widths), 4), dtype="f")
     v0 = np.array([0.8, tangent_speed, -0.2, 0], dtype="f")
     with simulator(model, len(q), friction_anchor_beta=0.2) as sim:
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         for axis, expected in enumerate((0.4, 0.0) if sliding else (0.0, 0.4)):
             v = np.tile(v0, (len(q), 1))
             v[:, axis] += widths
@@ -414,10 +412,10 @@ def test_single_row_budget_single_world_mlx_tape():
     )
     with simulator(model, 1, max_rows_per_world=1) as sim:
         sim.set_state([[1]], [[0]])
-        tape = sim.backward_proxy(contact_geometry=True)
+        tape = sim.backward_proxy()
         tape.step(1)
         rec = MLXRecording(tape)
-        assert rec.buffers[7].shape == (1, 3, 2)
+        assert rec.buffers[7].shape == (1, 1 + 3 * (1 + 1), 2)
         seed = mx.ones((1, 1))
         vjp = rec.backward(0 * seed, seed, mx.zeros((1, 0)), mx.zeros((1, 0, 3)))
         np.testing.assert_allclose(

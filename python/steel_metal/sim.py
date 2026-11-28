@@ -813,20 +813,14 @@ class Sim:
         box=None,
         band=0.04,
         friction=0.8,
-        free_motion=False,
-        contact_rows=False,
-        contact_geometry=False,
-        contact_response_time=0.0,
-        support_modes=False,
+        finite_difference=False,
     ):
-        """Make a reusable serial GPU tape. Probes are (link, local xyz, radius).
-        Supply an axis-aligned box as (center, half_extents), or a horizontal plane height.
-        free_motion=True records a one-substep articulated inverse-dynamics derivative.
-        contact_rows=True includes free motion and differentiates loaded normal and friction rows.
-        contact_geometry=True also differentiates the loaded inertia and moving witness lever arms.
-        support_modes=True also records analytic columns for two equally sampled support links.
-        A positive contact_response_time in seconds uses a critically damped contact derivative.
-        Contact probes require observables=("contact_f",). See BackwardProxy.backward.
+        """Record the serial articulated and coupled Coulomb contact pullback.
+
+        Scene geometry supplies the contact witnesses. Optional (link, point,
+        radius) probes expose impulse losses and the two-support finite-difference
+        correction. Witness storage is allocated on demand.
+        finite_difference=True prepares the columns used by ContactProbeBatch.
         """
         from .backward_proxy import BackwardProxy
 
@@ -837,11 +831,7 @@ class Sim:
             box,
             band,
             friction,
-            free_motion,
-            contact_rows,
-            contact_geometry,
-            contact_response_time,
-            support_modes,
+            finite_difference=finite_difference,
         )
 
     @property

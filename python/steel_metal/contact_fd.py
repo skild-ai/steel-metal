@@ -76,7 +76,7 @@ class ContactProbeBatch:
         """Return measured minus analytic columns for the matching nominal substep."""
         if not tape.support_modes or tape._interval != 1:
             raise ValueError(
-                "expected a one-substep nominal recording with support_modes=True"
+                "expected a one-substep nominal recording with finite_difference=True"
             )
         if (
             tape._support_links != self.supports

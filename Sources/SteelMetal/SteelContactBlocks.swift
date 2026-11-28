@@ -1,0 +1,123 @@
+import Metal
+import simd
+import SteelCore
+
+/// Material anchors belong to the differentiated contact model. Their origin
+/// is a specific input state and witness, even when a tape is reused.
+package struct SteelContactAnchorKey: Hashable {
+    let world, a, b, feature: Int32
+}
+package struct SteelContactAnchor {
+    let localA, localB, normal: SIMD3<Float>
+    let generation: UInt64
+    let ordinal: Int
+}
+public final class SteelContactAnchorHistory {
+    var contacts: [SteelContactAnchorKey: SteelContactAnchor] = [:]
+    public init() {}
+    var generation: UInt64 = 0
+    var expectedStep: UInt64?
+    /// Invalidate all worlds, or only those explicitly selected by the mask.
+    public func invalidate(_ mask: [Bool]? = nil) {
+        generation += 1
+        guard let mask else {
+            contacts.removeAll()
+            expectedStep = nil
+            return
+        }
+        contacts = contacts.filter {
+            let world = Int($0.key.world)
+            return !mask.indices.contains(world) || !mask[world]
+        }
+    }
+}
+
+struct SteelBlockSite {
+    var key = SIMD4<Int32>.zero, ids = SIMD4<Int32>.zero
+    var a = SIMD4<Float>.zero, b = SIMD4<Float>.zero, normal = SIMD4<Float>.zero
+    var radii = SIMD4<Float>.zero
+    var anchorA = SIMD4<Float>.zero, anchorB = SIMD4<Float>.zero, offset = SIMD4<Float>.zero,
+        settings = SIMD4<Float>(1, 0, 0, 0)
+}
+struct SteelBlockLayout {
+    var points, slots: UInt32
+    var beta, dt: Float
+    var sharedNormal, sharedTangent: UInt32
+}
+
+struct SteelContactBlockKernels {
+    let witnesses, incident, responses, solve, anchorStatus: MTLComputePipelineState
+    let historyKernel, modeKernel, velocityColumns: MTLComputePipelineState
+    let overlay: MTLComputePipelineState?
+
+    init(solver: SteelMetalSolver, library: MTLLibrary) throws {
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let f = library.makeFunction(name: name) else {
+                throw SteelConfigurationError.unsupported("missing " + name)
+            }
+            return try solver.device.makeLabeledPipeline(f)
+        }
+        overlay =
+            solver.supportsFreeAngularMaterials || solver.articulatedTorsionK != nil
+            ? try pipeline("block_extended_rows") : nil
+        historyKernel = try pipeline("block_anchor_response")
+        modeKernel = try pipeline("block_support_modes")
+        velocityColumns = try pipeline("block_velocity_columns")
+        anchorStatus = try pipeline("block_anchor_status")
+        witnesses = try pipeline("block_witnesses")
+        incident = try pipeline("block_incident")
+        responses = try pipeline("block_responses")
+        solve = try pipeline("block_coulomb")
+    }
+}
+
+final class SteelContactBlocks {
+    let kernels: SteelContactBlockKernels
+    let sites, basis, geometry, birth, incidentVelocity, bias, errors, status, anchorResponse: MTLBuffer
+    var scratch: MTLBuffer?
+    let generation: UInt64
+    let keys: [SteelContactAnchorKey?]
+    var lineage: [SteelContactAnchor?]
+    let current: [SteelContactAnchor?]
+    let layout: SteelBlockLayout
+    init(
+        solver: SteelMetalSolver, library: MTLLibrary, sites values: [SteelBlockSite],
+        keys: [SteelContactAnchorKey?], current: [SteelContactAnchor?], lineage: [SteelContactAnchor?],
+        generation: UInt64, points: Int, dt: Float
+    ) throws {
+        let w = solver.model.worldCount, n = solver.model.dofCount / w, k = 3 * points
+        self.keys = keys
+        self.current = current
+        self.lineage = lineage
+        self.generation = generation
+        if let cached = solver.blockKernels {
+            kernels = cached
+        } else {
+            kernels = try SteelContactBlockKernels(solver: solver, library: library)
+            solver.blockKernels = kernels
+        }
+        let extended = kernels.overlay != nil
+        let capacity = extended ? max(k, solver.maxRows) : k
+        layout = SteelBlockLayout(
+            points: UInt32(points), slots: UInt32(capacity), beta: solver.options.beta, dt: dt,
+            sharedNormal: solver.options.contactSharedAnchor ? 1 : 0,
+            sharedTangent: solver.options.contactSharedAnchor || solver.options.contactFrictionSharedAnchor ? 1 : 0)
+        func allocate(_ count: Int, _ stride: Int) throws -> MTLBuffer {
+            guard count <= Int(UInt32.max), count <= solver.device.maxBufferLength / stride,
+                let buffer = solver.device.makeBuffer(length: max(16, count * stride), options: .storageModeShared)
+            else { throw SteelConfigurationError.unsupported("conditional contact workspace exceeds device capacity") }
+            return buffer
+        }
+        anchorResponse = try allocate(w * points * 12 * n, 4)
+        basis = try allocate(w * (1 + capacity * (n + 1)), 8)
+        geometry = try allocate(w * capacity * n, 4)
+        sites = try allocate(values.count, MemoryLayout<SteelBlockSite>.stride)
+        birth = try allocate(w * points * 6 * n, 4)
+        incidentVelocity = try allocate(w * n, 4)
+        bias = try allocate(w * k, 4)
+        scratch = try allocate(w * (2 * k * k + 10 * k), 4)
+        errors = try allocate(w, 4)
+        status = try allocate(w * points, 4)
+        values.withUnsafeBytes { if let base = $0.baseAddress { memcpy(sites.contents(), base, $0.count) } }
+    }
+}
