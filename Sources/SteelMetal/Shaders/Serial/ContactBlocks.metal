@@ -9,6 +9,7 @@ struct BlockSite {
     float4 radii;            // sphere radii for the material lever, per endpoint
     float4 anchorA, anchorB; // material points in body frames
     float4 offset;           // hard tangential displacement and normal compliance
+    float4 warm;             // matched hard impulse in witness coordinates; w marks an emitted normal
     float4 settings;         // energy per witness, anchor coefficient / dt
 };
 struct BlockLayout {
@@ -194,414 +195,465 @@ kernel void block_responses(constant Config& c [[buffer(0)]],
     bias[id] = incoming + offset;
 }
 
-// Diagonal preconditioning in both slip directions. At the root
-// x_t = v_t - a * lambda_t and the physical friction law is unchanged.
-inline float block_shift(int K, device const float* W, int i) {
-    int base = i - i % 3;
-    if (i == base)
-        return W[i * K + i];
-    return max(1.e-9f, .5f * (W[(base + 1) * K + base + 1] + W[(base + 2) * K + base + 2]));
+// The normal impulse n and normal slack s satisfy n*s=e. For the
+// conditional disk of radius r=mu*n, the primal cone (r,t) and dual
+// cone (eta,v_t) satisfy (r*eta+t·v_t, r*v_t+eta*t)=(2e,0).
+// Keeping the dual cone scalar independent avoids division by the vanishing
+// slack at a sliding contact. Each Newton step eliminates it locally.
+inline void contact_barrier(threadgroup float*) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 }
-// Local impulse and its three input derivatives, shared by both dense solve
-// layouts.
-template <typename Derivatives>
-inline float3 block_site_impulse(BlockSite site,
-                                 float normalMobility,
-                                 float normalSpeed,
-                                 float2 u,
-                                 float energyScale,
-                                 float muScale,
-                                 bool shifted,
-                                 float tangentShift,
-                                 Derivatives d) {
-    float mu = site.normal.w * muScale, e = site.settings.x * energyScale;
-    float a = max(normalMobility, 1.e-9f), root = length(float2(normalSpeed, 2 * sqrt(a * e)));
-    float n = normalSpeed < 0 ? (root - normalSpeed) / (2 * a) : 2 * e / (root + normalSpeed);
-    if (!site.ids.w || normalMobility < 1.e-10f)
-        n = 0;
-    float dn = -n / root, r = mu * n;
-    float h;
-    if (shifted) {
-        float speed = length(u), tang = tangentShift;
-        float2 unit = speed > 0 ? u / speed : float2(0);
-        float across = 0.f, along = 0.f, dr = 0.f;
-        if (r > 0) {
-            // z=|lambda_t|/r. The monotone speed law is
-            // speed = a*r*z + (2e/r)*z/(1-z*z), 0 <= z < 1.
-            float ar = tang * r, tau = 2 * e / r, lo = 0, hi = 1;
-            float z = min(1.f, speed / (ar + tau));
-            for (int k = 0; k < 32; k++) {
-                float c = (1 - z) * (1 + z), d = ar * z - speed;
-                float f = d * c + tau * z, df = ar * c - 2 * z * d + tau;
-                float nz = z - f / df;
-                if (nz == z || abs(f) <= 2e-7f * (tau * z + abs(d * c)))
-                    break;
-                if (f > 0)
-                    hi = z;
-                else
-                    lo = z;
-                z = (nz > lo && nz < hi) ? nz : (lo + hi) * .5f;
+inline void contact_barrier(device float*) {
+    simdgroup_barrier(mem_flags::mem_device);
+}
+
+template <typename P> struct ContactWorkspace {
+    int k;
+    // Each scalar triplet stores the dual cone scalar, its Newton direction, and its elimination RHS.
+    P W, A, p, v, dp, dv, mismatch, scalar, pivot, bestP, bestV, bestEta;
+    ContactWorkspace(int count, P store)
+        : k(count), W(store), A(W + k * k), p(A + k * k), v(p + k), dp(v + k), dv(dp + k), mismatch(dv + k),
+          scalar(mismatch + k), pivot(scalar + k), bestP(pivot + k), bestV(bestP + k), bestEta(bestV + k) {}
+};
+template <typename P> inline float3 contact_vec(P p, int i) {
+    return float3(p[i], p[i + 1], p[i + 2]);
+}
+template <typename P> inline void contact_put(P p, int i, float3 v) {
+    for (int d = 0; d < 3; d++)
+        p[i + d] = v[d];
+}
+
+// Q multiplies the free-velocity differential in the reduced three impulse equations.
+inline float3 contact_compliance(float3 p, float mu, float3 z) {
+    float r = mu * p.x;
+    if (r == 0)
+        return float3(p.x * z.x, 0, 0);
+    float2 t = p.yz / r;
+    return float3(p.x * z.x, r * (z.yz - t * dot(t, z.yz)));
+}
+template <typename P>
+inline bool contact_factor(thread ContactWorkspace<P>& s, device const BlockSite* sites, float damping, uint lane) {
+    int k = s.k;
+    for (int i = lane; i < k; i += 32) {
+        int a = i - i % 3, d = i % 3;
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a);
+        float mu = sites[a / 3].normal.w, eta = s.scalar[a], r = mu * p.x;
+        float2 t = r > 0 ? p.yz / r : float2(0);
+        float sum = 0;
+        for (int j = 0; j < k; j++) {
+            float3 aj = contact_compliance(p, mu, float3(s.W[a * k + j], s.W[(a + 1) * k + j], s.W[(a + 2) * k + j]));
+            if (j == a) {
+                aj.x += v.x;
+                aj.yz += mu * (v.yz - eta * t);
+            } else if (j == a + 1 || j == a + 2) {
+                aj[j - a] += eta;
+                aj.yz -= t * v[j - a];
             }
-            float c = (1 - z) * (1 + z);
-            float denom = tang * r * r * c * c + 2 * e * (1 + z * z);
-            along = r * r * c * c / denom;
-            across = speed > 0 ? r * z / speed : r * r / (tang * r * r + 2 * e);
-            dr = 4 * e * z / denom;
+            float f = aj[d];
+            if (s.W[a * k + a] < 1.e-10f || (mu == 0 && d != 0))
+                f = float(i == j);
+            s.A[i * k + j] = f;
+            sum += abs(f);
         }
-        float2 coupling = -mu * dr * unit;
-        d[0] = dn;
-        d[1] = d[2] = 0.f;
-        d[3] = coupling.x * dn;
-        d[6] = coupling.y * dn;
-        for (int j = 0; j < 2; j++)
-            for (int k = 0; k < 2; k++)
-                d[3 * (j + 1) + k + 1] = -across * float(j == k) + (across - along) * unit[j] * unit[k];
-        h = across;
-    } else {
-        float speed = length(u), y = length(float2(e, r * speed));
-        h = r * r / (e + y);
-        float2 unit = speed > 0 ? u / speed : float2(0), coupling = -mu * r * u / y;
-        d[0] = dn;
-        d[1] = d[2] = 0;
-        d[3] = coupling.x * dn;
-        d[6] = coupling.y * dn;
-        for (int j = 0; j < 2; j++)
-            for (int k = 0; k < 2; k++)
-                d[3 * (j + 1) + k + 1] = -h * (float(j == k) - (1 - e / y) * unit[j] * unit[k]);
+        // Row-relative damping leaves units and scaling of each equation intact.
+        s.A[i * k + i] += damping * max(sum, 1.e-12f);
     }
-    return float3(n, -h * u.x, -h * u.y);
-}
-// x contains unconstrained contact speeds. The scalar normal root and the
-// conditional tangent disk parameterization keep every Newton iterate inside
-// the cone. The residual couples all contacts, including different trees.
-inline float block_system(int K,
-                          device const float* x,
-                          device const float* b,
-                          device const float* W,
-                          device const BlockSite* sites,
-                          float energyScale,
-                          float muScale,
-                          bool shifted,
-                          device float* impulse,
-                          device float* D,
-                          device float* residual) {
-    for (int i = 0; i < K; i += 3) {
-        BlockSite site = sites[i / 3];
-        float3 f = block_site_impulse(site, W[i * K + i], x[i], float2(x[i + 1], x[i + 2]), energyScale, muScale,
-                                      shifted, shifted ? block_shift(K, W, i + 1) : 0.f, D + 3 * i);
-        impulse[i] = f.x;
-        impulse[i + 1] = f.y;
-        impulse[i + 2] = f.z;
-    }
-    float norm = 0;
-    for (int i = 0; i < K; i++) {
-        float v = x[i] - b[i];
-        for (int j = 0; j < K; j++)
-            if (i != j || i % 3)
-                v -= (W[i * K + j] - ((shifted && i == j) ? block_shift(K, W, i) : 0.f)) * impulse[j];
-        residual[i] = v;
-        norm = max(norm, abs(v) / (1 + abs(b[i])));
-    }
-    return norm;
-}
-inline bool
-block_factor(int K, device const float* W, device const float* D, device float* A, device int* piv, bool shifted) {
-    for (int i = 0; i < K; i++)
-        for (int j = 0; j < K; j++) {
-            int base = j - j % 3;
-            float g = float(i == j);
-            for (int t = 0; t < 3; t++)
-                if (i != base + t || i % 3)
-                    g -= (W[i * K + base + t] - ((shifted && i == base + t) ? block_shift(K, W, i) : 0.f))
-                         * D[3 * base + 3 * t + j % 3];
-            A[i * K + j] = g;
+    contact_barrier(s.W);
+    for (int j = 0; j < k; j++) {
+        float best = -1;
+        uint row = UINT_MAX;
+        for (int i = j + lane; i < k; i += 32) {
+            float z = abs(s.A[i * k + j]);
+            if (z > best) {
+                best = z;
+                row = i;
+            }
         }
-    for (int j = 0; j < K; j++) {
-        int best = j;
-        for (int i = j + 1; i < K; i++)
-            if (abs(A[i * K + j]) > abs(A[best * K + j]))
-                best = i;
-        if (!(abs(A[best * K + j]) > 1.e-14f))
+        float m = simd_max(best);
+        if (!isfinite(m) || !(m > 1.e-22f))
             return false;
-        piv[j] = best;
-        if (best != j)
-            for (int c = 0; c < K; c++) {
-                float z = A[j * K + c];
-                A[j * K + c] = A[best * K + c];
-                A[best * K + c] = z;
+        uint p = simd_min(best == m ? row : UINT_MAX);
+        if (lane == 0)
+            s.pivot[j] = float(p);
+        if (p != uint(j))
+            for (int c = lane; c < k; c += 32) {
+                float z = s.A[j * k + c];
+                s.A[j * k + c] = s.A[p * k + c];
+                s.A[p * k + c] = z;
             }
-        for (int i = j + 1; i < K; i++) {
-            float z = A[i * K + j] / A[j * K + j];
-            A[i * K + j] = z;
-            for (int c = j + 1; c < K; c++)
-                A[i * K + c] -= z * A[j * K + c];
+        contact_barrier(s.W);
+        for (int i = j + 1 + lane; i < k; i += 32) {
+            float z = s.A[i * k + j] / s.A[j * k + j];
+            s.A[i * k + j] = z;
+            for (int c = j + 1; c < k; c++)
+                s.A[i * k + c] -= z * s.A[j * k + c];
         }
+        contact_barrier(s.W);
     }
     return true;
 }
-inline void block_solve(int K, device const float* A, device const int* piv, device float* v, bool transpose) {
-    if (transpose) {
-        for (int i = 0; i < K; i++) {
-            for (int j = 0; j < i; j++)
-                v[i] -= A[j * K + i] * v[j];
-            v[i] /= A[i * K + i];
+
+template <typename P> inline void contact_solve(thread ContactWorkspace<P>& s, uint lane) {
+    int k = s.k;
+    if (lane == 0)
+        for (int i = 0; i < k; i++) {
+            int p = int(s.pivot[i]);
+            float z = s.dp[i];
+            s.dp[i] = s.dp[p];
+            s.dp[p] = z;
         }
-        for (int i = K - 1; i >= 0; i--)
-            for (int j = i + 1; j < K; j++)
-                v[i] -= A[j * K + i] * v[j];
-        for (int i = K - 1; i >= 0; i--) {
-            float t = v[i];
-            v[i] = v[piv[i]];
-            v[piv[i]] = t;
-        }
-    } else {
-        for (int i = 0; i < K; i++) {
-            float t = v[i];
-            v[i] = v[piv[i]];
-            v[piv[i]] = t;
-        }
-        for (int i = 0; i < K; i++)
-            for (int j = 0; j < i; j++)
-                v[i] -= A[i * K + j] * v[j];
-        for (int i = K - 1; i >= 0; i--) {
-            for (int j = i + 1; j < K; j++)
-                v[i] -= A[i * K + j] * v[j];
-            v[i] /= A[i * K + i];
-        }
+    contact_barrier(s.W);
+    for (int j = 0; j < k; j++) {
+        for (int i = j + 1 + lane; i < k; i += 32)
+            s.dp[i] -= s.A[i * k + j] * s.dp[j];
+        contact_barrier(s.W);
     }
-}
-// Initialize the same residual with contact-local proximal updates. A Newton
-// residual line search can stall at a change of sliding direction when several
-// supports carry load. Each block here reads the latest impulses on all other
-// blocks and keeps its own update inside the conditional Coulomb disk.
-inline void block_proximal_sweeps(int K,
-                                  device const float* W,
-                                  device const float* b,
-                                  device const BlockSite* sites,
-                                  device float* lambda,
-                                  device float* x,
-                                  int sweeps,
-                                  bool shifted,
-                                  bool reverse = false,
-                                  float relaxation = 1.f) {
-    for (int it = 0; it < sweeps; ++it) {
-        for (int offset = 0; offset < K; offset += 3) {
-            int i = reverse ? K - 3 - offset : offset;
-            float3 u;
-            float shift = 1.e-9f;
-            for (int k = 0; k < 3; ++k) {
-                device const float* row = W + (i + k) * K;
-                shift = max(shift, abs(row[i]) + abs(row[i + 1]) + abs(row[i + 2]));
-                float v = b[i + k];
-                for (int j = 0; j < K; ++j)
-                    v += row[j] * lambda[j];
-                u[k] = v;
-            }
-            u -= shift * float3(lambda[i], lambda[i + 1], lambda[i + 2]);
-            float e = sites[i / 3].settings.x, a = W[i * K + i];
-            float root = length(float2(u.x, 2 * sqrt(shift * e)));
-            float n = a < 1.e-10f ? 0.f : (u.x < 0 ? (root - u.x) / (2 * shift) : 2 * e / (root + u.x));
-            float r = n * sites[i / 3].normal.w;
-            float speed = length(u.yz);
-            float2 unit = speed > 0 ? u.yz / speed : float2(0);
-            float lo = 0, hi = 1;
-            if (r > 0 && speed > 0) {
-                // speed = shift*r*z + 2e*z/(r*(1-z²)), z = |lambda_t|/r.
-                for (int j = 0; j < 24; ++j) {
-                    float z = .5f * (lo + hi);
-                    if ((shift * r * z - speed) * (1 - z) * (1 + z) + (2 * e / r) * z > 0)
-                        hi = z;
-                    else
-                        lo = z;
-                }
-            } else
-                hi = 0;
-            float z = .5f * (lo + hi);
-            float3 impulse = float3(n, -r * z * unit);
-            if (relaxation < 1.f)
-                impulse = mix(float3(lambda[i], lambda[i + 1], lambda[i + 2]), impulse, relaxation);
-            lambda[i] = impulse.x;
-            lambda[i + 1] = impulse.y;
-            lambda[i + 2] = impulse.z;
-            x[i] = u.x + (shift - a) * n;
-            float slip = z < .5f && r > 0 ? 2 * e * z / (r * (1 - z * z)) : speed - shift * r * z;
-            if (shifted)
-                slip += block_shift(K, W, i + 1) * r * z;
-            x[i + 1] = slip * unit.x;
-            x[i + 2] = slip * unit.y;
-        }
+    for (int j = k - 1; j >= 0; j--) {
+        if (lane == 0)
+            s.dp[j] /= s.A[j * k + j];
+        contact_barrier(s.W);
+        for (int i = lane; i < j; i += 32)
+            s.dp[i] -= s.A[i * k + j] * s.dp[j];
+        contact_barrier(s.W);
     }
 }
 
-// Solve the coupled contact equations and record their implicit derivative.
-// The shifted tangent coordinate is used only when the ordinary residual
-// stalls on redundant, heavily loaded supports. Specialize the two coordinate
-// choices so the ordinary Newton loop keeps its closed-form tangent response.
-template <bool shifted>
-inline bool block_contact_root(int K,
-                               device float2* rows,
-                               device const BlockSite* sites,
-                               device const float* b,
-                               device float* W,
-                               device float& error) {
-    device float* A = W + K * K;
-    device float* D = A + K * K;
-    device float* x = D + 3 * K;
-    device float* candidate = x + K;
-    device float* impulses = candidate + K;
-    device float* res = impulses + K;
-    device float* dx = res + K;
-    device int* piv = (device int*)(dx + K);
-    for (int i = 0; i < K; i++)
-        x[i] = b[i];
-    float norm = INFINITY;
-    // The final continuation is used only if both coordinate systems fail
-    // the ordinary residual tolerance, including the proximal initial guesses.
-    constexpr int energySteps = 64;
-    constexpr int firstEnergyStep = 34;
-    int stages = firstEnergyStep + (shifted ? energySteps + 1 : 0);
-    for (int stage = 0; stage < stages; stage++) {
-        if ((stage == 3 || stage == 20) && norm < 1.e-5f)
-            break;
-        float scale = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f);
-        float muScale = 1;
-        if (stage >= 3 && stage < 20) {
-            if (stage == 3)
-                for (int k = 0; k < K; k++)
-                    x[k] = b[k];
-            muScale = float(stage - 3) / 16;
-        }
-        if (stage >= 20 && stage < 28) {
-            scale = float(1 << (27 - stage));
-            if (stage == 20)
-                for (int k = 0; k < K; k += 3) {
-                    float a = max(W[k * K + k], 1.e-9f), n = max(1.f, -b[k] / a);
-                    x[k] = sites[k / 3].settings.x * scale / n - a * n;
-                    x[k + 1] = x[k + 2] = 0;
-                }
-        }
-        if (stage >= 28 && stage < firstEnergyStep) {
-            if (norm < 1.e-5f)
-                break;
-            device float* warm = (device float*)(piv + K);
-            if (stage <= 29)
-                for (int k = 0; k < K; ++k)
-                    warm[k] = 0;
-            if (stage == 28) {
-                // Near a stick/slip bifurcation, a reverse relaxed sweep can enter a
-                // different Newton basin. Reconstruct all speeds from the same
-                // resulting impulse vector.
-                block_proximal_sweeps(K, W, b, sites, warm, x, 4, shifted, true, .2f);
-                for (int i = 0; i < K; ++i) {
-                    float v = b[i];
-                    for (int j = 0; j < K; ++j)
-                        if (i != j || i % 3)
-                            v += (W[i * K + j] - ((shifted && i == j) ? block_shift(K, W, i) : 0.f)) * warm[j];
-                    x[i] = v;
-                }
-            } else
-                block_proximal_sweeps(K, W, b, sites, warm, x, 16 << (2 * (stage - 29)), shifted);
-        }
-        if (stage >= firstEnergyStep) {
-            if (stage == firstEnergyStep) {
-                norm = block_system(K, x, b, W, sites, 1, 1, shifted, impulses, D, res);
-                if (norm <= 1.e-4f)
-                    break;
-                for (int k = 0; k < K; k++)
-                    x[k] = b[k];
-            }
-            // On nearly redundant supports, smaller changes in barrier energy
-            // keep Newton on the loaded root. The last stage uses the authored energy.
-            float progress = float(stage - firstEnergyStep) / float(energySteps);
-            scale = exp2(12.f * (1.f - progress));
-        }
-        for (int it = 0; it < 45; it++) {
-            norm = block_system(K, x, b, W, sites, scale, muScale, shifted, impulses, D, res);
-            if (norm < 1.e-5f || !block_factor(K, W, D, A, piv, shifted))
-                break;
-            for (int i = 0; i < K; i++)
-                dx[i] = -res[i];
-            block_solve(K, A, piv, dx, false);
-            bool improved = false;
-            float rate = 1;
-            for (int j = 0; j < 20; j++, rate *= .5f) {
-                for (int i = 0; i < K; i++)
-                    candidate[i] = x[i] + rate * dx[i];
-                if (block_system(K, candidate, b, W, sites, scale, muScale, shifted, impulses, D, res) < norm) {
-                    for (int i = 0; i < K; i++)
-                        x[i] = candidate[i];
-                    improved = true;
-                    break;
-                }
-            }
-            if (!improved)
-                break;
-        }
+// Exact product residuals and compensated sums for the small complementarity
+// residuals, which can be orders of magnitude below the individual impulses.
+struct ContactSum {
+    float hi, lo;
+    ContactSum(float x) : hi(x), lo(0) {}
+    void add(float x) {
+#pragma clang fp reassociate(off) contract(off)
+        float sum = hi + x, temp = sum - hi;
+        lo += (hi - (sum - temp)) + (x - temp);
+        hi = sum;
     }
-    norm = block_system(K, x, b, W, sites, 1, 1, shifted, impulses, D, res);
-    if (!block_factor(K, W, D, A, piv, shifted)) {
-        error = INFINITY;
-        return false;
+    void product(float x, float y) {
+#pragma clang fp reassociate(off) contract(off)
+        float z = x * y;
+        add(z);
+        lo += fma(x, y, -z);
     }
-    error = norm;
-    if (!(norm <= 1.e-4f))
-        return false;
-    // -(d impulse/db)^T J H^-1, one transpose solve per generalized
-    // velocity output. The backward application contracts all rows once.
-    for (int d = 0; d < N; d++) {
-        for (int k = 0; k < K; k++) {
-            int base = k - k % 3;
-            float value = 0;
-            for (int t = 0; t < 3; t++)
-                value += D[3 * base + 3 * t + k % 3] * rows[(base + t) * (N + 1) + d].y;
-            dx[k] = value;
-        }
-        block_solve(K, A, piv, dx, true);
-        for (int k = 0; k < K; k++)
-            rows[k * (N + 1) + d].y = -dx[k];
-    }
-    return true;
+    float value() { return hi + lo; }
+};
+inline float contact_sum_products(float init, float3 a, float3 b) {
+    ContactSum sum(init);
+    for (int i = 0; i < 3; i++)
+        sum.product(a[i], b[i]);
+    return sum.value();
 }
-inline void block_general_world(int maxK,
-                                device float2* header,
+
+template <typename P>
+inline void contact_direction(
+    thread ContactWorkspace<P>& s, device const BlockSite* sites, float targetScale, bool correct, uint lane) {
+    int k = s.k;
+    for (int a = 3 * lane; a < k; a += 96) {
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a), rd = contact_vec(s.mismatch, a);
+        float mu = sites[a / 3].normal.w, r = mu * p.x, eta = s.scalar[a], e = targetScale * sites[a / 3].settings.x;
+        float4 corr = 0;
+        if (correct) {
+            float3 dp = contact_vec(s.dp, a), dv = contact_vec(s.dv, a);
+            float dh = s.scalar[a + 1];
+            corr = float4(dp.x * dv.x, mu * dp.x * dh + dot(dp.yz, dv.yz), mu * dp.x * dv.yz + dh * dp.yz);
+        }
+        float r0 = contact_sum_products(2 * e - corr.y, float3(r, p.yz), -float3(eta, v.yz)) + dot(p.yz, rd.yz);
+        s.scalar[a + 2] = r0;
+        float3 rhs = float3(e - p.x * v.x - corr.x + p.x * rd.x, 0, 0);
+        if (r > 0) {
+            for (int j = 0; j < 2; j++)
+                rhs[j + 1] =
+                    contact_sum_products(-corr[j + 2], float3(-r, -eta, r), float3(v[j + 1], p[j + 1], rd[j + 1]))
+                    - p[j + 1] * (r0 / r);
+        } else
+            rhs.yz = -p.yz;
+        if (s.W[a * k + a] < 1.e-10f)
+            rhs = 0;
+        contact_put(s.dp, a, rhs);
+    }
+    contact_barrier(s.W);
+    contact_solve(s, lane);
+    for (int i = lane; i < k; i += 32) {
+        ContactSum velocity(-s.mismatch[i]);
+        for (int j = 0; j < k; j++)
+            velocity.product(s.W[i * k + j], s.dp[j]);
+        s.dv[i] = velocity.value();
+    }
+    contact_barrier(s.W);
+    for (int a = 3 * lane; a < k; a += 96) {
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a), dp = contact_vec(s.dp, a);
+        float mu = sites[a / 3].normal.w, r = mu * p.x;
+        s.scalar[a + 1] = r > 0 ? (s.scalar[a + 2] - mu * s.scalar[a] * dp.x - dot(v.yz, dp.yz)
+                                   - dot(p.yz, contact_vec(s.dv, a).yz + contact_vec(s.mismatch, a).yz))
+                                      / r
+                                : 0;
+    }
+    contact_barrier(s.W);
+}
+
+// Maximum feasible step in a Lorentz cone. Convexity makes the test along
+// the segment monotone. The common unit step avoids bisection in the interior.
+inline float cone_step(float3 z, float3 dz, float cap) {
+    float3 end = z + cap * dz;
+    if (end.x > length(end.yz))
+        return cap;
+    float lo = 0, hi = cap;
+    for (int i = 0; i < 20; i++) {
+        float mid = (lo + hi) * .5f;
+        float3 y = z + mid * dz;
+        if (y.x > length(y.yz))
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+template <typename P>
+inline float contact_step(thread ContactWorkspace<P>& s, device const BlockSite* sites, uint lane) {
+    float cap = 1;
+    for (int a = 3 * lane; a < s.k; a += 96) {
+        if (s.W[a * s.k + a] < 1.e-10f)
+            continue;
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a), dp = contact_vec(s.dp, a), dv = contact_vec(s.dv, a);
+        if (dp.x < 0)
+            cap = min(cap, -p.x / dp.x);
+        if (dv.x < 0)
+            cap = min(cap, -v.x / dv.x);
+        float mu = sites[a / 3].normal.w;
+        if (mu > 0) {
+            cap = cone_step(float3(mu * p.x, p.yz), float3(mu * dp.x, dp.yz), cap);
+            cap = cone_step(float3(s.scalar[a], v.yz), float3(s.scalar[a + 1], dv.yz), cap);
+        }
+    }
+    return simd_min(cap);
+}
+template <typename P>
+inline float contact_gap(thread ContactWorkspace<P>& s, device const BlockSite* sites, float step, uint lane) {
+    float sum = 0;
+    for (int a = 3 * lane; a < s.k; a += 96) {
+        if (s.W[a * s.k + a] < 1.e-10f)
+            continue;
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a);
+        float eta = s.scalar[a], mu = sites[a / 3].normal.w;
+        if (step > 0) {
+            p += step * contact_vec(s.dp, a);
+            v += step * contact_vec(s.dv, a);
+            eta += step * s.scalar[a + 1];
+        }
+        float gap = p.x * v.x;
+        if (mu > 0)
+            gap = (gap + mu * p.x * eta + dot(p.yz, v.yz)) / 3;
+        sum += gap;
+    }
+    return simd_sum(sum);
+}
+template <typename P>
+inline float
+contact_error(thread ContactWorkspace<P>& s, device const BlockSite* sites, device const float* b, uint lane) {
+    int k = s.k;
+    for (int i = lane; i < k; i += 32) {
+        ContactSum value(s.v[i]);
+        value.add(-b[i]);
+        for (int j = 0; j < k; j++)
+            value.product(-s.W[i * k + j], s.p[j]);
+        s.mismatch[i] = value.value();
+    }
+    contact_barrier(s.W);
+    float worst = 0;
+    for (int a = 3 * lane; a < k; a += 96) {
+        if (s.W[a * k + a] < 1.e-10f)
+            continue;
+        float3 p = contact_vec(s.p, a), v = contact_vec(s.v, a), m = contact_vec(s.mismatch, a);
+        float mu = sites[a / 3].normal.w, e = sites[a / 3].settings.x, eta = s.scalar[a];
+        // Residuals in velocity units. Normalize each constitutive equation by
+        // the local impulse magnitude to keep small near-miss loads well scaled.
+        float z = abs(p.x * v.x - e) / (p.x + sqrt(e / max(s.W[a * k + a], 1.e-9f)));
+        if (mu > 0) {
+            float r = mu * p.x, scale = r + sqrt(e / max(s.W[a * k + a], 1.e-9f));
+            z = max(z, abs(contact_sum_products(-2 * e, float3(r, p.yz), float3(eta, v.yz))) / scale);
+            z = max(z, length(r * v.yz + eta * p.yz) / scale);
+        }
+        z = max(z, max(abs(m.x), max(abs(m.y), abs(m.z))));
+        z /= 1 + length(float3(b[a], b[a + 1], b[a + 2]));
+        worst = max(worst, isfinite(z) ? z : INFINITY);
+    }
+    return simd_max(worst);
+}
+
+// Columns of the generalized response are right-hand sides of M^T.
+// After solving, Q^T maps each result back to the incoming contact velocities.
+template <typename P>
+inline bool
+contact_adjoint(thread ContactWorkspace<P>& s, device const BlockSite* sites, device float2* rows, uint lane) {
+    int k = s.k;
+    bool valid = true;
+    for (uint d = lane; d < N; d += 32) {
+        device float2* rhs = rows + d;
+        for (int i = 0; i < k; i++) {
+            float v = rhs[i * (N + 1)].y;
+            for (int j = 0; j < i; j++)
+                v -= s.A[j * k + i] * rhs[j * (N + 1)].y;
+            rhs[i * (N + 1)].y = v / s.A[i * k + i];
+        }
+        for (int i = k - 1; i >= 0; i--) {
+            float v = rhs[i * (N + 1)].y;
+            for (int j = i + 1; j < k; j++)
+                v -= s.A[j * k + i] * rhs[j * (N + 1)].y;
+            rhs[i * (N + 1)].y = v;
+        }
+        for (int i = k - 1; i >= 0; i--) {
+            int p = int(s.pivot[i]);
+            float v = rhs[i * (N + 1)].y;
+            rhs[i * (N + 1)].y = rhs[p * (N + 1)].y;
+            rhs[p * (N + 1)].y = v;
+        }
+        for (int i = 0; i < k; i += 3) {
+            float3 z = float3(rhs[i * (N + 1)].y, rhs[(i + 1) * (N + 1)].y, rhs[(i + 2) * (N + 1)].y);
+            // d lambda / d b = -M^-1 Q. The tape stores its negative transpose.
+            z = s.W[i * k + i] < 1.e-10f ? float3(0)
+                                         : contact_compliance(contact_vec(s.p, i), sites[i / 3].normal.w, z);
+            valid = valid && all(isfinite(z));
+            for (int j = 0; j < 3; j++)
+                rhs[(i + j) * (N + 1)].y = z[j];
+        }
+    }
+    return simd_all(valid);
+}
+template <typename P>
+inline void solve_contact_world(P workspace,
+                                int k,
+                                device float2* rows,
                                 device const BlockSite* sites,
                                 device const float* b,
-                                device float* W,
-                                device float& error) {
-    int K = 0;
-    while (K < maxK && sites[K / 3].ids.w)
-        K += 3;
-    header[0] = float2(K, -1);
-    error = 0;
-    if (K == 0)
-        return;
-    device float2* rows = header + 1;
-    for (int i = 0; i < K; i++) {
-        for (int j = 0; j < K; j++) {
-            float val = 0;
+                                device float& error,
+                                uint lane) {
+    ContactWorkspace<P> s(k, workspace);
+    for (int i = 0; i < k; i++)
+        for (int j = lane; j < k; j += 32) {
+            float w = 0;
             for (int d = 0; d < N; d++)
-                val += rows[i * (N + 1) + d].x * rows[j * (N + 1) + d].y;
-            W[i * K + j] = val + ((i == j && i % 3 == 0) ? sites[i / 3].offset.w : 0.f);
+                w += rows[i * (N + 1) + d].x * rows[j * (N + 1) + d].y;
+            s.W[i * k + j] = w + ((i == j && i % 3 == 0) ? sites[i / 3].offset.w : 0.f);
         }
+    contact_barrier(s.W);
+    float energy = 0;
+    for (int a = 3 * lane; a < k; a += 96) {
+        float w = s.W[a * k + a], e = sites[a / 3].settings.x, bn = b[a], mu = sites[a / 3].normal.w;
+        // Lift the matched hard impulse into the cone interior. Near misses use the scalar normal root.
+        float3 p = sites[a / 3].warm.xyz;
+        float root = length(float2(bn, 2 * sqrt(max(w, 1.e-9f) * e)));
+        float normal = bn < 0 ? (root - bn) / (2 * max(w, 1.e-9f)) : 2 * e / (root + bn);
+        p.x = max(sites[a / 3].warm.w ? p.x : normal, sqrt(e / max(w, 1.e-9f)));
+        p.yz *= min(1.f, .99f * mu * p.x / max(1.e-20f, length(p.yz)));
+        if (w < 1.e-10f)
+            p = 0;
+        else
+            energy += e;
+        contact_put(s.p, a, p);
     }
-    if (!block_contact_root<false>(K, rows, sites, b, W, error))
-        block_contact_root<true>(K, rows, sites, b, W, error);
+    energy = simd_sum(energy);
+    contact_barrier(s.W);
+    for (int i = lane; i < k; i += 32) {
+        float v = b[i];
+        for (int j = 0; j < k; j++)
+            v += s.W[i * k + j] * s.p[j];
+        if (i % 3 == 0 && s.p[i] > 0)
+            v = max(abs(v), max(sites[i / 3].settings.x / s.p[i], sqrt(s.W[i * k + i] * sites[i / 3].settings.x)));
+        s.v[i] = v;
+    }
+    contact_barrier(s.W);
+    for (int a = 3 * lane; a < k; a += 96)
+        s.scalar[a] = length(float2(s.v[a + 1], s.v[a + 2]))
+                      + max(s.v[a], sqrt(max(s.W[a * k + a], 1.e-9f) * sites[a / 3].settings.x));
+    contact_barrier(s.W);
+    float best = INFINITY;
+    for (int it = 0; it <= 24; it++) {
+        float norm = contact_error(s, sites, b, lane);
+        if (norm < best || it == 0) {
+            best = norm;
+            for (int i = lane; i < k; i += 32) {
+                s.bestP[i] = s.p[i];
+                s.bestV[i] = s.v[i];
+            }
+            for (int a = 3 * lane; a < k; a += 96)
+                s.bestEta[a] = s.scalar[a];
+            contact_barrier(s.W);
+        }
+        if (norm < 1.e-7f || it == 24 || !contact_factor(s, sites, 0, lane))
+            break;
+        // Predict the attainable complementarity, then reuse the factors for the centered direction.
+        float gap = contact_gap(s, sites, 0, lane);
+        contact_direction(s, sites, 0, false, lane);
+        float affine = contact_step(s, sites, lane);
+        float ratio = clamp(contact_gap(s, sites, affine, lane) / max(gap, 1.e-25f), 0.f, 1.f);
+        float scale = max(1.f, ratio * ratio * ratio * gap / max(energy, 1.e-25f));
+        contact_direction(s, sites, scale, scale > 1, lane);
+        float alpha = contact_step(s, sites, lane);
+        if (alpha < 1)
+            alpha *= .98f;
+        if (!(alpha > 1.e-10f))
+            break;
+        for (int i = lane; i < k; i += 32) {
+            s.p[i] += alpha * s.dp[i];
+            s.v[i] += alpha * s.dv[i];
+        }
+        for (int a = 3 * lane; a < k; a += 96)
+            s.scalar[a] += alpha * s.scalar[a + 1];
+        contact_barrier(s.W);
+    }
+    for (int i = lane; i < k; i += 32) {
+        s.p[i] = s.bestP[i];
+        s.v[i] = s.bestV[i];
+    }
+    for (int a = 3 * lane; a < k; a += 96)
+        s.scalar[a] = s.bestEta[a];
+    contact_barrier(s.W);
+    // A finite unconverged state still supplies a bounded-work, world-local damped adjoint.
+    bool damped = best > 1.e-4f;
+    bool ready = !damped && contact_factor(s, sites, 0, lane);
+    if (!ready) {
+        damped = true;
+        ready = contact_factor(s, sites, 1.e-4f, lane) || contact_factor(s, sites, 2, lane);
+    }
+    bool valid = ready && contact_adjoint(s, sites, rows, lane);
+    if (lane == 0)
+        error = valid && isfinite(best) ? copysign(best, damped ? -1.f : 1.f) : INFINITY;
 }
 
+inline void contact_world(threadgroup float* local,
+                          device float* scratch,
+                          device float2* header,
+                          device const BlockSite* sites,
+                          device const float* bias,
+                          device float& error,
+                          uint points,
+                          uint lane) {
+    uint count = 0;
+    for (uint i = lane; i < points; i += 32)
+        count += uint(sites[i].ids.w != 0);
+    int k = 3 * int(simd_sum(count));
+    if (lane == 0) {
+        header[0] = float2(k, -1);
+        error = 0;
+    }
+    if (k > 0 && k <= 32)
+        solve_contact_world(local, k, header + 1, sites, bias, error, lane);
+    else if (k > 32)
+        solve_contact_world(scratch, k, header + 1, sites, bias, error, lane);
+}
 kernel void block_coulomb(constant Config& c [[buffer(0)]],
-                          device float2* tape [[buffer(1)]],
-                          device const BlockSite* allSites [[buffer(2)]],
+                          device float2* basis [[buffer(1)]],
+                          device const BlockSite* sites [[buffer(2)]],
                           device const float* bias [[buffer(3)]],
                           device float* scratch [[buffer(4)]],
                           device float* errors [[buffer(5)]],
                           constant BlockLayout& l [[buffer(6)]],
-                          constant uint& small [[buffer(7)]],
-                          uint w [[thread_position_in_grid]]) {
-    if (w >= c.worlds || (small && errors[w] <= 1.e-4f))
-        return;
-    int k = 3 * l.points;
-    block_general_world(k, tape + w * (l.slots * (N + 1) + 1), allSites + w * l.points, bias + w * k,
-                        scratch + w * (2 * k * k + 10 * k), errors[w]);
+                          uint w [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float local[2 * 32 * 32 + 10 * 32];
+    uint k = 3 * l.points;
+    contact_world(local, scratch + (k > 32 ? w * (2 * k * k + 10 * k) : 0), basis + w * (1 + l.slots * (N + 1)),
+                  sites + w * l.points, bias + w * k, errors[w], l.points, lane);
 }
 
 // Match to the hard solver's retained material patch. A miss is still a
@@ -619,6 +671,8 @@ kernel void block_anchor_status(constant Config& c [[buffer(0)]],
                                 device const float* diag [[buffer(10)]],
                                 device const uint* flags [[buffer(11)]],
                                 constant float2& compliance [[buffer(12)]],
+                                device const float* lambda [[buffer(13)]],
+                                device const int* parent [[buffer(14)]],
                                 uint id [[thread_position_in_grid]]) {
     if (id >= c.worlds * l.points)
         return;
@@ -658,8 +712,19 @@ kernel void block_anchor_status(constant Config& c [[buffer(0)]],
             best = dist;
         }
     }
+    s.warm = 0;
     if (normalRowIndex >= 0) {
         int r = w * c.maxRows + normalRowIndex;
+        s.warm = float4(max(0.f, lambda[r]), 0, 0, 1);
+        float3 tangent = 0;
+        for (int j = 0; j < counts[w]; j++) {
+            int t = w * c.maxRows + j;
+            if (types[t] == tangentRow && parent[t] == normalRowIndex) {
+                float sign = obs[t].ids.x == a ? 1.f : -1.f;
+                tangent += sign * lambda[t] * obs[t].direction.xyz;
+            }
+        }
+        s.warm.yz = float2(dot(tangent, block_axis(s.normal.xyz, 1)), dot(tangent, block_axis(s.normal.xyz, 2)));
         if (!(flags[r] & CONTACT_HARD_TARGET))
             s.offset.w = compliance.x * max(diag[r] - compliance.y, 0.f);
     }
@@ -882,363 +947,6 @@ kernel void block_extended_rows(constant Config& c [[buffer(0)]],
     // Anchor derivatives for extended rows are filled from the exact row factors.
     errors[w] = 0;
 }
-// One SIMD group owns one contact system, with one lane per contact equation.
-// Wider systems and rare failed continuation paths use the general solver.
-template <int capacity> struct ContactSystem {
-    float W[capacity][capacity + 1], A[capacity][capacity + 1];
-    float D[3 * capacity], impulse[capacity], x[capacity], shift[capacity];
-    int pivot[capacity];
-};
-using SmallContactSystem = ContactSystem<32>;
-using WideContactSystem = ContactSystem<48>;
-
-template <bool shifted>
-inline float small_residual(threadgroup SmallContactSystem& s,
-                            device const BlockSite* sites,
-                            int K,
-                            uint lane,
-                            float x,
-                            float bias,
-                            float energy,
-                            float friction,
-                            thread float& residual) {
-    s.x[lane] = x;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane < uint(K) && lane % 3 == 0) {
-        float3 f = block_site_impulse(sites[lane / 3], s.W[lane][lane], x, float2(s.x[lane + 1], s.x[lane + 2]), energy,
-                                      friction, shifted, shifted ? s.shift[lane] : 0.f, s.D + 3 * lane);
-        s.impulse[lane] = f.x;
-        s.impulse[lane + 1] = f.y;
-        s.impulse[lane + 2] = f.z;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    residual = x - bias;
-    if (lane < uint(K))
-        for (int j = 0; j < K; j++)
-            if (lane != uint(j) || lane % 3)
-                residual -= s.W[lane][j] * s.impulse[j];
-    return simd_max(lane < uint(K) ? abs(residual) / (1 + abs(bias)) : 0.f);
-}
-
-template <int capacity> inline bool contact_factor(threadgroup ContactSystem<capacity>& s, int k, uint lane) {
-    for (int i = lane; i < k; i += 32)
-        for (int j = 0; j < k; ++j) {
-            int b = j - j % 3;
-            float a = float(i == j);
-            for (int t = 0; t < 3; ++t)
-                if (i != b + t || i % 3)
-                    a -= s.W[i][b + t] * s.D[3 * b + 3 * t + j % 3];
-            s.A[i][j] = a;
-        }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int c = 0; c < k; ++c) {
-        float best = -1;
-        uint id = 64;
-        for (int i = lane; i < k; i += 32)
-            if (i >= c && abs(s.A[i][c]) > best) {
-                best = abs(s.A[i][c]);
-                id = i;
-            }
-        float m = simd_max(best);
-        if (!(m > 1.e-14f))
-            return false;
-        uint p = simd_min(best == m ? id : 64u);
-        if (lane == 0)
-            s.pivot[c] = p;
-        if (p != uint(c))
-            for (int j = lane; j < k; j += 32) {
-                float tmp = s.A[c][j];
-                s.A[c][j] = s.A[p][j];
-                s.A[p][j] = tmp;
-            }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = lane; i < k; i += 32)
-            if (i > c) {
-                float z = s.A[i][c] / s.A[c][c];
-                s.A[i][c] = z;
-                for (int j = c + 1; j < k; ++j)
-                    s.A[i][j] -= z * s.A[c][j];
-            }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    return true;
-}
-inline float small_direction(threadgroup SmallContactSystem& s, int K, uint lane, float v) {
-    for (int j = 0; j < K; j++) {
-        uint pivot = s.pivot[j];
-        uint src = lane == uint(j) ? pivot : (lane == pivot ? uint(j) : lane);
-        v = simd_shuffle(v, ushort(src));
-    }
-    for (int j = 0; j < K; j++) {
-        float value = simd_shuffle(v, ushort(j));
-        if (lane > uint(j) && lane < uint(K))
-            v -= s.A[lane][j] * value;
-    }
-    for (int i = K - 1; i >= 0; i--) {
-        if (lane == uint(i)) {
-            for (int j = i + 1; j < K; j++)
-                v -= s.A[i][j] * s.x[j];
-            v /= s.A[i][i];
-            s.x[i] = v;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    return v;
-}
-
-// Coordinate sweeps on the same conditional impulse law initialize a coupled
-// Newton solve.
-inline float proximal_start(
-    threadgroup SmallContactSystem& s, device const BlockSite* sites, int K, uint lane, float bias, int sweeps) {
-    float x = bias;
-    for (int it = 0; it < sweeps; it++) {
-        for (int i = 0; i < K; i += 3) {
-            if (lane >= uint(i) && lane < uint(i + 3)) {
-                x = bias;
-                for (int j = 0; j < K; j++)
-                    if (lane != uint(j) || lane % 3)
-                        x += s.W[lane][j] * s.impulse[j];
-                s.x[lane] = x;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == uint(i)) {
-                float3 f = block_site_impulse(sites[i / 3], s.W[i][i], x, float2(s.x[i + 1], s.x[i + 2]), 1.f, 1.f,
-                                              true, s.shift[i], s.D + 3 * i);
-                s.impulse[i] = f.x;
-                s.impulse[i + 1] = f.y;
-                s.impulse[i + 2] = f.z;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    return x;
-}
-
-// A scalar step bound for each contact includes all three components of its
-// diagonal block. Relaxing the impulse update and reversing its order supplies
-// an independent Newton initialization.
-template <bool shifted>
-inline float small_block_start(threadgroup SmallContactSystem& s,
-                               device const BlockSite* sites,
-                               int K,
-                               uint lane,
-                               float bias,
-                               int sweeps,
-                               bool reverse,
-                               float relax) {
-    uint base = lane - lane % 3;
-    float diagonal = (shifted && lane % 3 != 0 && lane < uint(K)) ? s.shift[base] : 0.f;
-    float bound = 0;
-    if (lane < uint(K)) {
-        for (uint k = 0; k < 3; ++k)
-            bound += abs(s.W[lane][base + k] + (lane == base + k ? diagonal : 0));
-        s.x[lane] = bound;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane < uint(K) && lane % 3 == 0)
-        s.x[lane] = max(1.e-9f, max(bound, max(s.x[lane + 1], s.x[lane + 2])));
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    bound = lane < uint(K) ? s.x[base] : 1.f;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int it = 0; it < sweeps; ++it) {
-        for (int offset = 0; offset < K; offset += 3) {
-            int i = reverse ? K - 3 - offset : offset;
-            if (lane >= uint(i) && lane < uint(i + 3)) {
-                float u = bias;
-                for (int j = 0; j < K; ++j)
-                    u += s.W[lane][j] * s.impulse[j];
-                s.x[lane] = u + (diagonal - bound) * s.impulse[lane];
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == uint(i)) {
-                float3 f = block_site_impulse(sites[i / 3], bound, s.x[i], float2(s.x[i + 1], s.x[i + 2]), 1, 1, true,
-                                              bound, s.D + 3 * i);
-                if (s.W[i][i] < 1.e-10f)
-                    f = 0;
-                for (int k = 0; k < 3; ++k)
-                    s.impulse[i + k] = mix(s.impulse[i + k], f[k], relax);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    float x = bias;
-    if (lane < uint(K))
-        for (int j = 0; j < K; ++j)
-            if (lane != uint(j) || lane % 3)
-                x += s.W[lane][j] * s.impulse[j];
-    return x;
-}
-
-template <int capacity>
-inline void store_contact_adjoint(threadgroup ContactSystem<capacity>& s, device float2* rows, int K, uint lane) {
-    // Each degree of freedom supplies an independent right hand side of A^T.
-    for (uint d = lane; d < N; d += 32) {
-        float rhs[capacity];
-        for (int k = 0; k < K; k++) {
-            int base = k - k % 3;
-            float value = 0;
-            for (int t = 0; t < 3; t++)
-                value += s.D[3 * base + 3 * t + k % 3] * rows[(base + t) * (N + 1) + d].y;
-            rhs[k] = value;
-        }
-        for (int i = 0; i < K; i++) {
-            float v = rhs[i];
-            for (int j = 0; j < i; j++)
-                v -= s.A[j][i] * rhs[j];
-            rhs[i] = v / s.A[i][i];
-        }
-        for (int i = K - 1; i >= 0; i--) {
-            float v = rhs[i];
-            for (int j = i + 1; j < K; j++)
-                v -= s.A[j][i] * rhs[j];
-            rhs[i] = v;
-        }
-        for (int i = K - 1; i >= 0; i--) {
-            int p = s.pivot[i];
-            float v = rhs[i];
-            rhs[i] = rhs[p];
-            rhs[p] = v;
-        }
-        for (int k = 0; k < K; k++)
-            rows[k * (N + 1) + d].y = -rhs[k];
-    }
-}
-
-template <int capacity>
-inline void contact_mobility(threadgroup ContactSystem<capacity>& s,
-                             device const float2* rows,
-                             device const BlockSite* sites,
-                             int K,
-                             uint lane) {
-    for (int a = 0; a < K; ++a)
-        for (int c = lane; c < K; c += 32) {
-            float v = 0;
-            for (int d = 0; d < N; ++d)
-                v += rows[a * (N + 1) + d].x * rows[c * (N + 1) + d].y;
-            s.W[a][c] = v + ((a == c && a % 3 == 0) ? sites[a / 3].offset.w : 0.f);
-        }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-template <bool shifted>
-inline void block_simd_world(threadgroup SmallContactSystem& s,
-                             device float2* header,
-                             device const BlockSite* sites,
-                             device const float* biasRows,
-                             device float& error,
-                             uint points,
-                             uint lane) {
-    // The tape stride is the maximum over the batch. A sparse world still fits one SIMD
-    // group when a different world's full manifold needs the general solver.
-    uint active = simd_sum(uint(lane < points && sites[lane].ids.w != 0));
-    if (active > 10) {
-        if (lane == 0)
-            error = INFINITY;
-        return;
-    }
-    int K = 3 * int(active);
-    if (lane == 0) {
-        header[0] = float2(K, -1);
-        error = K ? INFINITY : 0.f;
-    }
-    if (!K)
-        return;
-    device float2* rows = header + 1;
-    float bias = lane < uint(K) ? biasRows[lane] : 0.f;
-    contact_mobility(s, rows, sites, K, lane);
-    if (lane < uint(K) && lane % 3 == 0) {
-        float shift = max(1.e-9f, .5f * (s.W[lane + 1][lane + 1] + s.W[lane + 2][lane + 2]));
-        s.shift[lane] = shift;
-        if (shifted) {
-            s.W[lane + 1][lane + 1] -= shift;
-            s.W[lane + 2][lane + 2] -= shift;
-        }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    s.impulse[lane] = 0;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float x = bias, norm = INFINITY, residual = 0;
-    for (int stage = 0; stage < (shifted ? 17 : 4); stage++) {
-        float energy = 1.f, mu = 1.f;
-        if (shifted) {
-            if ((stage == 1 || stage == 6 || stage >= 11) && norm < 1.e-5f)
-                break;
-            if (stage == 0)
-                x = proximal_start(s, sites, K, lane, bias, 4);
-            else if (stage <= 5) {
-                if (stage == 1)
-                    x = bias;
-                mu = float(stage - 1) / 4;
-            } else if (stage <= 10) {
-                if (stage == 6)
-                    x = bias;
-                energy = float(1 << (3 * (10 - stage)));
-            } else if (stage == 11) {
-                s.impulse[lane] = 0;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                x = proximal_start(s, sites, K, lane, bias, 32);
-            } else {
-                s.impulse[lane] = 0;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                int sweeps = stage <= 13 ? 4 : (16 << (2 * (stage - 14)));
-                x = small_block_start<shifted>(s, sites, K, lane, bias, sweeps, stage <= 13,
-                                               stage == 12 ? .2f : (stage == 13 ? .5f : 1.f));
-            }
-        } else {
-            if (stage == 3) {
-                if (norm < 1.e-5f)
-                    break;
-                s.impulse[lane] = 0;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                x = small_block_start<shifted>(s, sites, K, lane, bias, 4, true, .2f);
-            }
-            energy = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f);
-        }
-        norm = small_residual<shifted>(s, sites, K, lane, x, bias, energy, mu, residual);
-        for (int it = 0; it < 45; it++) {
-            if (norm < 1.e-5f || !contact_factor(s, K, lane))
-                break;
-            float dx = small_direction(s, K, lane, -residual);
-            bool improved = false;
-            float rate = 1;
-            for (int ls = 0; ls < 20; ls++, rate *= .5f) {
-                float y = x + rate * dx;
-                float trialNorm = small_residual<shifted>(s, sites, K, lane, y, bias, energy, mu, residual);
-                if (trialNorm < norm) {
-                    x = y;
-                    improved = true;
-                    // The scalar continuation tests the residual at the start of its
-                    // final iteration.
-                    if (it + 1 < 45)
-                        norm = trialNorm;
-                    break;
-                }
-            }
-            if (!improved)
-                break;
-        }
-    }
-    norm = small_residual<shifted>(s, sites, K, lane, x, bias, 1, 1, residual);
-    if (!(norm < 1.e-5f) || !contact_factor(s, K, lane))
-        return;
-    store_contact_adjoint(s, rows, K, lane);
-    if (lane == 0)
-        error = norm;
-}
-
-kernel void block_small_coulomb(constant Config& c [[buffer(0)]],
-                                device float2* basis [[buffer(1)]],
-                                device const BlockSite* sites [[buffer(2)]],
-                                device const float* bias [[buffer(3)]],
-                                device float* errors [[buffer(5)]],
-                                constant BlockLayout& l [[buffer(6)]],
-                                uint w [[threadgroup_position_in_grid]],
-                                uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup SmallContactSystem s;
-    block_simd_world<false>(s, basis + w * (1 + l.slots * (N + 1)), sites + w * l.points, bias + w * 3 * l.points,
-                            errors[w], l.points, lane);
-}
-
 // These addresses refer to per-substep buffers owned by the tapes. Neither the
 // command nor its resources refer to the simulator's mutable positions,
 // velocities or contact history.
@@ -1270,161 +978,10 @@ kernel void block_batch_solve(device const ContactBatchEntry* entries [[buffer(0
                               uint lane [[thread_index_in_simdgroup]]) {
     auto t = entries[system / worlds];
     uint w = system % worlds, p = t.layout.points;
-    threadgroup SmallContactSystem s;
-    block_simd_world<false>(s, t.basis + w * (1 + t.layout.slots * (N + 1)), t.sites + w * p, t.bias + w * 3 * p,
-                            t.errors[w], p, lane);
-}
-// One SIMD group owns the entire medium manifold. Each lane processes up to two equations.
-inline float wide_residual(threadgroup WideContactSystem& s,
-                           device const BlockSite* sites,
-                           int k,
-                           uint lane,
-                           float2 x,
-                           float2 bias,
-                           float energy,
-                           float mu,
-                           thread float2& residual) {
-    for (int r = lane, j = 0; r < k; r += 32, ++j)
-        s.x[r] = x[j];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (3 * lane < uint(k)) {
-        int r = 3 * lane;
-        float3 l = block_site_impulse(sites[lane], s.W[r][r], s.x[r], float2(s.x[r + 1], s.x[r + 2]), energy, mu, true,
-                                      s.shift[r], s.D + 3 * r);
-        for (int j = 0; j < 3; ++j)
-            s.impulse[r + j] = l[j];
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float m = 0;
-    for (int r = lane, j = 0; r < k; r += 32, ++j) {
-        float f = x[j] - bias[j];
-        for (int c = 0; c < k; ++c)
-            if (r != c || r % 3)
-                f -= s.W[r][c] * s.impulse[c];
-        residual[j] = f;
-        m = max(m, abs(f) / (1 + abs(bias[j])));
-    }
-    return simd_max(m);
-}
-inline float2 wide_direction(threadgroup WideContactSystem& s, int k, uint lane, float2 v) {
-    for (int i = lane, j = 0; i < k; i += 32, ++j)
-        s.x[i] = v[j];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0)
-        for (int j = 0; j < k; ++j) {
-            int p = s.pivot[j];
-            float t = s.x[j];
-            s.x[j] = s.x[p];
-            s.x[p] = t;
-        }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int j = 0; j < k; ++j) {
-        for (int i = lane; i < k; i += 32)
-            if (i > j)
-                s.x[i] -= s.A[i][j] * s.x[j];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (int j = k - 1; j >= 0; --j) {
-        if (lane == uint(j) % 32) {
-            float t = s.x[j];
-            for (int i = j + 1; i < k; ++i)
-                t -= s.A[j][i] * s.x[i];
-            s.x[j] = t / s.A[j][j];
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (int i = lane, j = 0; i < k; i += 32, ++j)
-        v[j] = s.x[i];
-    return v;
-}
-inline void wide_world(threadgroup WideContactSystem& s,
-                       device float2* header,
-                       device const BlockSite* sites,
-                       device const float* incoming,
-                       device float& error,
-                       int k,
-                       uint lane) {
-    device float2* rows = header + 1;
-    float2 b = 0;
-    for (int i = lane, j = 0; i < k; i += 32, ++j)
-        b[j] = incoming[i];
-    contact_mobility(s, rows, sites, k, lane);
-    if (3 * lane < uint(k)) {
-        int a = 3 * lane;
-        float h = max(1.e-9f, .5f * (s.W[a + 1][a + 1] + s.W[a + 2][a + 2]));
-        s.shift[a] = h;
-        s.W[a + 1][a + 1] -= h;
-        s.W[a + 2][a + 2] -= h;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float2 x = b, res;
-    float norm = INFINITY;
-    for (int stage = 0; stage < 20; ++stage) {
-        float energy = stage == 0 ? 16.f : (stage == 1 ? 4.f : 1.f), mu = 1.f;
-        if (stage >= 3) {
-            if (stage == 3) {
-                if (norm < 1.e-5f)
-                    break;
-                x = b;
-            }
-            mu = float(stage - 3) / 16;
-        }
-        norm = wide_residual(s, sites, k, lane, x, b, energy, mu, res);
-        for (int it = 0; it < 45 && norm >= 1.e-5f; ++it) {
-            if (!contact_factor(s, k, lane))
-                break;
-            float2 dx = wide_direction(s, k, lane, -res);
-            bool ok = false;
-            for (float step = 1.f; step > 1.e-6f; step *= .5f) {
-                float2 y = x + step * dx;
-                float m = wide_residual(s, sites, k, lane, y, b, energy, mu, res);
-                if (m < norm) {
-                    norm = m;
-                    x = y;
-                    ok = true;
-                    break;
-                }
-            }
-            if (!ok)
-                break;
-        }
-    }
-    norm = wide_residual(s, sites, k, lane, x, b, 1, 1, res);
-    if (!(norm < 1.e-5f) || !contact_factor(s, k, lane))
-        return;
-    store_contact_adjoint(s, rows, k, lane);
-    if (lane == 0)
-        error = norm;
-}
-
-kernel void block_batch_conditioned(device const ContactBatchEntry* entries [[buffer(0)]],
-                                    constant uint& worlds [[buffer(1)]],
-                                    uint system [[threadgroup_position_in_grid]],
-                                    uint lane [[thread_index_in_simdgroup]]) {
-    auto t = entries[system / worlds];
-    uint w = system % worlds, p = t.layout.points;
-    if (t.errors[w] <= 1.e-4f)
-        return;
-    device float2* header = t.basis + w * (1 + t.layout.slots * (N + 1));
-    int k = int(header[0].x);
-    threadgroup WideContactSystem wide;
-    if (k > 30 && k <= 48) {
-        wide_world(wide, header, t.sites + w * p, t.bias + w * 3 * p, t.errors[w], k, lane);
-        return;
-    }
-    threadgroup SmallContactSystem s;
-    block_simd_world<true>(s, t.basis + w * (1 + t.layout.slots * (N + 1)), t.sites + w * p, t.bias + w * 3 * p,
-                           t.errors[w], p, lane);
-}
-kernel void block_batch_fallback(device const ContactBatchEntry* entries [[buffer(0)]],
-                                 constant uint& worlds [[buffer(1)]],
-                                 uint system [[thread_position_in_grid]]) {
-    auto t = entries[system / worlds];
-    uint w = system % worlds, p = t.layout.points, k = 3 * p;
-    if (t.errors[w] <= 1.e-4f)
-        return;
-    block_general_world(k, t.basis + w * (1 + t.layout.slots * (N + 1)), t.sites + w * p, t.bias + w * k,
-                        t.scratch + w * (2 * k * k + 10 * k), t.errors[w]);
+    threadgroup float local[2 * 32 * 32 + 10 * 32];
+    uint k = 3 * p;
+    contact_world(local, t.scratch + (k > 32 ? w * (2 * k * k + 10 * k) : 0),
+                  t.basis + w * (1 + t.layout.slots * (N + 1)), t.sites + w * p, t.bias + w * k, t.errors[w], p, lane);
 }
 kernel void block_batch_anchors(device const ContactBatchEntry* entries [[buffer(0)]],
                                 constant uint& worlds [[buffer(1)]],

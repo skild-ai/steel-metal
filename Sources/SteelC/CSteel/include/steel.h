@@ -656,6 +656,8 @@ steel_status steel_proxy_backward(steel_proxy* proxy,
                                   float* output,
                                   double* gpu_seconds);
 steel_status steel_proxy_get_normal_impulses(steel_proxy* proxy, float* output, uint64_t sites);
+/* Absolute scaled residual for each world with the sign bit set when a damped adjoint was used. */
+steel_status steel_proxy_get_contact_residuals(steel_proxy* proxy, float* output, uint32_t worlds);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */
 steel_status steel_proxy_get_contact_row_capacity(steel_proxy* proxy, uint32_t* capacity);
 /* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer.

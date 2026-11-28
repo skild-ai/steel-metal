@@ -201,6 +201,17 @@ public func steelProxyGetNormalImpulses(
     }
 }
 
+@_cdecl("steel_proxy_get_contact_residuals")
+public func steelProxyGetContactResiduals(
+    _ handle: OpaquePointer?, _ output: UnsafeMutablePointer<Float>?, _ worlds: UInt32
+) -> steel_status {
+    steelCall {
+        guard let output else { throw SteelCError.invalid("missing contact residual output") }
+        try unbox(handle, ProxyHandle.self).tape.copyContactResiduals(
+            to: UnsafeMutableBufferPointer(start: output, count: Int(worlds)))
+    }
+}
+
 @_cdecl("steel_proxy_get_contact_row_capacity")
 public func steelProxyGetContactRowCapacity(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
     steelCall {

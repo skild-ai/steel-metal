@@ -398,6 +398,7 @@ def _load() -> ctypes.CDLL:
         ],
         "steel_proxy_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
         "steel_proxy_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
+        "steel_proxy_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],
         "steel_proxy_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
         "steel_proxy_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
         "steel_proxy_backward": [

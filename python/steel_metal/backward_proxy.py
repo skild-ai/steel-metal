@@ -170,6 +170,19 @@ class BackwardProxy:
         return elapsed.value
 
     @property
+    def contact_solve_diagnostics(self):
+        """Scaled residual and damped-adjoint flag for each (substep, world) of a finished tape."""
+        self._sim._check_open()
+        if not self._handle or not self._interval or self._batch is not None:
+            raise InvalidArgumentError("expected a finished contact tape")
+        if not hasattr(native.lib, "steel_proxy_get_contact_residuals"):
+            raise UnsupportedModelError("contact solve diagnostics require an updated SteelC library")
+        values = np.empty((len(self.substeps), self._sim.worlds), dtype=np.float32)
+        for tape, row in zip(self.substeps, values):
+            native.check(native.lib.steel_proxy_get_contact_residuals(tape._handle, _ptr(row), row.size))
+        return {"residual": np.abs(values), "damped": np.signbit(values)}
+
+    @property
     def normal_impulses(self):
         """Realized normal impulses over the recorded interval, in N s per probe."""
         if not self._handle:

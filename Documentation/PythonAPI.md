@@ -808,6 +808,8 @@ gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
 
 `MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
+On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. The returned gradient already includes that choice.
+
 Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector impulse readouts. For these readouts, a site uses a local spherical approximation against a plane or an axis-aligned box. Probes are unnecessary for state gradients. Their `friction`, `plane_height` and `box` arguments apply to the impulse readout. The scene contact derivative uses the shapes’ combined friction. Request `observables="contact_f"` to retrieve hard contact forces separately.
 
 ### Finite differences for support contacts

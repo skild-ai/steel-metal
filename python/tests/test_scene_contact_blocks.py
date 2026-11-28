@@ -85,6 +85,10 @@ def test_sphere_gap_sweep_default_detector_and_forward_parity():
         sim.set_state(q, v)
         tape = sim.backward_proxy()
         tape.step(1)
+        diagnostics = tape.contact_solve_diagnostics
+        assert diagnostics["residual"].shape == (1, n)
+        assert np.all(diagnostics["residual"] <= 1e-4)
+        assert not np.any(diagnostics["damped"])
         for x, expected in zip((sim.joint_q, sim.joint_qd), hard):
             np.testing.assert_array_equal(x.numpy(), expected)
         rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
@@ -360,11 +364,15 @@ def test_batch_rejects_tape_reuse_and_finishes_on_early_exit():
     with simulator(model, 1) as sim, simulator(model, 1) as other:
         tape = sim.backward_proxy()
         foreign = other.backward_proxy()
+        with pytest.raises(InvalidArgumentError, match="finished contact tape"):
+            _ = tape.contact_solve_diagnostics
         with pytest.raises(RuntimeError, match="end rollout"):
             with sim.backward_batch() as batch:
                 with pytest.raises(InvalidArgumentError):
                     tape.step_sequence([foreign], batch=batch)
                 tape.step_sequence([tape], batch=batch)
+                with pytest.raises(InvalidArgumentError, match="finished contact tape"):
+                    _ = tape.contact_solve_diagnostics
                 with pytest.raises(InvalidArgumentError):
                     tape.step_sequence([tape], batch=batch)
                 with pytest.raises(InvalidArgumentError):
@@ -401,8 +409,97 @@ def test_backward_batch_preserves_mixed_small_and_large_manifolds(columns, frict
         sim.set_state(q, v)
         with sim.backward_batch() as batch:
             tape.step_sequence([tape], batch=batch)
+        diagnostics = tape.contact_solve_diagnostics
+        assert np.isfinite(diagnostics["residual"]).all()
+        assert diagnostics["residual"].shape == (1, len(q))
         rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
         np.testing.assert_array_equal(rows, [9 * columns, 9 * np.count_nonzero(positions < -0.1)])
         np.testing.assert_array_equal(sim.joint_qd.numpy(), hard_qd)
         for key, value in tape.backward(q, v).items():
             np.testing.assert_allclose(value, expected[key], rtol=1e-4, atol=1e-5)
+
+
+def test_redundant_sliding_supports_match_conditional_disk_derivative():
+    # Four identical translational witnesses reduce to a single disk with the
+    # summed load and barrier energy. This scalar reference uses no solver rows.
+    count, radius, mass_x, mass_z = 4, 0.1, 3.0, 2.0
+    colliders = [
+        sm.Collider(sm.Sphere(radius), sm.Pose(position=(x, y, 0)), friction=1)
+        for x in (-0.15, 0.15)
+        for y in (-0.08, 0.08)
+    ]
+    energy = count * 1e-5
+    incoming_z = -1.0 - 9.81 * DT
+    normal = 0.5 * mass_z * (np.sqrt(incoming_z**2 + 4 * energy / mass_z) - incoming_z)
+    speed = np.array([0.05, normal / mass_x, 1.0, -1.0])
+    reference = []
+    for vx in speed:
+        lo, hi = -normal, normal
+        for _ in range(64):
+            t = (lo + hi) / 2
+            residual = vx + t / mass_x + 2 * energy * t / ((normal - t) * (normal + t))
+            if residual < 0:
+                lo = t
+            else:
+                hi = t
+        compliance = 2 * energy * (normal**2 + t**2) / ((normal - t) * (normal + t)) ** 2
+        reference.append(compliance / (1 / mass_x + compliance))
+
+    with simulator(rail_foot(colliders), len(speed), contact_regularization=0, friction_anchor_beta=0) as sim:
+        q = np.tile([0, radius], (len(speed), 1)).astype("f")
+        v = np.column_stack((speed, np.full_like(speed, -1))).astype("f")
+        sim.set_state(q, v)
+        tape = sim.backward_proxy()
+        with sim.backward_batch() as batch:
+            tape.step_sequence([tape], batch=batch)
+        seed = np.zeros_like(v)
+        seed[:, 0] = 1
+        slope = tape.backward(np.zeros_like(v), seed)["qd"][:, 0]
+        np.testing.assert_allclose(slope, reference, atol=0.01)
+        diagnostics = tape.contact_solve_diagnostics
+        assert not diagnostics["damped"].any()
+        assert diagnostics["residual"].max() < 1e-4
+
+
+def test_grazing_redundant_foot_keeps_neighbouring_world_and_pullback():
+    # A spinning foot approaching at a grazing angle can exhaust the bounded
+    # solve. A second, airborne foot shares the batch and has a free derivative.
+    witnesses = [
+        (-0.12, -0.05, 0, 0.65), (-0.11, -0.05, 0.0003, 0.65),
+        (-0.10, 0.05, 0, 1.1), (0.135, -0.05, 0.0001, 1.1),
+        (0.15, 0.055, 0.0001, 0.8), (0.145, 0.05, 0.0005, 0.8),
+        (0.12, 0.06, 0, 0.95),
+    ]
+    colliders = [
+        sm.Collider(sm.Sphere(0.1), sm.Pose(position=(x, y, z)), friction=mu)
+        for x, y, z, mu in witnesses
+    ]
+    model = sm.Model(ground=sm.Ground(friction=1)).add_articulation([
+        sm.Link(name="foot", joint="free", mass=2, inertia=(0.012, 0.023, 0.032), colliders=colliders)
+    ])
+    with sm.Sim(
+        model, 2, dt=0.02, substeps=1, iterations=8, preset="newton",
+        solve_mode="serial", contacts="pipeline", observables="contact_f", contact_regularization=0
+    ) as sim:
+        q = sim.joint_q.numpy().copy()
+        q[:, 2] = [0.10041761, 1.0]
+        v = np.zeros((2, 6), dtype=np.float32)
+        v[0] = [1.850749, 1.435774, -1.9254522, -9.832115, -9.393927, 6.8060875]
+        sim.set_state(q, v)
+        sim.step()
+        hard = [view.numpy().copy() for view in (sim.joint_q, sim.joint_qd)]
+        sim.set_state(q, v)
+        tape = sim.backward_proxy()
+        with sim.backward_batch() as batch:
+            tape.step_sequence([tape], batch=batch)
+        for view, expected in zip((sim.joint_q, sim.joint_qd), hard):
+            np.testing.assert_array_equal(view.numpy(), expected)
+        diagnostics = tape.contact_solve_diagnostics
+        residual, damped = diagnostics["residual"][0], diagnostics["damped"][0]
+        assert np.isfinite(residual).all() and (residual[0] <= 1e-4 or damped[0])
+        assert residual[1] == 0 and not damped[1]
+        seed = np.zeros_like(v)
+        seed[:, 0] = 1
+        grad = tape.backward(np.zeros_like(v), seed)["qd"]
+        assert np.isfinite(grad).all()
+        np.testing.assert_allclose(grad[1], seed[1], atol=1e-6)

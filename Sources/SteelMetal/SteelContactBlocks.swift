@@ -37,7 +37,7 @@ struct SteelBlockSite {
     var a = SIMD4<Float>.zero, b = SIMD4<Float>.zero, normal = SIMD4<Float>.zero
     var radii = SIMD4<Float>.zero
     var anchorA = SIMD4<Float>.zero, anchorB = SIMD4<Float>.zero, offset = SIMD4<Float>.zero,
-        settings = SIMD4<Float>(1, 0, 0, 0)
+        warm = SIMD4<Float>.zero, settings = SIMD4<Float>(1, 0, 0, 0)
 }
 struct SteelBlockLayout {
     var points, slots: UInt32
@@ -54,7 +54,7 @@ struct SteelContactBatchEntry {
 struct SteelContactBlockKernels {
     let witnesses, incident, responses, solve, anchorStatus: MTLComputePipelineState
     let historyKernel, modeKernel, velocityColumns: MTLComputePipelineState
-    let smallSolve, headers, batchSolve, batchConditioned, batchFallback, batchAnchors: MTLComputePipelineState
+    let headers, batchSolve, batchAnchors: MTLComputePipelineState
     let overlay: MTLComputePipelineState?
 
     init(solver: SteelMetalSolver, library: MTLLibrary) throws {
@@ -75,12 +75,12 @@ struct SteelContactBlockKernels {
         incident = try pipeline("block_incident")
         responses = try pipeline("block_responses")
         solve = try pipeline("block_coulomb")
-        smallSolve = try pipeline("block_small_coulomb")
         headers = try pipeline("block_headers")
         batchSolve = try pipeline("block_batch_solve")
-        batchConditioned = try pipeline("block_batch_conditioned")
-        batchFallback = try pipeline("block_batch_fallback")
         batchAnchors = try pipeline("block_batch_anchors")
+        guard solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
+            throw SteelConfigurationError.unsupported("the contact adjoint requires 32-lane Metal SIMD groups")
+        }
     }
 }
 
@@ -128,7 +128,7 @@ final class SteelContactBlocks {
         birth = try allocate(w * points * 6 * n, 4)
         incidentVelocity = try allocate(w * n, 4)
         bias = try allocate(w * k, 4)
-        scratch = try allocate(w * (2 * k * k + 10 * k), 4)
+        scratch = try allocate(k > 32 ? w * (2 * k * k + 10 * k) : 1, 4)
         errors = try allocate(w, 4)
         status = try allocate(w * points, 4)
         values.withUnsafeBytes { if let base = $0.baseAddress { memcpy(sites.contents(), base, $0.count) } }

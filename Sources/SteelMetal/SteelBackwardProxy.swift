@@ -711,9 +711,7 @@ public final class SteelBackwardProxy {
             lineage: previous, generation: history.generation, points: points, dt: dt)
         blockHistory = history
         if let b = blocks, batch, solver.device.argumentBuffersSupport == .tier2 {
-            deferContactSolve =
-                b.kernels.smallSolve.threadExecutionWidth == 32
-                && analyticSupportModes == nil && b.kernels.overlay == nil
+            deferContactSolve = analyticSupportModes == nil && b.kernels.overlay == nil
         }
     }
 
@@ -744,7 +742,7 @@ public final class SteelBackwardProxy {
     private func checkContactResidual(_ b: SteelContactBlocks, _ history: SteelContactAnchorHistory) throws {
         let residual = UnsafeBufferPointer(
             start: b.errors.contents().assumingMemoryBound(to: Float.self), count: Int(config.worlds))
-        guard residual.allSatisfy({ $0.isFinite && $0 <= 1e-4 }) else {
+        guard residual.allSatisfy({ $0.isFinite }) else {
             recorded = false
             history.invalidate()
             throw SteelConfigurationError.unsupported("conditional Coulomb solve failed, residual \(Array(residual))")
@@ -797,10 +795,6 @@ public final class SteelBackwardProxy {
         enc.setBytes(&worlds, length: 4, index: 1)
         solver.dispatch(enc, kernels.batchSolve, threads: systems * 32, threadgroup: 32)
         enc.memoryBarrier(scope: .buffers)
-        solver.dispatch(enc, kernels.batchConditioned, threads: systems * 32, threadgroup: 32)
-        enc.memoryBarrier(scope: .buffers)
-        solver.dispatch(enc, kernels.batchFallback, threads: systems)
-        enc.memoryBarrier(scope: .buffers)
         solver.dispatch(enc, kernels.batchAnchors, threads: systems * 32, threadgroup: 32)
         enc.endEncoding()
         command.commit()
@@ -829,6 +823,8 @@ public final class SteelBackwardProxy {
         enc.setBuffer(solver.bRowDiag, offset: 0, index: 10)
         enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 11)
         enc.setBytes(&compliance, length: 8, index: 12)
+        enc.setBuffer(solver.bRowLambda, offset: 0, index: 13)
+        enc.setBuffer(solver.bRowParent, offset: 0, index: 14)
         enc.setBuffer(solver.bFrictionPatches, offset: 0, index: 6)
         enc.setBuffer(b.status, offset: 0, index: 7)
         enc.setBuffer(solver.bBodyQ, offset: 0, index: 8)
@@ -858,12 +854,7 @@ public final class SteelBackwardProxy {
             bind(enc, b.kernels.headers, [b.sites, b.basis], worlds)
         } else {
             let solveBuffers = [b.basis, b.sites, b.bias, b.scratch!, b.errors]
-            var small: UInt32 = b.kernels.smallSolve.threadExecutionWidth == 32 ? 1 : 0
-            if small != 0 {
-                bind(enc, b.kernels.smallSolve, solveBuffers, worlds * 32, threadgroup: 32)
-            }
-            enc.setBytes(&small, length: 4, index: 7)
-            bind(enc, b.kernels.solve, solveBuffers, worlds)
+            bind(enc, b.kernels.solve, solveBuffers, worlds * 32, threadgroup: 32)
         }
         if let geo = geometry {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
@@ -924,6 +915,13 @@ public final class SteelBackwardProxy {
 
     package var anchorPointCount: UInt32 { blocks?.layout.points ?? 0 }
     public var contactRowCapacity: UInt32 { blocks?.layout.slots ?? config.maxRows }
+
+    package func copyContactResiduals(to output: UnsafeMutableBufferPointer<Float>) throws {
+        guard recorded, let b = blocks, output.count == Int(config.worlds) else {
+            throw SteelConfigurationError.unsupported("expected one residual per world on a completed contact tape")
+        }
+        output.baseAddress!.update(from: b.errors.contents().assumingMemoryBound(to: Float.self), count: output.count)
+    }
 
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
     public func recordedBuffer(_ index: Int) throws -> MTLBuffer {
