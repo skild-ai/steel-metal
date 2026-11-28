@@ -16,14 +16,35 @@ inline float contact_core_radius(uint type, float4 size) {
     return type == SHAPE_SPHERE ? 0.5f * size.x : (type == SHAPE_CAPSULE ? size.y : 0.0f);
 }
 
+// A primitive patch lives in its querying thread. A mesh patch is shared by
+// the SIMD group that produced it. Both pass through the same admission and
+// body-local anchor conversion below.
+struct NPManifoldView {
+    thread NPContact* primitive;
+    threadgroup MeshContactRow* mesh;
+    int count;
+    float3 normalBA;
+
+    NPContact contact(int i) const {
+        if (!mesh) return primitive[i];
+        return NPContact{float3(mesh[i].pointA), float3(mesh[i].pointB), mesh[i].feature};
+    }
+    float3 normal(int i) const { return mesh ? float3(mesh[i].normal) : -normalBA; }
+    void keep(int dst, int src) {
+        if (dst != src) {
+            if (mesh) mesh[dst] = mesh[src];
+            else primitive[dst] = primitive[src];
+        }
+    }
+};
+
 inline void npWriteManifold(device ContactManifold& m,
                             thread const NPPair& p,
-                            thread const NPPairContacts& found,
+                            thread const NPManifoldView& found,
                             bool roundA,
                             bool roundB,
                             device const float4* colliderFriction, // static, dynamic
-                            constant CollisionParams& P,
-                            thread const float3* pointNormals) {
+                            constant CollisionParams& P) {
     m.colliders = uint4(p.ia, p.ib, 0u, 0u);
     if (found.count == 0) {
         m.header = uint4(p.ba, p.bb, 0u, 0u);
@@ -33,7 +54,7 @@ inline void npWriteManifold(device ContactManifold& m,
     float dynamicFriction = combine_friction(colliderFriction[p.ia].y, colliderFriction[p.ib].y, P.frictionCombineMode);
     m.header =
         uint4(p.ba, p.bb, uint(found.count), (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
-    if (pointNormals) m.header.w |= MANIFOLD_POINT_NORMALS;
+    if (found.mesh) m.header.w |= MANIFOLD_POINT_NORMALS;
     m.normalFriction = float4(-found.normalBA, dynamicFriction);
     const float radiusA = contact_core_radius(p.stA, p.shapeA);
     const float radiusB = contact_core_radius(p.stB, p.shapeB);
@@ -41,13 +62,14 @@ inline void npWriteManifold(device ContactManifold& m,
     float4 qAc = q_conj(p.qBodyA);
     float4 qBc = q_conj(p.qBodyB);
     for (int i = 0; i < found.count; i++) {
-        const float3 normal = pointNormals ? pointNormals[i] : -found.normalBA;
-        const float3 offsetA = (found.contacts[i].xA - p.bodyPA) - radiusA * normal;
-        const float3 offsetB = (found.contacts[i].xB - p.bodyPB) + radiusB * normal;
+        const NPContact row = found.contact(i);
+        const float3 normal = found.normal(i);
+        const float3 offsetA = (row.xA - p.bodyPA) - radiusA * normal;
+        const float3 offsetB = (row.xB - p.bodyPB) + radiusB * normal;
         float3 rA = roundA ? offsetA : q_rotate(qAc, offsetA);
         float3 rB = roundB ? offsetB : q_rotate(qBc, offsetB);
-        m.anchorA[i] = float4(rA, as_type<float>(found.contacts[i].feature));
-        m.anchorB[i] = float4(rB, pointNormals ? as_type<float>(pack_contact_normal(normal)) : 0.0f);
+        m.anchorA[i] = float4(rA, as_type<float>(row.feature));
+        m.anchorB[i] = float4(rB, found.mesh ? as_type<float>(pack_contact_normal(normal)) : 0.0f);
     }
 }
 
@@ -80,7 +102,8 @@ inline void npCollidePass(device const float4* posLin,
                           device const MeshSDFCollider* fields = nullptr,
                           device const float* distances = nullptr,
                           device const float4* samples = nullptr,
-                          uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr) {
+                          uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr,
+                          threadgroup MeshContactRow* meshRows = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
@@ -141,8 +164,8 @@ inline void npCollidePass(device const float4* posLin,
 #endif
     pairParams.collisionMargin = max(0.0f, pairParams.collisionMargin + margins);
     pairParams.queryMargin = pairParams.collisionMargin;
-    NPPairContacts found;
-    float3 pointNormals[MESH_MANIFOLD_CAPACITY];
+    NPPairContacts primitive;
+    MeshContactOutput mesh{meshRows, 0u, float3(0)};
     if (SDF_PASS) {
         const MeshSDFPair query{
             NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
@@ -152,40 +175,42 @@ inline void npCollidePass(device const float4* posLin,
         const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB},
                                    {P.dt * velAng[p.ba].xyz, P.dt * velAng[p.bb].xyz}};
         meshPairContactsForStep(query, motion, margins, baseGap, pairParams.collisionMargin, convexHullVertices,
-                                fields, distances, samples, lane, width, found, pointNormals, edgeBins);
+                                fields, distances, samples, lane, width, mesh, edgeBins);
         if (lane != 0u) return;
     } else if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
-        npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, found);
+        npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, primitive);
     } else if (CONVEX_PASS) {
         npHullPairContacts(p, pairParams, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
-                           convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, found);
+                           convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, primitive);
     } else if (capsulePair && !torusPair) {
-        npCapsulePairContacts(p, pairParams, found);
+        npCapsulePairContacts(p, pairParams, primitive);
     } else if (torusPair) {
-        npTorusPairContacts(p, pairParams, found);
+        npTorusPairContacts(p, pairParams, primitive);
     } else if (spherePair) {
-        npSpherePairContacts(p, pairParams, found);
+        npSpherePairContacts(p, pairParams, primitive);
     } else {
         // Box anchors are always body-local.
-        npBoxPairContacts(p, pairParams, velAng, found);
+        npBoxPairContacts(p, pairParams, velAng, primitive);
         roundA = false;
         roundB = false;
     }
+    NPManifoldView found{SDF_PASS ? nullptr : primitive.contacts, meshRows,
+                         SDF_PASS ? int(mesh.count) : primitive.count, SDF_PASS ? mesh.normalBA : primitive.normalBA};
     // The broad phase and speculative queries cover the largest pair. Enforce
     // authored distances at physical witnesses, without inflating the shapes.
 #if NPC_PREDICT
     {
         int kept = 0;
         for (int i = 0; i < found.count; ++i) {
-            const float3 a = found.contacts[i].xA, b = found.contacts[i].xB;
-            const float3 normalBA = SDF_PASS ? -pointNormals[i] : found.normalBA;
+            const NPContact row = found.contact(i);
+            const float3 a = row.xA, b = row.xB;
+            const float3 normalBA = -found.normal(i);
             const float gap = dot(a-b,normalBA) - margins;
             const float3 vA = p.vA + cross(velAng[p.ba].xyz,a-p.centerA);
             const float3 vB = p.vB + cross(velAng[p.bb].xyz,b-p.centerB);
             const float closing = max(0.0f,dot(vB-vA,normalBA));
             if (gap <= max(baseGap,min(P.predictiveMax,P.dt*closing))) {
-                if (SDF_PASS) pointNormals[kept] = pointNormals[i];
-                found.contacts[kept++] = found.contacts[i];
+                found.keep(kept++, i);
             }
         }
         found.count = kept;
@@ -194,10 +219,10 @@ inline void npCollidePass(device const float4* posLin,
     if (colliderFriction[p.ia].w > 0 || colliderFriction[p.ib].w > 0 || aMargin != 0 || bMargin != 0) {
         int kept = 0;
         for (int i = 0; i < found.count; ++i) {
-            const float3 normalBA = SDF_PASS ? -pointNormals[i] : found.normalBA;
-            if (dot(found.contacts[i].xA - found.contacts[i].xB, normalBA) <= baseGap + margins) {
-                if (SDF_PASS) pointNormals[kept] = pointNormals[i];
-                found.contacts[kept++] = found.contacts[i];
+            const float3 normalBA = -found.normal(i);
+            const NPContact row = found.contact(i);
+            if (dot(row.xA - row.xB, normalBA) <= baseGap + margins) {
+                found.keep(kept++, i);
             }
         }
         found.count = kept;
@@ -215,7 +240,7 @@ inline void npCollidePass(device const float4* posLin,
         return;
     }
     manifoldOfPair[gid] = place;
-    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P, SDF_PASS ? pointNormals : nullptr);
+    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P);
 }
 
 #define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
@@ -269,9 +294,10 @@ kernel void np_collide_mesh_sdf(
         uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]]) {
     // The 64-thread dispatch owns two independent 32-lane pair queries.
     threadgroup atomic_uint edgeBins[2][meshEdgeSlots];
+    threadgroup MeshContactRow meshRows[2][MESH_MANIFOLD_CAPACITY];
     npCollidePass<false, true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                                 shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
                                 colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,
                                 convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair, manifoldCapacity,
-                                gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup]);
+                                gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup]);
 }

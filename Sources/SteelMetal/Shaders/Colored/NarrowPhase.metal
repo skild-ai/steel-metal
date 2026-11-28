@@ -1731,7 +1731,8 @@ struct NarrowPhase {
     }
 
     void collide_sdf(uint pair, uint lane, uint width, device const float* art, device const MeshSDFCollider* fields,
-                     device const float* distances, device const float4* samples, threadgroup atomic_uint* edgeBins) {
+                     device const float* distances, device const float4* samples, threadgroup atomic_uint* edgeBins,
+                     threadgroup MeshContactRow* rows) {
         const uint2 shapes = pairs[pair];
         const uint kindX = geometry_type(shapes.x), kindY = geometry_type(shapes.y);
         if (kindX != geometry_mesh_sdf && kindY != geometry_mesh_sdf) return;
@@ -1739,8 +1740,7 @@ struct NarrowPhase {
         const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
         const NPCShape a = sdf_shape(sa), b = sdf_shape(sb);
         const MeshSDFPair query{a, b, sdf_hull_range(sa, a.kind), sdf_hull_range(sb, b.kind)};
-        NPPairContacts found;
-        float3 normals[MESH_MANIFOLD_CAPACITY];
+        MeshContactOutput found{rows, 0u, float3(0)};
         MeshSDFMotion motion = {};
         if (a.kind == SHAPE_MESH_SDF && b.kind == SHAPE_MESH_SDF) {
             const Bodies bodies{scene_f};
@@ -1759,14 +1759,14 @@ struct NarrowPhase {
         }
         meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
             min(shape_field(sa,0u).w + shape_field(sb,0u).w, params.contact_gap), candidate_threshold(sa,sb),
-            scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals, edgeBins);
-        if (lane != 0u) return;
+            scene_f + SF_VERTS, fields, distances, samples, lane, width, found, edgeBins);
         const uint seed = hash(sa * 7919u + sb * 104729u);
-        for (int i = 0; i < found.count; ++i) {
-            const NPContact witness = found.contacts[i];
-            const float gap = dot(normals[i], witness.xB - witness.xA);
-            emit(sa, sb, 0.5f * (witness.xA + witness.xB), normals[i], gap, hash(seed ^ witness.feature));
+        for (uint i = lane; i < found.count; i += width) {
+            const MeshContactRow row = rows[i];
+            const float3 aPoint = row.pointA, bPoint = row.pointB, normal = row.normal;
+            emit(sa, sb, .5f * (aPoint + bPoint), normal, dot(normal, bPoint - aPoint), hash(seed ^ row.feature));
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 #endif
 
@@ -2045,6 +2045,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     raw = batch_plane(raw, planeStrides[6], group.z);
 #if MESH_SDF_PASS
     threadgroup atomic_uint edgeBins[meshEdgeSlots];
+    threadgroup MeshContactRow meshRows[MESH_MANIFOLD_CAPACITY];
 #endif
     threadgroup float lane_value[32];
     threadgroup uint lane_index[32];
@@ -2076,7 +2077,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     const uint pair_count = min(load(&counters[0]), uint(MAXP));
     for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
 #if MESH_SDF_PASS
-        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples, edgeBins);
+        narrow.collide_sdf(pair, lane, simd_width, batch_const_plane(art, planeStrides[10], group.z), fields, distances, samples, edgeBins, meshRows);
 #else
         narrow.job = ManifoldJob{};
         narrow.collide(pair, lane);

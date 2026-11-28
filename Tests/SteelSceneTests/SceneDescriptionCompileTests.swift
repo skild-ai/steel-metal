@@ -47,7 +47,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(solver.bodyPoses(world: 1)[2], 0.019, accuracy: 1e-6)
     }
 
-    func testMeshSDFFreeBodyKeepsPlaneSupportAfterIntegration() throws {
+    func testPredictiveMeshPlaneContactPreservesTangentialTravel() throws {
         let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02),
                         F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
         let mesh = SurfaceMesh(vertices: vertices, normals: [],
@@ -58,6 +58,11 @@ final class SceneDescriptionCompileTests: XCTestCase {
         description.gravity = .zero
         description.joints[0].velocity = [0.2, 0, -2, 0, 0, 0]
         description.solver.options = .newtonSteel
+        // The face starts 12 mm clear and would descend 20 mm this step.
+        // Request the normal constraint over that travel. Surface friction
+        // starts in the authored contact band, after the initial free flight.
+        description.solver.options.speculativeContactGapMax = 0.020
+        description.solver.options.contactFrictionGapMax = Float(description.shapes[0].gap + shape.gap)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
 
         for excluded in [false, true] {

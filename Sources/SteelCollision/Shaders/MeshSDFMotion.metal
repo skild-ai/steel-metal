@@ -993,15 +993,31 @@ inline void refineSeparatedMeshSweep(thread const MeshSDFPair& pair, bool fitted
     }
 }
 
-inline void emitMeshEdgeBatch(thread const MeshSDFPair& pair, MeshSDFWitness w, uint lane, uint width,
-                              thread NPPairContacts& contacts, thread float3* normals) {
-    for (ushort k = 0; k < width; ++k) {
-        const MeshSDFWitness row = {simd_shuffle(w.midpoint, k), simd_shuffle(w.normal, k),
-                                    simd_shuffle(w.gap, k), simd_shuffle(w.feature, k)};
-        if (!lane && row.feature != UINT_MAX && contacts.count < MESH_MANIFOLD_CAPACITY)
-            emitMeshWitness(row, pair.a, contacts, normals);
+// One bounded contact list belongs to the entire SIMD group. Keep both
+// material witnesses at float precision for the two contact exporters.
+struct MeshContactRow {
+    packed_float3 pointA, pointB, normal;
+    uint feature;
+};
+
+struct MeshContactOutput {
+    threadgroup MeshContactRow* rows;
+    uint count;
+    float3 normalBA;
+
+    void appendBatch(MeshSDFWitness w, NPCShape reference) {
+        const uint valid = uint(w.feature != UINT_MAX);
+        const uint slot = count + simd_prefix_exclusive_sum(valid);
+        if (valid && slot < MESH_MANIFOLD_CAPACITY) {
+            const float3 point = reference.center + q_rotate(reference.rotation, w.midpoint);
+            const float3 normal = q_rotate(reference.rotation, w.normal);
+            const float3 halfDelta = .5f * w.gap * normal;
+            rows[slot] = {packed_float3(point - halfDelta), packed_float3(point + halfDelta),
+                          packed_float3(normal), w.feature};
+        }
+        count = min(uint(MESH_MANIFOLD_CAPACITY), count + simd_sum(valid));
     }
-}
+};
 
 // The directional and material-cell winners come first. Each physical
 // feature is emitted once, even when it wins several independent slots.
@@ -1009,15 +1025,15 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
                                    float reach, float margin, float regularReach,
                                    device const MeshSDFCollider* fields, device const float* distances,
                                    device const float4* samples, uint lane, uint width,
-                                   thread NPPairContacts& contacts, thread float3* normals) {
-    const uint base = uint(simd_broadcast_first(contacts.count));
+                                   thread MeshContactOutput& contacts) {
+    const uint base = contacts.count;
     const MeshSDFCollider a = fields[pair.a.collider], b = fields[pair.b.collider];
     for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
-        if (simd_broadcast_first(contacts.count) >= MESH_MANIFOLD_CAPACITY) break;
+        if (contacts.count >= MESH_MANIFOLD_CAPACITY) break;
         uint id = edges.uniqueKey(tile, lane, width);
         if (!simd_any(id != UINT_MAX)) continue;
         for (uint i = 0; i < base; ++i) {
-            const uint feature = simd_broadcast_first(lane ? UINT_MAX : contacts.contacts[i].feature);
+            const uint feature = contacts.rows[i].feature;
             if ((id | (1u << 30u)) == feature) id = UINT_MAX;
         }
         MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
@@ -1026,7 +1042,7 @@ inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const 
             const float inner = meshEdgeInnerReach(side ? a : b, margin, regularReach);
             w = sampleFittedMaterialEdge(pair, a, b, samples, distances, id, reach, inner);
         }
-        emitMeshEdgeBatch(pair, w, lane, width, contacts, normals);
+        contacts.appendBatch(w, pair.a);
     }
 }
 
@@ -1035,8 +1051,7 @@ inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
                                     float margin, float baseGap, float reach, device const float4* hulls,
                                     device const MeshSDFCollider* fields, device const float* distances,
                                     device const float4* samples, uint lane, uint width,
-                                    thread NPPairContacts& contacts, thread float3* normals,
-                                    threadgroup atomic_uint* edgeBins) {
+                                    thread MeshContactOutput& contacts, threadgroup atomic_uint* edgeBins) {
     MeshSurfacePatch patch;
     float3 patchNormals[MESH_PATCH_CAPACITY];
     MeshEdgeSupports edges;
@@ -1060,16 +1075,18 @@ inline void meshPairContactsForStep(thread const MeshSDFPair& pair, thread const
                                    sampleMovingFaces, &edges, edgeBins, margin, min(reach, margin + baseGap), margin + travel);
         refineSeparatedMeshSweep(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, patch, patchNormals);
     }
-    contacts.count = 0;
+    contacts.count = uint(simd_broadcast_first(patch.count));
+    contacts.normalBA = simd_broadcast_first(patch.normalBA);
     if (lane == 0) {
-        contacts.normalBA = patch.normalBA;
-        for (int j = 0; j < patch.count; ++j) {
-            contacts.contacts[j] = patch.contacts[j];
-            normals[j] = patchNormals[j];
+        for (int i = 0; i < patch.count; ++i) {
+            const NPContact witness = patch.contacts[i];
+            contacts.rows[i] = {packed_float3(witness.xA), packed_float3(witness.xB),
+                                packed_float3(patchNormals[i]), witness.feature};
         }
-        contacts.count = patch.count;
     }
-    if (!fitted || !edges.anyWinner()) return;
-    appendMeshEdgeSupports(pair, edges, reach, margin, min(reach, margin + baseGap),
-                           fields, distances, samples, lane, width, contacts, normals);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (fitted && edges.anyWinner())
+        appendMeshEdgeSupports(pair, edges, reach, margin, min(reach, margin + baseGap),
+                               fields, distances, samples, lane, width, contacts);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 }

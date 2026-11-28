@@ -118,8 +118,16 @@ samples both surfaces. For opposing walls in a fitted mesh pair, it retains cand
 the boundary of each contact patch and selects material edges by direction, depth and
 moment arm. Each point keeps its measured separation. A constant-section shaft that spans a
 socket supplies its own lateral distance field, so the socket lip cannot block axial motion.
-Plane contacts use exact support over the original mesh vertices. The GPU exports the measured
-separation, normal and material witnesses to the standard contact solver.
+Plane contacts use exact support over the original mesh vertices. For a four-corner footprint,
+the GPU can also emit its center when that point lies on a source triangle. This preserves an
+opening between disconnected supports. Both Metal exporters read the same per-pair contact list,
+including each point's measured separation, normal and material witnesses.
+
+For a body that can reach a surface from outside its authored contact gap in one step,
+`speculativeContactGapMax` sets the maximum prediction distance in meters. With the Newton
+friction model, `contactFrictionGapMax` sets the separation at which friction can act.
+Setting it to the sum of the shapes' contact gaps preserves tangential free flight while a
+speculative normal constraint limits the approach speed.
 
 Boxes, spheres, capsules and tori have analytic distance queries. Convex hulls and other
 curved primitives supply surface samples to the mesh field. Each retained witness carries

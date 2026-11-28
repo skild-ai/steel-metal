@@ -136,6 +136,33 @@ struct MeshPlaneSupport {
     uint vertexIndex;
 };
 
+inline float3 closestOnMaterialTriangle(float3 point, float3 a, float3 b, float3 c);
+
+inline uint closestMeshTriangle(float3 point, MeshSDFCollider field, device const float4* samples,
+                                thread float& bestSquared, thread float3& closest) {
+    uint triangle = UINT_MAX;
+    for (uint node = field.triangleTree.x; node < field.triangleTree.y;) {
+        const float4 lo = samples[node], hi = samples[node + 1u];
+        const float3 outside = max(max(lo.xyz - point, point - hi.xyz), 0.f);
+        if (length_squared(outside) > bestSquared) {
+            node = as_type<uint>(lo.w);
+            continue;
+        }
+        node += 2u;
+        for (uint i = 0; i < as_type<uint>(hi.w); ++i) {
+            const float3 a = samples[node++].xyz, b = samples[node++].xyz, c = samples[node++].xyz;
+            const float3 p = closestOnMaterialTriangle(point, a, b, c);
+            const float squared = length_squared(point - p);
+            if (squared < bestSquared) {
+                closest = p;
+                bestSquared = squared;
+                triangle = node - 3u - field.triangleTree.x;
+            }
+        }
+    }
+    return triangle;
+}
+
 // An affine signed distance takes its minimum at a mesh vertex.
 inline MeshPlaneSupport meshPlaneSupport(float3 localNormal, float offset, uint2 range,
                                          device const float4* vertices, uint lane, uint width) {
@@ -189,50 +216,34 @@ inline void meshPlanarSupportContacts(NPCShape mesh, float3 origin, float3 n, bo
         const float best = simd_max(extrema[k]);
         selected[k + 1] = simd_min(extrema[k] == best ? selected[k + 1] : UINT_MAX);
     }
-    // The convex boundary of the load-bearing footprint carries a moment. Retain
-    // an actual surface witness nearest its centre as well, for a pure normal load.
-    float3 centroid = 0.f;
-    for (uint j = 1; j < 5; ++j) centroid += 0.25f * vertices[range.x + selected[j]].xyz;
-    float metric = FLT_MAX;
-    uint centerIndex = UINT_MAX;
-    const float tolerance = max(2.f * field.originVoxel.w,
-        max(mesh.dimensions.x, max(mesh.dimensions.y, mesh.dimensions.z)) / 48.f);
-    // Restrict the query to blocks containing samples near the projected centre.
-    // Each block spans sampleBlocks.z successive entries of the surface array.
-    for (uint block = 0; block < field.sampleBlocks.y; ++block) {
-        const uint address = field.sampleBlocks.x + 2u * block;
-        const float3 lo = vertices[address].xyz, hi = vertices[address + 1u].xyz;
-        const float3 nearest = clamp(centroid, lo, hi);
-        const float searchRadius = tolerance + band - minimum;
-        if (dot(nearest - centroid, nearest - centroid) > searchRadius * searchRadius) continue;
-        const uint first = block * field.sampleBlocks.z;
-        const uint stop = min(first + field.sampleBlocks.z, field.sampleRange.y);
-        for (uint j = first + lane; j < stop; j += width) {
-            const float3 x = vertices[field.sampleRange.x + j].xyz;
-            if (offset + dot(x, localN) > band) continue;
-            const float3 r = x - centroid;
-            const float3 tangent = r - dot(r, localN) * localN;
-            const float score = dot(tangent, tangent);
-            if (score < metric || (score == metric && j < centerIndex)) { metric = score; centerIndex = j; }
+    // The centre of a flat support face can carry a pure normal load. Verify
+    // that it lies on the mesh: a socket or disconnected feet can surround air.
+    // A sampled point near the centre would introduce an artificial moment arm.
+    if (lane == 0) {
+        float3 center = 0.f;
+        bool quadrilateral = true;
+        for (uint j = 1; j <= 4; ++j) {
+            center += .25f * vertices[range.x + selected[j]].xyz;
+            for (uint k = 1; k < j; ++k) quadrilateral &= selected[j] != selected[k];
         }
-    }
-    const float best = simd_min(metric);
-    centerIndex = simd_min(metric == best ? centerIndex : UINT_MAX);
-    bool quadrilateral = true;
-    for (uint j = 1; j <= 4; ++j)
-        for (uint k = 1; k < j; ++k) quadrilateral &= selected[j] != selected[k];
-    bool distinct = quadrilateral && centerIndex != UINT_MAX && best <= tolerance * tolerance;
-    if (distinct) {
-        const float3 candidate = vertices[field.sampleRange.x + centerIndex].xyz;
-        for (uint k = 0; k < 5; ++k) distinct &= distance(candidate, vertices[range.x + selected[k]].xyz) > 1e-6f;
-    }
-    if (!lane && distinct) {
-        const float4 centralSample = vertices[field.sampleRange.x + centerIndex];
-        const float3 point = mesh.center + q_rotate(mesh.rotation, centralSample.xyz);
-        const float3 onPlane = point - n * (offset + dot(centralSample.xyz, localN));
-        normals[out.count] = planeA ? n : -n;
-        out.contacts[out.count++] = NPContact{planeA ? onPlane : point, planeA ? point : onPlane,
-                                              as_type<uint>(centralSample.w) | (3u << 29)};
+        if (quadrilateral) {
+            const float tolerance = 8.f * FLT_EPSILON * mesh.dimensions.w;
+            float squared = tolerance * tolerance;
+            float3 onMesh;
+            const uint triangle = closestMeshTriangle(center, field, vertices, squared, onMesh);
+            bool distinct = triangle != UINT_MAX;
+            if (distinct) {
+                for (uint k = 0; k < 5; ++k)
+                    distinct &= distance_squared(onMesh, vertices[range.x + selected[k]].xyz) > tolerance * tolerance;
+            }
+            if (distinct) {
+                const float3 point = mesh.center + q_rotate(mesh.rotation, onMesh);
+                const float3 onPlane = point - n * (offset + dot(onMesh, localN));
+                normals[out.count] = planeA ? n : -n;
+                out.contacts[out.count++] = NPContact{planeA ? onPlane : point, planeA ? point : onPlane,
+                                                      triangle | (3u << 29)};
+            }
+        }
     }
     // A second contact can tip this body during the solve. Sample support
     // directions on the lower hemisphere and retain any part of the lower
@@ -281,8 +292,6 @@ inline void meshPlanarSupportContacts(NPCShape mesh, float3 origin, float3 n, bo
         covered[j] = -FLT_MAX;
         for (uint k = 0; k < 5u; ++k)
             covered[j] = max(covered[j], dot(direction[j], vertices[range.x + selected[k]].xyz));
-        if (distinct)
-            covered[j] = max(covered[j], dot(direction[j], vertices[field.sampleRange.x + centerIndex].xyz));
     }
     while (out.count < MAX_CONTACTS) {
         uint pick = UINT_MAX;
@@ -1970,27 +1979,8 @@ inline bool refineMeshEdgeGap(float3 point, MeshSDFCollider field, device const 
     const float radius = abs(gap) + uncertainty;
     float bestSquared = radius * radius;
     float3 closest;
-    bool found = false;
-    for (uint node = field.triangleTree.x; node < field.triangleTree.y;) {
-        const float4 lo = samples[node], hi = samples[node + 1u];
-        const float3 outside = max(max(lo.xyz - point, point - hi.xyz), 0.f);
-        if (length_squared(outside) > bestSquared) {
-            node = as_type<uint>(lo.w);
-            continue;
-        }
-        node += 2u;
-        for (uint i = 0; i < as_type<uint>(hi.w); ++i) {
-            const float3 a = samples[node++].xyz, b = samples[node++].xyz, c = samples[node++].xyz;
-            const float3 p = closestOnMaterialTriangle(point, a, b, c);
-            const float squared = length_squared(point - p);
-            if (squared < bestSquared) {
-                closest = p;
-                bestSquared = squared;
-                found = true;
-            }
-        }
-    }
-    if (!found) return false;
+    const uint triangle = closestMeshTriangle(point, field, samples, bestSquared, closest);
+    if (triangle == UINT_MAX) return false;
     const float distance = sqrt(bestSquared);
     // Both signs can be consistent with the sampled cell near an unresolved
     // thin wall. Keep its signed field until the opposite sign is excluded.

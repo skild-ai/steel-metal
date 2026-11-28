@@ -266,6 +266,33 @@ final class MeshSDFTests: XCTestCase {
         }
     }
 
+    func testPlaneSupportIncludesTheMaterialCenterOfASmallFootprint() throws {
+        try CollisionTestSupport.requireMetal()
+        let foot = [F3(-0.00023, -0.00026, -0.006), F3(0.00031, -0.00025, -0.006),
+                    F3(0.00020, 0.00029, -0.006), F3(-0.00025, 0.00024, -0.006)]
+        let top = [F3(-0.003, -0.003, 0.006), F3(0.003, -0.003, 0.006),
+                   F3(0.003, 0.003, 0.006), F3(-0.003, 0.003, 0.006)]
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in foot.indices {
+            let j = (i + 1) % foot.count
+            faces += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        let mesh = try MeshSDF(mesh: SurfaceMesh(vertices: foot + top, normals: [], triangles: faces), resolution: 24)
+        var scene = PhysicsScene(name: "Small asymmetric support face")
+        scene.settings.collisionMargin = 0.001
+        scene.addBody(size: F3(1, 1, 0), density: 0, friction: 0, position: .zero)
+        scene.colliders[0].isInfinitePlane = true
+        let position = F3(0, 0, 0.0059)
+        let body = scene.addBody(size: mesh.size, density: 1, friction: 0, position: position, collisionEnabled: false)
+        scene.colliders.append(SceneCollider(body: body, meshSDF: mesh, friction: 0))
+        let rows = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        let center = foot.reduce(F3.zero, +) / Float(foot.count)
+        for materialPoint in foot + [center] {
+            let nearest = try XCTUnwrap(rows.map { simd_distance($0.pointB, materialPoint + position) }.min())
+            XCTAssertLessThan(nearest, 0.0000002)
+        }
+    }
+
     func testTiltedMeshKeepsTheOppositeFloorEdgeWithinTheContactGap() throws {
         try CollisionTestSupport.requireMetal()
         let field = try tube()
@@ -821,18 +848,18 @@ final class MeshSDFTests: XCTestCase {
                 edges.clear();
                 edges.mergeBlock(bins, 0u, lane, width);
                 if (group == 2) {
-                    NPPairContacts contacts;
-                    contacts.count = 0;
-                    float3 normals[MESH_MANIFOLD_CAPACITY];
+                    threadgroup MeshContactRow rows[MESH_MANIFOLD_CAPACITY];
+                    MeshContactOutput contacts{rows, 0u, float3(0)};
                     for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
                         const uint id = edges.uniqueKey(tile, lane, width);
                         MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
                         if (id != UINT_MAX) w = {float3(0), meshEdgeNormalFaces[id / 3], 0.f, id};
-                        emitMeshEdgeBatch(pair, w, lane, width, contacts, normals);
+                        contacts.appendBatch(w, pair.a);
                     }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                     if (!lane)
                         for (uint i = 0; i < MESH_MANIFOLD_CAPACITY; ++i)
-                            result[2 * meshEdgeTiles * width + i] = i < uint(contacts.count) ? contacts.contacts[i].feature : UINT_MAX;
+                            result[2 * meshEdgeTiles * width + i] = i < contacts.count ? rows[i].feature : UINT_MAX;
                     return;
                 }
                 for (uint tile = 0; tile < meshEdgeTiles; ++tile)
@@ -915,22 +942,20 @@ final class MeshSDFTests: XCTestCase {
                     }
                     winners.mergeBlock(bins, start, lane, width);
                 }
-                NPPairContacts patch;
-                patch.count = 0;
-                float3 normals[MESH_MANIFOLD_CAPACITY];
-                if (!lane)
-                    for (uint i = 0; i < counts.x; ++i)
-                        emitMeshWitness({data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i}, pair.a, patch, normals);
+                threadgroup MeshContactRow rows[MESH_MANIFOLD_CAPACITY];
+                MeshContactOutput patch{rows, counts.x, float3(0)};
+                for (uint i = lane; i < counts.x; i += width) rows[i].feature = i;
                 for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
                     const uint i = winners.uniqueKey(tile, lane, width);
                     MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
                     if (i != UINT_MAX && i >= counts.x)
                         w = {data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i};
-                    emitMeshEdgeBatch(pair, w, lane, width, patch, normals);
+                    patch.appendBatch(w, pair.a);
                 }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
                 if (!lane)
                     for (uint i = 0; i < MESH_MANIFOLD_CAPACITY; ++i)
-                        result[i] = i < uint(patch.count) ? patch.contacts[i].feature : UINT_MAX;
+                        result[i] = i < patch.count ? rows[i].feature : UINT_MAX;
                 for (uint slot = lane; slot < meshMaterialSlots; slot += width)
                     result[MESH_MANIFOLD_CAPACITY + slot] = winners.keys[slot / width];
             }
