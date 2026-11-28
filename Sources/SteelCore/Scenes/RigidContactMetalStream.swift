@@ -1,7 +1,7 @@
 #if canImport(Metal)
 import Metal
 
-/// Shared Metal contact storage. Eight body-local witnesses per pair; static
+/// Shared Metal contact storage. Body-local witnesses have a fixed stride per pair. Static
 /// witnesses and world normals use replica-local world coordinates.
 public struct RigidContactMetalStorage {
     public let records: MTLBuffer
@@ -11,12 +11,15 @@ public struct RigidContactMetalStorage {
     public let pairFeatures: MTLBuffer
     public let pairWorlds: MTLBuffer?
     public let pairCapacity: Int
+    /// Number of record, material and feature slots reserved for each shape pair.
+    /// GPU solvers consume this stride in blocks of eight slots.
+    public let contactStride: Int
 
     public init(
         records: MTLBuffer, materials: MTLBuffer,
         pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
         pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
-        pairCapacity: Int
+        pairCapacity: Int, contactStride: Int = 8
     ) {
         self.records = records
         self.materials = materials
@@ -25,6 +28,7 @@ public struct RigidContactMetalStorage {
         self.pairFeatures = pairFeatures
         self.pairWorlds = pairWorlds
         self.pairCapacity = pairCapacity
+        self.contactStride = contactStride
     }
 }
 
@@ -43,17 +47,18 @@ public struct RigidContactMetalStream {
     public var pairFeatures: MTLBuffer { storage.pairFeatures }
     public var pairWorlds: MTLBuffer? { storage.pairWorlds }
     public var pairCapacity: Int { storage.pairCapacity }
+    public var contactStride: Int { storage.contactStride }
 
     public init(
         records: MTLBuffer, materials: MTLBuffer,
         pairContactCounts: MTLBuffer, pairShapes: MTLBuffer,
         pairFeatures: MTLBuffer, pairWorlds: MTLBuffer? = nil,
-        pairCount: Int, candidatePairCount: Int, pairCapacity: Int
+        pairCount: Int, candidatePairCount: Int, pairCapacity: Int, contactStride: Int = 8
     ) {
         storage = RigidContactMetalStorage(
             records: records, materials: materials,
             pairContactCounts: pairContactCounts, pairShapes: pairShapes,
-            pairFeatures: pairFeatures, pairWorlds: pairWorlds, pairCapacity: pairCapacity)
+            pairFeatures: pairFeatures, pairWorlds: pairWorlds, pairCapacity: pairCapacity, contactStride: contactStride)
         self.pairCount = pairCount
         self.candidatePairCount = candidatePairCount
     }

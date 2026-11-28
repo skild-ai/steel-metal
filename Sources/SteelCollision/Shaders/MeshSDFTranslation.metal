@@ -151,6 +151,140 @@ struct MeshCastFootprint {
     }
 };
 
+struct MeshTranslationCast {
+    float4 rotation;
+    float3 offset, delta, n, u, v;
+    float travel, tolerance;
+};
+
+template<typename Visitor>
+inline void visitTranslatingMeshFaces(thread const MeshTranslationCast& cast, MeshSDFCollider a, MeshSDFCollider b,
+                                     device const float4* data, uint lane, uint width, thread Visitor& visitor) {
+    uint node = a.triangleTree.x, ordinal = 0u;
+    while (node < a.triangleTree.y) {
+        const uint count = as_type<uint>(data[node + 1u].w);
+        node += 2u;
+        const uint firstIndex = (lane + width - ordinal % width) % width;
+        for (uint index = firstIndex; index < count; index += width) {
+            const uint triangle = node + 3u * index;
+            MeshCastTriangle src = meshCastTriangle(data, triangle);
+            for (uint i = 0; i < 3u; ++i)
+                src.point[i] = cast.offset + q_rotate(cast.rotation, src.point[i]);
+            const float3 lower = src.lower() + min(cast.delta, float3(0)) - cast.tolerance;
+            const float3 upper = src.upper() + max(cast.delta, float3(0)) + cast.tolerance;
+            const float2 levels = src.project(cast.n);
+            if (!visitor.acceptsSource(src, levels, cast)) continue;
+            const float height = levels.x;
+            uint other = b.triangleTree.x;
+            while (other < b.triangleTree.y) {
+                const float4 lo = data[other], hi = data[other + 1u];
+                if (any(lower > hi.xyz) || any(upper < lo.xyz)) {
+                    other = as_type<uint>(lo.w);
+                    continue;
+                }
+                const uint leafCount = as_type<uint>(hi.w);
+                other += 2u;
+                for (uint j = 0; j < leafCount; ++j, other += 3u) {
+                    const MeshCastTriangle dst = meshCastTriangle(data, other);
+                    if (any(dst.upper() < lower) || any(dst.lower() > upper))
+                        continue;
+                    visitor.offer(src, dst, height, triangle * 0x9e3779b1u ^ other * 0x85ebca6bu, cast);
+                }
+            }
+        }
+        node += 3u * count;
+        ordinal += count;
+    }
+}
+
+struct MeshFirstImpact {
+    float first = FLT_MAX, incompatible = FLT_MAX, footprintTime = FLT_MAX;
+    MeshCastFootprint footprint;
+
+    bool acceptsSource(thread const MeshCastTriangle&, float2, thread const MeshTranslationCast&) const { return true; }
+
+    void offer(thread const MeshCastTriangle& src, thread const MeshCastTriangle& dst, float height, uint feature,
+               thread const MeshTranslationCast& cast) {
+        const float3 n = cast.n, u = cast.u, v = cast.v, delta = cast.delta;
+        const float travel = cast.travel, tolerance = cast.tolerance;
+        const float timeTolerance = 2.f * tolerance / travel;
+        const float level = dst.project(n).y, gap = height - level;
+        const float end = min(1.f, first + timeTolerance);
+        if (gap > travel * end + tolerance)
+            return;
+        const float hit = meshTriangleCast(src, dst, delta, n, end, tolerance);
+        if (hit == FLT_MAX)
+            return;
+        first = min(first, hit);
+        // Every simultaneous hit must admit this physical separating
+        // plane, including side faces at an edge of the support.
+        if (gap - hit * travel < -2.f * tolerance) {
+            incompatible = min(incompatible, hit);
+            return;
+        }
+        if (hit > footprintTime + timeTolerance)
+            return;
+        if (hit + timeTolerance < footprintTime)
+            footprint.clear();
+        footprintTime = min(footprintTime, hit);
+        const auto featureA = meshCastFeature(src, height, n, u, v, tolerance);
+        const auto featureB = meshCastFeature(dst, level, n, u, v, tolerance);
+        footprint.intersect(featureA, featureB, .5f * (height + level), feature, tolerance);
+    }
+};
+
+// Each boundary direction of the first footprint defines a possible pivot.
+// The next parallel face to carry load minimizes additional gap / lever arm
+// about that pivot. Both faces retain their initial, independently measured gaps.
+struct MeshRockingLimits {
+    float firstGap, boundary[8], score[8], gap[8];
+    float3 point[8];
+    uint id[8];
+
+    // A subsequent face must extend beyond the first footprint on both shapes.
+    // Bounding their tangent projections avoids another tree traversal for a
+    // flat landing whose first footprint already spans the possible supports.
+    bool canExtend(thread const MeshTranslationCast& cast, float3 sourceHalf, float3 targetHalf) const {
+        const float3 u = cast.u, v = cast.v;
+        const float3 directions[8] = {u, u + v, v, v - u, -u, -u - v, -v, u - v};
+        for (uint i = 0; i < 8; ++i) {
+            const float3 axis = directions[i];
+            const float highA = dot(cast.offset, axis) + dot(sourceHalf, abs(q_rotate(q_conj(cast.rotation), axis)));
+            const float highB = dot(targetHalf, abs(axis));
+            if (min(highA, highB) > boundary[i] + cast.tolerance) return true;
+        }
+        return false;
+    }
+
+    bool acceptsSource(thread const MeshCastTriangle& src, float2 level, thread const MeshTranslationCast& cast) const {
+        return level.y - level.x <= cast.tolerance && dot(src.normal(), cast.n) < 0.f;
+    }
+
+    void offer(thread const MeshCastTriangle& src, thread const MeshCastTriangle& dst, float height, uint feature,
+               thread const MeshTranslationCast& cast) {
+        const float2 level = dst.project(cast.n);
+        const float clearance = height - level.y, extra = clearance - firstGap;
+        if (level.y - level.x > cast.tolerance || dot(dst.normal(), cast.n) <= 0.f
+            || extra <= 2.f * cast.tolerance || clearance > cast.travel) return;
+        MeshCastFootprint overlap;
+        overlap.clear();
+        const auto srcFace = meshCastFeature(src, height, cast.n, cast.u, cast.v, cast.tolerance);
+        const auto dstFace = meshCastFeature(dst, level.y, cast.n, cast.u, cast.v, cast.tolerance);
+        overlap.intersect(srcFace, dstFace, .5f * (height + level.y), feature, cast.tolerance);
+        for (uint k = 0; k < 8; ++k) {
+            const float lever = overlap.score[k] - boundary[k];
+            if (lever <= cast.tolerance) continue;
+            const float candidate = lever / extra;
+            if (candidate > score[k] || (candidate == score[k] && overlap.id[k] < id[k])) {
+                score[k] = candidate;
+                gap[k] = clearance;
+                id[k] = overlap.id[k];
+                point[k] = overlap.point[k];
+            }
+        }
+    }
+};
+
 inline bool meshTranslationPlaneContacts(thread const MeshSDFPair& pair,
                                          thread const MeshSDFMotion& motion,
                                          float margin,
@@ -158,7 +292,7 @@ inline bool meshTranslationPlaneContacts(thread const MeshSDFPair& pair,
                                          device const float4* data,
                                          uint lane,
                                          uint width,
-                                         thread NPPairContacts& contacts,
+                                         thread MeshSurfacePatch& contacts,
                                          thread float3* normals) {
     if (margin > 0.f)
         return false;
@@ -179,80 +313,31 @@ inline bool meshTranslationPlaneContacts(thread const MeshSDFPair& pair,
     const float3 n = -delta / travel;
     const float3 u = normalize(cross(n, abs(n.x) < .8f ? float3(1, 0, 0) : float3(0, 1, 0))), v = cross(n, u);
     const float timeTolerance = 2.f * tolerance / travel;
-    float first = FLT_MAX, incompatible = FLT_MAX, footprintTime = FLT_MAX;
-    MeshCastFootprint footprint;
-    footprint.clear();
-    uint node = a.triangleTree.x, ordinal = 0u;
-    while (node < a.triangleTree.y) {
-        const uint count = as_type<uint>(data[node + 1u].w);
-        node += 2u;
-        const uint firstIndex = (lane + width - ordinal % width) % width;
-        for (uint index = firstIndex; index < count; index += width) {
-            const uint triangle = node + 3u * index;
-            MeshCastTriangle src = meshCastTriangle(data, triangle);
-            for (uint i = 0; i < 3u; ++i)
-                src.point[i] = offset + q_rotate(rotation, src.point[i]);
-            const float3 lower = src.lower() + min(delta, float3(0)) - tolerance;
-            const float3 upper = src.upper() + max(delta, float3(0)) + tolerance;
-            const float height = src.project(n).x;
-            uint other = b.triangleTree.x;
-            while (other < b.triangleTree.y) {
-                const float4 lo = data[other], hi = data[other + 1u];
-                if (any(lower > hi.xyz) || any(upper < lo.xyz)) {
-                    other = as_type<uint>(lo.w);
-                    continue;
-                }
-                const uint leafCount = as_type<uint>(hi.w);
-                other += 2u;
-                for (uint j = 0; j < leafCount; ++j, other += 3u) {
-                    const MeshCastTriangle dst = meshCastTriangle(data, other);
-                    if (any(dst.upper() < lower) || any(dst.lower() > upper))
-                        continue;
-                    const float level = dst.project(n).y, gap = height - level;
-                    const float end = min(1.f, first + timeTolerance);
-                    if (gap > travel * end + tolerance)
-                        continue;
-                    const float hit = meshTriangleCast(src, dst, delta, n, end, tolerance);
-                    if (hit == FLT_MAX)
-                        continue;
-                    first = min(first, hit);
-                    // Every simultaneous hit must admit this physical separating
-                    // plane, including side faces at an edge of the support.
-                    if (gap - hit * travel < -2.f * tolerance) {
-                        incompatible = min(incompatible, hit);
-                        continue;
-                    }
-                    if (hit > footprintTime + timeTolerance)
-                        continue;
-                    if (hit + timeTolerance < footprintTime)
-                        footprint.clear();
-                    footprintTime = min(footprintTime, hit);
-                    const auto featureA = meshCastFeature(src, height, n, u, v, tolerance);
-                    const auto featureB = meshCastFeature(dst, level, n, u, v, tolerance);
-                    footprint.intersect(featureA, featureB, .5f * (height + level),
-                                        triangle * 0x9e3779b1u ^ other * 0x85ebca6bu, tolerance);
-                }
-            }
-        }
-        node += 3u * count;
-        ordinal += count;
-    }
-    first = simd_min(first);
-    if (first == FLT_MAX || simd_min(incompatible) <= first + timeTolerance)
+    const MeshTranslationCast cast = {rotation, offset, delta, n, u, v, travel, tolerance};
+    MeshFirstImpact impact;
+    impact.footprint.clear();
+    visitTranslatingMeshFaces(cast, a, b, data, lane, width, impact);
+    const float first = simd_min(impact.first);
+    if (first == FLT_MAX || simd_min(impact.incompatible) <= first + timeTolerance)
         return false;
     const float4 toA = q_conj(pair.a.rotation);
     const float3 normal = q_rotate(toA, q_rotate(target.rotation, side ? n : -n));
     MeshSDFWitness selected[8];
+    MeshRockingLimits rocking = {};
+    rocking.firstGap = first * travel;
     uint kept = 0u;
     for (uint k = 0; k < 8u; ++k) {
-        const float score = footprintTime <= first + timeTolerance ? footprint.score[k] : -FLT_MAX;
+        const float score = impact.footprintTime <= first + timeTolerance ? impact.footprint.score[k] : -FLT_MAX;
         const float best = simd_max(score);
+        rocking.boundary[k] = best;
+        rocking.score[k] = -FLT_MAX;
+        rocking.id[k] = UINT_MAX;
         if (best == -FLT_MAX)
             continue;
-        const float3 p = footprint.point[k], midpoint = p.x * u + p.y * v + p.z * n;
+        const float3 p = impact.footprint.point[k], midpoint = p.x * u + p.y * v + p.z * n;
         const MeshSDFWitness local = {
             q_rotate(toA, target.center - pair.a.center + q_rotate(target.rotation, midpoint)), normal, first * travel,
-            (1u << 31) | (side << 29) | (footprint.id[k] & 0x1fffffffu)};
+            (1u << 31) | (side << 29) | (impact.footprint.id[k] & 0x1fffffffu)};
         const auto witness = selectMeshWitness(local, score, best, lane, width);
         bool duplicate = false;
         for (uint i = 0; i < kept; ++i)
@@ -273,8 +358,30 @@ inline bool meshTranslationPlaneContacts(thread const MeshSDFPair& pair,
     if (!lane) {
         contacts.count = 0;
         contacts.normalBA = float3(0);
-        for (uint i = 0; i < min(kept, uint(MESH_MANIFOLD_CAPACITY)); ++i)
+        for (uint i = 0; i < min(kept, uint(MESH_PATCH_CAPACITY)); ++i)
             emitMeshWitness(selected[i], pair.a, contacts, normals);
+    }
+    if (travel - rocking.firstGap > 2.f * tolerance
+        && rocking.canExtend(cast, .5f * source.dimensions.xyz, .5f * target.dimensions.xyz)) {
+        visitTranslatingMeshFaces(cast, a, b, data, lane, width, rocking);
+        kept = 0u;
+        for (uint k = 0; k < 8; ++k) {
+            const float best = simd_max(rocking.score[k]);
+            if (best == -FLT_MAX) continue;
+            const float3 p = rocking.point[k], midpoint = p.x * u + p.y * v + p.z * n;
+            const MeshSDFWitness local = {
+                q_rotate(toA, target.center - pair.a.center + q_rotate(target.rotation, midpoint)), normal, rocking.gap[k],
+                (1u << 31) | (side << 29) | (rocking.id[k] & 0x1fffffffu)};
+            const auto w = selectMeshWitness(local, rocking.score[k], best, lane, width);
+            bool duplicate = false;
+            for (uint j = 0; j < kept; ++j)
+                duplicate |= length_squared(w.midpoint - selected[j].midpoint) <= tolerance * tolerance
+                             && abs(w.gap - selected[j].gap) <= tolerance;
+            if (!duplicate) {
+                selected[kept++] = w;
+                if (!lane && contacts.count < MESH_PATCH_CAPACITY) emitMeshWitness(w, pair.a, contacts, normals);
+            }
+        }
     }
     return true;
 }

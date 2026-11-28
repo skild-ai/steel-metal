@@ -1760,7 +1760,8 @@ struct NarrowPhase {
             }
         }
         const bool enclosed = meshPairContactsForStep(query, motion, shape_field(sa,1u).w + shape_field(sb,1u).w,
-            candidate_threshold(sa,sb), scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals);
+            min(shape_field(sa,0u).w + shape_field(sb,0u).w, params.contact_gap), candidate_threshold(sa,sb),
+            scene_f + SF_VERTS, fields, distances, samples, lane, width, found, normals);
         if (lane != 0u) return;
         const uint seed = hash(sa * 7919u + sb * 104729u);
         // A flat support has several normal constraints on the same free body.

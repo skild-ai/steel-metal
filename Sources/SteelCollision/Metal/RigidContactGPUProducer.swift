@@ -176,8 +176,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         self.layout = layout
         self.convex = convex
         self.hierarchy = hierarchy
-        contactSlotsPerPair = scene.colliders.contains { $0.collisionEnabled && $0.meshSDF != nil }
-            ? collisionMaxContacts : collisionConvexMaxContacts
+        let meshBodies = Set(scene.colliders.lazy.filter { $0.collisionEnabled && $0.meshSDF != nil }.map(\.body))
+        if meshBodies.count > 1 && meshBodies.contains(where: { scene.bodies[$0].isDynamic }) {
+            contactSlotsPerPair = collisionMaxContacts
+        } else {
+            contactSlotsPerPair = meshBodies.isEmpty ? collisionConvexMaxContacts : collisionSurfacePatchContacts
+        }
         library = try CollisionShaderLibrary.shared(
             device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
@@ -648,7 +652,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         return RigidContactMetalStream(
             records: records, materials: materials, pairContactCounts: pairContactCounts,
             pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
-            pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: contactPairCapacity)
+            pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: contactPairCapacity,
+            contactStride: contactSlotsPerPair)
     }
 
     /// Updates material tables used by the next collision export, preserving the producer's
@@ -855,7 +860,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             storage: RigidContactMetalStorage(
                 records: records, materials: materials, pairContactCounts: pairContactCounts,
                 pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
-                pairCapacity: contactPairCapacity), header: header)
+                pairCapacity: contactPairCapacity, contactStride: contactSlotsPerPair), header: header)
     }
 
     // MARK: - Encoding

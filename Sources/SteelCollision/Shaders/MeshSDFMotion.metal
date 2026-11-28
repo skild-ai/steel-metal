@@ -4,7 +4,7 @@
 inline bool meshExteriorFaceContacts(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
                                      float reach, device const MeshSDFCollider* fields,
                                      device const float4* samples, uint lane, uint width,
-                                     thread NPPairContacts& contacts, thread float3* normals) {
+                                     thread MeshSurfacePatch& contacts, thread float3* normals) {
     for (uint side = 0; side < 2u; ++side) {
         const NPCShape mesh = side ? pair.b : pair.a, support = side ? pair.a : pair.b;
         const MeshSDFCollider field = fields[support.collider];
@@ -219,13 +219,13 @@ struct SweptMeshPatch {
     }
 
     void append(NPCShape reference, float latest, uint lane, uint width,
-                thread NPPairContacts& found, thread float3* normals) const {
+                thread MeshSurfacePatch& found, thread float3* normals) const {
         for (uint k = 0; k < slots; ++k) {
             const float score = times[k] <= latest ? scores[k] : -FLT_MAX;
             const float best = simd_max(score);
             if (best == -FLT_MAX) continue;
             const MeshSDFWitness chosen = selectMeshWitness(witnesses[k], score, best, lane, width);
-            if (lane == 0u && found.count < MESH_MANIFOLD_CAPACITY) {
+            if (lane == 0u && found.count < MESH_PATCH_CAPACITY) {
                 bool duplicate = false;
                 for (int j = 0; j < found.count; ++j) duplicate |= found.contacts[j].feature == chosen.feature;
                 if (!duplicate) emitMeshWitness(chosen, reference, found, normals);
@@ -260,10 +260,10 @@ struct SweptMeshFaces {
                float margin,
                uint lane,
                uint width,
-               thread NPPairContacts& found,
+               thread MeshSurfacePatch& found,
                thread float3* normals) const {
-        NPPairContacts previous;
-        float3 previousNormals[MESH_MANIFOLD_CAPACITY];
+        MeshSurfacePatch previous;
+        float3 previousNormals[MESH_PATCH_CAPACITY];
         if (!lane) {
             previous = found;
             found.count = 0;
@@ -283,7 +283,7 @@ struct SweptMeshFaces {
                 if (best == -FLT_MAX)
                     continue;
                 const auto w = selectMeshWitness(point[i], scores[i], best, lane, width);
-                if (!lane && found.count < MESH_MANIFOLD_CAPACITY) {
+                if (!lane && found.count < MESH_PATCH_CAPACITY) {
                     bool exists = false;
                     for (int k = 0; k < found.count; ++k)
                         exists |= found.contacts[k].feature == w.feature
@@ -294,7 +294,7 @@ struct SweptMeshFaces {
             }
         }
         if (!lane) {
-            for (int i = 0; i < previous.count && found.count < MESH_MANIFOLD_CAPACITY; ++i) {
+            for (int i = 0; i < previous.count && found.count < MESH_PATCH_CAPACITY; ++i) {
                 bool exists = false;
                 for (int k = 0; k < found.count; ++k)
                     exists |= found.contacts[k].feature == previous.contacts[i].feature
@@ -330,8 +330,8 @@ inline void restoreMeshAnchors(thread NPContact& point,
 }
 
 inline void
-appendNewMeshContact(NPContact point, float3 normal, thread NPPairContacts& contacts, thread float3* normals) {
-    if (contacts.count == MESH_MANIFOLD_CAPACITY)
+appendNewMeshContact(NPContact point, float3 normal, thread MeshSurfacePatch& contacts, thread float3* normals) {
+    if (contacts.count == MESH_PATCH_CAPACITY)
         return;
     for (int j = 0; j < contacts.count; ++j) {
         if (contacts.contacts[j].feature == point.feature)
@@ -391,10 +391,10 @@ inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
                                      uint lane,
                                      uint width,
                                      thread const SweptMeshPatch& crossings,
-                                     thread NPPairContacts& found,
+                                     thread MeshSurfacePatch& found,
                                      thread float3* normals) {
-    NPPairContacts previous;
-    float3 previousNormals[MESH_MANIFOLD_CAPACITY];
+    MeshSurfacePatch previous;
+    float3 previousNormals[MESH_PATCH_CAPACITY];
     if (lane == 0u) {
         previous = found;
         found.count = 0;
@@ -410,11 +410,11 @@ inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
     MeshSDFPair end = pair;
     end.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], 1.f);
     end.b = meshSweepPose(pair.b, motion.shift[1], motion.spin[1], 1.f);
-    NPPairContacts atEnd;
-    float3 endNormals[MESH_MANIFOLD_CAPACITY];
+    MeshSurfacePatch atEnd;
+    float3 endNormals[MESH_PATCH_CAPACITY];
     npMeshSDFContacts(end, margin + uncertainty, samples, fields, distances, samples, lane, width, atEnd, endNormals, true);
     if (lane == 0u) {
-        for (int i = 0; i < atEnd.count && found.count < MESH_MANIFOLD_CAPACITY; ++i) {
+        for (int i = 0; i < atEnd.count && found.count < MESH_PATCH_CAPACITY; ++i) {
             NPContact point = atEnd.contacts[i];
             float3 normal = endNormals[i];
             const float gap = dot(point.xB - point.xA, normal);
@@ -446,7 +446,7 @@ inline void mergeSlidingMeshContacts(thread const MeshSDFPair& pair,
                 normals[i] = previousNormals[i];
             return;
         }
-        for (int i = 0; i < previous.count && found.count < MESH_MANIFOLD_CAPACITY; ++i) {
+        for (int i = 0; i < previous.count && found.count < MESH_PATCH_CAPACITY; ++i) {
             const NPContact point = previous.contacts[i];
             if (dot(previousNormals[i], point.xB - point.xA) > margin)
                 appendNewMeshContact(point, previousNormals[i], found, normals);
@@ -463,7 +463,7 @@ inline MeshSDFMotion slidingMeshMotion(thread const MeshSDFPair& pair,
                                        float margin,
                                        float spacing,
                                        uint lane,
-                                       thread const NPPairContacts& found,
+                                       thread const MeshSurfacePatch& found,
                                        thread const float3* normals,
                                        thread uint& projectedSupport) {
     float3 shiftA = 0.f, spinA = 0.f, shiftB = 0.f, spinB = 0.f;
@@ -473,8 +473,8 @@ inline MeshSDFMotion slidingMeshMotion(thread const MeshSDFPair& pair,
             origin += .5f * (found.contacts[k].xA + found.contacts[k].xB);
         origin /= float(found.count);
         float radius = spacing;
-        float3 moment[MESH_MANIFOLD_CAPACITY];
-        float allowance[MESH_MANIFOLD_CAPACITY], multipliers[MESH_MANIFOLD_CAPACITY] = {};
+        float3 moment[MESH_PATCH_CAPACITY];
+        float allowance[MESH_PATCH_CAPACITY], multipliers[MESH_PATCH_CAPACITY] = {};
         for (int k = 0; k < found.count; ++k) {
             const NPContact w = found.contacts[k];
             moment[k] = .5f * (w.xA + w.xB) - origin;
@@ -537,15 +537,15 @@ inline void completeSweptFlatPatches(thread const MeshSDFPair& pair,
                                      device const float4* samples,
                                      uint lane,
                                      uint width,
-                                     thread NPPairContacts& found,
+                                     thread MeshSurfacePatch& found,
                                      thread float3* normals) {
     const float spacing = min(fields[pair.a.collider].originVoxel.w, fields[pair.b.collider].originVoxel.w);
     uint activeSupport = 0u;
     const MeshSDFMotion admissible =
         redirected ? slidingMeshMotion(pair, motion, margin, spacing, lane, found, normals, activeSupport) : motion;
-    NPPairContacts previous, planes;
+    MeshSurfacePatch previous, planes;
     planes.count = 0;
-    float3 saved[MESH_MANIFOLD_CAPACITY], newNormals[MESH_MANIFOLD_CAPACITY], used[6];
+    float3 saved[MESH_PATCH_CAPACITY], newNormals[MESH_PATCH_CAPACITY], used[6];
     uint usedCount = 0u;
     if (!lane) {
         previous = found;
@@ -634,7 +634,7 @@ inline void completeSweptFlatPatches(thread const MeshSDFPair& pair,
                     continue;
                 got = true;
                 auto w = selectMeshWitness(extrema[k], scores[k], best, lane, width);
-                if (!lane && planes.count < MESH_MANIFOLD_CAPACITY) {
+                if (!lane && planes.count < MESH_PATCH_CAPACITY) {
                     bool duplicate = false;
                     for (int x = 0; x < planes.count; ++x)
                         duplicate |= planes.contacts[x].feature == w.feature && dot(newNormals[x], normal) > .99f;
@@ -650,7 +650,7 @@ inline void completeSweptFlatPatches(thread const MeshSDFPair& pair,
         found = planes;
         for (int j = 0; j < planes.count; ++j)
             normals[j] = newNormals[j];
-        for (int j = 0; j < previous.count && found.count < MESH_MANIFOLD_CAPACITY; ++j) {
+        for (int j = 0; j < previous.count && found.count < MESH_PATCH_CAPACITY; ++j) {
             bool duplicate = false;
             for (int k = 0; k < found.count; ++k)
                 duplicate |=
@@ -680,7 +680,7 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
                                     device const float4* samples,
                                     uint lane,
                                     uint width,
-                                    thread NPPairContacts& found,
+                                    thread MeshSurfacePatch& found,
                                     thread float3* normals) {
     uint projectedSupport = 0u;
     const float spacing = min(fields[pair.a.collider].originVoxel.w, fields[pair.b.collider].originVoxel.w);
@@ -864,8 +864,8 @@ inline void gatherSweptMeshContacts(thread const MeshSDFPair& pair, bool fitted,
         MeshSDFPair impact = pair;
         impact.a = meshSweepPose(pair.a, motion.shift[0], motion.spin[0], hit);
         impact.b = meshSweepPose(pair.b, motion.shift[1], motion.spin[1], hit);
-        NPPairContacts future;
-        float3 nextNormals[MESH_MANIFOLD_CAPACITY];
+        MeshSurfacePatch future;
+        float3 nextNormals[MESH_PATCH_CAPACITY];
         npMeshSDFContacts(impact, margin + 2.f * uncertainty + 2.e-6f, samples, fields, distances, samples, lane, width,
                           future, nextNormals);
         if (!lane && future.count > 0) {
@@ -953,14 +953,14 @@ inline void refineSeparatedMeshSweep(thread const MeshSDFPair& pair, bool fitted
                                      device const float4* samples,
                                      uint lane,
                                      uint width,
-                                     thread NPPairContacts& contacts,
+                                     thread MeshSurfacePatch& contacts,
                                      thread float3* normals) {
     if (pair.a.kind != SHAPE_MESH_SDF || pair.b.kind != SHAPE_MESH_SDF)
         return;
     gatherSweptMeshContacts(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, contacts, normals);
     if (lane != 0u)
         return;
-    uint original[MESH_MANIFOLD_CAPACITY];
+    uint original[MESH_PATCH_CAPACITY];
     for (int i = 0; i < contacts.count; ++i)
         original[i] = contacts.contacts[i].feature;
     for (int i = 0; i < contacts.count; ++i) {
@@ -993,26 +993,83 @@ inline void refineSeparatedMeshSweep(thread const MeshSDFPair& pair, bool fitted
     }
 }
 
+inline void emitMeshEdgeBatch(thread const MeshSDFPair& pair, MeshSDFWitness w, uint lane, uint width,
+                              thread NPPairContacts& contacts, thread float3* normals) {
+    for (ushort k = 0; k < width; ++k) {
+        const MeshSDFWitness row = {simd_shuffle(w.midpoint, k), simd_shuffle(w.normal, k),
+                                    simd_shuffle(w.gap, k), simd_shuffle(w.feature, k)};
+        if (!lane && row.feature != UINT_MAX && contacts.count < MESH_MANIFOLD_CAPACITY)
+            emitMeshWitness(row, pair.a, contacts, normals);
+    }
+}
+
+// The directional and material-cell winners come first. Each physical
+// feature is emitted once, even when it wins several independent slots.
+inline void appendMeshEdgeSupports(thread const MeshSDFPair& pair, thread const MeshEdgeSupports& edges,
+                                   float reach, float margin, float regularReach,
+                                   device const MeshSDFCollider* fields, device const float* distances,
+                                   device const float4* samples, uint lane, uint width,
+                                   thread NPPairContacts& contacts, thread float3* normals) {
+    const uint base = uint(simd_broadcast_first(contacts.count));
+    const MeshSDFCollider a = fields[pair.a.collider], b = fields[pair.b.collider];
+    for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
+        if (simd_broadcast_first(contacts.count) >= MESH_MANIFOLD_CAPACITY) break;
+        uint id = edges.uniqueKey(tile, lane, width);
+        if (!simd_any(id != UINT_MAX)) continue;
+        for (uint i = 0; i < base; ++i) {
+            const uint feature = simd_broadcast_first(lane ? UINT_MAX : contacts.contacts[i].feature);
+            if ((id | (1u << 30u)) == feature) id = UINT_MAX;
+        }
+        MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
+        if (id != UINT_MAX) {
+            const uint side = (id >> 29u) & 1u;
+            const float inner = meshEdgeInnerReach(side ? a : b, margin, regularReach);
+            w = sampleFittedMaterialEdge(pair, a, b, samples, distances, id, reach, inner);
+        }
+        emitMeshEdgeBatch(pair, w, lane, width, contacts, normals);
+    }
+}
+
 // Current and swept contacts share the same finite-surface proof.
 inline bool meshPairContactsForStep(thread const MeshSDFPair& pair, thread const MeshSDFMotion& motion,
-                                    float margin, float reach, device const float4* hulls,
+                                    float margin, float baseGap, float reach, device const float4* hulls,
                                     device const MeshSDFCollider* fields, device const float* distances,
                                     device const float4* samples, uint lane, uint width,
                                     thread NPPairContacts& contacts, thread float3* normals) {
+    MeshSurfacePatch patch;
+    float3 patchNormals[MESH_PATCH_CAPACITY];
+    MeshEdgeSupports edges;
+    edges.clear();
+    float travel = 0.f;
     bool sampleMovingFaces = false;
+    bool exterior = false;
     if (pair.a.kind == SHAPE_MESH_SDF && pair.b.kind == SHAPE_MESH_SDF) {
-        if (meshExteriorFaceContacts(pair, motion, reach, fields, samples, lane, width, contacts, normals)
-            || meshTranslationPlaneContacts(pair, motion, margin, fields, samples, lane, width, contacts, normals))
-            return false;
+        exterior = meshExteriorFaceContacts(pair, motion, reach, fields, samples, lane, width, patch, patchNormals)
+            || meshTranslationPlaneContacts(pair, motion, margin, fields, samples, lane, width, patch, patchNormals);
         // An interior point can cross to the next flank while its edge minimum
         // stays on the first flank. Compare the travel bound to the half-cell stencil.
-        const float travel = length(motion.shift[1] - motion.shift[0]) + length(motion.spin[0]) * pair.a.dimensions.w
-                             + length(motion.spin[1]) * pair.b.dimensions.w;
+        travel = length(motion.shift[1] - motion.shift[0]) + length(motion.spin[0]) * pair.a.dimensions.w
+                 + length(motion.spin[1]) * pair.b.dimensions.w;
         const float cell = min(fields[pair.a.collider].originVoxel.w, fields[pair.b.collider].originVoxel.w);
         sampleMovingFaces = travel > 0.5f * cell;
     }
-    const bool fitted = npMeshSDFContacts(pair, reach, hulls, fields, distances, samples, lane, width, contacts, normals,
-                                          sampleMovingFaces);
-    refineSeparatedMeshSweep(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, contacts, normals);
+    bool fitted = false;
+    if (!exterior) {
+        fitted = npMeshSDFContacts(pair, reach, hulls, fields, distances, samples, lane, width, patch, patchNormals,
+                                   sampleMovingFaces, &edges, margin, min(reach, margin + baseGap), margin + travel);
+        refineSeparatedMeshSweep(pair, fitted, motion, margin, reach, fields, distances, samples, lane, width, patch, patchNormals);
+    }
+    contacts.count = 0;
+    if (lane == 0) {
+        contacts.normalBA = patch.normalBA;
+        for (int j = 0; j < patch.count; ++j) {
+            contacts.contacts[j] = patch.contacts[j];
+            normals[j] = patchNormals[j];
+        }
+        contacts.count = patch.count;
+    }
+    if (!fitted || !edges.anyWinner()) return fitted;
+    appendMeshEdgeSupports(pair, edges, reach, margin, min(reach, margin + baseGap),
+                           fields, distances, samples, lane, width, contacts, normals);
     return fitted;
 }

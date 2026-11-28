@@ -151,7 +151,7 @@ inline void npCollidePass(device const float4* posLin,
             p.stB == SHAPE_HULL ? colliderHullRange[p.ib] : uint2(0)};
         const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB},
                                    {P.dt * velAng[p.ba].xyz, P.dt * velAng[p.bb].xyz}};
-        meshPairContactsForStep(query, motion, margins, pairParams.collisionMargin, convexHullVertices,
+        meshPairContactsForStep(query, motion, margins, baseGap, pairParams.collisionMargin, convexHullVertices,
                                 fields, distances, samples, lane, width, found, pointNormals);
         if (lane != 0u) return;
     } else if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {

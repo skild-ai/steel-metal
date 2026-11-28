@@ -384,6 +384,7 @@ public final class SteelMetalSolver {
     var bKinematicShapeMotion: MTLBuffer?
     var simulationTime: Double = 0
     var bExternalRecords, bExternalMaterials, bExternalPairContactCount: MTLBuffer
+    private var externalPageCounts: MTLBuffer?
     var bExternalPairBodyA, bExternalPairBodyB: MTLBuffer
     var bExternalWorldPairStart, bExternalPairWorld: MTLBuffer
     var bExternalPairIdentity: MTLBuffer
@@ -401,6 +402,7 @@ public final class SteelMetalSolver {
         let world: Int32
         let shapeA: Int32
         let shapeB: Int32
+        var page = 0
     }
     var externalPairIdentities: [ExternalPairKey: Int32] = [:]
     var externalPairKeyByIdentity: [ExternalPairKey?] = []
@@ -1820,11 +1822,6 @@ public final class SteelMetalSolver {
                 end += 1
             }
             let count = end - index
-            guard count <= Self.slotsPerPair else {
-                throw SteelContactStreamError.tooManyContacts(
-                    world: world, shapeA: first.shapeA,
-                    shapeB: first.shapeB)
-            }
             let pairMaterial = stream.materials[index]
             for contact in (index + 1)..<end
             where stream.records[contact].friction != first.friction
@@ -1864,16 +1861,18 @@ public final class SteelMetalSolver {
                 index = end
                 continue
             }
-            pairsPerWorld[world] += 1
+            pairsPerWorld[world] += (count + Self.slotsPerPair - 1) / Self.slotsPerPair
             guard pairsPerWorld[world] <= capacity.maxContactPairsPerWorld else {
                 throw SteelContactStreamError.pairCapacityExceeded(
                     world: world, demanded: pairsPerWorld[world],
                     capacity: capacity.maxContactPairsPerWorld)
             }
-            runs.append(
-                Run(
-                    key: key, start: index, count: count,
-                    bodyA: bodyA, bodyB: bodyB))
+            for start in stride(from: index, to: end, by: Self.slotsPerPair) {
+                var blockKey = key
+                blockKey.page = (start - index) / Self.slotsPerPair
+                runs.append(Run(key: blockKey, start: start, count: min(Self.slotsPerPair, end - start),
+                                bodyA: bodyA, bodyB: bodyB))
+            }
             index = end
         }
 
@@ -2000,19 +1999,25 @@ public final class SteelMetalSolver {
             throw SteelContactStreamError.capacityExceeded(
                 demanded: stream.candidatePairCount, emitted: stream.pairCount)
         }
+        let contactStride = stream.contactStride
+        guard contactStride >= Self.slotsPerPair, contactStride.isMultiple(of: Self.slotsPerPair),
+              contactStride <= Int(Int32.max), stream.pairCount <= Int(Int32.max) / contactStride else {
+            throw SteelMetalRunError.invalidContactBuffers("invalid contact record stride or count")
+        }
+        let blocks = contactStride / Self.slotsPerPair
         // Divide buffer lengths before checking counts so malformed Int.max
         // declarations cannot overflow host arithmetic before validation.
         guard
             stream.records.length
-                / (Self.slotsPerPair
+                / (contactStride
                     * MemoryLayout<RigidContactRecord>.stride) >= stream.pairCount,
             stream.materials.length
-                / (Self.slotsPerPair
+                / (contactStride
                     * MemoryLayout<RigidContactMaterial>.stride) >= stream.pairCount,
             stream.pairContactCounts.length / MemoryLayout<UInt32>.stride >= stream.pairCount,
             stream.pairShapes.length / MemoryLayout<SIMD2<Int32>>.stride >= stream.pairCount,
             stream.pairFeatures.length
-                / (Self.slotsPerPair
+                / (contactStride
                     * MemoryLayout<Int32>.stride) >= stream.pairCount,
             stream.pairWorlds.map({ $0.length / MemoryLayout<Int32>.stride >= stream.pairCount }) ?? true
         else {
@@ -2057,7 +2062,7 @@ public final class SteelMetalSolver {
         var pairsPerWorld = [Int](repeating: 0, count: model.worldCount)
         for sourcePair in 0..<stream.pairCount where countPtr[sourcePair] > 0 {
             let count = Int(countPtr[sourcePair])
-            guard count <= Self.slotsPerPair else {
+            guard count <= contactStride else {
                 throw SteelMetalRunError.invalidContactBuffers(
                     "pair \(sourcePair) contains \(count) contacts")
             }
@@ -2070,44 +2075,44 @@ public final class SteelMetalSolver {
                 world: Int32(world), shapeA: shapes.x, shapeB: shapes.y)
             guard seenKeys.insert(key).inserted else {
                 throw SteelContactStreamError.nonContiguousPair(
-                    index: sourcePair * Self.slotsPerPair)
+                    index: sourcePair * contactStride)
             }
             let bodyA = try body(for: shapes.x, world: world)
             let bodyB = try body(for: shapes.y, world: world)
             guard bodyA >= 0 || bodyB >= 0 else {
                 throw SteelContactStreamError.staticPair(
-                    index: sourcePair * Self.slotsPerPair)
+                    index: sourcePair * contactStride)
             }
-            var features = SIMD8<Int32>(repeating: 0)
-            for contact in 0..<count {
-                features[contact] =
-                    featurePtr[
-                        sourcePair * Self.slotsPerPair + contact]
-                if (0..<contact).contains(where: {
-                    features[$0] == features[contact]
-                }) {
-                    throw SteelContactStreamError.duplicateFeature(
-                        world: world, shapeA: shapes.x, shapeB: shapes.y,
-                        feature: features[contact])
+            let source = sourcePair * contactStride
+            let activeBlocks = (count + Self.slotsPerPair - 1) / Self.slotsPerPair
+            let responds = steelContactCanRespond(Int(bodyA), Int(bodyB), bodyHasResponseDof)
+            if responds {
+                pairsPerWorld[world] += activeBlocks
+                guard pairsPerWorld[world] <= capacity.maxContactPairsPerWorld else {
+                    throw SteelContactStreamError.pairCapacityExceeded(
+                        world: world, demanded: pairsPerWorld[world], capacity: capacity.maxContactPairsPerWorld)
                 }
             }
-            guard
-                steelContactCanRespond(
-                    Int(bodyA), Int(bodyB), bodyHasResponseDof)
-            else {
-                continue
+            var seenFeatures = Set<Int32>()
+            for block in 0..<activeBlocks {
+                let start = block * Self.slotsPerPair
+                let length = min(Self.slotsPerPair, count - start)
+                var features = SIMD8<Int32>(repeating: 0)
+                for j in 0..<length {
+                    let feature = featurePtr[source + start + j]
+                    guard seenFeatures.insert(feature).inserted else {
+                        throw SteelContactStreamError.duplicateFeature(
+                            world: world, shapeA: shapes.x, shapeB: shapes.y, feature: feature)
+                    }
+                    features[j] = feature
+                }
+                if responds {
+                    var blockKey = key
+                    blockKey.page = block
+                    runs.append(DeviceRun(sourcePair: sourcePair * blocks + block, count: length,
+                                          bodyA: bodyA, bodyB: bodyB, key: blockKey, features: features))
+                }
             }
-            pairsPerWorld[world] += 1
-            guard pairsPerWorld[world] <= capacity.maxContactPairsPerWorld else {
-                throw SteelContactStreamError.pairCapacityExceeded(
-                    world: world, demanded: pairsPerWorld[world],
-                    capacity: capacity.maxContactPairsPerWorld)
-            }
-            runs.append(
-                DeviceRun(
-                    sourcePair: sourcePair, count: count,
-                    bodyA: bodyA, bodyB: bodyB, key: key,
-                    features: features))
         }
         var worldStart = [Int32](repeating: 0, count: model.worldCount + 1)
         for world in 0..<model.worldCount {
@@ -2127,6 +2132,17 @@ public final class SteelMetalSolver {
             runs = ordered
         }
 
+        if blocks > 1 {
+            let bytes = max(1, stream.pairCount * blocks) * MemoryLayout<UInt32>.stride
+            if (externalPageCounts?.length ?? 0) < bytes {
+                guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                    throw SteelMetalRunError.scratchAllocationFailed(name: "contact page counts", bytes: bytes)
+                }
+                externalPageCounts = buffer
+            }
+            let counts = externalPageCounts!.contents().assumingMemoryBound(to: UInt32.self)
+            for run in runs { counts[run.sourcePair] = UInt32(run.count) }
+        }
         let activeCount = runs.count
         var pairA = [Int32](repeating: -1, count: activeCount)
         var pairB = [Int32](repeating: -1, count: activeCount)
@@ -2272,7 +2288,8 @@ public final class SteelMetalSolver {
         try runEncoded(
             steps: steps, dt: dt, contacts: .stream(.init(
                 records: stream.records, materials: stream.materials,
-                pairContactCounts: stream.pairContactCounts, count: pairCount)))
+                pairContactCounts: stream.contactStride == Self.slotsPerPair ? stream.pairContactCounts : externalPageCounts!,
+                count: pairCount)))
     }
 
     private func runEncoded(
@@ -2421,7 +2438,8 @@ public final class SteelMetalSolver {
         return try runProfiled(
             dt: dt, contacts: .stream(.init(
                 records: stream.records, materials: stream.materials,
-                pairContactCounts: stream.pairContactCounts, count: pairCount)))
+                pairContactCounts: stream.contactStride == Self.slotsPerPair ? stream.pairContactCounts : externalPageCounts!,
+                count: pairCount)))
     }
 
     private func runProfiled(

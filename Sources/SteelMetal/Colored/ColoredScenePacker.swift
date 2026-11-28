@@ -1067,7 +1067,8 @@ public enum ColoredScenePacker {
         let complianceOffset = ellipticOffset + (angularArticulated ? 13 : 0)
         let momentumOffset = complianceOffset + (compliance ? 1 : 0)
         let adhesionOffset = momentumOffset + (momentum ? 2 : 0)
-        let rowSize = adhesionOffset + (adhesive ? 1 : 0)
+        // A fixed mesh support uses the last float4 to link its rows across contact pairs.
+        let rowSize = adhesionOffset + (adhesive ? 1 : 0) + (hasMeshSDF ? 1 : 0)
 
         let poseOffsets = [
             ("P_BODY", 0), ("P_SHAPE", bodyCount * 2), ("P_AABB", bodyCount * 2 + shapeCount * 2),

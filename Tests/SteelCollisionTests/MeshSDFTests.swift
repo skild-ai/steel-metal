@@ -1,3 +1,4 @@
+import Metal
 import XCTest
 import simd
 import SteelCore
@@ -657,6 +658,331 @@ final class MeshSDFTests: XCTestCase {
                            resolution: 80, padding: 0.001)
     }
 
+    func testMaterialEdgeGapUsesTheFiniteFaceWhenTheGridDeterminesItsSide() throws {
+        try CollisionTestSupport.requireMetal()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // One recorded field cell and the two incident faces at the closest
+        // point on the nut, in target material axes relative to the bolt endpoint.
+        let cell: [Float] = [111.25439, 39.06246, 122.96726, 40.82448, 123.53717, 57.92062, 134.18212, 63.90760]
+        let edgeA = F3(37.97982, -314.66141, -5.97381), edgeB = F3(213.49780, 1164.63589, -5.97381)
+        let points = [edgeA, edgeB, F3(4622.48597, -4959.06324, -5.97381),
+                      F3(176.77296, -313.86862, 69.74830), edgeB, edgeA].map { $0 * 1e-6 }
+        let lower = points.reduce(points[0], simd_min), upper = points.reduce(points[0], simd_max)
+        let samples = [SIMD4(lower, Float(bitPattern: 8)), SIMD4(upper, Float(bitPattern: 2))]
+            + points.map { SIMD4($0, 0) }
+        let source = try meshSDFQueryMetalSource() + """
+            kernel void material_gap(device const float4* faces [[buffer(0)]], device const float* values [[buffer(1)]],
+                                     device float4* result [[buffer(2)]]) {
+                MeshSDFCollider field = {};
+                field.originVoxel = float4(-33.25084f, -30.87037f, -45.03634f, 105.46875f) * 1.e-6f;
+                field.dimensionsOffset = uint4(2, 2, 2, 0);
+                field.triangleTree = uint2(0, 8);
+                float gap;
+                float3 normal;
+                sampleMeshSDF(float3(0), field, values, gap, normal);
+                result[0] = float4(normal, gap);
+                for (uint i = 0; i < 3; ++i) {
+                    float signedGap = i == 0u ? gap : (i == 1u ? -gap : 0.f);
+                    float3 direction = 0.f;
+                    refineMeshEdgeGap(float3(0), field, faces, signedGap, direction);
+                    result[1u + i] = float4(direction, signedGap);
+                }
+            }
+            """
+        let library = try device.makeLibrary(source: source, options: nil)
+        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "material_gap")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        let result = try XCTUnwrap(device.makeBuffer(length: 4 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        encoder.setComputePipelineState(pipeline)
+        samples.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+        cell.map { $0 * 1e-6 }.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+        encoder.setBuffer(result, offset: 0, index: 2)
+        let single = MTLSize(width: 1, height: 1, depth: 1)
+        encoder.dispatchThreadgroups(single, threadsPerThreadgroup: single)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let rows = result.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        XCTAssertEqual(rows[0].w, 97.20989e-6, accuracy: 0.05e-6)
+        for index in 1...2 {
+            let sign: Float = index == 1 ? 1 : -1
+            XCTAssertEqual(rows[index].w, sign * 75.02787e-6, accuracy: 0.05e-6)
+            XCTAssertLessThan(simd_distance(F3(rows[index].x, rows[index].y, rows[index].z) * sign, F3(-0.989882, 0.117449, 0.079621)), 0.0001)
+        }
+        XCTAssertEqual(rows[3], .zero)
+    }
+
+    func testFittedEdgeReductionPreservesMomentArmsAndSharedSpatialCells() throws {
+        try CollisionTestSupport.requireMetal()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let source = try meshSDFQueryMetalSource() + """
+            kernel void test_edge_support(device uint* result [[buffer(0)]], uint lane [[thread_index_in_simdgroup]],
+                                          uint width [[threads_per_simdgroup]], uint group [[threadgroup_position_in_grid]]) {
+                MeshEdgeBin bins[meshEdgeSlots];
+                for (uint j = 0; j < meshEdgeSlots; ++j) bins[j] = {0u, UINT_MAX};
+                MeshSDFPair pair = {};
+                pair.a.rotation = pair.b.rotation = float4(0, 0, 0, 1);
+                pair.a.dimensions = pair.b.dimensions = float4(1);
+                if (group == 1) {
+                    pair.b.center.x = .2f;
+                    pair.b.dimensions.xyz = float3(.5f);
+                }
+                const MeshEdgeGrid grid(pair, .001f);
+                if (group == 4) {
+                    if (lane < 2) {
+                        const float gap = lane == 0 ? .002f : .020f;
+                        const float3 n = float3(0, 0, 1);
+                        const float3 material = float3(lane == 0 ? -.2f : .2f, 0, 0);
+                        binMeshEdge(bins, {material + .5f * gap * n, n, gap, lane}, lane,
+                                    pair, 0, grid, .001f, .003f);
+                    }
+                    MeshEdgeSupports edges;
+                    edges.clear();
+                    edges.reduce(bins, lane, width);
+                    uint found = 0;
+                    for (uint slot = lane; slot < meshEdgeSlots; slot += width) {
+                        const uint key = edges.keys[slot / width];
+                        if (slot >= meshMaterialSlots && key < 2) found |= 1u << key;
+                    }
+                    const uint allFound = simd_or(found);
+                    if (!lane) result[2 * meshEdgeTiles * width + MESH_MANIFOLD_CAPACITY + 1] = allFound;
+                    return;
+                }
+                if (group == 3) {
+                    // An outer point loses to either inner point. The two inner
+                    // projections have the same deterministic score, so their
+                    // material edge identities decide the winner across lanes.
+                    if (lane < 3) {
+                        const float3 n = meshEdgeNormalFaces[0];
+                        const float3 axis = normalize(float3(0, 1, 0) - n * n.y);
+                        const float gap = lane == 2 ? .001f : 0.f;
+                        const float arm = lane == 2 ? 1.f : .001f + (lane == 0 ? 1.e-8f : 0.f);
+                        binMeshEdge(bins, {arm * axis + .5f * gap * n, n, gap, lane}, lane, pair, 0, grid, .001f);
+                    }
+                    MeshEdgeSupports edges;
+                    edges.clear();
+                    edges.reduce(bins, lane, width);
+                    if (!lane) result[2 * meshEdgeTiles * width + MESH_MANIFOLD_CAPACITY] = edges.keys[0];
+                    return;
+                }
+                // A unit load along a pole can only be reproduced by that
+                // cone. Its two extremal moments require opposite endpoints.
+                for (uint id = lane; group != 1 && id < 3 * meshEdgeNormalBins; id += width) {
+                    const float3 n = meshEdgeNormalFaces[id / 3];
+                    const float3 tangent = normalize(cross(n, float3(0, 1, 0)));
+                    const float3 material = .25f * (float(id % 3) - 1.f) * tangent;
+                    const MeshSDFWitness w = {material, n, 0.f, id};
+                    binMeshEdge(bins, w, id, pair, 0, grid, .001f);
+                }
+                // Both material points are at the center of their own mesh, but
+                // they occupy distinct locations in the overlap between the meshes.
+                if (group == 1 && lane < 2) {
+                    const float3 point = lane == 0 ? pair.a.center : pair.b.center;
+                    binMeshEdge(bins, {point, float3(0, 0, 1), 0.f, lane}, lane, pair, lane, grid, .001f);
+                }
+                MeshEdgeSupports edges;
+                edges.clear();
+                edges.reduce(bins, lane, width);
+                if (group == 2) {
+                    NPPairContacts contacts;
+                    contacts.count = 0;
+                    float3 normals[MESH_MANIFOLD_CAPACITY];
+                    for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
+                        const uint id = edges.uniqueKey(tile, lane, width);
+                        MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
+                        if (id != UINT_MAX) w = {float3(0), meshEdgeNormalFaces[id / 3], 0.f, id};
+                        emitMeshEdgeBatch(pair, w, lane, width, contacts, normals);
+                    }
+                    if (!lane)
+                        for (uint i = 0; i < MESH_MANIFOLD_CAPACITY; ++i)
+                            result[2 * meshEdgeTiles * width + i] = i < uint(contacts.count) ? contacts.contacts[i].feature : UINT_MAX;
+                    return;
+                }
+                for (uint tile = 0; tile < meshEdgeTiles; ++tile)
+                    result[(group * meshEdgeTiles + tile) * width + lane] =
+                        group == 0 ? edges.uniqueKey(tile, lane, width) : edges.keys[tile];
+            }
+            """
+        let library = try device.makeLibrary(source: source, options: nil)
+        let function = try XCTUnwrap(library.makeFunction(name: "test_edge_support"))
+        let pipeline = try device.makeComputePipelineState(function: function)
+        let width = pipeline.threadExecutionWidth
+        let count = ((20 * 7 + 3 * 100 + width - 1) / width) * width
+        let buffer = try XCTUnwrap(device.makeBuffer(length: (2 * count + collisionMaxContacts + 2) * MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(buffer, offset: 0, index: 0)
+        let group = MTLSize(width: width, height: 1, depth: 1)
+        encoder.dispatchThreadgroups(MTLSize(width: 5, height: 1, depth: 1), threadsPerThreadgroup: group)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let slots = UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt32.self), count: 2 * count + collisionMaxContacts + 2)
+        XCTAssertEqual(slots[slots.count - 2], 1, "The larger material edge key wins a same-score inner-shell tie")
+        XCTAssertEqual(slots.last, 1, "Only the 2 mm gap lies within 3 mm of swept travel")
+        let emitted = slots[(2 * count)..<(2 * count + collisionMaxContacts)].filter { $0 != UInt32.max }
+        XCTAssertEqual(Set(emitted).count, emitted.count)
+        let spatial = slots[(count + 20 * 7 + 100)..<(count + 20 * 7 + 3 * 100)].filter { $0 != UInt32.max }
+        XCTAssertEqual(Set(spatial), Set([0, 1]))
+        let actual = slots[..<count].filter { $0 != UInt32.max }
+        XCTAssertEqual(Set(actual).count, actual.count)
+        for cone: UInt32 in 0..<20 {
+            XCTAssertTrue(actual.contains(3 * cone))
+            XCTAssertTrue(actual.contains(3 * cone + 2))
+            XCTAssertTrue(emitted.contains(3 * cone))
+            XCTAssertTrue(emitted.contains(3 * cone + 2))
+        }
+    }
+
+    func testReducedMaterialEdgesCarryTheRecordedFlankLoadWithinItsClearance() throws {
+        struct Pose: Decodable {
+            let phase: String
+            let surfaceCount: Int
+            let requiredFeatures: [Int]?
+            let materialSlots: [Int]?
+            let closingDisplacement: [Double]?
+            let sweptReach: Float?
+            let maxLoadedGap, radius: Double
+            let origin, target: [Double]
+            let field, loaded, rows: [[Double]]
+        }
+        struct Capture: Decodable { let poses: [Pose] }
+        try CollisionTestSupport.requireMetal()
+        let capture = try JSONDecoder().decode(Capture.self, from: CollisionTestSupport.fixture("fitted-flank-support"))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let shader = try meshSDFQueryMetalSource() + """
+            kernel void recorded_support(constant float4* data [[buffer(0)]], device uint* result [[buffer(1)]],
+                                         constant uint2& counts [[buffer(2)]], constant float4* field [[buffer(3)]],
+                                         constant float& sweptReach [[buffer(4)]],
+                                         uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
+                MeshSDFPair pair = {};
+                pair.a.dimensions = field[0]; pair.b.dimensions = field[1];
+                pair.a.rotation = field[2]; pair.b.rotation = field[3]; pair.b.center = field[4].xyz;
+                const MeshEdgeGrid grid(pair, min(field[0].w, field[1].w));
+                MeshEdgeBin bins[meshEdgeSlots];
+                for (uint i = 0; i < meshEdgeSlots; ++i) bins[i] = {0u, UINT_MAX};
+                for (uint i = lane; i < counts.y; i += width) {
+                    const int side = int(data[2*i+1].w);
+                    if (side < 0) continue;
+                    const MeshSDFWitness w = {data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i};
+                    binMeshEdge(bins, w, i, pair, uint(side), grid, .8660254f * field[1-side].w, sweptReach);
+                }
+                MeshEdgeSupports winners;
+                winners.clear();
+                winners.reduce(bins, lane, width);
+                NPPairContacts patch;
+                patch.count = 0;
+                float3 normals[MESH_MANIFOLD_CAPACITY];
+                if (!lane)
+                    for (uint i = 0; i < counts.x; ++i)
+                        emitMeshWitness({data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i}, pair.a, patch, normals);
+                for (uint tile = 0; tile < meshEdgeTiles; ++tile) {
+                    const uint i = winners.uniqueKey(tile, lane, width);
+                    MeshSDFWitness w = {float3(0), float3(0), FLT_MAX, UINT_MAX};
+                    if (i != UINT_MAX && i >= counts.x)
+                        w = {data[2*i].xyz - field[5].xyz, data[2*i+1].xyz, data[2*i].w, i};
+                    emitMeshEdgeBatch(pair, w, lane, width, patch, normals);
+                }
+                if (!lane)
+                    for (uint i = 0; i < MESH_MANIFOLD_CAPACITY; ++i)
+                        result[i] = i < uint(patch.count) ? patch.contacts[i].feature : UINT_MAX;
+                for (uint slot = lane; slot < meshMaterialSlots; slot += width)
+                    result[MESH_MANIFOLD_CAPACITY + slot] = winners.keys[slot / width];
+            }
+            """
+        let library = try device.makeLibrary(source: shader, options: nil)
+        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "recorded_support")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let materialSlotCount = 20 * 7 + 100
+        for pose in capture.poses {
+            let packed = pose.rows.flatMap { r -> [SIMD4<Float>] in
+                let normal = SIMD3(Float(r[3]), Float(r[4]), Float(r[5]))
+                let gap = Float(r[6]), side = Float(r[7])
+                var midpoint = SIMD3(Float(r[0]), Float(r[1]), Float(r[2]))
+                // Newton publishes the point sampled on the source edge as the contact
+                // center. Steel reconstructs that material point from its two witnesses.
+                if pose.requiredFeatures != nil { midpoint -= (side - 0.5) * gap * normal }
+                return [SIMD4(midpoint, gap), SIMD4(normal, side)]
+            }
+            let input = try packed.withUnsafeBytes { try XCTUnwrap(device.makeBuffer(bytes: $0.baseAddress!, length: $0.count)) }
+            let result = try XCTUnwrap(device.makeBuffer(length: (collisionMaxContacts + materialSlotCount) * 4,
+                                                         options: .storageModeShared))
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
+            enc.setComputePipelineState(pipeline)
+            enc.setBuffer(input, offset: 0, index: 0)
+            enc.setBuffer(result, offset: 0, index: 1)
+            var counts = SIMD2(UInt32(pose.surfaceCount), UInt32(pose.rows.count))
+            enc.setBytes(&counts, length: MemoryLayout.size(ofValue: counts), index: 2)
+            let field = pose.field.map { SIMD4<Float>(Float($0[0]), Float($0[1]), Float($0[2]), Float($0[3])) }
+            field.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 3) }
+            var sweptReach = pose.sweptReach ?? 0
+            enc.setBytes(&sweptReach, length: MemoryLayout<Float>.stride, index: 4)
+            let group = MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1)
+            enc.dispatchThreads(group, threadsPerThreadgroup: group)
+            enc.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed, String(describing: command.error))
+
+            let ids = UnsafeBufferPointer(start: result.contents().assumingMemoryBound(to: UInt32.self), count: collisionMaxContacts)
+            let kept = ids.filter { $0 != UInt32.max }.map(Int.init)
+            let features = Set(kept)
+            XCTAssertEqual(kept.count, features.count, pose.phase)
+            if let required = pose.requiredFeatures {
+                XCTAssertTrue(Set(required).isSubset(of: features), "Missing recorded material edges in " + pose.phase)
+            }
+            if let expected = pose.materialSlots {
+                let slots = UnsafeBufferPointer(start: result.contents().assumingMemoryBound(to: UInt32.self)
+                    .advanced(by: collisionMaxContacts), count: materialSlotCount)
+                XCTAssertEqual(slots.map { $0 == UInt32.max ? -1 : Int($0) }, expected, pose.phase)
+            }
+            guard kept.allSatisfy(pose.rows.indices.contains) else { return XCTFail("Invalid material feature in " + pose.phase) }
+            if let displacement = pose.closingDisplacement {
+                let linear = SIMD3(displacement[0], displacement[1], displacement[2])
+                let angular = SIMD3(displacement[3], displacement[4], displacement[5])
+                let center = SIMD3(pose.origin[0], pose.origin[1], pose.origin[2])
+                let gaps = pose.rows.map { row in
+                    let arm = SIMD3(row[0], row[1], row[2]) - center
+                    let normal = SIMD3(row[3], row[4], row[5])
+                    return row[6] + simd_dot(linear + simd_cross(angular, arm), normal)
+                }
+                let rawGap = try XCTUnwrap(gaps.min())
+                XCTAssertLessThan(rawGap, -0.00005, pose.phase)
+                XCTAssertEqual(try XCTUnwrap(kept.map { gaps[$0] }.min()), rawGap, accuracy: 0.0000005, pose.phase)
+            }
+            let origin = SIMD3(pose.origin[0], pose.origin[1], pose.origin[2])
+            func withinLoadGap(_ indices: [Int]) -> [[Double]] {
+                indices.map { pose.rows[$0] }.filter { $0[6] <= pose.maxLoadedGap + 1e-8 }
+            }
+            func carriesLoad(_ rows: [[Double]]) -> Bool {
+                let columns = rows.map { r in
+                    let p = SIMD3(r[0], r[1], r[2]), n = SIMD3(r[3], r[4], r[5])
+                    let m = simd_cross(p - origin, n) / pose.radius
+                    return [n.x, n.y, n.z, m.x, m.y, m.z, 1]
+                }
+                return supports(pose.target, using: columns)
+            }
+            let retained = withinLoadGap(kept)
+            XCTAssertFalse(carriesLoad(withinLoadGap(Array(0..<pose.surfaceCount))), pose.phase)
+            XCTAssertTrue(carriesLoad(retained), pose.phase)
+            for site in pose.loaded {
+                let point = SIMD3(site[0], site[1], site[2]), normal = SIMD3(site[3], site[4], site[5])
+                let nearest = retained.compactMap { r -> Double? in
+                    guard simd_dot(normal, SIMD3(r[3], r[4], r[5])) >= cos(15 * .pi / 180) else { return nil }
+                    return simd_distance(point, SIMD3(r[0], r[1], r[2]))
+                }.min() ?? .infinity
+                XCTAssertLessThanOrEqual(nearest, 0.00021, pose.phase)
+            }
+        }
+    }
+
     // Contact normals on a threaded surface must sustain either sign of
     // axial load with the corresponding moment about the axis. Opposite
     // normal directions alone cannot certify this.
@@ -751,9 +1077,9 @@ final class MeshSDFTests: XCTestCase {
     // contacts as independent load components. Enumerate those bases and
     // require a bounded total normal load, ruling out cancellation of
     // arbitrarily large forces in an ill-conditioned manifold.
-    private func supports(_ load: [Double], using columns: [[Double]]) -> Bool {
+    private func supportsSmallPatch(_ load: [Double], using columns: [[Double]]) -> Bool {
         let dimension = load.count
-        guard (dimension...collisionMaxContacts).contains(columns.count) else { return false }
+        guard (dimension...16).contains(columns.count) else { return false }
         for mask in 0..<(1 << columns.count) where mask.nonzeroBitCount == dimension {
             let basis = columns.indices.filter { mask & (1 << $0) != 0 }
             var rows = load.indices.map { i in basis.map { columns[$0][i] } + [load[i]] }
@@ -774,6 +1100,55 @@ final class MeshSDFTests: XCTestCase {
             }
         }
         return false
+    }
+
+    // Phase I simplex on the force/moment equations with a bounded total
+    // pressure. Only the number of load components determines the basis size.
+    private func supports(_ load: [Double], using columns: [[Double]]) -> Bool {
+        if columns.count <= 16 { return supportsSmallPatch(load, using: columns) }
+        let dimensions = load.count
+        let slack = columns.count
+        let artificial = slack + 1
+        let rhs = artificial + dimensions
+        let tolerance = 1e-8
+        var rows = Array(repeating: Array(repeating: 0.0, count: rhs + 1), count: dimensions + 1)
+        var basis = Array(artificial..<rhs) + [slack]
+        for axis in load.indices {
+            let sign = load[axis] < 0 ? -1.0 : 1.0
+            for j in columns.indices { rows[axis][j] = sign * columns[j][axis] }
+            rows[axis][rhs] = abs(load[axis])
+            rows[axis][basis[axis]] = 1
+        }
+        for j in 0...slack { rows[dimensions][j] = 1 }
+        // The search includes budget-saturating vertices even when less pressure is feasible.
+        rows[dimensions][rhs] = 20 - 1e-6
+        while true {
+            let remaining = rows.indices.filter { basis[$0] >= artificial }
+            if remaining.reduce(0, { $0 + rows[$1][rhs] }) <= 1e-6 {
+                let pressure = rows.indices.filter { basis[$0] < slack }
+                return pressure.reduce(0, { $0 + rows[$1][rhs] }) < 20
+                    && load.indices.allSatisfy { axis in
+                        abs(pressure.reduce(0, { $0 + rows[$1][rhs] * columns[basis[$1]][axis] }) - load[axis]) < 1e-6
+                    }
+            }
+            // Bland's pivot rule also handles coplanar and duplicate columns.
+            guard let entering = (0..<rhs).first(where: { j in
+                !basis.contains(j) && (j >= artificial ? 1.0 : 0.0) - remaining.reduce(0, { $0 + rows[$1][j] }) < -tolerance
+            }) else { return false }
+            let candidates = rows.indices.filter { rows[$0][entering] > tolerance }
+            guard let leaving = candidates.min(by: { a, b in
+                let x = rows[a][rhs] / rows[a][entering], y = rows[b][rhs] / rows[b][entering]
+                return abs(x - y) <= tolerance ? basis[a] < basis[b] : x < y
+            }) else { return false }
+            let pivot = rows[leaving][entering]
+            let normalized = rows[leaving].map { $0 / pivot }
+            for i in rows.indices where i != leaving {
+                let multiple = rows[i][entering]
+                for j in 0...rhs { rows[i][j] -= multiple * normalized[j] }
+            }
+            rows[leaving] = normalized
+            basis[leaving] = entering
+        }
     }
 
     func testThinPlateContactPushesTowardsTheExposedSurface() throws {

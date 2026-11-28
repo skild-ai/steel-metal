@@ -2326,17 +2326,43 @@ struct Solve {
         }
     }
 
+    // Each eligible contact belongs to exactly one free body against a fixed
+    // peer. Link those contacts in their existing order using one record in
+    // each prepared row. The active factorization stays local to this worker.
+    struct FixedSupportLink {
+        uint previous, next;
+        float sign, bias;
+    };
+
+    struct FixedSupportRows {
+        device float4* rows;
+        uint first, last;
+
+        device FixedSupportLink& link(uint row) const {
+            return *reinterpret_cast<device FixedSupportLink*>(rows + row * ROWS + ROWS - 1u);
+        }
+        float3 normal(uint row) const { return link(row).sign * rows[row * ROWS].xyz; }
+        float3 moment(uint row) const {
+            const uint arm = link(row).sign > 0.f ? 4u : 3u;
+            return cross(rows[row * ROWS + arm].xyz, normal(row));
+        }
+        void append(uint row, float sign, float bias) {
+            link(row) = {last, UINT_MAX, sign, bias};
+            if (last == UINT_MAX) first = row;
+            else link(last).next = row;
+            last = row;
+        }
+    };
+
     void solve_enclosed_contacts(uint worker, uint units) {
         const Bodies table = bodies();
         for (uint body = worker; body < NB; body += solve_threads) {
             const uint firstUnit = load(&schedule[S_ENCLOSED_FIRST + body]);
             const uint endUnit = min(units, load(&schedule[S_ENCLOSED_END + body]));
             if (firstUnit >= endUnit) continue;
-            constexpr uint maxRows = 192;
-            uint order[maxRows], count = 0;
-            float3 normals[maxRows], moments[maxRows];
-            float rhs[maxRows];
-            bool overflow = false, curved = false, planar = true, enclosed = false;
+            FixedSupportRows patch = {rows, UINT_MAX, UINT_MAX};
+            bool curved = false, planar = true, enclosed = false;
+            float3 firstNormal = 0.f;
             const Twist initial = twist(int(body));
             const Side movingSide = side(int(body), -1, not_shared, 1.f);
             for (uint u = firstUnit; u < endUnit; ++u) {
@@ -2361,38 +2387,30 @@ struct Solve {
                     if (row_adhesive_pull(rows, o) > 0)
                         continue;
 #endif
-                    if (count == maxRows) {
-                        overflow = true;
-                        break;
-                    }
-                    const float3 normal = rows[o].xyz * (A ? -1.f : 1.f);
+                    const float sign = A ? -1.f : 1.f;
+                    const float3 normal = rows[o].xyz * sign;
+                    if (patch.first == UINT_MAX) firstNormal = normal;
                     enclosed |= (support & mesh_contact_enclosed) != 0u;
                     planar &= (support & mesh_contact_planar) != 0u
-                              && (!count || dot(normal, normals[0]) >= 1.f - 8.f * FLT_EPSILON);
+                              && dot(normal, firstNormal) >= 1.f - 8.f * FLT_EPSILON;
+                    curved |= dot(normal, firstNormal) < .55f;
                     const float3 arm = rows[o + (A ? 3u : 4u)].xyz, otherArm = rows[o + (A ? 4u : 3u)].xyz;
-                    if (count > 0u && dot(normal, normals[0]) < .55f)
-                        curved = true;
-                    order[count] = i;
-                    normals[count] = normal;
-                    moments[count] = cross(arm, normal);
-                    // Reuse the bias prepared for this normal constraint.
-                    rhs[count] = dot(normal, initial.linear - other.linear - cross(other.angular, otherArm))
-                                 + dot(moments[count], initial.angular)
-                                 + rows[o + 1u].w;
-                    ++count;
+                    const float bias = dot(normal, initial.linear - other.linear - cross(other.angular, otherArm))
+                                       + dot(cross(arm, normal), initial.angular) + rows[o + 1u].w;
+                    patch.append(i, sign, bias);
                 }
             }
-            if (overflow || (!planar && !(enclosed && curved)) || count < 2)
+            if (patch.first == patch.last || (!planar && !(enclosed && curved)))
                 continue;
             Twist warmResponse = {float3(0), float3(0)};
-            for (uint j = 0; j < count; ++j) {
-                float lambda = rows[order[j] * ROWS + 6u].x;
-                const Twist resp = answer(movingSide, 0, normals[j], moments[j]);
+            for (uint j = patch.first; j != UINT_MAX; j = patch.link(j).next) {
+                float lambda = rows[j * ROWS + 6u].x;
+                const Twist resp = answer(movingSide, 0, patch.normal(j), patch.moment(j));
                 warmResponse.linear += lambda * resp.linear;
                 warmResponse.angular += lambda * resp.angular;
             }
-            for (uint j = 0; j < count; ++j)
-                rhs[j] -= dot(normals[j], warmResponse.linear) + dot(moments[j], warmResponse.angular);
+            for (uint j = patch.first; j != UINT_MAX; j = patch.link(j).next)
+                patch.link(j).bias -= dot(patch.normal(j), warmResponse.linear) + dot(patch.moment(j), warmResponse.angular);
             constexpr uint maxActive = 12;
             uint active[maxActive];
             float impulse[maxActive];
@@ -2406,10 +2424,10 @@ struct Solve {
                 // differences in point velocity. A coarse residual leaves a finite
                 // torque on a resting body even when its COM has stopped falling.
                 float violation = 0.f;
-                uint entering = count;
-                for (uint j = 0; j < count; ++j) {
-                    float residual = rhs[j] + dot(normals[j], correction.linear) + dot(moments[j], correction.angular);
-                    const bool flat = (load(&schedule[S_ENCLOSED + order[j]]) & mesh_contact_planar) != 0u;
+                uint entering = UINT_MAX;
+                for (uint j = patch.first; j != UINT_MAX; j = patch.link(j).next) {
+                    float residual = patch.link(j).bias + dot(patch.normal(j), correction.linear) + dot(patch.moment(j), correction.angular);
+                    const bool flat = (load(&schedule[S_ENCLOSED + j]) & mesh_contact_planar) != 0u;
                     const float tolerance = flat ? 1.e-7f : 1.e-4f;
                     if (residual >= -tolerance || residual >= violation)
                         continue;
@@ -2421,22 +2439,22 @@ struct Solve {
                         entering = j;
                     }
                 }
-                if (entering == count) {
+                if (entering == UINT_MAX) {
                     converged = true;
                     break;
                 }
                 if (activeCount == maxActive) break;
                 active[activeCount] = entering;
                 impulse[activeCount] = 0;
-                responses[activeCount++] = answer(movingSide, 0, normals[entering], moments[entering]);
+                responses[activeCount++] = answer(movingSide, 0, patch.normal(entering), patch.moment(entering));
                 for (uint inner = 0; inner < maxActive; ++inner) {
                     // Extending the active set leaves its leading Cholesky factor intact.
                     for (uint i = factored; i < activeCount; ++i) {
                         uint row = active[i];
                         for (uint j = 0; j <= i; ++j) {
-                            float h = dot(normals[row], responses[j].linear) + dot(moments[row], responses[j].angular);
+                            float h = dot(patch.normal(row), responses[j].linear) + dot(patch.moment(row), responses[j].angular);
                             if (i == j) {
-                                const bool flat = (load(&schedule[S_ENCLOSED + order[row]]) & mesh_contact_planar) != 0u;
+                                const bool flat = (load(&schedule[S_ENCLOSED + row]) & mesh_contact_planar) != 0u;
                                 h *= flat ? 1.00001f : 1.005f;
                             }
                             for (uint l = 0; l < j; ++l)
@@ -2447,7 +2465,7 @@ struct Solve {
                     factored = activeCount;
                     float x[maxActive];
                     for (uint i = 0; i < activeCount; ++i) {
-                        float h = -rhs[active[i]];
+                        float h = -patch.link(active[i]).bias;
                         for (uint j = 0; j < i; ++j)
                             h -= factor[i * maxActive + j] * x[j];
                         x[i] = h / factor[i * maxActive + i];
@@ -2489,16 +2507,16 @@ struct Solve {
             for (uint i = 0; i < activeCount; ++i) {
                 uint j = active[i];
                 work += impulse[i]
-                        * (rhs[j] + .5f * (dot(normals[j], correction.linear) + dot(moments[j], correction.angular)));
+                        * (patch.link(j).bias + .5f * (dot(patch.normal(j), correction.linear) + dot(patch.moment(j), correction.angular)));
             }
             if (work > 1e-8f)
                 continue;
             Twist v = {initial.linear - warmResponse.linear + correction.linear,
                        initial.angular - warmResponse.angular + correction.angular};
-            for (uint j = 0; j < count; ++j)
-                rows[order[j] * ROWS + 6u].x = 0;
+            for (uint j = patch.first; j != UINT_MAX; j = patch.link(j).next)
+                rows[j * ROWS + 6u].x = 0;
             for (uint i = 0; i < activeCount; ++i)
-                rows[order[active[i]] * ROWS + 6u].x += impulse[i];
+                rows[active[i] * ROWS + 6u].x += impulse[i];
             // The active normal set can move load onto another flank. Redistribute
             // friction over the supporting witnesses to match the target spatial
             // wrench in the body's kinetic metric. Publish the same increments
@@ -2506,12 +2524,13 @@ struct Solve {
             Twist excess = {float3(0), float3(0)};
             for (uint pass = 0; pass <= 8u; ++pass) {
                 float largestChange = 0;
-                for (uint k = 0; k < count; ++k) {
-                    const uint j = (pass & 1u) ? count - 1u - k : k;
-                    const uint o = order[j] * ROWS;
-                    const bool onB = dot(normals[j], rows[o].xyz) > 0;
+                const bool reverse = (pass & 1u) != 0u;
+                for (uint j = reverse ? patch.last : patch.first; j != UINT_MAX;
+                     j = reverse ? patch.link(j).previous : patch.link(j).next) {
+                    const uint o = j * ROWS;
+                    const bool onB = patch.link(j).sign > 0.f;
                     const float sign = onB ? 1.f : -1.f;
-                    const float3 n = normals[j], t1 = sign * rows[o + 1u].xyz, t2 = sign * rows[o + 2u].xyz;
+                    const float3 n = patch.normal(j), t1 = sign * rows[o + 1u].xyz, t2 = sign * rows[o + 2u].xyz;
                     const float3 arm = rows[o + (onB ? 4u : 3u)].xyz;
                     const float3 frictionArm = EXTRA ? rows[o + PO + (onB ? 1u : 0u)].xyz : arm;
                     const float radius = max(1.e-4f, length(frictionArm));
@@ -2520,7 +2539,7 @@ struct Solve {
                     float3 force = previousForce, couple = previousCouple;
                     float3 friction(rows[o + 2u].w, 0, 0);
                     if (ANG) friction.yz = rows[o + row_angular].xy;
-                    const float residual = rhs[j] + dot(n, correction.linear) + dot(moments[j], correction.angular);
+                    const float residual = patch.link(j).bias + dot(n, correction.linear) + dot(patch.moment(j), correction.angular);
                     if (previousForce.x <= 0.f && residual > 1.e-4f) {
                         // An unloaded witness separating at the solved velocity cannot supply friction.
                         force = float3(0);
@@ -2709,76 +2728,205 @@ struct Solve {
         return false;
     }
 
-    void solve_supported_body(uint body, int tree, uint units) {
+    // Each supported contact belongs to one free body. Walk its existing
+    // solver rows directly, including rows beyond the on-chip working set.
+    struct SupportScan {
+        uint unit, row, end;
+        bool onA;
+        int peer;
+    };
+
+    bool next_support_row(uint body, uint units, Side moving, Twist initial, thread SupportScan& scan,
+                          thread SupportRow& c, thread bool& valid) const {
         const Bodies table = bodies();
-        const Side moving = side(int(body), -1, not_shared, 1.f);
-        const Twist initial = twist(int(body));
-        SupportRow contact[supportRowLimit];
-        uint count = 0;
-        float worst = 0.f;
-        bool passiveNormals = tree == fixedSupports;
-        float loadedSeparationSpeed = 0.f;
-        for (uint unit = 0; unit < units; ++unit) {
-            const uint key = load(&schedule[S_UKEY + unit]);
-            const int a = int(key & 65535u) - 1, b = int(key >> 16u) - 1;
-            if (a != int(body) && b != int(body)) continue;
-            const bool onA = a == int(body);
-            const int peer = onA ? b : a;
+        while (true) {
+            while (scan.row == scan.end) {
+                if (scan.unit >= units) return false;
+                const uint unit = scan.unit++;
+                const uint key = load(&schedule[S_UKEY + unit]);
+                const int a = int(key & 65535u) - 1, b = int(key >> 16u) - 1;
+                if (a != int(body) && b != int(body)) continue;
+                scan.onA = a == int(body);
+                scan.peer = scan.onA ? b : a;
+                scan.row = load(&schedule[S_USTART + unit]);
+                scan.end = scan.row + load(&schedule[S_USIZE + unit]);
+            }
+            const uint o = scan.row++ * ROWS;
+            if (rows[o].w <= 0.f || rows[o + 1u].w == inert_bias) continue;
+            if (rows[o + 6u].w >= 1.e29f || rows[o + 5u].w <= 0.f ||
+                (PATCH && rows[o + PO].w != 1.f && (any(rows[o + 6u].yz != 0.f)
+                    || (ANG && any(rows[o + row_angular + 2u].xyz != 0.f))))) {
+                valid = false;
+                return false;
+            }
+            const bool onA = scan.onA;
+            const int peer = scan.peer;
             const Twist neighbor = twist(peer);
-            const uint first = load(&schedule[S_USTART + unit]), last = first + load(&schedule[S_USIZE + unit]);
-            for (uint row = first; row < last; ++row) {
-                const uint o = row * ROWS;
-                if (rows[o].w <= 0.f || rows[o + 1u].w == inert_bias) continue;
-                if (rows[o + 6u].w >= 1.e29f || count == supportRowLimit) return;
-                // A pooled tangential impulse couples the normal loads in its
-                // patch. Before any such impulse acts, the normal pressures
-                // can balance the load just as they do on a frictionless patch.
-                if (PATCH && rows[o + PO].w != 1.f
-                    && (any(rows[o + 6u].yz != 0.f) || (ANG && any(rows[o + row_angular + 2u].xyz != 0.f))))
-                    return;
-                thread SupportRow& c = contact[count++];
-                c.offset = o;
-                c.unit = unit;
-                c.normal = rows[o].xyz * (onA ? -1.f : 1.f);
-                const float3 arm = rows[o + (onA ? 3u : 4u)].xyz, peerArm = rows[o + (onA ? 4u : 3u)].xyz;
-                c.moment = cross(arm, c.normal);
-                c.response = answer(moving, 0, c.normal, c.moment);
-                const float3 relative = initial.linear + cross(initial.angular, arm)
-                                      - neighbor.linear - cross(neighbor.angular, peerArm);
-                const float weight = rows[o + 5u].w;
-                if (weight <= 0.f) return;
-                c.compliance = (1.f - weight) / (weight * rows[o].w);
-                const float normalImpulse = rows[o + 6u].x;
-                c.biasVelocity = dot(c.normal, relative) + rows[o + 1u].w + c.compliance * normalImpulse;
-                worst = min(worst, c.biasVelocity);
-                c.lower = min(0.f, supported_minimum_load(o) - normalImpulse);
-                passiveNormals &= rows[o + 1u].w >= 0.f && rows[o + 2u].w == 0.f
-                                 && (!ANG || all(rows[o + row_angular].xy == 0.f));
-                if (c.lower < 0.f)
-                    loadedSeparationSpeed = max(loadedSeparationSpeed, c.biasVelocity);
-                const uint4 info = table.is_fixed(peer) ? uint4(0) : links.articulation(uint(table.articulation(peer)));
-                c.firstDof = info.z;
-                c.dofs = info.w;
-                float jacobian[3u * NDA + 1u] = {};
-                if (!table.is_fixed(peer)) {
-                    const float3 point = poses[P_BODY + 2u * uint(peer)].xyz + peerArm;
-                    links.add_point_jacobian(uint(table.link(peer)), point, -1.f, c.normal, float3(0), float3(0), info.z, jacobian);
+            c.offset = o;
+            c.unit = scan.unit - 1u;
+            c.normal = rows[o].xyz * (onA ? -1.f : 1.f);
+            const float3 arm = rows[o + (onA ? 3u : 4u)].xyz, peerArm = rows[o + (onA ? 4u : 3u)].xyz;
+            c.moment = cross(arm, c.normal);
+            c.response = answer(moving, 0, c.normal, c.moment);
+            const float3 relative = initial.linear + cross(initial.angular, arm)
+                                  - neighbor.linear - cross(neighbor.angular, peerArm);
+            const float weight = rows[o + 5u].w;
+            c.compliance = (1.f - weight) / (weight * rows[o].w);
+            const float normalImpulse = rows[o + 6u].x;
+            c.biasVelocity = dot(c.normal, relative) + rows[o + 1u].w + c.compliance * normalImpulse;
+
+            c.lower = min(0.f, supported_minimum_load(o) - normalImpulse);
+            const uint4 info = table.is_fixed(peer) ? uint4(0) : links.articulation(uint(table.articulation(peer)));
+            c.firstDof = info.z;
+            c.dofs = info.w;
+            float jacobian[3u * NDA + 1u] = {};
+            if (!table.is_fixed(peer)) {
+                const float3 point = poses[P_BODY + 2u * uint(peer)].xyz + peerArm;
+                links.add_point_jacobian(uint(table.link(peer)), point, -1.f, c.normal, float3(0), float3(0), info.z, jacobian);
+            }
+            for (uint j = 0; j < info.w; ++j) {
+                c.jacobian[j] = jacobian[j];
+                c.jointResponse[j] = 0.f;
+                for (uint k = 0; k < info.w; ++k)
+                    c.jointResponse[j] += joint_response[(info.z + k) * NDA + j] * jacobian[k];
+            }
+            c.compliance += max(F_CFM, 1.e-6f * support_mobility(c, c));
+
+            return true;
+        }
+    }
+
+    float supported_delta(thread const SupportRow& row, thread const SupportRow* working,
+                          thread const float* impulse, uint active) const {
+        for (uint i = 0; i < active; ++i)
+            if (working[i].offset == row.offset) return row.lower + impulse[i];
+        return row.lower;
+    }
+
+    // In a large manifold the lower bounds act on every row. Only rows
+    // carrying additional pressure need to occupy the active set.
+    void solve_streamed_support(uint body, int tree, uint units, uint count, Side moving, Twist initial,
+                                bool passive, thread SupportRow* working, thread float* impulse) {
+        Twist lower = {float3(0), float3(0)};
+        float lowerRate[ND + 1u] = {};
+        SupportScan scan = {};
+        SupportRow row = {};
+        bool valid = true;
+        while (next_support_row(body, units, moving, initial, scan, row, valid)) {
+            lower.linear += row.lower * row.response.linear;
+            lower.angular += row.lower * row.response.angular;
+            for (uint k = 0; k < row.dofs; ++k) lowerRate[row.firstDof + k] += row.lower * row.jointResponse[k];
+        }
+
+        uint active = 0;
+        Twist change;
+        for (uint pass = 0;; ++pass) {
+            change = lower;
+            float rate[ND + 1u];
+            for (uint k = 0; k < ND; ++k) rate[k] = lowerRate[k];
+            for (uint i = 0; i < active; ++i) {
+                const thread SupportRow& r = working[i];
+                change.linear += impulse[i] * r.response.linear;
+                change.angular += impulse[i] * r.response.angular;
+                for (uint k = 0; k < r.dofs; ++k) rate[r.firstDof + k] += impulse[i] * r.jointResponse[k];
+            }
+            scan = {};
+            float worst = -1.e-5f;
+            SupportRow entering;
+            while (next_support_row(body, units, moving, initial, scan, row, valid)) {
+                float gradient = row.biasVelocity + row.compliance * row.lower +
+                    dot(row.normal, change.linear) + dot(row.moment, change.angular);
+                for (uint k = 0; k < row.dofs; ++k) gradient += row.jacobian[k] * rate[row.firstDof + k];
+                if (gradient >= worst) continue;
+                bool present = false;
+                for (uint i = 0; i < active; ++i) present |= working[i].offset == row.offset;
+                if (!present) { worst = gradient; entering = row; }
+            }
+            if (worst == -1.e-5f) break;
+            if (pass >= 3u * count || active >= supportRowLimit) return;
+            entering.biasVelocity += entering.compliance * entering.lower +
+                dot(entering.normal, lower.linear) + dot(entering.moment, lower.angular);
+            for (uint k = 0; k < entering.dofs; ++k)
+                entering.biasVelocity += entering.jacobian[k] * lowerRate[entering.firstDof + k];
+            entering.lower = 0.f;
+            working[active++] = entering;
+            if (!solve_support_impulses(working, active, impulse)) return;
+            uint kept = 0;
+            for (uint i = 0; i < active; ++i) {
+                if (impulse[i] <= 0.f) continue;
+                working[kept] = working[i];
+                impulse[kept++] = impulse[i];
+            }
+            active = kept;
+        }
+        // Use the same dissipative line search as the on-chip solve.
+        float fraction = 1.f;
+        if (tree == fixedSupports && !passive) {
+            scan = {};
+            float linear = 0.f, quadratic = 0.f;
+            while (next_support_row(body, units, moving, initial, scan, row, valid)) {
+                const float delta = supported_delta(row, working, impulse, active);
+                const uint o = row.offset;
+                const float compliance = (1.f - rows[o + 5u].w) / (rows[o + 5u].w * rows[o].w);
+                linear += delta * (row.biasVelocity - rows[o + 1u].w - compliance * rows[o + 6u].x);
+                quadratic += delta * (dot(row.normal, change.linear) + dot(row.moment, change.angular));
+            }
+            if (linear + .5f * quadratic > 0.f) fraction = quadratic > 0.f ? clamp(-linear / quadratic, 0.f, 1.f) : 0.f;
+        }
+        scan = {};
+        while (next_support_row(body, units, moving, initial, scan, row, valid)) {
+            const float delta = fraction * supported_delta(row, working, impulse, active);
+            rows[row.offset + 6u].x += delta;
+            if (PATCH && rows[row.offset + PO].w != 1.f) add_patch_load(row.unit, row.offset / ROWS, delta);
+            for (uint k = 0; k < row.dofs; ++k) joint_rate[row.firstDof + k] += delta * row.jointResponse[k];
+        }
+        if (tree >= 0) update_link_twists(uint(tree));
+        if (tree == multipleSupportTrees) {
+            const Bodies table = bodies();
+            for (uint t = 0; t < NA; ++t) {
+                for (uint unit = 0; unit < units; ++unit) {
+                    const uint key = load(&schedule[S_UKEY + unit]);
+                    const int a = int(key & 65535u) - 1, b = int(key >> 16u) - 1;
+                    const int peer = a == int(body) ? b : (b == int(body) ? a : -1);
+                    if (!table.is_fixed(peer) && table.articulation(peer) == int(t)) {
+                        update_link_twists(t);
+                        break;
+                    }
                 }
-                for (uint j = 0; j < info.w; ++j) {
-                    c.jacobian[j] = jacobian[j];
-                    c.jointResponse[j] = 0.f;
-                    for (uint k = 0; k < info.w; ++k)
-                        c.jointResponse[j] += joint_response[(info.z + k) * NDA + j] * jacobian[k];
-                }
-                c.compliance += max(F_CFM, 1.e-6f * support_mobility(c, c));
             }
         }
+        body_twist[2u * body] = float4(initial.linear + fraction * change.linear, 0);
+        body_twist[2u * body + 1u] = float4(initial.angular + fraction * change.angular, 0);
+    }
+
+    void solve_supported_body(uint body, int tree, uint units) {
+        const Side moving = side(int(body), -1, not_shared, 1.f);
+        const Twist initial = twist(int(body));
+        SupportRow contact[supportRowLimit], row = {};
+        uint count = 0;
+        float worst = 0.f, loadedSeparationSpeed = 0.f;
+        bool passiveNormals = tree == fixedSupports, valid = true;
+        SupportScan scan = {};
+        while (next_support_row(body, units, moving, initial, scan, row, valid)) {
+            const uint o = row.offset;
+            worst = min(worst, row.biasVelocity);
+            passiveNormals &= rows[o + 1u].w >= 0.f && rows[o + 2u].w == 0.f
+                             && (!ANG || all(rows[o + row_angular].xy == 0.f));
+            if (row.lower < 0.f) loadedSeparationSpeed = max(loadedSeparationSpeed, row.biasVelocity);
+            if (count < supportRowLimit) contact[count] = row;
+            ++count;
+        }
+        if (!valid) return;
         // An impulse on a separating contact violates complementarity even
         // when none of the other contacts is closing.
         if (passiveNormals) worst = min(worst, -loadedSeparationSpeed);
         if (count < 2u || worst >= -1.e-5f)
             return;
         float delta[supportRowLimit];
+        if (count > supportRowLimit) {
+            solve_streamed_support(body, tree, units, count, moving, initial, passiveNormals, contact, delta);
+            return;
+        }
         if (!solve_support_impulses(contact, count, delta))
             return;
         // Stationary supports can redistribute load without adding kinetic

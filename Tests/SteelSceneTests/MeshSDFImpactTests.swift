@@ -22,30 +22,31 @@ final class MeshSDFImpactTests: XCTestCase {
                            resolution: resolution, padding: padding)
     }
 
+    private func steppedPads(moving: Bool, rightClearance: Float = 0) throws -> MeshSDF {
+        let faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+                     (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+        var vertices: [F3] = [], triangles: [(Int, Int, Int)] = []
+        for sign: Float in [-1, 1] {
+            let x = sign * 0.0035, y = sign * 0.0003
+            let base: Float = sign > 0 ? 0.001 + (moving ? rightClearance : 0) : 0
+            let heights = moving ? [base, base + 0.002] : [base - 0.002, base]
+            let width: Float = moving ? 0.0012 : 0.0018
+            let depth: Float = moving ? 0.0025 : 0.0035
+            let first = vertices.count
+            for z in heights {
+                vertices += [F3(x - width, y - depth, z), F3(x + width, y - depth, z),
+                             F3(x + width, y + depth, z), F3(x - width, y + depth, z)]
+            }
+            triangles += faces.map { ($0.0 + first, $0.1 + first, $0.2 + first) }
+        }
+        return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles),
+                           resolution: 80, padding: 0.002)
+    }
+
     /// The mass centre projects between two bearing pads at different heights.
     /// A purely axial load has a static equilibrium and a straight first impact.
     func testSteppedPadsBalanceAnAxialLoadAtRestAndOnLanding() throws {
-        func field(moving: Bool) throws -> MeshSDF {
-            let faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
-                         (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
-            var vertices: [F3] = [], triangles: [(Int, Int, Int)] = []
-            for sign: Float in [-1, 1] {
-                let x = sign * 0.0035, y = sign * 0.0003
-                let base: Float = sign > 0 ? 0.001 : 0
-                let heights = moving ? [base, base + 0.002] : [base - 0.002, base]
-                let width: Float = moving ? 0.0012 : 0.0018
-                let depth: Float = moving ? 0.0025 : 0.0035
-                let first = vertices.count
-                for z in heights {
-                    vertices += [F3(x - width, y - depth, z), F3(x + width, y - depth, z),
-                                 F3(x + width, y + depth, z), F3(x - width, y + depth, z)]
-                }
-                triangles += faces.map { ($0.0 + first, $0.1 + first, $0.2 + first) }
-            }
-            return try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles),
-                               resolution: 80, padding: 0.002)
-        }
-        let top = try field(moving: true), bottom = try field(moving: false)
+        let top = try steppedPads(moving: true), bottom = try steppedPads(moving: false)
         let material = SceneDescription.Material(friction: 0.75)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for (iterations, dt) in [(32, Float(0.005)), (8, Float(0.01))] {
@@ -79,6 +80,45 @@ final class MeshSDFImpactTests: XCTestCase {
                     XCTAssertEqual(reaction, 1 + 0.04 * 9.81, accuracy: 0.005)
                 }
             }
+        }
+    }
+
+    func testOffCenterLandingLoadsASecondPadAtItsOwnHeight() throws {
+        let clearance: Float = 0.000036
+        let fixed = try steppedPads(moving: false), moving = try steppedPads(moving: true, rightClearance: clearance)
+        var scene = SceneDescription(name: "Two bearing pads with unequal clearances")
+        scene.gravity = .zero
+        scene.bodies = [.init(name: "slider", mass: 0.04, principalInertia: .init(repeating: 0.000012),
+                              centerOfMass: .init(0, 0, 0.024))]
+        scene.joints = [.free("slider", child: 0, pose: .translation(0, 0, 0.001))]
+        scene.joints[0].velocity = [0, 0, -0.5, 0, 0, 0]
+        let material = SceneDescription.Material(friction: 0)
+        scene.shapes = [.init(body: nil, geometry: .meshSDF(fixed), material: material),
+                        .init(body: 0, geometry: .meshSDF(moving), material: material)]
+        for i in scene.shapes.indices { scene.shapes[i].gap = 0.002 }
+        scene.solver.options = .newtonSteel
+        scene.solver.options.iterations = 8
+        scene.solver.options.observables = [.contactForce]
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        let bearing = solver.contactForces().filter { abs($0.wrench.force.z) > 0.01 }
+        XCTAssertTrue(bearing.contains { $0.point.x < 0 })
+        XCTAssertTrue(bearing.contains { $0.point.x > 0 })
+
+        // The first pad remains in contact while the slider rocks through the
+        // measured clearance to the other pad during this single impact step.
+        let frame = solver.bodyFrame(0), rotation = simd_quatf(vector: frame.orientation)
+        for sign: Float in [-1, 1] {
+            let top: Float = sign > 0 ? 0.001 : 0
+            var closest = Float.greatestFiniteMagnitude
+            for dx: Float in [-0.0012, 0.0012] {
+                for dy: Float in [-0.0025, 0.0025] {
+                    let p = F3(sign * 0.0035 + dx, sign * 0.0003 + dy, top + (sign > 0 ? clearance : 0))
+                    closest = min(closest, (frame.position + rotation.act(p)).z - top)
+                }
+            }
+            XCTAssertEqual(closest, 0, accuracy: 0.000005)
         }
     }
 

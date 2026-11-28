@@ -14,6 +14,52 @@ inline void validate_contact_header(const device uint* header, uint capacity, de
 struct PrepareParams {
     uint worlds, capacity, sourceCapacity, shapes, bodiesPerWorld, hashCapacity;
 };
+// The solver works on eight-contact blocks. The producer owns the witnesses;
+// only the metadata is expanded. A block keeps its original shape IDs for
+// body lookup and a separate key for its warm-start history.
+kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
+                                  const device uint* header [[buffer(1)]],
+                                  const device uint* counts [[buffer(2)]],
+                                  const device int2* shapes [[buffer(3)]],
+                                  const device int* worlds [[buffer(4)]],
+                                  const device int* features [[buffer(5)]],
+                                  device uint* pageHeader [[buffer(6)]],
+                                  device uint* pageCounts [[buffer(7)]],
+                                  device int2* pageShapes [[buffer(8)]],
+                                  device int* pageWorlds [[buffer(9)]],
+                                  device int2* historyKeys [[buffer(10)]],
+                                  device atomic_uint* errors [[buffer(11)]],
+                                  uint pair [[thread_position_in_grid]]) {
+    const uint capacity = layout.x, pages = layout.y, shapeCount = layout.z;
+    if (pair == 0) {
+        validate_contact_header(header, capacity, errors);
+        pageHeader[0] = min(header[0], capacity) * pages;
+        pageHeader[1] = min(header[1], capacity) * pages;
+        pageHeader[2] = header[2];
+        pageHeader[3] = 0;
+    }
+    if (pair >= min(header[0], capacity)) return;
+    const uint count = counts[pair], stride = pages * 8u;
+    if (count > stride) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+    const int2 shape = shapes[pair];
+    for (uint page = 0; page < pages; ++page) {
+        const uint id = pair * pages + page, start = page * 8u;
+        pageCounts[id] = count > stride || start >= count ? 0u : min(8u, count - start);
+        if (!pageCounts[id]) continue;
+        pageShapes[id] = shape;
+        pageWorlds[id] = worlds[pair];
+        // Every valid pair contains at least one modeled shape. Its index and
+        // the block ordinal form a reversible mixed-radix history key.
+        int2 key = shape;
+        if (key.y >= 0) key.y = int(uint(key.y) + page * shapeCount);
+        else if (key.x >= 0) key.x = int(uint(key.x) + page * shapeCount);
+        historyKeys[id] = key;
+        for (uint k = start; k < start + pageCounts[id]; ++k)
+            for (uint prev = 0; prev < start; ++prev)
+                if (features[pair * stride + k] == features[pair * stride + prev])
+                    atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
+    }
+}
 inline void contact_clear_newton_history(uint id, device uint* frictionPatches, device float4* warmNormals) {
 #if NEWTON_PATCH_WORDS > 0
     for (uint r = 0; r < NEWTON_PATCH_WORDS; ++r)
@@ -182,6 +228,7 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
                                    device atomic_uint* errors [[buffer(20)]],
                                    device uint2* lookup [[buffer(21)]],
                                    device uint2* historyState [[buffer(22)]],
+                                   const device int2* keys [[buffer(25)]],
                                    uint w [[thread_position_in_grid]]) {
     uint base = w * p.capacity, count = min(counts[w], p.capacity);
     worldStart[w] = int(base);
@@ -227,9 +274,10 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
         }
         if (a == (-2147483647 - 1) || b == (-2147483647 - 1) || (a < 0 && b < 0))
             valid = false;
+        key = keys[src];
         uint slot = contact_hash(key) & (p.hashCapacity - 1), hashBase = w * p.hashCapacity;
         while (lookup[hashBase + slot].y == epoch) {
-            if (ContactIdentity::matches_pair(shapes[lookup[hashBase + slot].x - 1], key)) {
+            if (ContactIdentity::matches_pair(keys[lookup[hashBase + slot].x - 1], key)) {
                 valid = false;
                 break;
             }
@@ -613,6 +661,7 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
                                    device atomic_uint* lookupNewWords [[buffer(13)]],
                                    const device uint2* historyState [[buffer(14)]],
                                    device atomic_uint* errors [[buffer(15)]],
+                                   const device int2* keys [[buffer(16)]],
                                    uint tid [[thread_position_in_grid]]) {
     uint w = tid / p.capacity, i = tid % p.capacity;
     if (w >= p.worlds || i >= min(counts[w], p.capacity))
@@ -633,8 +682,9 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
     for (uint k = 0; k < 8; ++k)
         slots[(base + i) * 8 + k] = int(k);
     // Producer keys must be unique within a world.
+    key = keys[src];
     bool duplicate;
-    prep_insert(lookupNewWords, w * p.hashCapacity, p.hashCapacity, src, key, shapes, duplicate);
+    prep_insert(lookupNewWords, w * p.hashCapacity, p.hashCapacity, src, key, keys, duplicate);
     if (duplicate) {
         atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
         return;

@@ -8,7 +8,9 @@ import SteelCore
 
 /// Contacts per narrow-phase manifold, and record slots per exported pair.
 let collisionConvexMaxContacts = 8
-let collisionMaxContacts = 16
+let collisionSurfacePatchContacts = 16
+// Reserve the ordinary patch plus the directional and material-cell winners.
+let collisionMaxContacts = collisionSurfacePatchContacts + 20 * 7 + 100
 
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {
