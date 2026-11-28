@@ -245,7 +245,12 @@ inline void proxy_vjp(thread const Config& c,
                       device const float* freeFactors = nullptr,
                       device const float4* freeGains = nullptr,
                       device const float2* contactRows = nullptr,
-                      device const float* geometry = nullptr) {
+                      device const float* geometry = nullptr
+#if PROXY_CONTACT_FD
+                      ,
+                      device const float* supportDifference = nullptr
+#endif
+) {
     if (w >= c.worlds)
         return;
     uint base = w * N, total = c.worlds * N;
@@ -276,6 +281,15 @@ inline void proxy_vjp(thread const Config& c,
                 kick[d + axis] = freeGains[i + axis].z * seeds[total + i + axis] + rate[axis];
             }
         }
+#if PROXY_CONTACT_FD
+    // Contract with the post-solve velocity cotangent before any contact pullback.
+    float supportSeeds[8] = {};
+    if (supportDifference) {
+        for (uint mode = 0; mode < 8; ++mode)
+            for (uint d = 0; d < N; ++d)
+                supportSeeds[mode] += supportDifference[(w * 8 + mode) * N + d] * kick[d];
+    }
+#endif
     for (int d = 0; d < N; ++d)
         adj[d] = kick[d];
     inverse_mass(L, adj);
@@ -324,6 +338,24 @@ inline void proxy_vjp(thread const Config& c,
             }
         }
     }
+#if PROXY_CONTACT_FD
+    if (supportDifference) {
+        uint count = c.probes / 2;
+        for (uint mode = 0; mode < 8; ++mode) {
+            uint side = mode / 4, axis = mode % 4;
+            for (uint site = side * count; site < (side + 1) * count; ++site) {
+                device const float4* point = jac + (w * c.probes + site) * N;
+                for (int d = 0; d < N; ++d) {
+                    float contribution = (supportSeeds[mode] / float(count)) * point[d][axis == 0 ? 2 : axis - 1];
+                    if (axis == 0)
+                        position[d] += contribution;
+                    else
+                        kick[d] += contribution;
+                }
+            }
+        }
+    }
+#endif
     // v_free = v + H^-1 * driveImpulse, H symmetric.
     for (int d = 0; d < N; ++d)
         adj[d] = freeGains && freeGains[base + d].w > 0 ? 0 : kick[d];

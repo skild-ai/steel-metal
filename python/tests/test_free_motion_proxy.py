@@ -154,3 +154,42 @@ def test_joint_stop_transfers_pitch_to_parent(gap, beta):
                 g["qd"][0, 1], 0.2 if k == 0 else 0.0, atol=0.0001
             )
         tape.close()
+
+
+@pytest.mark.parametrize("joints", [7, 17, 35, 65])
+def test_coaxial_chain_impulse_and_pullback(joints):
+    # Each body spins about the same fixed axis at its COM. Its angular speed
+    # is the sum of all upstream joint speeds. This gives a dense known mass
+    # matrix, including for widths above and below the cooperative kernel.
+    inertia = np.linspace(0.08, 0.19, joints)
+    armature = np.linspace(0.35, 0.62, joints)
+    links = [
+        sm.Link(
+            parent=i - 1,
+            axis=(0, 1, 0),
+            inertia=(float(moment),) * 3,
+            armature=float(armature[i]),
+        )
+        for i, moment in enumerate(inertia)
+    ]
+    upstream = np.tril(np.ones((joints, joints)))
+    mass = upstream.T @ (inertia[:, None] * upstream) + np.diag(armature)
+    rng = np.random.default_rng(joints)
+    torques = rng.uniform(-1, 1, (3, joints)).astype("f")
+    seeds = rng.uniform(-1, 1, (3, joints)).astype("f")
+    dt, epsilon = 0.005, 0.01
+    scene = sm.Model(gravity=(0, 0, 0)).add_articulation(links)
+    with sm.Sim(
+        scene, 6, dt=dt, substeps=1, preset="newton", solve_mode="serial"
+    ) as sim:
+        tape = sim.backward_proxy(free_motion=True)
+        tape.step(1, joint_torque=epsilon * np.concatenate((torques, -torques)))
+        velocity = sim.joint_qd.numpy()
+        signed = (velocity[:3] - velocity[3:]) / (2 * epsilon)
+        expected = dt * np.linalg.solve(mass, torques.T).T
+        np.testing.assert_allclose(signed, expected, rtol=2e-4, atol=3e-7)
+        seed = np.tile(seeds, (2, 1))
+        gradient = tape.backward(np.zeros_like(seed), seed)["joint_torque"]
+        expected_vjp = dt * np.linalg.solve(mass, seed.T).T
+        np.testing.assert_allclose(gradient, expected_vjp, rtol=2e-4, atol=3e-7)
+        tape.close()

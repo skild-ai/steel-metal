@@ -4,8 +4,6 @@ The native Metal solver identifies each floating root from its joint and DOF lay
 
 A world's articulated mass factor is block diagonal before contact. A contact row can span two blocks and send a gradient to both robots through the payload. Newton rolling uses a two-axis impulse disk. Free-body spin uses a scalar bound proportional to the supporting normal impulse. Articulated patch torsion also differentiates the part of the friction budget spent on tangential impulses.
 
-Real-task policy validation is pending. The outstanding comparison is held-out tracking and episode completion for the proxy and the end-to-end learned world model under a matched training budget.
-
 ## G1 contact audit
 
 The pinned G1 scene builder retained 13 colliders, including eight sole spheres and the ground. The imported contact dimension defaults to three on every collider. The largest authored minimum torsional patch radius was zero.
@@ -30,6 +28,37 @@ The 40-test backward suite passed on the Metal device. The errors below are the 
 
 With a 0.12 m minimum torsional patch radius, the tilted rotor's predicted spin sensitivity was 0.402422 and Steel measured 0.402391. With the radius zero, Steel measured -0.003546. Perturbing either shoulder of the two-arm fixture gave a predicted payload velocity derivative of 0.103590. Steel measured 0.103593 and 0.103578.
 
+## Contact finite differences
+
+The GPU unit tests compare scratch lanes to independently perturbed hard Steel worlds. They sweep the default detector and touchdown at two perturbation widths, check the closed-form sticking and sliding sphere response, and exercise two-support load transfer, bounded drives, persistent friction history, and a moving tree on imported fixed terrain. The nominal position and velocity are compared bit for bit.
+
+A prior G1 training experiment used six paired one-update forks at seed 0, update 750. Each fork used the same actor, critic, optimizer, starts and noise. Walking used a 16-control update with 24 actor worlds and four 5 ms substeps per control. Held-out returns were scored for 64 controls in hard Steel. These measurements used the training adapter preceding the native integration in this PR.
+
+| Contact derivative | Mean return after update | Median complete update |
+| --- | ---: | ---: |
+| Analytic, 5 ms response | 1.89869 | 0.434 s |
+| Paired differences, two supports | 1.88388 | 0.708 s |
+
+Mean return before the update was 1.88574. Finite differences won one of six pairs. The median paired cost ratio was 1.64×. Scratch preparation and execution accounted for 0.252 s of the finite-difference update, including 0.227 s of native GPU work. A 1.1–1.2× cost ratio remains an optimization target.
+
+## Held-out walking
+
+A separate Steel-only experiment trained an analytic-proxy policy and an end-to-end MLP world-model policy from scratch for 5,000 updates on LAFAN1 G1 `walk1_subject1`. Both used 64 collection worlds, 24 actor worlds and 16-control updates. The evaluator used four 5 ms substeps with 12 solver iterations and scored `walk1_subject2`. The table gives mean normalized tracking return on 16 windows of 250 controls and the return on one 13,065-control rollout. Both policies completed all 16 windows in every row.
+
+| Seed | Actor weights | Analytic windows / full | MLP windows / full | Full controls, analytic / MLP |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | Update 5,000 | .69179 / .57602 | .68637 / .64728 | 11,606 / 13,065 |
+| 2 | Update 5,000 | .69910 / .35926 | .71980 / .68921 | 6,668 / 13,065 |
+| 0 | Late average | .69547 / .66180 | .70322 / .66637 | 13,065 / 13,065 |
+| 2 | Late average | .68792 / .66546 | .70708 / .68112 | 13,065 / 13,065 |
+
+The late average uses equal weights at updates 4,000, 4,250, 4,500, 4,750 and 5,000 with the final normalizers. Averaging recovered completion in both analytic runs. The MLP retained higher averaged tracking scores in both seeds. The runs used the research adapter's quaternion transport. This PR implements that derivative inside the native tape. The checkpoint SHA-256 prefixes below identify the measured actors.
+
+| Seed | Analytic final / average | MLP final / average |
+| ---: | --- | --- |
+| 0 | `96e728143ede093e` / `90242b40c02879b4` | `62f52118ffe8884f` / `7bff97f46056845b` |
+| 2 | `0af38dbfa1bbb62f` / `036a41f7b8081f08` | `29864ac85d753424` / `e2982ec30ee88195` |
+
 ## Reproduce
 
 From this checkout, with NumPy, pytest and MLX installed on an Apple silicon Mac, run the following commands.
@@ -39,7 +68,7 @@ swift build -c release --product SteelC -j 1
 export STEEL_METAL_LIB="$PWD/.build/release/libSteelC.dylib"
 export STEEL_METAL_RESOURCES="$PWD/.build/release"
 export PYTHONPATH="$PWD/python"
-python -m pytest -q python/tests/test_*proxy.py python/tests/test_general_backward.py
+python -m pytest -q python/tests/test_*proxy.py python/tests/test_general_backward.py python/tests/test_contact_fd.py
 ```
 
 Use `sim.backward_proxy(contact_geometry=True)` for the analytic one-substep path with active contacts. Pass pose tangents directly to the tape. An older G1 adapter that transports quaternion gradients itself must disable its extra correction when paired with this solver.

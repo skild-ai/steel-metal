@@ -264,7 +264,7 @@ class Sim:
                  speculative_contact_gap_max: Optional[float] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  deterministic: Optional[str] = None, update_mass_matrix_interval: Optional[int] = None,
-                 contact_regularization: Optional[float] = None, observables=()):
+                 contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
@@ -378,7 +378,10 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            if contact_probe_kernels and not hasattr(native.lib, "steel_fd_sim_create"):
+                raise UnsupportedModelError("contact probes require an updated serial SteelC library")
+            create = native.lib.steel_fd_sim_create if contact_probe_kernels else native.lib.steel_sim_create
+            native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
@@ -804,12 +807,14 @@ class Sim:
         contact_rows=False,
         contact_geometry=False,
         contact_response_time=0.0,
+        support_modes=False,
     ):
         """Make a reusable serial GPU tape. Probes are (link, local xyz, radius).
         Supply an axis-aligned box as (center, half_extents), or a horizontal plane height.
         free_motion=True records a one-substep articulated inverse-dynamics derivative.
         contact_rows=True includes free motion and differentiates loaded normal and friction rows.
         contact_geometry=True also differentiates the loaded inertia and moving witness lever arms.
+        support_modes=True also records analytic columns for two equally sampled support links.
         A positive contact_response_time in seconds uses a critically damped contact derivative.
         Contact probes require observables=("contact_f",). See BackwardProxy.backward.
         """
@@ -826,6 +831,7 @@ class Sim:
             contact_rows,
             contact_geometry,
             contact_response_time,
+            support_modes,
         )
 
     @property

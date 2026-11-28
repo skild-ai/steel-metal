@@ -25,6 +25,7 @@ class BackwardProxy:
         contact_rows=False,
         contact_geometry=False,
         contact_response_time=0.0,
+        support_modes=False,
     ):
         sim._check_open()
         if sim.solve_mode != "serial" or not hasattr(native.lib, "steel_proxy_create"):
@@ -69,6 +70,11 @@ class BackwardProxy:
             raise InvalidArgumentError(
                 "contact_response_time must be finite and nonnegative"
             )
+        self._support_links = (
+            tuple(dict.fromkeys(map(int, links))) if support_modes else ()
+        )
+        self.support_modes = support_modes
+        contact_geometry = contact_geometry or support_modes
         contact_rows = contact_rows or contact_geometry or contact_response_time > 0
         self.contact_geometry = contact_geometry
         self.free_motion = free_motion or contact_rows
@@ -86,11 +92,16 @@ class BackwardProxy:
                 )
             native.check(native.lib.steel_proxy_enable_contact_rows(self._handle))
         if contact_geometry:
-            if not hasattr(native.lib, "steel_proxy_enable_contact_geometry"):
+            name = (
+                "steel_proxy_enable_support_modes"
+                if support_modes
+                else "steel_proxy_enable_contact_geometry"
+            )
+            if not hasattr(native.lib, name):
                 raise UnsupportedModelError(
-                    "loaded contact geometry requires an updated SteelC library"
+                    "contact geometry recording requires an updated SteelC library"
                 )
-            native.check(native.lib.steel_proxy_enable_contact_geometry(self._handle))
+            native.check(getattr(native.lib, name)(self._handle))
         if contact_response_time > 0:
             if not hasattr(native.lib, "steel_proxy_set_contact_response_time"):
                 raise UnsupportedModelError(

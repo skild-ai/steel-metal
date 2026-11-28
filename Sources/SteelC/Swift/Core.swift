@@ -792,7 +792,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc, contactProbeKernels: Bool = false) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -814,6 +814,10 @@ final class SteelSimulation {
         }
         articulatedResponse = response
         var options = requestedOptions
+        if contactProbeKernels {
+            guard !useColored else { throw Self.unsupportedColored("contact probe kernels") }
+            options.contactProbeKernels = true
+        }
         deterministic = options.deterministic
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)

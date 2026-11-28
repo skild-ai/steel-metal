@@ -630,6 +630,15 @@ steel_status steel_proxy_create(steel_sim* sim,
 steel_status steel_proxy_enable_free_motion(steel_proxy* proxy);
 steel_status steel_proxy_enable_contact_rows(steel_proxy* proxy);
 steel_status steel_proxy_enable_contact_geometry(steel_proxy* proxy);
+/* As above, also record the row response to gap and incident xyz for each of two supports. */
+steel_status steel_proxy_enable_support_modes(steel_proxy* proxy);
+/* Create a serial simulator with the contact probe kernels. The descriptor ABI is shared with steel_sim_create. */
+steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+/* A scratch serial sim contains base nominal worlds and 8 signed replicas per support.
+ * For one support pass -1 for right. All worlds must receive identical replicated controls. */
+steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
+/* Retained pre-integration solver velocity; release with steel_proxy_release_buffer. */
+steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
 steel_status steel_proxy_set_contact_response_time(steel_proxy* proxy, float seconds);
 steel_status steel_proxy_step_sequence(steel_proxy* const* proxies, uint32_t count, double* gpu_seconds);
 steel_status steel_proxy_step(steel_proxy* proxy, uint32_t substeps, double* gpu_seconds);

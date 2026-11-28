@@ -21,25 +21,32 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
     if (i >= c.worlds * N)
         return;
     uint w = i / N, d = i % N, size = c.worlds * N;
-    float4 slope = float4(direct[i], 0, 0);
+    int motor = -1;
+    float jointVelocitySlope = 0, stopMode = 0;
     if (coord[i] <= -2) {
         float4 material = com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6];
         float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
-        slope = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
+        active[i] = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
     } else {
         for (int j = 0; j < counts[w]; ++j) {
             uint r = w * c.maxRows + j;
-            if ((types[r] != 3 && types[r] != 4 && types[r] != 8) || joint_row(jac, meta, r, d, w * N, stride) == 0)
+            int kind = types[r];
+            if ((kind != 3 && kind != 4 && kind != 8) || joint_row(jac, meta, r, d, w * N, stride) == 0)
                 continue;
-            if (types[r] == 8) {
-                float cap = c.dt * params[3 * size + i];
-                slope.xy = abs(lambda[r]) < cap ? float2(params[size + i], params[2 * size + i]) : float2(0);
-            } else if (lambda[r] > 1e-8f) {
-                slope.zw = float2(types[r] == 4 ? 0.f : -(phi[r] < 0 ? settings.beta : 1.f) / c.dt, 1);
+            if (kind == 8)
+                motor = int(r);
+            else if (lambda[r] > 1e-8f) {
+                jointVelocitySlope = kind == 4 ? 0.f : -(phi[r] < 0 ? settings.beta : 1.f) / c.dt;
+                stopMode = 1;
             }
         }
+        float2 gain = direct[i];
+        if (motor >= 0) {
+            float impulse = lambda[motor], cap = c.dt * params[3 * size + i];
+            gain = abs(impulse) < cap ? float2(params[size + i], params[2 * size + i]) : float2(0);
+        }
+        active[i] = float4(gain, jointVelocitySlope, stopMode);
     }
-    active[i] = slope;
     acceleration[i] = (vout[i] - vin[i]) / c.dt;
 }
 
@@ -194,4 +201,43 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
         }
         columns[(w * N + k) * N + col] = result;
     }
+}
+
+// Response of the existing row derivative to a uniform vertical displacement
+// or incident translation of one support. Used to remove this same partial
+// before inserting the finite difference. Other rows still participate.
+kernel void contact_analytic_support_modes(constant Config& c [[buffer(0)]],
+                                           device const float2* tape [[buffer(1)]],
+                                           device const float4* sources [[buffer(2)]],
+                                           device const Probe* sites [[buffer(3)]],
+                                           device float* output [[buffer(4)]],
+                                           device const Observed* rows [[buffer(5)]],
+                                           uint id [[thread_position_in_grid]]) {
+    uint w = id / 8, axis = id % 4, side = id % 8 / 4;
+    if (w >= c.worlds)
+        return;
+    int body = int(w * c.bodies + sites[side == 0 ? 0 : c.probes - 1].body);
+    device const float2* header = tape + w * (N * (N + 1) + 1);
+    float v[N] = {};
+    for (int k = 0; k < int(header[0].x); k++) {
+        float4 s = sources[w * N + k];
+        device const float2* row = header + 1 + k * (N + 1);
+        float3 direction = 0;
+        for (int i = 0; i < 2; i++) {
+            if (s[i + 2] == 0 || s[i] < 0)
+                continue;
+            Observed r = rows[w * c.maxRows + uint(s[i])];
+            if (r.ids.w != 0)
+                continue; // Angular-only rows have no incident translation.
+            float sign = float(r.ids.x == body) - float(r.ids.y == body);
+            direction += s[i + 2] * sign * r.direction.xyz;
+        }
+        float residual = axis == 0 ? row[N].x * direction.z : -direction[axis - 1];
+        for (int d = 0; d < N; d++)
+            residual -= row[d].x * v[d];
+        for (int d = 0; d < N; d++)
+            v[d] += row[d].y * residual;
+    }
+    for (int d = 0; d < N; d++)
+        output[id * N + d] = v[d];
 }

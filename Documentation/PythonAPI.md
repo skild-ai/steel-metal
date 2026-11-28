@@ -852,6 +852,42 @@ These local derivatives assume the active contact features and plane normal
 persist through the perturbation. Use separate sensitivity tests for a switch
 in supporting foot, slip direction or contact feature.
 
+### Finite differences for support contacts
+
+The MLX pullback can replace the analytic response to a support's vertical gap and incident world-space velocity with signed differences of the hard solver. Use a separate serial scratch simulator. Its nominal lanes and all signed lanes need the same initial states, controls, per-world model parameters, solver settings and contact history as the differentiated worlds. Keep the two simulators in step. Each scratch substep copies the nominal solver history, shares its free-motion factors, rebuilds collision candidates and solves all coupled rows for each perturbation.
+
+For two supports, list all sites on the first link followed by an equal number on the second. This example uses one sphere on each link. `model` is a supported robot with links named `left` and `right`; `q`, `qd` and `targets` are NumPy batches. `pose_seed` and `velocity_seed` are float32 MLX arrays in the tape's tangent coordinates.
+
+```python
+import mlx.core as mx
+import numpy as np
+import steel_metal as sm
+from steel_metal.contact_fd import ContactProbeBatch
+from steel_metal.proxy_mlx import MLXRecording
+
+worlds = len(q)
+sites = [("left", (0, 0, 0), 0.05), ("right", (0, 0, 0), 0.05)]
+settings = dict(dt=0.005, substeps=1, iterations=12, preset="newton",
+                solve_mode="serial", contacts="pipeline", observables="contact_f")
+with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
+    model, worlds * 17, contact_probe_kernels=True, **settings
+) as scratch:
+    fd = ContactProbeBatch(scratch, worlds, ["left", "right"], gap=0.0001, speed=0.02)
+    sim.set_state(q, qd)
+    scratch.set_state(np.tile(q, (fd.lanes, 1)), np.tile(qd, (fd.lanes, 1)))
+    tape = sim.backward_proxy(sites, support_modes=True, contact_response_time=sim.dt)
+    tape.step(1, target_pos=targets)
+    scratch.step(1, target_pos=np.tile(targets, (fd.lanes, 1)))
+    record = MLXRecording(tape)
+    result = record.backward(pose_seed, velocity_seed, mx.zeros((worlds, 2)),
+                             mx.zeros((worlds, 2, 3)), support_difference=fd.correction(tape))
+    mx.eval(result)
+```
+
+`fd.columns()` returns the raw derivative of solved generalized velocity, shaped `(worlds, 4 * supports, dofs)`. Each support contributes gap, then incident x, y and z velocity. `fd.correction(tape)` subtracts the matching analytic contact columns before insertion in the VJP. Other motion, geometry and contact directions retain their analytic treatment. Losses on the reported contact impulses also use the analytic impulse proxy.
+
+The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement currently uses two equally sampled supports on a horizontal plane. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
+
 For a held control, allocate one tape per physics substep on the same simulator.
 `tapes[0].step_sequence(tapes, target_pos=target)` records those steps in one
 GPU submission with collision refresh at each substep. Consume the tapes in

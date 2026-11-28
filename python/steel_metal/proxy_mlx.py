@@ -40,7 +40,12 @@ class _RecordedBuffer:
 
 @lru_cache(maxsize=32)
 def kernel(
-    n, corrected=False, free_motion=False, contact_rows=False, contact_geometry=False
+    n,
+    corrected=False,
+    free_motion=False,
+    contact_rows=False,
+    contact_geometry=False,
+    support_fd=False,
 ):
     shader = (
         Path(_native.shader_directory()) / "Serial/BackwardProxy.metal"
@@ -68,12 +73,19 @@ def kernel(
         inputs.append("geometry")
         extra_args.append("geometry")
 
+    if support_fd:
+        name += "_support_fd"
+        inputs.append("supportDifference")
+        extra_args.append("supportDifference")
+
     tail = "".join(f", {arg}" for arg in extra_args)
     return mx.fast.metal_kernel(
         name=name,
         input_names=inputs,
         output_names=["out"],
-        header=f"#define PROXY_DOFS {n}\n" + shader,
+        header=f"#define PROXY_DOFS {n}\n"
+        + ("#define PROXY_CONTACT_FD 1\n" if support_fd else "")
+        + shader,
         source=f"""
         Config c = {{}};
         c.worlds = uint(params[4]);
@@ -114,6 +126,7 @@ class MLXRecording:
             else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
             for i, shape in enumerate(shapes)
         ]
+        self._has_support_modes = tape.support_modes
         dt = tape._sim.dt
         self.params = mx.array(
             [dt * tape._interval, dt, tape._band, tape._friction, w, p]
@@ -132,11 +145,32 @@ class MLXRecording:
             _RecordedBuffer(tape, 9, (tape._sim.worlds, 4)), copy=False
         )
 
+    @staticmethod
+    def support_modes(tape):
+        """Borrow the analytic contact-only velocity columns, in left/right gap, vx, vy, vz order."""
+        return mx.from_dlpack(
+            _RecordedBuffer(tape, 10, (tape._sim.worlds, 8, tape._sim.dofs_per_world)),
+            copy=False,
+        )
+
     def backward(
-        self, pose_seed, velocity_seed, normal_seed, impulse_seed, contact_delta=None
+        self,
+        pose_seed,
+        velocity_seed,
+        normal_seed,
+        impulse_seed,
+        contact_delta=None,
+        *,
+        support_difference=None,
     ):
+        if support_difference is not None and not self._has_support_modes:
+            raise ValueError(
+                "support_difference requires a recording with support_modes=True"
+            )
         return recorded_vjp(
-            self.buffers,
+            self.buffers
+            if support_difference is None
+            else [*self.buffers, support_difference],
             self.params,
             pose_seed,
             velocity_seed,
@@ -188,7 +222,19 @@ def recorded_vjp(
     if free_motion:
         arguments.extend(device_array(a) for a in buffers[4:])
     # Keep the legacy cache key, including for callers that pin the historical shader.
-    if len(buffers) == 9:
+    if len(buffers) == 10:
+        if (
+            contact_delta is not None
+            or p < 2
+            or p % 2
+            or buffers[-1].shape != (w, 8, n)
+            or buffers[-1].dtype != mx.float32
+        ):
+            raise ValueError(
+                "expected two equally sampled supports and eight finite-difference contact columns"
+            )
+        compiled = kernel(n, False, True, True, True, True)
+    elif len(buffers) == 9:
         compiled = kernel(n, contact_delta is not None, free_motion, True, True)
     elif contact_rows:
         compiled = kernel(n, contact_delta is not None, free_motion, True)

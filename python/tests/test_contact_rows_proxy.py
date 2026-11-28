@@ -249,3 +249,196 @@ def test_contact_response_time_matches_implicit_spring_damper():
             gradients["q_tangent"][:, 2], -fraction * slope, atol=2e-4
         )
         tape.close()
+
+
+def test_motor_and_support_approach_the_converged_derivative_over_pgs_sweeps():
+    dt, stiffness = 0.005, 1e6
+    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation(
+        [
+            sm.Link(joint="prismatic", axis=(0, 0, 1), mass=9, inertia=(0.02,) * 3),
+            sm.Link(
+                joint="prismatic",
+                parent=0,
+                axis=(0, 0, 1),
+                mass=1,
+                inertia=(0.01,) * 3,
+                shape=sm.Sphere(0.1),
+                friction=0,
+                restitution=0,
+                stiffness=stiffness,
+                effort_limit=1e5,
+            ),
+        ]
+    )
+    # The free inverse mass moves both coordinates. Each normal-row update removes the
+    # common foot velocity and feeds the same fraction of the correction back into the motor.
+    inverse_mass = np.linalg.inv([[10.0, 1.0], [1.0, 1.0]])
+    motor = np.array([0.0, 1.0])
+    normal = np.array([1.0, 1.0])
+    normal_mass = normal @ inverse_mass @ normal
+    motor_diagonal = motor @ inverse_mass @ motor + 1 / (dt**2 * stiffness)
+    coupling = normal @ inverse_mass @ motor
+    fraction = coupling**2 / (normal_mass * motor_diagonal)
+    first = (
+        inverse_mass @ (motor - normal * coupling / normal_mass) / (dt * motor_diagonal)
+    )
+    targets = np.array([[0, 0.09495], [0, 0.095], [0, 0.09505]], "f")
+    with sm.Sim(
+        model,
+        3,
+        dt=dt,
+        preset="newton",
+        contacts="pipeline",
+        observables="contact_f",
+        friction_anchor_beta=0.0,
+        contact_regularization=0.0,
+    ) as sim:
+        tape = sim.backward_proxy(contact_geometry=True)
+        for sweeps in (1, 12, 96):
+            sim.set_iterations(sweeps)
+            sim.set_state(
+                np.tile([0.0, 0.099], (3, 1)).astype("f"),
+                np.tile([-0.3, -0.7], (3, 1)).astype("f"),
+            )
+            tape.step(1, target_pos=targets)
+            velocity = sim.joint_qd.numpy().copy()
+            measured = (velocity[2] - velocity[0]) / (targets[2, 1] - targets[0, 1])
+            finite = first * (1 - fraction**sweeps) / (1 - fraction)
+            np.testing.assert_allclose(measured, finite, rtol=3e-4, atol=1e-2)
+        seed = np.tile([0.0, 1.0], (3, 1)).astype("f")
+        predicted = tape.backward(0 * seed, seed)["target_pos"][1, 1]
+        np.testing.assert_allclose(predicted, finite[1], rtol=3e-4)
+        tape.close()
+
+
+def test_batched_solved_drive_records_both_gains_across_world_boundaries():
+    pytest.importorskip("mlx.core")
+    from steel_metal.proxy_mlx import MLXRecording
+
+    n_motors, worlds = 29, 24
+    links = [sm.Link(joint="free", mass=10, shape=sm.Sphere(0.1), friction=0)]
+    for i in range(n_motors):
+        links.append(
+            sm.Link(
+                joint="prismatic",
+                parent=0,
+                axis=(1, 0, 0),
+                name=f"slider_{i}",
+                armature=1,
+                stiffness=16,
+                damping=1,
+                effort_limit=1,
+            )
+        )
+    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation(
+        links
+    )
+    with sm.Sim(
+        model,
+        worlds,
+        dt=0.005,
+        preset="newton",
+        contacts="pipeline",
+        observables="contact_f",
+    ) as sim:
+        q = sim.joint_q.numpy().copy()
+        q[:, 2] = np.where(np.arange(worlds) % 2, 0.098, 0.4)
+        v = np.zeros((worlds, 6 + n_motors), dtype=np.float32)
+        targets = np.zeros_like(v)
+        tape = sim.backward_proxy(contact_geometry=True)
+        for phase in range(4):
+            # Each 35-DOF world crosses a SIMD boundary. Its row count varies with contact.
+            # Small targets stay inside the effort bound, large targets saturate by a wide margin.
+            saturated = (
+                np.arange(worlds)[:, None] + np.arange(n_motors) + phase
+            ) % 4 == 0
+            targets[:, 6:] = np.where(saturated, 10, 0.001)
+            sim.set_state(q, v)
+            tape.step(1, target_pos=targets)
+            gains = np.asarray(MLXRecording(tape).buffers[6])[:, 6:, :2]
+            expected = (~saturated)[..., None] * np.array([16, 1], dtype=np.float32)
+            np.testing.assert_array_equal(gains, expected)
+        tape.close()
+
+
+@pytest.mark.parametrize("angle", [0.65, 2.33])
+def test_sliding_friction_direction_on_anisotropic_rails(angle):
+    mu, radius, multiplier = 0.6, 0.48, 0.8
+    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=mu)).add_articulation(
+        [
+            sm.Link(joint="prismatic", axis=(1, 0, 0), mass=6, inertia=(0.01,) * 3),
+            sm.Link(
+                joint="prismatic", parent=0, axis=(0, 1, 0), mass=1, inertia=(0.01,) * 3
+            ),
+            sm.Link(
+                joint="prismatic",
+                parent=1,
+                axis=(0, 0, 1),
+                mass=2,
+                inertia=(0.01,) * 3,
+                shape=sm.Sphere(0.1),
+                friction=mu,
+                restitution=0,
+            ),
+        ]
+    )
+    # Moving the x rail carries all three masses. Moving y carries the last two.
+    mobility = np.array([1 / 9, 1 / 3])
+    normal_mass = 2
+    impulse = radius * np.array([np.cos(angle), np.sin(angle)])
+    # Choose an incident velocity with a known sliding impulse and positive disk multiplier.
+    incident = np.r_[-(mobility + multiplier) * impulse, -radius / (mu * normal_mass)]
+    outgoing = np.r_[-multiplier * impulse, 0]
+    # Differentiate (K + multiplier I) impulse = -v_t and |impulse| = -mu m_z v_z.
+    system = np.block(
+        [
+            [np.diag(mobility + multiplier), impulse[:, None]],
+            [impulse[None], np.zeros((1, 1))],
+        ]
+    )
+    d_impulse = np.linalg.solve(system, np.diag([-1, -1, -radius * mu * normal_mass]))[
+        :2
+    ]
+    expected = np.eye(3)
+    expected[:2] += mobility[:, None] * d_impulse
+    expected[2] = 0
+
+    epsilons = (0.001, 0.004)
+    perturbations = [
+        sign * eps * axis for eps in epsilons for axis in np.eye(3) for sign in (-1, 1)
+    ]
+    velocity = np.asarray(
+        incident + np.vstack([np.zeros(3), *perturbations]), dtype="f"
+    )
+    with sm.Sim(
+        model,
+        len(velocity),
+        dt=0.005,
+        substeps=1,
+        preset="newton",
+        contacts="pipeline",
+        observables="contact_f",
+    ) as sim:
+        q = sim.joint_q.numpy().copy()
+        q[:, 2] = 0.1
+        sim.set_state(q, velocity)
+        sim.step(1)
+        hard = sim.joint_qd.numpy().copy()
+        np.testing.assert_allclose(hard[0], outgoing, atol=2e-6)
+        for offset, eps in enumerate(epsilons):
+            pairs = hard[1 + 6 * offset : 7 + 6 * offset].reshape(3, 2, 3)
+            measured = (pairs[:, 1] - pairs[:, 0]).T / (2 * eps)
+            np.testing.assert_allclose(measured, expected, atol=2e-4)
+        sim.set_state(q, velocity)
+        tape = sim.backward_proxy(contact_geometry=True)
+        try:
+            tape.step(1)
+            np.testing.assert_array_equal(sim.joint_qd.numpy(), hard)
+            for axis in range(3):
+                seed = np.zeros_like(velocity)
+                seed[:, axis] = 1
+                np.testing.assert_allclose(
+                    tape.backward(0 * seed, seed)["qd"][0], expected[axis], atol=2e-5
+                )
+        finally:
+            tape.close()

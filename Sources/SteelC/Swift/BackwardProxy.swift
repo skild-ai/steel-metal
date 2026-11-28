@@ -192,3 +192,27 @@ public func steelProxyRecordedBuffer(
 public func steelProxyReleaseBuffer(_ buffer: UnsafeMutableRawPointer?) {
     if let buffer { Unmanaged<AnyObject>.fromOpaque(buffer).release() }
 }
+
+@_cdecl("steel_fd_configure")
+public func steelFDConfigure(_ sim: OpaquePointer?, _ base: UInt32, _ left: Int32, _ right: Int32,
+                             _ gap: Float, _ speed: Float) -> steel_status {
+    steelCall {
+        let machine = try unbox(sim, SteelSimulation.self)
+        guard left >= 0, right >= -1 else { throw SteelCError.invalid("invalid support link") }
+        let feet = right == -1 ? [Int(left)] : [Int(left), Int(right)]
+        try machine.resident.enableContactProbeBatch(base: Int(base), feet: feet, gap: gap, speed: speed)
+    }
+}
+
+@_cdecl("steel_proxy_enable_support_modes")
+public func steelProxyEnableSupportModes(_ handle: OpaquePointer?) -> steel_status {
+    steelCall { try unbox(handle, ProxyHandle.self).tape.enableContactGeometry(supportModes: true) }
+}
+@_cdecl("steel_fd_velocity")
+public func steelFDVelocity(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing contact probe buffer output") }
+        let machine = try unbox(sim, SteelSimulation.self)
+        out.pointee = Unmanaged.passRetained(try machine.resident.contactProbeVelocityBuffer() as AnyObject).toOpaque()
+    }
+}

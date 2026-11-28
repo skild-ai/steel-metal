@@ -93,11 +93,26 @@ public func steelSimCreate(
     _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
     _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
+    createSim(model, desc, out, contactProbeKernels: false)
+}
+
+@_cdecl("steel_fd_sim_create")
+public func steelFDCreate(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
+    createSim(model, desc, out, contactProbeKernels: true)
+}
+
+private func createSim(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?, contactProbeKernels: Bool
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
         out.pointee = nil
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee))
+        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, contactProbeKernels: contactProbeKernels))
     }
 }
 

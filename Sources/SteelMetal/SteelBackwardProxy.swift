@@ -39,6 +39,7 @@ public final class SteelBackwardProxy {
     private let factorBlocks, coordinates, sites, factors, gains, jacobian, samples: MTLBuffer
     private struct FreeMotion {
         let prepare, factorize, differentiate, rotation, backward: MTLComputePipelineState
+        let factorLanes: Int
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
     private var freeMotion: FreeMotion?
@@ -52,6 +53,7 @@ public final class SteelBackwardProxy {
         let prepare, wrenches, differentiate, constraints, capture, backward: MTLComputePipelineState
         let loads, sources, slopes, bodyJoint, radius: MTLBuffer
     }
+    private var analyticSupportModes: (pipeline: MTLComputePipelineState, output: MTLBuffer)?
     private var geometry: ContactGeometry?
     private weak var following: SteelBackwardProxy?
     private var groupedRoot: (pipeline: MTLComputePipelineState, pose: MTLBuffer, layout: SIMD2<UInt32>)?
@@ -212,10 +214,18 @@ public final class SteelBackwardProxy {
         }
         let packed = try buffer(tree.count * MemoryLayout<SIMD4<Int32>>.stride)
         tree.withUnsafeBytes { _ = memcpy(packed.contents(), $0.baseAddress!, $0.count) }
+        let cooperative = ProcessInfo.processInfo.environment["STEEL_COOPERATIVE_FORWARD"] == "1"
+            ? library.makeFunction(name: "free_effective_factor_group") : nil
+        let factorize: MTLComputePipelineState
+        if let cooperative {
+            factorize = try solver.device.makeLabeledPipeline(cooperative)
+        } else {
+            factorize = try pipeline("free_effective_factor")
+        }
         freeMotion = try FreeMotion(
-            prepare: pipeline("free_joint_solve"), factorize: pipeline("free_effective_factor"),
+            prepare: pipeline("free_joint_solve"), factorize: factorize,
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("proxy_backward_free"), tree: packed, columns: buffer(w * 2 * n * n * 4),
+            backward: pipeline("proxy_backward_free"), factorLanes: cooperative == nil ? 1 : 32, tree: packed, columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         recorded = false
     }
@@ -256,7 +266,7 @@ public final class SteelBackwardProxy {
 
     /// Differentiate the loaded inertia, rotating contact levers and witness velocity
     /// for the fixed active set. Spherical supports use a world-fixed plane normal.
-    public func enableContactGeometry() throws {
+    public func enableContactGeometry(supportModes: Bool = false) throws {
         guard let free = freeMotion, contactRows != nil, !solver.observables.isEmpty else {
             throw SteelConfigurationError.unsupported("contact geometry requires contact rows and solver observations")
         }
@@ -306,6 +316,18 @@ public final class SteelBackwardProxy {
             }
         }
         for i in 0..<joints { map[Int(tree[i].y)] = Int32(i) }
+        if supportModes {
+            let count = Int(config.probes), half = count / 2
+            guard half > 0, count == 2 * half, config.halfSize.w == 0,
+                probes[0].body != probes[half].body,
+                (0..<count).allSatisfy({ probes[$0].body == probes[$0 < half ? 0 : half].body })
+            else {
+                throw SteelConfigurationError.unsupported("support modes require two equally sampled support links in left/right order on a plane")
+            }
+            analyticSupportModes = try (pipeline("contact_analytic_support_modes"), buffer(w * 8 * n * 4))
+        } else {
+            analyticSupportModes = nil
+        }
         geometry = try ContactGeometry(
             prepare: pipeline("contact_realized_drives"), wrenches: pipeline("contact_wrenches"),
             differentiate: pipeline("free_inverse_differential"), constraints: pipeline("contact_velocity_columns"),
@@ -391,11 +413,11 @@ public final class SteelBackwardProxy {
 
     private func bind(
         _ enc: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,
-        _ buffers: [MTLBuffer], _ threads: Int
+        _ buffers: [MTLBuffer], _ threads: Int, threadgroup: Int = 0
     ) {
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
-        solver.dispatch(enc, pipeline, threads: threads)
+        solver.dispatch(enc, pipeline, threads: threads, threadgroup: threadgroup)
     }
 
     private func observedRows(_ enc: MTLComputeCommandEncoder, at index: Int) {
@@ -446,7 +468,9 @@ public final class SteelBackwardProxy {
                     solver.bVHat, coordinates, free.effective, free.active, free.acceleration,
                 ], Int(config.worlds))
         }
-        bind(enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective], Int(config.worlds))
+        bind(
+            enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective],
+            Int(config.worlds) * free.factorLanes, threadgroup: free.factorLanes == 1 ? 0 : free.factorLanes)
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         let inputs = [
             free.tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
@@ -519,6 +543,10 @@ public final class SteelBackwardProxy {
                     solver.bVOut, rows.basis,
                 ], Int(config.worlds))
             if let geo = geometry {
+                if let modes = analyticSupportModes {
+                    observedRows(enc, at: 5)
+                    bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], Int(config.worlds)*8)
+                }
                 observedRows(enc, at: 14)
                 bind(
                     enc, geo.constraints,
@@ -555,6 +583,7 @@ public final class SteelBackwardProxy {
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
     public func recordedBuffer(_ index: Int) throws -> MTLBuffer {
         if index == 8, recorded, let geo = geometry { return geo.slopes }
+        if index == 10, recorded, let modes = analyticSupportModes { return modes.output }
         if index == 9, recorded, let root = groupedRoot { return root.pose }
         let buffers =
             [factors, jacobian, samples, gains] + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])

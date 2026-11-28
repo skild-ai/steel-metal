@@ -684,6 +684,24 @@ public final class SteelResidentSolver {
         ops.state + ops.carried
     }
 
+    /// Configure a dedicated scratch batch for signed perturbations of ground contact.
+    public func enableContactProbeBatch(base: Int, feet: [Int], gap: Float, speed: Float) throws {
+        try checkUsable("contact probes")
+        guard producer != nil, contactCadence.interval(steps: 1) == 1 else {
+            throw SteelConfigurationError.unsupported("contact probes need resident external collision")
+        }
+        solver.contactProbeBatch = try SteelContactProbeBatch(solver: solver, ops: ops,
+            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed)
+        contactCadence = .everySubstep
+    }
+
+    public func contactProbeVelocityBuffer() throws -> MTLBuffer {
+        guard solver.contactProbeBatch != nil else {
+            throw SteelConfigurationError.unsupported("contact probe batch is disabled")
+        }
+        return solver.bVOut
+    }
+
     /// Copy the complete state of `source` (q, qd and all solver history) to
     /// every world in `targets` on the GPU: under the same controls, each
     /// target then steps bitwise as `source` does. A target equal to `source`
@@ -936,6 +954,12 @@ public final class SteelResidentSolver {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
+                }
+                if let probe = solver.contactProbeBatch {
+                    let copy = try computeEncoder(command)
+                    ops.encodeCopy(probe.historyTable, buffers: probe.historyBuffers, rows: model.worldCount - probe.base,
+                        sourceWorlds: probe.sources, targetWorlds: probe.targets, delta: 0, into: copy)
+                    copy.endEncoding()
                 }
                 try beforeStep?(command, state, step)
                 let collides = producer != nil && step % interval == 0

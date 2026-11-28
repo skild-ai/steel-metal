@@ -332,6 +332,9 @@ public final class SteelMetalSolver {
     }
 
     // Model buffers (immutable after init)
+    let contactProbeLibrary: Bool
+    var contactProbePipelines: [MTLComputePipelineState] = []
+    var contactProbeBatch: SteelContactProbeBatch?
     weak var recordingProxy: SteelBackwardProxy?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -449,6 +452,7 @@ public final class SteelMetalSolver {
         contactStorage: SteelContactStorage = .compatible,
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate
     ) throws {
+        contactProbeLibrary = options.contactProbeKernels
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
@@ -707,7 +711,7 @@ public final class SteelMetalSolver {
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
-            hasKinematicRotation: !model.kinematicRotations.isEmpty,
+            hasKinematicRotation: !model.kinematicRotations.isEmpty || contactProbeLibrary, contactProbeLibrary: contactProbeLibrary,
             hasFreeRotationFlow: model.freeRotationFlows.contains(true),
             hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
             hasContactTree: useContactTrees,
@@ -719,6 +723,9 @@ public final class SteelMetalSolver {
             worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0, longestFactorRow: longestFactorRow)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
+        }
+        if contactProbeLibrary {
+            contactProbePipelines = try ["steel_fd_broadcast", "steel_fd_publish"].map(pipeline)
         }
         contactTrees = useContactTrees ? try pipeline("steel_contact_trees") : nil
         deviceContactParams = try pipeline("steel_device_contact_params")
@@ -1250,9 +1257,9 @@ public final class SteelMetalSolver {
         bRowCount = makeZeros(count: model.worldCount * 4, stride: 4)
         bStaged = makeZeros(
             count: pairWorkCapacity,
-            stride: 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty ? 0 : 64)
+            stride: 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty && !contactProbeLibrary ? 0 : 64)
                 + (shapeAngular ? 16 : 0) + (compounds ? 304 : 0))
-        if !model.kinematicRotations.isEmpty {
+        if !model.kinematicRotations.isEmpty || contactProbeLibrary {
             let motion = model.contactBodyOfShape.indices.map { model.surfaceRotation(shape: $0) }
             bKinematicShapeMotion = makeBuf(motion)
         }
@@ -1316,7 +1323,7 @@ public final class SteelMetalSolver {
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
-        hasKinematicRotation: Bool = false,
+        hasKinematicRotation: Bool = false, contactProbeLibrary: Bool = false,
         hasFreeRotationFlow: Bool = false,
         hasCentroidalTranslation: Bool = false,
         hasLinkedFlow: Bool = false,
@@ -1365,6 +1372,7 @@ public final class SteelMetalSolver {
             + (hasBreakableClosures ? "1\n" : "0\n")
             + "#define STEEL_HAS_SCALED_GRAVITY "
             + (hasScaledGravity ? "1\n" : "0\n")
+            + "#define STEEL_CONTACT_FD " + (contactProbeLibrary ? "1\n" : "0\n")
             + "#define STEEL_HAS_KINEMATIC_ROTATION "
             + (hasKinematicRotation ? "1\n" : "0\n")
             + "#define STEEL_HAS_CLOSURE_ROTORS "
@@ -2699,19 +2707,20 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
-        enc.setBuffer(M("articulationOrder"), offset: 0, index: 24)
+        enc.setBuffer(contactProbeBatch?.articulationOrder ?? M("articulationOrder"), offset: 0, index: 24)
         if let bObservationTime {
             enc.setBuffer(bObservationTime, offset: 0, index: 25)
         }
         enc.setBuffer(M("artWorld"), offset: 0, index: 26)
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
+        let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
         if dynamics.label == "steel_tree_dynamics" {
             enc.setComputePipelineState(dynamics)
-            enc.dispatchThreadgroups(MTLSize(width: model.articulationCount, height: 1, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: dynamicsCount, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         } else {
-            dispatch(enc, dynamics, threads: model.articulationCount)
+            dispatch(enc, dynamics, threads: dynamicsCount)
         }
         if refreshMass, let wideMassFactor {
             enc.setBuffer(M("wideMassFactorArticulations"), offset: 0, index: 24)
@@ -2719,6 +2728,7 @@ public final class SteelMetalSolver {
             enc.dispatchThreadgroups(MTLSize(width: wideMassFactorCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         }
+        contactProbeBatch?.shareDynamics(self, enc)
         try recordingProxy?.capture(enc, dt: dt)
         try splitStage("Steel contacts")
 
