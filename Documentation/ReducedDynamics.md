@@ -21,12 +21,10 @@ Python, scene and viewer bindings belong to later changes.
 
 ## Load and step
 
-Pass a CMG checkout with a built compiler as the first argument to
-`Tools/reduced/export_cmg_asset.py`. The tool builds against that checkout's
-pack reader and header. The exporter accepts compiled skeletal assets and
-`cmg_modal_pack_v1` assets. Use `--points` with a JSON array of rest-space coordinates to
-export probes, and `--framed` to retain the six free-frame coordinates. All exported
-table files are little-endian 32-bit words. The resulting directory is self-contained.
+Pass a prepared `steel_reduced_v1` directory to `SteelReducedAsset(contentsOf:)`.
+It contains `header.json` and little-endian 32-bit binary tables for the material
+samples and deformation maps. The reduced solver tests build example directories
+directly in Swift.
 
 ```swift
 import Foundation
@@ -44,7 +42,7 @@ try solver.advance(substeps: 4)
 let result = try solver.snapshot()
 ```
 
-The example assumes an exported material probe at index 0 and a Metal device.
+The example assumes a material probe at index 0 and a Metal device.
 `advance(substeps:)` returns after submission. Material history, free motion and
 coordinate updates stay on the GPU. `snapshot()` waits on an explicit queued copy.
 Probe Jacobians are laid out as three rows per point, with one column per reduced
