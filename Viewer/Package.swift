@@ -41,6 +41,7 @@ let package = Package(
             name: "SteelViewer",
             dependencies: [
                 "SteelViewerRender",
+                .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
                 .product(name: "SteelCore", package: "steel-metal"),
                 .product(name: "SteelMetal", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),

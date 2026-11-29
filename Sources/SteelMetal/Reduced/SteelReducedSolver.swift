@@ -116,7 +116,8 @@ public final class SteelReducedSolver {
         let library = try Self.shaderLibrary(device: device)
         var pipelines = [String: MTLComputePipelineState]()
         for name in ["reducedEvaluateTreeAndMaps", "reducedEvaluateSample", "reducedEvaluatePositions", "reducedAssembleProducts", "reducedFinishAssembly",
-                     "reducedInitialize", "reducedBegin", "reducedPointLoads", "reducedFactorAndUpdate", "reducedCommit"] {
+                     "reducedInitialize", "reducedBegin", "reducedPointLoads", "reducedFactorAndUpdate", "reducedCommit",
+                     "reducedPublishPointPositions"] {
             guard let f = library.makeFunction(name: name) else {
                 throw SteelReducedError.unavailable("missing GPU kernel \(name)")
             }
@@ -213,6 +214,27 @@ public final class SteelReducedSolver {
     @discardableResult
     public func advance(substeps: Int = 1) throws -> MTLCommandBuffer {
         guard substeps > 0 else { throw SteelReducedError.invalidInput("substeps must be positive") }
+        return try submit(substeps: substeps, publication: nil)
+    }
+
+    /// Writes the listed material point positions as world-space `SIMD4<Float>`
+    /// values in asset order. Zero substeps publishes the current configuration.
+    /// A consumer on another queue waits on the supplied event before reading
+    /// the buffer and finishes reading before the next write to that range.
+    @discardableResult
+    public func publishPointPositions(advancing substeps: Int = 0, to destination: MTLBuffer, offset: Int = 0,
+                                      signal event: MTLSharedEvent, value: UInt64) throws -> MTLCommandBuffer {
+        let stride = MemoryLayout<SIMD4<Float>>.stride
+        guard substeps >= 0, asset.pointCount > 0, offset >= 0, offset.isMultiple(of: stride),
+              offset <= destination.length, asset.pointCount <= (destination.length - offset) / stride,
+              destination.device.registryID == device.registryID else {
+            throw SteelReducedError.invalidInput("invalid point position destination or substep count")
+        }
+        return try submit(substeps: substeps, publication: (destination, offset, event, value))
+    }
+
+    private func submit(substeps: Int, publication: (buffer: MTLBuffer, offset: Int, event: MTLSharedEvent, value: UInt64)?)
+        throws -> MTLCommandBuffer {
         encodeLock.lock()
         defer { encodeLock.unlock() }
 
@@ -238,7 +260,21 @@ public final class SteelReducedSolver {
             evaluateValues(encoder)
             dispatch(encoder, "reducedCommit", [parameters, state, out, points, history, pointHistory, stepStatus], groups: 1)
         }
+        if let publication {
+            if substeps == 0 && initialized { evaluateValues(encoder) }
+            encoder.setBuffer(publication.buffer, offset: publication.offset, index: 3)
+            dispatch(encoder, "reducedPublishPointPositions", [parameters, points, stepStatus], groups: groups(for: asset.pointCount))
+        }
         encoder.endEncoding()
+        if let publication {
+            command.encodeSignalEvent(publication.event, value: publication.value)
+            let event = publication.event
+            let value = publication.value
+            command.addCompletedHandler { completed in
+                // Release a waiting consumer if Metal aborted before the signal.
+                if completed.status == .error && event.signaledValue < value { event.signaledValue = value }
+            }
+        }
         command.commit()
         initialized = true
         return command

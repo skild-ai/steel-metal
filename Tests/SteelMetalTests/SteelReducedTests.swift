@@ -123,6 +123,48 @@ final class SteelReducedTests: XCTestCase {
         XCTAssertThrowsError(try SteelReducedAsset(contentsOf: directory))
     }
 
+    func testPublishesWorldPositionsForAnotherGPUQueue() throws {
+        let gpu = try device()
+        let (asset, _) = try axialAsset()
+        let solver = try SteelReducedSolver(asset: asset, device: gpu, timeStep: 0.025, gravity: .zero,
+                                            initialCoordinates: [0.125], translation: SIMD3(0, 1, 0))
+        let untouched = SIMD4<Float>(9, 9, 9, 9)
+        let positions = try upload([untouched, untouched, untouched], to: gpu)
+        let event = try XCTUnwrap(gpu.makeSharedEvent())
+        let queue = try XCTUnwrap(gpu.makeCommandQueue())
+
+        func publish(substeps: Int, value: UInt64) throws -> SIMD4<Float> {
+            let producer = try solver.publishPointPositions(
+                advancing: substeps, to: positions, offset: MemoryLayout<SIMD4<Float>>.stride,
+                signal: event, value: value)
+            let consumer = try XCTUnwrap(queue.makeCommandBuffer())
+            let copy = try upload([untouched], to: gpu)
+            consumer.encodeWaitForEvent(event, value: value)
+            let blit = try XCTUnwrap(consumer.makeBlitCommandEncoder())
+            let stride = MemoryLayout<SIMD4<Float>>.stride
+            blit.copy(from: positions, sourceOffset: stride, to: copy, destinationOffset: 0, size: stride)
+            blit.endEncoding()
+            consumer.commit()
+            consumer.waitUntilCompleted()
+            producer.waitUntilCompleted()
+            XCTAssertEqual(producer.status, .completed, producer.error?.localizedDescription ?? "")
+            XCTAssertEqual(consumer.status, .completed, consumer.error?.localizedDescription ?? "")
+            return copy.contents().load(as: SIMD4<Float>.self)
+        }
+
+        let initial = try publish(substeps: 0, value: 1)
+        XCTAssertEqual(initial, SIMD4(1.125, 1, 0, 1))
+        let stepped = try publish(substeps: 1, value: 2)
+        let point = try solver.snapshot().points[0]
+        XCTAssertLessThan(stepped.x, initial.x)
+        XCTAssertEqual(stepped.x, point.x, accuracy: 1e-6)
+        XCTAssertEqual(stepped.y, point.y, accuracy: 1e-6)
+        XCTAssertEqual(stepped.z, point.z, accuracy: 1e-6)
+        let values = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        XCTAssertEqual(values[0], untouched)
+        XCTAssertEqual(values[2], untouched)
+    }
+
     private struct StepParameters {
         var gravityAndTimeStep: SIMD4<Float> = SIMD4(0, 0, -9.81, 1.0 / 240)
         var coordinates, internalCoordinates: UInt32

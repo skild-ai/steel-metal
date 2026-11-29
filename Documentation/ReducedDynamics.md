@@ -16,8 +16,9 @@ The accumulated free-frame rotation is re-orthonormalized after each committed s
 
 This API requires the Metal 4 SDK and a compatible Apple GPU. The asset supports up to
 384 coordinates, 48 tree nodes and 16 map contributions per material sample. It runs
-independently of Steel's rigid solvers. Collision rows, mixed-body integration, and the
-Python, scene and viewer bindings belong to later changes.
+independently of Steel's rigid solvers. The native viewer can display the standalone
+specimens. Collision rows, mixed-body integration, and the Python and scene bindings
+belong to later changes.
 
 ## Load and step
 
@@ -47,6 +48,22 @@ The example assumes a material probe at index 0 and a Metal device.
 coordinate updates stay on the GPU. `snapshot()` waits on an explicit queued copy.
 Probe Jacobians are laid out as three rows per point, with one column per reduced
 coordinate. A free frame appends three rotation and three translation columns.
+
+## Display surface
+
+List the visual mesh's rest vertices as material points in the asset, in mesh
+order. `publishPointPositions` writes their accepted world positions into a
+Metal buffer and signals a GPU event. The viewer uses that event to order the
+normal update and draw. Triangle connectivity is uploaded once.
+
+Run the bending beam, twisting sheet and compressing solid side by side.
+
+```sh
+swift run -c release --package-path Viewer steel-viewer deformables
+```
+
+Pass `beam`, `sheet` or `solid` after `deformables` to show one specimen.
+The command also supports `--paused` and the regular headless capture options.
 
 ## Tests
 

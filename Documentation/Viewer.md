@@ -19,6 +19,7 @@ folder named `viewer` would collide with this package's name).
 ```bash
 steel-viewer list                       # the demo catalogue
 steel-viewer demo <name> [options]      # a demo from SteelDemos, with its default controller
+steel-viewer deformables [example]     # bending beam, twisting sheet and compressing solid
 steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
 steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
 steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
@@ -27,6 +28,9 @@ steel-viewer gallery <directory>        # scenes listed in the supplied index.js
 ```
 
 `SteelViewer` provides the URDF, MJCF, USDA and Newton scene-folder loaders. [Scene import](Assets.md)
+
+`steel-viewer deformables` shows three contactless reduced-dynamics specimens. Pass
+`beam`, `sheet` or `solid` to view one. [Reduced dynamics](ReducedDynamics.md)
 
 | Option | Meaning |
 | --- | --- |

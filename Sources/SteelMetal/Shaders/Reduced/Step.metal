@@ -18,6 +18,18 @@ struct ReducedLoad {
     float damping;
 };
 
+// Publish accepted probe positions without pulling the derivative records to the host.
+kernel void reducedPublishPointPositions(constant ReducedStep& parameters [[buffer(0)]],
+                                         device const float* points [[buffer(1)]],
+                                         device const ReducedStepStatus* stepStatus [[buffer(2)]],
+                                         device float4* positions [[buffer(3)]],
+                                         uint point [[thread_position_in_grid]]) {
+    if (point >= parameters.probeCount || stepStatus->failure != ReducedStepHealthy)
+        return;
+    const uint wordsPerPoint = 3 + 3 * parameters.coordinateCount;
+    positions[point] = float4(loadPackedFloat3(points + long(point) * wordsPerPoint), 1);
+}
+
 kernel void reducedInitialize(constant ReducedStep& parameters [[buffer(0)]],
                               device const float* evaluationOutput [[buffer(1)]],
                               device const float* points [[buffer(2)]],
