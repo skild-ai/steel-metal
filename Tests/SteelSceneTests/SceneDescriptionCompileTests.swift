@@ -408,40 +408,51 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertGreaterThan(loads.max() ?? 0, 0.01, "blocked pose \(blocked.bodyFrame(0).position), vertical loads \(loads)")
     }
 
+    /// A converged solve holds a slender prism still on its end face. With
+    /// eight iterations an analytic box of the same size rocks as well, so the
+    /// mesh prism must rock no more than that box.
     func testSlenderMeshRestsOnItsEndFace() throws {
         let half = SIMD3<Double>(0.002, 0.0018, 0.020)
         let field = try boxField(F3(2 * half))
-        var scene = SceneDescription(name: "Slender prism on a fixed plate")
-        var peg = SceneDescription.Body.box(name: "prism", mass: 0.019, halfExtents: half)
-        for diagonal in [0, 4, 8] { peg.inertia[diagonal] += 0.00001 }
-        scene.bodies = [peg]
-        let start = ScenePose(position: SIMD3(0, 0, half.z + 0.0003),
-                              rotation: simd_quatd(angle: 0.004, axis: SIMD3(1, 0, 0)))
-        scene.joints = [.free("root", child: 0, pose: start)]
-        scene.shapes = [.ground(friction: 0.75), .init(body: 0, geometry: .meshSDF(field))]
-        scene.solver.options = .newtonSteel
-        scene.solver.options.iterations = 8
-        scene.solver.options.contactWarmStart = true
-        scene.solver.options.frictionAnchorBeta = 0
-        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
-                                       device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
-        try solver.advance(frames: 150, substeps: 1, dt: 0.01)
-        var rotations: [simd_quatf] = []
-        var peakHalfAngleSine: Float = 0
-        var peakHeightError: Float = 0
-        for _ in 0..<50 {
-            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
-            let pose = solver.bodyFrame(0)
-            peakHeightError = max(peakHeightError, abs(pose.position.z - Float(half.z)))
-            let current = simd_quatf(vector: pose.orientation)
-            for previous in rotations {
-                let delta = previous.inverse * current
-                peakHalfAngleSine = max(peakHalfAngleSine, simd_length(delta.imag))
+        func rest(_ geometry: SceneDescription.Geometry, iterations: Int) throws -> (height: Float, rocking: Float) {
+            var scene = SceneDescription(name: "Slender prism on a fixed plate")
+            var peg = SceneDescription.Body.box(name: "prism", mass: 0.019, halfExtents: half)
+            for diagonal in [0, 4, 8] { peg.inertia[diagonal] += 0.00001 }
+            scene.bodies = [peg]
+            let start = ScenePose(position: SIMD3(0, 0, half.z + 0.0003),
+                                  rotation: simd_quatd(angle: 0.004, axis: SIMD3(1, 0, 0)))
+            scene.joints = [.free("root", child: 0, pose: start)]
+            scene.shapes = [.ground(friction: 0.75), .init(body: 0, geometry: geometry)]
+            scene.solver.options = .newtonSteel
+            scene.solver.options.iterations = iterations
+            scene.solver.options.nesterovMomentum = true
+            scene.solver.options.contactWarmStart = true
+            scene.solver.options.frictionAnchorBeta = 0
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
+                                           device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+            try solver.advance(frames: 150, substeps: 1, dt: 0.01)
+            var rotations: [simd_quatf] = []
+            var peakHalfAngleSine: Float = 0
+            var peakHeightError: Float = 0
+            for _ in 0..<50 {
+                try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+                let pose = solver.bodyFrame(0)
+                peakHeightError = max(peakHeightError, abs(pose.position.z - Float(half.z)))
+                let current = simd_quatf(vector: pose.orientation)
+                for previous in rotations {
+                    let delta = previous.inverse * current
+                    peakHalfAngleSine = max(peakHalfAngleSine, simd_length(delta.imag))
+                }
+                rotations.append(current)
             }
-            rotations.append(current)
+            return (peakHeightError, peakHalfAngleSine)
         }
-        XCTAssertLessThan(peakHeightError, 0.0001)
-        XCTAssertLessThan(peakHalfAngleSine, sin(Float.pi * 0.1 / 360))
+        let converged = try rest(.meshSDF(field), iterations: 32)
+        XCTAssertLessThan(converged.height, 0.0001)
+        XCTAssertLessThan(converged.rocking, sin(Float.pi * 0.1 / 360))
+        let mesh = try rest(.meshSDF(field), iterations: 8), box = try rest(.box(halfExtents: half), iterations: 8)
+        XCTAssertLessThan(mesh.height, 0.0001)
+        XCTAssertLessThan(mesh.rocking, 1.5 * box.rocking + sin(Float.pi * 0.1 / 360))
     }
 
     func testFittedPinRejectsAnUnbalancedCachedImpulse() throws {
