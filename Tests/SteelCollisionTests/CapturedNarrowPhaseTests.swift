@@ -129,18 +129,23 @@ final class CapturedNarrowPhaseTests: XCTestCase {
                                      position: position, rotation: rotation, collisionEnabled: false)
             scene.addConvexCollider(body: body, vertices: vertices)
             if reversed { addCap() }
+            // The cap is the reference face: every prism vertex over the disk within the band
+            // bears on it along the cap normal, reduced to at most four witnesses.
             let stream = try RigidContactGPUProducer(scene: scene).detectRigidContacts(capacity: 8)
-            XCTAssertEqual(stream.count, 1)
-            guard stream.count == 1 else { continue }
-            let record = stream.records[0]
-            let cap = reversed ? record.pointB : record.pointA
-            let onPrism = reversed ? record.pointA : record.pointB
-            let prism = position + rotation.act(onPrism)
-            XCTAssertEqual(record.normal.z, reversed ? -1 : 1, accuracy: 1e-6)
-            XCTAssertEqual(cap.z, 0.05, accuracy: 1e-6)
-            XCTAssertLessThan(length(F3(cap.x - prism.x, cap.y - prism.y, 0)), 1e-6)
-            XCTAssertEqual(cap.z - prism.z, 0.045188174, accuracy: 1e-6)
-            XCTAssertLessThan(vertices.map { distance($0, onPrism) }.min()!, 1e-6)
+            XCTAssertTrue((1...4).contains(stream.count), "\(stream.count) witnesses")
+            guard stream.count > 0 else { continue }
+            var deepest: Float = 0
+            for record in stream.records.prefix(stream.count) {
+                let cap = reversed ? record.pointB : record.pointA
+                let onPrism = reversed ? record.pointA : record.pointB
+                let prism = position + rotation.act(onPrism)
+                XCTAssertEqual(record.normal.z, reversed ? -1 : 1, accuracy: 1e-6)
+                XCTAssertEqual(cap.z, 0.05, accuracy: 1e-6)
+                XCTAssertLessThan(length(F3(cap.x - prism.x, cap.y - prism.y, 0)), 1e-6)
+                XCTAssertLessThan(vertices.map { distance($0, onPrism) }.min()!, 1e-6)
+                deepest = max(deepest, cap.z - prism.z)
+            }
+            XCTAssertEqual(deepest, 0.045188174, accuracy: 1e-6)
         }
     }
 

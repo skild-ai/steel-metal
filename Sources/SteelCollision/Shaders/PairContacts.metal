@@ -333,6 +333,58 @@ inline int npReduceFaceManifold(thread NPContact* contacts, thread float3* midpo
     return kept;
 }
 
+// A hull or box resting on a straight cylinder's cap: the cap plane is the
+// reference face. Polyhedron vertices within the band that project inside the
+// disk bear the load, reduced to four spanning witnesses. The cap also applies
+// when the polyhedron's centre lies over the disk, where a deep minimum-
+// penetration normal would turn toward the side and push the body off.
+inline int npPolyhedronOnCap(thread const NPCShape& cylinder, thread const NPCShape& poly, float3 towardPoly,
+                             float detect, bool polyIsA, device const uint2* ranges, device const float4* vertices,
+                             thread NPCManifoldContact* out, thread float3& capNormal) {
+    if (cylinder.kind != SHAPE_CYLINDER || cylinder.dimensions.z != 0.f) return 0;
+    const float4 inverse = q_conj(cylinder.rotation);
+    const float3 local = q_rotate(inverse, towardPoly);
+    const float3 offset = q_rotate(inverse, poly.center - cylinder.center);
+    const float radius = cylinder.dimensions.x, halfHeight = cylinder.dimensions.y;
+    const bool overDisk = length_squared(offset.xy) <= radius * radius && fabs(offset.z) > 0.f;
+    if (!npHasBearingCap(cylinder.kind, cylinder.dimensions.xyz, local) && !overDisk) return 0;
+    const float side = npHasBearingCap(cylinder.kind, cylinder.dimensions.xyz, local) ? sign(local.z) : sign(offset.z);
+    const float3 n = q_rotate(cylinder.rotation, float3(0, 0, side));
+    const float3 center = cylinder.center + side * halfHeight * n;
+    const uint2 hull = poly.kind == SHAPE_HULL ? ranges[poly.collider] : uint2(0, 8);
+    NPContact found[MAX_CONTACTS];
+    float3 midpoints[MAX_CONTACTS];
+    int count = 0;
+    float depth[MAX_CONTACTS];
+    for (uint k = 0; k < hull.y; ++k) {
+        const float3 v = poly.kind == SHAPE_HULL ? vertices[hull.x + k].xyz
+            : 0.5f * poly.dimensions.xyz * float3(k & 1u ? 1 : -1, k & 2u ? 1 : -1, k & 4u ? 1 : -1);
+        const float3 point = poly.center + q_rotate(poly.rotation, v);
+        const float gap = dot(point - center, n);
+        if (gap > detect) continue;
+        const float3 onCap = point - gap * n;
+        if (distance_squared(onCap, center) > radius * radius * (1.f + 8.f * FLT_EPSILON)) continue;
+        int slot = count;
+        if (count == MAX_CONTACTS) {
+            slot = 0;
+            for (int i = 1; i < MAX_CONTACTS; ++i) if (depth[i] > depth[slot]) slot = i;
+            if (gap >= depth[slot]) continue;
+        } else count++;
+        found[slot] = polyIsA ? NPContact{point, onCap, k + 1u} : NPContact{onCap, point, k + 1u};
+        midpoints[slot] = 0.5f * (point + onCap);
+        depth[slot] = gap;
+    }
+    if (count == 0) return 0;
+    const float3 normalAB = polyIsA ? -n : n;
+    if (count > 4) count = npReduceFaceManifold(found, midpoints, count, normalAB);
+    for (int i = 0; i < count; ++i) {
+        const uint corner = found[i].feature, disk = NPC_FEATURE_SMOOTH;
+        out[i] = {found[i].xA, found[i].xB, polyIsA ? uint2(corner, disk) : uint2(disk, corner)};
+    }
+    capNormal = polyIsA ? n : -n; // B -> A
+    return count;
+}
+
 inline bool npHullPairContacts(thread const NPPair& p,
                                thread const CollisionParams& P,
                                device atomic_uint* counters,
@@ -561,6 +613,12 @@ inline bool npHullPairContacts(thread const NPPair& p,
         contactCount = npConvexSideOrCapAgainstFace(incident, reference, incidentIsA ? normal : -normal,
             detect, incidentIsA, colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices,
             convexHullVertices, convexContacts);
+        if (contactCount == 0) {
+            float3 capNormal;
+            contactCount = npPolyhedronOnCap(incident, reference, incidentIsA ? -normal : normal, detect,
+                !incidentIsA, colliderHullRange, convexHullVertices, convexContacts, capNormal);
+            if (contactCount > 0) normal = capNormal;
+        }
     } else {
         contactCount = npCylinderPairPatch(convexA, convexB, normalAtoB, detect, convexContacts);
     }
