@@ -14,6 +14,30 @@ final class SteelReducedTests: XCTestCase {
         return gpu
     }
 
+    private struct Scenario {
+        let solver: SteelResidentSolver
+        let timeStep: Float
+
+        func advance(substeps: Int = 1) throws { try solver.run(steps: substeps, dt: timeStep) }
+        func snapshot() throws -> SteelReducedSnapshot { try solver.reducedSnapshot(body: 0) }
+    }
+
+    private func makeScenario(
+        asset: SteelReducedAsset, device: MTLDevice, timeStep: Float, iterations: Int = 3,
+        gravity: SIMD3<Float> = .zero, dampingTime: Float = 0, initialCoordinates: [Float]? = nil,
+        translation: SIMD3<Float> = .zero, rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+        pointLoads: [SteelReducedPointLoad] = []
+    ) throws -> Scenario {
+        var model = SteelModel(articulations: [], worlds: 1, gravity: gravity)
+        model.groundEnabled = false
+        let initial = SteelReducedInitialState(coordinates: initialCoordinates, translation: translation, rotation: rotation)
+        let body = SteelReducedBody(asset: asset, initialStates: [initial], iterations: iterations,
+                                    dampingTime: dampingTime, pointLoads: pointLoads)
+        return Scenario(solver: try SteelResidentSolver(
+            model: model, initialState: SteelState(model: model), capacity: SteelCapacity(maxRowsPerWorld: 1),
+            device: device, reducedBodies: [body]), timeStep: timeStep)
+    }
+
     private struct SkeletalFixture {
         var parents: [Int32] = [-1]
         var coordinateIndices = [Int32](repeating: -1, count: 12)
@@ -79,17 +103,17 @@ final class SteelReducedTests: XCTestCase {
     }
 
     /// One extension mode: x(q) = (1+q)X, F(q) = diag(1+q, 1, 1).
-    private func axialAsset() throws -> (asset: SteelReducedAsset, directory: URL) {
-        let restPositions: [Float] = [0.5, 1]
+    private func axialAsset(probeCoordinates: [Float] = [1]) throws -> (asset: SteelReducedAsset, directory: URL) {
+        let restPositions = [Float(0.5)] + probeCoordinates
         let chartBasis = restPositions.flatMap { x -> [Float] in [x, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] }
-        return try makeAsset(cubature: [SIMD3(0.5, 0, 0)], probes: [SIMD3(1, 0, 0)],
+        return try makeAsset(cubature: [SIMD3(0.5, 0, 0)], probes: probeCoordinates.map { SIMD3($0, 0, 0) },
                              modes: 1, chartBasis: chartBasis)
     }
 
     func testAxialModeUsesPointJacobianAndBDFHistory() throws {
         let (asset, _) = try axialAsset()
         let h: Float = 0.025
-        let solver = try SteelReducedSolver(asset: asset, device: device(), timeStep: h,
+        let solver = try makeScenario(asset: asset, device: device(), timeStep: h,
                                             gravity: .zero,
                                             pointLoads: [SteelReducedPointLoad(point: 0, force: SIMD3(4, 0, 0))])
         let initial = try solver.snapshot()
@@ -123,50 +147,118 @@ final class SteelReducedTests: XCTestCase {
         XCTAssertThrowsError(try SteelReducedAsset(contentsOf: directory))
     }
 
-    func testPublishesWorldPositionsForAnotherGPUQueue() throws {
+    func testResidentSubstepsAndRestoreAcrossBodySlotsAndWorlds() throws {
         let gpu = try device()
         let (asset, _) = try axialAsset()
-        let solver = try SteelReducedSolver(asset: asset, device: gpu, timeStep: 0.025, gravity: .zero,
-                                            initialCoordinates: [0.125], translation: SIMD3(0, 1, 0))
-        let untouched = SIMD4<Float>(9, 9, 9, 9)
-        let positions = try upload([untouched, untouched, untouched], to: gpu)
-        let event = try XCTUnwrap(gpu.makeSharedEvent())
+        let (twoProbes, _) = try axialAsset(probeCoordinates: [1, 1.5])
+        let bodies = [
+            SteelReducedBody(asset: asset, initialStates: [
+                .init(coordinates: [0.125], translation: SIMD3(0, 1, 0)),
+                .init(coordinates: [0.25], translation: SIMD3(0, 2, 0)),
+            ]),
+            SteelReducedBody(asset: twoProbes, initialStates: [
+                .init(coordinates: [0.375], translation: SIMD3(0, 3, 0)),
+                .init(coordinates: [0.5], translation: SIMD3(0, 4, 0)),
+            ]),
+        ]
+        var model = SteelModel(articulations: [], worlds: 2, gravity: .zero)
+        model.groundEnabled = false
+        let solver = try SteelResidentSolver(
+            model: model, initialState: SteelState(model: model), capacity: SteelCapacity(maxRowsPerWorld: 1),
+            device: gpu, reducedBodies: bodies)
+        let output = try XCTUnwrap(solver.reducedPointPositions)
+        XCTAssertEqual(output.bodyRanges, [0..<1, 1..<3])
+        XCTAssertEqual(output.pointsPerWorld, 3)
         let queue = try XCTUnwrap(gpu.makeCommandQueue())
+        let event = try XCTUnwrap(gpu.makeSharedEvent())
+        solver.completionEvent = event
+        let dt: Float = 1.0 / 240
+        try solver.run(steps: 2, dt: dt, waitUntilCompleted: false)
+        let readback = try upload([SIMD4<Float>](repeating: .zero, count: 6), to: gpu)
+        let draw = try XCTUnwrap(queue.makeCommandBuffer())
+        draw.encodeWaitForEvent(event, value: 2)
+        let blit = try XCTUnwrap(draw.makeBlitCommandEncoder())
+        blit.copy(from: output.positions, sourceOffset: 0, to: readback, destinationOffset: 0, size: readback.length)
+        blit.endEncoding()
+        draw.commit()
+        draw.waitUntilCompleted()
+        XCTAssertEqual(draw.status, .completed)
+        try solver.synchronize()
 
-        func publish(substeps: Int, value: UInt64) throws -> SIMD4<Float> {
-            let producer = try solver.publishPointPositions(
-                advancing: substeps, to: positions, offset: MemoryLayout<SIMD4<Float>>.stride,
-                signal: event, value: value)
-            let consumer = try XCTUnwrap(queue.makeCommandBuffer())
-            let copy = try upload([untouched], to: gpu)
-            consumer.encodeWaitForEvent(event, value: value)
-            let blit = try XCTUnwrap(consumer.makeBlitCommandEncoder())
-            let stride = MemoryLayout<SIMD4<Float>>.stride
-            blit.copy(from: positions, sourceOffset: stride, to: copy, destinationOffset: 0, size: stride)
-            blit.endEncoding()
-            consumer.commit()
-            consumer.waitUntilCompleted()
-            producer.waitUntilCompleted()
-            XCTAssertEqual(producer.status, .completed, producer.error?.localizedDescription ?? "")
-            XCTAssertEqual(consumer.status, .completed, consumer.error?.localizedDescription ?? "")
-            return copy.contents().load(as: SIMD4<Float>.self)
+        let points = readback.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for world in 0..<2 {
+            for body in 0..<2 {
+                let positions = try solver.reducedSnapshot(body: body, world: world).points
+                for (point, position) in zip(output.bodyRanges[body], positions) {
+                    XCTAssertEqual(points[3 * world + point], SIMD4(position, 1))
+                }
+            }
         }
+        XCTAssertEqual((0..<6).map { points[$0].y }, [1, 3, 3, 2, 4, 4])
+        XCTAssertLessThan(points[0].x, 1.125)
+        let saved = try solver.snapshot(worlds: [0])
+        try solver.run(steps: 3, dt: dt)
+        let next0 = try solver.reducedSnapshot(body: 0, world: 0)
+        let next1 = try solver.reducedSnapshot(body: 1, world: 0)
+        let otherWorld = try solver.reducedSnapshot(body: 1, world: 1)
+        try solver.restore(saved)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 1, world: 1).points, otherWorld.points)
+        try solver.run(steps: 3, dt: dt)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 0, world: 0).coordinates, next0.coordinates)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 1, world: 0).coordinates, next1.coordinates)
+        try solver.reset(worldMask: [false, true])
+        XCTAssertEqual(try solver.reducedSnapshot(body: 1, world: 1).coordinates, [0.5])
+        XCTAssertEqual(try solver.reducedSnapshot(body: 1, world: 1).substeps, 0)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 1, world: 0).coordinates, next1.coordinates)
+    }
 
-        let initial = try publish(substeps: 0, value: 1)
-        XCTAssertEqual(initial, SIMD4(1.125, 1, 0, 1))
-        let stepped = try publish(substeps: 1, value: 2)
-        let point = try solver.snapshot().points[0]
-        XCTAssertLessThan(stepped.x, initial.x)
-        XCTAssertEqual(stepped.x, point.x, accuracy: 1e-6)
-        XCTAssertEqual(stepped.y, point.y, accuracy: 1e-6)
-        XCTAssertEqual(stepped.z, point.z, accuracy: 1e-6)
-        let values = positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        XCTAssertEqual(values[0], untouched)
-        XCTAssertEqual(values[2], untouched)
+    func testFailedResidentReducedWorldCanBeRestored() throws {
+        let (asset, _) = try axialAsset()
+        var model = SteelModel(articulations: [], worlds: 2, gravity: .zero)
+        model.groundEnabled = false
+        let body = SteelReducedBody(asset: asset, initialStates: [
+            .init(coordinates: [0.1]), .init(coordinates: [1e20]),
+        ])
+        let solver = try SteelResidentSolver(
+            model: model, initialState: SteelState(model: model), capacity: SteelCapacity(maxRowsPerWorld: 1),
+            device: device(), reducedBodies: [body])
+        let initial = try solver.snapshot(worlds: [0])
+        let dt: Float = 1.0 / 240
+        XCTAssertThrowsError(try solver.run(steps: 1, dt: dt)) { error in
+            XCTAssertEqual(error as? SteelResidentError, .reducedSubstepFailed(worlds: [1]))
+        }
+        XCTAssertEqual(solver.failedWorlds, [1])
+        XCTAssertEqual(try solver.reducedSnapshot(body: 0, world: 0).substeps, 1)
+        try solver.restore(initial, worlds: [1])
+        XCTAssertTrue(solver.failedWorlds.isEmpty)
+        try solver.run(steps: 1, dt: dt)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 0, world: 0).substeps, 2)
+        XCTAssertEqual(try solver.reducedSnapshot(body: 0, world: 1).substeps, 1)
+    }
+
+    func testRigidAndReducedBodiesAdvanceInTheSameResidentSubstep() throws {
+        let (asset, _) = try axialAsset()
+        let rigid = SteelBody(mass: 1, inertia: SIMD3(repeating: 1), shape: .sphere(radius: 0.1))
+        let articulation = SteelArticulation(bodies: [rigid], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [articulation], worlds: 1, allowWorldRootForest: true)
+        model.groundEnabled = false
+        var state = SteelState(model: model)
+        state.q[2] = 1
+        let reduced = SteelReducedBody(asset: asset, initialStates: [.init(coordinates: [0.125])])
+        let solver = try SteelResidentSolver(
+            model: model, initialState: state, device: device(), reducedBodies: [reduced])
+        let dt: Float = 1.0 / 240
+        try solver.run(steps: 2, dt: dt)
+        try solver.download(into: &state)
+        let result = try solver.reducedSnapshot(body: 0)
+        XCTAssertEqual(solver.stepCount, 2)
+        XCTAssertEqual(result.substeps, 2)
+        XCTAssertLessThan(state.q[2], 1)
+        XCTAssertLessThan(result.coordinates[0], 0.125)
     }
 
     private struct StepParameters {
-        var gravityAndTimeStep: SIMD4<Float> = SIMD4(0, 0, -9.81, 1.0 / 240)
+        var timeStep: Float = 1.0 / 240
         var coordinates, internalCoordinates: UInt32
         var cubature: UInt32 = 1
         var probes: UInt32 = 0
@@ -174,6 +266,7 @@ final class SteelReducedTests: XCTestCase {
         var framed: UInt32 = 0
         var regularization: Float = 1e-6
         var drag: Float = 0
+        var renderPointStride: UInt32 = 0
     }
 
     private func upload<T>(_ values: [T], to gpu: MTLDevice) throws -> MTLBuffer {
@@ -184,7 +277,7 @@ final class SteelReducedTests: XCTestCase {
 
     private func runStepKernels(_ kernels: [(String, [MTLBuffer])], on gpu: MTLDevice,
                                 threads: Int = 128, scratchBytes: Int = 0) throws {
-        let library = try SteelReducedSolver.shaderLibrary(device: gpu)
+        let library = try ReducedStage.shaderLibrary(device: gpu)
         let queue = try XCTUnwrap(gpu.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -230,15 +323,19 @@ final class SteelReducedTests: XCTestCase {
             let coefficients = try upload(system, to: gpu)
             let output = try upload([Float](repeating: 0, count: 4), to: gpu)
             let state = try upload([Float](repeating: 0, count: count), to: gpu)
-            let status = try upload([UInt32(0), 0], to: gpu)
-            let factor = try XCTUnwrap(gpu.makeBuffer(length: count * count * MemoryLayout<Float>.stride,
-                                                       options: .storageModePrivate))
+            let status = try upload([UInt32(0), 0, 0, 0], to: gpu)
+            let factor = try XCTUnwrap(gpu.makeBuffer(length: count * (count + 1) * MemoryLayout<Float>.stride,
+                                                       options: .storageModeShared))
             let columns = count <= onChipLimit ? count : ReducedLimits.panelColumns + 1
             let scratchBytes = MemoryLayout<Float>.stride * (count * columns + 2 * count)
             try runStepKernels([("reducedFactorAndUpdate", [parameters, coefficients, output, state, status, factor])],
                                on: gpu, threads: 256, scratchBytes: (scratchBytes + 15) / 16 * 16)
 
             XCTAssertEqual(status.contents().assumingMemoryBound(to: UInt32.self)[1], 0, "DOFs \(count)")
+            let persisted = factor.contents().assumingMemoryBound(to: Float.self)
+            XCTAssertGreaterThan(persisted[0], 0)
+            XCTAssertEqual(persisted[1], persisted[count])
+            XCTAssertEqual(persisted[count * count], 1 / sqrt(system[0]), accuracy: 1e-6)
             let coordinates = state.contents().assumingMemoryBound(to: Float.self)
             for (index, value) in expected.enumerated() {
                 XCTAssertEqual(coordinates[index], value, accuracy: 5e-5, "DOFs \(count), coordinate \(index)")
@@ -256,8 +353,8 @@ final class SteelReducedTests: XCTestCase {
         let output = try upload([Float](repeating: 0, count: 7), to: gpu)
         let history = try upload([Float](repeating: 0, count: 12), to: gpu)
         let empty = try upload([Float(0)], to: gpu)
-        let status = try upload([UInt32(0), 0], to: gpu)
-        try runStepKernels([("reducedCommit", [parameters, state, output, empty, history, empty, status])], on: gpu)
+        let status = try upload([UInt32(0), 0, 0, 0], to: gpu)
+        try runStepKernels([("reducedCommit", [parameters, state, output, empty, history, empty, status, empty])], on: gpu)
 
         let r = state.contents().assumingMemoryBound(to: Float.self) + 12
         let x = SIMD3(r[0], r[3], r[6]), y = SIMD3(r[1], r[4], r[7]), z = SIMD3(r[2], r[5], r[8])
@@ -280,16 +377,16 @@ final class SteelReducedTests: XCTestCase {
         let probes = try upload([Float](repeating: 1, count: 3 + 3 * count), to: gpu)
         let history = try upload([Float](repeating: 0, count: 12), to: gpu)
         let probeHistory = try upload([Float](repeating: 0, count: 6), to: gpu)
-        let status = try upload([UInt32(7), 1], to: gpu)
+        let status = try upload([UInt32(7), 1, 7, 0], to: gpu)
         let masses = try upload([Float(1)], to: gpu)
         let inputs = try upload([Float](repeating: 42, count: 7), to: gpu)
         let system = try upload([Float](repeating: 17, count: count * count + count), to: gpu)
         let loads = try upload([UInt32(0), 0, 0, Float(5).bitPattern, 0, 0, 0, 0], to: gpu)
         try runStepKernels([
-            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status]),
-            ("reducedBegin", [parameters, state, masses, history, inputs, status]),
+            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status, probes]),
+            ("reducedBegin", [parameters, state, masses, history, inputs, status, output]),
             ("reducedPointLoads", [parameters, loads, probes, probeHistory, system, status]),
-            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status]),
+            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status, probes]),
         ], on: gpu)
 
         let coordinates = state.contents().assumingMemoryBound(to: Float.self)
@@ -311,7 +408,7 @@ final class SteelReducedTests: XCTestCase {
         let (asset, _) = try makeAsset(cubature: [SIMD3(1.5, 0, 0)], probes: [SIMD3(2, 0, 0)],
                                       skeleton: skeleton)
         let angle: Float = 0.4
-        let solver = try SteelReducedSolver(asset: asset, device: device(), timeStep: 1.0 / 240,
+        let solver = try makeScenario(asset: asset, device: device(), timeStep: 1.0 / 240,
                                             gravity: .zero, initialCoordinates: [angle])
         let snapshot = try solver.snapshot()
 
@@ -333,7 +430,7 @@ final class SteelReducedTests: XCTestCase {
         let gravity = SIMD3<Float>(0, 0, -9)
         let origin = SIMD3<Float>(0.125, -0.25, 0.5)
         let rotation = simd_quatf(angle: 0.4, axis: SIMD3(0, 0, 1))
-        let solver = try SteelReducedSolver(asset: asset, device: device(), timeStep: timeStep,
+        let solver = try makeScenario(asset: asset, device: device(), timeStep: timeStep,
                                             gravity: gravity, translation: origin, rotation: rotation)
         try solver.advance(substeps: 4)
         let result = try solver.snapshot()
@@ -346,6 +443,13 @@ final class SteelReducedTests: XCTestCase {
         XCTAssertLessThan(simd_distance(result.translation, expectedOrigin), 2e-6)
         XCTAssertLessThan(simd_distance(result.points[0], expectedOrigin + rotatedProbe), 2e-6)
         XCTAssertLessThan(simd_distance(result.rotation.act(probe), rotatedProbe), 2e-6)
+
+        let halfStep = timeStep / 2
+        try solver.solver.run(steps: 1, dt: halfStep)
+        let afterChange = try solver.snapshot()
+        let expectedAfterChange = expectedOrigin + halfStep * (4 * timeStep + halfStep) * gravity
+        XCTAssertLessThan(simd_distance(afterChange.translation, expectedAfterChange), 3e-6)
+        XCTAssertEqual(afterChange.substeps, 5)
 
         // A small world-frame rotation about an axis moves the probe along axis × offset.
         let worldAxes: [SIMD3<Float>] = [SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)]

@@ -1,31 +1,17 @@
 # Contactless reduced dynamics
 
-`SteelReducedSolver` is an opt-in Metal 4 solver for a single deformable body. It reads
-prepared material maps, including a skeletal tree, displacement modes and optional free
-frame. Volume samples carry mass, material coefficients and cubature weights. Fixed
-material probes support point loads, damped springs and deformation Jacobian readback.
-All lengths are in metres, forces in newtons and material coefficients in pascals.
+Steel's serial resident solver can advance rigid articulations and reduced bodies
+on the same substep clock. A reduced asset supplies a prepared skeletal tree,
+displacement modes, volume quadrature and an optional free frame. Fixed material
+probes support point forces, damped springs, Jacobian readback and display.
+Lengths are in metres, forces in newtons and material coefficients in pascals.
 
-Each substep updates inertia targets, then evaluates the material map, assembles the
-reduced gradient and positive-semidefinite Gauss–Newton tangent, factors the reduced
-system and updates the coordinates. The GPU commits accepted positions and velocity
-history after the iterations. The first two substeps use backward Euler, then BDF2.
-`dampingTime` sets the Kelvin–Voigt time constant in seconds. `velocityDrag` is in inverse
-seconds. The GPU rolls a failed substep back and skips later passes. `snapshot()` reports the failure.
-The accumulated free-frame rotation is re-orthonormalized after each committed substep.
+## Scene setup and stepping
 
-This API requires the Metal 4 SDK and a compatible Apple GPU. The asset supports up to
-384 coordinates, 48 tree nodes and 16 map contributions per material sample. It runs
-independently of Steel's rigid solvers. The native viewer can display the standalone
-specimens. Collision rows, mixed-body integration, and the Python and scene bindings
-belong to later changes.
-
-## Load and step
-
-Pass a prepared `steel_reduced_v1` directory to `SteelReducedAsset(contentsOf:)`.
-It contains `header.json` and little-endian 32-bit binary tables for the material
-samples and deformation maps. The reduced solver tests build example directories
-directly in Swift.
+Pass a directory containing the `steel_reduced_v1` header and binary material
+tables to `SteelReducedAsset(contentsOf:)`. Attach one `SteelReducedBody` per
+body slot to a `SteelResidentSolver`. Each slot shares its asset across worlds.
+It accepts either a broadcast initial state or one initial state per world.
 
 ```swift
 import Foundation
@@ -33,30 +19,45 @@ import Metal
 import SteelMetal
 
 let asset = try SteelReducedAsset(contentsOf: assetDirectory)
-let solver = try SteelReducedSolver(
-    asset: asset,
-    device: device,
-    timeStep: 1.0 / 240.0,
-    dampingTime: 0.003,
+let body = SteelReducedBody(
+    asset: asset, dampingTime: 0.003,
     pointLoads: [.init(point: 0, stiffness: 50_000, damping: 20)])
-try solver.advance(substeps: 4)
-let result = try solver.snapshot()
+var model = SteelModel(articulations: [], worlds: 2)
+model.groundEnabled = false
+let solver = try SteelResidentSolver(
+    model: model, initialState: SteelState(model: model), reducedBodies: [body])
+try solver.run(steps: 4, dt: 1.0 / 240.0)
+let result = try solver.reducedSnapshot(body: 0, world: 1)
 ```
 
-The example assumes a material probe at index 0 and a Metal device.
-`advance(substeps:)` returns after submission. Material history, free motion and
-coordinate updates stay on the GPU. `snapshot()` waits on an explicit queued copy.
-Probe Jacobians are laid out as three rows per point, with one column per reduced
-coordinate. A free frame appends three rotation and three translation columns.
+The substep encoder begins reduced integration, evaluates the material map and
+assembles and solves its reduced system. Each body keeps its Cholesky factor
+and diagonal scales in device memory. The encoder commits reduced coordinates
+and velocity history at the end of the common substep. Backward Euler starts
+the history for two steps at a new timestep, followed by BDF2.
 
-## Display surface
+Reduced bodies use the scene's world gravity. Resident masks, snapshots and
+restore include their coordinates, material history and last accepted surface.
+A reduced failure rolls back the affected body and is reported through the
+resident world failure policy. Contact currently operates on the rigid bodies.
 
-List the visual mesh's rest vertices as material points in the asset, in mesh
-order. `publishPointPositions` writes their accepted world positions into a
-Metal buffer and signals a GPU event. The viewer uses that event to order the
-normal update and draw. Triangle connectivity is uploaded once.
+A full `upload(_ state: SteelState)` installs the supplied rigid state and
+returns every reduced body to its configured initial state. Use
+`writeState(.current, ...)` for rigid coordinates and velocities in selected
+worlds while preserving the reduced state. A resident `snapshot` and `restore`
+carry the current state of both body types.
 
-Run the bending beam, twisting sheet and compressing solid side by side.
+Readback through `reducedSnapshot(body:world:)` is explicit. Probe Jacobians have
+three rows per probe, with columns for the internal coordinates and any free
+frame coordinates. The asset supports up to 384 coordinates, 48 tree nodes and
+16 map contributions per material sample. Reduced dynamics require Metal 4.
+
+## Display
+
+List the visual mesh's rest vertices as material probes in mesh order. The
+resident solver publishes positions in world-major, then body-slot order.
+The viewer uses the same `SessionPlayer` as rigid scenes and updates normals
+from the resident position buffer.
 
 ```sh
 swift run -c release --package-path Viewer steel-viewer deformables
@@ -65,9 +66,4 @@ swift run -c release --package-path Viewer steel-viewer deformables
 Pass `beam`, `sheet` or `solid` after `deformables` to show one specimen.
 The command also supports `--paused` and the regular headless capture options.
 
-## Tests
-
-Run `swift test --filter SteelReducedTests` on a compatible Metal device. The tests
-build their own assets and check analytical axial motion, skeletal attachment
-transport and free fall. They also exercise rotation repair and failed-substep
-rollback.
+Run `swift test --filter SteelReducedTests` on a compatible Metal device.

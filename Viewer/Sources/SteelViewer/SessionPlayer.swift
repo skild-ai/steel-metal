@@ -1,4 +1,5 @@
 import simd
+import MetalSimRenderer
 import SteelCore
 import SteelViewerRender
 
@@ -11,6 +12,8 @@ import SteelViewerRender
 public final class SessionPlayer: Player {
     public let session: SimulationSession
     public let renderScene: RenderScene
+    var deformableSurface: (any GPUSimRenderableScene)?
+    public var renderableScene: any GPUSimRenderableScene { deformableSurface ?? renderScene.scene }
     public var isPlaying: Bool
     public var speed: Double = 1 {
         didSet { speed = min(max(speed, Self.speeds.lowerBound), Self.speeds.upperBound) }

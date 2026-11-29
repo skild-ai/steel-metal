@@ -8,12 +8,6 @@ import simd
 /// a GPU-backed mesh for the deformable specimens.
 @MainActor
 final class ReducedSurfaceScene: GPUSimRenderableScene {
-    struct Publication {
-        let event: MTLSharedEvent
-        let value: UInt64
-        let command: MTLCommandBuffer
-    }
-
     private let base: GPUSimPoseScene
     private let vertexCount: Int
     private let neighborOffsets: MTLBuffer
@@ -21,15 +15,14 @@ final class ReducedSurfaceScene: GPUSimRenderableScene {
     private let vertexColors: MTLBuffer
     private let normals: MTLComputePipelineState
     let surface: GPUSimSkinnedRenderSurface
-    var positions: MTLBuffer
-    var publications: [Publication] = []
-    var revision: UInt64 = 0
+    private let pointPositions: () -> MTLBuffer?
 
-    init(base: GPUSimPoseScene, triangles: [SIMD3<UInt32>], colors: [UInt32]) throws {
+    init(base: GPUSimPoseScene, triangles: [SIMD3<UInt32>], colors: [UInt32],
+         pointPositions: @escaping () -> MTLBuffer?) throws {
         self.base = base
         vertexCount = colors.count
         let device = base.renderDevice
-        positions = try Self.makePositions(device: device, count: colors.count)
+        self.pointPositions = pointPositions
 
         var incident = [[SIMD2<UInt32>]](repeating: [], count: colors.count)
         var corners: [UInt32] = []
@@ -69,18 +62,10 @@ final class ReducedSurfaceScene: GPUSimRenderableScene {
         normals = try device.makeComputePipelineState(function: function)
     }
 
-    static func makePositions(device: MTLDevice, count: Int) throws -> MTLBuffer {
-        guard let buffer = device.makeBuffer(
-            length: count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModePrivate)
-        else { throw ViewerError.rendering("cannot allocate reduced surface positions") }
-        return buffer
-    }
-
     var renderDevice: MTLDevice { base.renderDevice }
     var renderBodyCount: Int { base.renderBodyCount }
     var renderRigidInstanceCount: Int { base.renderRigidInstanceCount }
     var renderInstanceBufferOptions: MTLResourceOptions { base.renderInstanceBufferOptions }
-    var renderStateRevision: UInt64? { revision }
     var rendererStateIsValid: Bool { base.rendererStateIsValid }
     var renderCameraHint: GPUSimRenderCameraHint { base.renderCameraHint }
     var renderContentBounds: GPUSimContentBounds? { base.renderContentBounds }
@@ -93,8 +78,8 @@ final class ReducedSurfaceScene: GPUSimRenderableScene {
         _ command: MTLCommandBuffer, instances: MTLBuffer, colorMode: GPUSimRenderColorMode,
         appearanceOverrides: MTLBuffer?
     ) throws {
-        for publication in publications {
-            command.encodeWaitForEvent(publication.event, value: publication.value)
+        guard let positions = pointPositions() else {
+            throw ViewerError.rendering("the resident solver did not publish reduced positions")
         }
         try base.encodeRenderInstances(
             command, instances: instances, colorMode: colorMode, appearanceOverrides: appearanceOverrides)

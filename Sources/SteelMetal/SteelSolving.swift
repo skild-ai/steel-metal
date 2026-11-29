@@ -58,6 +58,8 @@ public protocol SteelSolving: AnyObject {
     func upload(_ state: SteelState) throws
     /// Writes every body's pose after the last `advance` into `target`.
     func publishPoses(into target: SteelPoseTarget) throws
+    /// Resident reduced material positions, when the scene contains deformables.
+    var reducedPointPositions: SteelReducedPointBuffer? { get }
 
     /// Takes a pull, or nil to let go, and says whether the solver applies it itself. When it
     /// does not, the driver applies the pull as joint forces through `uploadControls`.
@@ -76,4 +78,8 @@ public protocol SteelSolving: AnyObject {
     var brokenClosureCount: Int { get }
     /// Where contacts come from, in words.
     var contactPath: String { get }
+}
+
+extension SteelSolving {
+    public var reducedPointPositions: SteelReducedPointBuffer? { nil }
 }

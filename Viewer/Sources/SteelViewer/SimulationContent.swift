@@ -43,6 +43,7 @@ public struct SimulationContent {
     /// SteelCollision's contact producer setup, when contacts come from it rather than the
     /// solver's built-in narrow phase (`DemoSetup.contacts(for:)`).
     public var contacts: DemoContacts?
+    public var reducedBodies: [SteelReducedBody] = []
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes, as for demos).
     public var collisionVisuals: VisualScene?
@@ -144,7 +145,9 @@ public struct SimulationContent {
         }
     }
     /// The backends the content runs on: the colored step runs on Metal.
-    public func runs(on backend: DemoBackend) -> Bool { mode == .serial || backend == .metal }
+    public func runs(on backend: DemoBackend) -> Bool {
+        backend == .metal || (mode == .serial && reducedBodies.isEmpty)
+    }
 
     /// Makes the solver for `settings`. One from a model starts from `state`; a packed scene's
     /// colored step starts over from the scene's own initial state (`restartsOnRebuild`).
@@ -160,7 +163,7 @@ public struct SimulationContent {
                     model: settings.model(model), state: state, options: settings.options(loaded: options),
                     capacity: capacity, mode: mode, backend: settings.backend, contacts: contacts,
                     articulatedContactResponse: settings.articulatedContactResponse, frameDuration: frameDt,
-                    substeps: settings.substeps, name: name)
+                    substeps: settings.substeps, name: name, reducedBodies: reducedBodies)
             case .scene(let scene):
                 guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
@@ -183,6 +186,7 @@ public struct SimulationContent {
     }
     /// Whether a new solver starts the scene over rather than from the state it is given.
     public var restartsOnRebuild: Bool {
+        if !reducedBodies.isEmpty { return true }
         if case .scene = source { return true }
         return false
     }

@@ -24,6 +24,8 @@ public enum SteelResidentError: Error, CustomStringConvertible, Equatable {
     /// by the producer). Their pairs were dropped for that substep; they
     /// must be restored before the next run. Other worlds were unaffected.
     case contactsIncomplete([SteelResidentWorldFailure])
+    /// The GPU rejected a reduced body's update and kept its last accepted state.
+    case reducedSubstepFailed(worlds: [Int])
 
     public var description: String {
         switch self {
@@ -37,6 +39,8 @@ public enum SteelResidentError: Error, CustomStringConvertible, Equatable {
         case .contactsIncomplete(let failures):
             return "contacts incomplete: " + failures.map(\.description).joined(separator: "; ")
                 + "; raise the contact pair capacity, then restore these worlds"
+        case .reducedSubstepFailed(let worlds):
+            return "reduced dynamics failed in worlds \(worlds); reset or restore those worlds before stepping"
         }
     }
 }
@@ -63,6 +67,7 @@ public struct SteelResidentWorldFailure: Hashable, Sendable, CustomStringConvert
     /// Rows the world needed and rows it got (`demanded > emitted` when it overflowed).
     public let rowsDemanded, rowsEmitted: Int
     public let nonFinite: Bool
+    public let reducedSubstepFailed: Bool
     /// External producer: the peak contact pairs the world needed in one substep.
     public let contactPairsDemanded: Int
     /// More contact pairs than `SteelCapacity.maxContactPairsPerWorld`.
@@ -76,7 +81,7 @@ public struct SteelResidentWorldFailure: Hashable, Sendable, CustomStringConvert
 
     public init(
         world: Int, rowsDemanded: Int, rowsEmitted: Int, nonFinite: Bool, contactPairsDemanded: Int = 0,
-        contactPairCapacityExceeded: Bool = false, producerFailure: Bool = false
+        contactPairCapacityExceeded: Bool = false, producerFailure: Bool = false, reducedSubstepFailed: Bool = false
     ) {
         self.world = world
         self.rowsDemanded = rowsDemanded
@@ -85,12 +90,14 @@ public struct SteelResidentWorldFailure: Hashable, Sendable, CustomStringConvert
         self.contactPairsDemanded = contactPairsDemanded
         self.contactPairCapacityExceeded = contactPairCapacityExceeded
         self.producerFailure = producerFailure
+        self.reducedSubstepFailed = reducedSubstepFailed
     }
 
     public var description: String {
         var parts: [String] = []
         if rowCapacityExceeded { parts.append("row capacity \(rowsEmitted)/\(rowsDemanded)") }
         if nonFinite { parts.append("non-finite state") }
+        if reducedSubstepFailed { parts.append("reduced substep failed") }
         if contactPairCapacityExceeded {
             parts.append("contact pair capacity exceeded (\(contactPairsDemanded) pairs)")
         }
@@ -362,6 +369,10 @@ final class SteelResidentWorldOps {
             field: UInt32(s.field), aux: UInt32(s.aux), pad: 0)
     }
 
+    // Metal's inline buffer limit is 4 KiB. Reduced body slots add segments
+    // to the same reset and snapshot tables used by the rigid solver.
+    private static let segmentsPerDispatch = 4096 / MemoryLayout<SteelResidentSegmentGPU>.stride
+
     /// Clear `segments` of every world whose `mask` entry (UInt32) is nonzero,
     /// then optionally zero the mask. Anchors are stamped with `stamp`, the
     /// step counter before the next step.
@@ -369,19 +380,21 @@ final class SteelResidentWorldOps {
         _ segments: [SteelResidentSegment], mask: MTLBuffer, worlds: Int, stamp: Int,
         consumeMask: Bool, into encoder: MTLComputeCommandEncoder
     ) {
-        var table = segments.map { Self.gpu($0) }
-        var header = SIMD4<UInt32>(UInt32(worlds), UInt32(table.count), UInt32(truncatingIfNeeded: stamp), 0)
-        for s in segments {
-            encoder.useResource(s.buffer, usage: [.read, .write])
-            if let source = s.source { encoder.useResource(source, usage: .read) }
+        let table = segments.map { Self.gpu($0) }
+        var header = SIMD4<UInt32>(UInt32(worlds), 0, UInt32(truncatingIfNeeded: stamp), 0)
+        for segment in segments {
+            encoder.useResource(segment.buffer, usage: [.read, .write])
+            if let source = segment.source { encoder.useResource(source, usage: .read) }
         }
-        if !table.isEmpty {
+        for start in stride(from: 0, to: table.count, by: Self.segmentsPerDispatch) {
+            var chunk = Array(table[start..<min(start + Self.segmentsPerDispatch, table.count)])
+            header.y = UInt32(chunk.count)
             encoder.setComputePipelineState(clear)
             encoder.setBytes(&header, length: 16, index: 0)
-            encoder.setBytes(&table, length: table.count * MemoryLayout<SteelResidentSegmentGPU>.stride, index: 1)
+            encoder.setBytes(&chunk, length: chunk.count * MemoryLayout<SteelResidentSegmentGPU>.stride, index: 1)
             encoder.setBuffer(mask, offset: 0, index: 2)
             encoder.dispatchThreads(
-                MTLSize(width: worlds, height: table.count, depth: 1),
+                MTLSize(width: worlds, height: chunk.count, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: min(64, clear.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
             )
         }
@@ -404,25 +417,27 @@ final class SteelResidentWorldOps {
         abort: MTLBuffer? = nil, into encoder: MTLComputeCommandEncoder
     ) {
         guard !table.isEmpty, rows > 0 else { return }
-        var table = table
         struct Header {
             var rows, segments: UInt32
             var delta: Int32
             var guarded: UInt32
         }
-        var header = Header(
-            rows: UInt32(rows), segments: UInt32(table.count),
-            delta: Int32(truncatingIfNeeded: delta), guarded: abort == nil ? 0 : 1)
         for buffer in buffers { encoder.useResource(buffer, usage: [.read, .write]) }
-        encoder.setComputePipelineState(copy)
-        encoder.setBytes(&header, length: MemoryLayout<Header>.stride, index: 0)
-        encoder.setBytes(&table, length: table.count * MemoryLayout<SteelResidentSegmentGPU>.stride, index: 1)
-        encoder.setBuffer(sourceWorlds, offset: 0, index: 2)
-        encoder.setBuffer(targetWorlds, offset: 0, index: 3)
-        encoder.setBuffer(abort ?? sourceWorlds, offset: 0, index: 4)
-        encoder.dispatchThreads(
-            MTLSize(width: rows, height: table.count, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(64, copy.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        for start in stride(from: 0, to: table.count, by: Self.segmentsPerDispatch) {
+            var chunk = Array(table[start..<min(start + Self.segmentsPerDispatch, table.count)])
+            var header = Header(
+                rows: UInt32(rows), segments: UInt32(chunk.count),
+                delta: Int32(truncatingIfNeeded: delta), guarded: abort == nil ? 0 : 1)
+            encoder.setComputePipelineState(copy)
+            encoder.setBytes(&header, length: MemoryLayout<Header>.stride, index: 0)
+            encoder.setBytes(&chunk, length: chunk.count * MemoryLayout<SteelResidentSegmentGPU>.stride, index: 1)
+            encoder.setBuffer(sourceWorlds, offset: 0, index: 2)
+            encoder.setBuffer(targetWorlds, offset: 0, index: 3)
+            encoder.setBuffer(abort ?? sourceWorlds, offset: 0, index: 4)
+            encoder.dispatchThreads(
+                MTLSize(width: rows, height: chunk.count, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(64, copy.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        }
     }
 
     /// Same-layout copy between worlds of the solver's own buffers.

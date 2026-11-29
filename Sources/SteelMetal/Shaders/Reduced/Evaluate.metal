@@ -99,9 +99,11 @@ static inline void evaluateSampleWork(device const int* modelIntegers,
                                       constant uint& maxContributions,
                                       threadgroup float* threadgroupScratch,
                                       uint groupIndex,
-                                      uint threadIndex) {
+                                      uint threadIndex, float dt) {
     const uint2 workItem = work[groupIndex];
     device const uint* instance = instanceTable + workItem.x * InstanceTableWords;
+    evaluationOutput += instance[InstanceEvaluationOutput];
+    probeResults += instance[InstanceProbeResults];
 
     device const int* modelHeader = modelIntegers + instance[InstanceModelOffset];
     const int cubatureCount = modelHeader[ModelCubatureCount], nodeCount = modelHeader[ModelNodeCount],
@@ -112,7 +114,7 @@ static inline void evaluateSampleWork(device const int* modelIntegers,
     const bool isProbe = point >= cubatureCount;
     const MapContributionTables contributions = mapContributionTables(modelIntegers, modelScalars, modelHeader);
     const uint materialTerms = instance[InstanceTerms];
-    const float dampingPerStep = as_type<float>(instance[InstanceDampingPerStep]);
+    const float dampingPerStep = as_type<float>(instance[InstanceDampingTime]) / dt;
     device const float* coordinates = bodyState + instance[InstanceCoordinates];
     device const float* committedFrame = bodyState + instance[InstanceCommittedFrame];
     device const float* placementScratch = scratch + instance[InstancePlacement];
@@ -806,13 +808,14 @@ kernel void reducedEvaluateSample(device const int* modelIntegers [[buffer(0)]],
                                   constant uint& maxContributions [[buffer(10)]],
                                   threadgroup float* threadgroupScratch [[threadgroup(0)]],
                                   device const ReducedStepStatus* stepStatus [[buffer(11)]],
+                                  constant float& dt [[buffer(12)]],
                                   uint groupIndex [[threadgroup_position_in_grid]],
                                   uint threadIndex [[thread_index_in_threadgroup]]) {
-    if (stepStatus->failure != ReducedStepHealthy)
+    if (stepStatus[work[groupIndex].x].failure != ReducedStepHealthy)
         return;
     evaluateSampleWork(modelIntegers, modelScalars, instanceTable, bodyState, scratch, work, inertiaInputs,
                        probeResults, mode, evaluationOutput, maxContributions, threadgroupScratch, groupIndex,
-                       threadIndex);
+                       threadIndex, dt);
 }
 // One position per lane, without per-point material or derivative scratch.
 kernel void reducedEvaluatePositions(device const int* modelIntegers [[buffer(0)]],
@@ -826,11 +829,12 @@ kernel void reducedEvaluatePositions(device const int* modelIntegers [[buffer(0)
                                      device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                      uint groupIndex [[threadgroup_position_in_grid]],
                                      uint threadIndex [[thread_index_in_threadgroup]]) {
-    if (stepStatus->failure != ReducedStepHealthy)
+    if (stepStatus[work[groupIndex].x].failure != ReducedStepHealthy)
         return;
     const uint2 workItem = work[groupIndex];
     device const uint* instance = instanceTable + workItem.x * InstanceTableWords;
 
     evaluatePositionWork(modelIntegers, modelScalars, instance, modelIntegers + instance[InstanceModelOffset],
-                         bodyState, scratch, workItem.y, probeResults, evaluationOutput, threadIndex);
+                         bodyState, scratch, workItem.y, probeResults + instance[InstanceProbeResults],
+                         evaluationOutput + instance[InstanceEvaluationOutput], threadIndex);
 }

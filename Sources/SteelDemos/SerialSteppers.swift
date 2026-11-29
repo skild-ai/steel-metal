@@ -165,13 +165,20 @@ final class ResidentStepper: SteelSolving {
     private(set) var peakRowDemand = 0
 
     init(
-        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: DemoContacts,
-        response: SteelArticulatedContactResponse
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: DemoContacts?,
+        response: SteelArticulatedContactResponse, reducedBodies: [SteelReducedBody] = []
     ) throws {
-        solver = try SteelResidentSolver(
-            model: model, initialState: state, producer: try contacts.makeGPUProducer(),
-            bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
-            capacity: capacity, articulatedContactResponse: response)
+        if let contacts {
+            solver = try SteelResidentSolver(
+                model: model, initialState: state, producer: try contacts.makeGPUProducer(),
+                bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
+                capacity: capacity, articulatedContactResponse: response, reducedBodies: reducedBodies)
+        } else {
+            solver = try SteelResidentSolver(
+                model: model, initialState: state, options: options, capacity: capacity,
+                configuration: SteelSolverConfiguration(articulatedContactResponse: response),
+                reducedBodies: reducedBodies)
+        }
         self.model = model
         time = state.time
     }
@@ -214,6 +221,7 @@ final class ResidentStepper: SteelSolving {
     }
 
     func setPull(_ pull: SteelPull?) -> Bool { false }
+    var reducedPointPositions: SteelReducedPointBuffer? { solver.reducedPointPositions }
     /// Gravity is part of the model.
     func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
     /// The resident loop fixes its options when it is created.
@@ -221,7 +229,9 @@ final class ResidentStepper: SteelSolving {
 
     var lastGPUTime: Double? { solver.lastGPUTime }
     var brokenClosureCount: Int { solver.brokenClosureCount }
-    var contactPath: String { "producer contacts in the resident loop" }
+    var contactPath: String {
+        solver.usesExternalContacts ? "producer contacts in the resident loop" : "built-in contacts in the resident loop"
+    }
 }
 
 extension SteelPoseTarget {
